@@ -159,10 +159,24 @@ For a branch with requires `c1 .. cn`, and each `ci`:
   blocks.
 - a require that is a conjunction is one condition per conjunct: `require a && b;` gets
   the goals of `require a; require b;`, reported as parts 1 and 2 of the require (built).
-- for a disjunction `a || b` inside a require (not built yet), the goals add `a && !b` and `!a && b`: states
-  where one side alone enables the action. With the require's own goal, where both are
-  false, each side is shown to decide it. The probe there is the input itself, which the
-  implementation must take.
+- a require (or conjunct) with `||` is a decision of several conditions, and
+  `--cover conditions` gives it rows (built on branch `cover-conditions`): the leaves of its
+  `&&`, `||`, `==>` and `!` are its conditions (a comparison, call or quantifier is one),
+  and it gets N+1 rows of their values, the count Robin's Rule (Lee and Nam, arXiv
+  2507.14687) shows is the least unique-cause MC/DC allows, so that each condition has a
+  pair of rows differing only in it and in the outcome. Each row is a goal: a state and
+  arguments where the conditions take the row's values and the other requires hold. A row
+  whose outcome is true ends in an input the implementation must take; false, one it must
+  refuse, with the action disabled for every `any` choice. The rows are built from the
+  expression's tree: for `l && r`, `l`'s rows with a true row of `r`, then `r`'s other rows
+  with a true row of `l` (`||` the same with false rows). Conditions share state (`x == 0`
+  and `x == 1` can't both hold), so a planned row can be unreachable; for up to 6
+  conditions every row is searched for at once, and a condition whose planned pair is
+  unreachable takes another reachable pair. One with no reachable pair is reported: no
+  test the model allows shows it matters alone. Where evaluating a condition the short
+  circuit skips is undefined, the rows fall back to masking form, leaving it out.
+  `||` under a quantifier (`all s in q { s == i || voted(s) }`) is one condition, not yet
+  decomposed.
 - the domains `next` calls an action on (`any b in self.phase1a { self.phase1b(a, b) }`)
   are guards too, and get goals as requires do.
 - a goal no behavior reaches falls back to the short-circuit form, reported as such; a

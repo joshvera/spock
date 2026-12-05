@@ -108,6 +108,10 @@ enum Cover {
     /// Every action of `next`, and each of its `require`s: a state where that require alone
     /// refuses an input (RFD0016).
     Requires,
+    /// Every action of `next`, and each `require` with `||`: N+1 rows of its conditions'
+    /// values (Robin's Rule), each with a state where the conditions take them, so each
+    /// condition is shown to decide the require alone (RFD0016).
+    Conditions,
 }
 
 #[derive(clap::Args)]
@@ -273,8 +277,42 @@ fn check(args: CheckArgs) -> ExitCode {
         };
         return prove::run_symbolic(spec, &source, &program, options, args.json);
     }
+    if let Some(Cover::Conditions) = args.cover {
+        let (report, covered) = spock_engine::conditions::cover_conditions(&program, &options);
+        let color = in_color(&std::io::stdout());
+        let sources =
+            Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+        let (coverage, decisions) = match covered {
+            Some((c, d)) => (Some(c), d),
+            None => (None, vec![]),
+        };
+        let text_of = |span| require_text(&sources, span);
+        if args.json {
+            let location = match &report.outcome {
+                Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+                _ => None,
+            };
+            let text = json::conditions_report(
+                spec,
+                &program,
+                &report,
+                coverage.as_ref(),
+                &decisions,
+                &text_of,
+                location,
+            );
+            println!("{text}");
+        } else {
+            print!("{}", spock_report::check(&sources, &report));
+            if let Some(coverage) = &coverage {
+                print!("{}", coverage_text(&program, coverage));
+            }
+            print!("{}", conditions_text(&program, &decisions, &text_of));
+        }
+        return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
+    }
     let (report, coverage, requires) = match args.cover {
-        Some(Cover::Actions) => {
+        Some(Cover::Actions) | Some(Cover::Conditions) => {
             let (report, coverage) = spock_engine::cover_actions(&program, &options);
             (report, coverage, None)
         }
@@ -410,6 +448,77 @@ fn requires_text(
                     part(goal.part)
                 );
             }
+        }
+    }
+    text
+}
+
+/// `--cover conditions` for a terminal: each require with `||`, its rows, and each
+/// condition's pair.
+fn conditions_text(
+    program: &Program,
+    decisions: &[spock_engine::conditions::Decision],
+    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let conds: usize = decisions.iter().map(|d| d.conditions.len()).sum();
+    let paired: usize = decisions.iter().map(|d| d.pairs.iter().flatten().count()).sum();
+    let _ = writeln!(
+        text,
+        "conditions: {paired} of {conds} conditions in {} requires with `||` have a pair",
+        decisions.len()
+    );
+    for d in decisions {
+        let name = &program.actions[d.action.index()].name;
+        let form = match d.form {
+            spock_engine::conditions::Form::UniqueCause => "",
+            spock_engine::conditions::Form::Masking => " (masking)",
+        };
+        let part = d.part.map(|p| format!(" part {p}")).unwrap_or_default();
+        let _ = writeln!(
+            text,
+            "  {name} require {}{part} ({}){form}:",
+            d.index,
+            text_of(d.span).unwrap_or_default()
+        );
+        for (c, span) in d.conditions.iter().enumerate() {
+            let pair = match d.pairs[c] {
+                Some((a, b)) => format!("rows {} and {}", a + 1, b + 1),
+                None => "no reachable pair".to_string(),
+            };
+            let _ = writeln!(text, "    c{} {}: {pair}", c + 1, text_of(*span).unwrap_or_default());
+        }
+        for (r, row) in d.rows.iter().enumerate() {
+            let values: String = row
+                .values
+                .iter()
+                .map(|v| match v {
+                    Some(true) => 'T',
+                    Some(false) => 'F',
+                    None => '-',
+                })
+                .collect();
+            let reach = match &row.witness {
+                Some((trace, probe)) => {
+                    let args: Vec<String> =
+                        probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
+                    format!(
+                        "{} steps, then {name}({}) {}",
+                        trace.len().saturating_sub(1),
+                        args.join(", "),
+                        if row.outcome { "taken" } else { "refused" }
+                    )
+                }
+                None => "unreachable".to_string(),
+            };
+            let _ = writeln!(
+                text,
+                "    row {} {values} -> {}{}: {reach}",
+                r + 1,
+                if row.outcome { 'T' } else { 'F' },
+                if row.planned { "" } else { " (replacement)" }
+            );
         }
     }
     text

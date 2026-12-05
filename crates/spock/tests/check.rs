@@ -499,6 +499,59 @@ fn cover_requires_gives_each_conjunct_of_a_require_its_own_goal() {
 }
 
 #[test]
+fn cover_conditions_gives_each_condition_of_an_or_a_pair_of_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("dial.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=2, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action turn(self) -> State { State { ..self, x: (self.x + 1) % 3 } }
+            action stop(self) -> State {
+                require !self.done;
+                require self.x == 0 || self.x == 1;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.turn(), self.stop() } }
+        }
+        model dial { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "conditions"]);
+    assert_eq!(code, 0, "{report}");
+    let decisions = report["coverage"]["conditions"].as_array().expect("conditions");
+    assert_eq!(decisions.len(), 1, "{report}");
+    let d = &decisions[0];
+    assert_eq!(d["require"], json!(2));
+    assert_eq!(d["conditions"], json!(["self.x == 0", "self.x == 1"]));
+    // N+1 rows: x == 0 alone, neither (x == 2), x == 1 alone; both can't hold.
+    let rows: Vec<(Value, bool, usize)> = d["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| {
+            (
+                r["values"].clone(),
+                r["outcome"].as_bool().expect("an outcome"),
+                r["trace"].as_array().expect("a trace").len() - 1,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (json!([true, false]), true, 0),
+            (json!([false, false]), false, 2),
+            (json!([false, true]), true, 1)
+        ]
+    );
+    assert_eq!(d["pairs"], json!([[0, 1], [1, 2]]));
+}
+
+#[test]
 fn cover_requires_pins_cases_and_keeps_existing_ones() {
     let dir = tempfile::tempdir().expect("a temporary directory").keep().join("cases");
     let out = dir.to_str().expect("a path");
