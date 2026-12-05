@@ -1,0 +1,29 @@
+[
+  {
+    "action": "State::put",
+    "args": [
+      "Resident",
+      1,
+      2,
+      false
+    ]
+  },
+  {
+    "action": "State::put",
+    "args": [
+      "Resident",
+      1,
+      1,
+      false
+    ]
+  },
+  {
+    "action": "State::put",
+    "args": [
+      "Peer",
+      1,
+      2,
+      false
+    ]
+  }
+]

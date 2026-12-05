@@ -1,0 +1,17 @@
+{
+  "name": "spock-example-reset-cause",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Distinguish source completion from the last consumer unsubscribing",
+  "type": "module",
+  "scripts": {
+    "test": "node --test reset-cause.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "rxjs": "7.8.2",
+    "spock-cli": "0.13.0"
+  }
+}

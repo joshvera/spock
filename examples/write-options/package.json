@@ -1,0 +1,16 @@
+{
+  "name": "spock-example-write-options",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test write-options.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "lru-cache": "11.2.2",
+    "spock-cli": "0.13.0"
+  }
+}

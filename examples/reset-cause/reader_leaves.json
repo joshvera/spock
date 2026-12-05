@@ -1,0 +1,12 @@
+[
+  {
+    "action": "State::join",
+    "args": []
+  },
+  {
+    "action": "State::close",
+    "args": [
+      "LastReaderLeft"
+    ]
+  }
+]

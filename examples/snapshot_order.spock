@@ -1,0 +1,62 @@
+// Two operations, two orders. Both end with latest == 2. Which revision does
+// the held reader see? The fields are independent reads, not a log of actions.
+type Revision = 1..=2;
+type View = | Unopened | Captured(Revision)
+
+struct State { latest: Revision, held: View }
+
+impl State {
+    action init() -> State { State { latest: 1, held: Unopened } }
+
+    action publish(self, revision: Revision) -> State {
+        require revision > self.latest;
+        Self { ..self, latest: revision }
+    }
+
+    action capture(self) -> State {
+        require self.held == Unopened;
+        Self { ..self, held: Captured(self.latest) }
+    }
+
+    action next(self) -> State {
+        any { self.capture(), any r: Revision { self.publish(r) } }
+    }
+
+    fn complete(self) -> Bool { self.latest == 2 && self.held != Unopened }
+    fn held_stays_put(self, next: State) -> Bool {
+        self.held == Unopened || self.held == next.held
+    }
+
+    fn captured_first(self) -> Bool { self.latest == 2 && self.held == Captured(1) }
+    fn published_first(self) -> Bool { self.latest == 2 && self.held == Captured(2) }
+    fn both_orders() -> Temporal {
+        within(2) { possibly(State::captured_first) && possibly(State::published_first) }
+    }
+
+    fn no_capture_first(self) -> Bool { !self.captured_first() }
+    fn no_publish_first(self) -> Bool { !self.published_first() }
+}
+
+model two_views {
+    init = State::init;
+    next = State::next;
+    terminal = State::complete;
+    step_properties = [State::held_stays_put];
+}
+
+// These are two possible futures of Init, not two successive observations on one run.
+model both_orders_reachable { ..two_views; properties = [State::both_orders]; }
+
+// The next two failures find inputs; neither is evidence of an implementation bug.
+// Replay each saved case against two_views, not against these search invariants.
+model seek_capture_first {
+    ..two_views;
+    invariants = [State::no_capture_first];
+    expect = invariant(State::no_capture_first);
+}
+
+model seek_publish_first {
+    ..two_views;
+    invariants = [State::no_publish_first];
+    expect = invariant(State::no_publish_first);
+}
