@@ -22,12 +22,14 @@ Three pieces, none of which changes what a model means:
    form: a state and arguments where one `require` alone keeps the action disabled.
 2. **Probes.** At each state a test reaches, it tries every other input. One the
    implementation takes must be a step of the model, with that action and arguments. One
-   it refuses must change nothing.
+   it refuses must change nothing, and in strict mode must not be enabled by the model.
 3. **Drivers.** `spock types --lang rust` emits the model's types, an `Action` enum and a
    `Driver` trait with a method per action (built); `Action::all()` lists a model's inputs.
 
-Checking refusals strictly (an implementation refusing an input the model enables) and
-attributing requires to the environment are left to a later RFD; see Future possibilities.
+Strict mode needs no new engine call or trace format: a line with only an action and its
+arguments asks `spock trace` whether the model enables that input. It is exact for fully
+observed runs without hidden actions. Attributing requires to the environment, and strict
+refusals beyond that case, are left to a later RFD; see Future possibilities.
 
 ## Motivation
 
@@ -47,17 +49,19 @@ seeded bugs:
 |---|---|---|
 | Shortest behavior per action (`--cover actions`) | 1 of 9 | 0.2 s |
 | + hand-written MC/DC goals, + probes of every input | 8 of 9 | 3 s |
+| + strict refusals | 9 of 9 | 10 s |
 
-The bug left is an acceptor refusing a prepare that skips a ballot: a refusal the model
-forbids. Every shortest behavior uses ballots in order, so none reaches it, and probes
-accept refusals. It is the case for strict refusals and for random prefixes, both future
-work here.
+The ninth bug is an acceptor refusing a prepare that skips a ballot: a refusal the model
+forbids. Every shortest behavior uses ballots in order, so no replayed step is refused,
+and probes accept refusals; strict mode catches it. The correct implementation passes
+strict mode with no false alarms.
 
 ## Goals
 
 - Tests that drive an implementation with inputs only, and check it with `spock trace`.
 - Coverage goals derived from the spec's own guards, with no hand-written traps.
-- Catch implementations that allow more than the model (probes).
+- Catch implementations that allow more than the model (probes) and, opt in, less
+  (strict refusals, for fully observed runs).
 - No change to what a model means: `spock check` and `spock prove` ignore every setting
   here.
 
@@ -68,7 +72,8 @@ work here.
 - Open-system specifications (`E -+-> M`). See Rationale.
 - Liveness. A finite test is a safety check; fairness stays RFD0006's.
 - Changing the trace format. Refusals stay out of traces.
-- Strict refusals, blame between environment and system, and new engine API for them.
+- Blame between environment and system, and strict refusals under hidden actions or
+  partial observation.
 
 ## Guide-level explanation
 
@@ -156,9 +161,18 @@ A test probes every input of `Action::all()` at each state its run reaches:
   [J]. With hidden actions this is written as an unnamed line with the observed state, for
   `spock trace` to judge, not as an equality in the harness.
 
-A refusal is otherwise never a failure: refinement always allows an implementation to do
-less, and a driver that plays the environment (a network that delivers only sent messages)
-refuses inputs the environment can't produce.
+- **Strict (opt in):** a refused input must not be enabled by the model. The test appends a
+  line naming only the input's action and arguments, with no state (every field unknown),
+  and runs `spock trace`; a match means the model enables the input, and the refusal
+  fails. A driver that plays the environment (a network that delivers only sent messages)
+  refuses only what the model's own requires refuse, so it raises no false alarm.
+
+Without strict mode a refusal is never a failure: refinement always allows an
+implementation to do less. Strict mode is exact when the run is fully observed and the
+model has no hidden actions, so the run is in one state. Otherwise a match says the input
+is enabled in *some* state the run could be in, too weak to blame the implementation; the
+verdict should then be inconclusive, which needs the engine to report enabledness per
+candidate state (Future possibilities).
 
 Probing from a state needs the driver to be cloned there or replayed from `init`; the
 generated `Driver` trait leaves that to the test (the testbed's drivers are `Clone`).
@@ -200,8 +214,8 @@ the testbed does; an in-process driver is future work.
 - **"Must accept" as fairness.** It isn't: refusing an input removes behaviors, which
   refinement always allows, and fairness on an input action only assumes the environment
   keeps sending. Accepting enabled inputs is input-enabledness, as in I/O automata [IOA]
-  and Spec Explorer's alternating simulation [SE]; checking it is the strict mode left to
-  a later RFD.
+  and Spec Explorer's alternating simulation [SE]; strict mode checks it, test-only.
+  Mocket reports a "missing action" (a timeout) as a discrepancy in the same spirit [MO].
 - **ioco.** It assumes inputs are never refused [T], so it has no verdict for a refusal.
 - **A refusal line in traces.** Would let `spock trace` check refusals offline [BKK], at the
   cost of a format change; deferred.
@@ -238,14 +252,15 @@ the testbed does; an in-process driver is future work.
 1. **Slice 1, built on 2026-12-05 on the fork's branches `cover-actions` and `types-rust`:**
    `--cover actions` (1060a8a); `spock types --lang rust` (97a8cdc). Testbed: replay,
    probes of every input, hand-written MC/DC goals, nine mutants.
+   Strict refusals through `spock trace` (testbed ec6e8d6): nine of nine.
 2. **Slice 2:** `--cover requires` and `Action::all()`; the testbed's goals deleted from
    its spec, and its mutant table rerun with the generated goals.
 
 ## Future possibilities
 
-- **Strict refusals and blame.** An implementation refusing an input the model enables is
-  input-enabledness [IOA, SE], and checking it needs to know which requires the
-  environment decides: a probe that breaks one is not a valid test. Lamport assigns blame
+- **Strict refusals and blame beyond full observation.** With hidden actions or partial
+  states, strict mode needs to know which requires the environment decides: a probe that
+  breaks one is not a valid test. Lamport assigns blame
   to the conjuncts of a closed spec, environment's or system's [SS §10.7]; Abadi and Lamport
   attribute a step by the variables it changes [OS]; Spec Explorer by whether the harness
   can cause an action [SE]. Settling which, and a read-only `Session` call that says
