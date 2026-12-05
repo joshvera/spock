@@ -9,27 +9,38 @@
 
 ## Summary
 
-Generate tests from a model and check them with the trace checker, so the spec stays the
-single source of the oracle. The checker picks behaviors that reach coverage goals; a test
-replays only their inputs, each step's action and arguments, against the implementation,
-observes the implementation's real state after each step, and `spock trace` judges the run.
-Nothing the model predicts is copied into what the test observes.
+Generate the `seek_*` searches of `examples/README.md` from a model's guards, replay their
+inputs against an implementation, and check what it did with `spock trace`, so the spec
+stays the single oracle. A test replays only each step's action and arguments, observes the
+implementation's real state after each step, and never copies a state the model predicts.
 
 Three pieces, none of which changes what a model means:
 
-1. **Goals.** `spock check --cover actions` gives a shortest behavior ending in each action
-   (built). `--cover requires` adds goals from each action's guards in unique-cause MC/DC
-   form: a state and arguments where one `require` alone keeps the action disabled.
-2. **Probes.** At each state a test reaches, it tries every other input. One the
-   implementation takes must be a step of the model, with that action and arguments. One
-   it refuses must change nothing, and in strict mode must not be enabled by the model.
+1. **Searches from guards.** `spock check --cover actions` gives a shortest behavior ending
+   in each action (built). `--cover requires` adds, for each `require` of an action `next`
+   calls, a reachable state and arguments where that guard alone is false and the action's
+   other guards hold; a `require a && b` counts as one guard per conjunct (built). The
+   action's own witness is the passing input next to it. `--pin DIR` writes each one as a
+   spock-pin case (built).
+2. **Inputs the model disables.** The test also tries the input a guard disables (a
+   *probe*). If the implementation takes the step, it must be a step of the model; if it
+   doesn't, its state must not change. In strict mode, an input the implementation doesn't
+   take must also be one the model disables.
 3. **Drivers.** `spock types --lang rust` emits the model's types, an `Action` enum and a
    `Driver` trait with a method per action (built); `Action::all()` lists a model's inputs.
 
 Strict mode needs no new engine call or trace format: a line with only an action and its
 arguments asks `spock trace` whether the model enables that input. It is exact for fully
-observed runs without hidden actions. Attributing requires to the environment, and strict
-refusals beyond that case, are left to a later RFD; see Future possibilities.
+observed runs without hidden actions. Deciding which guards the environment owns, and
+strict mode beyond that case, are left to a later RFD; see Future possibilities.
+
+### Terms
+
+This RFD uses Spock's words where it has them: a *guard* is a `require` (RFD0001), a
+*witness* is a behavior `spock check` returns, a *search* is what a `seek_*` model does. A
+guard's search with the action's own witness is a unique-cause MC/DC pair [MCDC]: the
+condition alone decides the outcome. *Refuse* here means the implementation did not take
+a step, not Spock refusing to run a check (RFD0013, RFD0015).
 
 ## Motivation
 
@@ -55,15 +66,21 @@ from the guards.
 this design. It drives a sans-IO Paxos from `specs/paxos.spock` (three acceptors) with nine
 seeded bugs:
 
-| Tests | Bugs caught | Time |
-|---|---|---|
-| Shortest behavior per action (`--cover actions`) | 1 of 9 | 0.2 s |
-| + hand-written MC/DC goals, + probes of every input | 8 of 9 | 3 s |
-| + strict refusals | 9 of 9 | 10 s |
+| Tests | Bugs caught |
+|---|---|
+| Shortest behavior per action (`--cover actions`) | 1 of 9 |
+| + hand-written `seek_*` searches, every input tried after every step | 8 of 9 |
+| + strict | 9 of 9 |
+| `--cover actions` + `--cover requires`, each search trying only its disabled input | 8 of 9 |
+| + every input tried, strict | 9 of 9 |
+
+The generated searches catch the same eight bugs as the hand-written ones (testbed
+042b25a).
 
 The ninth bug is an acceptor refusing a prepare that skips a ballot: a refusal the model
 forbids. Every shortest behavior uses ballots in order, so no replayed step is refused,
-and probes accept refusals; strict mode catches it. The correct implementation passes
+and a guard's search only tries inputs the model disables; strict mode over every input
+catches it. The correct implementation passes
 strict mode with no false alarms.
 
 ## Goals
@@ -97,18 +114,19 @@ action phase1b(self, a: Acceptor, b: Ballot) -> State {
 }
 ```
 
-`spock check --cover requires --model three_acceptors` reports, for each require, a state
-and arguments where that require alone keeps the action disabled, and the shortest
-behavior reaching it:
+`spock check --cover requires --model three_acceptors` on the testbed's
+`specs/paxos/paxos.spock` reports, for each require, a state and arguments where that
+require alone keeps the action disabled, and the shortest behavior reaching it:
 
 ```text
-coverage: 7 of 7 requires of 3 actions have a goal
-  State::phase1b require 1 (b in self.phase1a): reached at the initial state, probe phase1b(a1, 0)
-  State::phase1b require 2 (b > self.max_bal[a]): phase1a(0), phase1b(a1, 0)  then probe phase1b(a1, 0)
+coverage: 5 of 7 requires have a goal
+  State::phase1b require 1 (b in self.phase1a): unreachable from next's calls
+  State::phase1b require 2 (b > self.max_bal[a]): 2 steps, then State::phase1b(a1, 0)
   ...
 ```
 
-The trailing input is the probe: the model refuses it there. A Rust test gets the goals
+The trailing input is the probe: the model disables it there. The first require is
+unreachable because `next` only calls `phase1b` on ballots in `self.phase1a`. A Rust test gets the goals
 with `--json`, replays each behavior through the generated `Driver`, and probes:
 
 ```sh
@@ -116,10 +134,8 @@ spock types specs/paxos.spock --model three_acceptors --lang rust > src/generate
 cargo test   # replays --cover actions and --cover requires, then runs spock trace
 ```
 
-An acceptor that promises again in the ballot it joined (`>=` for `>`) takes the second
+An acceptor that promises again in the ballot it joined (`>=` for `>`) takes the
 probe; the test fails because no behavior of the model has the step `phase1b(a1, 0)` there.
-The first probe asks a driver to deliver a 1a message that was never sent; a driver that
-plays the network refuses it, which is allowed.
 
 ## Reference-level explanation
 
@@ -262,13 +278,37 @@ the testbed does; an in-process driver is future work.
 
 ### Before acceptance (for Leo)
 
-1. **Goals as invariants:** emit each goal as a generated trap model (spock-pin's
-   mechanism), or search for goals in the engine's coverage pass, as `--cover actions`
-   does. Recommendation: the coverage pass, so goals need no source and share one search.
-2. **Goals under `hidden`:** a goal reached only through hidden steps can't be replayed
-   from inputs. Recommendation: report it as unreachable by a test.
-3. **Coverage gate:** whether an unreached goal fails the run (exit 16, as RFD0008's
-   coverage gates) or is only reported.
+1. **Generated searches next to named ones (#42).** #42 asks for replay inputs for a named
+   goal, with three outcomes: reached, unreachable after exhaustive search, budget
+   exhausted.
+   - (a) one command: a goal is named by the user or generated from a guard, and every
+     goal returns replay inputs and one of the three outcomes;
+   - (b) generated searches stay a recipe that writes `seek_*` models for spock-pin.
+
+   Recommendation (a): one search over the model as written, no generated source. The
+   fork reports reached and unreachable today; budget exhausted would come with #42.
+2. **The name of a guard.** RFD0009 has `require` on an action (false: no step) and
+   `requires` on a `fn` (false: a bug). `--cover requires` reads as covering contracts.
+   - (a) keep `require`, and name the criterion `--cover guards`;
+   - (b) keep `--cover requires`.
+
+   Recommendation (a).
+3. **Searches under `hidden`:** a goal reached only through hidden steps can't be replayed
+   from inputs.
+   - (a) report it as unreachable by a test;
+   - (b) report the witness and let the test runner decide.
+
+   Recommendation (a).
+4. **Coverage gate:**
+   - (a) an unreached goal fails the run (exit 16, as RFD0008's coverage gates);
+   - (b) it is only reported.
+
+   Recommendation (b) until a goal can be told apart from a guard `next` already implies.
+5. **Pinned cases** are never overwritten: identical is skipped, different is an error.
+   - (a) keep that, as spock-pin keeps regression cases;
+   - (b) rewrite them when the model changes.
+
+   Recommendation (a).
 
 ## Rollout
 
@@ -276,9 +316,13 @@ the testbed does; an in-process driver is future work.
    `--cover actions` (1060a8a); `spock types --lang rust` (97a8cdc). Testbed: replay,
    probes of every input, hand-written MC/DC goals, nine mutants.
    Strict refusals through `spock trace` (testbed ec6e8d6): nine of nine.
-2. **Slice 2:** `--cover requires`, `spock pin --cover requires --out DIR`, and
-   `Action::all()`; the testbed's goals deleted from its spec, its tests replaying pinned
-   cases, and its mutant table rerun.
+2. **Slice 2, built on 2026-12-05 on the fork's branch `test-generation`:** `--cover
+   requires` and `--pin DIR` (0837ffb), one goal per conjunct (ec74aff). Testbed 042b25a
+   replays the generated searches beside the hand-written ones: eight of nine, nine with
+   every input tried strictly. Left: `Action::all()`, and deleting the hand-written
+   searches.
+3. **Slice 3:** a second and third protocol (Multi-Paxos, QuePaxa) in the testbed, and
+   conditions inside a guard (`a || b`) on the fork's `cover-conditions`.
 
 ## Future possibilities
 
@@ -335,6 +379,8 @@ the testbed does; an in-process driver is future work.
   Specifications. ICFEM 1998.
 - [HGW] M. Heimdahl, D. George, R. Weber. Specification Test Coverage Adequacy Criteria =
   Specification Test Generation Inadequacy Criteria? HASE 2004.
+- [MCDC] J. J. Chilenski, S. P. Miller. Applicability of Modified Condition/Decision
+  Coverage to Software Testing. Software Engineering Journal 9(5), 1994.
 - [O] J. Offutt et al. Generating Test Data from State-Based Specifications. STVR 2003.
 - [R] Research notes for this RFD: conformance-testbed thread, "Spock refusal and guard
   test design".
