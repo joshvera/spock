@@ -1,0 +1,292 @@
+# RFD0016 - Test generation from guards
+
+- Feature Name: `test_generation`
+- Status: Draft
+- Author: Josh Vera
+- Start Date: 2026-12-05
+- Builds on: [RFD0008](RFD0008-trace-validation.md) (its Slice 4),
+  [RFD0009](RFD0009-contracts-and-proofs.md), [RFD0013](RFD0013-test-runner-integrations.md)
+
+## Summary
+
+Generate tests from a model and check them with the trace checker, so the spec stays the
+single source of the oracle. The checker picks behaviors that reach coverage goals; a test
+replays only their inputs, each step's action and arguments, against the implementation,
+observes the implementation's real state after each step, and `spock trace` judges the run.
+Nothing the model predicts is copied into what the test observes.
+
+Three pieces, none of which changes what a model means:
+
+1. **Goals.** `spock check --cover actions` gives a shortest behavior ending in each action
+   (built). `--cover requires` adds goals from each action's guards in unique-cause MC/DC
+   form: a state and arguments where one `require` alone keeps the action disabled.
+2. **Probes.** At each state a test reaches, it tries every other input. One the
+   implementation takes must be a step of the model, with that action and arguments. One
+   it refuses must change nothing.
+3. **Drivers.** `spock types --lang rust` emits the model's types, an `Action` enum and a
+   `Driver` trait with a method per action (built); `Action::all()` lists a model's inputs.
+
+Checking refusals strictly (an implementation refusing an input the model enables) and
+attributing requires to the environment are left to a later RFD; see Future possibilities.
+
+## Motivation
+
+RFD0008 checks a run a system already made. It says nothing about which runs to make, and
+its own drawback is that a trace that says little matches too much [TV §4.5]. The trace
+validation literature leaves the same gap: TV's future work is to "steer executions towards
+interesting parts of the state space", and CCF's fuzzing prototype "failed to generate
+interesting behaviors" [CCF]. MongoDB's eXtreme Modelling is the counterpoint: trace
+checking the server was abandoned, while 4,913 tests generated from a TLA+ model of one
+function covered 86 of its 86 branches [XM].
+
+[conformance-testbed](https://github.com/joshvera/conformance-testbed) is the evidence for
+this design. It drives a sans-IO Paxos from `specs/paxos.spock` (three acceptors) with nine
+seeded bugs:
+
+| Tests | Bugs caught | Time |
+|---|---|---|
+| Shortest behavior per action (`--cover actions`) | 1 of 9 | 0.2 s |
+| + hand-written MC/DC goals, + probes of every input | 8 of 9 | 3 s |
+
+The bug left is an acceptor refusing a prepare that skips a ballot: a refusal the model
+forbids. Every shortest behavior uses ballots in order, so none reaches it, and probes
+accept refusals. It is the case for strict refusals and for random prefixes, both future
+work here.
+
+## Goals
+
+- Tests that drive an implementation with inputs only, and check it with `spock trace`.
+- Coverage goals derived from the spec's own guards, with no hand-written traps.
+- Catch implementations that allow more than the model (probes).
+- No change to what a model means: `spock check` and `spock prove` ignore every setting
+  here.
+
+## Non-goals
+
+- Logs in a system's own terms, or several logs (RFD0008's Slices 2 and 3). A driven test
+  calls the spec's actions by name and observes one total order, RFD0008's easy case.
+- Open-system specifications (`E -+-> M`). See Rationale.
+- Liveness. A finite test is a safety check; fairness stays RFD0006's.
+- Changing the trace format. Refusals stay out of traces.
+- Strict refusals, blame between environment and system, and new engine API for them.
+
+## Guide-level explanation
+
+Paxos's `phase1b` has two requires, and `next` calls it on the ballots of sent 1a messages:
+
+```rust
+action phase1b(self, a: Acceptor, b: Ballot) -> State {
+    require b in self.phase1a;
+    require b > self.max_bal[a];
+    ...
+}
+```
+
+`spock check --cover requires --model three_acceptors` reports, for each require, a state
+and arguments where that require alone keeps the action disabled, and the shortest
+behavior reaching it:
+
+```text
+coverage: 7 of 7 requires of 3 actions have a goal
+  State::phase1b require 1 (b in self.phase1a): reached at the initial state, probe phase1b(a1, 0)
+  State::phase1b require 2 (b > self.max_bal[a]): phase1a(0), phase1b(a1, 0)  then probe phase1b(a1, 0)
+  ...
+```
+
+The trailing input is the probe: the model refuses it there. A Rust test gets the goals
+with `--json`, replays each behavior through the generated `Driver`, and probes:
+
+```sh
+spock types specs/paxos.spock --model three_acceptors --lang rust > src/generated.rs
+cargo test   # replays --cover actions and --cover requires, then runs spock trace
+```
+
+An acceptor that promises again in the ballot it joined (`>=` for `>`) takes the second
+probe; the test fails because no behavior of the model has the step `phase1b(a1, 0)` there.
+The first probe asks a driver to deliver a 1a message that was never sent; a driver that
+plays the network refuses it, which is allowed.
+
+## Reference-level explanation
+
+### Goals
+
+`--cover actions` (built in 1060a8a): for each step action, a shortest behavior whose last
+step takes it, in the order TLC would find it; actions no behavior takes are listed as
+unreachable. It refuses symmetry and state or step constraints, which can hide a witness.
+
+`--cover requires`: an action's path conditions, the conjunction of its `require`s along
+each branch after `let` and `match` are resolved, are what RFD0009's prover already builds.
+For a branch with requires `c1 .. cn`, and each `ci`:
+
+- the goal is a state and arguments where `ci` is false, every other `cj` is true, and no
+  other branch or `any` witness enables the action for those arguments (unique-cause
+  MC/DC). With `--cover actions`' witness, where all hold, `ci` is shown to decide the
+  guard. Under `any q in QUORUMS { ... }` the condition is that the action is disabled for
+  every `q` and some `q` fails on `ci` alone; otherwise the probe is legally taken and
+  shows nothing. A goal where only the earlier requires hold (short-circuit coverage) is
+  weaker: it can't catch an implementation that drops `ci` when a later require also
+  blocks.
+- for a disjunction `a || b` inside a require, the goals add `a && !b` and `!a && b`: states
+  where one side alone enables the action. With the require's own goal, where both are
+  false, each side is shown to decide it. The probe there is the input itself, which the
+  implementation must take.
+- the domains `next` calls an action on (`any b in self.phase1a { self.phase1b(a, b) }`)
+  are guards too, and get goals as requires do.
+- a goal no behavior reaches falls back to the short-circuit form, reported as such; a
+  require that is undefined once an earlier one fails (`m[k]` after `require k in m`) has
+  only that form.
+
+`--cover requires` implies `--cover actions`: each MC/DC goal's partner is the state where
+every require holds, which is the action's witness. Goals and paths are orthogonal: any
+goal can be reached by any path strategy (see Future possibilities), and probes apply at
+every state a path reaches.
+
+Each goal is a reachability question over states and arguments, so it is checked like an
+invariant: the engine looks for a state where `any args { goal }` holds and reports the
+shortest behavior to it, plus the arguments. The JSON adds, per goal, the action, the
+require's index and source span, the behavior, and the probe input.
+
+### Probes
+
+A test probes every input of `Action::all()` at each state its run reaches:
+
+- **Taken:** the run plus the step, labeled with the input's action and arguments, must
+  match (RFD0008: a named line matches only that action with those arguments).
+- **Refused:** the observed state must not change, as Jepsen asks of a failed operation
+  [J]. With hidden actions this is written as an unnamed line with the observed state, for
+  `spock trace` to judge, not as an equality in the harness.
+
+A refusal is otherwise never a failure: refinement always allows an implementation to do
+less, and a driver that plays the environment (a network that delivers only sent messages)
+refuses inputs the environment can't produce.
+
+Probing from a state needs the driver to be cloned there or replayed from `init`; the
+generated `Driver` trait leaves that to the test (the testbed's drivers are `Clone`).
+
+### Generation
+
+Each goal is reached by a shortest behavior, from the engine's breadth-first search, which
+gives short repros and is stable as the spec changes. Shortest behaviors also take the
+shortest way around the logic under test: model-checker traps averaged about one step and
+found fewer seeded faults than random tests in Heimdahl et al. [HGW]. Random prefixes are
+future work.
+
+### Drivers
+
+`spock types --lang rust` (built in 97a8cdc) emits `State`, an `Observation` with every
+field optional, the model's types, `enum Action` with `from_step`, a `Driver` trait with
+`init`, a method per step action and `observe`, and `dispatch`. `Action::all()` will list
+every input over the model's finite domains, for probing.
+
+Tests run `spock check --cover ... --json` once and `spock trace` per run and probe, as
+the testbed does; an in-process driver is future work.
+
+## Drawbacks
+
+- Goals are only as good as the spec's guards. A guard written as one opaque function call
+  gives one goal.
+- Without blame, a require the environment decides (a message was sent) still gets a goal,
+  and its probe is one the driver refuses, which tests nothing.
+- Probing every input at every state is quadratic in practice; it is cheap for small models
+  and needs `Action::all()` to be finite.
+
+## Rationale and alternatives
+
+- **Open-system specifications.** Lamport: "we almost always write closed-system
+  specifications... in practice, there's seldom any reason" to turn one into an open one
+  [SS ch. 4]; `E -+-> M` is "a mathematically different kind of specification" [SS §10.9].
+  Probes in a closed spec need no attribution to catch an implementation that allows too
+  much; only strict refusals do.
+- **"Must accept" as fairness.** It isn't: refusing an input removes behaviors, which
+  refinement always allows, and fairness on an input action only assumes the environment
+  keeps sending. Accepting enabled inputs is input-enabledness, as in I/O automata [IOA]
+  and Spec Explorer's alternating simulation [SE]; checking it is the strict mode left to
+  a later RFD.
+- **ioco.** It assumes inputs are never refused [T], so it has no verdict for a refusal.
+- **A refusal line in traces.** Would let `spock trace` check refusals offline [BKK], at the
+  cost of a format change; deferred.
+- **Hand-written traps** (as spock-pin and the testbed do today): they work, but put test
+  goals into the spec and drift from its guards.
+
+## Prior art
+
+- TLA+ trace validation [TV], CCF [CCF], eXtreme Modelling [XM]: checking and generating
+  runs against TLA+; see RFD0008.
+- Trap properties and model checkers as test generators [AB], their weakness [HGW], and
+  MC/DC-like full predicate coverage, 133 of 155 faults in Offutt et al. [O].
+- Spec Explorer [SE]: controllable and observable actions, transition tours, random walks
+  ending in shortest paths. NModel's `ct`.
+- QuickCheck and Hypothesis state machines: preconditions only filter generation; errors
+  are modeled as results.
+- Quint and quint-connect: seeded random simulation to ITF, replayed by a Rust driver.
+- spock-pin (b8f68b3): a trap's counterexample as action names and arguments only.
+
+## Unresolved questions
+
+### Before acceptance (for Leo)
+
+1. **Goals as invariants:** emit each goal as a generated trap model (spock-pin's
+   mechanism), or search for goals in the engine's coverage pass, as `--cover actions`
+   does. Recommendation: the coverage pass, so goals need no source and share one search.
+2. **Goals under `hidden`:** a goal reached only through hidden steps can't be replayed
+   from inputs. Recommendation: report it as unreachable by a test.
+3. **Coverage gate:** whether an unreached goal fails the run (exit 16, as RFD0008's
+   coverage gates) or is only reported.
+
+## Rollout
+
+1. **Slice 1, built on 2026-12-05 on the fork's branches `cover-actions` and `types-rust`:**
+   `--cover actions` (1060a8a); `spock types --lang rust` (97a8cdc). Testbed: replay,
+   probes of every input, hand-written MC/DC goals, nine mutants.
+2. **Slice 2:** `--cover requires` and `Action::all()`; the testbed's goals deleted from
+   its spec, and its mutant table rerun with the generated goals.
+
+## Future possibilities
+
+- **Strict refusals and blame.** An implementation refusing an input the model enables is
+  input-enabledness [IOA, SE], and checking it needs to know which requires the
+  environment decides: a probe that breaks one is not a valid test. Lamport assigns blame
+  to the conjuncts of a closed spec, environment's or system's [SS §10.7]; Abadi and Lamport
+  attribute a step by the variables it changes [OS]; Spec Explorer by whether the harness
+  can cause an action [SE]. Settling which, and a read-only `Session` call that says
+  whether an input is enabled in the states a run could be in, is a separate RFD.
+- **Exploring the state space.** Three independent knobs: a criterion (`actions`,
+  `requires`, `transitions`, a user's trap), a strategy (`shortest`, a seeded random
+  prefix then a shortest suffix as Spec Explorer does [SE], or novelty search that keeps
+  prefixes reaching new states), and a budget. Edge coverage of the state graph and
+  coverage-guided spec-level exploration are the published points of comparison.
+- **In process.** A `spock_drive` crate running the loop on a `trace::Session`, a Rust
+  library rather than a transport (RFD0013).
+
+- **Observed systems.** With RFD0008's Slice 2, a driver's `observe` becomes a spock
+  action mapping the system's log to steps: Lamport's interface refinement, `LSpec = ∃∃ h :
+  IR ∧ HSpec`, which needs `∃∃ h : IR` valid [SS §10.8]. With Slice 3, tests can run real
+  nodes concurrently.
+- **Refusals in the spec.** A protocol that answers with a nack models it as a variant or
+  an action, and strict mode then has nothing left to check for it.
+
+## References
+
+- [SS] L. Lamport. Specifying Systems, 2002 (ch. 4; §10.7 Open-System Specifications;
+  §10.8 Interface Refinement; §10.9 Should You Compose?).
+- [OS] M. Abadi, L. Lamport. Open Systems in TLA. PODC 1994.
+- [TV] H. Cirstea, M. A. Kuppe, B. Loillier, S. Merz. Validating Traces of Distributed
+  Programs Against TLA+ Specifications. arXiv:2404.16075, 2024.
+- [CCF] H. Howard et al. Smart Casual Verification of the Confidential Consortium
+  Framework. NSDI 2025, arXiv:2406.17455.
+- [XM] A. J. J. Davis, M. Hirschhorn, J. Schvimer. eXtreme Modelling in Practice. PVLDB
+  13(9), 2020.
+- [SE] M. Veanes et al. Model-Based Testing of Object-Oriented Reactive Systems with Spec
+  Explorer. 2008.
+- [IOA] N. Lynch, M. Tuttle. An Introduction to Input/Output Automata. 1989.
+- [T] J. Tretmans. Model Based Testing with Labelled Transition Systems. 2008.
+- [BKK] I. Bourdonov, A. Kossatchev, V. Kuliamin. Formal Conformance Testing of Systems
+  with Refused Inputs and Forbidden Actions. MBT 2006.
+- [J] Jepsen, operation types `:ok`, `:fail`, `:info`.
+- [AB] P. Ammann, P. Black, W. Majurski. Using Model Checking to Generate Tests from
+  Specifications. ICFEM 1998.
+- [HGW] M. Heimdahl, D. George, R. Weber. Specification Test Coverage Adequacy Criteria =
+  Specification Test Generation Inadequacy Criteria? HASE 2004.
+- [O] J. Offutt et al. Generating Test Data from State-Based Specifications. STVR 2003.
+- [R] Research notes for this RFD: conformance-testbed thread, "Spock refusal and guard
+  test design".
