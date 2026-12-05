@@ -41,6 +41,16 @@ interesting behaviors" [CCF]. MongoDB's eXtreme Modelling is the counterpoint: t
 checking the server was abandoned, while 4,913 tests generated from a TLA+ model of one
 function covered 86 of its 86 branches [XM].
 
+Spock's own examples already work this way by hand. Each bug-hunting example in
+`examples/README.md` (RxJS `share`, lru-cache writes, a snapshot reader) writes `seek_*`
+models whose invariant or step property picks the inputs, pins them with spock-pin, replays
+them through a small observer, and checks the observations with `spock trace
+--require-all-actions --require-all-fields --max-stutters 0`. Its rule for a case is "the
+smallest input that still shows the discrepancy, a nearby input that still passes, and the
+read that tells them apart", and the lru-cache pairs "change just one argument". That pair
+is a unique-cause MC/DC pair; this RFD generates the `seek_*` goals and their neighbors
+from the guards.
+
 [conformance-testbed](https://github.com/joshvera/conformance-testbed) is the evidence for
 this design. It drives a sans-IO Paxos from `specs/paxos.spock` (three acceptors) with nine
 seeded bugs:
@@ -151,6 +161,17 @@ invariant: the engine looks for a state where `any args { goal }` holds and repo
 shortest behavior to it, plus the arguments. The JSON adds, per goal, the action, the
 require's index and source span, the behavior, and the probe input.
 
+### Pinned cases
+
+`spock pin --cover requires --out DIR` writes each goal as a case file in spock-pin's
+format, `[{action, args}]`: the behavior's inputs, then the probe. Beside it goes the
+goal's neighbor, the same inputs ending in an input the model takes, so each case is a
+failing-or-refused probe and a passing one that differ in one require. Like spock-pin it
+never replaces an existing case: cases are regression tests to review and commit, and a
+changed spec shows up as new files, not rewritten ones. As spock-pin's documentation says,
+pinning inputs doesn't guarantee the implementation reaches the goal; `spock trace` on the
+observations is what judges it.
+
 ### Probes
 
 A test probes every input of `Action::all()` at each state its run reaches:
@@ -253,8 +274,9 @@ the testbed does; an in-process driver is future work.
    `--cover actions` (1060a8a); `spock types --lang rust` (97a8cdc). Testbed: replay,
    probes of every input, hand-written MC/DC goals, nine mutants.
    Strict refusals through `spock trace` (testbed ec6e8d6): nine of nine.
-2. **Slice 2:** `--cover requires` and `Action::all()`; the testbed's goals deleted from
-   its spec, and its mutant table rerun with the generated goals.
+2. **Slice 2:** `--cover requires`, `spock pin --cover requires --out DIR`, and
+   `Action::all()`; the testbed's goals deleted from its spec, its tests replaying pinned
+   cases, and its mutant table rerun.
 
 ## Future possibilities
 
