@@ -5,6 +5,7 @@
 pub mod hash;
 pub mod probability;
 pub mod report;
+pub mod requires;
 pub mod seen;
 pub(crate) mod store;
 pub mod word;

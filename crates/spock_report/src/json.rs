@@ -304,6 +304,61 @@ pub fn coverage_report(
     to_string(&json)
 }
 
+/// A require of `spock check --cover requires`, located for the report.
+pub struct RequireEntry<'a> {
+    pub goal: &'a spock_engine::requires::RequireGoal,
+    /// The require's condition, as written.
+    pub text: Option<String>,
+    pub location: Option<Location>,
+}
+
+/// [`coverage_report`], with each require's goal: the behavior to a state where it alone
+/// refuses an input, and that input as `probe` (RFD0016).
+pub fn requires_report(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    coverage: Option<&spock_engine::Coverage>,
+    requires: &[RequireEntry<'_>],
+    location: Option<Location>,
+) -> String {
+    let base = coverage_report(spec, program, report, coverage, location);
+    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
+    if let (Some(_), Some(cov)) = (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut())) {
+        let entries: Vec<serde_json::Value> = requires
+            .iter()
+            .map(|entry| {
+                let goal = entry.goal;
+                let mut value = serde_json::json!({
+                    "action": program.actions[goal.action.index()].name,
+                    "require": goal.index,
+                    "condition": entry.text,
+                    "at": entry.location,
+                    "form": match goal.form {
+                        spock_engine::requires::Form::UniqueCause => "unique_cause",
+                        spock_engine::requires::Form::ShortCircuit => "short_circuit",
+                    },
+                });
+                if let Some((trace, probe)) = &goal.witness {
+                    let steps: Vec<Step<'_>> =
+                        trace.iter().map(|state| Step { program, state }).collect();
+                    let args: Vec<JsonValue> = each(program, &probe.args).collect();
+                    value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
+                    value["probe"] = serde_json::json!({
+                        "action": program.actions[goal.action.index()].name,
+                        "args": serde_json::to_value(&args).expect("arguments are JSON"),
+                    });
+                } else {
+                    value["unreachable"] = serde_json::Value::Bool(true);
+                }
+                value
+            })
+            .collect();
+        cov.insert("requires".into(), serde_json::Value::Array(entries));
+    }
+    to_string(&json)
+}
+
 /// One line, or indented for a terminal.
 fn to_string(json: &impl Serialize) -> String {
     use std::io::IsTerminal as _;

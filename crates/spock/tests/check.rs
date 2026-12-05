@@ -426,3 +426,83 @@ fn cover_actions_gives_a_shortest_behavior_for_each_action() {
         assert_eq!(trace.last().expect("a step")["action"], action["action"]);
     }
 }
+
+#[test]
+fn cover_requires_gives_each_require_a_state_where_it_alone_refuses() {
+    let (code, report) =
+        json(&["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "requires"]);
+    assert_eq!(code, 0, "{report}");
+    let requires = report["coverage"]["requires"].as_array().expect("requires");
+    let goals: Vec<(&str, u64, usize)> = requires
+        .iter()
+        .map(|r| {
+            let steps = r["trace"].as_array().expect("a trace").len() - 1;
+            (r["action"].as_str().expect("a name"), r["require"].as_u64().expect("an index"), steps)
+        })
+        .collect();
+    assert_eq!(
+        goals,
+        [
+            ("State::phase1b", 1, 2),
+            ("State::phase2a", 1, 4),
+            ("State::phase2a", 2, 0),
+            ("State::phase2a", 3, 8),
+            ("State::phase2b", 1, 6),
+        ]
+    );
+    for r in requires {
+        assert_eq!(r["form"], "unique_cause");
+        assert_eq!(r["probe"]["action"], r["action"]);
+    }
+    // The goal for "a ballot's leader proposes once": a second proposal in ballot 0.
+    assert_eq!(requires[1]["probe"]["args"], json!([0, "v1"]));
+}
+
+#[test]
+fn cover_requires_pins_cases_and_keeps_existing_ones() {
+    let dir = tempfile::tempdir().expect("a temporary directory").keep().join("cases");
+    let out = dir.to_str().expect("a path");
+    let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "requires"];
+    let pin = |extra: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend_from_slice(&["--pin", out]);
+        all.extend_from_slice(extra);
+        spock(&all)
+    };
+    let first = pin(&[]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let case: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("phase1b.require1.json")).expect("a case"),
+    )
+    .expect("JSON");
+    // Inputs only: a 1a in ballot 0, a1's promise, then the same promise again.
+    assert_eq!(
+        case,
+        json!([
+            { "action": "State::phase1a", "args": [0] },
+            { "action": "State::phase1b", "args": ["a1"] },
+            { "action": "State::phase1b", "args": ["a1"] },
+        ])
+    );
+    assert_eq!(pin(&[]).code, 0, "an identical rerun keeps the cases");
+    std::fs::write(dir.join("phase1a.json"), "[]\n").expect("write");
+    let changed = pin(&[]);
+    assert_ne!(changed.code, 0);
+    assert!(changed.stderr.contains("phase1a.json"), "{}", changed.stderr);
+    assert_eq!(std::fs::read_to_string(dir.join("phase1a.json")).expect("kept"), "[]\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cover_requires_falls_back_to_short_circuit_goals_when_a_negated_require_is_undefined() {
+    // `stop_smoking`'s `choose` finds a smoker only once its require holds, so negating the
+    // require makes the action undefined; the goals keep only the requires before each one.
+    let (code, report) = json(&["check", "specs/cigarette_smokers.spock", "--cover", "requires"]);
+    assert_eq!(code, 0, "{report}");
+    let requires = report["coverage"]["requires"].as_array().expect("requires");
+    assert!(!requires.is_empty());
+    for r in requires {
+        assert_eq!(r["form"], "short_circuit");
+        assert!(r["probe"].is_object(), "{r}");
+    }
+}
