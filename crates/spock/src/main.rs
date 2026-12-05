@@ -299,8 +299,7 @@ fn check(args: CheckArgs) -> ExitCode {
             .flatten()
             .map(|goal| json::RequireEntry { goal, text: None, location: None })
             .collect();
-        let text =
-            json::requires_report(spec, &program, &report, Some(coverage), &entries, None);
+        let text = json::requires_report(spec, &program, &report, Some(coverage), &entries, None);
         if let Err(message) = pin_cases(dir, &text) {
             eprintln!("error: {message}");
             return ExitCode::from(SPEC_ERROR);
@@ -385,6 +384,7 @@ fn requires_text(
             "  (short-circuit goals: only the earlier requires hold, as a later one is undefined)"
         );
     }
+    let part = |p: Option<u32>| p.map(|p| format!(", part {p}")).unwrap_or_default();
     for goal in requires {
         let name = &program.actions[goal.action.index()].name;
         let cond = require_text(sources, goal.span).unwrap_or_default();
@@ -395,8 +395,9 @@ fn requires_text(
                     probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
                 let _ = writeln!(
                     text,
-                    "  {name} require {} ({cond}): {steps} step{}, then {name}({})",
+                    "  {name} require {}{} ({cond}): {steps} step{}, then {name}({})",
                     goal.index,
+                    part(goal.part),
                     if steps == 1 { "" } else { "s" },
                     args.join(", ")
                 );
@@ -404,8 +405,9 @@ fn requires_text(
             None => {
                 let _ = writeln!(
                     text,
-                    "  {name} require {} ({cond}): unreachable from next's calls",
-                    goal.index
+                    "  {name} require {}{} ({cond}): unreachable from next's calls",
+                    goal.index,
+                    part(goal.part)
                 );
             }
         }
@@ -444,7 +446,8 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
         }
         let mut steps = inputs(&entry["trace"]);
         steps.push(entry["probe"].clone());
-        let name = format!("{}.require{}.json", short(&entry["action"]), entry["require"]);
+        let part = entry["part"].as_u64().map(|p| format!(".part{p}")).unwrap_or_default();
+        let name = format!("{}.require{}{part}.json", short(&entry["action"]), entry["require"]);
         cases.push((name, steps));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;

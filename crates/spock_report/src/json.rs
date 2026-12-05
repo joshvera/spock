@@ -324,7 +324,9 @@ pub fn requires_report(
 ) -> String {
     let base = coverage_report(spec, program, report, coverage, location);
     let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
-    if let (Some(_), Some(cov)) = (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut())) {
+    if let (Some(_), Some(cov)) =
+        (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut()))
+    {
         let entries: Vec<serde_json::Value> = requires
             .iter()
             .map(|entry| {
@@ -332,6 +334,7 @@ pub fn requires_report(
                 let mut value = serde_json::json!({
                     "action": program.actions[goal.action.index()].name,
                     "require": goal.index,
+                    "part": goal.part,
                     "condition": entry.text,
                     "at": entry.location,
                     "form": match goal.form {

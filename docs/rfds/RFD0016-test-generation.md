@@ -141,7 +141,9 @@ For a branch with requires `c1 .. cn`, and each `ci`:
   shows nothing. A goal where only the earlier requires hold (short-circuit coverage) is
   weaker: it can't catch an implementation that drops `ci` when a later require also
   blocks.
-- for a disjunction `a || b` inside a require, the goals add `a && !b` and `!a && b`: states
+- a require that is a conjunction is one condition per conjunct: `require a && b;` gets
+  the goals of `require a; require b;`, reported as parts 1 and 2 of the require (built).
+- for a disjunction `a || b` inside a require (not built yet), the goals add `a && !b` and `!a && b`: states
   where one side alone enables the action. With the require's own goal, where both are
   false, each side is shown to decide it. The probe there is the input itself, which the
   implementation must take.

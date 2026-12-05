@@ -459,6 +459,46 @@ fn cover_requires_gives_each_require_a_state_where_it_alone_refuses() {
 }
 
 #[test]
+fn cover_requires_gives_each_conjunct_of_a_require_its_own_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("gate.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { open: Bool, n: 0..=2 }
+        impl State {
+            action init() -> State { State { open: false, n: 0 } }
+            action toggle(self) -> State { State { ..self, open: !self.open } }
+            action add(self) -> State {
+                require self.open && self.n < 2;
+                State { ..self, n: self.n + 1 }
+            }
+            action next(self) -> State { any { self.toggle(), self.add() } }
+        }
+        model gate { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "requires"]);
+    assert_eq!(code, 0, "{report}");
+    let goals: Vec<(u64, Value, &str, usize)> = report["coverage"]["requires"]
+        .as_array()
+        .expect("requires")
+        .iter()
+        .map(|r| {
+            (
+                r["require"].as_u64().expect("an index"),
+                r["part"].clone(),
+                r["condition"].as_str().expect("a condition"),
+                r["trace"].as_array().expect("a trace").len() - 1,
+            )
+        })
+        .collect();
+    // Closed with room to add, at the start; then open and full, after toggle, add, add.
+    assert_eq!(goals, [(1, json!(1), "self.open", 0), (1, json!(2), "self.n < 2", 3)]);
+}
+
+#[test]
 fn cover_requires_pins_cases_and_keeps_existing_ones() {
     let dir = tempfile::tempdir().expect("a temporary directory").keep().join("cases");
     let out = dir.to_str().expect("a path");

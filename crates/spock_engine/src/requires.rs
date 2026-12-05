@@ -11,12 +11,13 @@
 //! transformed program finds the first step of each goal action, whose arguments are the
 //! input the require refuses.
 //!
+//! A require that is a conjunction, `require a && b;`, is one condition per conjunct, as if
+//! written `require a; require b;`: each conjunct gets its own goal, the others holding.
+//!
 //! A require inside `any` is negated for every choice: `a#k` is enabled when some choice has
 //! that require false and the rest true, and `a` is then disabled for every choice.
 
-use spock_ir::{
-    Action, ActionId, BinOp, Expr, ExprKind, Program, Span, Step, Type, UnOp,
-};
+use spock_ir::{Action, ActionId, BinOp, Expr, ExprKind, Program, Span, Step, Type, UnOp};
 
 use crate::report::{Coverage, Options, Report, State};
 
@@ -27,7 +28,9 @@ pub struct RequireGoal {
     pub action: ActionId,
     /// The require's place among the action's, from 1, in the order they're written.
     pub index: u32,
-    /// The require's condition.
+    /// The conjunct's place in the require, from 1, when the require is a conjunction.
+    pub part: Option<u32>,
+    /// The condition: the require's, or the conjunct's.
     pub span: Span,
     /// The behavior to the state, and the action and arguments the require refuses there.
     /// `None` when no reachable state and arguments of `next` have it: a require the call
@@ -88,10 +91,18 @@ pub fn cover_requires(
                 // The goal's step is a stutter named by the goal action: the probe is the
                 // action itself, with the same arguments, from the state before it.
                 let last = trace.pop().expect("a witness has its step");
-                let probe = State { action: Some(goal.action), args: last.args, fields: last.fields };
+                let probe =
+                    State { action: Some(goal.action), args: last.args, fields: last.fields };
                 (trace, probe)
             });
-            RequireGoal { action: goal.action, index: goal.index, span: goal.span, witness, form }
+            RequireGoal {
+                action: goal.action,
+                index: goal.index,
+                part: goal.part,
+                span: goal.span,
+                witness,
+                form,
+            }
         })
         .collect();
     (report, Some((actions, requires)))
@@ -100,6 +111,7 @@ pub fn cover_requires(
 struct Goal {
     action: ActionId,
     index: u32,
+    part: Option<u32>,
     span: Span,
     /// The goal action, `a@k`.
     goal: ActionId,
@@ -121,11 +133,21 @@ fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
     let mut goals = Vec::new();
     for &action in &bound {
         let original = &program.actions[action.index()];
+        let mut counts = Vec::new();
+        conjunctions(&original.body, &mut counts);
+        let places: Vec<(u32, Option<u32>)> = counts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &n)| (1..=n).map(move |j| (i as u32 + 1, (n > 1).then_some(j))))
+            .collect();
+        let split = split(&original.body);
         let mut spans = Vec::new();
-        requires(&original.body, &mut spans);
+        requires(&split, &mut spans);
+        debug_assert_eq!(spans.len(), places.len());
         for (k, span) in spans.into_iter().enumerate() {
+            let (index, part) = places[k];
             let negated = ActionId(out.actions.len() as u32);
-            let mut body = original.body.clone();
+            let mut body = split.clone();
             negate(&mut body, k, &mut 0, bool_ty, form);
             out.actions.push(Action {
                 name: format!("{}#{}", original.name, k + 1),
@@ -145,11 +167,8 @@ fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
                     span: l.span,
                 })
                 .collect();
-            let enabled = |a: ActionId| Expr {
-                kind: ExprKind::Enabled(a, args.clone()),
-                ty: bool_ty,
-                span,
-            };
+            let enabled =
+                |a: ActionId| Expr { kind: ExprKind::Enabled(a, args.clone()), ty: bool_ty, span };
             let cond = Expr {
                 kind: ExprKind::Binary(
                     BinOp::And,
@@ -175,7 +194,7 @@ fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
                 },
                 span: original.span,
             });
-            goals.push(Goal { action, index: k as u32 + 1, span, goal, state_ty: params[0].ty });
+            goals.push(Goal { action, index, part, span, goal, state_ty: params[0].ty });
         }
     }
     let mut body = out.actions[next.index()].body.clone();
@@ -201,6 +220,49 @@ fn requires(step: &Step, out: &mut Vec<Span>) {
         out.push(cond.span);
     }
     each_child(step, &mut |s| requires(s, out));
+}
+
+/// The conjuncts of `e`: `a && b && c` is `a`, `b` and `c`, in order.
+fn conjuncts(e: &Expr) -> Vec<Expr> {
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            let mut out = conjuncts(a);
+            out.extend(conjuncts(b));
+            out
+        }
+        _ => vec![e.clone()],
+    }
+}
+
+/// How many conjuncts each require of `step` has, in `requires`' order.
+fn conjunctions(step: &Step, out: &mut Vec<u32>) {
+    if let Step::If { cond, otherwise, .. } = step
+        && matches!(**otherwise, Step::Stop)
+    {
+        out.push(conjuncts(cond).len() as u32);
+    }
+    each_child(step, &mut |s| conjunctions(s, out));
+}
+
+/// `step` with each require of a conjunction written as one require per conjunct, nested in
+/// order, which takes the same steps: `require a && b;` is `require a; require b;`.
+fn split(step: &Step) -> Step {
+    let mut out = step.clone();
+    each_child_mut(&mut out, &mut |s| *s = split(s));
+    if let Step::If { cond, then, otherwise } = &out
+        && matches!(**otherwise, Step::Stop)
+    {
+        let parts = conjuncts(cond);
+        if parts.len() > 1 {
+            let mut inner = (**then).clone();
+            for part in parts.into_iter().rev() {
+                inner =
+                    Step::If { cond: part, then: Box::new(inner), otherwise: Box::new(Step::Stop) };
+            }
+            return inner;
+        }
+    }
+    out
 }
 
 /// Negates the `k`th require of `step`, counting from `seen`, in `requires`' order. In the
