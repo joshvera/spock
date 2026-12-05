@@ -169,3 +169,25 @@ fn assumptions_only_model_has_no_trace_schema() {
             .contains("a trace needs a model with `init` and `next`")
     );
 }
+
+#[test]
+fn generates_a_rust_driver_with_a_method_per_step_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("demo.spock");
+    std::fs::write(&spec, SPEC).unwrap();
+    let rust = success(run(&["types"], &spec, &["--lang", "rust"]));
+    // A typed method per step action, none for an action `next` never takes.
+    assert!(rust.contains("pub trait Driver: Sized {"), "{rust}");
+    assert!(
+        rust.contains(
+            "fn record(&mut self, who: Who, data: BitVec, verdict: SpockOption<Who>) -> Result<(), Self::Error>;"
+        ),
+        "{rust}"
+    );
+    assert!(!rust.contains("fn unused("), "{rust}");
+    assert!(rust.contains("fn observe(&self) -> Observation;"), "{rust}");
+    // Wire shapes the trace reader takes: maps as pairs, a recursive variant boxed.
+    assert!(rust.contains("pub ledger: Option<Map<Who, (BitVec, bool)>>,"), "{rust}");
+    assert!(rust.contains("rest: Box<Chain>"), "{rust}");
+    assert!(rust.contains("\"State::record\" | \"record\" => Ok(Action::Record {"), "{rust}");
+}

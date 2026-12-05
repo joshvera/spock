@@ -17,6 +17,16 @@ pub struct TypesArgs {
     /// The model to describe, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
+    /// The language to emit: TypeScript trace types, or Rust types with a `Driver` trait for
+    /// driving an implementation from the model's behaviors (RFD0008, slice 4).
+    #[arg(long, value_enum, default_value = "ts")]
+    lang: Lang,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum Lang {
+    Ts,
+    Rust,
 }
 
 pub fn run(args: TypesArgs) -> ExitCode {
@@ -27,7 +37,11 @@ pub fn run(args: TypesArgs) -> ExitCode {
             return ExitCode::from(SPEC_ERROR);
         }
     };
-    match generate(&program) {
+    let generated = match args.lang {
+        Lang::Ts => generate(&program),
+        Lang::Rust => crate::types_rust::generate(&program),
+    };
+    match generated {
         Ok(source) => {
             print!("{source}");
             ExitCode::SUCCESS

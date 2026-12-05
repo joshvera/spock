@@ -27,6 +27,7 @@ mod prove;
 mod test_cmd;
 mod trace;
 mod types_cmd;
+mod types_rust;
 
 use std::{path::PathBuf, process::ExitCode};
 
