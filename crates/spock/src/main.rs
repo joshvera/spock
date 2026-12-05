@@ -99,6 +99,13 @@ enum Command {
     Skill,
 }
 
+/// What `spock check --cover` covers.
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum Cover {
+    /// Every action of `next`.
+    Actions,
+}
+
 #[derive(clap::Args)]
 struct CheckArgs {
     /// The `.spock` file.
@@ -128,6 +135,12 @@ struct CheckArgs {
     /// falling back to the CPU engine otherwise.
     #[arg(long, conflicts_with = "symbolic")]
     gpu: bool,
+    /// After a check that passes, find a shortest behavior ending in a step of each action of
+    /// `next`, and list the actions no reachable state takes: inputs for implementation tests
+    /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Models with a symmetry or
+    /// constraints aren't supported yet.
+    #[arg(long, value_enum, value_name = "WHAT", conflicts_with_all = ["symbolic", "gpu"])]
+    cover: Option<Cover>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
     #[arg(long)]
     symbolic: bool,
@@ -250,8 +263,13 @@ fn check(args: CheckArgs) -> ExitCode {
         };
         return prove::run_symbolic(spec, &source, &program, options, args.json);
     }
-    let cache = cache.as_deref().and_then(Cache::open);
-    let report = run_check(&program, &options, cache.as_ref(), args.gpu);
+    let (report, coverage) = match args.cover {
+        Some(Cover::Actions) => spock_engine::cover_actions(&program, &options),
+        None => {
+            let cache = cache.as_deref().and_then(Cache::open);
+            (run_check(&program, &options, cache.as_ref(), args.gpu), None)
+        }
+    };
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
@@ -260,11 +278,38 @@ fn check(args: CheckArgs) -> ExitCode {
             Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
             _ => None,
         };
-        println!("{}", json::report(spec, &program, &report, location));
+        let text = match args.cover {
+            Some(_) => json::coverage_report(spec, &program, &report, coverage.as_ref(), location),
+            None => json::report(spec, &program, &report, location),
+        };
+        println!("{text}");
     } else {
         print!("{}", spock_report::check(&sources, &report));
+        if let Some(coverage) = &coverage {
+            print!("{}", coverage_text(&program, coverage));
+        }
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// `--cover actions` for a terminal: each action with the length of its shortest behavior,
+/// then the actions no reachable state takes. `--json` has the behaviors.
+fn coverage_text(program: &Program, coverage: &spock_engine::Coverage) -> String {
+    use std::fmt::Write as _;
+    let name = |id: spock_ir::ActionId| program.actions[id.index()].name.as_str();
+    let mut text = String::new();
+    let covered = coverage.witnesses.len();
+    let total = covered + coverage.unreachable.len();
+    let _ = writeln!(text, "coverage: {covered} of {total} actions have a step");
+    for (id, trace) in &coverage.witnesses {
+        let steps = trace.len().saturating_sub(1);
+        let _ =
+            writeln!(text, "  {}: {steps} step{}", name(*id), if steps == 1 { "" } else { "s" });
+    }
+    for id in &coverage.unreachable {
+        let _ = writeln!(text, "  {}: unreachable", name(*id));
+    }
+    text
 }
 
 fn gpu_label() -> &'static str {

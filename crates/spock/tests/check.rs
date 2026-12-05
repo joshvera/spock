@@ -404,3 +404,25 @@ fn check_gpu_matches_cpu_and_falls_back_when_ineligible() {
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(run.stderr.contains("falling back to CPU engine"), "stderr:\n{}", run.stderr);
 }
+
+#[test]
+fn cover_actions_gives_a_shortest_behavior_for_each_action() {
+    let (code, report) =
+        json(&["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "actions"]);
+    assert_eq!(code, 0, "{report}");
+    let coverage = &report["coverage"];
+    let actions: Vec<&str> = coverage["actions"]
+        .as_array()
+        .expect("actions")
+        .iter()
+        .map(|a| a["action"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(actions, ["State::phase1a", "State::phase1b", "State::phase2a", "State::phase2b"]);
+    assert_eq!(coverage["unreachable"], json!([]));
+    // Each behavior is in the trace's format: it starts at init and ends in its action.
+    for action in coverage["actions"].as_array().expect("actions") {
+        let trace = action["trace"].as_array().expect("a trace");
+        assert_eq!(trace[0]["action"], Value::Null);
+        assert_eq!(trace.last().expect("a step")["action"], action["action"]);
+    }
+}

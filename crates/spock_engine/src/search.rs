@@ -37,8 +37,8 @@ use crate::{
     hash, live, past,
     properties::{self, Live, Lowered},
     report::{
-        ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode, decode_fields,
-        decode_overflowing, decode_state,
+        Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode,
+        decode_fields, decode_overflowing, decode_state,
     },
     rt::{Error, Heap},
     seen::{Inserted, SeenSet, StateId},
@@ -386,6 +386,25 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
+    checked(program, options, backend, false).0
+}
+
+/// [`check`], then the coverage of `next`'s actions when nothing was violated
+/// ([`crate::cover_actions`]).
+pub(crate) fn cover_actions(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+) -> (Report, Option<Coverage>) {
+    checked(program, options, backend, true)
+}
+
+fn checked(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    cover: bool,
+) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
     let joined = threads::on_big_stack(|| {
@@ -396,7 +415,7 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
         {
             Ok(lowered) => lowered,
             Err(err) => {
-                return Report {
+                let report = Report {
                     distinct: 0,
                     generated: 0,
                     depth: 0,
@@ -404,9 +423,10 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
                     outcome: temporal_error(err),
                     unchecked: program.model.properties.iter().map(|p| p.name.clone()).collect(),
                 };
+                return (report, None);
             }
         };
-        let (mut report, reached_graph_checks) = run(&lowered, options, backend);
+        let (mut report, reached_graph_checks, coverage) = run(&lowered, options, backend, cover);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
         } else if lowered.past.plan.is_some() {
@@ -416,15 +436,18 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
                 .filter(|name| report.unchecked.contains(name))
                 .collect();
         }
-        report
+        (report, coverage)
     });
-    joined.unwrap_or_else(|panic| Report {
-        distinct: 0,
-        generated: 0,
-        depth: 0,
-        elapsed: started.elapsed(),
-        outcome: failed(&*panic),
-        unchecked: Vec::new(),
+    joined.unwrap_or_else(|panic| {
+        let report = Report {
+            distinct: 0,
+            generated: 0,
+            depth: 0,
+            elapsed: started.elapsed(),
+            outcome: failed(&*panic),
+            unchecked: Vec::new(),
+        };
+        (report, None)
     })
 }
 
@@ -606,8 +629,14 @@ fn temporal_error(err: Error) -> Outcome {
     Outcome::Error { message: err.message, span: err.span, trace: Vec::new() }
 }
 
-/// The report, and whether the post-search properties were reached.
-fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, bool) {
+/// The report, whether the post-search properties were reached, and, if `cover` and nothing
+/// was violated, the coverage of `next`'s actions.
+fn run(
+    lowered: &Lowered<'_>,
+    options: &Options,
+    backend: Backend,
+    cover: bool,
+) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past) =
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
     let started = Instant::now();
@@ -625,7 +654,7 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
     if past.plan.is_some()
         && let Err(err) = past::product::check_model(&program.model)
     {
-        return (report(0, 0, 0, temporal_error(err)), false);
+        return (report(0, 0, 0, temporal_error(err)), false, None);
     }
     let probability = &lowered.probability;
     let mut fns = live.fns.clone();
@@ -636,11 +665,11 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
         Err(err) => {
             let outcome =
                 Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
-            return (report(0, 0, 0, outcome), false);
+            return (report(0, 0, 0, outcome), false, None);
         }
     };
     if let Some(outcome) = assumptions(&compiled, &mut heap) {
-        return (report(0, 0, 0, outcome), false);
+        return (report(0, 0, 0, outcome), false, None);
     }
     // The symmetry checks that no renaming changes a constant, which TLC doesn't. It comes
     // after the assumptions, so a model whose constants break both is reported as TLC
@@ -652,7 +681,7 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
             Err(err) => {
                 let outcome =
                     Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
-                return (report(0, 0, 0, outcome), false);
+                return (report(0, 0, 0, outcome), false, None);
             }
         };
     if compiled.symmetry.is_some() && !live.properties.is_empty() {
@@ -663,7 +692,7 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
             span: Some(program.model.span),
             trace: Vec::new(),
         };
-        return (report(0, 0, 0, outcome), false);
+        return (report(0, 0, 0, outcome), false, None);
     }
     if !branch.formulas.is_empty() {
         let why = if !program.model.symmetry.is_empty() {
@@ -681,7 +710,7 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
             let err =
                 Error::new(format!("the engine doesn't check branching properties with {why}"))
                     .at(program.model.span);
-            return (report(0, 0, 0, temporal_error(err)), false);
+            return (report(0, 0, 0, temporal_error(err)), false, None);
         }
     }
     let vars = compiled.vars;
@@ -726,11 +755,22 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
         };
         // The workers wait at the start of a task whenever this thread runs, so if it panics
         // they are released, and the check reports the bug.
+        let mut coverage = None;
         let levels = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let (outcome, depth) = match search.initial() {
+            let (mut outcome, depth) = match search.initial() {
                 Some(stopped) => stopped,
                 None => search.levels(),
             };
+            // Every level is still kept, so the coverage walks them again before the graph
+            // checks; it is kept only if they pass too.
+            if cover && outcome == Outcome::Ok {
+                match search.cover() {
+                    Ok(found) => coverage = Some(found),
+                    Err(message) => {
+                        outcome = Outcome::Error { message, span: None, trace: Vec::new() }
+                    }
+                }
+            }
             // No graph check gets a partial graph (e.g. a state-limit stop).
             if outcome == Outcome::Ok {
                 if !probability.is_empty() {
@@ -748,11 +788,14 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
         shared.start.wait();
         match levels {
             Ok((outcome, depth, live, unchecked)) => {
+                let coverage = coverage.filter(|_| outcome == Outcome::Ok);
                 let mut report = report(search.distinct, search.generated, depth, outcome);
                 report.unchecked = unchecked;
-                (report, live)
+                (report, live, coverage)
             }
-            Err(panic) => (report(search.distinct, search.generated, 0, failed(&*panic)), false),
+            Err(panic) => {
+                (report(search.distinct, search.generated, 0, failed(&*panic)), false, None)
+            }
         }
     })
 }
@@ -1269,6 +1312,91 @@ impl Search<'_, '_> {
                 self.started.elapsed()
             );
         }
+    }
+
+    /// For each action a step of `next` can be named by, the step of least position that takes
+    /// it, and a shortest behavior through it; and the actions no reachable state takes. It
+    /// runs `next` again on each level's states in TLC's order, stopping once every action has
+    /// a step, so a model whose actions are all reachable early costs little.
+    fn cover(&mut self) -> Result<Coverage, String> {
+        let shared = self.shared;
+        let (program, compiled) = (shared.program, shared.compiled);
+        if compiled.symmetry.is_some() {
+            return Err("--cover actions doesn't support a model with a symmetry yet".into());
+        }
+        if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
+            return Err("--cover actions doesn't support state or step constraints yet".into());
+        }
+        // The actions a step can be named by: those whose emits yield the state, except init.
+        let state = spock_ir::Type::Def(program.state);
+        let mut wanted: Vec<u32> = compiled
+            .code
+            .sites
+            .iter()
+            .map(|site| site.action)
+            .filter(|&a| a != program.model.init.0)
+            .filter(|&a| {
+                let action = &program.actions[a as usize];
+                action
+                    .locals
+                    .first()
+                    .is_some_and(|l| l.name == "self" && *program.ty(l.ty) == state)
+            })
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        // For each action, its first step: the parent's level, the parent, the successor's
+        // index among the parent's, and the successor's slots.
+        let mut first: std::collections::BTreeMap<u32, (usize, StateId, u64, Vec<Word>)> =
+            Default::default();
+        let levels = self.frontiers.len();
+        'levels: for level in 0..levels {
+            let frontier = self.frontiers[level].clone();
+            for &parent in frontier.iter() {
+                // SAFETY: every id here came from this set.
+                let cur = as_words(unsafe { shared.seen.get(parent) })[..compiled.vars].to_vec();
+                let mut hits: Vec<(u32, u64, Vec<Word>)> = Vec::new();
+                let mut i = 0u64;
+                let ran =
+                    self.walk.run(&mut self.heap, &compiled.next, &cur, &mut |_, succ, emitted| {
+                        let action = compiled.code.sites[emitted.site as usize].action;
+                        if !first.contains_key(&action) && !hits.iter().any(|h| h.0 == action) {
+                            hits.push((action, i, succ.to_vec()));
+                        }
+                        i += 1;
+                        Ok(true)
+                    });
+                if let Err(err) = ran {
+                    return Err(format!("running next again for coverage: {}", err.message));
+                }
+                for (action, k, succ) in hits {
+                    first.insert(action, (level, parent, k, succ));
+                }
+                if wanted.iter().all(|a| first.contains_key(a)) {
+                    break 'levels;
+                }
+            }
+        }
+        let mut coverage = Coverage::default();
+        for &action in &wanted {
+            match first.remove(&action) {
+                Some((level, parent, k, succ)) => {
+                    let mut trace = self.trace(level, parent);
+                    let fields = self.fields(&succ[..compiled.vars]);
+                    trace.push(self.step_of(parent, k, fields));
+                    coverage.witnesses.push((ActionId(action), trace));
+                }
+                None => coverage.unreachable.push(ActionId(action)),
+            }
+        }
+        // A step named by an action not counted above (none, if the sites are all there is).
+        for (action, (level, parent, k, succ)) in first {
+            let mut trace = self.trace(level, parent);
+            let fields = self.fields(&succ[..compiled.vars]);
+            trace.push(self.step_of(parent, k, fields));
+            coverage.witnesses.push((ActionId(action), trace));
+        }
+        Ok(coverage)
     }
 
     fn values(&self, id: StateId) -> State {

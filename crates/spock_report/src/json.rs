@@ -272,6 +272,38 @@ pub fn report(
     to_string(&json)
 }
 
+/// The report of `spock check --cover actions --json`: [`report`]'s, with a `coverage` object
+/// when the check passed: for each action of `next`, a shortest behavior whose last step takes
+/// it, in the trace's format, and the actions no reachable state takes (RFD0008, slice 4).
+pub fn coverage_report(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    coverage: Option<&spock_engine::Coverage>,
+    location: Option<Location>,
+) -> String {
+    let base = self::report(spec, program, report, location);
+    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
+    if let (Some(coverage), Some(map)) = (coverage, json.as_object_mut()) {
+        let name = |id: spock_ir::ActionId| program.actions[id.index()].name.clone();
+        let actions: Vec<serde_json::Value> = coverage
+            .witnesses
+            .iter()
+            .map(|(id, trace)| {
+                let steps: Vec<Step<'_>> =
+                    trace.iter().map(|state| Step { program, state }).collect();
+                serde_json::json!({ "action": name(*id), "trace": steps })
+            })
+            .collect();
+        let unreachable: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
+        map.insert(
+            "coverage".into(),
+            serde_json::json!({ "actions": actions, "unreachable": unreachable }),
+        );
+    }
+    to_string(&json)
+}
+
 /// One line, or indented for a terminal.
 fn to_string(json: &impl Serialize) -> String {
     use std::io::IsTerminal as _;
