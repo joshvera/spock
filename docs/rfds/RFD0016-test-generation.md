@@ -253,8 +253,11 @@ the testbed does; an in-process driver is future work.
 - **Exploring the state space.** Three independent knobs: a criterion (`actions`,
   `requires`, `transitions`, a user's trap), a strategy (`shortest`, a seeded random
   prefix then a shortest suffix as Spec Explorer does [SE], or novelty search that keeps
-  prefixes reaching new states), and a budget. Edge coverage of the state graph and
-  coverage-guided spec-level exploration are the published points of comparison.
+  schedules reaching new model states), and a budget. Published points of comparison:
+  Mocket covers every edge of TLC's state graph with depth-first paths and checks the
+  implementation's variables after each action [MO]; ModelFuzz fuzzes the implementation
+  and keeps schedules that reach new states of a TLA+ model [MF]; SandTable explores the
+  spec breadth-first and replays random spec traces against the implementation [ST].
 - **In process.** A `spock_drive` crate running the loop on a `trace::Session`, a Rust
   library rather than a transport (RFD0013).
 
@@ -283,6 +286,12 @@ the testbed does; an in-process driver is future work.
 - [BKK] I. Bourdonov, A. Kossatchev, V. Kuliamin. Formal Conformance Testing of Systems
   with Refused Inputs and Forbidden Actions. MBT 2006.
 - [J] Jepsen, operation types `:ok`, `:fail`, `:info`.
+- [MO] D. Wang et al. Model Checking Guided Testing for Distributed Systems (Mocket).
+  EuroSys 2023.
+- [MF] E. B. Gulcan, B. K. Ozkan, R. Majumdar, S. Nagendra. Model-guided Fuzzing of
+  Distributed Systems. arXiv:2410.02307.
+- [ST] SandTable: Scalable Distributed System Model Checking with Specification-Level State
+  Exploration. EuroSys 2024.
 - [AB] P. Ammann, P. Black, W. Majurski. Using Model Checking to Generate Tests from
   Specifications. ICFEM 1998.
 - [HGW] M. Heimdahl, D. George, R. Weber. Specification Test Coverage Adequacy Criteria =
