@@ -1479,8 +1479,10 @@ impl Search<'_, '_> {
         }
         let init = inits[rng.below(inits.len())];
         let mut trace = vec![self.values(init)];
-        // SAFETY: every id here came from this set.
-        let mut cur = as_words(unsafe { shared.seen.get(init) })[..vars].to_vec();
+        // SAFETY: every id here came from this set. A packed set unpacks it (`state`, not
+        // `get`).
+        let got = unsafe { shared.seen.state(init) };
+        let mut cur = as_words(&got)[..vars].to_vec();
         for _ in 0..walk.steps {
             let mut succs: Vec<Vec<Word>> = Vec::new();
             self.walk
