@@ -505,6 +505,13 @@ struct Compiler<'p, 'h, 's> {
     /// Whether a closed comprehension is being worked out now (`closed_value`), which
     /// compiles it as any other.
     folding: bool,
+    /// Whether the action body being compiled is an `enabled` that `Builtin::Defined` wraps
+    /// directly: each branch of an `any` and each iteration of a choice is its own `Try`
+    /// region, so a branch that is undefined only yields nothing.
+    lenient: bool,
+    /// The goal action of the `Builtin::Defined` being compiled, if any: the owner of the
+    /// `Try` regions in it.
+    owner: Option<ActionId>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -549,6 +556,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             log_naming: false,
             bound_calls: HashMap::new(),
             splits: false,
+            lenient: false,
+            owner: None,
         }
     }
 
@@ -930,7 +939,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.each(domain, scope, |c, scope, elem| {
                     c.loops.push(it);
                     scope.set_at(*local, Bind::Reg(elem), c.loops.len() as u32);
-                    c.step(then, scope, y)?;
+                    c.region(|c| c.step(then, scope, y))?;
                     c.loops.pop();
                     Ok(())
                 })
@@ -949,7 +958,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             Step::Any(branches) => {
                 for b in branches {
-                    self.step(b, scope, y)?;
+                    self.region(|c| c.step(b, scope, y))?;
                 }
                 Ok(())
             }
@@ -2055,22 +2064,64 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     /// Whether `action(args)` has a successor: the action's code, stopping at its first yield.
     /// `Builtin::Defined`: `e`, or false if evaluating it is undefined. `e` runs in a `Try`
-    /// region whose handler sets the result to false.
+    /// region whose handler sets the result to false. An `enabled` it wraps directly is
+    /// lenient: a branch of the action that is undefined yields nothing, and the others are
+    /// still tried, so the answer doesn't depend on the order of the branches.
     fn defined(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
         let dst = self.reg();
+        let owner = self.owner.or_else(|| self.actions.last().map(|f| f.action));
+        let outer = std::mem::replace(&mut self.owner, owner);
         let (handler, end) = (self.label(), self.label());
-        self.emit(Inst::Try { handler });
-        let v = self.expr(e, scope)?;
+        let site = self.try_site();
+        self.emit(Inst::Try { handler, site });
+        let v = match &e.kind {
+            ExprKind::Enabled(action, args) => self.enabled_as(*action, args, scope, true)?,
+            _ => self.expr(e, scope)?,
+        };
         self.emit(Inst::EndTry);
         self.emit(Inst::Move { dst, src: v });
         self.emit(Inst::Jump { to: end });
         self.place(handler);
         self.emit(Inst::Const { dst, w: Word::FALSE });
         self.place(end);
+        self.owner = outer;
         Ok(dst)
     }
 
+    /// A new `Try` region's site, owned by the goal being compiled.
+    fn try_site(&mut self) -> u32 {
+        self.code.tries.push(crate::code::TrySite { owner: self.owner });
+        self.code.caught.push(std::sync::atomic::AtomicBool::new(false));
+        self.code.tries.len() as u32 - 1
+    }
+
+    /// `then`, compiled in a `Try` region of its own when the action is lenient: an
+    /// undefined error in it ends only it, and the code after it goes on.
+    fn region(&mut self, then: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        if !self.lenient {
+            return then(self);
+        }
+        let handler = self.label();
+        let site = self.try_site();
+        self.emit(Inst::Try { handler, site });
+        then(self)?;
+        self.emit(Inst::EndTry);
+        self.place(handler);
+        Ok(())
+    }
+
     fn enabled(&mut self, action: ActionId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
+        self.enabled_as(action, args, scope, false)
+    }
+
+    /// `enabled(action(args))`, lenient or not ([`Compiler::defined`]).
+    fn enabled_as(
+        &mut self,
+        action: ActionId,
+        args: &[Expr],
+        scope: &mut Scope,
+        lenient: bool,
+    ) -> R<Reg> {
         let p = self.p;
         let a = &p.actions[action.index()];
         if self.actions.iter().any(|f| f.action == action) {
@@ -2087,7 +2138,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::StackMark { dst: mark });
         self.actions.push(Frame { action, args: Vec::new(), names: false });
         let body = self.body(action);
-        self.step(&body, &mut inner, Yield::Flag { reg, mark, done })?;
+        let outer = std::mem::replace(&mut self.lenient, lenient);
+        let stepped = self.step(&body, &mut inner, Yield::Flag { reg, mark, done });
+        self.lenient = outer;
+        stepped?;
         self.actions.pop();
         self.place(done);
         Ok(reg)
