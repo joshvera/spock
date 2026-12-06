@@ -233,7 +233,7 @@ fn pair(a: &(Vec<Option<bool>>, bool), b: &(Vec<Option<bool>>, bool), c: usize) 
         })
 }
 
-struct Planned {
+pub(crate) struct Planned {
     action: ActionId,
     index: u32,
     part: Option<u32>,
@@ -249,6 +249,18 @@ struct Planned {
     searched: Vec<(Vec<Option<bool>>, bool, ActionId)>,
     /// Whether every row was searched for, so MUMCUT's rows can be picked from them.
     exhaustive: bool,
+}
+
+impl Planned {
+    /// The require's condition.
+    pub(crate) fn span(&self) -> Span {
+        self.span
+    }
+
+    /// The action the require is in.
+    pub(crate) fn action(&self) -> ActionId {
+        self.action
+    }
 }
 
 /// `--cover actions`, and the rows of each require with `||`, and of each quantifier body of
@@ -267,7 +279,7 @@ pub fn cover_conditions(
     model.fairness.clear();
     let mut found = None;
     for form in [Form::UniqueCause, Form::Masking] {
-        let (augmented, planned) = augment(&quiet, form);
+        let (augmented, planned) = augment(&quiet, form, quiet.actions.len());
         // No require has a condition to cover: nothing for a second search to find.
         if planned.is_empty() {
             return (report, Some((actions, Vec::new())));
@@ -298,7 +310,7 @@ type Valued = (Vec<Option<bool>>, bool);
 /// Picks a decision's rows from those reached: the planned N+1, then for each condition left
 /// without a pair, the reachable pair that adds the fewest rows, then rows for MUMCUT's
 /// points that those leave out.
-fn decide(
+pub(crate) fn decide(
     p: Planned,
     form: Form,
     reached: &HashMap<ActionId, Vec<State>>,
@@ -708,13 +720,15 @@ fn label(
 
 /// The program with a row action and a goal action for every row searched, and `next`
 /// binding the goals.
-fn augment(program: &Program, form: Form) -> (Program, Vec<Planned>) {
+pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, Vec<Planned>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| *a != program.model.init && !program.model.hidden.contains(a));
+    bound.retain(|a| {
+        *a != program.model.init && !program.model.hidden.contains(a) && a.index() < base
+    });
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 

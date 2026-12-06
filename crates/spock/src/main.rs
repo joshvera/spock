@@ -117,6 +117,12 @@ enum Cover {
     /// off by one, max for min, a condition or update left out): a state where the action
     /// takes an input and the wrong version would write something else (RFD0016).
     Writes,
+    /// Every action of `next`, and each value of each `let` it binds (a `Bool`, an atom or
+    /// payload-free variant type, a range, an `Int` bounded by ranges and constants): a state
+    /// where the action is enabled with the `let` at that value (RFD0016).
+    Values,
+    /// All of the above, in one search.
+    All,
 }
 
 #[derive(clap::Args)]
@@ -152,14 +158,22 @@ struct CheckArgs {
     /// `next`, and list the actions no reachable state takes: inputs for implementation tests
     /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Under a symmetry each
     /// witness is a real behavior; under constraints, what isn't reached is unreachable within
-    /// them, not unreachable.
-    #[arg(long, value_enum, value_name = "WHAT", conflicts_with_all = ["symbolic", "gpu"])]
-    cover: Option<Cover>,
+    /// them, not unreachable. A comma-separated list (`--cover guards,writes,values`) finds
+    /// every family's goals in one search; `all` is every family.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "WHAT",
+        value_delimiter = ',',
+        conflicts_with_all = ["symbolic", "gpu"]
+    )]
+    cover: Vec<Cover>,
     /// With `--cover`, write each behavior's inputs to DIR as a case for implementation
     /// tests, in spock-pin's format (`[{action, args}]`): `ACTION.json` for each action, and
     /// `ACTION.guardK.json` (`ACTION.guardK.partP.json`) for the Kth require, ending in the
-    /// input it disables (`.short.json` for a short-circuit goal). An existing case is never
-    /// replaced. A run the budget stopped pins what it reached; a larger budget adds the rest.
+    /// input it disables (`.short.json` for a short-circuit goal), `ACTION.writeK.json` for
+    /// a write goal and `ACTION.value.NAME.V.json` for a value goal, each ending in the input
+    /// taken. An existing case is never replaced. A run the budget stopped pins what it reached; a larger budget adds the rest.
     #[arg(long, value_name = "DIR", requires = "cover")]
     pin: Option<std::path::PathBuf>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
@@ -284,82 +298,121 @@ fn check(args: CheckArgs) -> ExitCode {
         };
         return prove::run_symbolic(spec, &source, &program, options, args.json);
     }
-    if let Some(Cover::Conditions) = args.cover {
-        let (report, covered) = spock_engine::conditions::cover_conditions(&program, &options);
-        let color = in_color(&std::io::stdout());
-        let sources =
-            Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
-        let (coverage, decisions) = match covered {
-            Some((c, d)) => (Some(c), d),
-            None => (None, vec![]),
-        };
-        let text_of = |span| require_text(&sources, span);
-        if args.json {
-            let location = match &report.outcome {
-                Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
-                _ => None,
-            };
-            let text = json::conditions_report(
-                spec,
-                &program,
-                &report,
-                coverage.as_ref(),
-                &decisions,
-                &text_of,
-                location,
-            );
-            println!("{text}");
-        } else {
-            print!("{}", spock_report::check(&sources, &report));
-            // A search that refused the model has nothing to say about conditions.
-            if let Some(coverage) = &coverage {
-                print!("{}", coverage_text(&program, coverage));
-                print!("{}", conditions_text(&program, &decisions, &text_of));
-            }
-        }
-        return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
+    if !args.cover.is_empty() {
+        let pin = args.pin.as_deref();
+        return check_cover(spec, &source, &program, &options, &args.cover, pin, args.json);
     }
-    if let Some(Cover::Writes) = args.cover {
-        return cover_writes(spec, &source, &program, &options, args.pin.as_deref(), args.json);
-    }
-    let (report, coverage, requires) = match args.cover {
-        Some(Cover::Actions) | Some(Cover::Conditions) | Some(Cover::Writes) => {
-            let (report, coverage) = spock_engine::cover_actions(&program, &options);
-            (report, coverage, None)
-        }
-        Some(Cover::Guards) => {
-            let (report, covered) = spock_engine::requires::cover_requires(&program, &options);
-            match covered {
-                Some((coverage, requires)) => (report, Some(coverage), Some(requires)),
-                None => (report, None, None),
-            }
-        }
-        None => {
-            let cache = cache.as_deref().and_then(Cache::open);
-            (run_check(&program, &options, cache.as_ref(), args.gpu), None, None)
-        }
-    };
+    let cache = cache.as_deref().and_then(Cache::open);
+    let report = run_check(&program, &options, cache.as_ref(), args.gpu);
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+    if args.json {
+        let location = match &report.outcome {
+            Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+            _ => None,
+        };
+        println!("{}", json::report(spec, &program, &report, location));
+    } else {
+        print!("{}", spock_report::check(&sources, &report));
+    }
+    ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// `spock check --cover`: the model's answer, then every family asked for, from one search
+/// of their goals together (RFD0016).
+fn check_cover(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    options: &Options,
+    cover: &[Cover],
+    pin: Option<&std::path::Path>,
+    json_out: bool,
+) -> ExitCode {
+    use spock_engine::cover::Family;
+    let mut families: Vec<Family> = cover
+        .iter()
+        .flat_map(|c| match c {
+            Cover::Actions => vec![Family::Actions],
+            Cover::Guards => vec![Family::Guards],
+            Cover::Conditions => vec![Family::Conditions],
+            Cover::Writes => vec![Family::Writes],
+            Cover::Values => vec![Family::Values],
+            Cover::All => vec![Family::Guards, Family::Conditions, Family::Writes, Family::Values],
+        })
+        .collect();
+    families.sort();
+    families.dedup();
+    let (report, covered) = spock_engine::cover::cover(program, options, &families);
+    let color = in_color(&std::io::stdout());
+    let sources = Sources { spec, source, program, files: &spock_report::Disk, color };
+    let text_of = |span| require_text(&sources, span);
+    let location = || match &report.outcome {
+        Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+        _ => None,
+    };
+    let actions = covered.as_ref().map(|c| &c.actions);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&json::coverage_report(spec, program, &report, actions, location()))
+            .expect("a report is JSON");
+    if let (Some(c), Some(cov)) =
+        (&covered, value.get_mut("coverage").and_then(|c| c.as_object_mut()))
+    {
+        // Each family's goals, as its own report gives them.
+        let family = |text: String, key: &str| -> serde_json::Value {
+            let v: serde_json::Value = serde_json::from_str(&text).expect("a report is JSON");
+            v["coverage"][key].clone()
+        };
+        if let Some(guards) = &c.guards {
+            let entries: Vec<json::RequireEntry<'_>> = guards
+                .iter()
+                .map(|goal| json::RequireEntry {
+                    goal,
+                    text: require_text(&sources, goal.span),
+                    location: span_location(&sources, goal.span),
+                })
+                .collect();
+            let text = json::requires_report(spec, program, &report, actions, &entries, None);
+            cov.insert("guards".into(), family(text, "guards"));
+        }
+        if let Some(decisions) = &c.conditions {
+            let text =
+                json::conditions_report(spec, program, &report, actions, decisions, &text_of, None);
+            cov.insert("conditions".into(), family(text, "conditions"));
+        }
+        if let Some(writes) = &c.writes {
+            let entries: Vec<json::WriteEntry<'_>> = writes
+                .iter()
+                .map(|goal| json::WriteEntry {
+                    goal,
+                    text: require_text(&sources, goal.span),
+                    location: span_location(&sources, goal.span),
+                })
+                .collect();
+            let text = json::writes_report(spec, program, &report, actions, &entries, None);
+            cov.insert("writes".into(), family(text, "writes"));
+        }
+        if let Some(values) = &c.values {
+            let entries: Vec<json::ValueEntry<'_>> = values
+                .iter()
+                .map(|goal| json::ValueEntry {
+                    goal,
+                    text: require_text(&sources, goal.span),
+                    location: span_location(&sources, goal.span),
+                })
+                .collect();
+            cov.insert("values".into(), json::values_entries(program, &entries));
+        }
+        cov.insert("searches".into(), c.searches.into());
+    }
     let mut pins = None;
-    if let (Some(dir), Some(coverage)) = (&args.pin, &coverage) {
-        let entries: Vec<json::RequireEntry<'_>> = requires
-            .iter()
-            .flatten()
-            .map(|goal| json::RequireEntry { goal, text: None, location: None })
-            .collect();
-        let text = json::requires_report(spec, &program, &report, Some(coverage), &entries, None);
-        match pin_cases(dir, &text) {
+    if let (Some(dir), Some(c)) = (pin, &covered) {
+        match pin_cases(dir, &value.to_string()) {
             Ok(pinned) => {
                 // A goal the budget didn't reach has no case yet; a larger budget adds it.
-                let missed = if coverage.complete {
-                    0
-                } else {
-                    coverage.unreachable.len()
-                        + requires.iter().flatten().filter(|g| g.witness.is_none()).count()
-                };
-                eprintln!("spock: {}", pinned.summary(dir, missed, coverage.depth));
+                let missed = count_status(&value["coverage"], "budget_exhausted");
+                eprintln!("spock: {}", pinned.summary(dir, missed, c.actions.depth));
                 pins = Some(pinned);
             }
             Err(message) => {
@@ -368,54 +421,30 @@ fn check(args: CheckArgs) -> ExitCode {
             }
         }
     }
-    if args.json {
-        let location = match &report.outcome {
-            Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
-            _ => None,
-        };
-        let text = match (args.cover, &requires) {
-            (Some(_), Some(requires)) => {
-                let entries: Vec<json::RequireEntry<'_>> = requires
-                    .iter()
-                    .map(|goal| json::RequireEntry {
-                        goal,
-                        text: require_text(&sources, goal.span),
-                        location: span_location(&sources, goal.span),
-                    })
-                    .collect();
-                json::requires_report(
-                    spec,
-                    &program,
-                    &report,
-                    coverage.as_ref(),
-                    &entries,
-                    location,
-                )
-            }
-            (Some(_), None) => {
-                json::coverage_report(spec, &program, &report, coverage.as_ref(), location)
-            }
-            (None, _) => json::report(spec, &program, &report, location),
-        };
-        let text = match &pins {
-            Some(pins) => {
-                let mut value: serde_json::Value =
-                    serde_json::from_str(&text).expect("a report is JSON");
-                if let Some(cov) = value.get_mut("coverage").and_then(|c| c.as_object_mut()) {
-                    cov.insert("pins".into(), pins.json());
-                }
-                serde_json::to_string(&value).expect("a report is JSON")
-            }
-            None => text,
-        };
-        println!("{text}");
+    if json_out {
+        if let (Some(pins), Some(cov)) =
+            (&pins, value.get_mut("coverage").and_then(|c| c.as_object_mut()))
+        {
+            cov.insert("pins".into(), pins.json());
+        }
+        println!("{}", serde_json::to_string(&value).expect("a report is JSON"));
     } else {
         print!("{}", spock_report::check(&sources, &report));
-        if let Some(coverage) = &coverage {
-            print!("{}", coverage_text(&program, coverage));
-        }
-        if let Some(requires) = &requires {
-            print!("{}", requires_text(&sources, &program, requires));
+        // A search that refused the model has nothing to say about goals.
+        if let Some(c) = &covered {
+            print!("{}", coverage_text(program, &c.actions));
+            if let Some(guards) = &c.guards {
+                print!("{}", requires_text(&sources, program, guards));
+            }
+            if let Some(decisions) = &c.conditions {
+                print!("{}", conditions_text(program, decisions, &text_of));
+            }
+            if let Some(writes) = &c.writes {
+                print!("{}", writes_text(&sources, program, writes));
+            }
+            if let Some(values) = &c.values {
+                print!("{}", values_text(&sources, program, values));
+            }
         }
     }
     if let Some(pins) = pins.as_ref().filter(|p| !p.conflicts.is_empty()) {
@@ -430,51 +459,71 @@ fn check(args: CheckArgs) -> ExitCode {
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
 }
 
-/// `spock check --cover writes`.
-fn cover_writes(
-    spec: &str,
-    source: &str,
-    program: &Program,
-    options: &Options,
-    pin: Option<&std::path::Path>,
-    json_out: bool,
-) -> ExitCode {
-    let (report, covered) = spock_engine::writes::cover_writes(program, options);
-    let color = in_color(&std::io::stdout());
-    let sources = Sources { spec, source, program, files: &spock_report::Disk, color };
-    let (coverage, writes) = match covered {
-        Some((c, w)) => (Some(c), w),
-        None => (None, vec![]),
-    };
-    let entries: Vec<json::WriteEntry<'_>> = writes
+/// How many goals of every family in a coverage report have `status`, with the actions
+/// the budget left unreached.
+fn count_status(coverage: &serde_json::Value, status: &str) -> usize {
+    let goals = ["guards", "writes", "values"]
         .iter()
-        .map(|goal| json::WriteEntry {
-            goal,
-            text: require_text(&sources, goal.span),
-            location: span_location(&sources, goal.span),
-        })
-        .collect();
-    let location = match &report.outcome {
-        Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
-        _ => None,
-    };
-    let text = json::writes_report(spec, program, &report, coverage.as_ref(), &entries, location);
-    if let (Some(dir), Some(_)) = (pin, &coverage)
-        && let Err(message) = pin_cases(dir, &text)
-    {
-        eprintln!("error: {message}");
-        return ExitCode::from(SPEC_ERROR);
-    }
-    if json_out {
-        println!("{text}");
+        .flat_map(|k| coverage[*k].as_array().into_iter().flatten())
+        .chain(
+            coverage["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|d| d["rows"].as_array().into_iter().flatten()),
+        )
+        .filter(|g| g["status"] == status)
+        .count();
+    let actions = if status == "budget_exhausted" {
+        coverage["budget_exhausted"].as_array().map_or(0, |a| a.len())
     } else {
-        print!("{}", spock_report::check(&sources, &report));
-        if let Some(coverage) = &coverage {
-            print!("{}", coverage_text(program, coverage));
+        0
+    };
+    goals + actions
+}
+
+/// `--cover values` for a terminal: each `let`, and each of its values with the length of
+/// the behavior to a state where the action computes it.
+fn values_text(
+    sources: &Sources,
+    program: &Program,
+    values: &[spock_engine::values::ValueGoal],
+) -> String {
+    use std::fmt::Write as _;
+    let reached = values.iter().filter(|g| g.witness.is_some()).count();
+    let mut text = String::new();
+    let _ = writeln!(text, "values: {reached} of {} values of lets have a state", values.len());
+    let mut last: Option<(spock_ir::ActionId, u32)> = None;
+    for goal in values {
+        let name = &program.actions[goal.action.index()].name;
+        if last != Some((goal.action, goal.index)) {
+            let expr = require_text(sources, goal.span).unwrap_or_default();
+            let expr: String = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+            let _ = writeln!(text, "  {name} let {} = {expr}:", goal.name);
+            last = Some((goal.action, goal.index));
         }
-        print!("{}", writes_text(&sources, program, &writes));
+        let shown = goal.value.show(program);
+        match &goal.witness {
+            Some((trace, input)) => {
+                let steps = trace.len().saturating_sub(1);
+                let args: Vec<String> =
+                    input.args.iter().map(|v| spock_report::show::value(program, v)).collect();
+                let _ = writeln!(
+                    text,
+                    "    {shown}: {steps} step{}, then {name}({})",
+                    if steps == 1 { "" } else { "s" },
+                    args.join(", ")
+                );
+            }
+            None => {
+                let missed =
+                    spock_engine::Status::of(false, goal.complete, goal.constrained, goal.depth)
+                        .missed("unreachable");
+                let _ = writeln!(text, "    {shown}: {missed}");
+            }
+        }
     }
-    ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+    text
 }
 
 /// `--cover writes` for a terminal: each mutant, with the length of the behavior to a state
@@ -801,6 +850,26 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<Pinned, String> {
         let mut steps = inputs(&entry["trace"]);
         steps.push(entry["input"].clone());
         let name = format!("{}.write{}.json", short(&entry["action"]), entry["mutant"]);
+        cases.push((name, steps));
+    }
+    for entry in coverage["values"].as_array().into_iter().flatten() {
+        if entry["input"].is_null() {
+            continue;
+        }
+        let mut steps = inputs(&entry["trace"]);
+        steps.push(entry["input"].clone());
+        // A value as a file name: `true`, `Idle`, `-1`; anything else to `_`.
+        let value: String = entry["value"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+            .collect();
+        let name = format!(
+            "{}.value.{}.{value}.json",
+            short(&entry["action"]),
+            entry["let"].as_str().unwrap_or("let")
+        );
         cases.push((name, steps));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;

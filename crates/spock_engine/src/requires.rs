@@ -77,7 +77,7 @@ pub fn cover_requires(
     model.fairness.clear();
     let mut found = None;
     for form in [Form::UniqueCause, Form::ShortCircuit] {
-        let (augmented, goals) = augment(&quiet, form);
+        let (augmented, goals) = augment(&quiet, form, quiet.actions.len());
         if goals.is_empty() {
             return (report, Some((actions, Vec::new())));
         }
@@ -97,7 +97,20 @@ pub fn cover_requires(
     let (complete, depth, constrained) = (coverage.complete, coverage.depth, coverage.constrained);
     let mut reached: std::collections::HashMap<ActionId, Vec<State>> =
         coverage.witnesses.into_iter().collect();
-    let requires = goals
+    let requires = finish(goals, form, &mut reached, complete, depth, constrained);
+    (report, Some((actions, requires)))
+}
+
+/// The goals' witnesses, from those a search of the augmented program reached.
+pub(crate) fn finish(
+    goals: Vec<Goal>,
+    form: Form,
+    reached: &mut std::collections::HashMap<ActionId, Vec<State>>,
+    complete: bool,
+    depth: usize,
+    constrained: bool,
+) -> Vec<RequireGoal> {
+    goals
         .into_iter()
         .map(|goal| {
             let witness = reached.remove(&goal.goal).map(|mut trace| {
@@ -120,11 +133,10 @@ pub fn cover_requires(
                 constrained,
             }
         })
-        .collect();
-    (report, Some((actions, requires)))
+        .collect()
 }
 
-struct Goal {
+pub(crate) struct Goal {
     action: ActionId,
     index: u32,
     part: Option<u32>,
@@ -135,14 +147,29 @@ struct Goal {
     state_ty: spock_ir::Ty,
 }
 
-/// The program with the negated and goal actions added, and `next` binding the goals.
-fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
+impl Goal {
+    /// The require's condition.
+    pub(crate) fn span(&self) -> Span {
+        self.span
+    }
+
+    /// The action the require is in.
+    pub(crate) fn action(&self) -> ActionId {
+        self.action
+    }
+}
+
+/// The program with the negated and goal actions added, and `next` binding the goals. Only
+/// actions below `base`, those of the program as written, get goals.
+pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| *a != program.model.init && !program.model.hidden.contains(a));
+    bound.retain(|a| {
+        *a != program.model.init && !program.model.hidden.contains(a) && a.index() < base
+    });
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 
