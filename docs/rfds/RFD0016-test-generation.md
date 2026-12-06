@@ -1,7 +1,7 @@
 # RFD0016 - Test generation from guards
 
 - Feature Name: `test_generation`
-- Status: Draft
+- Status: Draft (fork: joshvera/spock `test-generation`)
 - Author: Josh Vera
 - Start Date: 2026-12-05
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (its Slice 4),
@@ -16,19 +16,21 @@ implementation's real state after each step, and never copies a state the model 
 
 Three pieces, none of which changes what a model means:
 
-1. **Searches from guards.** `spock check --cover actions` gives a shortest behavior ending
-   in each action (built). `--cover requires` adds, for each `require` of an action `next`
-   calls, a reachable state and arguments where that guard alone is false and the action's
-   other guards hold; a `require a && b` counts as one guard per conjunct (built). The
-   action's own witness is the passing input next to it. `--pin DIR` writes each one as a
-   spock-pin case (built).
+1. **Goals from guards and writes.** `spock check --cover actions` gives a shortest behavior
+   ending in each action. `--cover guards` adds, for each `require` of an action `next`
+   calls, a reachable state and arguments where that guard alone is false; a `require a &&
+   b` counts as one guard per conjunct. `--cover conditions` gives the conditions of a
+   require with `||` pairs of rows that show each decides it alone, and `--cover writes` a
+   state where each plausible wrong write would write something else. Every goal has a
+   stable `id`, and `--cases DIR` writes each reached goal as a case file: its inputs, each
+   expected taken or refused. `spock cases check DIR` re-checks the cases against the spec.
 2. **Inputs the model disables.** The test also tries the input a guard disables (a
    *probe*). If the implementation takes the step, it must be a step of the model; if it
    doesn't, its state must not change. In strict mode, an input the implementation doesn't
    take must also be one the model disables.
 3. **Drivers.** `spock types --lang rust`, and `spock types --driver` for TypeScript, emit
    the model's types, an `Action` type, a `Driver` with a method per action, and
-   `Action::all()` (`Action.all()`), which lists a model's inputs (built).
+   `Action::all()` (`Action.all()`), which lists a model's inputs.
 
 Strict mode needs no new engine call or trace format: a line with only an action and its
 arguments asks `spock trace` whether the model enables that input. It is exact for fully
@@ -72,7 +74,7 @@ seeded bugs:
 | Shortest behavior per action (`--cover actions`) | 1 of 9 |
 | + hand-written `seek_*` searches, every input tried after every step | 8 of 9 |
 | + strict | 9 of 9 |
-| `--cover actions` + `--cover requires`, each search trying only its disabled input | 8 of 9 |
+| `--cover actions` + `--cover guards`, each search trying only its disabled input | 8 of 9 |
 | + every input tried, strict | 9 of 9 |
 
 The generated searches catch the same eight bugs as the hand-written ones (testbed
@@ -115,24 +117,25 @@ action phase1b(self, a: Acceptor, b: Ballot) -> State {
 }
 ```
 
-`spock check --cover requires --model three_acceptors` on the testbed's
+`spock check --cover guards --model three_acceptors` on the testbed's
 `specs/paxos/paxos.spock` reports, for each require, a state and arguments where that
 require alone keeps the action disabled, and the shortest behavior reaching it:
 
 ```text
-coverage: 5 of 7 requires have a goal
+coverage: 5 of 7 guards have a goal
   State::phase1b require 1 (b in self.phase1a): unreachable from next's calls
   State::phase1b require 2 (b > self.max_bal[a]): 2 steps, then State::phase1b(a1, 0)
   ...
 ```
 
 The trailing input is the probe: the model disables it there. The first require is
-unreachable because `next` only calls `phase1b` on ballots in `self.phase1a`. A Rust test gets the goals
-with `--json`, replays each behavior through the generated `Driver`, and probes:
+unreachable because `next` only calls `phase1b` on ballots in `self.phase1a`. A Rust test
+writes the goals as case files, replays each through the generated `Driver`, and probes:
 
 ```sh
 spock types specs/paxos.spock --model three_acceptors --lang rust > src/generated.rs
-cargo test   # replays --cover actions and --cover requires, then runs spock trace
+spock check specs/paxos.spock --model three_acceptors --cover guards --cases cases/
+cargo test   # replays each case in cases/, then runs spock trace on what it observed
 ```
 
 An acceptor that promises again in the ballot it joined (`>=` for `>`) takes the
@@ -161,22 +164,34 @@ finds, on any number of workers (tested on Paxos `three_acceptors` at three budg
 run's own invariants are checked one step less deep, `d - 1` steps, since the last level's
 successors are looked at only for goals.
 
-`--cover requires`: an action's path conditions, the conjunction of its `require`s along
+`--cover guards`: an action's path conditions, the conjunction of its `require`s along
 each branch after `let` and `match` are resolved, are what RFD0009's prover already builds.
-For a branch with requires `c1 .. cn`, and each `ci`:
+For a branch with requires `c1 .. cn`, and each `ci`, there are two goals, searched
+together:
 
-- the goal is a state and arguments where `ci` is false, every other `cj` is true, and no
-  other branch or `any` witness enables the action for those arguments (unique-cause
-  MC/DC). With `--cover actions`' witness, where all hold, `ci` is shown to decide the
-  guard. Under `any q in QUORUMS { ... }` the condition is that the action is disabled for
-  every `q` and some `q` fails on `ci` alone; otherwise the probe is legally taken and
-  shows nothing. A goal where only the earlier requires hold (short-circuit coverage) is
-  weaker: it can't catch an implementation that drops `ci` when a later require also
-  blocks.
+- **unique cause**: a state and arguments where `ci` is false, every other `cj` is true,
+  and no other branch or `any` witness enables the action for those arguments
+  (unique-cause MC/DC). With `--cover actions`' witness, where all hold, `ci` is shown to
+  decide the guard. Under `any q in QUORUMS { ... }` the condition is that the action is
+  disabled for every `q` and some `q` fails on `ci` alone; otherwise the probe is legally
+  taken and shows nothing.
+- **short circuit**: only the requires before `ci` hold. It is weaker, since it can't catch
+  an implementation that drops `ci` when a later require also blocks, and it is the only
+  form a require has when a later one is undefined once `ci` fails (`m[k]` after `require k
+  in m`).
+
+The report has one entry per require, with `form` naming the witness it got: the unique
+cause one when reached, else the short circuit one, but only after a complete search. A
+search the budget stopped might not have reached the unique cause goal yet, so there the
+require is `budget_exhausted`; a larger budget then only adds cases. Each goal is the
+action's body with every other require kept and require `i` negated, keeping only the paths
+through it (so another branch of a `match` can't enable it), and yielding `self`: a stutter,
+so the model's states don't change.
+
 - a require that is a conjunction is one condition per conjunct: `require a && b;` gets
-  the goals of `require a; require b;`, reported as parts 1 and 2 of the require (built).
+  the goals of `require a; require b;`, reported as parts 1 and 2 of the require.
 - a require (or conjunct) with `||` is a decision of several conditions, and
-  `--cover conditions` gives it rows (built on branch `cover-conditions`): the leaves of its
+  `--cover conditions` gives it rows: the leaves of its
   `&&`, `||`, `==>` and `!` are its conditions (a comparison, call or quantifier is one),
   and it gets N+1 rows of their values, the count Robin's Rule (Lee and Nam, arXiv
   2507.14687) shows is the least unique-cause MC/DC allows, so that each condition has a
@@ -191,8 +206,10 @@ For a branch with requires `c1 .. cn`, and each `ci`:
   unreachable takes another reachable pair. One with no reachable pair after a complete
   search is reported: no test the model allows shows it matters alone. When `--max-distinct`
   stops the search first, a row without a witness is `budget_exhausted` with the depth
-  searched, no replacement pair is taken, and nothing is said about the condition. Where evaluating a condition the short
-  circuit skips is undefined, the rows fall back to masking form, leaving it out.
+  searched, no replacement pair is taken, and nothing is said about the condition. Each decision also
+  gets masking rows, which leave out a condition the short circuit skips, searched in the
+  same search; after a complete search the form with more pairs is kept (a unique-cause row
+  can be undefined where a skipped condition is).
   MC/DC shows each condition matters but never varies a masked one, so a condition added to
   or dropped from a term can pass it: `a || (b && c)` implemented as `(a && c) || (b && c)`
   differs only where `a` alone holds and `c` is false. For up to 6 conditions the rows also
@@ -209,16 +226,21 @@ For a branch with requires `c1 .. cn`, and each `ci`:
   a vote from `s` to `i` in another term: a stale vote, which a candidate must not count.
 - the domains `next` calls an action on (`any b in self.phase1a { self.phase1b(a, b) }`)
   are guards too, and get goals as requires do.
-- a goal no behavior reaches falls back to the short-circuit form, reported as such; a
-  require that is undefined once an earlier one fails (`m[k]` after `require k in m`) has
-  only that form.
 
-`--cover requires` implies `--cover actions`: each MC/DC goal's partner is the state where
+**Undefined values.** Every goal is evaluated inside `Builtin::Defined` (RFD0004's try
+regions): a value a goal can't compute in some state (a missing key, a `choose` with no
+element, `max` of nothing) makes the goal false in that state, never an error that stops the
+search. Inside `Defined`, `enabled(a)` is lenient: each `any` branch and `one of` value is
+its own region, so one undefined branch doesn't hide another that is enabled. A goal that
+caught an undefined value says `"undefined": true` in the JSON; with no witness, that is
+why it may be unreachable.
+
+`--cover guards` implies `--cover actions`: each MC/DC goal's partner is the state where
 every require holds, which is the action's witness. Goals and paths are orthogonal: any
 goal can be reached by any path strategy (see Future possibilities), and probes apply at
 every state a path reaches.
 
-`--cover writes` (built on branch `cover-writes`): guards say when an action may step,
+`--cover writes`: guards say when an action may step,
 not what it writes, and a guard goal never asks for a state where a wrong write would show.
 A new leader that re-proposes the lowest-ballot vote instead of the highest passes every
 guard goal: none needs two votes in different ballots with different values. For each
@@ -239,110 +261,70 @@ the functions they call, each call site apart), a small set of plausible wrong v
 Each wrong version is a goal: a state and arguments where the action takes the input and
 the wrong version would yield a different state, where it is defined (a `choose` with no
 element, or `max` of nothing, is a spec artifact, not a write). It is weak mutation of the
-model, the encoding of Aichernig and Jöbstl: a stutter goal action that runs the action's
-body with the mutated value computed beside the original, and yields `self` where they
-differ; guards read the original values. Nothing about what the model means changes, and
-only the input is pinned, `ACTION.writeK.json`, ending in an input the model takes; the
-verdict is `spock trace` on the state the implementation then writes. A goal no reachable
+model, the encoding of Aichernig and Jöbstl: an action `a!k` that runs the action's body
+with the mutated value computed beside the original, and yields `self` where they differ,
+and a goal action `a!k?` that yields `self` where `Defined(enabled(a!k(args)))`; guards
+read the original values. Nothing about what the model means changes, and only the input
+is in the case, ending in an input the model takes; the verdict is `spock trace` on the state the implementation then writes. A goal no reachable
 state meets is a wrong version the model can't tell from itself at these bounds (reported
 as such): wider bounds may separate them, as Multi-Paxos's lowest-ballot vote needs three
 ballots. A wrong write to a field the driver doesn't observe is only caught if it reaches
-one that is.
+one that is. An action with more than 200 wrong versions keeps the first 200 as goals and
+reports how many it left out in `coverage.truncated`.
 
-`--cover values` (built on branch `cover-values`; removed from `test-generation` on Dec 6 and kept on branch `exp/cover-values`, because on Multi-Paxos `small` its four reached cases repeated write cases, and under a symmetry it called reachable values of a symmetric type unreachable; it returns if a mutant exists that writes miss and values catch): a goal for each value of each `let` an
-action binds, when its type is finite: `Bool`, atoms and variants without payloads, a
-range, or an `Int` whose bounds follow from ranges, constants and literals under `+ - *`
-(at most 16 values; a wider `let` gets none). The goal is a state and arguments where the
-action takes the input with the `let` at that value, as a stutter goal action `a$x=v`
-that runs the body, keeps only the paths where `x == v`, and yields `self`. Its case is
-`ACTION.value.NAME.V.json`. A value only a refused input computes is unreachable: on
-Multi-Paxos `small`, `s == 3` needs a third slot. This is #39's projection with the `let`
-as the projection, picked by the spec, not by the user.
+`--cover values` (a goal for each value of each finite `let`) was built and removed: on
+Multi-Paxos `small` its reached cases repeated write cases, and under a symmetry it called
+reachable values unreachable. It is kept on the branch `exp/cover-values`, and returns only
+if the eval (Phase 3b of the 5/5 plan) finds a mutant writes miss and values catch.
 
-The families combine: `--cover guards,conditions,writes`. Each family is a
-transform that adds stutter goal actions, so they stack into one copy of the model whose
-states are the model's own, and one breadth-first search after the model's finds every
-family's shortest witnesses; `coverage.searches` is 2. A family whose goals are undefined
-somewhere (a guard goal that runs past its failing require, a wrong write with no value)
-stops the search with an error; it runs again with that family's own fallback
-(short-circuit guards, masking rows, the wrong write left out), so each family's goals are
-the ones its own `--cover` gives, and the cases one `--pin DIR` writes are the same files.
-On every spec in `specs/` that finishes in 15 seconds, the list of every family gives
-each family exactly what its own run gives.
+The families combine: `--cover guards,conditions,writes`. Each family is a transform that
+adds stutter goal actions, so they stack into one copy of the model whose states are the
+model's own, and one breadth-first search after the model's finds every family's shortest
+witnesses; `coverage.searches` is 2. Since every goal is in `Defined`, no family can stop
+the search, so there is no retry and no per-family fallback search: each family's goals are
+the ones its own `--cover` gives, and the cases `--cases DIR` writes are the same files.
+
+A cap that keeps goals out is never silent: `coverage.truncated` lists each action whose wrong writes passed the cap, and each
+decision with more than 6 conditions, where only the N+1 rows and MUMCUT's points are goals.
 
 Each goal is a reachability question over states and arguments, so it is checked like an
 invariant: the engine looks for a state where `any args { goal }` holds and reports the
 shortest behavior to it, plus the arguments. The JSON adds, per goal, the action, the
 require's index and source span, the behavior, and the probe input.
 
-### Pinned cases
+### Case files
 
-`spock pin --cover requires --out DIR` writes each goal as a case file in spock-pin's
-format, `[{action, args}]`: the behavior's inputs, then the probe. Beside it goes the
-goal's neighbor, the same inputs ending in an input the model takes, so each case is a
-failing-or-refused probe and a passing one that differ in one require. Like spock-pin it
-never replaces an existing case: cases are regression tests to review and commit, and a
-changed spec shows up as new files, not rewritten ones. As spock-pin's documentation says,
-pinning inputs doesn't guarantee the implementation reaches the goal; `spock trace` on the
-observations is what judges it, with `--goal` (below).
+Every goal in the JSON has an `id`: twelve hex digits of a digest of the model's name, the
+goal's family and action, the normalized source text it is about (a require's condition, a
+write's expression and its wrong version, a condition row's values), and its place among the
+goals of the same action with the same text. An edit elsewhere in the spec keeps the id; an
+edit of the goal's own text makes a new goal.
+
+`spock check --cover F --cases DIR` writes `DIR/<id>.json` for each reached goal:
+
+```json
+{"version": 1, "spec": "specs/paxos.spock", "model": "three_acceptors",
+ "goal": "f8d4ecf3741d", "family": "guard", "action": "State::phase1b",
+ "describes": "b > self.max_bal[a]", "source": "generated", "drivable": true,
+ "inputs": [{"action": "State::phase1a", "args": [0], "expect": "taken"},
+            {"action": "State::phase1b", "args": ["a1"], "expect": "taken"},
+            {"action": "State::phase1b", "args": ["a1"], "expect": "refused"}]}
+```
+
+`expect` is `taken`, `refused`, or `either` for a hidden step, which no driver can be told to
+take; a case with one is `drivable: false`. `DIR/goals.json` lists every goal of the last run
+of each family, its status and its case, and what a cap left out. Cases are never
+replaced: cases are regression tests to review and commit, and a run that gives a goal other
+inputs keeps the old case and exits 21. `spock cases check DIR` replays each case against
+the spec, from every initial state, keeping each state a behavior that agrees with the case
+so far could be in, and exits 21 at the first input the spec now takes or refuses against
+the case. As spock-pin's documentation says, a case's inputs don't guarantee the
+implementation reaches the goal; `spock trace` on its observations is what judges it.
 
 ### Goal check on replay
 
-> **Removed (Dec 2026, 5/5 plan Phase 4).** `spock trace --goal` left the CLI: no consumer
-> used it, and the one goal model of Phase 2 replaces its vocabulary. `Session::enabled`
-> stays as the engine API behind `spock trace --strict`. The text below records the design.
-
-Replaying a pin against the checked model and reading the seek model's exit 12 as "goal
-reached" is a false pass. RFD0008 checks invariants on every state *some* matching
-behavior can reach, so under `hidden` steps or a partial observation exit 12 says only
-that the run *could* be at the goal. `spock trace` evaluates the goal itself:
-
-```
-spock trace spec.spock run.trace --model checked --goal seek_capture_first
-```
-
-`--goal NAME` names a `seek_*` model of the spec, whose goal is a violation of the
-invariant its `expect = invariant(..)` names (or its one invariant), or that search
-invariant itself, `State::no_capture_first` or `no_capture_first`. Either way the goal
-is the search invariant's *negation*, so the name a pin's seek model already has is
-passed as is, and the check runs against the model without the search invariant, as
-spock-pin replays. After the trace matches, the engine evaluates the goal on the
-candidate states, those the run could be in at the **last** line (not at earlier
-lines, whose candidates include states with no continuation, and not after hidden steps
-past the last line), and reports one fact:
-
-- **all**: the goal holds in every candidate state. Exit 0, as before.
-- **some**: it holds in some. The observations are too weak to tell; retrying can't
-  help. Observe more fields, or stop hiding the action that makes the states differ.
-- **none**: the run took a legal branch away from the goal, as a concurrent driver's run
-  can. Retry with another seed, or have the driver enforce more order.
-
-`some` and `none` fail a gate: exit 16, which already means "the trace matches but
-misses a gate the caller asked for" (RFD0008's coverage gates, RFD0013's `16/coverage`).
-There is no new exit code or outcome kind. A mismatch (12, 13, 14) or an error (150)
-comes first, and then there is no goal fact. The text adds one line:
-
-```
-goal seek_capture_first: holds in 1 of 2 candidate states (inconclusive: observe more fields or stop hiding actions)
-```
-
-The JSON stays `version: 1`, since RFD0013's decoder leaves additive fields
-forward-compatible and keeps the `16/coverage` pair: `outcome.kind` is `coverage`, the
-goal's line is the last of `outcome.errors`, and two fields are added, `goal`, on any
-match with `--goal`, and `gates`, the failed gates, structured, absent when none failed:
-
-```json
-"goal":  {"name": "State::no_capture_first", "holds": "some", "holding": 1, "candidates": 2},
-"gates": [{"kind": "goal", "name": "State::no_capture_first", "holds": "some", "holding": 1, "candidates": 2}]
-```
-
-A harness reads `gates`, not the English in `errors`. It must never report a missed goal
-as green: exit 16 with a goal gate is **inconclusive**, a test that didn't test what its
-pin aimed at, not a pass and not a runner skip. A `some` is never retried; a `none` may
-be, under a fresh recorded seed. The library has the same fact for drivers that check as
-they go: `Options::goal`, `Report::goal`, and the read-only `Session::goal()`, which
-answers after any event without changing the session; `Session::enabled(&event)` answers
-all, some or none for the next pinned input in the same way.
+`spock trace --goal` was built and removed (5/5 plan Phase 4): no consumer used it.
+`Session::enabled` stays as the engine API behind `spock trace --strict`.
 
 ### Probes
 
@@ -427,7 +409,7 @@ system that applies steps asynchronously it is where the driver waits for the la
 show. An optional `close()` tears the system down after a run. Without `--driver` the output stays declarations
 only, as before.
 
-`Action::all()` and `Action.all()` (built) list every input over the arguments' finite
+`Action::all()` and `Action.all()` list every input over the arguments' finite
 domains: booleans, ranges (with bounds the engine evaluates, as `spock check` does), atoms, and structs,
 variants, options, tuples, sets and maps of those, written as the trace writes them. An
 action with an `Int`, sequence or fixed-width argument, or with more than 10,000 inputs,
@@ -480,120 +462,45 @@ seeded faults (Rollout).
 
 ## Unresolved questions
 
-### Before acceptance (for Leo)
+The fork settled the questions this RFD first asked (Dec 2026, 5/5 plan):
 
-1. **Generated searches next to named ones (#42).** #42 asks for replay inputs for a named
-   goal, with three outcomes: reached, unreachable after exhaustive search, budget
-   exhausted.
-   - (a) one command: a goal is named by the user or generated from a guard, and every
-     goal returns replay inputs and one of the three outcomes;
-   - (b) generated searches stay a recipe that writes `seek_*` models for spock-pin.
+1. **Generated goals next to named ones (#42):** one search over the model as written, no
+   generated source. Every goal returns one of the statuses above, and `budget_exhausted`
+   only when `--max-distinct` stopped the search first.
+2. **The name of a guard:** the criterion is `--cover guards`; `require` keeps its name.
+3. **Goals through `hidden` steps:** the case marks those steps `either` and is
+   `drivable: false`; a harness refuses to drive it.
+4. **Coverage gate:** unreached goals are reported, not a failure. On the testbed's Paxos 2
+   of 7 guards are unreachable, each a `require x in S` on an action `next` only calls under
+   `any x in S`.
+5. **Cases are never overwritten,** and a conflict exits 21.
+6. **A budget stop:** `spock check` exits 20 with `outcome.cause: "budget"` (see
+   `docs/exit-codes.md`); `coverage.complete: false` marks a cover run the budget stopped.
+7. **Cases from a run the budget stopped** are the ones a full search writes, and a larger
+   budget only adds files, because the engine checks `--max-distinct` only after a whole BFS
+   level and a cut search never falls back to a weaker form.
 
-   Recommendation (a): one search over the model as written, no generated source. The
-   fork reports all three for actions, guards and condition rows: `unreachable` only after
-   a complete search, and `budget_exhausted` with `searched_depth`, the depth below which no
-   witness exists, when `--max-distinct` stopped it first.
-2. **The name of a guard.** RFD0009 has `require` on an action (false: no step) and
-   `requires` on a `fn` (false: a bug). `--cover requires` reads as covering contracts.
-   - (a) keep `require`, and name the criterion `--cover guards`;
-   - (b) keep `--cover requires`.
+Still open:
 
-   Recommendation (a).
-3. **Searches under `hidden`:** a goal reached only through hidden steps can't be replayed
-   from inputs.
-   - (a) report it as unreachable by a test;
-   - (b) report the witness and let the test runner decide.
-
-   Recommendation (a).
-4. **Coverage gate:**
-   - (a) an unreached goal fails the run (exit 16, as RFD0008's coverage gates);
-   - (b) it is only reported.
-
-   Recommendation (b) until a goal can be told apart from a guard `next` already implies.
-   A gate on every goal being reached would fail every model we have tried: on the
-   testbed's Paxos (`three_acceptors`, `three_ballots`) 2 of 7 guards are unreachable, and
-   on its Multi-Paxos (`small`) 2 of 24, each a `require x in S` on an action `next` only
-   calls under `any x in S`. One Paxos condition row is unreachable only because
-   `MAX_BALLOT` is 1, so an exemption would be per model, not per guard.
-5. **Pinned cases** are never overwritten: identical is skipped, different is an error.
-   - (a) keep that, as spock-pin keeps regression cases;
-   - (b) rewrite them when the model changes.
-
-   Recommendation (a). A short-circuit goal is a different goal from the unique-cause one
-   and is pinned as `ACTION.guardK.short.json`, so the two never collide.
-6. **A budget stop in `spock check`'s outcome.** `--max-distinct` reached is `error`,
-   exit 150, today, told apart from a spec error only by its message, which RFD0013 says
-   not to parse. #37 asks for an exit status that tells exhaustion from truncation, and
-   `--symbolic` already reports an undecided run as `unknown`, exit 15.
-   - (a) `outcome.kind: "unknown"`, exit 15, with a field naming the budget
-     (`"budget": "max_distinct"`, not `reason`, which `--symbolic` fills with English),
-     its `limit` and `depth`, at `version: 1`;
-   - (b) keep `error` and 150, and add that field to the error.
-
-   Recommendation (a), for `--cover` first; but RFD0003 lists `check`'s kinds as a closed
-   set and RFD0012 and RFD0013 call reaching the limit an error, so this is Leo's call. The
-   fork keeps (b) meanwhile; `coverage.complete: false` marks a budget stop.
-7. **The level boundary as a contract.** `budget_exhausted`'s depth, and pinning what a cut
-   search reached, rest on the engine checking `--max-distinct` only after a whole BFS
-   level.
-   - (a) state it in RFD0004, with the test this fork adds;
-   - (b) leave it an implementation detail, and have `--cover` report no depth.
-
-   Recommendation (a).
-8. **Pinning from a run the budget stopped.** spock-pin refuses any run whose `distinct`
-   is over its limit, even a witness on the level where the limit was crossed.
-   - (a) `--pin` writes the cases a cut search reached, which are the ones a full search
-     writes (tested on Paxos at three budgets and on 1 and 4 workers), and a larger budget
-     only adds files;
-   - (b) `--pin` writes nothing from such a run, as spock-pin.
-
-   Recommendation (a). Why does spock-pin refuse the crossing level?
-9. **More than one input per goal.** One shortest witness per goal can miss a bug that
-   needs a value the shortest route never gives. On the testbed's Multi-Paxos, a follower
-   that refuses every commit notice after slot 1 survives actions, guards and strict
-   replay: each of their witnesses of `handle_commit_notice` commits slot 1 only, since
-   `let s = n.commit_up_to + 1` is 1 on the shortest route. (Three of `--cover writes`'
-   goals for `handle_commit_notice` happen to need slot 2, and catch it too.) Two seeded random walks of 8
-   steps before a shortest suffix caught it (14 steps); a third caught nothing new, and
-   one other bug was caught only by the shortest witness. A goal for each reachable value of
-   `s`, written by hand as a `seek_*` model, reaches `s == 2` in 10 steps and the notice,
-   passes on the implementation, and fails on the bug ("refused handle_commit_notice(s2)").
-   - (a) seeded random prefixes, seed 0 always the shortest witness, the seed a parameter
-     in RFD0002's cache key;
-   - (b) deterministic enumeration of distinct witnesses up to a bound, as #37 asks;
-   - (c) a goal for each reachable value of each value an action computes from its state
-     and arguments and then uses in a guard or a write (`let s = ...`), each a shortest
-     witness, as #39 asks for user-named projections.
-
-   Recommendation (c): it needs no randomness, gives the shortest witness for the value, and
-   names why each case exists. (b) grows with every interleaving of independent steps, and
-   shortest witnesses of one goal differ mostly in arguments, not route. The fork dropped
-   its random-prefix prototype as fragile. Built as `--cover values` on the fork's branch
-   `cover-values`: on Multi-Paxos `small` it gives 4 witnesses, and the one for `s == 2` in
-   `handle_commit_notice` catches the bug on its own.
+8. **More than one input per goal.** One shortest witness per goal can miss a bug that needs
+   a value the shortest route never gives (Multi-Paxos's follower that refuses commit notices
+   after slot 1). Random prefixes were dropped as fragile and `--cover values` was removed;
+   the mutant eval (Phase 3b) decides whether either returns.
+9. **The level boundary as a contract** belongs in RFD0004.
 
 ## Rollout
 
-1. **Slice 1, built on 2026-12-05 on the fork's branches `cover-actions` and `types-rust`:**
-   `--cover actions` (1060a8a); `spock types --lang rust` (97a8cdc). Testbed: replay,
-   probes of every input, hand-written MC/DC goals, nine mutants.
-   Strict refusals through `spock trace` (testbed ec6e8d6): nine of nine.
-2. **Slice 2, built on 2026-12-05 on the fork's branch `test-generation`:** `--cover
-   requires` and `--pin DIR` (0837ffb), one goal per conjunct (ec74aff). Testbed 042b25a
-   replays the generated searches beside the hand-written ones: eight of nine, nine with
-   every input tried strictly. `Action::all()` and the TypeScript driver
-   (`spock types --driver`) on the fork's branch `types-ts-driver`; the testbed's probes
-   come from `Action::all()` (Multi-Paxos's hand-written list is the generated one without
-   `cmd: None` accepts), and a TypeScript port of its Paxos, driven through the
-   generated TypeScript driver and `vitest-spock`, scores the same: one of nine mutants with
-   action witnesses, eight with guard witnesses in strict mode, nine with every input of
-   `Action.all()` probed. Left: deleting the hand-written searches.
-3. **Goal check, built on 2026-12-06 on the fork's branch `goal-check`:** `spock trace
-   --goal`, `Session::goal()` and `Session::enabled()` (Goal check on replay).
-4. **Slice 3:** a second and third protocol (Multi-Paxos, QuePaxa) in the testbed, and
-   conditions inside a guard (`a || b`) on the fork's `cover-conditions`: on
-   joshvera/raft-vote-testbed (etcd-raft's vote rules) its rows with MUMCUT's points and
-   unfolded quantifiers catch 9 of 9 seeded bugs, against 2 of 9 for `--cover requires`.
+1. **Slice 1 (2026-12-05):** `--cover actions`; `spock types --lang rust`. Testbed: replay,
+   probes of every input, strict refusals, nine Paxos mutants.
+2. **Slice 2 (2026-12-05/06):** `--cover guards`, one goal per conjunct, `--cover
+   conditions` (rows, MUMCUT's points, unfolded quantifiers), `--cover writes`,
+   `Action::all()`, and the TypeScript driver. On joshvera/raft-vote-testbed (etcd-raft's
+   vote rules) condition rows catch 9 of 9 seeded bugs, against 2 of 9 for guards.
+3. **One goal model (5/5 plan Phases 1 and 2, Dec 6):** typed engine errors and `Defined`
+   (spock PR 24); goals in `Defined`, two guard goals per require, one search (PR 29); goal
+   ids, case files, `spock cases check` and `coverage.truncated` (PR 35). The testbed harness
+   reads case files (testbed PR 13); the Paxos mutant table is unchanged (11 of 12 with
+   guards, writes and strict probes).
 
 ## Future possibilities
 
