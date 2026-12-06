@@ -1056,6 +1056,9 @@ struct Targets<'r> {
 type Successor = (ActionId, Vec<Value>, Vec<Word>);
 
 /// Where an input takes the model from a state.
+/// A successor's names, each an action and its arguments, and its slots.
+type Named = (Vec<(ActionId, Vec<Value>)>, Vec<Word>);
+
 enum Took {
     /// Nowhere: the model takes no step for it.
     None,
@@ -1714,6 +1717,50 @@ impl<'a> Search<'a, '_> {
         Ok(out)
     }
 
+    /// The successors of the state whose slots are `cur`, each with every name its step goes
+    /// by (the innermost action, then each action that tail-called it, as `spock trace` takes
+    /// any of them), with that action's arguments, and its slots.
+    fn named_successors(&mut self, cur: &[Word]) -> Result<Vec<Named>, String> {
+        let shared = self.shared;
+        let (program, compiled, store) = (shared.program, shared.compiled, shared.store);
+        let vars = compiled.vars;
+        let layout = &compiled.code.layout;
+        let mut out = Vec::new();
+        let ran = self.walk.run(&mut self.heap, &compiled.next, cur, &mut |_, succ, emitted| {
+            let site = &compiled.code.sites[emitted.site as usize];
+            let names = site
+                .names()
+                .map(|(id, site_args, _)| {
+                    let action = &program.actions[id as usize];
+                    let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
+                    let params = &action.locals[skip..action.params as usize];
+                    let args = site_args
+                        .iter()
+                        .zip(params)
+                        .map(|(arg, param)| match arg {
+                            Arg::Reg(reg) => {
+                                decode(program, store, emitted.regs[*reg as usize], param.ty)
+                            }
+                            Arg::Cur => Value::Struct(
+                                program.state,
+                                decode_fields(program, layout, store, cur),
+                            ),
+                            Arg::Next => Value::Struct(
+                                program.state,
+                                decode_fields(program, layout, store, &succ[..vars]),
+                            ),
+                        })
+                        .collect();
+                    (ActionId(id), args)
+                })
+                .collect();
+            out.push((names, succ[..vars].to_vec()));
+            Ok(true)
+        });
+        ran.map_err(|err| format!("running next: {}", err.message))?;
+        Ok(out)
+    }
+
     /// Where input `i` of `reach` takes the model from `cur`.
     fn take(
         &mut self,
@@ -1824,8 +1871,10 @@ impl<'a> Search<'a, '_> {
             let (mut took, mut refused) = (Vec::new(), Vec::new());
             for state in &cur {
                 let mut to: Vec<Vec<Word>> = Vec::new();
-                for (action, args, slots) in self.successors(state)? {
-                    if (replay.matches)(i, action, &args) && !to.contains(&slots) {
+                for (names, slots) in self.named_successors(state)? {
+                    let named =
+                        names.iter().any(|(action, args)| (replay.matches)(i, *action, args));
+                    if named && !to.contains(&slots) {
                         to.push(slots);
                     }
                 }

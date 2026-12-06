@@ -1381,3 +1381,55 @@ fn a_decision_over_the_row_cap_says_so() {
     let (_, plain) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
     assert_eq!(plain["coverage"]["truncated"], json!([]), "{plain}");
 }
+
+#[test]
+fn cases_check_takes_an_input_named_by_the_action_that_tail_calls() {
+    // `add` and `clear` both step through `set`: a trace names the step `set`, but a driver
+    // calls `add`, so a case says `add`, and its guard's probe is `add` too.
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("tail.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=3 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action set(self, v: 0..=3) -> State { State { x: v } }
+            action add(self) -> State {
+                require self.x < 3;
+                self.set(self.x + 1)
+            }
+            action clear(self) -> State {
+                require self.x > 0;
+                self.set(0)
+            }
+            action next(self) -> State { any { self.add(), self.clear() } }
+        }
+        model tail { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let cases = dir.path().join("cases");
+    let (s, c) = (spec.to_str().unwrap(), cases.to_str().unwrap());
+    let run = spock(&["check", s, "--cover", "guards", "--cases", c]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let add = case_inputs(&cases, "guard", "State::add", None).expect("a case for add's guard");
+    assert_eq!(add.as_array().unwrap().last().unwrap()["action"], "State::add", "{add}");
+    let (code, report) = json(&["cases", "check", c]);
+    assert_eq!(code, 0, "{report}");
+    // Every case agrees whether it names `add` or `set`.
+    let path = cases.join(format!(
+        "{}.json",
+        manifest_goal(&cases, "guard", "State::add", None).unwrap()["id"].as_str().unwrap()
+    ));
+    let mut case: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    case["inputs"] = json!([
+        {"action": "State::add", "args": [], "expect": "taken"},
+        {"action": "State::set", "args": [2], "expect": "taken"},
+        {"action": "State::add", "args": [], "expect": "taken"},
+        {"action": "State::add", "args": [], "expect": "refused"},
+    ]);
+    std::fs::write(&path, case.to_string()).unwrap();
+    let (code, report) = json(&["cases", "check", c]);
+    assert_eq!(code, 0, "{report}");
+}
