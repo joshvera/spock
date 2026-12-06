@@ -32,6 +32,9 @@ pub struct RequireGoal {
     pub part: Option<u32>,
     /// The condition: the require's, or the conjunct's.
     pub span: Span,
+    /// Whether `action` is in the model's `hidden` list: the system takes it by itself, so a
+    /// refusal of it is not an input a test can try.
+    pub hidden: bool,
     /// The behavior to the state, and the action and arguments the require refuses there.
     /// `None` when no reachable state and arguments of `next` have it: a require the call
     /// sites of `next` already imply, such as a message being in the set it's chosen from.
@@ -107,6 +110,7 @@ pub fn cover_requires(
                 index: goal.index,
                 part: goal.part,
                 span: goal.span,
+                hidden: goal.hidden,
                 witness,
                 form,
                 complete,
@@ -122,20 +126,24 @@ pub(crate) struct Goal {
     pub(crate) index: u32,
     pub(crate) part: Option<u32>,
     pub(crate) span: Span,
+    /// Whether `action` is one of the model's `hidden` actions.
+    pub(crate) hidden: bool,
     /// The goal action, `a@k`.
     pub(crate) goal: ActionId,
     /// The type of the states it yields.
     state_ty: spock_ir::Ty,
 }
 
-/// The program with the negated and goal actions added, and `next` binding the goals.
+/// The program with the negated and goal actions added, and `next` binding the goals. A hidden
+/// action gets goals like any other, flagged: model checking ignores `hidden`, and its guards
+/// are as much the model's as the rest.
 pub(crate) fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| *a != program.model.init && !program.model.hidden.contains(a));
+    bound.retain(|a| *a != program.model.init);
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 
@@ -203,7 +211,8 @@ pub(crate) fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
                 },
                 span: original.span,
             });
-            goals.push(Goal { action, index, part, span, goal, state_ty: params[0].ty });
+            let hidden = program.model.hidden.contains(&action);
+            goals.push(Goal { action, index, part, span, hidden, goal, state_ty: params[0].ty });
         }
     }
     let mut body = out.actions[next.index()].body.clone();

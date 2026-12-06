@@ -76,8 +76,9 @@ pub enum Outcome {
     Matches { behavior: Vec<Matched> },
     /// A state a behavior matching the trace up to `at` can reach violates the invariant
     /// `name`. `behavior` ends in that state, whose `event` is `Some(at)` or, for a hidden
-    /// step before `at`, `None`.
-    InvariantViolated { name: String, at: usize, behavior: Vec<Matched> },
+    /// step before `at`, `None`. With partial observation the run may well not be in the one
+    /// state `behavior` shows: `census` says how many it could be in violate `name`.
+    InvariantViolated { name: String, at: usize, census: Option<Census>, behavior: Vec<Matched> },
     /// An initial state or step along a behavior matching the trace up to `at` violates the
     /// step or initial property `name`. `behavior` ends in that state.
     PropertyViolated { name: String, at: usize, behavior: Vec<Matched> },
@@ -88,6 +89,18 @@ pub enum Outcome {
     /// The check couldn't finish: at the event `at`, if it got to one, after `behavior`.
     Error { message: String, span: Option<Span>, at: Option<usize>, behavior: Vec<Matched> },
 }
+
+/// How many of the states the run could be in at a line violate an invariant: `states` of the
+/// `of` distinct states after the line's event, with those a hidden step reached before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Census {
+    pub states: usize,
+    pub of: usize,
+}
+
+/// The most states the run could be in that a violation's census goes on to count. Past it the
+/// census is left out: a hidden action can reach more states than anyone wants counted.
+const CENSUS_LIMIT: usize = 10_000;
 
 /// A state of a behavior that matches a trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1488,7 +1501,8 @@ impl Nodes {
 /// Why the check stopped before it had an answer.
 enum Stop {
     /// A state the run could be in violates an invariant: the node of that state.
-    Invariant { name: String, at: u32 },
+    /// How many of the states the run could be in at the line violate it, if they were counted.
+    Invariant { name: String, at: u32, census: Option<Census> },
     /// An initial state or step the run could take violates a property: the node of that state.
     Property { name: String, at: u32 },
     /// A state the run could be in is outside its types: the type named.
@@ -1544,6 +1558,10 @@ impl<'s> Check<'_, 's> {
         let m = &self.m;
         let (nodes, generated) = (&mut self.nodes, &mut self.generated);
         let (mut states, mut stop) = (Vec::new(), None);
+        // The first invariant an initial state fails: the run goes on to gather the states, so
+        // that the report can say how many of them fail it.
+        let mut violation = None;
+        let mut counted = true;
         let mut seen = FxHashSet::<Box<[Word]>>::default();
         grow(m.store);
         let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
@@ -1553,38 +1571,48 @@ impl<'s> Check<'_, 's> {
                 return Ok(true);
             }
             if let Some(name) = outside(m, heap.store, state, None, emitted.overflow) {
+                if violation.is_some() {
+                    return Ok(true);
+                }
                 stop = Some(Stop::Outside { name, from: None });
                 return Ok(false);
             }
             if !seen.contains(state) {
                 let id = nodes.push(state, ROOT, Step::Init, &[]);
-                match failing(checks, heap, &m.compiled.invariants, state, None, Fields::ALL) {
-                    Ok(Some(name)) => {
-                        stop = Some(Stop::Invariant { name, at: id });
-                        return Ok(false);
+                if violation.is_none() {
+                    match failing(checks, heap, &m.compiled.invariants, state, None, Fields::ALL) {
+                        Ok(Some(name)) => violation = Some((name, id)),
+                        Err(error) => {
+                            stop = Some(Stop::Spec { error, from: Some(id) });
+                            return Ok(false);
+                        }
+                        Ok(None) => {}
                     }
-                    Err(error) => {
-                        stop = Some(Stop::Spec { error, from: Some(id) });
-                        return Ok(false);
-                    }
-                    Ok(None) => {}
                 }
-                match failing(checks, heap, &m.compiled.initial, state, None, Fields::ALL) {
-                    Ok(Some(name)) => {
-                        stop = Some(Stop::Property { name, at: id });
-                        return Ok(false);
+                if violation.is_none() {
+                    match failing(checks, heap, &m.compiled.initial, state, None, Fields::ALL) {
+                        Ok(Some(name)) => {
+                            stop = Some(Stop::Property { name, at: id });
+                            return Ok(false);
+                        }
+                        Err(error) => {
+                            stop = Some(Stop::Spec { error, from: Some(id) });
+                            return Ok(false);
+                        }
+                        Ok(None) => {}
                     }
-                    Err(error) => {
-                        stop = Some(Stop::Spec { error, from: Some(id) });
-                        return Ok(false);
-                    }
-                    Ok(None) => {}
                 }
                 seen.insert(Box::<[Word]>::from(state));
                 states.push(id);
             }
             if states.len() > m.max_states {
-                stop = Some(Stop::TooMany { from: None });
+                if violation.is_none() {
+                    stop = Some(Stop::TooMany { from: None });
+                }
+                return Ok(false);
+            }
+            if violation.is_some() && states.len() > CENSUS_LIMIT {
+                counted = false;
                 return Ok(false);
             }
             Ok(true)
@@ -1594,6 +1622,9 @@ impl<'s> Check<'_, 's> {
         }
         if let Some(stop) = stop {
             return Err(stop);
+        }
+        if let Some((name, at)) = violation {
+            return Err(self.census(heap, checks, name, at, &states, counted));
         }
         self.most = self.most.max(states.len());
         Ok(states)
@@ -1641,6 +1672,10 @@ impl<'s> Check<'_, 's> {
         let any_action = heads.iter().any(|&i| m.lines[i].action.is_none());
         let (mut cur, mut args) = (vec![Word::FALSE; m.compiled.vars], Vec::new());
         let mut matched = vec![false; heads.len()];
+        // The first invariant a state fails, and the node of that state. The step goes on to
+        // gather the states, so that the report can say how many of them fail it.
+        let mut violation: Option<(String, u32)> = None;
+        let mut counted = true;
         // For each event that is a line of the system's log: the states the model's `log`
         // action maps it to from the state the run is in. Of them, the event's steps are those
         // `next` takes too, and the state itself, a stutter.
@@ -1659,7 +1694,7 @@ impl<'s> Check<'_, 's> {
             _ => None,
         };
         let mut next = 0;
-        while next < closure.len() {
+        while next < closure.len() && counted {
             let from = closure[next];
             next += 1;
             cur.copy_from_slice(self.nodes.slots(from));
@@ -1712,6 +1747,8 @@ impl<'s> Check<'_, 's> {
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
             let hits = &mut *self.hits;
             let mut stop = None;
+            let violated = &mut violation;
+            let counted = &mut counted;
             grow(m.store);
             let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
                 let site = m.site(emitted.site);
@@ -1763,6 +1800,9 @@ impl<'s> Check<'_, 's> {
                     return Ok(true);
                 }
                 if let Some(name) = outside(m, heap.store, succ, Some(&cur[..]), overflow) {
+                    if violated.is_some() {
+                        return Ok(true);
+                    }
                     stop = Some(Stop::Outside { name, from: Some(from) });
                     return Ok(false);
                 }
@@ -1775,13 +1815,12 @@ impl<'s> Check<'_, 's> {
                 // Every state already in `closure` or `after` passed the invariants. For a
                 // new state, `cur` already passed them too, so only invariants reading a
                 // changed field can fail.
-                if !seen_state && !m.compiled.invariants.is_empty() {
+                if !seen_state && violated.is_none() && !m.compiled.invariants.is_empty() {
                     let changed = m.compiled.code.layout.changed(&cur, succ);
                     match failing(checks, heap, &m.compiled.invariants, succ, None, changed) {
                         Ok(Some(name)) => {
                             let id = nodes.push(succ, from, violating_step, &args);
-                            stop = Some(Stop::Invariant { name, at: id });
-                            return Ok(false);
+                            *violated = Some((name, id));
                         }
                         Err(error) => {
                             let id = nodes.push(succ, from, violating_step, &args);
@@ -1792,7 +1831,8 @@ impl<'s> Check<'_, 's> {
                     }
                 }
                 // A step that doesn't change the state satisfies every step property (RFD0001).
-                if !m.compiled.step_properties.is_empty() && succ != &cur[..] {
+                if violated.is_none() && !m.compiled.step_properties.is_empty() && succ != &cur[..]
+                {
                     match failing(
                         checks,
                         heap,
@@ -1834,8 +1874,16 @@ impl<'s> Check<'_, 's> {
                         after[h].push(nodes.push(succ, from, step, args));
                     }
                 }
+                if violated.is_some()
+                    && closure.len() + after.iter().map(Vec::len).sum::<usize>() > CENSUS_LIMIT
+                {
+                    *counted = false;
+                    return Ok(false);
+                }
                 if closure.len() > m.max_states || after.iter().any(|a| a.len() > m.max_states) {
-                    stop = Some(Stop::TooMany { from: Some(from) });
+                    if violated.is_none() {
+                        stop = Some(Stop::TooMany { from: Some(from) });
+                    }
                     return Ok(false);
                 }
                 Ok(true)
@@ -1849,7 +1897,7 @@ impl<'s> Check<'_, 's> {
             // The lines mapped to several steps: each step must be one of next's from the one
             // before, every state between passes the invariants, and the last matches the line.
             for (h, &i) in heads.iter().enumerate() {
-                for chain in std::mem::take(&mut chains[h]) {
+                'chains: for chain in std::mem::take(&mut chains[h]) {
                     let line = &m.lines[i];
                     let last = chain.last().expect("a chain has steps");
                     if in_after[h].contains(&last.slots)
@@ -1878,13 +1926,17 @@ impl<'s> Check<'_, 's> {
                                 (&m.compiled.step_properties, Some(before)),
                             ];
                             for (n, (preds, prior)) in checks_of.into_iter().enumerate() {
+                                if violation.is_some() {
+                                    break;
+                                }
                                 let (state, next) = match prior {
                                     Some(prior) => (prior, Some(&step.slots[..])),
                                     None => (&step.slots[..], None),
                                 };
                                 match failing(checks, heap, preds, state, next, Fields::ALL) {
                                     Ok(Some(name)) if n == 0 => {
-                                        return Err(Stop::Invariant { name, at: id });
+                                        violation = Some((name, id));
+                                        continue 'chains;
                                     }
                                     Ok(Some(name)) => return Err(Stop::Property { name, at: id }),
                                     Err(error) => {
@@ -1901,6 +1953,11 @@ impl<'s> Check<'_, 's> {
                 }
             }
         }
+        if let Some((name, at)) = violation {
+            let hidden = closure[before.len()..].iter().copied();
+            let ids: Vec<u32> = after.iter().flatten().copied().chain(hidden).collect();
+            return Err(self.census(heap, checks, name, at, &ids, counted));
+        }
         if let Some(at) = recording {
             let of = &mut self.hits.of;
             if of.len() <= at as usize {
@@ -1911,6 +1968,37 @@ impl<'s> Check<'_, 's> {
         let widest = after.iter().map(Vec::len).max().unwrap_or(0);
         self.most = self.most.max(closure.len()).max(widest);
         Ok((closure, after))
+    }
+
+    /// The stop for the invariant `name`, failed by the state at node `at`: how many of the
+    /// distinct states among `ids`, and that state, fail it.
+    fn census(
+        &self,
+        heap: &mut Heap<'s>,
+        checks: &mut Vm<'_, 's>,
+        name: String,
+        at: u32,
+        ids: &[u32],
+        counted: bool,
+    ) -> Stop {
+        let invariant = self.m.compiled.invariants.iter().find(|p| p.name == name);
+        let Some(invariant) = invariant.filter(|_| counted) else {
+            return Stop::Invariant { name, at, census: None };
+        };
+        let mut seen = FxHashSet::<&[Word]>::default();
+        let mut states = 0;
+        for &id in ids.iter().chain([&at]) {
+            let slots = self.nodes.slots(id);
+            if !seen.insert(slots) {
+                continue;
+            }
+            match failing(checks, heap, std::slice::from_ref(invariant), slots, None, Fields::ALL) {
+                Ok(Some(_)) => states += 1,
+                Ok(None) => {}
+                Err(error) => return Stop::Spec { error, from: Some(id) },
+            }
+        }
+        Stop::Invariant { name, at, census: Some(Census { states, of: seen.len() }) }
     }
 
     /// The divergence at the first event: no initial state matches it.
@@ -2154,8 +2242,9 @@ impl<'s> Check<'_, 's> {
     fn stopped(&self, i: usize, stop: Stop) -> Outcome {
         let line = self.m.events[i];
         let (message, span, from) = match stop {
-            Stop::Invariant { name, at } => {
-                return Outcome::InvariantViolated { name, at: i, behavior: self.behavior(at) };
+            Stop::Invariant { name, at, census } => {
+                let behavior = self.behavior(at);
+                return Outcome::InvariantViolated { name, at: i, census, behavior };
             }
             Stop::Property { name, at } => {
                 return Outcome::PropertyViolated { name, at: i, behavior: self.behavior(at) };

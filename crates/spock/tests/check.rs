@@ -515,6 +515,79 @@ fn cover_requires_gives_each_conjunct_of_a_require_its_own_goal() {
     assert_eq!(goals, [(1, json!(1), "self.open", 0), (1, json!(2), "self.n < 2", 3)]);
 }
 
+/// Model checking ignores `hidden`, and so do guard goals: a hidden action's goals are listed,
+/// flagged, and left out of the pinned cases, as a test can't try a refusal of what the system
+/// does by itself.
+#[test]
+fn cover_guards_keeps_the_goals_of_hidden_actions_flagged() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("hide.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { n: 0..=2, done: Bool }
+        impl State {
+            action init() -> State { State { n: 0, done: false } }
+            action add(self) -> State {
+                require self.n < 2;
+                State { ..self, n: self.n + 1 }
+            }
+            action finish(self) -> State {
+                require self.n == 2;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.add(), self.finish() } }
+        }
+        model shown { init = State::init; next = State::next; deadlock = false; }
+        model hides {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            hidden = [State::finish];
+        }
+        "#,
+    )
+    .unwrap();
+    let path = spec.to_str().unwrap();
+    let goals = |model: &str| -> Vec<(String, Value)> {
+        let (code, report) = json(&["check", path, "--model", model, "--cover", "guards"]);
+        assert_eq!(code, 0, "{report}");
+        report["coverage"]["guards"]
+            .as_array()
+            .expect("guards")
+            .iter()
+            .map(|g| (g["action"].as_str().expect("a name").to_owned(), g["hidden"].clone()))
+            .collect()
+    };
+    assert_eq!(
+        goals("shown"),
+        [("State::add".into(), false.into()), ("State::finish".into(), false.into())]
+    );
+    assert_eq!(
+        goals("hides"),
+        [("State::add".into(), false.into()), ("State::finish".into(), true.into())]
+    );
+
+    let run = spock(&["check", path, "--model", "hides", "--cover", "guards"]);
+    assert!(run.stdout.contains("State::finish (hidden) require 1"), "{}", run.stdout);
+    assert!(!run.stdout.contains("State::add (hidden)"), "{}", run.stdout);
+
+    let cases = dir.path().join("cases");
+    let run = spock(&[
+        "check",
+        path,
+        "--model",
+        "hides",
+        "--cover",
+        "guards",
+        "--pin",
+        cases.to_str().unwrap(),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(cases.join("add.guard1.json").exists());
+    assert!(!cases.join("finish.guard1.json").exists());
+}
+
 #[test]
 fn cover_conditions_gives_each_condition_of_an_or_a_pair_of_rows() {
     let dir = tempfile::tempdir().unwrap();

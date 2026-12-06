@@ -26,6 +26,8 @@ pub struct GuardGoal {
     pub index: u32,
     pub part: Option<u32>,
     pub span: Span,
+    /// Whether `action` is one of the model's `hidden` actions.
+    pub hidden: bool,
 }
 
 /// The goals, and where the run held them.
@@ -73,7 +75,13 @@ pub fn validate_guards(
         let (report, hits) = validate_recording(&augmented, trace, options, backend, map);
         let goals = planned
             .iter()
-            .map(|g| GuardGoal { action: g.action, index: g.index, part: g.part, span: g.span })
+            .map(|g| GuardGoal {
+                action: g.action,
+                index: g.index,
+                part: g.part,
+                span: g.span,
+                hidden: g.hidden,
+            })
             .collect();
         let covered = Covered { form, goals, hits };
         // A negated require can make the rest of its action undefined, as `m[k]` after

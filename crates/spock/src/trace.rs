@@ -412,6 +412,7 @@ fn guards_json(
                 "action": program.actions[goal.action.index()].name,
                 "require": goal.index,
                 "part": goal.part,
+                "hidden": goal.hidden,
                 "status": status,
                 "hits": hits,
             })
@@ -445,8 +446,9 @@ fn guards_text(guards: &serde_json::Value) -> String {
         if more > 0 {
             at.push(format!("and {more} more"));
         }
+        let hidden = if goal["hidden"] == true { " (hidden)" } else { "" };
         out += &format!(
-            "  {name}#{}{part} {}: {}\n",
+            "  {name}#{}{part}{hidden} {}: {}\n",
             goal["require"],
             goal["status"].as_str().unwrap_or_default(),
             at.join(", ")

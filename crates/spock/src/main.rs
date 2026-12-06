@@ -428,6 +428,7 @@ fn requires_text(
     for goal in requires {
         let name = &program.actions[goal.action.index()].name;
         let cond = require_text(sources, goal.span).unwrap_or_default();
+        let hidden = if goal.hidden { " (hidden)" } else { "" };
         match &goal.witness {
             Some((trace, probe)) => {
                 let steps = trace.len().saturating_sub(1);
@@ -435,7 +436,7 @@ fn requires_text(
                     probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
                 let _ = writeln!(
                     text,
-                    "  {name} require {}{} ({cond}): {steps} step{}, then {name}({})",
+                    "  {name}{hidden} require {}{} ({cond}): {steps} step{}, then {name}({})",
                     goal.index,
                     part(goal.part),
                     if steps == 1 { "" } else { "s" },
@@ -445,7 +446,7 @@ fn requires_text(
             None => {
                 let _ = writeln!(
                     text,
-                    "  {name} require {}{} ({cond}): {}",
+                    "  {name}{hidden} require {}{} ({cond}): {}",
                     goal.index,
                     part(goal.part),
                     if goal.complete {
@@ -582,7 +583,8 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
         cases.push((format!("{}.json", short(&entry["action"])), inputs(&entry["trace"])));
     }
     for entry in coverage["guards"].as_array().into_iter().flatten() {
-        if entry["probe"].is_null() {
+        // A refusal of a hidden action is not an input a test can try.
+        if entry["probe"].is_null() || entry["hidden"] == true {
             continue;
         }
         let mut steps = inputs(&entry["trace"]);

@@ -341,7 +341,9 @@ model m {
     assert_eq!(code, 12);
     assert_eq!(
         report["outcome"],
-        serde_json::json!({ "kind": "invariant", "name": "State::small", "line": 3 })
+        serde_json::json!({
+            "kind": "invariant", "name": "State::small", "line": 3, "states": 1, "of": 1
+        })
     );
 
     let run = spock(d.path(), &["trace", "s.spock", "step.jsonl"]);
@@ -620,4 +622,117 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
+}
+
+/// With a hidden action the run may or may not have taken, the invariant fails in only some of
+/// the states it could be in after the line: the report says how many (exit stays 12).
+#[test]
+fn an_invariant_violated_under_partial_observation_says_in_how_many_states() {
+    let spec = r#"
+struct State { x: Int, bumped: Bool }
+impl State {
+    action init() -> State { State { x: 0, bumped: false } }
+    action step(self) -> State { Self { ..self, x: self.x + 1 } }
+    action bump(self) -> State {
+        require !self.bumped;
+        Self { x: self.x + 2, bumped: true }
+    }
+    action next(self) -> State { any { self.step(), self.bump() } }
+    fn small(self) -> Bool { self.x <= 1 }
+    fn zero(self) -> Bool { self.x == 0 }
+}
+model some {
+    init = State::init;
+    next = State::next;
+    hidden = [State::bump];
+    invariants = [State::small];
+}
+model every {
+    init = State::init;
+    next = State::next;
+    hidden = [State::bump];
+    invariants = [State::zero];
+}
+"#;
+    let trace = "{\"state\":{\"x\":0,\"bumped\":false}}\n{\"action\":\"step\"}\n";
+    let d = dir(&[("h.spock", spec), ("h.jsonl", trace)]);
+
+    // After line 2 the run is at x = 1, at x = 3 (bump, then step), or at x = 2 (the bump taken
+    // before line 2 and no step yet): `small` fails in 2 of the 3.
+    let args = ["trace", "h.spock", "h.jsonl", "--model", "some"];
+    let run = spock(d.path(), &args);
+    assert_eq!(run.code, 12, "{}", run.stdout);
+    assert!(
+        run.stdout.contains(
+            "invariant State::small is violated before line 2 of h.jsonl in 2 of 3 states the run could be in"
+        ),
+        "{}",
+        run.stdout
+    );
+    let (code, report) = json(d.path(), &args);
+    assert_eq!(code, 12);
+    assert_eq!(
+        report["outcome"],
+        serde_json::json!({
+            "kind": "invariant", "name": "State::small", "line": 2, "states": 2, "of": 3
+        })
+    );
+
+    let args = ["trace", "h.spock", "h.jsonl", "--model", "every"];
+    let run = spock(d.path(), &args);
+    assert_eq!(run.code, 12, "{}", run.stdout);
+    assert!(
+        run.stdout.contains("is violated at line 2 of h.jsonl in all 3 states the run could be in"),
+        "{}",
+        run.stdout
+    );
+    let (_, report) = json(d.path(), &args);
+    assert_eq!((&report["outcome"]["states"], &report["outcome"]["of"]), (&3.into(), &3.into()));
+}
+
+/// A hidden action's guard goals are kept in `--cover guards`, flagged `hidden`, so a tool can
+/// tell a refusal the test can try from one of what the system does by itself.
+#[test]
+fn trace_cover_guards_flags_the_goals_of_hidden_actions() {
+    let spec = r#"
+struct State { n: 0..=2, done: Bool }
+impl State {
+    action init() -> State { State { n: 0, done: false } }
+    action add(self) -> State {
+        require self.n < 2;
+        State { ..self, n: self.n + 1 }
+    }
+    action finish(self) -> State {
+        require self.n == 2;
+        State { ..self, done: true }
+    }
+    action next(self) -> State { any { self.add(), self.finish() } }
+}
+model hides {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    hidden = [State::finish];
+}
+"#;
+    let trace = "{\"state\":{\"n\":0,\"done\":false}}\n{\"action\":\"add\",\"state\":{\"n\":1}}\n";
+    let d = dir(&[("hide.spock", spec), ("hide.jsonl", trace)]);
+    let args = ["trace", "hide.spock", "hide.jsonl", "--cover", "guards"];
+    let (code, report) = json(d.path(), &args);
+    assert_eq!(code, 0, "{report}");
+    let goals: Vec<(&str, &Value, &str)> = report["guards"]["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["action"].as_str().unwrap(), &g["hidden"], g["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        goals,
+        [
+            ("State::add", &Value::Bool(false), "not_held"),
+            ("State::finish", &Value::Bool(true), "held")
+        ]
+    );
+    let run = spock(d.path(), &args);
+    assert!(run.stdout.contains("State::finish#1 (hidden) held:"), "{}", run.stdout);
 }

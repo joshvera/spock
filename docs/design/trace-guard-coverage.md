@@ -31,9 +31,19 @@ the lines after which it held and with which arguments.
 - The goal's form is an input (`--guard-form unique_cause|short_circuit`). See the first
   finding below.
 
-JSON: `guards: {form, held, total, goals: [{action, require, part, status, hits: [{line,
-after, args, states, of}]}]}`. The exit code is unchanged: this is a report, not a gate
+JSON: `guards: {form, held, total, goals: [{action, require, part, hidden, status, hits:
+[{line, after, args, states, of}]}]}`. The exit code is unchanged: this is a report, not a gate
 (RFD0016 question 4). A gate would use exit 16, as the other trace coverage gates do.
+
+Goals of hidden actions are kept. Model checking ignores `hidden`, and the guards of a hidden
+action are as much the spec's as any other, but a refusal of one is not an input a test can try:
+the system takes the action by itself. So `requires::augment` makes their goals like the
+rest, and flags them: `"hidden": true` on the goal (`check --cover guards` and
+`trace --cover guards` both; `false` otherwise), and ` (hidden)` after the action's name in the
+text. `--pin` writes no case for a hidden action's goal: its probe would be that action. Its
+witness trace is the same as for any goal. (`--cover conditions` still makes no rows for hidden
+actions.) Before this, `augment` dropped hidden actions from the actions it made goals for,
+with no reason on record.
 
 A case reached its target when its goal held after its last line, with its probe's arguments,
 in every state the run could be in.

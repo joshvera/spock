@@ -192,6 +192,8 @@ For a branch with requires `c1 .. cn`, and each `ci`:
   a vote from `s` to `i` in another term: a stale vote, which a candidate must not count.
 - the domains `next` calls an action on (`any b in self.phase1a { self.phase1b(a, b) }`)
   are guards too, and get goals as requires do.
+- a hidden action's guards get goals too, flagged `hidden` in the report and left out of
+  `--pin`: a refusal of an action the system takes by itself is not an input a test can try;
 - a goal no behavior reaches falls back to the short-circuit form, reported as such; a
   require that is undefined once an earlier one fails (`m[k]` after `require k in m`) has
   only that form.
