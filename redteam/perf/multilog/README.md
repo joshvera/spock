@@ -34,6 +34,12 @@ would still leave it at about 11 s, while depth first answers in 0.06 to 0.13 s.
 case for POR in RFD0017 is weak: drop it, and make the states per cut narrower (clocks, message
 ids, lines that see more of the state) before reaching for it.
 
+The depth-first column predates the reference semantics (RFD0008, Dec 6): a model with
+invariants, as the Paxos ones are, is now searched through depth first too, for breadth
+first's verdict. Paxos with 5 acceptors then takes 1.24 s depth first (1.13 s breadth first;
+it was 0.01 s), with the same 1,009,905 successors generated. EWD998's `trace` model checks
+no invariant, so it still stops at the first match (0.06 s).
+
 ## Reproducing
 
 ```bash

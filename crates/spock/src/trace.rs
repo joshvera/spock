@@ -27,7 +27,8 @@ pub struct TraceArgs {
     #[arg(long, value_name = "NAME=PATH")]
     log: Vec<String>,
     /// Search depth first, keeping every (state, position) seen: finds a matching behavior
-    /// quickly when lines say little, but checks invariants only on the states it visits.
+    /// quickly when lines say little and the model checks no invariant or step property;
+    /// otherwise it visits every state, as breadth first does, for the same verdict.
     #[arg(long)]
     depth_first: bool,
     /// The model to check the trace against, which a file with one model needn't name.
