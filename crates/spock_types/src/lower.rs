@@ -601,6 +601,7 @@ const SETTINGS: &[&str] = &[
     "deadlock",
     "terminal",
     "hidden",
+    "log",
     "expect",
 ];
 
@@ -4099,6 +4100,73 @@ impl<'a> Lowerer<'a> {
         Ok(ids)
     }
 
+    /// The action that maps a line of the system's own log to the steps it stands for
+    /// (RFD0008 Slice 2): an action of the state with one more parameter, the line, that
+    /// returns the state. Each of its paths stutters or calls one action: a call on a state
+    /// another call gave is two steps, which a line can't map to yet.
+    fn log_action(&self, value: &Expr, init: ActionId, next: ActionId, state: Ty) -> R<ActionId> {
+        let shape = "log names an action that maps a line to a step: `log = State::from_log`, \
+                     with `action from_log(self, line: Line) -> State`";
+        if !matches!(value.kind, ExprKind::Path(_)) {
+            return err(value.span, shape);
+        }
+        let (name, callable) = self.callable(value, "log")?;
+        let Callable::Action { id, params, ret } = callable else {
+            return err(value.span, format!("{name} isn't an action; {shape}"));
+        };
+        let problem = if id == init || id == next {
+            Some(format!(
+                "{name} is the model's {}; {shape}",
+                if id == init { "init" } else { "next" }
+            ))
+        } else if params.len() != 2 || params[0] != state || ret != state {
+            Some(format!("{name} must take `self` and one line, and return the state; {shape}"))
+        } else {
+            None
+        };
+        if let Some(message) = problem {
+            return err(value.span, message);
+        }
+        // A call on a state another call bound is a second step.
+        let mut todo = vec![(&self.program.actions[id.index()].body, Vec::new())];
+        while let Some((step, mut bound)) = todo.pop() {
+            match step {
+                ir::Step::Yield(_) | ir::Step::Stop | ir::Step::Random { .. } => {}
+                ir::Step::Let { then, .. } | ir::Step::OneOf { then, .. } => {
+                    todo.push((then, bound))
+                }
+                ir::Step::Any(branches) => {
+                    todo.extend(branches.iter().map(|b| (b, bound.clone())));
+                }
+                ir::Step::If { then, otherwise, .. } => {
+                    todo.push((otherwise, bound.clone()));
+                    todo.push((then, bound));
+                }
+                ir::Step::Match { arms, .. } => {
+                    todo.extend(arms.iter().map(|(_, b)| (b, bound.clone())));
+                }
+                ir::Step::Bind { local, action, args, then } => {
+                    let on_bound = args.first().is_some_and(
+                        |a| matches!(a.kind, ir::ExprKind::Local(l) if bound.contains(&l)),
+                    );
+                    if on_bound {
+                        let callee = &self.program.actions[action.index()].name;
+                        return err(
+                            value.span,
+                            format!(
+                                "{name} calls {callee} on a state another call gave: a line maps \
+                                 to one step of next, or none, until chained steps come"
+                            ),
+                        );
+                    }
+                    bound.push(*local);
+                    todo.push((then, bound));
+                }
+            }
+        }
+        Ok(id)
+    }
+
     /// The behavior of a model that checks only its assumptions: `init` yields nothing, so it
     /// has no states. They are the file's `State`s, or those of an empty struct if it has
     /// none. Any other setting would check nothing, so it is an error.
@@ -4254,6 +4322,9 @@ impl<'a> Lowerer<'a> {
         m.next = next;
         if let Some(value) = settings.get("hidden") {
             m.hidden = self.hidden(value, init, next, ret)?;
+        }
+        if let Some(value) = settings.get("log") {
+            m.log = Some(self.log_action(value, init, next, ret)?);
         }
         if let Some(value) = settings.get("assumptions") {
             let bool_ty = self.program.intern(Type::Bool);

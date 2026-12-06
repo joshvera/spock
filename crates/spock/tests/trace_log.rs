@@ -1,0 +1,235 @@
+//! `spock trace` on logs in the system's own terms (RFD0008 Slice 2): the model's `log`
+//! action maps each line to the steps of `next` it stands for, or to a stutter.
+
+use std::{path::Path, process::Command};
+
+use serde_json::Value;
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn spock(dir: &Path, args: &[&str]) -> Run {
+    let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(dir)
+        .env("SPOCK_CACHE_DIR", dir.join("cache"))
+        .env("NO_COLOR", "1")
+        .args(args)
+        .output()
+        .expect("spock runs");
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// A counter two processes bump, once each, and a reset that only `next` guards. The system
+/// logs `Bumped`, `Saw` and `Maybe`, which may or may not have bumped; it doesn't log losses.
+const SPEC: &str = r#"
+type Proc;
+
+struct State {
+    x: Int,
+    done: Set<Proc>,
+    lost: Int,
+}
+
+type Line =
+    | Bumped { who: Proc, value: Int }
+    | Saw { value: Int }
+    | Maybe { who: Proc }
+    | Reset
+    | Forced
+
+impl State {
+    action init() -> State {
+        State { x: 0, done: {}, lost: 0 }
+    }
+
+    action incr(self, p: Proc) -> State {
+        require !(p in self.done);
+        Self { ..self, x: self.x + 1, done: self.done | {p} }
+    }
+
+    action reset(self) -> State {
+        Self { ..self, x: 0 }
+    }
+
+    // next resets only a counter both bumped.
+    action full_reset(self) -> State {
+        require self.x == 2;
+        self.reset()
+    }
+
+    action lose(self) -> State {
+        require self.lost < 1;
+        Self { ..self, lost: self.lost + 1 }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Proc { self.incr(p) },
+            self.full_reset(),
+            self.lose(),
+        }
+    }
+
+    action from_log(self, line: Line) -> State {
+        match line {
+            Bumped { who, value } => {
+                let t = self.incr(who);
+                require t.x == value;
+                t
+            }
+            Saw { value } => {
+                require self.x == value;
+                self
+            }
+            Maybe { who } => any { self.incr(who), self },
+            Reset => self.reset(),
+            // A step next never takes: reset with one bump.
+            Forced => {
+                require self.x == 1;
+                self.reset()
+            }
+        }
+    }
+}
+
+model two {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    log = State::from_log;
+    deadlock = false;
+}
+
+model lossy {
+    type Proc = {a, b};
+    init = State::init;
+    next = State::next;
+    hidden = [State::lose];
+    log = State::from_log;
+    deadlock = false;
+}
+"#;
+
+fn setup(name: &str, lines: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(dir.path().join("counter.spock"), SPEC).unwrap();
+    std::fs::write(dir.path().join(name), lines.join("\n") + "\n").unwrap();
+    dir
+}
+
+const A1: &str = r#"{"line":{"Bumped":{"who":"a","value":1}}}"#;
+
+#[test]
+fn a_log_in_the_systems_terms_matches_through_the_log_action() {
+    let dir = setup(
+        "ok.jsonl",
+        &[
+            A1,
+            r#"{"line":{"Maybe":{"who":"b"}}}"#,
+            r#"{"line":{"Saw":{"value":2}}}"#,
+            r#"{"line":"Reset"}"#,
+        ],
+    );
+    let run = spock(dir.path(), &["trace", "counter.spock", "ok.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("matches all 5 states"), "{}", run.stdout);
+}
+
+#[test]
+fn an_ambiguous_line_keeps_both_readings_until_a_later_line_decides() {
+    // Maybe(b) bumped or not; Saw(1) says it didn't.
+    let dir = setup(
+        "amb.jsonl",
+        &[A1, r#"{"line":{"Maybe":{"who":"b"}}}"#, r#"{"line":{"Saw":{"value":1}}}"#],
+    );
+    let run = spock(dir.path(), &["trace", "counter.spock", "amb.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("at most 2 candidate states"), "{}", run.stdout);
+}
+
+#[test]
+fn a_line_the_log_action_maps_to_nothing_diverges() {
+    let dir = setup("bad.jsonl", &[A1, r#"{"line":{"Bumped":{"who":"b","value":1}}}"#]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "bad.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("no behavior of two matches line 2"), "{}", run.stdout);
+    assert!(run.stdout.contains("State::from_log maps the line to no step here"), "{}", run.stdout);
+    assert!(run.stdout.contains("State::init  // start"), "{}", run.stdout);
+}
+
+#[test]
+fn a_step_next_doesnt_take_is_no_match_for_the_line() {
+    let dir = setup("forced.jsonl", &[A1, r#"{"line":"Forced"}"#]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "forced.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("maps the line only to states that no step of State::next reaches"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn what_a_line_saw_of_the_state_must_match_too() {
+    let line = r#"{"line":{"Maybe":{"who":"a"}},"state":{"x":1}}"#;
+    let dir = setup("state.jsonl", &[line, r#"{"line":{"Saw":{"value":1}}}"#]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "state.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("at most 1 candidate state"), "{}", run.stdout);
+}
+
+#[test]
+fn hidden_steps_come_between_mapped_lines() {
+    let dir = setup("lost.jsonl", &[A1, r#"{"line":{"Saw":{"value":1}}}"#]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "lost.jsonl", "--model", "lossy"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    // With lose hidden, the run could be in a state that lost a message, or not.
+    assert!(run.stdout.contains("at most 2 candidate states"), "{}", run.stdout);
+}
+
+#[test]
+fn a_line_of_the_wrong_shape_is_an_error_not_a_divergence() {
+    let dir = setup("shape.jsonl", &[r#"{"line":{"Bumped":{"who":"c","value":1}}}"#]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "shape.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_model_without_a_log_action_refuses_mapped_lines() {
+    let spec = SPEC.replace("    log = State::from_log;\n", "");
+    let dir = setup("x.jsonl", &[A1]);
+    std::fs::write(dir.path().join("counter.spock"), spec).unwrap();
+    let run = spock(dir.path(), &["trace", "counter.spock", "x.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    let out = format!("{}{}", run.stdout, run.stderr);
+    assert!(out.contains("has no `log` action"), "{out}");
+}
+
+#[test]
+fn a_log_action_that_chains_two_calls_is_refused() {
+    let spec =
+        SPEC.replace("Reset => self.reset(),", "Reset => { let t = self.reset(); t.lose() },");
+    let dir = setup("x.jsonl", &[A1]);
+    std::fs::write(dir.path().join("counter.spock"), spec).unwrap();
+    let run = spock(dir.path(), &["trace", "counter.spock", "x.jsonl", "--model", "two"]);
+    let out = format!("{}{}", run.stdout, run.stderr);
+    assert_ne!(run.code, 0, "{out}");
+    assert!(out.contains("on a state another call gave"), "{out}");
+}
+
+#[test]
+fn the_json_report_says_why_a_mapped_line_fails() {
+    let dir = setup("forced.jsonl", &[A1, r#"{"line":"Forced"}"#]);
+    let run =
+        spock(dir.path(), &["trace", "counter.spock", "forced.jsonl", "--model", "two", "--json"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    let report: Value = serde_json::from_str(&run.stdout).expect("a JSON report");
+    assert!(run.stdout.contains("\"not_next\""), "{report}");
+}

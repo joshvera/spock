@@ -184,6 +184,8 @@ impl Run<'_> {
         };
         let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
         let note = |i: usize| match behavior[i].event {
+            // A log in the system's own terms starts at an initial state no line names.
+            Some(event) if self.line(event) == 0 => Some("start".to_owned()),
             Some(event) => Some(format!("line {}", self.line(event))),
             None => Some("hidden".to_owned()),
         };
@@ -196,8 +198,12 @@ impl Run<'_> {
     /// The behavior that matches the trace up to where it stopped, each state noted with the
     /// line it matches, or as hidden.
     fn behavior(&self, behavior: &[Matched]) -> String {
-        let lines: Vec<u32> =
-            behavior.iter().filter_map(|m| m.event).map(|e| self.line(e)).collect();
+        let lines: Vec<u32> = behavior
+            .iter()
+            .filter_map(|m| m.event)
+            .map(|e| self.line(e))
+            .filter(|&l| l > 0)
+            .collect();
         let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
             return String::new();
         };
@@ -213,6 +219,8 @@ impl Run<'_> {
         };
         let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
         let note = |i: usize| match behavior[i].event {
+            // A log in the system's own terms starts at an initial state no line names.
+            Some(event) if self.line(event) == 0 => Some("start".to_owned()),
             Some(event) => Some(format!("line {}", self.line(event))),
             None => Some("hidden".to_owned()),
         };
@@ -262,6 +270,9 @@ impl Run<'_> {
         match &miss.why {
             Why::NotEnabled => match (&miss.from, &event.action) {
                 (None, _) => vec!["the model has no initial state".to_owned()],
+                (Some(_), Some((id, _))) if Some(*id) == program.model.log => {
+                    vec![format!("{} maps the line to no step here", name(*id))]
+                }
                 (Some(_), Some((id, args))) => {
                     let args: Vec<String> = args.iter().map(|a| seen(program, a)).collect();
                     let call = if args.is_empty() {
@@ -278,6 +289,13 @@ impl Run<'_> {
                 let calls: Vec<String> =
                     lists.iter().map(|args| show::call(program, &action, args)).collect();
                 vec![format!("the spec takes {action} here only as {}", or_list(&calls))]
+            }
+            Why::NotNext { .. } => {
+                let log = event.action.as_ref().map_or_else(String::new, |(id, _)| name(*id));
+                vec![format!(
+                    "{log} maps the line only to states that no step of {} reaches",
+                    name(program.model.next)
+                )]
             }
             Why::Differs { step, differences } => {
                 let subject = match (step, &event.action) {

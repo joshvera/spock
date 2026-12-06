@@ -516,6 +516,8 @@ pub(crate) struct Compiled {
     pub vars: usize,
     pub init: Entry,
     pub next: Entry,
+    /// The model's `log` action, from a state with the line as its one argument (RFD0008).
+    pub log: Option<Param>,
     /// Checked in this order before the initial states: TLA+'s `ASSUME`s, which read no state.
     pub assumptions: Vec<Predicate>,
     /// Checked in every state found, before the invariants.
