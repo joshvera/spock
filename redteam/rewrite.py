@@ -22,7 +22,7 @@ PUNCTS = sorted(["{", "}", "(", ")", "[", "]", "<", ">", ",", ";", ":", "::", ".
                  "->", "=>", "==>", "==", "!=", "<=", ">=", "=", "!", "&&", "||", "|", "&",
                  "^", "+", "++", "-", "*", "/", "%", "_"], key=len, reverse=True)
 _SIMPLE = re.compile(r"(?P<ws>[ \t\n\x0C\r]+)|(?P<line>//[^\n]*)"
-                     r"|(?P<bv>[0-9][0-9_]*[iu](?:8|16|32|64)(?![A-Za-z0-9_]))"
+                     r"|(?P<bv>[0-9][0-9_]*[iu](?:8|16|32|64))"
                      r"|(?P<int>[0-9][0-9_]*)|(?P<word>[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+)")
 OPEN = {"{": "}", "(": ")", "[": "]"}
 
@@ -156,11 +156,14 @@ class Code:
     def split_commas(self, lo, hi, types=False):
         """Top-level comma-separated parts of sig[lo..hi): (first, last) inclusive, empty
         trailing part dropped. With `types`, `<..>` nest too (fields and parameters)."""
-        parts, s, i, angle, binder = [], lo, lo, 0, False
+        parts, s, i, angle = [], lo, lo, 0
         while i < hi:
             t = self.t(i)
-            if t in ("any", "all", "choose", "for") and self.t(i + 1) != "{":
-                binder = True  # `any x: T, y: U { .. }`: its commas separate binders
+            if t in BINDER_KEYWORDS:
+                end = binder_end(self, i, hi - 1)  # `any x: T, y: U { .. }`: binders' commas
+                if end is not None and end < hi:
+                    i = self.partner[end] + 1 if self.t(end) == "{" else end
+                    continue
             if t == "|" and i == s:
                 j = i + 1  # a closure's parameters
                 while j < hi and self.t(j) != "|":
@@ -168,15 +171,13 @@ class Code:
                 i = j + 1
                 continue
             if t in OPEN:
-                if t == "{":
-                    binder = False
                 i = self.partner[i] + 1
                 continue
             if types and t == "<":
                 angle += 1
             elif types and t == ">":
                 angle -= 1
-            if t == "," and angle == 0 and not binder:
+            if t == "," and angle == 0:
                 parts.append((s, i - 1))
                 s = i + 1
             i += 1
@@ -266,7 +267,7 @@ class Rewrite:
     """A rewritten closure. `names` maps old spellings to new ones (R1); `keeps` names the
     observables the rewrite preserves (see rewrite_fuzz.py); `note` says what was done."""
 
-    def __init__(self, rule, closure, keeps, note, names=None, model_map=None, touched=()):
+    def __init__(self, rule, closure, keeps, note, names=None, touched=()):
         self.rule, self.closure, self.keeps, self.note = rule, closure, set(keeps), note
         self.names = dict(names or {})
         self.touched = set(touched)  # actions whose guard goals may change, by name
@@ -277,7 +278,7 @@ class Rewrite:
         for k, v in other.names.items():
             if k not in self.names.values():
                 names.setdefault(k, v)
-        touched = {other.names.get(a, a) for a in self.touched} | other.touched
+        touched = {map_text(a, other.names) for a in self.touched} | other.touched
         return Rewrite(f"{self.rule}+{other.rule}", other.closure, self.keeps & other.keeps,
                        f"{self.note}; {other.note}", names, touched=touched)
 
@@ -303,7 +304,7 @@ def reserved(root):
     `== "via"`), and the model setting keys (`SETTINGS` in lower.rs)."""
     out = set(KEYWORDS) | {"Self", "_"}
     w = r'"([A-Za-z_][A-Za-z0-9_]*)"'
-    pat = re.compile(w + r'\s*\)?\s*(?:=>|\||if\b)|[!=]= ' + w + r'|\|\s*' + w + r'|\(\s*' + w + r'\s*,')
+    pat = re.compile(w + r'\s*\)?\s*(?:=>|\||if\b)|[!=]= ' + w + r'|\|\s*' + w + r'|\(\s*' + w + r'\s*,[^\n]*\)\s*(?:=>|\|)')
     for crate in ("spock_types", "spock_syntax"):
         d = os.path.join(root, "crates", crate, "src")
         for dp, _, fs in os.walk(d):
@@ -311,12 +312,22 @@ def reserved(root):
                 if f.endswith(".rs"):
                     for m in pat.finditer(read(os.path.join(dp, f))):
                         out.add(next(g for g in m.groups() if g))
-    out |= settings(root)
     # Bit-vector names the front end builds from parts (lower/bitvec.rs): types `u8`..`I64`,
     # casts `to_u8`, `wrapping_add`, `saturating_mul` and so on.
     bv = {f"{s}{n}" for s in "uUiI" for n in (8, 16, 32, 64)}
     out |= bv | {f"to_{t}" for t in bv}
     out |= {f"{m}_{op}" for m in ("wrapping", "saturating") for op in ("add", "sub", "mul", "shl", "shr")}
+    return out
+
+
+def internal_names(root):
+    """Names the front end gives the locals it makes (`frame.add("step", ..)`): they show
+    in `check --ir` like a spec's own names."""
+    out = set()
+    for dp, _, fs in os.walk(os.path.join(root, "crates", "spock_types", "src")):
+        for f in fs:
+            if f.endswith(".rs"):
+                out |= set(re.findall(r'\.add\("([A-Za-z_][A-Za-z0-9_]*)"', read(os.path.join(dp, f))))
     return out
 
 
@@ -328,37 +339,11 @@ def settings(root):
 
 # --- declarations ----------------------------------------------------------------------------
 
-def model_key_positions(code):
-    """sig indices of the words that are model setting keys (first word of a model item,
-    before `=`): those are never renamed."""
-    out = set()
-    for kw, _, s, e in code.items():
-        if kw != "model":
-            continue
-        i = s
-        while i <= e and code.t(i) != "{":
-            i += 1
-        if i > e:
-            continue
-        end = code.partner[i]
-        j = i + 1
-        start = True
-        while j < end:
-            t = code.t(j)
-            if t in OPEN:
-                j = code.partner[j] + 1
-                start = False
-                continue
-            if start and code.is_word(j) and code.t(j + 1) == "=":
-                out.add(j)
-            start = t == ";"
-            j += 1
-    return out
-
-
 def decls(closure):
     """Declared names across the closure: structs {name: [fields]}, constructors
-    {name: (type, [fields] or None)}, types, and impl members {struct: {name: kind}}."""
+    {name: (type, [fields] or None)}, types, impl members {struct: {name: kind}},
+    `globals` (every item's and member's name; constructors apart) and `dup_ctors`
+    (constructor names more than one type declares)."""
     structs, ctors, types, impls, globals_, dup = {}, {}, set(), {}, set(), set()
     for code in closure.codes().values():
         for kw, name, s, e in code.items():
@@ -385,7 +370,6 @@ def decls(closure):
                                 if code.t(j) in ctors:
                                     dup.add(code.t(j))
                                 ctors[code.t(j)] = (name, fields)
-                                globals_.add(code.t(j))
                             i = j + 1
                             continue
                         if code.t(i) in OPEN:
@@ -402,67 +386,120 @@ def decls(closure):
             "globals": globals_, "dup_ctors": dup}
 
 
-def bound_words(code, lo, hi):
-    """Words in a binding position in sig[lo..hi]: parameters, `let`/`require let`
-    patterns, binders of all/any/choose/for (`x: T`, `x in S`), closure parameters, and
-    every word of a `match` arm's pattern."""
-    out = set()
-    i = lo
-    while i <= hi:
+BINDER_KEYWORDS = {"all", "any", "choose", "for", "random"}
+OPERAND_END = {")", "]", "}", ">"}  # `>` ends a type: `any s: Set<R> { .. }`
+
+
+def binder_end(code, i, hi):
+    """For a binder keyword at sig index i (`any x in S, y: T { body }`), the index where its
+    binders end: the body's `{`, or the token that closes a comprehension (`if`, `}`).
+    A binder alternates a pattern and a domain (after `in` or `:`); in a domain, a `{` after
+    an operator or `in` is a set literal, after an operand it is the body. None if it isn't
+    a binder (`any {`)."""
+    if code.t(i + 1) == "{" or not (code.t(i) in KEYWORDS or code.t(i + 1) not in ("(", ".", "::")):
+        return None
+    j, domain = i + 1, False
+    while j <= hi:
+        t = code.t(j)
+        if t in ("if", ";", "=>", "}", ")", "]") or t is None:
+            return j
+        if t == "{":
+            prev = code.t(j - 1)
+            if domain and (prev in OPERAND_END or code.sig[j - 1].kind in ("word", "int")) \
+                    and prev not in KEYWORDS | {"in"}:
+                return j
+            j = code.partner[j] + 1
+            continue
+        if t in ("(", "["):
+            j = code.partner[j] + 1
+            continue
+        if t in ("in", ":"):
+            domain = True
+        elif t == ",":
+            domain = False
+        j += 1
+    return j
+
+
+def patterns(code):
+    """Sig ranges (first, last) of the patterns of a file: `let` and `require let`
+    patterns, binders' patterns, closure parameters, and `match` arm patterns. `type`
+    items are skipped (their `| A | B` isn't a closure)."""
+    out = []
+    skip = {i for kw, _, s, e in code.items() if kw in ("type", "struct", "use")
+            for i in range(s, e + 1)}
+    n = len(code.sig)
+    for i in range(n):
+        if i in skip:
+            continue
         t = code.t(i)
         if t == "let":
             j = i + 1
-            while j <= hi and code.t(j) not in ("=", ";"):
-                if code.is_word(j):
-                    out.add(code.t(j))
+            while j < n and code.t(j) not in ("=", ";"):
+                j = code.partner[j] + 1 if code.t(j) in OPEN else j + 1
+            out.append((i + 1, j - 1))
+        elif t in BINDER_KEYWORDS:
+            end = binder_end(code, i, n - 1)
+            if end is None:
+                continue
+            j, start, pat = i + 1, i + 1, True
+            while j < end:
+                u = code.t(j)
+                if u in OPEN:
+                    j = code.partner[j] + 1
+                    continue
+                if pat and u in ("in", ":"):
+                    out.append((start, j - 1))
+                    pat = False
+                elif u == ",":
+                    start, pat = j + 1, True
                 j += 1
-            i += 1
-            continue
-        if t in ("all", "any", "choose", "for") and code.t(i + 1) != "{":
+        elif t == "|" and (i == 0 or not (code.t(i - 1) in OPERAND_END
+                                          or code.sig[i - 1].kind in ("word", "int"))
+                           or code.t(i - 1) in KEYWORDS - {"self", "true", "false"}):
             j = i + 1
-            while j <= hi and code.t(j) not in ("{", "|", "}", ";", "if", "=>", "=="):
-                if code.is_word(j) and code.t(j + 1) in (":", "in", ",", ")"):
-                    out.add(code.t(j))
-                j += 1
-            i += 1
-            continue
-        if t == "|" and code.is_word(i + 1) and code.t(i + 2) in (":", ",", "|"):
+            while j < n and code.t(j) != "|":
+                j = code.partner[j] + 1 if code.t(j) in OPEN else j + 1
+            out.append((i + 1, j - 1))
+        elif t == "match":
             j = i + 1
-            while j <= hi and code.t(j) != "|":
-                if code.is_word(j) and code.t(j + 1) in (":", ",", "|"):
-                    out.add(code.t(j))
-                j += 1
-            i += 1
-            continue
-        if t == "match":
-            j = i + 1
-            while j <= hi and code.t(j) != "{":
+            while j < n and code.t(j) != "{":
                 j = code.partner[j] + 1 if code.t(j) in ("(", "[") else j + 1
-            if j > hi:
-                break
+            if j >= n:
+                continue
             end = code.partner[j]
-            k, in_pat = j + 1, True
+            k, start, in_pat = j + 1, j + 1, True
             while k < end:
                 u = code.t(k)
                 if u in OPEN:
-                    if in_pat:
-                        out |= {code.t(m) for m in range(k, code.partner[k]) if code.is_word(m)}
                     after_arrow = code.t(k - 1) == "=>"
                     k = code.partner[k] + 1
-                    if after_arrow and u == "{":
-                        in_pat = True
+                    if after_arrow and u == "{":  # a block arm ends at its `}`
+                        k += code.t(k) == ","
+                        start, in_pat = k, True
                     continue
-                if in_pat and code.is_word(k):
-                    out.add(code.t(k))
-                if u == "=>":
+                if in_pat and u == "=>":
+                    out.append((start, k - 1))
                     in_pat = False
-                elif u == "," and not in_pat:
-                    in_pat = True
+                elif not in_pat and u == ",":
+                    start, in_pat = k + 1, True
                 k += 1
-            i += 1
-            continue
-        i += 1
     return out
+
+
+def bound_words(code, lo, hi):
+    """Words bound in sig[lo..hi]: every word of a pattern (see `patterns`) that lies in
+    the range. Parameters are not included (see `params`)."""
+    out = set()
+    for a, b in patterns(code):
+        for m in range(max(a, lo), min(b, hi) + 1):
+            if code.is_word(m):
+                out.add(code.t(m))
+    return out
+
+
+def in_pattern(code, i, pats=None):
+    return any(a <= i <= b for a, b in (pats if pats is not None else patterns(code)))
 
 
 def params(code, p):
@@ -478,20 +515,21 @@ def params(code, p):
     return out
 
 
-def literal_sites(code, d, file_items):
+def literal_sites(code, d):
     """Struct and constructor literals in expressions: (name, open brace, close brace).
     The word must name a declared struct or constructor with fields (or be `Self`), must
-    not follow `:` or `in` (a binder's type) or `->`, and the literal must not be a
-    pattern (followed by `=>` or `|`, or after `let`)."""
+    not be a binder's type (after `:`, `in`, `->`), and must not lie in a pattern or in a
+    `struct`/`type`/`use`/`model` item."""
     out = []
-    skip = [(s, e) for kw, _, s, e in file_items if kw in ("struct", "type", "use", "model")]
+    skip = [(s, e) for kw, _, s, e in code.items() if kw in ("struct", "type", "use", "model")]
+    pats = patterns(code)
     for i in range(len(code.sig) - 1):
         if code.t(i + 1) != "{" or not (code.is_word(i) or code.t(i) == "Self"):
             continue
         w = code.t(i)
         if w != "Self" and w not in d["structs"] and not (w in d["ctors"] and d["ctors"][w][1] is not None):
             continue
-        if any(s <= i <= e for s, e in skip):
+        if any(s <= i <= e for s, e in skip) or in_pattern(code, i, pats):
             continue
         prev = code.t(i - 1)
         if prev in (":", "in", "->", "impl", "struct", "model", "spec", "let"):
@@ -499,8 +537,8 @@ def literal_sites(code, d, file_items):
         if prev == "::" and code.t(i - 3) in (":", "in", "->"):
             continue
         close = code.partner[i + 1]
-        if code.t(close + 1) in ("=>", "|", "="):
-            continue
+        if any(a == b and code.t(a) == ".." for a, b in code.split_commas(i + 2, close)):
+            continue  # a bare `..`: the rest of a pattern
         out.append((w, i + 1, close))
     return out
 
@@ -514,68 +552,116 @@ def enclosing_impl(code, i):
 
 # --- helpers for the rules ---------------------------------------------------------------
 
-def member_at(code, i):
-    """(impl name, member keyword, member name, first, last, params paren, body brace) of the
-    impl member holding sig index i, or None."""
+def impl_members(code):
+    """Every member of every `impl` of a file: (impl name, member, (open, close) of the
+    impl's body), a member being (keyword, name, first, last, params paren, body brace)."""
     for kw, name, s, e in code.items():
-        if kw == "impl" and s <= i <= e and code.t(s + 2) == "{":
-            b = s + 2
-            for m in code.members(b + 1, code.partner[b]):
-                if m[2] <= i <= m[3]:
-                    return (name,) + m
+        if kw == "impl" and code.t(s + 2) == "{":
+            body = (s + 2, code.partner[s + 2])
+            for m in code.members(body[0] + 1, body[1]):
+                yield name, m, body
+
+
+def member_at(code, i):
+    """(impl name, member) of the impl member holding sig index i, or None."""
+    for name, m, _ in impl_members(code):
+        if m[2] <= i <= m[3]:
+            return name, m
     return None
 
 
+def require_conditions(code):
+    """(first, last) sig ranges of every `require` condition, `require let` included: from
+    the word after `require` to the token before its `;`, nested blocks skipped."""
+    out = []
+    for i, t in enumerate(code.sig):
+        if t.text != "require" or t.kind != "word":
+            continue
+        j = i + 1
+        while j < len(code.sig) and code.t(j) != ";":
+            j = code.partner[j] + 1 if code.t(j) in OPEN else j + 1
+        out.append((i + 1, j - 1))
+    return out
+
+
 def touched_actions(code, idxs):
+    """Actions whose guard goals an edit at these sig indices can change: those with the
+    edit inside a `require` condition (a goal's id digests its condition's text)."""
+    conds = require_conditions(code)
     out = set()
     for i in idxs:
-        m = member_at(code, i)
-        if m and m[1] == "action":
-            out.add(f"{m[0]}::{m[2]}")
+        if any(a <= i <= b for a, b in conds):
+            m = member_at(code, i)
+            if m and m[1][0] == "action":
+                out.add(f"{m[0]}::{m[1][1]}")
     return out
 
 
 def free_words(code, lo, hi):
     """Word occurrences in sig[lo..hi] that resolve by scope: not after `.` or `::`, not
-    before `::` (a path's head), not a field name in a literal (`f:` after `{` or `,`)."""
+    a path's head (before `::`), not a field name or binder before `:` (after `{`, `,`)."""
     out = []
     for i in range(lo, hi + 1):
         if not code.is_word(i):
             continue
         if code.t(i - 1) in (".", "::") or code.t(i + 1) == "::":
             continue
+        if code.t(i + 1) == ":" and code.t(i - 1) in ("{", ","):
+            continue
         out.append(i)
     return out
 
 
-def model_settings(code, model):
-    """{key: (first, last)} sig ranges of a model's settings, following `..base`."""
-    for kw, name, s, e in code.items():
-        if kw != "model" or name != model:
-            continue
-        b = s + 2
-        if code.t(b) != "{":
-            return {}
-        end = code.partner[b]
-        out, base = {}, None
-        if code.t(b + 1) == ".." and code.is_word(b + 2):
-            base = code.t(b + 2)
-        i, start = b + 1, b + 1
-        while i < end:
-            t = code.t(i)
-            if t in OPEN:
-                i = code.partner[i] + 1
-                continue
-            if t == ";":
-                if code.is_word(start) and code.t(start + 1) == "=":
-                    out[code.t(start)] = (start + 2, i - 1)
-                start = i + 1
+def model_items(code, s):
+    """The `;`-terminated items of the model item starting at sig s: (first, last) with
+    last the `;`, after a leading `..base;` (returned apart), and the body's (open, close)."""
+    b = s + 2
+    if code.t(b) != "{":
+        return None, [], None
+    end = code.partner[b]
+    base, i = None, b + 1
+    if code.t(i) == ".." and code.is_word(i + 1):
+        base = code.t(i + 1)
+        while i < end and code.t(i) != ";":
             i += 1
-        if base:
-            inherited = model_settings(code, base)
-            inherited.update(out)
-            out = inherited
-        return out
+        i += 1
+    items, start = [], i
+    while i < end:
+        if code.t(i) in OPEN:
+            i = code.partner[i] + 1
+            continue
+        if code.t(i) == ";":
+            items.append((start, i))
+            start = i + 1
+        i += 1
+    return base, items, (b, end) if start == end else None
+
+
+def model_key_positions(code):
+    """sig indices of model setting keys (the first word of a model item, before `=`):
+    renaming leaves them as they are."""
+    out = set()
+    for kw, _, s, e in code.items():
+        if kw in ("model", "spec"):
+            for a, _ in model_items(code, s)[1]:
+                if code.is_word(a) and code.t(a + 1) == "=":
+                    out.add(a)
+    return out
+
+
+def model_settings(code, model):
+    """{key: (first, last)} sig ranges of a model's (or spec item's) settings, following
+    `..base` and `spec = name;`."""
+    for kw, name, s, e in code.items():
+        if kw in ("model", "spec") and name == model:
+            base, items, _ = model_items(code, s)
+            out = model_settings(code, base) if base else {}
+            for a, semi in items:
+                if code.t(a) == "spec" and code.t(a + 1) == "=":  # `spec = main;`
+                    out.update(model_settings(code, code.t(a + 2)))
+                elif code.is_word(a) and code.t(a + 1) == "=":
+                    out[code.t(a)] = (a + 2, semi - 1)
+            return out
     return {}
 
 
@@ -592,17 +678,16 @@ def state_and_next(closure, model):
 
 
 def find_member(closure, struct, name):
+    """(file, code, member, impl body) of `struct`'s member `name` in the closure."""
     for f, code in closure.codes().items():
-        for kw, iname, s, e in code.items():
-            if kw == "impl" and iname == struct and code.t(s + 2) == "{":
-                for m in code.members(s + 3, code.partner[s + 2]):
-                    if m[1] == name:
-                        return f, code, m, (s + 2, code.partner[s + 2])
+        for iname, m, body in impl_members(code):
+            if iname == struct and m[1] == name:
+                return f, code, m, body
     return None
 
 
-def fresh_namer(closure, reserved_set, rng):
-    taken = set(closure.words()) | reserved_set
+def fresh_namer(taken):
+    """Plain fresh spellings zq1, zq2, .. not in `taken` (which it extends)."""
     n = [0]
 
     def plain():
@@ -612,9 +697,10 @@ def fresh_namer(closure, reserved_set, rng):
             if w not in taken:
                 taken.add(w)
                 return w
-    return plain, taken
+    return plain
 
 
+# Spellings special in a code generator's target language (Rust, TypeScript, the driver).
 TARGET_WORDS = ["loop", "move", "crate", "super", "mut", "ref", "dyn", "async", "await",
                 "yield", "unsafe", "where", "Vec", "String", "Box", "Result", "Ok", "Err",
                 "Default", "Clone", "new", "default", "from", "into", "clone", "function",
@@ -632,13 +718,21 @@ def rewrite_files(closure, per_file):
 
 
 # --- the rules -------------------------------------------------------------------------------
+#
+# Each rule is `(closure, rng, ctx) -> Rewrite | None`; ctx holds `reserved` (spellings never
+# renamed), `keys` (model setting keys, renamed by position only, never produced) and
+# `model`. What a rule keeps is checked by rewrite_fuzz.py: `verdict`, `counts`,
+# `actions` and `guards` (--cover goals), `cases` (case inputs), `replay` (base cases
+# replayed), `ir` (check --ir equal modulo names), `types` (spock types equal), `weak` (R9).
 
 KEEP_ALL = {"verdict", "counts", "actions", "guards", "cases", "replay"}
+WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+")
 
 
 def r1_rename(closure, rng, ctx):
-    res = ctx["reserved"]
-    cands = sorted(closure.words() - res)
+    """A bijection from spellings to fresh ones, on every word of the closure except
+    reserved spellings and model setting keys; a renamed module's file is renamed too."""
+    cands = sorted(closure.words() - ctx["reserved"])
     if not cands:
         return None
     mode = rng.random()
@@ -648,181 +742,136 @@ def r1_rename(closure, rng, ctx):
         chosen = [w for w in cands if rng.random() < 0.3] or [rng.choice(cands)]
     else:
         chosen = [rng.choice(cands)]
-    plain, taken = fresh_namer(closure, res, rng)
+    taken = closure.words() | ctx["reserved"] | ctx["keys"]
+    plain = fresh_namer(taken)
     names = {}
     for w in chosen:
         r = rng.random()
-        new = None
-        if r < 0.3:
-            opts = [t for t in TARGET_WORDS if t not in taken and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t)]
+        if r < 0.3:  # special in a code generator's target language
+            opts = [t for t in TARGET_WORDS if t not in taken]
             new = rng.choice(opts) if opts else None
-        elif r < 0.45:
-            v = w[0].swapcase() + w[1:]
-            new = v if v not in taken and v != w else None
-        elif r < 0.55:
-            v = "_" + w if not w.startswith("_") else w.lstrip("_") or None
-            new = v if v and v not in taken and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+", v) else None
+        elif r < 0.45:  # differs only in case
+            new = w[0].swapcase() + w[1:]
+        elif r < 0.55:  # differs only by a leading underscore
+            new = w.lstrip("_") if w.startswith("_") else "_" + w
         elif r < 0.6:
-            v = (w + "_" + "x" * 200)[:240]
-            new = v if v not in taken else None
-        new = new or plain()
+            new = (w + "_" + "x" * 200)[:240]
+        else:
+            new = None
+        if not new or new in taken or not WORD.fullmatch(new):
+            new = plain()
         taken.add(new)
         names[w] = new
 
     def per_file(f, code):
         keys = model_key_positions(code)
-        edits = []
-        for i, t in enumerate(code.sig):
-            if t.kind == "word" and t.text in names and i not in keys:
-                edits.append((t.pos, t.end, names[t.text]))
-        return apply_edits(code.src, edits)
+        return apply_edits(code.src, [(t.pos, t.end, names[t.text]) for i, t in enumerate(code.sig)
+                                      if t.kind == "word" and t.text in names and i not in keys])
     out = rewrite_files(closure, per_file)
     files = {}
     for f, t in out.files.items():
         stem = f[:-len(".spock")]
-        files[names.get(stem, stem) + ".spock" if f != closure.main else f] = t
-    out = Closure(files, closure.main)
-    return Rewrite("R1", out, KEEP_ALL | {"ir", "codegen"},
+        files[f if f == closure.main else names.get(stem, stem) + ".spock"] = t
+    return Rewrite("R1", Closure(files, closure.main), KEEP_ALL | {"ir", "codegen"},
                    f"rename {len(names)} of {len(cands)}", names)
 
 
-def _segments(code, starts, lo_char, hi_char):
-    """Text pieces from each start (sig index) to the next, the last up to hi_char."""
-    segs = []
-    for k, s in enumerate(starts):
-        a = code.sig[s].pos
-        b = code.sig[starts[k + 1]].pos if k + 1 < len(starts) else hi_char
-        seg = code.src[a:b]
-        segs.append(seg if seg.endswith("\n") else seg + "\n")
-    return segs
+def _shuffled(rng, xs):
+    order = xs[:]
+    rng.shuffle(order)
+    return order if order != xs else None
 
 
 def r2_reorder_items(closure, rng, ctx):
+    """Shuffles a file's top-level items, or an impl's members, or a model's items."""
     changed = [False]
 
     def per_file(f, code):
-        edits = []
         items = code.items()
-        if len(items) > 1 and rng.random() < 0.6:
+        if len(items) > 1 and rng.random() < 0.5:
             starts = [s for _, _, s, _ in items]
-            segs = _segments(code, starts, None, len(code.src))
-            order = segs[:]
-            rng.shuffle(order)
-            if order != segs:
+            ends = [code.sig[x].pos for x in starts[1:]] + [len(code.src)]
+            segs = [code.src[code.sig[a].pos:b] for a, b in zip(starts, ends)]
+            segs = [x if x.endswith("\n") else x + "\n" for x in segs]
+            order = _shuffled(rng, segs)
+            if order:
                 changed[0] = True
-                edits.append((code.sig[starts[0]].pos, len(code.src), "".join(order)))
-                return apply_edits(code.src, edits)
+                return apply_edits(code.src, [(code.sig[starts[0]].pos, len(code.src), "".join(order))])
+        edits = []
         for kw, name, s, e in items:
             if kw == "impl" and code.t(s + 2) == "{" and rng.random() < 0.7:
-                b, c = s + 2, code.partner[s + 2]
-                ms = code.members(b + 1, c)
-                if len(ms) < 2:
-                    continue
-                starts = [m[2] for m in ms]
-                segs = _segments(code, starts, None, code.sig[ms[-1][3]].end)
-                segs[-1] = code.src[code.sig[starts[-1]].pos:code.sig[ms[-1][3]].end] + "\n"
-                order = segs[:]
-                rng.shuffle(order)
-                if order != segs:
-                    changed[0] = True
-                    edits.append((code.sig[starts[0]].pos, code.sig[ms[-1][3]].end,
-                                  "    ".join(order).rstrip("\n")))
-            elif kw == "model" and code.t(s + 2) == "{" and rng.random() < 0.5:
-                b, c = s + 2, code.partner[s + 2]
-                parts, i, start = [], b + 1, b + 1
-                if code.t(b + 1) == "..":
-                    while code.t(i) != ";":
-                        i += 1
-                    i += 1
-                    start = i
-                first = start
-                while i < c:
-                    if code.t(i) in OPEN:
-                        i = code.partner[i] + 1
-                        continue
-                    if code.t(i) == ";":
-                        parts.append(code.chars(start, i))
-                        start = i + 1
-                    i += 1
-                if len(parts) < 2 or start != c:
-                    continue
-                order = parts[:]
-                rng.shuffle(order)
-                if order != parts:
-                    changed[0] = True
-                    edits.append((code.sig[first].pos, code.sig[c - 1].end,
-                                  "\n    ".join(order)))
+                ms = code.members(s + 3, code.partner[s + 2])
+                texts = [code.chars(m[2], m[3]) for m in ms]
+                order = _shuffled(rng, texts) if len(ms) > 1 else None
+                if order:
+                    edits += [(code.sig[m[2]].pos, code.sig[m[3]].end, t) for m, t in zip(ms, order)]
+            elif kw == "model" and rng.random() < 0.5:
+                _, its, whole = model_items(code, s)
+                texts = [code.chars(x, y) for x, y in its]
+                order = _shuffled(rng, texts) if whole and len(its) > 1 else None
+                if order:
+                    edits += [(code.sig[x].pos, code.sig[y].end, t) for (x, y), t in zip(its, order)]
+        changed[0] |= bool(edits)
         return apply_edits(code.src, edits)
     out = rewrite_files(closure, per_file)
-    if not changed[0]:
-        return None
-    return Rewrite("R2", out, KEEP_ALL, "reorder items")
+    return Rewrite("R2", out, KEEP_ALL, "reorder items") if changed[0] else None
 
 
 def r3_reorder_literal_fields(closure, rng, ctx):
+    """Permutes the `name: expr` entries of a literal (`..base` stays first)."""
     d = decls(closure)
-    touched = set()
-    n = [0]
+    touched, n = set(), [0]
 
     def per_file(f, code):
-        edits = []
-        done = []
-        for w, ob, cb in literal_sites(code, d, code.items()):
-            if any(a <= ob <= b for a, b in done):
+        edits, done = [], []
+        for w, ob, cb in literal_sites(code, d):
+            if any(a <= ob <= b for a, b in done) or rng.random() < 0.5:
                 continue
             parts = code.split_commas(ob + 1, cb)
-            head = [p for p in parts[:1] if code.t(p[0]) == ".."]
-            rest = parts[len(head):]
-            if len(rest) < 2 or rng.random() < 0.5:
-                continue
+            rest = parts[1:] if parts and code.t(parts[0][0]) == ".." else parts
             texts = [code.chars(a, b) for a, b in rest]
-            order = texts[:]
-            rng.shuffle(order)
-            if order == texts:
-                continue
-            edits.append((code.sig[rest[0][0]].pos, code.sig[rest[-1][1]].end, ", ".join(order)))
-            done.append((ob, cb))
-            touched.update(touched_actions(code, [ob]))
-            n[0] += 1
+            order = _shuffled(rng, texts) if len(rest) > 1 else None
+            if order:
+                edits.append((code.sig[rest[0][0]].pos, code.sig[rest[-1][1]].end, ", ".join(order)))
+                done.append((ob, cb))
+                touched.update(touched_actions(code, [ob]))
+                n[0] += 1
         return apply_edits(code.src, edits)
     out = rewrite_files(closure, per_file)
-    if not n[0]:
+    return Rewrite("R3", out, KEEP_ALL, f"reorder fields of {n[0]} literals",
+                   touched=touched) if n[0] else None
+
+
+STEP_ONLY = {"one_of", "random"}
+
+
+def _next_member(closure, ctx):
+    sn = state_and_next(closure, ctx["model"])
+    found = find_member(closure, *sn) if sn else None
+    if not found:
         return None
-    return Rewrite("R3", out, KEEP_ALL, f"reorder fields of {n[0]} literals", touched=touched)
+    f, code, m, body = found
+    if params(code, m[4]) != [("self", None)]:
+        return None
+    if any(code.t(i) in STEP_ONLY for i in range(m[5], code.partner[m[5]])):
+        return None  # a random next is its arms (RFD0012): nothing may wrap or join them
+    step = code.statements(m[5] + 1, code.partner[m[5]])[-1]
+    return (sn[0], f, code, m, body, step) if step else None
 
 
 def r4_dead_action(closure, rng, ctx):
-    sn = state_and_next(closure, ctx["model"])
-    if not sn:
-        return None
-    st, nx = sn
-    found = find_member(closure, st, nx)
-    if not found:
-        return None
-    f, code, m, (ib, ic) = found
-    ps = params(code, m[4])
-    if ps != [("self", None)]:
-        return None
+    """Adds `action zq_dead(self) -> S { require false; self }` as a branch of next."""
+    found = _next_member(closure, ctx)
     name = "zq_dead"
-    if name in closure.words():
+    if not found or name in closure.words():
         return None
-    body = m[5]
-    if any(code.t(i) in STEP_ONLY for i in range(body, code.partner[body])):
-        return None  # a random next: each arm is one draw, so no branch can be added
-    stmts = code.statements(body + 1, code.partner[body])
-    step = stmts[-1]
-    if step is None:
-        return None
-    a, b = step
-    edits = []
+    st, f, code, m, body, (a, b) = found
     if code.t(a) == "any" and code.t(a + 1) == "{" and code.partner[a + 1] == b:
-        close = b
-        sep = "" if code.t(close - 1) == "," else ","
-        edits.append((code.sig[close].pos, code.sig[close].pos, f"{sep} self.{name}() "))
+        sep = "" if code.t(b - 1) == "," else ","
+        edits = [(code.sig[b].pos, code.sig[b].pos, f"{sep} self.{name}() ")]
     else:
-        edits.append((code.sig[a].pos, code.sig[b].end,
-                      f"any {{ {{ {code.chars(a, b)} }}, self.{name}() }}"))
-    edits.append((code.sig[ic].pos, code.sig[ic].pos,
+        edits = [(code.sig[a].pos, code.sig[b].end, f"any {{ {{ {code.chars(a, b)} }}, self.{name}() }}")]
+    edits.append((code.sig[body[1]].pos, code.sig[body[1]].pos,
                   f"\n    action {name}(self) -> {st} {{ require false; self }}\n"))
     files = dict(closure.files)
     files[f] = apply_edits(code.src, edits)
@@ -831,6 +880,7 @@ def r4_dead_action(closure, rng, ctx):
 
 
 def r5_constant_field(closure, rng, ctx):
+    """Adds `zq_k: 0..=0` to the state struct and `zq_k: 0` to its literals."""
     sn = state_and_next(closure, ctx["model"])
     if not sn:
         return None
@@ -838,33 +888,26 @@ def r5_constant_field(closure, rng, ctx):
     d = decls(closure)
     if st not in d["structs"] or "zq_k" in closure.words():
         return None
-    touched = set()
-    ok = [True]
-    found = [False]
+    touched, ok, found = set(), [True], [False]
 
     def per_file(f, code):
         edits = []
         for kw, name, s, e in code.items():
-            if kw == "struct" and name == st and code.t(s + 2) == "{":
+            if f == closure.main and kw == "struct" and name == st and code.t(s + 2) == "{":
                 found[0] = True
                 c = code.partner[s + 2]
-                sep = " " if code.t(c - 1) == "," else ", "
+                sep = " " if code.t(c - 1) in (",", "{") else ", "
                 edits.append((code.sig[c].pos, code.sig[c].pos, f"{sep}zq_k: 0..=0 "))
-        # a pattern of the struct would need the new field: ineligible
+        pats = patterns(code)
         for i in range(len(code.sig) - 1):
-            if code.t(i) in (st, "Self") and code.t(i + 1) == "{":
-                close = code.partner[i + 1]
-                if code.t(close + 1) in ("=>", "|", "=") or code.t(i - 1) == "let":
-                    ok[0] = False
-        for w, ob, cb in literal_sites(code, d, code.items()):
-            if w == "Self" and enclosing_impl(code, ob) != st:
-                continue
-            if w not in (st, "Self"):
-                continue
-            if code.t(ob + 1) == "..":
-                continue
-            edits.append((code.sig[ob].end, code.sig[ob].end, " zq_k: 0,"))
-            touched.update(touched_actions(code, [ob]))
+            if code.t(i) in (st, "Self") and code.t(i + 1) == "{" and in_pattern(code, i, pats):
+                ok[0] = False  # a pattern of the struct would need the field too
+        for w, ob, cb in literal_sites(code, d):
+            if f != closure.main or code.t(ob - 2) == "::":
+                continue  # another module's struct of the same name
+            if (w == st or (w == "Self" and enclosing_impl(code, ob) == st)) and code.t(ob + 1) != "..":
+                edits.append((code.sig[ob].end, code.sig[ob].end, " zq_k: 0,"))
+                touched.update(touched_actions(code, [ob]))
         return apply_edits(code.src, edits)
     out = rewrite_files(closure, per_file)
     if not ok[0] or not found[0]:
@@ -873,19 +916,15 @@ def r5_constant_field(closure, rng, ctx):
 
 
 def r6_require_true(closure, rng, ctx):
+    """Inserts `require true;` before a statement or the step of an action's body."""
     sites = []
     for f, code in closure.codes().items():
-        for kw, name, s, e in code.items():
-            if kw == "impl" and code.t(s + 2) == "{":
-                for m in code.members(s + 3, code.partner[s + 2]):
-                    if m[0] != "action":
-                        continue
-                    body = m[5]
-                    if any(code.t(i) == "random" for i in range(body, code.partner[body])):
-                        continue  # a random next's top must be its arms (RFD0012)
-                    for st in code.statements(body + 1, code.partner[body]):
-                        if st is not None:
-                            sites.append((f, code, st[0], f"{name}::{m[1]}"))
+        for iname, m, _ in impl_members(code):
+            if m[0] != "action" or any(code.t(i) == "random" for i in range(m[5], m[3])):
+                continue  # a random next's top must be its arms (RFD0012)
+            for st in code.statements(m[5] + 1, code.partner[m[5]]):
+                if st is not None:
+                    sites.append((f, code, st[0], f"{iname}::{m[1]}"))
     if not sites:
         return None
     f, code, i, act = rng.choice(sites)
@@ -895,114 +934,91 @@ def r6_require_true(closure, rng, ctx):
                    f"require true in {act}", touched={act})
 
 
-STEP_ONLY = {"one_of", "random"}
+def _fresh(closure, base):
+    name = base
+    while name in closure.words():
+        name += "_"
+    return name
 
 
 def r7_extract_guard(closure, rng, ctx):
+    """`require E;` becomes `require self.zq_g(p, ..);` with `fn zq_g(self, p: T, ..) -> Bool
+    { E }` in the same impl. E's free words must be parameters of the action, words bound
+    in E (and not elsewhere in the action), or globals no pattern of the action binds."""
     sites = []
     for f, code in closure.codes().items():
-        for kw, iname, s, e in code.items():
-            if kw != "impl" or code.t(s + 2) != "{":
+        for iname, m, body in impl_members(code):
+            ps = params(code, m[4]) if m[0] == "action" else None
+            if ps is None:
                 continue
-            for m in code.members(s + 3, code.partner[s + 2]):
-                if m[0] != "action":
-                    continue
-                ps = params(code, m[4])
-                if ps is None:
-                    continue
-                body = m[5]
-                for st in code.statements(body + 1, code.partner[body])[:-1]:
-                    if code.t(st[0]) == "require" and code.t(st[0] + 1) != "let":
-                        sites.append((f, code, iname, m, ps, st, (s + 2, code.partner[s + 2])))
+            for st in code.statements(m[5] + 1, code.partner[m[5]])[:-1]:
+                if code.t(st[0]) == "require" and code.t(st[0] + 1) != "let":
+                    sites.append((f, code, iname, m, ps, st, body))
     rng.shuffle(sites)
-    for f, code, iname, m, ps, (a, semi), (ib, ic) in sites:
+    for f, code, iname, m, ps, (a, semi), body in sites:
         lo, hi = a + 1, semi - 1
-        body = m[5]
         pn = {p for p, _ in ps if p != "self"}
         inner = bound_words(code, lo, hi)
         outside = bound_words(code, m[2], lo - 1) | bound_words(code, hi + 1, m[3])
-        words = [code.t(i) for i in free_words(code, lo, hi)]
-        if set(words) & STEP_ONLY:
+        words = {code.t(i) for i in free_words(code, lo, hi)}
+        # A word both bound inside E and bound or a parameter outside it may name both:
+        # the tool can't tell which occurrence is which, so the site is ineligible.
+        if words & STEP_ONLY or inner & (outside | pn) or (words - pn) & outside:
             continue
-        used, okay = [], True
-        for w in words:
-            if w in inner and w not in pn:
-                continue
-            if w in pn:
-                if w in outside:
-                    okay = False
-                    break
-                if w not in used:
-                    used.append(w)
-            elif w in outside:
-                okay = False
-                break
-        if not okay:
-            continue
+        used = [p for p, _ in ps if p in words]
+        fname = _fresh(closure, "zq_g")
         has_self = ("self", None) in ps
-        fname = "zq_g"
-        while fname in closure.words():
-            fname += "_"
-        used = [p for p, _ in ps if p in used]
         sig = ", ".join((["self"] if has_self else []) + [f"{p}: {t}" for p, t in ps if p in used])
         call = (f"self.{fname}({', '.join(used)})" if has_self
                 else f"{iname}::{fname}({', '.join(used)})")
-        edits = [(code.sig[lo].pos, code.sig[hi].end, call),
-                 (code.sig[ic].pos, code.sig[ic].pos,
-                  f"\n    fn {fname}({sig}) -> Bool {{ {code.chars(lo, hi)} }}\n")]
         files = dict(closure.files)
-        files[f] = apply_edits(code.src, edits)
+        files[f] = apply_edits(code.src, [
+            (code.sig[lo].pos, code.sig[hi].end, call),
+            (code.sig[body[1]].pos, code.sig[body[1]].pos,
+             f"\n    fn {fname}({sig}) -> Bool {{ {code.chars(lo, hi)} }}\n")])
         return Rewrite("R7", Closure(files, closure.main), KEEP_ALL,
                        f"extract a require of {iname}::{m[1]}", touched={f"{iname}::{m[1]}"})
     return None
 
 
 def r8_inline_fn(closure, rng, ctx):
+    """`self.f()` of a non-recursive `fn f(self) -> T` of the same impl becomes `(E)`, or
+    `({ LETS; E })` when the body has lets, where no free word of the body is bound in the
+    caller."""
     cands = []
     for f, code in closure.codes().items():
-        for kw, iname, s, e in code.items():
-            if kw != "impl" or code.t(s + 2) != "{":
+        for iname, m, _ in impl_members(code):
+            if m[0] != "fn" or params(code, m[4]) != [("self", None)]:
                 continue
-            ms = code.members(s + 3, code.partner[s + 2])
-            for m in ms:
-                if m[0] != "fn" or params(code, m[4]) != [("self", None)]:
-                    continue
-                body = m[5]
-                bl, bh = body + 1, code.partner[body] - 1
-                if bl > bh or any(code.t(i) == m[1] for i in range(bl, bh + 1)):
-                    continue
-                stmts = code.statements(bl, bh + 1)
-                if stmts[-1] is None:
-                    continue
-                if any(code.t(st[0]) != "let" for st in stmts[:-1]):
-                    continue
-                text = code.chars(bl, bh)
-                repl = f"({text})" if len(stmts) == 1 else f"({{ {text} }})"
-                free = {code.t(i) for i in free_words(code, bl, bh)} - bound_words(code, bl, bh)
-                cands.append((iname, m[1], repl, free))
+            bl, bh = m[5] + 1, code.partner[m[5]] - 1
+            if bl > bh or any(code.t(i) == m[1] for i in range(bl, bh + 1)):
+                continue
+            stmts = code.statements(bl, bh + 1)
+            if stmts[-1] is None or any(code.t(x) != "let" for x, _ in stmts[:-1]):
+                continue
+            text = code.chars(bl, bh)
+            free = {code.t(i) for i in free_words(code, bl, bh)} - bound_words(code, bl, bh)
+            cands.append((f, iname, m[1], f"({text})" if len(stmts) == 1 else f"({{ {text} }})", free))
     rng.shuffle(cands)
-    for iname, fname, repl, free in cands:
-        touched = set()
-        n = [0]
+    for home, iname, fname, repl, free in cands:
+        touched, n = set(), [0]
 
         def per_file(f, code):
             edits = []
-            for kw, name, s, e in code.items():
-                if kw != "impl" or name != iname or code.t(s + 2) != "{":
+            if f != home:  # an impl of another file's struct of the same name
+                return code.src
+            for name, m, _ in impl_members(code):
+                caller = bound_words(code, m[2], m[3]) | {p for p, _ in (params(code, m[4]) or [])}
+                if name != iname or free & caller:
                     continue
-                for m in code.members(s + 3, code.partner[s + 2]):
-                    caller_bound = bound_words(code, m[2], m[3]) | \
-                        {p for p, _ in (params(code, m[4]) or [])}
-                    if free & caller_bound:
-                        continue
-                    for i in range(m[5], m[3] - 3):
-                        if (code.t(i) == "self" and code.t(i + 1) == "." and code.t(i + 2) == fname
-                                and code.t(i + 3) == "(" and code.t(i + 4) == ")"
-                                and code.t(i - 1) != "." and rng.random() < 0.7):
-                            edits.append((code.sig[i].pos, code.sig[i + 4].end, repl))
-                            n[0] += 1
-                            if m[0] == "action":
-                                touched.add(f"{iname}::{m[1]}")
+                for i in range(m[5], m[3] - 3):
+                    if (code.t(i) == "self" and code.t(i + 1) == "." and code.t(i + 2) == fname
+                            and code.t(i + 3) == "(" and code.t(i + 4) == ")"
+                            and code.t(i - 1) != "." and rng.random() < 0.7):
+                        edits.append((code.sig[i].pos, code.sig[i + 4].end, repl))
+                        n[0] += 1
+                        if m[0] == "action":
+                            touched.add(f"{iname}::{m[1]}")
             return apply_edits(code.src, edits)
         out = rewrite_files(closure, per_file)
         if n[0]:
@@ -1012,92 +1028,76 @@ def r8_inline_fn(closure, rng, ctx):
 
 
 def r9_reorder_next(closure, rng, ctx):
-    sn = state_and_next(closure, ctx["model"])
-    if not sn:
-        return None
-    found = find_member(closure, *sn)
+    """Shuffles the branches of next's top-level `any { .. }`."""
+    found = _next_member(closure, ctx)
     if not found:
         return None
-    f, code, m, _ = found
-    body = m[5]
-    step = code.statements(body + 1, code.partner[body])[-1]
-    if step is None:
-        return None
-    a, b = step
+    st, f, code, m, body, (a, b) = found
     if not (code.t(a) == "any" and code.t(a + 1) == "{" and code.partner[a + 1] == b):
         return None
     parts = code.split_commas(a + 2, b)
-    if len(parts) < 2:
-        return None
     texts = [code.chars(x, y) for x, y in parts]
-    order = texts[:]
-    while order == texts:
-        rng.shuffle(order)
+    order = _shuffled(rng, texts) if len(parts) > 1 else None
+    if not order:
+        return None
     files = dict(closure.files)
-    files[f] = apply_edits(code.src, [(code.sig[parts[0][0]].pos, code.sig[parts[-1][1]].end,
-                                       ", ".join(order))])
-    return Rewrite("R9", Closure(files, closure.main),
-                   {"weak", "actions", "guards", "replay"}, "reorder next's branches")
+    files[f] = apply_edits(code.src, [(code.sig[x].pos, code.sig[y].end, t)
+                                      for (x, y), t in zip(parts, order)])
+    return Rewrite("R9", Closure(files, closure.main), {"weak", "actions", "guards", "replay"},
+                   "reorder next's branches")
 
 
 LAYOUT = ["  ", "\n", "\n\n    ", " /* zq */ ", " // zq\n", "\t", " /* a /* nested */ b */ "]
 
 
 def r10_layout(closure, rng, ctx):
+    """Whitespace and comments between tokens; inside a require's condition, only resized
+    whitespace (goal ids digest the condition with whitespace runs collapsed)."""
     def per_file(f, code):
-        inside = set()  # boundaries (i, i+1) within a require's condition
-        for i, t in enumerate(code.sig):
-            if t.text == "require" and t.kind == "word":
-                j = i + 1
-                while j < len(code.sig) and code.t(j) != ";":
-                    j += 1
-                inside.update(range(i + 1, j - 1))
+        inside = set()  # sig i such that the gap before sig i+1 is in a condition
+        for a, b in require_conditions(code):
+            inside.update(range(a, b))
         out, at = [], 0
-        for i in range(len(code.sig)):
-            t = code.sig[i]
+        for i, t in enumerate(code.sig):
             gap = code.src[at:t.pos]
-            boundary_inside = (i - 1) in inside
-            if i == 0 or rng.random() < 0.75:
-                out.append(gap)
-            elif boundary_inside:
-                if gap and gap.isspace():
-                    gap = rng.choice([" ", "   ", "\n        "])
-                out.append(gap)
-            else:
-                out.append(gap + rng.choice(LAYOUT) if gap else rng.choice(LAYOUT))
-            out.append(t.text)
+            if i and rng.random() >= 0.75:
+                if i - 1 in inside:
+                    if gap and gap.isspace():
+                        gap = rng.choice([" ", "   ", "\n        "])
+                else:
+                    gap += rng.choice(LAYOUT)
+            out += [gap, t.text]
             at = t.end
         out.append(code.src[at:])
         return "".join(out)
     return Rewrite("R10", rewrite_files(closure, per_file), KEEP_ALL | {"ir", "types"}, "layout")
 
 
+DECL_HEADS = {"const", "fn", "action", "type", "struct", "model", "impl", "spec", "use"}
+
+
 def r12_qualify(closure, rng, ctx):
+    """`Read` to `Pc::Read`, and back where `Read` names nothing else: only for
+    constructors declared in the same file, declared once, never bound by a pattern of the
+    file, and spelled unlike any other global (a const or fn wins over a constructor)."""
     d = decls(closure)
-    others = d["types"] | set(d["structs"]) | {m for ms in d["impls"].values() for m in ms} \
-        | d["dup_ctors"]
-    n = [0]
-    touched = set()
+    others = d["globals"] | d["dup_ctors"] | ctx["reserved"]
+    touched, n = set(), [0]
 
     def per_file(f, code):
         mine = decls(Closure({f: code.src}, f))["ctors"]
-        local_ctors = {c for c in mine if c not in d["dup_ctors"]}
         bound = bound_words(code, 0, len(code.sig) - 1)
+        ok = {c for c in mine if c not in others and c not in bound}
         skip = [(s, e) for kw, _, s, e in code.items() if kw in ("type", "struct", "use", "model")]
         edits = []
         for i in range(len(code.sig)):
-            if any(s <= i <= e for s, e in skip) or rng.random() < 0.5:
+            if any(s <= i <= e for s, e in skip) or code.t(i - 1) in DECL_HEADS or rng.random() < 0.5:
                 continue
             w = code.t(i)
-            if w in ctx["reserved"]:
-                continue
-            if (code.is_word(i) and w in local_ctors and w not in bound and w not in others
-                    and code.t(i - 1) not in (".", "::") and code.t(i + 1) != "::"):
+            if code.is_word(i) and w in ok and code.t(i - 1) not in (".", "::") and code.t(i + 1) != "::":
                 edits.append((code.sig[i].pos, code.sig[i].pos, f"{mine[w][0]}::"))
-            elif (code.is_word(i) and code.t(i + 1) == "::" and code.is_word(i + 2)
-                  and code.t(i + 2) in local_ctors and mine[code.t(i + 2)][0] == w
-                  and code.t(i + 2) not in bound and code.t(i + 2) not in others
-                  and code.t(i - 1) != "::"):
+            elif (code.is_word(i) and code.t(i + 1) == "::" and code.t(i + 2) in ok
+                  and mine[code.t(i + 2)][0] == w and code.t(i - 1) != "::"):
                 edits.append((code.sig[i].pos, code.sig[i + 2].pos, ""))
             else:
                 continue
@@ -1105,20 +1105,18 @@ def r12_qualify(closure, rng, ctx):
             touched.update(touched_actions(code, [i]))
         return apply_edits(code.src, edits)
     out = rewrite_files(closure, per_file)
-    if not n[0]:
-        return None
     return Rewrite("R12", out, KEEP_ALL | {"ir"}, f"(un)qualify {n[0]} constructors",
-                   touched=touched)
+                   touched=touched) if n[0] else None
 
 
 def r13_shorthand(closure, rng, ctx):
+    """`S { x }` to `S { x: x }` and back, in literals (not patterns)."""
     d = decls(closure)
-    n = [0]
-    touched = set()
+    touched, n = set(), [0]
 
     def per_file(f, code):
         edits = []
-        for w, ob, cb in literal_sites(code, d, code.items()):
+        for w, ob, cb in literal_sites(code, d):
             for a, b in code.split_commas(ob + 1, cb):
                 if rng.random() < 0.5:
                     continue
@@ -1132,23 +1130,22 @@ def r13_shorthand(closure, rng, ctx):
                 touched.update(touched_actions(code, [a]))
         return apply_edits(code.src, edits)
     out = rewrite_files(closure, per_file)
-    if not n[0]:
-        return None
-    return Rewrite("R13", out, KEEP_ALL | {"ir"}, f"shorthand at {n[0]} fields", touched=touched)
+    return Rewrite("R13", out, KEEP_ALL | {"ir"}, f"shorthand at {n[0]} fields",
+                   touched=touched) if n[0] else None
 
 
 def r14_self(closure, rng, ctx):
+    """`Self { .. }` to `S { .. }` and back inside `impl S`, S a struct of the same file."""
     d = decls(closure)
-    n = [0]
-    touched = set()
+    touched, n = set(), [0]
 
     def per_file(f, code):
         edits = []
-        for w, ob, cb in literal_sites(code, d, code.items()):
-            st = enclosing_impl(code, ob)
-            if st is None or st not in d["structs"] or rng.random() < 0.5:
+        mine = decls(Closure({f: code.src}, f))["structs"]
+        for w, ob, cb in literal_sites(code, d):
+            st, i = enclosing_impl(code, ob), ob - 1
+            if st not in mine or rng.random() < 0.5:
                 continue
-            i = ob - 1
             if w == "Self":
                 edits.append((code.sig[i].pos, code.sig[i].end, st))
             elif w == st and code.t(i - 1) != "::":
@@ -1159,57 +1156,42 @@ def r14_self(closure, rng, ctx):
             touched.update(touched_actions(code, [i]))
         return apply_edits(code.src, edits)
     out = rewrite_files(closure, per_file)
-    if not n[0]:
-        return None
     return Rewrite("R14", out, KEEP_ALL | {"ir"}, f"Self/struct name at {n[0]} literals",
-                   touched=touched)
+                   touched=touched) if n[0] else None
 
 
 def r15_call_form(closure, rng, ctx):
-    d = decls(closure)
-    n = [0]
-    touched = set()
+    """`self.f(a)` to `S::f(self, a)` and back, for members `f` of the enclosing `impl S`
+    of the same file."""
+    touched, n = set(), [0]
 
     def per_file(f, code):
-        edits = []
+        d = decls(Closure({f: code.src}, f))
+        edits, last = [], -1
         for i in range(len(code.sig) - 4):
-            if rng.random() < 0.5:
+            if code.sig[i].pos < last or rng.random() < 0.5:
                 continue
-            st = None
-            if (code.t(i) == "self" and code.t(i + 1) == "." and code.is_word(i + 2)
+            st = enclosing_impl(code, i)
+            members = d["impls"].get(st, {})
+            if (code.t(i) == "self" and code.t(i + 1) == "." and code.t(i + 2) in members
                     and code.t(i + 3) == "(" and code.t(i - 1) not in (".", "::")):
-                st = enclosing_impl(code, i)
-                if not st or code.t(i + 2) not in d["impls"].get(st, {}):
-                    continue
-                close = code.partner[i + 3]
-                empty = close == i + 4
+                empty = code.partner[i + 3] == i + 4
                 edits.append((code.sig[i].pos, code.sig[i + 3].end,
                               f"{st}::{code.t(i + 2)}(self{'' if empty else ', '}"))
-            elif (code.is_word(i) and code.t(i + 1) == "::" and code.is_word(i + 2)
+            elif (code.t(i) == st and code.t(i + 1) == "::" and code.t(i + 2) in members
                   and code.t(i + 3) == "(" and code.t(i + 4) == "self"
                   and code.t(i + 5) in (",", ")") and code.t(i - 1) != "::"):
-                st = enclosing_impl(code, i)
-                if st != code.t(i) or code.t(i + 2) not in d["impls"].get(st, {}):
-                    continue
-                end = i + 6 if code.t(i + 5) == "," else i + 5
-                edits.append((code.sig[i].pos, code.sig[end - 1].end if end == i + 6
-                              else code.sig[i + 4].end, f"self.{code.t(i + 2)}("))
+                end = i + 5 if code.t(i + 5) == "," else i + 4
+                edits.append((code.sig[i].pos, code.sig[end].end, f"self.{code.t(i + 2)}("))
             else:
                 continue
+            last = edits[-1][1]
             n[0] += 1
             touched.update(touched_actions(code, [i]))
-        # drop overlapping edits (nested calls): keep the outermost-first
-        edits.sort()
-        kept, last = [], -1
-        for e in edits:
-            if e[0] >= last:
-                kept.append(e)
-                last = e[1]
-        return apply_edits(code.src, kept)
+        return apply_edits(code.src, edits)
     out = rewrite_files(closure, per_file)
-    if not n[0]:
-        return None
-    return Rewrite("R15", out, KEEP_ALL | {"ir"}, f"call form at {n[0]} calls", touched=touched)
+    return Rewrite("R15", out, KEEP_ALL | {"ir"}, f"call form at {n[0]} calls",
+                   touched=touched) if n[0] else None
 
 
 RULES = {"R1": r1_rename, "R2": r2_reorder_items, "R3": r3_reorder_literal_fields,
@@ -1219,17 +1201,16 @@ RULES = {"R1": r1_rename, "R2": r2_reorder_items, "R3": r3_reorder_literal_field
          "R15": r15_call_form}
 
 
-def compose(closure, rng, ctx, rules):
-    """Applies the rules in order; rules with no site are skipped. None if none applied."""
-    out = None
-    cur = closure
-    for name in rules:
-        c = dict(ctx)
-        if out is not None and out.names:
-            c["model"] = out.names.get(ctx["model"], ctx["model"])
-        r = RULES[name](cur, rng, c)
-        if r is None:
-            continue
-        out = r if out is None else out.then(r)
-        cur = r.closure
+def compose(closure, rng, ctx, rules, k):
+    """Applies k rules in sequence, each drawn from `rules` among those with a site in the
+    spec as rewritten so far. None if no rule has a site."""
+    out, cur = None, closure
+    for _ in range(k):
+        c = dict(ctx, model=out.names.get(ctx["model"], ctx["model"]) if out else ctx["model"])
+        for name in rng.sample(rules, len(rules)):
+            r = RULES[name](cur, rng, c)
+            if r is not None:
+                out = r if out is None else out.then(r)
+                cur = r.closure
+                break
     return out

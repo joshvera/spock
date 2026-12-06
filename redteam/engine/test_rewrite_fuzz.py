@@ -19,6 +19,7 @@ sys.path.insert(0, HERE)
 import rewrite as R  # noqa: E402
 import rewrite_fuzz as F  # noqa: E402
 
+KEYS = R.settings(ROOT)
 CORPUS = sorted(glob.glob(os.path.join(ROOT, "specs", "*.spock"))
                 + glob.glob(os.path.join(ROOT, "examples", "*.spock")))
 
@@ -54,10 +55,12 @@ class Reserved(unittest.TestCase):
         missing = R.CORE_BUILTINS - res
         self.assertFalse(missing, f"reserved() lost {missing}: the front end's tables moved")
         for w in ("u8", "I64", "to_u16", "wrapping_add", "saturating_mul", "property",
-                  "deadlock", "init", "next", "view"):
+                  "deadlock"):
             self.assertIn(w, res)
-        for w in ("State", "Node", "Proc", "x", "msgs"):
+        # Setting keys are skipped by position, so actions named init and next are renamed.
+        for w in ("State", "Node", "Proc", "x", "msgs", "init", "next", "view"):
             self.assertNotIn(w, res)
+        self.assertLessEqual({"init", "next", "invariants", "view"}, R.settings(ROOT))
         self.assertLess(len(res), 200, "reserved() grew: it may be reading user-facing text")
 
 
@@ -72,7 +75,7 @@ class Rules(unittest.TestCase):
             closure = R.Closure.load(f)
             for name, rule in R.RULES.items():
                 for seed in range(2):
-                    r = rule(closure, random.Random(seed), {"reserved": res, "model": model})
+                    r = rule(closure, random.Random(seed), {"reserved": res, "keys": KEYS, "model": model})
                     if r is not None:
                         for g, text in r.closure.files.items():
                             R.Code(text)  # raises on an unbalanced or unlexable result
@@ -82,15 +85,123 @@ class Rules(unittest.TestCase):
         f = os.path.join(ROOT, "specs", "two_phase.spock")
         closure = R.Closure.load(f)
         for seed in range(20):
-            r = R.r1_rename(closure, random.Random(seed), {"reserved": res, "model": "three_rms"})
+            r = R.r1_rename(closure, random.Random(seed), {"reserved": res, "keys": KEYS, "model": "three_rms"})
             new = list(r.names.values())
             self.assertEqual(len(set(new)), len(new))
-            self.assertFalse(set(new) & (closure.words() | res))
+            self.assertFalse(set(new) & (closure.words() | res | KEYS))
 
     def test_model_keys_are_never_renamed(self):
         code = R.Code("model m { init = State::init; next = State::next; }")
         keys = {code.t(i) for i in R.model_key_positions(code)}
         self.assertEqual(keys, {"init", "next"})
+
+
+def ctx(model="m"):
+    return {"reserved": R.reserved(ROOT), "keys": KEYS, "model": model}
+
+
+def closure(text):
+    return R.Closure({"t.spock": text}, "t.spock")
+
+
+class Scope(unittest.TestCase):
+    """Sites the scope analysis must refuse or handle (the second review's cases)."""
+
+    def test_extract_refuses_a_word_bound_both_inside_and_outside_the_require(self):
+        spec = """const x: Int = 5;
+struct State { n: Int }
+impl State {
+    action step(self) -> State {
+        let x = 1;
+        require x == 1 && any x in 0..=2 { x == 2 };
+        self
+    }
+}"""
+        for seed in range(10):
+            self.assertIsNone(R.r7_extract_guard(closure(spec), random.Random(seed), ctx()))
+
+    def test_inline_refuses_a_caller_whose_set_literal_binder_shadows_the_body(self):
+        spec = """const y: Int = 0;
+struct State { n: Int }
+impl State {
+    fn f(self) -> Bool { y == 0 }
+    action step(self) -> State { require any x in {1, 2}, y in {5} { self.f() }; self }
+}"""
+        for seed in range(10):
+            self.assertIsNone(R.r8_inline_fn(closure(spec), random.Random(seed), ctx()))
+
+    def test_binders_after_set_literals_and_in_patterns_are_bound(self):
+        code = R.Code("fn f() -> Bool { any x in {1, 2}, y in {5} { any Msg { rm } in S "
+                      "{ random z in T { true } } } }")
+        self.assertLessEqual({"x", "y", "rm", "z"}, R.bound_words(code, 0, len(code.sig) - 1))
+
+    def test_qualify_leaves_a_constructor_a_const_shadows(self):
+        spec = """type Pc = | Rd | Wr
+const Wr: Pc = Pc::Rd;
+struct State { pc: Pc }
+impl State {
+    action init() -> State { State { pc: Pc::Wr } }
+    action next(self) -> State { State { pc: Rd } }
+}"""
+        for seed in range(20):
+            r = R.r12_qualify(closure(spec), random.Random(seed), ctx())
+            if r:
+                text = r.closure.files["t.spock"]
+                self.assertIn("Pc::Wr", text)
+                self.assertIn("const Wr", text)
+
+    def test_qualify_reaches_every_constructor_of_a_type(self):
+        spec = """type Pc = | Rd | Wr | Done
+struct State { pc: Pc }
+impl State {
+    action next(self) -> State { State { pc: if self.pc == Rd { Wr } else { Done } } }
+}"""
+        seen = set()
+        for seed in range(20):
+            r = R.r12_qualify(closure(spec), random.Random(seed), ctx())
+            if r:
+                seen |= {c for c in ("Rd", "Wr", "Done") if f"Pc::{c}" in r.closure.files["t.spock"]}
+        self.assertEqual(seen, {"Rd", "Wr", "Done"})
+
+    def test_next_branches_split_at_top_level_commas_only(self):
+        code = R.Code("any { any x in {1, 2}, y in {2} { a }, self.reset() }")
+        self.assertEqual(len(code.split_commas(2, code.partner[1])), 2)
+
+    def test_a_nested_pattern_is_not_a_literal(self):
+        spec = """type Msg = | Ping { a: Int, b: Int } | Nop
+struct State { m: Option<Msg> }
+impl State {
+    fn f(self) -> Int { match self.m { Some(Ping { a, .. }) => a, _ => 0 } }
+}"""
+        self.assertEqual(R.literal_sites(R.Code(spec), R.decls(closure(spec))), [])
+
+    def test_a_require_condition_ends_at_its_own_semicolon(self):
+        code = R.Code("action a(self) -> S { require ({ let k = self.n; k > 0 }) && b; self }")
+        (lo, hi), = R.require_conditions(code)
+        self.assertEqual(code.t(hi), "b")
+
+    def test_touched_actions_follow_a_later_rename(self):
+        spec = R.read(os.path.join(ROOT, "specs", "two_phase.spock"))
+        r6 = R.r6_require_true(closure(spec), random.Random(1), ctx("three_rms"))
+        r1 = R.r1_rename(r6.closure, random.Random(2), ctx("three_rms"))
+        both = r6.then(r1)
+        self.assertEqual(both.touched, {R.map_text(a, r1.names) for a in r6.touched})
+
+
+class IrNames(unittest.TestCase):
+    def test_types_and_paths_are_mapped_but_not_the_front_ends_english(self):
+        names = {"Proc": "zq1", "a": "zq2", "State": "zq3"}
+        self.assertEqual(F.map_name("Option<(Proc, Proc)>", names), "Option<(zq1, zq1)>")
+        self.assertEqual(F.map_name("State::next (to a state)", names), "zq3::next (to a state)")
+        self.assertEqual(F.map_name("refines m via State::a (weakly_fair m::State::a, disabled)", names),
+                         "refines m via zq3::zq2 (weakly_fair m::zq3::zq2, disabled)")
+        self.assertEqual(F.map_name("refines m via State::a: next", {"next": "zq4", "a": "zq2"}),
+                         "refines m via State::zq2: next")
+        self.assertEqual(F.map_name("(key)", {"key": "zq5"}), "(key)")
+
+    def test_a_typed_binder_ends_at_its_body(self):
+        code = R.Code("any { any c: Client, s: Set<R> { self.f(c, s) }, self.g() }")
+        self.assertEqual(len(code.split_commas(2, code.partner[1])), 2)
 
 
 UNSOUND = """
