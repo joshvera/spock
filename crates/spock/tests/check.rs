@@ -549,6 +549,43 @@ fn cover_conditions_gives_each_condition_of_an_or_a_pair_of_rows() {
         ]
     );
     assert_eq!(d["pairs"], json!([[0, 1], [1, 2]]));
+    assert_eq!(d["complete"], true);
+    assert!(d["rows"].as_array().expect("rows").iter().all(|r| r["status"] == "reached"));
+}
+
+/// A row the budget didn't reach is not called unreachable, and nothing replaces it.
+#[test]
+fn cover_conditions_tells_a_spent_budget_from_an_unreachable_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("dial.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=3, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action turn(self) -> State { State { ..self, x: (self.x + 1) % 4 } }
+            action stop(self) -> State {
+                require self.x == 2 || self.x == 3;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.turn(), self.stop() } }
+        }
+        model dial { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let path = spec.to_str().unwrap();
+    let (code, report) = json(&["check", path, "--cover", "conditions", "--max-distinct", "2"]);
+    assert_ne!(code, 0, "{report}");
+    let d = &report["coverage"]["conditions"][0];
+    assert_eq!(d["complete"], false, "{report}");
+    let rows = d["rows"].as_array().expect("rows");
+    assert!(rows.iter().all(|r| r["status"] != "unreachable"), "{report}");
+    assert!(rows.iter().all(|r| r["kind"] != "replacement"), "{report}");
+    let short: Vec<&Value> = rows.iter().filter(|r| r["status"] == "budget_exhausted").collect();
+    assert!(!short.is_empty(), "{report}");
+    assert!(short.iter().all(|r| r["searched_depth"].is_u64()), "{report}");
 }
 
 #[test]
@@ -606,7 +643,7 @@ fn cover_guards_tells_a_spent_budget_from_an_unreachable_goal() {
         .as_array()
         .expect("guards")
         .iter()
-        .map(|g| g["outcome"].as_str().expect("an outcome"))
+        .map(|g| g["status"].as_str().expect("a status"))
         .collect();
     assert!(outcomes.contains(&"budget_exhausted"), "{outcomes:?}");
     assert!(!outcomes.contains(&"unreachable"), "{outcomes:?}");

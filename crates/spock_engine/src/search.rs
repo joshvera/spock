@@ -771,6 +771,7 @@ fn run(
                 match search.cover() {
                     Ok(mut found) => {
                         found.complete = !search.budget_spent;
+                        found.depth = depth as usize;
                         coverage = Some(found);
                     }
                     Err(message) => {

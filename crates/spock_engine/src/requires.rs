@@ -40,6 +40,9 @@ pub struct RequireGoal {
     /// Whether the search for it explored every reachable state. A goal without a witness
     /// is unreachable when it did, and not reached within the budget when it didn't.
     pub complete: bool,
+    /// The levels the search explored in full: a goal it didn't reach has no witness this
+    /// many steps long or shorter.
+    pub depth: usize,
 }
 
 /// What a goal asks of the action's other requires.
@@ -85,7 +88,7 @@ pub fn cover_requires(
         }
     }
     let (form, goals, coverage) = found.expect("the short-circuit form returns or is found");
-    let complete = coverage.complete;
+    let (complete, depth) = (coverage.complete, coverage.depth);
     let mut reached: std::collections::HashMap<ActionId, Vec<State>> =
         coverage.witnesses.into_iter().collect();
     let requires = goals
@@ -107,6 +110,7 @@ pub fn cover_requires(
                 witness,
                 form,
                 complete,
+                depth,
             }
         })
         .collect();
