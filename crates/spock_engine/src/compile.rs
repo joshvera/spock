@@ -42,6 +42,7 @@ const MAX_INLINED: usize = 16;
 const MAX_SET_ELEMENTS: usize = 20;
 
 /// An action being compiled.
+#[derive(Clone)]
 struct Frame {
     action: ActionId,
     /// Its arguments after `self`.
@@ -123,6 +124,113 @@ pub(crate) fn unbounded<'d>(mut domains: impl Iterator<Item = &'d Domain>) -> bo
         (Some(only), None) => is_range(only),
         (Some(_), Some(_)) => true,
     }
+}
+
+/// Whether each combination of the binders' values can be read back from `value`, which
+/// can't fail: it is built of tuples and structs of the binders, their components and fields,
+/// lets of those, and literals. Distinct combinations then give distinct values, since a
+/// domain's elements are distinct, so `{ value for binders if filter }` has as many elements
+/// as there are combinations for which `filter` holds, and counting them needs no set.
+fn reads_back(p: &Program, value: &Expr, binders: &[(LocalId, Domain)]) -> bool {
+    /// A binder and the components or fields to its part, outermost first.
+    type Path = (LocalId, Vec<u32>);
+    fn walk(
+        e: &Expr,
+        lets: &mut Vec<(LocalId, Path)>,
+        binders: &[LocalId],
+        leaves: &mut Vec<Path>,
+    ) -> bool {
+        if let Some(path) = path_of(e, lets, binders) {
+            leaves.push(path);
+            return true;
+        }
+        match &e.kind {
+            ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Atom(..) | ExprKind::Const(_) => true,
+            ExprKind::Tuple(items) | ExprKind::Struct(_, items) => {
+                items.iter().all(|item| walk(item, lets, binders, leaves))
+            }
+            ExprKind::Let { local, value, body } => {
+                let Some(path) = path_of(value, lets, binders) else { return false };
+                lets.push((*local, path));
+                let ok = walk(body, lets, binders, leaves);
+                lets.pop();
+                ok
+            }
+            _ => false,
+        }
+    }
+    fn path_of(e: &Expr, lets: &[(LocalId, Path)], binders: &[LocalId]) -> Option<Path> {
+        match &e.kind {
+            ExprKind::Local(l) if binders.contains(l) => Some((*l, Vec::new())),
+            ExprKind::Local(l) => lets.iter().rev().find(|(m, _)| m == l).map(|(_, p)| p.clone()),
+            ExprKind::Component(base, i) | ExprKind::Field(base, i) => {
+                let (l, mut steps) = path_of(base, lets, binders)?;
+                steps.push(*i);
+                Some((l, steps))
+            }
+            _ => None,
+        }
+    }
+    // Whether the part at `path`, of type `ty`, can be read back from `leaves`: it is one, or
+    // it is a tuple or a struct each of whose parts can.
+    fn covered(p: &Program, leaves: &[Path], path: &mut Path, ty: Ty) -> bool {
+        if leaves.contains(path) {
+            return true;
+        }
+        let parts: Vec<Ty> = match p.ty(ty) {
+            Type::Tuple(items) => items.clone(),
+            Type::Def(id) => match &p.types[id.index()].kind {
+                TypeDefKind::Struct(fields) => fields.iter().map(|f| f.ty).collect(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        // A struct or tuple without parts has one value.
+        parts.iter().enumerate().all(|(i, &part)| {
+            path.1.push(i as u32);
+            let ok = covered(p, leaves, path, part);
+            path.1.pop();
+            ok
+        })
+    }
+    let locals: Vec<LocalId> = binders.iter().map(|(l, _)| *l).collect();
+    let mut leaves = Vec::new();
+    if !walk(value, &mut Vec::new(), &locals, &mut leaves) {
+        return false;
+    }
+    binders.iter().all(|(local, domain)| {
+        let ty = match domain {
+            Domain::Type(ty) => *ty,
+            Domain::Set(set) => match p.ty(set.ty) {
+                Type::Set(elem) => *elem,
+                _ => return false,
+            },
+        };
+        covered(p, &leaves, &mut (*local, Vec::new()), ty)
+    })
+}
+
+/// Whether `step` calls an action on `local`'s state: steps from it.
+fn steps_from(step: &Step, local: LocalId) -> bool {
+    let mut todo = vec![step];
+    while let Some(step) = todo.pop() {
+        match step {
+            Step::Yield(_) | Step::Stop => {}
+            Step::Let { then, .. } | Step::OneOf { then, .. } => todo.push(then),
+            Step::Random { .. } => {}
+            Step::Any(branches) => todo.extend(branches),
+            Step::If { then, otherwise, .. } => todo.extend([&**then, &**otherwise]),
+            Step::Match { arms, .. } => todo.extend(arms.iter().map(|(_, arm)| arm)),
+            Step::Bind { args, then, .. } => {
+                if args.first().is_some_and(|a| matches!(a.kind, ExprKind::Local(l) if l == local))
+                {
+                    return true;
+                }
+                todo.push(then);
+            }
+        }
+    }
+    false
 }
 
 fn only_element(e: &Expr) -> Option<&Expr> {
@@ -289,6 +397,7 @@ pub(crate) fn compile(
     let init = c.action_entry(model.init, false)?;
     c.splits = false;
     let next = c.action_entry(model.next, true)?;
+    let log = model.log.map(|id| c.log_entry(id)).transpose()?;
     let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<Predicate>> {
         fns.iter()
             .map(|f| {
@@ -328,6 +437,7 @@ pub(crate) fn compile(
         [&assumptions, &invariants, &initial, &step_properties, &constraints, &step_constraints];
     let entries = [init, next]
         .into_iter()
+        .chain(log.iter().map(|p| p.entry))
         .chain(predicates.into_iter().flatten().map(|p| p.entry))
         .chain(terminal.iter().map(|p| p.entry))
         .chain(params.values().map(|p| p.entry))
@@ -340,6 +450,7 @@ pub(crate) fn compile(
         vars,
         init,
         next,
+        log,
         assumptions,
         types,
         invariants,
@@ -381,10 +492,19 @@ struct Compiler<'p, 'h, 's> {
     /// to name the action that emits each state.
     actions: Vec<Frame>,
     inlined: usize,
+    /// Whether the code being compiled is the model's `log` action's (RFD0008 Slice 2): a step
+    /// it emits is named by the call the log action made, not the innermost one (#45).
+    log_naming: bool,
+    /// In the log action: the calls on `self` it binds to a local, by the local, to name a
+    /// step that yields that local.
+    bound_calls: HashMap<LocalId, Frame>,
     /// Whether the code being compiled is `init`'s, whose choices are split among workers.
     splits: bool,
     /// What runs the code, its constants' too.
     backend: Backend,
+    /// Whether a closed comprehension is being worked out now (`closed_value`), which
+    /// compiles it as any other.
+    folding: bool,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -411,6 +531,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             p,
             heap,
             backend,
+            folding: false,
             code: Code::default(),
             consts: Vec::new(),
             fns: HashMap::new(),
@@ -425,6 +546,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             span: p.model.span,
             actions: Vec::new(),
             inlined: 0,
+            log_naming: false,
+            bound_calls: HashMap::new(),
             splits: false,
         }
     }
@@ -544,6 +667,58 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(())
     }
 
+    /// The value of `e`, a comprehension that reads nothing but its own binders and lets,
+    /// constants and literals (`closed`), worked out now, so that code that runs it many
+    /// times, as a function called for each cell of each state, uses the value instead.
+    /// `None` if working it out fails: the code then fails where and if it runs, as before.
+    /// It runs on the VM's loop, which is equal to the machine code (RFD0011) and needs none
+    /// compiled for a run this short.
+    fn closed_value(&mut self, e: &Expr, locals: usize) -> Option<Word> {
+        let main = std::mem::take(&mut self.code);
+        let fns = std::mem::take(&mut self.fns);
+        let pool = std::mem::take(&mut self.pool);
+        let span = self.span;
+        let at = self.label();
+        self.place(at);
+        self.folding = true;
+        let result = self.expr(e, &mut Scope::new(locals)).ok();
+        self.folding = false;
+        if result.is_some() {
+            self.emit(Inst::Ret);
+        }
+        // A closed comprehension calls nothing (`closed`), so this code has no subroutines,
+        // and the functions pending are the main code's, to compile there.
+        let mut code = std::mem::replace(&mut self.code, main);
+        self.fns = fns;
+        self.pool = pool;
+        self.span = span;
+        let result = result?;
+        code.resolve();
+        let mut vm = Vm::new(&code, 0);
+        vm.run(self.heap, &Entry { at, result }, &[], &mut |_, _, _| Ok(true)).ok()?;
+        Some(vm.regs[result as usize])
+    }
+
+    /// Whether `e` reads no local but those it binds itself, no constant not yet worked out,
+    /// and calls nothing: its value is the same wherever and whenever it runs.
+    fn closed(&self, e: &Expr) -> bool {
+        let (mut bound, mut read) = (Vec::new(), Vec::new());
+        let mut ok = true;
+        e.visit(&mut |e| match &e.kind {
+            ExprKind::Local(l) => read.push(*l),
+            ExprKind::Const(id) => ok &= id.index() < self.consts.len(),
+            ExprKind::Call(..) | ExprKind::Match { .. } | ExprKind::Enabled(..) => ok = false,
+            ExprKind::Let { local, .. }
+            | ExprKind::Choose { local, .. }
+            | ExprKind::MapOf { local, .. } => bound.push(*local),
+            ExprKind::Quant { binders, .. } | ExprKind::SetOf { binders, .. } => {
+                bound.extend(binders.iter().map(|(l, _)| *l))
+            }
+            _ => {}
+        });
+        ok && read.iter().all(|l| bound.contains(l))
+    }
+
     fn action_entry(&mut self, id: ActionId, has_self: bool) -> R<Entry> {
         let p = self.p;
         let a = &p.actions[id.index()];
@@ -561,6 +736,31 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Ret);
         self.check_size()?;
         Ok(Entry { at, result: 0 })
+    }
+
+    /// The model's `log` action, `(self, line) -> State`: from the current state, with the
+    /// line in the one register of its parameters (RFD0008 Slice 2).
+    fn log_entry(&mut self, id: ActionId) -> R<Param> {
+        let p = self.p;
+        let a = &p.actions[id.index()];
+        self.span = a.span;
+        let at = self.label();
+        self.place(at);
+        let mut scope = Scope::new(a.locals.len());
+        scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
+        let line = self.reg();
+        scope.set(LocalId(1), Bind::Reg(line));
+        self.actions.push(Frame { action: id, args: Vec::new(), names: true });
+        let body = self.body(id);
+        self.log_naming = true;
+        let stepped = self.step(&body, &mut scope, Yield::Emit);
+        self.log_naming = false;
+        self.bound_calls.clear();
+        stepped?;
+        self.actions.pop();
+        self.emit(Inst::Ret);
+        self.check_size()?;
+        Ok(Param { entry: Entry { at, result: 0 }, params: vec![line] })
     }
 
     /// A check on the state, or on a step: `self`, and `next`, read the fields of `srcs`.
@@ -859,7 +1059,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             true => matches!(binds.remove(0), Bind::State(Src::Cur)),
             false => true,
         };
-        let names = on_self && self.actions.last().is_some_and(|f| f.names);
+        // In the log action, its own calls are the line's steps: the first on `self`, each
+        // after it on the state the one before gave (RFD0008 slice 2, phase B).
+        let line_step = self.log_naming
+            && self.actions.len() == 1
+            && (on_self
+                || args.first().is_some_and(
+                    |a| matches!(a.kind, ExprKind::Local(l) if self.bound_calls.contains_key(&l)),
+                ));
+        let names = line_step || (on_self && self.actions.last().is_some_and(|f| f.names));
+        // Each names the step it makes, even when the log action binds its successor and
+        // yields it after a `require` (#45).
+        if line_step {
+            self.bound_calls.insert(local, Frame { action, args: binds.clone(), names: true });
+        }
+        // A bound step that another call steps from is set aside as one of the line's steps
+        // before the rest runs: the engine checks each one, and the witness shows it.
+        let noted =
+            line_step.then(|| self.bound_calls[&local].clone()).filter(|_| steps_from(then, local));
         let frame = Frame { action, args: binds, names };
         if tail {
             self.actions.push(frame);
@@ -873,7 +1090,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Jump { to: over });
         self.place(rest);
         scope.set(local, Bind::Reg(reg));
+        if let Some(frame) = &noted {
+            let ty = p.actions[self.actions[0].action.index()].locals[0].ty;
+            let state = Expr { kind: ExprKind::Local(local), ty, span: self.span };
+            self.note(&state, scope, frame)?;
+        }
         self.step(then, scope, y)?;
+        if noted.is_some() {
+            self.emit(Inst::Unnote);
+        }
         self.emit(Inst::Ret);
         self.place(over);
         self.actions.push(frame);
@@ -887,33 +1112,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let saved = std::mem::replace(&mut self.span, e.span);
         match y {
             Yield::Emit => {
-                self.emit(Inst::Fresh);
-                let fields = self.next_fields(e, scope)?;
-                let mut copied = Vec::new();
-                for (i, write) in fields.into_iter().enumerate() {
-                    let layout = &self.code.layout;
-                    let (f, width) = (layout.fields[i], layout.width(i) as u32);
-                    let field = i as u32;
-                    match write {
-                        Write::Copy => copied.extend(f.slot..f.slot + width),
-                        Write::Reg(src) if f.keys.is_some() => {
-                            self.emit(Inst::StoreField { field, src })
-                        }
-                        Write::Reg(src) => self.emit(Inst::StoreNext { var: f.slot, src }),
-                        Write::Done => {}
+                let mask = self.build_next(e, scope)?;
+                let bound = match &e.kind {
+                    ExprKind::Local(l) if self.log_naming => self.bound_calls.get(l).cloned(),
+                    _ => None,
+                };
+                let namer = match bound {
+                    Some(frame) => Some(frame),
+                    // In the log action, the outermost call that names: the one it made.
+                    None if self.log_naming => {
+                        let mut naming = self.actions.iter().filter(|f| f.names);
+                        let log = naming.next();
+                        naming.next().or(log).cloned()
                     }
-                }
-                let mask = self.mask(copied);
-                let namer = self.actions.iter().rev().find(|f| f.names);
+                    None => self.actions.iter().rev().find(|f| f.names).cloned(),
+                };
                 let Frame { action, args: binds, .. } = namer.expect("an action being compiled");
-                let args = binds.iter().map(|bind| match bind {
-                    Bind::Reg(reg) => Arg::Reg(*reg),
-                    Bind::State(Src::Cur) => Arg::Cur,
-                    Bind::State(Src::Next) => Arg::Next,
-                });
-                let site = Site { action: action.0, args: args.collect() };
-                self.code.sites.push(site);
-                let site = self.code.sites.len() as u32 - 1;
+                let site = self.site(action, &binds);
                 self.emit(Inst::Emit { mask, site });
             }
             Yield::Cont { reg, at } => {
@@ -931,6 +1146,45 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
         }
         self.span = saved;
+        Ok(())
+    }
+
+    /// Builds the state `e` as the next state, and returns the mask of the slots it leaves
+    /// to be copied from the current state.
+    fn build_next(&mut self, e: &Expr, scope: &mut Scope) -> R<u32> {
+        self.emit(Inst::Fresh);
+        let fields = self.next_fields(e, scope)?;
+        let mut copied = Vec::new();
+        for (i, write) in fields.into_iter().enumerate() {
+            let layout = &self.code.layout;
+            let (f, width) = (layout.fields[i], layout.width(i) as u32);
+            let field = i as u32;
+            match write {
+                Write::Copy => copied.extend(f.slot..f.slot + width),
+                Write::Reg(src) if f.keys.is_some() => self.emit(Inst::StoreField { field, src }),
+                Write::Reg(src) => self.emit(Inst::StoreNext { var: f.slot, src }),
+                Write::Done => {}
+            }
+        }
+        Ok(self.mask(copied))
+    }
+
+    /// The site of a step `action` takes with the arguments `binds`.
+    fn site(&mut self, action: ActionId, binds: &[Bind]) -> u32 {
+        let args = binds.iter().map(|bind| match bind {
+            Bind::Reg(reg) => Arg::Reg(*reg),
+            Bind::State(Src::Cur) => Arg::Cur,
+            Bind::State(Src::Next) => Arg::Next,
+        });
+        self.code.sites.push(Site { action: action.0, args: args.collect() });
+        self.code.sites.len() as u32 - 1
+    }
+
+    /// Sets the state `e`, a step of a chained line that `frame` made, aside (`Inst::Note`).
+    fn note(&mut self, e: &Expr, scope: &mut Scope, frame: &Frame) -> R<()> {
+        let mask = self.build_next(e, scope)?;
+        let site = self.site(frame.action, &frame.args);
+        self.emit(Inst::Note { mask, site });
         Ok(())
     }
 
@@ -1132,6 +1386,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let p = self.p;
         if self.is_literal(e) {
             let w = self.literal(e);
+            return Ok(self.konst(w));
+        }
+        if !self.folding
+            && matches!(e.kind, ExprKind::SetOf { .. } | ExprKind::MapOf { .. })
+            && self.closed(e)
+            && let Some(w) = self.closed_value(e, scope.locals.len())
+        {
             return Ok(self.konst(w));
         }
         Ok(match &e.kind {
@@ -1560,6 +1821,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.span = outer;
             return Ok(dst);
         }
+        // A comprehension that is only counted, or whose least or greatest element is all that
+        // is wanted, is a loop that keeps a count or the best so far: no set is built,
+        // sorted or interned, as GameOfLife's neighbour count was, once for each cell of each
+        // state.
+        if let ([set], ExprKind::SetOf { binders, filter, value }) = (args, &args[0].kind) {
+            let filter = filter.as_deref();
+            if b == Builtin::Len && reads_back(self.p, value, binders) {
+                return self.count_of(set.span, binders, filter, scope);
+            }
+            if matches!(b, Builtin::Min | Builtin::Max)
+                && !unbounded(binders.iter().map(|(_, d)| d))
+                && matches!(self.p.ty(value.ty), Type::Int | Type::Range { .. })
+            {
+                return self.extreme_of(b == Builtin::Min, set.span, binders, filter, value, scope);
+            }
+        }
         let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
         let arg = |i: usize| regs[i];
         Ok(match b {
@@ -1589,6 +1866,98 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
         })
+    }
+
+    /// `{ value for binders if filter }.len()` where `value` reads back the binders
+    /// (`reads_back`): how many combinations `filter` holds for. Where no collection bounds
+    /// the loops (`unbounded`), the count fails as the set's builder would
+    /// (`Vm::build_room`): at the push past `2 * MAX_ELEMENTS`, and at the end past
+    /// `MAX_ELEMENTS`.
+    fn count_of(
+        &mut self,
+        span: Span,
+        binders: &[(LocalId, Domain)],
+        filter: Option<&Expr>,
+        scope: &mut Scope,
+    ) -> R<Reg> {
+        const TOO_MANY: &str = "this set has more elements than spock builds";
+        let outer = std::mem::replace(&mut self.span, span);
+        let limited = unbounded(binders.iter().map(|(_, d)| d));
+        let zero = self.heap.int(0);
+        let n = self.fresh(zero);
+        let one = self.heap.int(1);
+        let one = self.konst(one);
+        let words = self.heap.int(2 * MAX_ELEMENTS as i64);
+        let words = self.konst(words);
+        self.nest(binders, scope, &mut |c, scope| {
+            let skip = c.label();
+            if let Some(filter) = filter {
+                let t = c.expr(filter, scope)?;
+                c.emit(Inst::Test { cond: t, when: false, to: skip });
+            }
+            if limited {
+                let room = c.label();
+                let full = c.op2(Op2::Ge, n, words);
+                c.emit(Inst::Test { cond: full, when: false, to: room });
+                c.fail(TOO_MANY);
+                c.place(room);
+            }
+            let more = c.op2(Op2::Add, n, one);
+            c.emit(Inst::Move { dst: n, src: more });
+            c.place(skip);
+            Ok(())
+        })?;
+        if limited {
+            let most = self.heap.int(MAX_ELEMENTS as i64);
+            let most = self.konst(most);
+            let fits = self.label();
+            let over = self.op2(Op2::Gt, n, most);
+            self.emit(Inst::Test { cond: over, when: false, to: fits });
+            self.fail(TOO_MANY);
+            self.place(fits);
+        }
+        self.span = outer;
+        Ok(n)
+    }
+
+    /// `{ value for binders if filter }.min()` (or `.max()`) of integers, over loops a
+    /// collection bounds: the least (greatest) `value` so far, and the same error as the
+    /// set's when there is none.
+    fn extreme_of(
+        &mut self,
+        min: bool,
+        span: Span,
+        binders: &[(LocalId, Domain)],
+        filter: Option<&Expr>,
+        value: &Expr,
+        scope: &mut Scope,
+    ) -> R<Reg> {
+        let outer = std::mem::replace(&mut self.span, span);
+        let best = self.reg();
+        let found = self.fresh(Word::bool(false));
+        self.nest(binders, scope, &mut |c, scope| {
+            let skip = c.label();
+            if let Some(filter) = filter {
+                let t = c.expr(filter, scope)?;
+                c.emit(Inst::Test { cond: t, when: false, to: skip });
+            }
+            let v = c.expr(value, scope)?;
+            let take = c.label();
+            c.emit(Inst::Test { cond: found, when: false, to: take });
+            let better = c.op2(if min { Op2::Lt } else { Op2::Gt }, v, best);
+            c.emit(Inst::Test { cond: better, when: false, to: skip });
+            c.place(take);
+            c.emit(Inst::Move { dst: best, src: v });
+            c.emit(Inst::Const { dst: found, w: Word::bool(true) });
+            c.place(skip);
+            Ok(())
+        })?;
+        let some = self.label();
+        self.emit(Inst::Test { cond: found, when: true, to: some });
+        self.fail(if min { "min of an empty set" } else { "max of an empty set" });
+        self.place(some);
+        self.span = outer;
+        Ok(best)
     }
 
     fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
@@ -2078,6 +2447,24 @@ mod tests {
         // As a value, or as an operand, it is a set.
         assert!(builds("s: self.z..=self.z + 5"));
         assert!(builds("z: ((self.z..=self.z + 5) | {0}).len()"));
+    }
+
+    #[test]
+    fn a_comprehension_counted_or_folded_is_not_built() {
+        // Counted, where the value reads the binders back.
+        assert!(!builds("z: { x for x in self.s if x > 1 }.len()"));
+        assert!(!builds("z: { (x, y) for x in self.s, y in self.s if x < y }.len()"));
+        // Its least or greatest integer.
+        assert!(!builds("z: { x + self.z for x in self.s }.min()"));
+        assert!(!builds("z: { x % 2 for x in self.s if x > 0 }.max()"));
+        // Closed: worked out once, when compiling.
+        assert!(!builds("s: { x * N for x in 0..4 }"));
+        assert!(!builds("z: { (dx, dy) for dx in -1..=1, dy in -1..=1 if dx != 0 }.len()"));
+        // A value that may give the same element twice is a set to count.
+        assert!(builds("z: { x % 2 for x in self.s }.len()"));
+        assert!(builds("z: { self.z for x in self.s }.len()"));
+        // A min over loops no collection bounds may be of a set too large to build.
+        assert!(builds("z: { x for x in 0..self.z }.min()"));
     }
 
     #[test]

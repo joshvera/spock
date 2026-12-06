@@ -96,6 +96,21 @@ pub(crate) struct Emitted<'o> {
     /// The registers, which hold the arguments of the action that emitted it
     /// (`code.sites[site].args`).
     pub regs: &'o [Word],
+    /// The steps before it that the model's `log` action set aside, in order: the states a
+    /// chained line goes through (RFD0008 slice 2, phase B). Empty everywhere else.
+    pub notes: &'o [Noted],
+}
+
+/// A state the model's `log` action set aside as one of a line's steps (`Inst::Note`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Noted {
+    /// Where: `code.sites[site]`, the call that made it.
+    pub site: u32,
+    /// The state's slots.
+    pub slots: Box<[Word]>,
+    /// The words of the call's arguments, as the trace takes them: an argument that is a
+    /// state is `Word::ABSENT`.
+    pub args: Box<[Word]>,
 }
 
 /// How deep recursive calls may go before it is an error (RFD0001).
@@ -256,6 +271,8 @@ pub(crate) struct Vm<'c, 's> {
     cur_overflow: Overflow,
     /// When running `init` on several workers: which of its units are this worker's.
     pub split: Option<Splitter<'c>>,
+    /// The states the model's `log` action has set aside so far (`Inst::Note`).
+    notes: Vec<Noted>,
 }
 
 impl<'c, 's> Vm<'c, 's> {
@@ -279,6 +296,7 @@ impl<'c, 's> Vm<'c, 's> {
             next_overflow: Overflow::new(code.layout.fields.len()),
             cur_overflow: Overflow::new(code.layout.fields.len()),
             split: None,
+            notes: Vec::new(),
         }
     }
 
@@ -303,6 +321,22 @@ impl<'c, 's> Vm<'c, 's> {
             self.running[frame.func as usize] -= 1;
         }
         r
+    }
+
+    /// [`Vm::run`] of `param`'s code with `args` in its parameters' registers.
+    pub fn run_with(
+        &mut self,
+        heap: &mut Heap<'s>,
+        param: &Param,
+        args: &[Word],
+        cur: &[Word],
+        emit: Sink<'_, 's>,
+    ) -> Result<bool> {
+        for (reg, arg) in param.params.iter().zip(args) {
+            self.regs[*reg as usize] = *arg;
+        }
+        self.notes.clear();
+        self.run(heap, &param.entry, cur, emit)
     }
 
     /// Calls function `func` with the arguments at `args`, to return to `ret` with the result
@@ -392,7 +426,26 @@ impl<'c, 's> Vm<'c, 's> {
             }
         }
         let overflow = self.next_overflow.fields();
-        emit(heap, &self.next, Emitted { site, pos, overflow, regs: &self.regs })
+        emit(
+            heap,
+            &self.next,
+            Emitted { site, pos, overflow, regs: &self.regs, notes: &self.notes },
+        )
+    }
+
+    /// `Note`: sets the state being built aside, as made by `code.sites[site]`.
+    pub(crate) fn note(&mut self, site: u32) {
+        let args = self.code.sites[site as usize].args.iter().map(|arg| match arg {
+            Arg::Reg(reg) => self.regs[*reg as usize],
+            Arg::Cur | Arg::Next => Word::ABSENT,
+        });
+        let args = args.collect();
+        self.notes.push(Noted { site, slots: Box::from(&self.next[..]), args });
+    }
+
+    /// `Unnote`: takes back the last state `Note` set aside.
+    pub(crate) fn unnote(&mut self) {
+        self.notes.pop();
     }
 
     /// `IterRange`: loop `it` goes over `lo..=hi` (`inclusive`) or `lo..hi`, as small
@@ -730,6 +783,13 @@ impl<'c, 's> Vm<'c, 's> {
                         return Ok(false);
                     }
                 }
+                Inst::Note { mask, site } => {
+                    for &v in &code.masks[mask as usize] {
+                        self.next[v as usize] = cur[v as usize];
+                    }
+                    self.note(site);
+                }
+                Inst::Unnote => self.unnote(),
                 Inst::Split { it, nested, skip } => match self.split(it, nested) {
                     Enter::Run => {}
                     Enter::Skip => pc = skip.0 as usize,

@@ -204,6 +204,16 @@ pub(crate) enum Inst {
         mask: u32,
         site: u32,
     },
+    /// In the model's `log` action (RFD0008 slice 2, phase B): sets aside the state being
+    /// built, copying the slots in `masks[mask]` from the current state, as a step of a line
+    /// that `sites[site]` names. A chained line's steps are the states set aside, in order,
+    /// then the one emitted.
+    Note {
+        mask: u32,
+        site: u32,
+    },
+    /// Takes back the last state `Note` set aside: the rest of the line after it is done.
+    Unnote,
     /// Starts an iteration of a choice in `init`, which may be split among workers: run it
     /// if it is this worker's, or jump to `skip`, which goes on to the next iteration.
     /// `nested` says whether the iteration holds another choice. `iters[it]` is the loop's.
@@ -362,6 +372,8 @@ impl Inst {
             | Inst::Call { .. }
             | Inst::Ret
             | Inst::Emit { .. }
+            | Inst::Note { .. }
+            | Inst::Unnote
             | Inst::Split { .. }
             | Inst::Unsplit
             | Inst::Fail { .. }
@@ -516,6 +528,8 @@ pub(crate) struct Compiled {
     pub vars: usize,
     pub init: Entry,
     pub next: Entry,
+    /// The model's `log` action, from a state with the line as its one argument (RFD0008).
+    pub log: Option<Param>,
     /// Checked in this order before the initial states: TLA+'s `ASSUME`s, which read no state.
     pub assumptions: Vec<Predicate>,
     /// Checked in every state found, before the invariants.

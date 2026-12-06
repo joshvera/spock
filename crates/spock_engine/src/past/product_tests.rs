@@ -9,6 +9,7 @@ fn model() -> Model {
         init: ActionId(0),
         next: ActionId(1),
         hidden: vec![],
+        log: None,
         assumptions: vec![],
         invariants: vec![],
         inductive: vec![],
