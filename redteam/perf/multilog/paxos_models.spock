@@ -1,0 +1,45 @@
+// Paxos models with more acceptors and ballots, appended to specs/paxos.spock by run.sh.
+
+model four_acceptors {
+    type Acceptor = {a1, a2, a3, a4};
+    type Value = {v1, v2};
+    const QUORUMS = {{a1, a2, a3}, {a1, a2, a4}, {a1, a3, a4}, {a2, a3, a4}};
+    const MAX_BALLOT = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [quorum_assumption];
+    invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
+}
+
+model five_acceptors {
+    type Acceptor = {a1, a2, a3, a4, a5};
+    type Value = {v1, v2};
+    const QUORUMS = {{a1, a2, a3}, {a1, a2, a4}, {a1, a2, a5}, {a1, a3, a4}, {a1, a3, a5}, {a1, a4, a5}, {a2, a3, a4}, {a2, a3, a5}, {a2, a4, a5}, {a3, a4, a5}};
+    const MAX_BALLOT = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [quorum_assumption];
+    invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
+}
+
+model three_acceptors_b3 {
+    type Acceptor = {a1, a2, a3};
+    type Value = {v1, v2};
+    const QUORUMS = {{a1, a2}, {a1, a3}, {a2, a3}};
+    const MAX_BALLOT = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [quorum_assumption];
+    invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
+}
+
+model five_acceptors_b6 {
+    type Acceptor = {a1, a2, a3, a4, a5};
+    type Value = {v1, v2};
+    const QUORUMS = {{a1, a2, a3}, {a1, a2, a4}, {a1, a2, a5}, {a1, a3, a4}, {a1, a3, a5}, {a1, a4, a5}, {a2, a3, a4}, {a2, a3, a5}, {a2, a4, a5}, {a3, a4, a5}};
+    const MAX_BALLOT = 6;
+    init = State::init;
+    next = State::next;
+    assumptions = [quorum_assumption];
+    invariants = [State::inv1, State::inv2, State::inv3, State::inv5];
+}

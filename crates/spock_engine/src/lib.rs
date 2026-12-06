@@ -151,7 +151,19 @@ pub fn validate_logs(
     options: &trace::Options,
     search: trace::Search,
 ) -> trace::LogsReport {
-    crate::trace::validate_logs(program, logs, options, search, Backend::default())
+    crate::trace::validate_logs(program, logs, options, search, Backend::default(), false)
+}
+
+/// [`validate_logs`], measuring the search too: its [`trace::Stats`], with a second, reduced
+/// breadth first search to bound what a partial-order reduction could save (RFD0017). The
+/// answer is the unmeasured search's; its time and `generated` include the measuring.
+pub fn validate_logs_stats(
+    program: &spock_ir::Program,
+    logs: &spock_ir::Logs,
+    options: &trace::Options,
+    search: trace::Search,
+) -> trace::LogsReport {
+    crate::trace::validate_logs(program, logs, options, search, Backend::default(), true)
 }
 
 #[cfg(test)]

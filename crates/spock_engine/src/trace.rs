@@ -23,7 +23,7 @@ use spock_ir::{
 mod logs;
 
 pub(crate) use logs::validate_logs;
-pub use logs::{Cut, LogsReport, Search};
+pub use logs::{Cut, LogsReport, Search, Stats};
 
 use crate::{
     Backend,

@@ -30,6 +30,11 @@ pub struct TraceArgs {
     /// quickly when lines say little, but checks invariants only on the states it visits.
     #[arg(long)]
     depth_first: bool,
+    /// Measure the search of the logs (or one trace, as one log): the cuts and (state, cut)
+    /// pairs it expanded, the cuts where two or more events are ready, and, breadth first, how
+    /// much an ideal partial-order reduction could save (RFD0017).
+    #[arg(long)]
+    stats: bool,
     /// The model to check the trace against, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
@@ -74,9 +79,9 @@ pub struct TraceArgs {
 }
 
 pub fn run(args: TraceArgs) -> ExitCode {
-    if args.trace.is_none() || args.depth_first {
-        // Several logs, or a depth-first search, check no goals yet: say so, rather than
-        // pass a run whose goal nobody checked.
+    if args.trace.is_none() || args.depth_first || args.stats {
+        // Several logs, a depth-first search, or --stats check no goals yet: say so,
+        // rather than pass a run whose goal nobody checked.
         if args.goal.is_some() || args.cover.is_some() {
             let what = if args.goal.is_some() { "--goal checks" } else { "--cover checks" };
             eprintln!("error: {what} one trace, searched breadth first, for now");
@@ -394,7 +399,11 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
         goal: None,
     };
     let search = if args.depth_first { Search::Depth } else { Search::Breadth };
-    let report = spock_engine::validate_logs(&program, &logs, &options, search);
+    let report = if args.stats {
+        spock_engine::validate_logs_stats(&program, &logs, &options, search)
+    } else {
+        spock_engine::validate_logs(&program, &logs, &options, search)
+    };
     if args.json {
         let names: Vec<&str> = named.iter().map(|(n, _)| n.as_str()).collect();
         let lines: Vec<u32> = report
@@ -431,6 +440,9 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
             })
             .collect();
         print!("{}", spock_report::logs(&sources, &report_logs, &report));
+        if let Some(stats) = &report.stats {
+            println!("{}", stats_line(stats, search));
+        }
     }
     ExitCode::from(match report.report.outcome {
         Outcome::Matches { .. } => 0,
@@ -523,4 +535,28 @@ fn guards_text(guards: &serde_json::Value) -> String {
         );
     }
     out
+}
+
+/// `--stats`, in words.
+fn stats_line(stats: &spock_engine::trace::Stats, search: spock_engine::trace::Search) -> String {
+    use spock_engine::trace::Search;
+    let n = |v: usize| spock_report::show::count(v as u64);
+    let base = format!(
+        "search: {} cuts, {} (state, cut) pairs; {} cuts with 2 or more events ready",
+        n(stats.cuts),
+        n(stats.pairs),
+        n(stats.branching)
+    );
+    if search == Search::Depth {
+        return format!("{base} (depth first)");
+    }
+    let ratio = stats.pairs as f64 / stats.reduced_pairs.max(1) as f64;
+    format!(
+        "{base}, {} where one commutes with every other; widest layer {}; an ideal reduction: \
+         {} cuts, {} pairs ({ratio:.2}x fewer)",
+        n(stats.commuting),
+        n(stats.widest),
+        n(stats.reduced_cuts),
+        n(stats.reduced_pairs)
+    )
 }

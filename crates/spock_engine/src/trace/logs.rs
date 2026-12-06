@@ -19,7 +19,7 @@
 //! quickly when the events say little, as CCF's trace checking did (RFD0008, Drawbacks), but
 //! it checks invariants and properties only on the states it visits.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use spock_ir::{Logs, Place};
 
@@ -50,6 +50,47 @@ pub struct LogsReport {
     /// When no behavior matches: the furthest cuts reached, each with the logs whose next
     /// event no state there could take.
     pub frontier: Vec<Cut>,
+    /// How big the search was, when asked for ([`crate::validate_logs_stats`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Stats>,
+}
+
+/// How big a search of several logs was, and how much an ideal partial-order reduction could
+/// have saved it (RFD0017). Measurement only: the answer doesn't depend on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    /// The cuts expanded: for breadth first each cut once, for depth first each cut once
+    /// however many of its states it expanded.
+    pub cuts: usize,
+    /// The (state, cut) pairs expanded.
+    pub pairs: usize,
+    /// The most pairs in one layer, for breadth first.
+    pub widest: usize,
+    /// The cuts expanded where two or more logs' next events are ready.
+    pub branching: usize,
+    /// Breadth first: of those, the cuts where some ready event commutes with every other
+    /// ready one from the states there, found by stepping both orders: after a then b, and
+    /// after b then a, the same states. An event another one disables commutes with it only
+    /// if both orders are disabled.
+    pub commuting: usize,
+    /// Breadth first: the cuts and pairs of the same search taking only that event at each
+    /// cut where one commutes with every other. An optimistic bound on any reduction, static
+    /// or dynamic: it ignores whether the event is visible to an invariant or a property, and
+    /// whether the reduced search would still accept or reject. With [`Stats::pairs`], the
+    /// most such a reduction could save.
+    pub reduced_cuts: usize,
+    pub reduced_pairs: usize,
+}
+
+/// What a breadth first search measures, beyond the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Nothing beyond the cheap counters.
+    Off,
+    /// Count the cuts where a ready event commutes with every other.
+    Count,
+    /// Take only that event at such a cut: the reduced search.
+    Reduce,
 }
 
 /// How far an order of the logs got, and where it stopped.
@@ -72,18 +113,19 @@ pub(crate) fn validate_logs(
     options: &Options,
     search: Search,
     backend: Backend,
+    stats: bool,
 ) -> LogsReport {
     let started = Instant::now();
     let places = places(logs);
     let joined = crate::threads::on_big_stack(|| {
-        run(program, logs, &places, options, search, started, backend)
+        run(program, logs, options, search, started, backend, stats)
     });
-    let (report, frontier) = joined.unwrap_or_else(|panic| {
+    let (report, frontier, stats) = joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
         let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
-        (failure(started, outcome), Vec::new())
+        (failure(started, outcome), Vec::new(), None)
     });
-    LogsReport { report, places, frontier }
+    LogsReport { report, places, frontier, stats }
 }
 
 fn places(logs: &Logs) -> Vec<Place> {
@@ -232,38 +274,94 @@ fn name(logs: &Logs, i: usize) -> &str {
 fn run(
     program: &spock_ir::Program,
     logs: &Logs,
-    places: &[Place],
     options: &Options,
     search: Search,
     started: Instant,
     backend: Backend,
-) -> (Report, Vec<Cut>) {
+    measure: bool,
+) -> (Report, Vec<Cut>, Option<Stats>) {
     let error = |message: String, at: Option<usize>| {
         failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
     };
     if logs.logs.is_empty() {
-        return (error("there are no logs".into(), None), Vec::new());
+        return (error("there are no logs".into(), None), Vec::new(), None);
     }
     let shape = match Shape::of(logs) {
         Ok(shape) => shape,
-        Err(message) => return (error(message, None), Vec::new()),
+        Err(message) => return (error(message, None), Vec::new(), None),
     };
     let (model, progress) = &mut match Session::open_here(program, options, backend) {
         Ok(opened) => opened,
-        Err(outcome) => return (failure(started, outcome), Vec::new()),
+        Err(outcome) => return (failure(started, outcome), Vec::new(), None),
     };
     let mut machines = Machines::new(model);
-    for (i, place) in places.iter().enumerate() {
+    for (i, place) in places(logs).into_iter().enumerate() {
         let event = &logs.logs[place.log as usize].trace.events[place.event as usize];
         if let Err(message) = progress.read_as(model, &mut machines.heap, event, place.event == 0) {
             let message = format!("{}: {message}", name(logs, place.log as usize));
-            return (error(message, Some(i)), Vec::new());
+            return (error(message, Some(i)), Vec::new(), None);
         }
     }
-    match search {
-        Search::Breadth => breadth(model, progress, &mut machines, &shape, started),
-        Search::Depth => depth(model, progress, &mut machines, &shape, started),
+    let mut stats = Stats::default();
+    let (report, cuts) = match search {
+        Search::Breadth => {
+            let probe = if measure { Probe::Count } else { Probe::Off };
+            breadth(model, progress, &mut machines, &shape, started, probe, &mut stats)
+        }
+        Search::Depth => depth(model, progress, &mut machines, &shape, started, &mut stats),
+    };
+    if !measure {
+        return (report, cuts, None);
     }
+    if search == Search::Breadth {
+        // The same search again, reduced: only its size counts.
+        let mut reduced = Stats::default();
+        let probe = Probe::Reduce;
+        breadth(model, progress, &mut machines, &shape, started, probe, &mut reduced);
+        (stats.reduced_cuts, stats.reduced_pairs) = (reduced.cuts, reduced.pairs);
+    }
+    (report, cuts, Some(stats))
+}
+
+/// Of the ready events at a cut, the first that commutes with every other from the states
+/// there, given the states after each: the event an ideal reduction could take alone.
+fn commuting<'m>(
+    check: &mut Check<'_, 'm>,
+    machines: &mut Machines<'m>,
+    ready: &[(usize, usize)],
+    after: &[Vec<u32>],
+) -> Option<usize> {
+    let slots = |check: &Check<'_, 'm>, ids: &[u32]| -> FxHashSet<Box<[Word]>> {
+        ids.iter().map(|&id| Box::from(check.nodes.slots(id))).collect()
+    };
+    let then = |check: &mut Check<'_, 'm>, machines: &mut Machines<'m>, e: usize, from: &[u32]| {
+        let Machines { heap, vm, checks } = machines;
+        check.step_many(heap, vm, checks, &[e], from).ok().and_then(|(_, mut a)| a.pop())
+    };
+    'a: for (a, &(_, ea)) in ready.iter().enumerate() {
+        if after[a].is_empty() {
+            continue;
+        }
+        for (b, &(_, eb)) in ready.iter().enumerate() {
+            if a == b {
+                continue;
+            }
+            let Some(ab) = then(check, machines, eb, &after[a]) else { continue 'a };
+            if after[b].is_empty() {
+                // b is disabled: it commutes with a only if a leaves it disabled.
+                if ab.is_empty() {
+                    continue;
+                }
+                continue 'a;
+            }
+            let Some(ba) = then(check, machines, ea, &after[b]) else { continue 'a };
+            if slots(check, &ab) != slots(check, &ba) {
+                continue 'a;
+            }
+        }
+        return Some(a);
+    }
+    None
 }
 
 /// The first event of each log.
@@ -327,6 +425,8 @@ fn breadth<'m>(
     machines: &mut Machines<'m>,
     shape: &Shape,
     started: Instant,
+    probe: Probe,
+    stats: &mut Stats,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
     let mut check = model.check(events, lines, &mut progress.nodes, &mut progress.hits, 0, 0);
@@ -366,7 +466,7 @@ fn breadth<'m>(
             let (ready, waiting) = shape.heads(cut);
             let heads: Vec<usize> = ready.iter().map(|&(_, e)| e).collect();
             let Machines { heap, vm, checks } = machines;
-            let (closure, after) = match check.step_many(heap, vm, checks, &heads, states) {
+            let (closure, mut after) = match check.step_many(heap, vm, checks, &heads, states) {
                 Ok(stepped) => stepped,
                 Err(stop) => {
                     let i = heads.first().copied().unwrap_or(0);
@@ -374,6 +474,25 @@ fn breadth<'m>(
                     return (report(&check, matched, outcome), Vec::new());
                 }
             };
+            stats.cuts += 1;
+            stats.pairs += states.len();
+            if ready.len() >= 2 {
+                stats.branching += 1;
+                if probe != Probe::Off
+                    && let Some(a) = commuting(&mut check, machines, &ready, &after)
+                {
+                    stats.commuting += 1;
+                    if probe == Probe::Reduce {
+                        // Only a's successors. The others, left empty, read as blocked
+                        // below, which only a rejection's report would show.
+                        for (b, set) in after.iter_mut().enumerate() {
+                            if b != a {
+                                set.clear();
+                            }
+                        }
+                    }
+                }
+            }
             let mut blocked = Vec::new();
             for (&(log, e), after) in ready.iter().zip(after) {
                 if after.is_empty() {
@@ -400,6 +519,7 @@ fn breadth<'m>(
             cuts.push(Cut { matched: cut.to_vec(), states: closure.len(), blocked, waiting });
         }
         check.most = check.most.max(width);
+        stats.widest = stats.widest.max(width);
         if width > check.m.max_states {
             let i = next.first().and_then(|(cut, _)| {
                 (0..shape.logs()).find(|&l| cut[l] > 0).map(|l| shape.starts[l])
@@ -424,6 +544,7 @@ fn depth<'m>(
     machines: &mut Machines<'m>,
     shape: &Shape,
     started: Instant,
+    stats: &mut Stats,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
     let mut check = model.check(events, lines, &mut progress.nodes, &mut progress.hits, 0, 0);
@@ -450,6 +571,7 @@ fn depth<'m>(
     let mut deepest: Option<(usize, u32, Box<[u32]>)> = None;
     let mut frontier: FxHashMap<Box<[u32]>, Cut> = FxHashMap::default();
     let mut order: Vec<Box<[u32]>> = Vec::new();
+    let mut cuts_seen = rustc_hash::FxHashSet::<Box<[u32]>>::default();
     while let Some((id, cut)) = stack.pop() {
         let matched: usize = cut.iter().map(|&c| c as usize).sum();
         if shape.done(&cut) {
@@ -465,6 +587,11 @@ fn depth<'m>(
         }
         let (ready, waiting) = shape.heads(&cut);
         let heads: Vec<usize> = ready.iter().map(|&(_, e)| e).collect();
+        stats.pairs += 1;
+        if cuts_seen.insert(cut.clone()) {
+            stats.cuts += 1;
+            stats.branching += usize::from(ready.len() >= 2);
+        }
         let Machines { heap, vm, checks } = machines;
         let (closure, after) = match check.step_many(heap, vm, checks, &heads, &[id]) {
             Ok(stepped) => stepped,

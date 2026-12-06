@@ -438,3 +438,53 @@ fn the_answer_is_the_brute_force_one_on_random_logs() {
     }
     assert!(matches > 40 && diverges > 40, "{matches} match, {diverges} diverge, {errors} errors");
 }
+
+/// Two reads of x by different processes commute; a read and a write of x don't. Worked out
+/// by hand: with a = [init, read_a] and b = [init, read_b], breadth first expands the cuts
+/// (1,1), (2,1) and (1,2), and the done cut (2,2) is in the next layer. At (1,1) both reads
+/// are ready, and read_a commutes with read_b, so the reduced search takes read_a alone:
+/// (1,1), (2,1).
+#[test]
+fn stats_count_the_cuts_and_bound_a_reduction() {
+    use spock_engine::{trace::Stats, validate_logs_stats};
+    let program = program();
+    let reads = Logs {
+        logs: vec![log(&program, 0, &[(true, None)]), log(&program, 1, &[(true, None)])],
+        edges: vec![],
+    };
+    let measured = validate_logs_stats(&program, &reads, &Options::default(), Search::Breadth);
+    let plain = check(&program, &reads, Search::Breadth);
+    assert_eq!(plain.stats, None);
+    assert_eq!(measured.report.outcome, plain.report.outcome);
+    let expected = Stats {
+        cuts: 3,
+        pairs: 3,
+        widest: 2,
+        branching: 1,
+        commuting: 1,
+        reduced_cuts: 2,
+        reduced_pairs: 2,
+    };
+    assert_eq!(measured.stats, Some(expected));
+
+    // b reads, then writes x. At (1,2) read_a and write_b are ready: read_a then write_b
+    // leaves ra = 0, write_b then read_a leaves ra = 1. They don't commute.
+    let write = Logs {
+        logs: vec![
+            log(&program, 0, &[(true, None)]),
+            log(&program, 1, &[(true, None), (false, None)]),
+        ],
+        edges: vec![],
+    };
+    let measured = validate_logs_stats(&program, &write, &Options::default(), Search::Breadth);
+    let stats = measured.stats.expect("stats");
+    assert!(matches!(measured.report.outcome, Outcome::Matches { .. }));
+    assert_eq!((stats.branching, stats.commuting), (2, 1), "{stats:?}");
+    assert!(stats.reduced_pairs < stats.pairs, "{stats:?}");
+
+    let depth = validate_logs_stats(&program, &write, &Options::default(), Search::Depth);
+    let stats = depth.stats.expect("stats");
+    assert!(matches!(depth.report.outcome, Outcome::Matches { .. }));
+    assert_eq!((stats.commuting, stats.reduced_cuts, stats.reduced_pairs), (0, 0, 0));
+    assert!(stats.cuts >= 3 && stats.pairs >= stats.cuts, "{stats:?}");
+}
