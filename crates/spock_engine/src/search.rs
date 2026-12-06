@@ -34,7 +34,7 @@ use crate::{
     clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
-    hash, live,
+    live,
     pack::Codec,
     past,
     properties::{self, Live, Lowered},
@@ -436,10 +436,23 @@ enum Mode<'r> {
     /// [`Mode::Check`], then a shortest behavior to a step of each action.
     Cover,
     /// Explore nothing: walk from an initial state at random ([`crate::walk`]).
-    Walk(crate::walk::Walk),
+    Walk(&'r crate::walk::Walk),
     /// Replay the inputs, then search the levels until each state the replay went through
     /// is found ([`crate::walk::Reach`]).
     Reach(&'r crate::walk::Reach<'r>),
+    /// Explore nothing: replay a case's inputs from the initial states, checking whether the
+    /// model takes each one as the case expects ([`crate::walk::Replay`]).
+    Replay(&'r crate::walk::Replay<'r>),
+}
+
+/// Whether the model takes each of `replay`'s inputs as the case expects.
+pub(crate) fn replay(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    replay: &crate::walk::Replay<'_>,
+) -> Report {
+    checked(program, options, backend, Mode::Replay(replay)).0
 }
 
 /// The shortest behaviors to the states a replay of `reach`'s inputs goes through.
@@ -453,14 +466,14 @@ pub(crate) fn reach(
 }
 
 /// A random walk through `program`'s model ([`crate::walk`]): the report of its initial
-/// states, and the walk as the coverage's one behavior, or why there is none.
+/// states; the walk, or why there is none, is left in `walk.found`.
 pub(crate) fn walk(
     program: &Program,
     options: &Options,
     backend: Backend,
-    walk: crate::walk::Walk,
-) -> (Report, Option<Coverage>) {
-    checked(program, options, backend, Mode::Walk(walk))
+    walk: &crate::walk::Walk,
+) -> Report {
+    checked(program, options, backend, Mode::Walk(walk)).0
 }
 
 /// [`check`], then the coverage of `next`'s actions when nothing was violated
@@ -872,11 +885,7 @@ fn run(
             let (mut outcome, depth) = match (search.initial(), mode) {
                 (Some(stopped), _) => stopped,
                 (None, Mode::Walk(walk)) => match search.walked(walk) {
-                    Ok(walked) => {
-                        let depth = walked.depth as u32;
-                        coverage = Some(walked);
-                        (Outcome::Ok, depth)
-                    }
+                    Ok(()) => (Outcome::Ok, 0),
                     Err(message) => (
                         Outcome::Error {
                             message,
@@ -899,9 +908,27 @@ fn run(
                         0,
                     ),
                 },
+                (None, Mode::Replay(replay)) => match search.replayed(replay) {
+                    Ok(()) => (Outcome::Ok, 1),
+                    Err(message) => (
+                        Outcome::Error {
+                            message,
+                            span: None,
+                            trace: Vec::new(),
+                            kind: ErrorKind::Internal,
+                        },
+                        0,
+                    ),
+                },
                 (None, _) => search.levels(),
             };
-            if let Mode::Walk(_) | Mode::Reach(_) = mode {
+            if let Mode::Reach(reach) = mode
+                && search.budget_spent
+            {
+                // The budget may stop the search at the initial states, before the replay.
+                reach.found.lock().expect("the reach").budget_spent = true;
+            }
+            if let Mode::Walk(_) | Mode::Reach(_) | Mode::Replay(_) = mode {
                 // A walk explores one behavior, so no graph check has a graph to check.
                 return (outcome, depth, false, Vec::new());
             }
@@ -917,6 +944,15 @@ fn run(
                         found.depth = depth as usize;
                         found.constrained = !shared.compiled.constraints.is_empty()
                             || !shared.compiled.step_constraints.is_empty();
+                        let code = &shared.compiled.code;
+                        let mut undefined: Vec<ActionId> = (code.tries.iter())
+                            .zip(&code.caught)
+                            .filter(|(_, c)| c.load(Ordering::Relaxed))
+                            .filter_map(|(t, _)| t.owner)
+                            .collect();
+                        undefined.sort();
+                        undefined.dedup();
+                        found.undefined = undefined;
                         coverage = Some(found);
                     }
                     Err(message) => {
@@ -1006,17 +1042,27 @@ struct Search<'a, 'm> {
     targets: Option<Targets<'a>>,
 }
 
-/// The states a [`Mode::Reach`] searches for, and where each was found first.
+/// The places a [`Mode::Reach`] searches for, and where each was found first.
 struct Targets<'r> {
     reach: &'r crate::walk::Reach<'r>,
-    /// Each state's slots, and the places in the replay it is at (`Goal::State`).
-    want: std::collections::HashMap<Vec<Word>, Vec<usize>>,
     /// For each place in the replay, the level and id of its state, once found.
     found: Vec<Option<(usize, StateId)>>,
     left: usize,
-    /// `Goal::Rest`: whether the inputs from place `i` on replay from a state, by the state's
-    /// hash and `i`.
-    rest: std::collections::HashMap<(u64, usize), bool>,
+    /// Whether the inputs from place `i` on replay from a state, by the state and `i`.
+    rest: std::collections::HashMap<(Vec<Word>, usize), bool>,
+}
+
+/// A successor: the action and arguments that made it, and its slots.
+type Successor = (ActionId, Vec<Value>, Vec<Word>);
+
+/// Where an input takes the model from a state.
+enum Took {
+    /// Nowhere: the model takes no step for it.
+    None,
+    /// To one state.
+    One(Vec<Word>),
+    /// To more than one state.
+    Many,
 }
 
 impl<'a> Search<'a, '_> {
@@ -1633,18 +1679,14 @@ impl<'a> Search<'a, '_> {
         Ok(coverage)
     }
 
-    /// The state that input `i` of `reach` steps to from `cur`, if the model takes it there.
-    fn take(
-        &mut self,
-        reach: &crate::walk::Reach<'_>,
-        i: usize,
-        cur: &[Word],
-    ) -> Result<Option<Vec<Word>>, String> {
+    /// The successors of the state whose slots are `cur`: each one's action and arguments,
+    /// and its slots, in the order `next` emits them.
+    fn successors(&mut self, cur: &[Word]) -> Result<Vec<Successor>, String> {
         let shared = self.shared;
         let (program, compiled, store) = (shared.program, shared.compiled, shared.store);
         let vars = compiled.vars;
         let layout = &compiled.code.layout;
-        let mut next = None;
+        let mut out = Vec::new();
         let ran = self.walk.run(&mut self.heap, &compiled.next, cur, &mut |_, succ, emitted| {
             let site = &compiled.code.sites[emitted.site as usize];
             let action = &program.actions[site.action as usize];
@@ -1665,22 +1707,39 @@ impl<'a> Search<'a, '_> {
                     ),
                 })
                 .collect();
-            if (reach.matches)(i, ActionId(site.action), &args) {
-                next = Some(succ[..vars].to_vec());
-                return Ok(false);
-            }
+            out.push((ActionId(site.action), args, succ[..vars].to_vec()));
             Ok(true)
         });
-        ran.map_err(|err| format!("running next for the replay: {}", err.message))?;
-        Ok(next)
+        ran.map_err(|err| format!("running next: {}", err.message))?;
+        Ok(out)
     }
 
-    /// Whether the inputs of `reach` from place `i` on all replay from `cur`, memoized in
-    /// `rest` by the state's hash.
+    /// Where input `i` of `reach` takes the model from `cur`.
+    fn take(
+        &mut self,
+        reach: &crate::walk::Reach<'_>,
+        i: usize,
+        cur: &[Word],
+    ) -> Result<Took, String> {
+        let mut to: Option<Vec<Word>> = None;
+        for (action, args, slots) in self.successors(cur)? {
+            if !(reach.matches)(i, action, &args) {
+                continue;
+            }
+            match &to {
+                Some(other) if *other != slots => return Ok(Took::Many),
+                _ => to = Some(slots),
+            }
+        }
+        Ok(to.map_or(Took::None, Took::One))
+    }
+
+    /// Whether the inputs of `reach` from place `i` on all replay from `cur`, each to one
+    /// state, memoized in `rest` by the state and the place.
     fn rest_replays(
         &mut self,
         reach: &crate::walk::Reach<'_>,
-        rest: &mut std::collections::HashMap<(u64, usize), bool>,
+        rest: &mut std::collections::HashMap<(Vec<Word>, usize), bool>,
         i: usize,
         cur: &[Word],
     ) -> Result<bool, String> {
@@ -1690,17 +1749,17 @@ impl<'a> Search<'a, '_> {
             if i == reach.inputs {
                 break true;
             }
-            let key = (hash::words(as_u32(&cur)), i);
+            let key = (cur.clone(), i);
             if let Some(&known) = rest.get(&key) {
                 break known;
             }
             path.push(key);
             match self.take(reach, i, &cur)? {
-                Some(next) => {
+                Took::One(next) => {
                     cur = next;
                     i += 1;
                 }
-                None => break false,
+                Took::None | Took::Many => break false,
             }
         };
         for key in path {
@@ -1716,43 +1775,28 @@ impl<'a> Search<'a, '_> {
         let vars = shared.compiled.vars;
         let reach = t.reach;
         let mut result = Ok(());
-        for &id in ids {
+        'ids: for &id in ids {
             if t.left == 0 {
                 break;
             }
             // SAFETY: every id here came from this set. A packed set unpacks it.
             let got = unsafe { shared.seen.state(id) };
             let words = as_words(&got)[..vars].to_vec();
-            match reach.goal {
-                crate::walk::Goal::State => {
-                    if let Some(places) = t.want.remove(&words) {
-                        for place in places {
-                            t.found[place] = Some((level, id));
-                        }
-                        t.left = t.want.len();
+            for place in 0..t.found.len() {
+                if t.found[place].is_some() {
+                    continue;
+                }
+                match self.rest_replays(reach, &mut t.rest, place, &words) {
+                    Ok(true) => {
+                        t.found[place] = Some((level, id));
+                        t.left -= 1;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        result = Err(e);
+                        break 'ids;
                     }
                 }
-                crate::walk::Goal::Rest => {
-                    for place in 0..t.found.len() {
-                        if t.found[place].is_some() {
-                            continue;
-                        }
-                        match self.rest_replays(reach, &mut t.rest, place, &words) {
-                            Ok(true) => {
-                                t.found[place] = Some((level, id));
-                                t.left -= 1;
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                result = Err(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if result.is_err() {
-                break;
             }
         }
         let done = t.left == 0;
@@ -1760,61 +1804,116 @@ impl<'a> Search<'a, '_> {
         result.map(|()| done)
     }
 
+    /// [`Mode::Replay`]: replays the case from every initial state at once, keeping each
+    /// state a behavior that agrees with the case so far can be in. A refused input leaves a
+    /// state as it was; an input the case takes either way steps where the model takes it.
+    fn replayed(&mut self, replay: &'a crate::walk::Replay<'a>) -> Result<(), String> {
+        use crate::walk::{Disagreement, Expect};
+        let shared = self.shared;
+        let vars = shared.compiled.vars;
+        // Every state the model can be in after the inputs so far, as a trace check keeps
+        // them: a case agrees with the model if some behavior does what it expects.
+        let mut cur: Vec<Vec<Word>> = Vec::new();
+        for &init in self.frontiers[0].clone().iter() {
+            // SAFETY: every id here came from this set. A packed set unpacks it.
+            let got = unsafe { shared.seen.state(init) };
+            cur.push(as_words(&got)[..vars].to_vec());
+        }
+        let mut found = None;
+        for (i, expect) in replay.expect.iter().enumerate() {
+            let (mut took, mut refused) = (Vec::new(), Vec::new());
+            for state in &cur {
+                let mut to: Vec<Vec<Word>> = Vec::new();
+                for (action, args, slots) in self.successors(state)? {
+                    if (replay.matches)(i, action, &args) && !to.contains(&slots) {
+                        to.push(slots);
+                    }
+                }
+                if to.is_empty() {
+                    refused.push(state.clone());
+                }
+                for slots in to {
+                    if !took.contains(&slots) {
+                        took.push(slots);
+                    }
+                }
+            }
+            let next = match expect {
+                Expect::Taken => took,
+                Expect::Refused => refused,
+                Expect::Either => took.into_iter().chain(refused).collect(),
+            };
+            if next.is_empty() {
+                found = Some(Disagreement { input: i, taken: *expect == Expect::Refused });
+                break;
+            }
+            cur = next;
+        }
+        *replay.found.lock().expect("the replay") = found;
+        Ok(())
+    }
+
     /// [`Mode::Reach`]: replays `reach`'s inputs from the initial state that takes the most,
-    /// then searches the levels until each place of the replay is found (its state, or a state
-    /// the rest of the inputs replay from), and leaves a shortest behavior to each in
-    /// `reach.found`. The outcome is the levels', `Ok` when all were found.
+    /// then searches the levels until each place of the replay is found (a state the rest of
+    /// the inputs replay from), and leaves a shortest behavior to each in `reach.found`. The
+    /// outcome is the levels', `Ok` when all were found.
     fn reached(&mut self, reach: &'a crate::walk::Reach<'a>) -> Result<(Outcome, u32), String> {
+        use crate::walk::{Reached, Refused};
         let shared = self.shared;
         let compiled = shared.compiled;
+        let refuse = |why: Refused| {
+            *reach.found.lock().expect("the reach") =
+                Reached { refused: Some(why), ..Reached::default() };
+            Err(why.message("reach"))
+        };
         if compiled.symmetry.is_some() {
-            return Err("spock reach doesn't support a model with a symmetry yet".into());
+            return refuse(Refused::Symmetry);
+        }
+        if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
+            return refuse(Refused::Constraints);
         }
         let vars = compiled.vars;
         let mut best: Vec<Vec<Word>> = Vec::new();
+        let mut stuck = Refused::NoInitialState;
         for &init in self.frontiers[0].clone().iter() {
             // SAFETY: every id here came from this set. A packed set unpacks it.
             let got = unsafe { shared.seen.state(init) };
             let mut cur = as_words(&got)[..vars].to_vec();
             let mut states = vec![cur.clone()];
+            let mut why = None;
             for i in 0..reach.inputs {
                 match self.take(reach, i, &cur)? {
-                    Some(next) => {
+                    Took::One(next) => {
                         cur = next;
                         states.push(cur.clone());
                     }
-                    None => break,
+                    Took::None => {
+                        why = Some(Refused::NotTaken { at: i });
+                        break;
+                    }
+                    Took::Many => {
+                        why = Some(Refused::Ambiguous { at: i });
+                        break;
+                    }
                 }
             }
             if states.len() > best.len() {
                 best = states;
+                stuck = why.unwrap_or(stuck);
             }
             if best.len() == reach.inputs + 1 {
                 break;
             }
         }
-        if best.len() < reach.inputs + 1 && reach.goal == crate::walk::Goal::Rest {
+        if best.len() < reach.inputs + 1 {
             // The rest of the inputs must replay from somewhere: from the initial state.
-            return Err(format!(
-                "the model takes only {} of the {} inputs",
-                best.len().saturating_sub(1),
-                reach.inputs
-            ));
+            return refuse(stuck);
         }
-        let mut want: std::collections::HashMap<Vec<Word>, Vec<usize>> = Default::default();
-        for (place, state) in best.iter().enumerate() {
-            want.entry(state.clone()).or_default().push(place);
-        }
-        let left = match reach.goal {
-            crate::walk::Goal::State => want.len(),
-            crate::walk::Goal::Rest => best.len(),
-        };
         let places = best.len();
         self.targets = Some(Targets {
             reach,
-            want,
             found: vec![None; places],
-            left,
+            left: places,
             rest: Default::default(),
         });
         let inits = self.frontiers[0].clone();
@@ -1838,100 +1937,73 @@ impl<'a> Search<'a, '_> {
             .map(|place| place.map(|(level, id)| self.trace(level, id)))
             .collect();
         let complete = paths.iter().all(Option::is_some);
-        *reach.found.lock().expect("the reach") =
-            crate::walk::Reached { replayed: best.len().saturating_sub(1), paths, complete };
+        *reach.found.lock().expect("the reach") = Reached {
+            replayed: best.len().saturating_sub(1),
+            paths,
+            complete,
+            budget_spent: self.budget_spent,
+            refused: None,
+        };
         Ok((outcome, depth))
     }
 
-    /// The walk of [`Mode::Walk`], as a coverage whose one behavior is the walk, named by its
-    /// last step's action, and whose `depth` is its length.
-    fn walked(&mut self, walk: crate::walk::Walk) -> Result<Coverage, String> {
+    /// [`Mode::Walk`]: the walk, left in `walk.found`.
+    fn walked(&mut self, walk: &crate::walk::Walk) -> Result<(), String> {
+        use crate::walk::{Refused, Stopped, Walked};
         let shared = self.shared;
-        let (program, compiled) = (shared.program, shared.compiled);
+        let compiled = shared.compiled;
+        let refuse = |why: Refused| {
+            *walk.found.lock().expect("the walk") =
+                Walked { refused: Some(why), ..Walked::default() };
+            Err(why.message("walk"))
+        };
         if compiled.symmetry.is_some() {
-            return Err("spock walk doesn't support a model with a symmetry yet".into());
+            return refuse(Refused::Symmetry);
         }
         if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
-            return Err("spock walk doesn't support state or step constraints yet".into());
+            return refuse(Refused::Constraints);
         }
         let vars = compiled.vars;
         let mut rng = crate::walk::Rng::new(walk.seed);
         let inits = self.frontiers[0].clone();
         if inits.is_empty() {
-            return Err("the model has no initial state".into());
+            return refuse(Refused::NoInitialState);
         }
         let init = inits[rng.below(inits.len())];
         let mut trace = vec![self.values(init)];
-        // SAFETY: every id here came from this set. A packed set unpacks it (`state`, not
-        // `get`).
+        let mut ambiguous = Vec::new();
+        let mut stopped = Stopped::Limit;
+        // SAFETY: every id here came from this set. A packed set unpacks it.
         let got = unsafe { shared.seen.state(init) };
         let mut cur = as_words(&got)[..vars].to_vec();
         for _ in 0..walk.steps {
-            let mut succs: Vec<Vec<Word>> = Vec::new();
-            self.walk
-                .run(&mut self.heap, &compiled.next, &cur, &mut |_, succ, _| {
-                    succs.push(succ[..vars].to_vec());
-                    Ok(true)
-                })
-                .map_err(|err| format!("running next for the walk: {}", err.message))?;
-            // Stutters don't move the walk; it ends where nothing else is left.
-            let moves: Vec<usize> = (0..succs.len()).filter(|&i| succs[i] != cur).collect();
-            if moves.is_empty() {
+            let succs = self.successors(&cur)?;
+            // Stutters don't move the walk; it ends where nothing else is left. The actions
+            // with a move, in the order `next` first emits them.
+            let mut actions: Vec<ActionId> = Vec::new();
+            for (action, _, slots) in &succs {
+                if *slots != cur && !actions.contains(action) {
+                    actions.push(*action);
+                }
+            }
+            if actions.is_empty() {
+                stopped = Stopped::NoMoves;
                 break;
             }
+            let action = actions[rng.below(actions.len())];
+            let moves: Vec<usize> =
+                (0..succs.len()).filter(|&k| succs[k].0 == action && succs[k].2 != cur).collect();
             let k = moves[rng.below(moves.len())];
-            let next = std::mem::take(&mut succs[k]);
-            let fields = self.fields(&next);
-            trace.push(self.step_from(&cur, |i, _| i == k as u64, fields));
-            cur = next;
+            let (_, args, next) = &succs[k];
+            if succs.iter().any(|(a, b, s)| *a == action && b == args && s != next) {
+                ambiguous.push(trace.len());
+            }
+            let fields = self.fields(next);
+            trace.push(State { action: Some(action), args: args.clone(), fields });
+            cur = next.clone();
         }
-        let depth = trace.len() - 1;
-        let last = trace.last().and_then(|step| step.action).unwrap_or(program.model.init);
-        Ok(Coverage {
-            witnesses: vec![(last, trace)],
-            unreachable: Vec::new(),
-            complete: false,
-            constrained: false,
-            depth,
-        })
-    }
-
-    /// The first successor of the state whose slots are `cur` that `is_it` accepts, given its
-    /// place and slots, whose fields are `fields`, as a trace step.
-    fn step_from(
-        &mut self,
-        cur: &[Word],
-        mut is_it: impl FnMut(u64, &[Word]) -> bool,
-        fields: Vec<Value>,
-    ) -> State {
-        let shared = self.shared;
-        let (program, store) = (shared.program, shared.store);
-        let (mut i, mut site) = (0, None);
-        let _ =
-            self.walk.run(&mut self.heap, &shared.compiled.next, cur, &mut |_, succ, emitted| {
-                if is_it(i, succ) {
-                    site = Some(emitted.site);
-                    return Ok(false);
-                }
-                i += 1;
-                Ok(true)
-            });
-        let Some(site) = site else {
-            return State { action: None, args: Vec::new(), fields };
-        };
-        // The emit stopped the run, so the registers still hold the action's arguments.
-        let site = &shared.compiled.code.sites[site as usize];
-        let action = &program.actions[site.action as usize];
-        let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
-        let params = &action.locals[skip..action.params as usize];
-        let layout = &shared.compiled.code.layout;
-        let parent = Value::Struct(program.state, decode_fields(program, layout, store, cur));
-        let args = site.args.iter().zip(params).map(|(arg, param)| match arg {
-            Arg::Reg(reg) => decode(program, store, self.walk.regs[*reg as usize], param.ty),
-            Arg::Cur => parent.clone(),
-            Arg::Next => Value::Struct(program.state, fields.clone()),
-        });
-        State { action: Some(ActionId(site.action)), args: args.collect(), fields }
+        *walk.found.lock().expect("the walk") = Walked { trace, stopped, ambiguous, refused: None };
+        Ok(())
     }
 
     /// The slots of `parent`'s `k`th successor.

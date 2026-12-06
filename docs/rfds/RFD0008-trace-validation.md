@@ -363,10 +363,47 @@ pub struct Options {
 - **The trace is accepted** iff some behavior of the model matches it. A behavior may go on
   past the last line.
 
-The model's invariants, constraints, symmetry and view don't apply. A trace's states are
-concrete, so a symmetry's renamings would change what they match. A constraint bounds
-model checking, not the system. A step to a state outside its types, which the engine can't
-hold in a state's slots, is an error at the line where it matches.
+The model's constraints, symmetry and view don't apply. A trace's states are concrete, so a
+symmetry's renamings would change what they match. A constraint bounds model checking, not
+the system. Its invariants and step properties do apply, as the reference semantics below
+says. A step to a state outside its types, which the engine can't hold in a state's slots,
+is an error at the line where it matches.
+
+### Reference semantics
+
+What every way of checking means: one trace in a batch (`validate`), the same events pushed
+to a `Session` and then `Session::finish`, and logs searched breadth first or depth first.
+Each must give this verdict, and `crates/spock_engine/tests/trace_final_closure.rs` checks
+all four against an implementation of it written apart from the engine.
+
+Take pairs of a state and a cut (with one trace, the cut is a position). Layer `m` holds the
+pairs a behavior matching `m` events can be in right after the `m`-th; the first layer is
+the initial states that match every log's first event.
+
+1. **Close** each pair's state under hidden steps: the states the run could be in before
+   the next event. This is the final closure too: the last layer is closed the same way.
+2. **Check** every state the closure adds and every state a step below reaches, against the
+   invariants, and every step against the step properties. A failure is a violation with
+   `m` events matched, whichever pair it came from.
+3. **If every event is matched**, after the closure's checks, the trace matches. A match
+   needs no hidden step after the last event, so closing never turns a match into a
+   divergence, only into a violation.
+4. **Otherwise step**: from each closure state, each ready event's matching steps (and its
+   stutter when it names no action) give the next layer's pairs. An empty next layer is a
+   divergence with `m` events matched.
+
+So every state a behavior matching some prefix can reach is checked, past the last line
+too, and of several violations the one reported has the fewest events matched. A query on
+a session that changes nothing (`Session::enabled`) uses the same closure and the same
+checks, so a prefix whose closure breaks an invariant is an error there too. The engine has
+one closure: `step_many` computes it between two events, and `Check::close`, which a
+query and `finish` call, is `step_many` with no event.
+
+Depth first gives the same verdict: a model with an invariant or a step property is
+searched through, every pair visited, keeping the violation with the fewest events matched.
+Only a model that checks neither lets depth first stop at its first match, which is the
+case it is fast for. An error (a step outside its types, a spec error) on a branch depth
+first did not visit is not reported; it is an error, not a verdict.
 
 ### The search
 
@@ -481,8 +518,59 @@ pub enum Select {
 `State` is the report's: an action, its arguments, and the fields. `spock trace` prints a
 divergence as an error at the line, then each miss's reason, then the matched behavior as
 `spock check` prints one, with `// line N` or `// hidden` on each state, so it reads back as
-a trace. It exits with 0 when a behavior matches, 14 when none does, and 150 on an error.
-Its `--json` report is RFD0003's "The trace report".
+a trace.
+
+**Exit codes.** One meaning each; 12 and 13 mean what they mean for `spock check`, and 150
+is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
+
+| Code | `outcome.kind` | Meaning |
+|---|---|---|
+| 0 | `matches` | A behavior matches every line, and every gate passed. |
+| 12 | `invariant` | A state a behavior matching up to `line` can reach violates `name`. |
+| 13 | `step_property` | Such a step violates the step property `name`. |
+| 14 | `diverges` | No behavior matches `line`; `misses` say why. With `--strict`, also a refused input enabled in all of F: `refused` names it. |
+| 16 | `gate_failed` | It matches, but a gate asked for (`--require-*`, `--max-stutters`) failed: `errors`. |
+| 17 | `mapping_error` | No behavior matches `line`, and from every state `misses` names, the log action maps it only to states no step of `next` reaches (`not_next`, `step_not_next`): the mapper or the log is wrong, not the run. |
+| 18 | `inconclusive` | `--strict`: more refusals than `--max-inconclusive` are enabled in some but not all of F (`count`, `max`). |
+| 150 | `error` | The spec, the trace or a flag has an error, or the check stopped. |
+
+**The JSON report** (`--json`, version 2) has one schema for one trace, `--depth-first` and
+`--log`: `version`, `mode` (`trace` or `logs`), `search` (`breadth_first` or
+`depth_first`), `spec`, `model`, then `trace` (its path) in `trace` mode, or `logs` (each
+`{name, path}`) and `edges` (each `{from, to}` as `{log, event}`, and `why`: `{kind: clock}`,
+`{kind: join, id}` or `{kind: given}`), `sends` (`once` or `at_least_once`) and
+`unmatched_receives` (each `{log, line, id}`) in `logs` mode; `outcome` with its `kind` as above,
+`line`, and in `logs` mode `log`; `states`, `matched`, `most`, `generated`, `seconds`;
+`behavior`, each state with its `line` (and `log`); `coverage` for one trace searched
+breadth first; and in `logs` mode, on a divergence, `frontier`: each furthest cut's
+`matched` (`{log, events}`), `states`, and the logs `blocked` and `waiting` there. A flag a
+mode can't honour is an `error`, never ignored. Golden files for every kind and mode are in
+`crates/spock/tests/golden/trace/`. Version 1, before Dec 2026, was one trace's only, called
+a failed gate `coverage`, and `--log` printed the engine's raw `LogsReport`.
+
+### Refused inputs (`--strict`)
+
+A driver that offers the system an input the model's state says nothing about, and sees
+it refused, records the refusal as a line of its own: `{"refused": true, "action":
+"State::recv", "args": [2]}`. It is no step of the run. `spock trace --strict` judges each in
+F, the states the run could be in after the lines before it, closed under hidden steps (the
+reference semantics' closure, checked as there):
+
+- **failed** if the input is enabled in every state of F: no behavior of the model refuses
+  it. The check stops there, as at a line no behavior matches: `diverges` (14), with
+  `refused`.
+- **passed** if it is enabled in none.
+- **inconclusive** if in some: what the trace says can't tell. Counted; more than
+  `--max-inconclusive` (default 0) is `inconclusive` (18). Log more, or stop hiding the
+  action that makes the states differ.
+
+Enabled means a step of `next` with the input's action and arguments exists from the
+state, whatever it leads to, even a state that breaks an invariant. A line that fails
+before a refusal is the verdict, and the refusal isn't judged. A refused input names an
+action, sees no state, and comes after the initial state; it is one trace's, searched
+breadth first, so `--log` and `--depth-first` refuse `--strict`. The engine's query is
+`Session::enabled`; the JSON report adds `strict`: each refusal's `line`, `action`, `args`,
+`enabled`, `candidates` and `verdict`, and the counts.
 
 ### The library
 
@@ -613,10 +701,16 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   line may have besides its event:
   - `"clock": {"a": 3, "b": 1}`, a vector clock: the line follows every line of `b` whose own
     entry is at most 1. A log whose lines carry no entry of their own counts its steps from 1.
-    A clock that counts events the log doesn't write down still works, since a line follows
-    the last line the entry covers.
+    A log gives its own entry on every step or on none: one that mixes them is an error, as
+    no count for the lines without one agrees with the lines that have one. A log's own clock
+    that goes back is an error. A clock that counts events the log doesn't write down still
+    works, since a line follows the last line the entry covers.
   - `"sends": "d-17"` and `"receives": "d-17"`: each receive follows the id's send. An id is
-    sent once. A receive no log sends is a warning, and orders nothing.
+    sent once, unless `--at-least-once` says the run retries: then one log may send an id
+    again, and each receive follows the first send. Sends of one id from two logs are an
+    error either way, since a receive follows one of them and an edge can't say which. A
+    receive no log sends is a warning, orders nothing, and is listed in the JSON report's
+    `unmatched_receives`.
 
   Nothing else orders them. Timestamps don't, as RFD0014 says of telemetry: different
   machines' clocks disagree. The front end makes the edges, `spock_ir::Logs { logs, edges }`,
@@ -625,12 +719,9 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
 - **Matching.** A behavior matches the logs when it matches some interleaving of their events
   that keeps each log's order and every edge. Every log's first event is what it saw of the
   initial state, and the initial state matches all of them. Hidden steps come between any two
-  events, as in one trace. Today, as there, a match needs none after the last event, and
-  states that hidden steps reach only after it aren't checked. That sits uneasily with
-  question 2's (b), "every state a matching behavior can reach" is checked, and makes
-  verdicts not prefix-monotone. Whether to close over hidden steps after the last event and
-  check them, for one trace and several alike, is open (RFD0017, fork branch
-  `rfd-footprints`).
+  events, as in one trace. A match needs none after the last event, and the states hidden
+  steps reach after it are checked, for one trace and several alike (the reference
+  semantics above).
 - **The search.** Over pairs of a state and a cut, how many events of each log are matched,
   as linearizability checkers search a state and the operations linearized (Lowe; Porcupine).
   Two orders that reach the same state at the same cut are the same from there on, so each
@@ -639,11 +730,11 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   event before itself are an error. Breadth first goes a layer at a time, every cut with the
   same number of events matched, and with one log is slice 1's search: `step_many` takes the
   events ready at a cut together, and runs `next` once a state for all of them.
-- **Depth first** (`--depth-first`, one trace too) keeps every (state, cut) it has seen and
-  stops at the first behavior that matches every event: CCF's case, where breadth first took
-  an hour and depth first under a second [CCF §6.4]. A rejection still visits every pair, so
-  it gives breadth first's answer. It checks invariants and properties only on the states it
-  visits, so a match under it says nothing of the states it didn't.
+- **Depth first** (`--depth-first`, one trace too) keeps every (state, cut) it has seen.
+  When the model checks no invariant or step property it stops at the first behavior that
+  matches every event: CCF's case, where breadth first took an hour and depth first under a
+  second [CCF §6.4]. Otherwise it visits every pair, as a rejection always does, so it gives
+  breadth first's answer (the reference semantics above). The report says which search ran.
 - **A rejection** names the event the furthest order stops at, why from the states there, as
   for one trace, and every cut that far: each log's position, whether its next event is
   ready, and whether any state takes it. `matched` is the most events any order matched.
@@ -655,8 +746,8 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   taking only a log's next event when it is independent of every other log's, is the next
   step once actions' footprints say which commute.
 - **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
-  what a session's frontier is; coverage gates (`--require-*`) apply to one trace; the JSON
-  report is the engine's `LogsReport` as is, not an RFD0003 report.
+  what a session's frontier is; coverage gates (`--require-*`, `--max-stutters`) apply to one
+  trace searched breadth first, and `--log` or `--depth-first` refuse them.
 
 ## Drawbacks
 

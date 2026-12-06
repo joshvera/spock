@@ -194,7 +194,7 @@ fn a_line_the_log_action_maps_to_nothing_diverges() {
 fn a_step_next_doesnt_take_is_no_match_for_the_line() {
     let dir = setup("forced.jsonl", &[A1, r#"{"line":"Forced"}"#]);
     let run = spock(dir.path(), &["trace", "counter.spock", "forced.jsonl", "--model", "two"]);
-    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.code, 17, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains("maps the line only to states that no step of State::next reaches"),
         "{}",
@@ -281,7 +281,7 @@ fn an_invariant_is_checked_between_a_lines_steps() {
 fn a_step_of_a_chain_next_doesnt_take_is_named() {
     let dir = setup("rtb.jsonl", &[A1, r#"{"line":{"ResetThenBump":{"who":"b"}}}"#]);
     let run = spock(dir.path(), &["trace", "counter.spock", "rtb.jsonl", "--model", "two"]);
-    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.code, 17, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
             "State::from_log maps the line to 2 steps, and step 1, State::reset, is no step of \
@@ -309,10 +309,12 @@ fn the_json_report_says_why_a_mapped_line_fails() {
     let dir = setup("forced.jsonl", &[A1, r#"{"line":"Forced"}"#]);
     let run =
         spock(dir.path(), &["trace", "counter.spock", "forced.jsonl", "--model", "two", "--json"]);
-    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.code, 17, "{}{}", run.stdout, run.stderr);
     let report: Value = serde_json::from_str(&run.stdout).expect("a JSON report");
     assert!(run.stdout.contains("\"not_next\""), "{report}");
     assert_eq!(report["log"], "State::from_log", "{report}");
+    // The mapper, not the run, is wrong: its own kind and exit code.
+    assert_eq!(report["outcome"]["kind"], "mapping_error", "{report}");
 }
 
 #[test]
@@ -405,4 +407,60 @@ fn a_mapped_step_is_named_by_the_call_the_log_action_made() {
     assert!(run.stdout.contains("State::publish(2)  // line 1"), "{}", run.stdout);
     assert!(run.stdout.contains("State::publish(0)  // line 2"), "{}", run.stdout);
     assert!(!run.stdout.contains("State::assign"), "{}", run.stdout);
+}
+
+#[test]
+fn only_a_line_of_the_systems_log_is_mapped() {
+    // A line that names the log action is a line in the spec's terms that happens to name
+    // it: it is not one of the system's own lines, so it doesn't start the trace at an
+    // unnamed initial state, and the first line still has to be an initial state.
+    let named = r#"{"action":"State::from_log","args":[{"Bumped":{"who":"a","value":1}}]}"#;
+    let dir = setup("named.jsonl", &[named]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "named.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("the first state is an initial state, which State::init makes"),
+        "{}",
+        run.stderr
+    );
+    // After an initial state it is a step like any other, and the report doesn't say the
+    // match went through a mapper.
+    let dir = setup("named.jsonl", &[r#"{"action":"State::init"}"#, named]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "named.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(!run.stdout.contains("through State::from_log"), "{}", run.stdout);
+    // A line of the system's own log is mapped, and the report says so.
+    let dir = setup("own.jsonl", &[A1]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "own.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("through State::from_log"), "{}", run.stdout);
+}
+
+#[test]
+fn a_chain_written_in_a_helper_is_refused() {
+    // Written in from_log, `let t = self.incr(first); t.incr(second)` is two steps of the
+    // line. Moved into a helper it would be one step of the helper, which next never takes:
+    // the same words would mean another thing, so the helper is refused.
+    let helper = SPEC
+        .replace(
+            "    action from_log(self, line: Line) -> State {",
+            "    action both(self, first: Proc, second: Proc) -> State {\n        \
+             let t = self.incr(first);\n        t.incr(second)\n    }\n\n    \
+             action from_log(self, line: Line) -> State {",
+        )
+        .replace(
+            "                let t = self.incr(first);\n                let u = t.incr(second);",
+            "                let u = self.both(first, second);",
+        );
+    assert!(helper.contains("self.both(first, second)"), "the edit applies");
+    let dir = setup("both.jsonl", &[r#"{"line":{"Both":{"first":"a","second":"b","value":2}}}"#]);
+    std::fs::write(dir.path().join("counter.spock"), helper).unwrap();
+    let run = spock(dir.path(), &["trace", "counter.spock", "both.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    let text = run.stdout.clone() + &run.stderr;
+    assert!(
+        text.contains("State::both steps by State::incr from the state State::incr gave"),
+        "{text}"
+    );
+    assert!(text.contains("written in the log action itself"), "{text}");
 }

@@ -63,6 +63,29 @@ struct State { n: Int, m: Map<Int, Int> }
 impl State {
     action init() -> State { State { n: 0, m: { 0 -> 5 } } }
     action next(self) -> State { Self { ..self, n: if self.n < 4 { self.n + 1 } else { 4 } } }
+    // Branches of an action: an undefined branch yields nothing, whichever comes first.
+    action bad_first(self) -> State { any { Self { ..self, n: self.m[9] }, self } }
+    action bad_last(self) -> State { any { self, Self { ..self, n: self.m[9] } } }
+    action all_bad(self) -> State { any { Self { ..self, n: self.m[9] }, Self { ..self, n: self.m[8] } } }
+    action choice(self) -> State { any k in 0..=2 { Self { ..self, n: self.m[2 - k] } } }
+    action no_choice(self) -> State { any k in 1..=2 { Self { ..self, n: self.m[k] } } }
+    // A bound action whose branch the rest of this one runs in: the region it is in ends
+    // when `enabled` finds the successor.
+    action bound(self) -> State {
+        let t = self.bad_first();
+        Self { ..t, n: t.n }
+    }
+    fn defined_bad_first(self) -> Bool { enabled(self.bad_first()) }
+    fn defined_bad_last(self) -> Bool { enabled(self.bad_last()) }
+    fn defined_all_bad(self) -> Bool { enabled(self.all_bad()) }
+    fn defined_choice(self) -> Bool { enabled(self.choice()) }
+    fn defined_no_choice(self) -> Bool { enabled(self.no_choice()) }
+    fn defined_bound(self) -> Bool { enabled(self.bound()) }
+    fn branches(self) -> Bool {
+        self.defined_bad_first() && self.defined_bad_last() && !self.defined_all_bad()
+            && self.defined_choice() && !self.defined_no_choice()
+            && self.defined_bound() && self.defined_bound() && self.defined_key() == (self.n == 0)
+    }
     fn defined_key(self) -> Bool { self.m[self.n] == 5 }
     fn defined_deep(self) -> Bool { look(self.m, self.n, 3) == 5 }
     fn defined_loop(self) -> Bool { all k in 0..=self.n { self.m[k] == 5 } }
@@ -79,6 +102,7 @@ impl State {
             && f(2, self.m) == 21
             && f(3, self.m) == 31
             && look(self.m, 0, 3) == 5
+            && self.branches()
     }
 }
 
@@ -94,6 +118,36 @@ fn defined_is_false_where_its_argument_is_undefined() {
     let report = check(&wrapped(UNDEFINED, "counts"));
     assert_eq!(report.outcome, Outcome::Ok);
     assert_eq!(report.distinct, 5);
+}
+
+#[test]
+fn enabled_outside_defined_is_strict() {
+    let source =
+        UNDEFINED.replace("invariants = [State::holds]", "invariants = [State::strict]").replace(
+            "fn defined_key(self)",
+            "fn strict(self) -> Bool { enabled(self.bad_first()) }\n    fn defined_key(self)",
+        );
+    let report = check(&wrapped(&source, "counts"));
+    let Outcome::Error { kind, .. } = &report.outcome else {
+        panic!("expected an error, got {:?}", report.outcome);
+    };
+    assert_eq!(*kind, ErrorKind::Undefined);
+}
+
+/// After `enabled` leaves the regions of a bound action's branch by finding a successor, an
+/// undefined value is an error again.
+#[test]
+fn regions_end_when_enabled_finds_a_successor() {
+    let source = UNDEFINED.replace("invariants = [State::holds]", "invariants = [State::after]")
+        .replace(
+            "fn defined_key(self)",
+            "fn after(self) -> Bool { self.defined_bound() && self.m[9] == 0 }\n    fn defined_key(self)",
+        );
+    let report = check(&wrapped(&source, "counts"));
+    let Outcome::Error { kind, .. } = &report.outcome else {
+        panic!("expected an error, got {:?}", report.outcome);
+    };
+    assert_eq!(*kind, ErrorKind::Undefined);
 }
 
 #[test]

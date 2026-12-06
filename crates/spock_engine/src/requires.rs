@@ -3,9 +3,17 @@
 //! disabled, which is unique-cause MC/DC with the action's own witness as the partner.
 //!
 //! It is a transform of the program, so the search is `--cover actions`' own. For an action
-//! `a` and its `k`th require, `a#k` is `a` with that require negated, and the goal action
-//! `a@k` takes `a`'s parameters and yields `self`, a stutter, when `enabled(a#k(args))` and
-//! not `enabled(a(args))`. Wherever `next` binds `a`, it also binds each `a@k` to the same
+//! `a` and its `k`th require, `a#k` is `a` with that require negated and every yield made
+//! `self`: whether `a` would have a successor were the require true is the question, not what
+//! it would be. The goal action `a@k` takes `a`'s parameters and yields `self`, a stutter,
+//! when `enabled(a#k(args))` and not `enabled(a(args))`.
+//!
+//! Each require has two goals, searched together: the unique-cause one (`a#k`: every other
+//! require holds) and the short-circuit one (`a#k~`: only the requires before it hold, and
+//! the action is enabled right there). A goal is in `Builtin::Defined`, and `a#k`'s branches
+//! are each lenient, so where a later require or a value is undefined once this one fails,
+//! as `m[k]` after `require k in m`, the goal is only not met there. The report takes the
+//! unique-cause witness where there is one, and the short-circuit one otherwise. Wherever `next` binds `a`, it also binds each `a@k` to the same
 //! arguments, so the goals range over the domains `next` calls `a` on. A goal step is a
 //! stutter, so the states and the model's answers don't change; `--cover actions` on the
 //! transformed program finds the first step of each goal action, whose arguments are the
@@ -17,9 +25,9 @@
 //! A require inside `any` is negated for every choice: `a#k` is enabled when some choice has
 //! that require false and the rest true, and `a` is then disabled for every choice.
 
-use spock_ir::{Action, ActionId, BinOp, Expr, ExprKind, Program, Span, Step, Type, UnOp};
+use spock_ir::{Action, ActionId, BinOp, Builtin, Expr, ExprKind, Program, Span, Step, Type, UnOp};
 
-use crate::report::{Coverage, Options, Report, State};
+use crate::report::{Coverage, State};
 
 /// A `require` of a step action, and the shortest behavior to a state where it alone refuses
 /// an input.
@@ -46,6 +54,9 @@ pub struct RequireGoal {
     /// Whether the model has state or step constraints: a goal a complete search didn't
     /// reach is unreachable within them, not in the model's own behaviors.
     pub constrained: bool,
+    /// Whether, without a witness, the goal was undefined in some state it was evaluated in:
+    /// it may hold there but for a value the action would fail on.
+    pub undefined: bool,
 }
 
 /// What a goal asks of the action's other requires.
@@ -53,87 +64,61 @@ pub struct RequireGoal {
 pub enum Form {
     /// Every other require holds: unique-cause MC/DC.
     UniqueCause,
-    /// Only the requires before it hold. Used when the unique-cause goals can't be evaluated:
-    /// a later require or the action's result is undefined once this one fails, as `m[k]`
-    /// after `require k in m`.
+    /// Only the requires before it hold. Its witness is taken where the unique-cause goal has
+    /// none: a later require that fails, or is undefined, once this one fails, as `m[k]` after
+    /// `require k in m`.
     ShortCircuit,
 }
 
-/// `--cover actions` and the requires of every step action.
-pub fn cover_requires(
-    program: &Program,
-    options: &Options,
-) -> (Report, Option<(Coverage, Vec<RequireGoal>)>) {
-    // The model's own answer, and its actions' witnesses, come from the model as written.
-    let (report, coverage) = crate::cover_actions(program, options);
-    let Some(actions) = coverage else { return (report, None) };
-    // The goals come from a copy that checks nothing: the goal steps are stutters, which
-    // must not be held to the model's step properties.
-    let mut quiet = program.clone();
-    let model = &mut quiet.model;
-    model.invariants.clear();
-    model.step_properties.clear();
-    model.properties.clear();
-    model.fairness.clear();
-    let mut found = None;
-    for form in [Form::UniqueCause, Form::ShortCircuit] {
-        let (augmented, goals) = augment(&quiet, form, quiet.actions.len());
-        if goals.is_empty() {
-            return (report, Some((actions, Vec::new())));
-        }
-        let (searched, coverage) = crate::cover_actions(&augmented, options);
-        match coverage {
-            Some(coverage) => {
-                found = Some((form, goals, coverage));
-                break;
-            }
-            // A negated require can make the rest of its action undefined, as `m[k]` after
-            // `require k in m`; the short-circuit goals don't run it.
-            None if form == Form::UniqueCause => continue,
-            None => return (searched, None),
-        }
-    }
-    let (form, goals, coverage) = found.expect("the short-circuit form returns or is found");
-    let (complete, depth, constrained) = (coverage.complete, coverage.depth, coverage.constrained);
-    let mut reached: std::collections::HashMap<ActionId, Vec<State>> =
-        coverage.witnesses.into_iter().collect();
-    let requires = finish(goals, form, &mut reached, complete, depth, constrained);
-    (report, Some((actions, requires)))
-}
-
-/// The goals' witnesses, from those a search of the augmented program reached.
+/// The goals' witnesses, from those a search of the augmented program reached: for each
+/// require, the unique-cause witness if it has one, else the short-circuit one.
 pub(crate) fn finish(
     goals: Vec<Goal>,
-    form: Form,
     reached: &mut std::collections::HashMap<ActionId, Vec<State>>,
-    complete: bool,
-    depth: usize,
-    constrained: bool,
+    coverage: &Coverage,
 ) -> Vec<RequireGoal> {
-    goals
-        .into_iter()
-        .map(|goal| {
-            let witness = reached.remove(&goal.goal).map(|mut trace| {
-                // The goal's step is a stutter named by the goal action: the probe is the
-                // action itself, with the same arguments, from the state before it.
-                let last = trace.pop().expect("a witness has its step");
-                let probe =
-                    State { action: Some(goal.action), args: last.args, fields: last.fields };
-                (trace, probe)
-            });
-            RequireGoal {
-                action: goal.action,
-                index: goal.index,
-                part: goal.part,
-                span: goal.span,
-                witness,
-                form,
-                complete,
-                depth,
-                constrained,
+    let (complete, depth, constrained) = (coverage.complete, coverage.depth, coverage.constrained);
+    let mut out: Vec<RequireGoal> = Vec::new();
+    for goal in goals {
+        let witness = reached.remove(&goal.goal).map(|mut trace| {
+            // The goal's step is a stutter named by the goal action: the probe is the action
+            // itself, with the same arguments, from the state before it.
+            let last = trace.pop().expect("a witness has its step");
+            let probe = State { action: Some(goal.action), args: last.args, fields: last.fields };
+            (trace, probe)
+        });
+        let undefined = coverage.undefined.contains(&goal.goal);
+        let same =
+            |g: &RequireGoal| (g.action, g.index, g.part) == (goal.action, goal.index, goal.part);
+        // The unique-cause goal comes first: the short-circuit one only fills in for it,
+        // and only once a complete search has shown it unreachable. A search the budget
+        // stopped may not have reached it yet, and a larger budget must only add cases.
+        if let Some(have) = out.iter_mut().find(|g| same(g)) {
+            if have.witness.is_none() {
+                if witness.is_some() && complete {
+                    have.witness = witness;
+                    have.form = goal.form;
+                    have.undefined = false;
+                } else {
+                    have.undefined |= undefined;
+                }
             }
-        })
-        .collect()
+            continue;
+        }
+        out.push(RequireGoal {
+            action: goal.action,
+            index: goal.index,
+            part: goal.part,
+            span: goal.span,
+            undefined: undefined && witness.is_none(),
+            witness,
+            form: goal.form,
+            complete,
+            depth,
+            constrained,
+        });
+    }
+    out
 }
 
 pub(crate) struct Goal {
@@ -141,27 +126,16 @@ pub(crate) struct Goal {
     index: u32,
     part: Option<u32>,
     span: Span,
+    form: Form,
     /// The goal action, `a@k`.
     goal: ActionId,
     /// The type of the states it yields.
     state_ty: spock_ir::Ty,
 }
 
-impl Goal {
-    /// The require's condition.
-    pub(crate) fn span(&self) -> Span {
-        self.span
-    }
-
-    /// The action the require is in.
-    pub(crate) fn action(&self) -> ActionId {
-        self.action
-    }
-}
-
 /// The program with the negated and goal actions added, and `next` binding the goals. Only
 /// actions below `base`, those of the program as written, get goals.
-pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, Vec<Goal>) {
+pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
     let next = program.model.next;
@@ -187,19 +161,9 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
         let mut spans = Vec::new();
         requires(&split, &mut spans);
         debug_assert_eq!(spans.len(), places.len());
+        let self_ty = original.locals[0].ty;
         for (k, span) in spans.into_iter().enumerate() {
             let (index, part) = places[k];
-            let negated = ActionId(out.actions.len() as u32);
-            let mut body = split.clone();
-            negate(&mut body, k, &mut 0, bool_ty, form);
-            out.actions.push(Action {
-                name: format!("{}#{}", original.name, k + 1),
-                params: original.params,
-                locals: original.locals.clone(),
-                body,
-                span: original.span,
-            });
-            let goal = ActionId(out.actions.len() as u32);
             let params = &original.locals[..original.params as usize];
             let args: Vec<Expr> = params
                 .iter()
@@ -210,34 +174,56 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
                     span: l.span,
                 })
                 .collect();
-            let enabled =
-                |a: ActionId| Expr { kind: ExprKind::Enabled(a, args.clone()), ty: bool_ty, span };
-            let cond = Expr {
-                kind: ExprKind::Binary(
-                    BinOp::And,
-                    Box::new(enabled(negated)),
-                    Box::new(Expr {
-                        kind: ExprKind::Unary(UnOp::Not, Box::new(enabled(action))),
-                        ty: bool_ty,
-                        span,
-                    }),
-                ),
-                ty: bool_ty,
-                span,
-            };
-            let this = args[0].clone();
-            out.actions.push(Action {
-                name: format!("{}@{}", original.name, k + 1),
-                params: original.params,
-                locals: params.to_vec(),
-                body: Step::If {
-                    cond,
-                    then: Box::new(Step::Yield(this)),
-                    otherwise: Box::new(Step::Stop),
-                },
-                span: original.span,
-            });
-            goals.push(Goal { action, index, part, span, goal, state_ty: params[0].ty });
+            // Whether the action can take another path with the same arguments: then the
+            // require failing on this path doesn't disable the action, and the goal asks so.
+            // Without a choice above it, the path to the require is the one the action takes,
+            // so the action is disabled wherever the negated one is enabled.
+            let branches = branches_above(&split, k);
+            for form in [Form::UniqueCause, Form::ShortCircuit] {
+                let tag = if form == Form::UniqueCause { "" } else { "~" };
+                let negated = ActionId(out.actions.len() as u32);
+                let mut body = split.clone();
+                negate(&mut body, k, &mut 0, bool_ty, form);
+                // Only paths through the require count: another branch of the action, which
+                // doesn't read it, must not enable the goal.
+                crate::conditions::only_through(&mut body, k, &mut 0, false);
+                yield_self(&mut body, self_ty, span);
+                out.actions.push(Action {
+                    name: format!("{}#{}{tag}", original.name, k + 1),
+                    params: original.params,
+                    locals: original.locals.clone(),
+                    body,
+                    span: original.span,
+                });
+                let goal = ActionId(out.actions.len() as u32);
+                let expr = |kind| Expr { kind, ty: bool_ty, span };
+                let enabled = |a: ActionId| expr(ExprKind::Enabled(a, args.clone()));
+                let defined = |e: Expr| expr(ExprKind::Builtin(Builtin::Defined, vec![e]));
+                // The negated action's own `Defined` makes its branches lenient; the action as
+                // written is evaluated as the search evaluates it.
+                let mut cond = defined(enabled(negated));
+                if branches {
+                    let disabled = expr(ExprKind::Unary(UnOp::Not, Box::new(enabled(action))));
+                    cond = defined(expr(ExprKind::Binary(
+                        BinOp::And,
+                        Box::new(cond),
+                        Box::new(disabled),
+                    )));
+                }
+                let this = args[0].clone();
+                out.actions.push(Action {
+                    name: format!("{}@{}{tag}", original.name, k + 1),
+                    params: original.params,
+                    locals: params.to_vec(),
+                    body: Step::If {
+                        cond,
+                        then: Box::new(Step::Yield(this)),
+                        otherwise: Box::new(Step::Stop),
+                    },
+                    span: original.span,
+                });
+                goals.push(Goal { action, index, part, span, form, goal, state_ty: params[0].ty });
+            }
         }
     }
     let mut body = out.actions[next.index()].body.clone();
@@ -333,6 +319,44 @@ fn negate(step: &mut Step, k: usize, seen: &mut usize, bool_ty: spock_ir::Ty, fo
         *seen += 1;
     }
     each_child_mut(step, &mut |s| negate(s, k, seen, bool_ty, form));
+}
+
+/// Every yield of `step` made `self`, of type `ty`: a negated action asks only whether there
+/// would be a successor, and building it could be undefined where the require fails.
+pub(crate) fn yield_self(step: &mut Step, ty: spock_ir::Ty, span: Span) {
+    if let Step::Yield(e) = step {
+        *e = Expr { kind: ExprKind::Local(spock_ir::LocalId(0)), ty, span };
+        return;
+    }
+    each_child_mut(step, &mut |s| yield_self(s, ty, span));
+}
+
+/// Whether a choice (`any`, a choice over a domain, a bound action, a random choice) is
+/// above the `k`th require of `step`, in `requires`' order: then the action may take another
+/// path with the same arguments where that require fails.
+fn branches_above(step: &Step, k: usize) -> bool {
+    fn walk(step: &Step, k: usize, seen: &mut usize, above: bool) -> Option<bool> {
+        if let Step::If { otherwise, .. } = step
+            && matches!(**otherwise, Step::Stop)
+        {
+            if *seen == k {
+                return Some(above);
+            }
+            *seen += 1;
+        }
+        let choice = matches!(
+            step,
+            Step::Any(_) | Step::OneOf { .. } | Step::Bind { .. } | Step::Random { .. }
+        );
+        let mut found = None;
+        each_child(step, &mut |s| {
+            if found.is_none() {
+                found = walk(s, k, seen, above || choice);
+            }
+        });
+        found
+    }
+    walk(step, k, &mut 0, false).unwrap_or(true)
 }
 
 /// The type of the states `step` yields: what a short-circuit goal yields in their place.

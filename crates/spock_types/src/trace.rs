@@ -28,7 +28,7 @@
 //!   and a struct may leave fields out. `null` is a value the trace doesn't know, but in an
 //!   `Option`.
 
-use std::fmt::Write as _;
+use std::{cell::Cell, fmt::Write as _};
 
 use spock_ir::{
     ActionId, Event, Program, Seen, Trace, Ty, Type, TypeDefKind, TypeId, Value, bitvec::BitVec,
@@ -49,6 +49,60 @@ pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Dia
     read_trace(program, path, text, false)
 }
 
+/// An input the system refused, as a driver's strict probe records it (`spock trace
+/// --strict`, RFD0016): a JSON line `{"refused": true, "action": .., "args": ..}`, which is no
+/// step of the run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Probe {
+    /// How many of the trace's events come before it: it is judged in the states the run
+    /// could be in after them.
+    pub after: usize,
+    /// The input, an event that names an action and its arguments and saw no state.
+    pub event: Event,
+}
+
+/// [`trace`], with the refused inputs among its lines, for `spock trace --strict`. Only a
+/// trace of JSON lines has them.
+pub fn strict_trace(
+    program: &Program,
+    path: &str,
+    text: &str,
+) -> Result<(Trace, Vec<Probe>), Vec<Diagnostic>> {
+    let reader = Reader::new(program, false);
+    let lines = lines(text);
+    let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
+    if !json {
+        let message = "--strict reads a trace of JSON lines, whose refused inputs say so";
+        return Err(vec![Diagnostic::new(Span::new(0, 0), message).in_file(path)]);
+    }
+    let (mut events, mut probes, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    for line in lines.iter().filter(|l| !l.ignored()) {
+        let first = events.is_empty();
+        match reader.probe_line(line, first) {
+            Ok(Some(event)) => probes.push(Probe { after: events.len(), event }),
+            Ok(None) => match reader.json_line(line, first) {
+                Ok(event) => events.push(event),
+                Err(e) => errors.push(e),
+            },
+            Err(e) => errors.push(e),
+        }
+    }
+    if events.is_empty() && errors.is_empty() {
+        errors.push(Diagnostic::new(Span::new(0, text.len()), "the trace has no states"));
+    }
+    if !errors.is_empty() {
+        return Err(errors.into_iter().map(|d| d.in_file(path)).collect());
+    }
+    let before = events.len();
+    reader.start_mapped(&mut events);
+    if events.len() > before {
+        for probe in &mut probes {
+            probe.after += 1;
+        }
+    }
+    Ok((reader.trace(events), probes))
+}
+
 /// [`trace`], taking the keys a log's line may have besides its event when `ordered`.
 pub(crate) fn read_trace(
     program: &Program,
@@ -56,7 +110,7 @@ pub(crate) fn read_trace(
     text: &str,
     ordered: bool,
 ) -> Result<Trace, Vec<Diagnostic>> {
-    let reader = Reader { program, ordered };
+    let reader = Reader::new(program, ordered);
     let lines = lines(text);
     let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
     let read = if json { reader.json(&lines) } else { reader.spock(&lines) };
@@ -64,7 +118,7 @@ pub(crate) fn read_trace(
         Ok(events) if events.is_empty() => {
             vec![Diagnostic::new(Span::new(0, text.len()), "the trace has no states")]
         }
-        Ok(events) => return Ok(Trace { events }),
+        Ok(events) => return Ok(reader.trace(events)),
         Err(errors) => errors,
     };
     Err(errors.into_iter().map(|d| d.in_file(path)).collect())
@@ -145,9 +199,23 @@ struct Reader<'p> {
     program: &'p Program,
     /// Whether a JSON line may have [`ORDER_KEYS`]: a log's, read with others.
     ordered: bool,
+    /// Whether a line read so far is the system's own (`{"line": ..}`), and whether the
+    /// first is.
+    mapped: Cell<bool>,
+    first_mapped: Cell<bool>,
 }
 
-impl Reader<'_> {
+impl<'p> Reader<'p> {
+    fn new(program: &'p Program, ordered: bool) -> Self {
+        Reader { program, ordered, mapped: Cell::new(false), first_mapped: Cell::new(false) }
+    }
+
+    /// The trace of `events`, read by this reader.
+    fn trace(&self, events: Vec<Event>) -> Trace {
+        let mapped = self.mapped.get().then_some(self.program.model.log).flatten();
+        Trace { events, unnamed_start: self.first_mapped.get(), mapped }
+    }
+
     /// A trace as spock writes it.
     fn spock(&self, lines: &[Line]) -> Result<Vec<Event>, Vec<Diagnostic>> {
         let mut events: Vec<Event> = Vec::new();
@@ -167,9 +235,7 @@ impl Reader<'_> {
     /// A log in the system's own terms starts at an initial state of the model: its first
     /// line is already a step. The run's first state is then one the trace says nothing of.
     fn start_mapped(&self, events: &mut Vec<Event>) {
-        let log = self.program.model.log;
-        let Some(first) = events.first() else { return };
-        if log.is_some() && first.action.as_ref().map(|(id, _)| *id) == log {
+        if self.first_mapped.get() && !events.is_empty() {
             // Line 0: no line of the log names it.
             let event = self.event(None, 0);
             events.insert(0, event);
@@ -318,10 +384,6 @@ impl Reader<'_> {
     /// That the init names only the first state, and the first state names only the init.
     fn check_place(&self, id: ActionId, first: bool) -> Result<(), String> {
         let init = self.program.model.init;
-        if Some(id) == self.program.model.log {
-            // A mapped line is a step, and a log of them starts at an initial state.
-            return Ok(());
-        }
         let name = |id: ActionId| self.program.actions[id.index()].name.clone();
         match (first, id == init) {
             (true, false) => Err(format!(
@@ -687,6 +749,35 @@ impl Reader<'_> {
         Ok(events)
     }
 
+    /// The refused input on `line`, if it is one: `{"refused": true, "action": .., "args": ..}`.
+    fn probe_line(&self, line: &Line, first: bool) -> R<Option<Event>> {
+        let span = line.span();
+        let fail = |m: String| Diagnostic::new(span, m);
+        let Ok(mut object) =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line.text)
+        else {
+            return Ok(None);
+        };
+        match object.remove("refused") {
+            None => return Ok(None),
+            Some(serde_json::Value::Bool(true)) => {}
+            Some(_) => return Err(fail("`refused` is `true` on a refused input".to_owned())),
+        }
+        if first {
+            return Err(fail("a refused input comes after the initial state".to_owned()));
+        }
+        if let Some(key) = object.keys().find(|k| !["action", "args"].contains(&k.as_str())) {
+            return Err(fail(format!("a refused input has `action` and `args`, not `{key}`")));
+        }
+        if !object.contains_key("action") {
+            return Err(fail("a refused input names its `action`".to_owned()));
+        }
+        let text = serde_json::Value::Object(object).to_string();
+        let rest = Line { text: &text, at: line.at, number: line.number };
+        let event = self.json_line(&rest, false).map_err(|d| Diagnostic::new(span, d.message))?;
+        Ok(Some(event))
+    }
+
     fn json_line(&self, line: &Line, first: bool) -> R<Event> {
         let span = line.span();
         let fail = |m: String| Diagnostic::new(span, m);
@@ -722,6 +813,8 @@ impl Reader<'_> {
             let value = object.get("line").expect("a mapped line");
             let value = self.json_value(value, ty, "line").map_err(fail)?;
             event.action = Some((log, vec![Seen::Is(value)]));
+            self.mapped.set(true);
+            self.first_mapped.set(self.first_mapped.get() || first);
         }
         let args = match object.get("args") {
             None | Some(serde_json::Value::Null) => None,

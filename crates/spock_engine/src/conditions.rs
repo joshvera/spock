@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 
 use spock_ir::{Action, ActionId, BinOp, Expr, ExprKind, Program, Span, Step, Type, UnOp};
 
-use crate::report::{Coverage, Options, Report, State};
+use crate::report::State;
 use crate::requires::{binds, conjunctions, each_child, each_child_mut, split};
 
 /// The most conditions in one require whose every row is searched for; above it, only the
@@ -77,6 +77,13 @@ pub struct Decision {
     /// Whether the model has state or step constraints: a row a complete search didn't
     /// reach is unreachable within them.
     pub constrained: bool,
+}
+
+impl Decision {
+    /// How many conditions have a pair of rows showing they decide alone.
+    pub fn paired(&self) -> usize {
+        self.pairs.iter().filter(|p| p.is_some()).count()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,56 +259,11 @@ pub(crate) struct Planned {
 }
 
 impl Planned {
-    /// The require's condition.
-    pub(crate) fn span(&self) -> Span {
-        self.span
+    /// Whether `other` plans the same decision, in another form.
+    pub(crate) fn same(&self, other: &Planned) -> bool {
+        (self.action, self.index, self.part, self.span, self.within)
+            == (other.action, other.index, other.part, other.span, other.within)
     }
-
-    /// The action the require is in.
-    pub(crate) fn action(&self) -> ActionId {
-        self.action
-    }
-}
-
-/// `--cover actions`, and the rows of each require with `||`, and of each quantifier body of
-/// several conditions inside a require, of every step action.
-pub fn cover_conditions(
-    program: &Program,
-    options: &Options,
-) -> (Report, Option<(Coverage, Vec<Decision>)>) {
-    let (report, coverage) = crate::cover_actions(program, options);
-    let Some(actions) = coverage else { return (report, None) };
-    let mut quiet = program.clone();
-    let model = &mut quiet.model;
-    model.invariants.clear();
-    model.step_properties.clear();
-    model.properties.clear();
-    model.fairness.clear();
-    let mut found = None;
-    for form in [Form::UniqueCause, Form::Masking] {
-        let (augmented, planned) = augment(&quiet, form, quiet.actions.len());
-        // No require has a condition to cover: nothing for a second search to find.
-        if planned.is_empty() {
-            return (report, Some((actions, Vec::new())));
-        }
-        let (searched, coverage) = crate::cover_actions(&augmented, options);
-        match coverage {
-            Some(coverage) => {
-                found = Some((form, planned, coverage));
-                break;
-            }
-            None if form == Form::UniqueCause => continue,
-            None => return (searched, None),
-        }
-    }
-    let (form, planned, coverage) = found.expect("the masking form returns or is found");
-    let (complete, depth, constrained) = (coverage.complete, coverage.depth, coverage.constrained);
-    let reached: HashMap<ActionId, Vec<State>> = coverage.witnesses.into_iter().collect();
-    let decisions = planned
-        .into_iter()
-        .map(|p| decide(p, form, &reached, complete, depth, constrained))
-        .collect();
-    (report, Some((actions, decisions)))
 }
 
 /// A row's values and its outcome.
@@ -732,6 +694,7 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 
+    let tag = if form == Form::Masking { "~" } else { "" };
     let mut planned = Vec::new();
     let mut goals: Vec<(ActionId, ActionId, Span, spock_ir::Ty)> = Vec::new();
     for &action in &bound {
@@ -827,9 +790,12 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
                         // Only steps through this require count: another branch of the
                         // action, which doesn't read it, must not enable the row.
                         only_through(&mut body, k, &mut 0, false);
+                        // Only whether the row's step exists is asked, not what it would be.
+                        let self_ty = original.locals[0].ty;
+                        crate::requires::yield_self(&mut body, self_ty, cond.span);
                         let d = planned.len();
                         out.actions.push(Action {
-                            name: format!("{}%{}.{}:{}", original.name, k + 1, d, r),
+                            name: format!("{}%{}.{}:{}{tag}", original.name, k + 1, d, r),
                             params: original.params,
                             locals: original.locals.clone(),
                             body,
@@ -851,7 +817,14 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
                             ty: bool_ty,
                             span: cond.span,
                         };
-                        let mut test = enabled(row_action);
+                        // In `Builtin::Defined`, whose `enabled` is lenient: a row undefined in
+                        // a state, as a condition the short circuit skips, isn't met there.
+                        let defined = |e: Expr| Expr {
+                            kind: ExprKind::Builtin(spock_ir::Builtin::Defined, vec![e]),
+                            ty: bool_ty,
+                            span: cond.span,
+                        };
+                        let mut test = defined(enabled(row_action));
                         if !outcome {
                             test = Expr {
                                 kind: ExprKind::Binary(
@@ -866,9 +839,10 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
                                 ty: bool_ty,
                                 span: cond.span,
                             };
+                            test = defined(test);
                         }
                         out.actions.push(Action {
-                            name: format!("{}?{}.{}:{}", original.name, k + 1, d, r),
+                            name: format!("{}?{}.{}:{}{tag}", original.name, k + 1, d, r),
                             params: original.params,
                             locals: params.to_vec(),
                             body: Step::If {
@@ -956,7 +930,7 @@ fn replace(step: &mut Step, k: usize, seen: &mut usize, with: &Expr) {
 
 /// `step` with every yield that is not under its `k`th require, counting from `seen`, made a
 /// stop.
-fn only_through(step: &mut Step, k: usize, seen: &mut usize, inside: bool) {
+pub(crate) fn only_through(step: &mut Step, k: usize, seen: &mut usize, inside: bool) {
     let mut inside = inside;
     if let Step::If { otherwise, .. } = step
         && matches!(**otherwise, Step::Stop)

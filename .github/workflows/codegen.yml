@@ -1,0 +1,38 @@
+# Compiles `spock types` output for every model in specs/ and examples/ (and the awkward
+# names fixture): the Rust driver with cargo, the TypeScript declarations and driver with
+# tsc. Rust and TypeScript must refuse the same models, with a message.
+name: Codegen
+
+on:
+  push:
+    branches: [test-generation]
+  pull_request:
+    branches: [test-generation]
+  workflow_dispatch:
+
+concurrency:
+  group: codegen-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global typescript@5
+      - run: cargo build --release --locked -p spock-cli
+      - name: Compile generated code for the corpus
+        run: |
+          python3 redteam/codegen/compile_corpus.py --spock target/release/spock --tsc tsc \
+            specs examples redteam/codegen/fixtures | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Codegen tests (types_cmd), with tsc
+        run: SPOCK_TSC=tsc cargo test --locked -p spock-cli --test types_cmd

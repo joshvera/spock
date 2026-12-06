@@ -217,7 +217,9 @@ fn several_logs_or_depth_first_refuse_the_coverage_gates() {
             let json = spock(d.path(), &[&args[..], &["--json"]].concat());
             assert_eq!(json.code, 150);
             let v: serde_json::Value = serde_json::from_str(json.stdout.trim()).expect("JSON");
-            assert!(v["error"].as_str().unwrap().starts_with(gate[0]), "{v}");
+            assert_eq!(v["outcome"]["kind"], "error", "{v}");
+            let message = v["outcome"]["message"].as_str().unwrap();
+            assert!(message.starts_with(gate[0]), "{v}");
         }
     }
 }
@@ -241,4 +243,135 @@ fn several_logs_or_depth_first_say_how_they_searched() {
         let v: serde_json::Value = serde_json::from_str(json.stdout.trim()).expect("JSON");
         assert_eq!(v["search"], name, "{v}");
     }
+}
+
+fn json(run: &Run) -> serde_json::Value {
+    serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}{}", run.stdout, run.stderr))
+}
+
+#[test]
+fn a_clock_that_counts_unlogged_events_follows_the_last_line_it_covers() {
+    // t's clock counts events t doesn't log: its lines are at 1 and 5. o's take at t's 3 has
+    // seen t's line at 1 and not the one at 5, so the one edge is from t's first step.
+    let t = r#"{"state": {}}
+{"action": "State::admit", "args": ["d1"], "clock": {"t": 1}}
+{"action": "State::admit", "args": ["d2"], "clock": {"t": 5}}
+"#;
+    let o = r#"{"state": {}}
+{"action": "State::take", "args": ["d1"], "clock": {"t": 3, "o": 1}}
+{"action": "State::take", "args": ["d2"], "clock": {"t": 5, "o": 2}}
+"#;
+    let d = dir(&[("inbox.spock", INBOX), ("t.jsonl", t), ("o.jsonl", o)]);
+    let args = ["trace", "inbox.spock", "--log", "t=t.jsonl", "--log", "o=o.jsonl", "--json"];
+    let run = spock(d.path(), &args);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let edges = &json(&run)["edges"];
+    let clock = |from: u32, to: u32| {
+        serde_json::json!({
+            "from": {"log": "t", "event": from},
+            "to": {"log": "o", "event": to},
+            "why": {"kind": "clock"},
+        })
+    };
+    assert_eq!(edges, &serde_json::json!([clock(1, 1), clock(2, 2)]), "{edges}");
+}
+
+#[test]
+fn a_log_gives_its_own_clock_entry_on_every_step_or_on_none() {
+    // A line without its own entry would count its step, 2, behind the 5 before it: no count
+    // agrees with the lines that have one, so the log is refused.
+    let t = r#"{"state": {}}
+{"action": "State::admit", "args": ["d1"], "clock": {"t": 5}}
+{"action": "State::admit", "args": ["d2"]}
+"#;
+    let o = r#"{"state": {}}
+{"action": "State::take", "args": ["d1"], "clock": {"t": 5}}
+"#;
+    let d = dir(&[("inbox.spock", INBOX), ("t.jsonl", t), ("o.jsonl", o)]);
+    let run =
+        spock(d.path(), &["trace", "inbox.spock", "--log", "t=t.jsonl", "--log", "o=o.jsonl"]);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("t gives its own clock entry on some steps and not on this one"),
+        "{}",
+        run.stderr
+    );
+    // o gives none of its own: it counts its steps, and that is fine.
+    let t = r#"{"state": {}}
+{"action": "State::admit", "args": ["d1"], "clock": {"t": 5}}
+"#;
+    std::fs::write(d.path().join("t.jsonl"), t).expect("a file");
+    let run =
+        spock(d.path(), &["trace", "inbox.spock", "--log", "t=t.jsonl", "--log", "o=o.jsonl"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_clock_that_goes_back_is_an_error() {
+    let t = r#"{"state": {}}
+{"action": "State::admit", "args": ["d1"], "clock": {"t": 3}}
+{"action": "State::admit", "args": ["d2"], "clock": {"t": 2}}
+"#;
+    let d = dir(&[("inbox.spock", INBOX), ("t.jsonl", t), ("o.jsonl", TRUSTED)]);
+    let run =
+        spock(d.path(), &["trace", "inbox.spock", "--log", "t=t.jsonl", "--log", "o=o.jsonl"]);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("t's own clock goes back, from 3"), "{}", run.stderr);
+}
+
+#[test]
+fn an_id_sent_twice_needs_at_least_once_and_one_sender() {
+    // t retries d1 on its second line. Delivered once, that is an error; at least once, o's
+    // receive follows the first send.
+    let t = r#"{"state": {}}
+{"action": "State::admit", "args": ["d1"], "sends": "d1"}
+{"action": "State::admit", "args": ["d2"], "sends": ["d2", "d1"]}
+"#;
+    let o = r#"{"state": {}}
+{"action": "State::take", "args": ["d1"], "receives": "d1"}
+"#;
+    let other = r#"{"state": {}}
+{"action": "State::admit", "args": ["d2"], "sends": "d1"}
+"#;
+    let d = dir(&[("inbox.spock", INBOX), ("t.jsonl", t), ("o.jsonl", o), ("x.jsonl", other)]);
+    let base = ["trace", "inbox.spock", "--log", "t=t.jsonl", "--log", "o=o.jsonl"];
+    let run = spock(d.path(), &base);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("d1 is sent twice"), "{}", run.stderr);
+
+    let run = spock(d.path(), &[&base[..], &["--at-least-once", "--json"]].concat());
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let report = json(&run);
+    assert_eq!(report["sends"], "at_least_once");
+    let join = serde_json::json!([{
+        "from": {"log": "t", "event": 1},
+        "to": {"log": "o", "event": 1},
+        "why": {"kind": "join", "id": "d1"},
+    }]);
+    assert_eq!(report["edges"], join, "{}", report["edges"]);
+
+    // Two logs that send d1: a receive follows one of them, and no edge says which.
+    let args = [&base[..], &["--log", "x=x.jsonl", "--at-least-once"]].concat();
+    let run = spock(d.path(), &args);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("d1 is sent by t and by x"), "{}", run.stderr);
+
+    // The option is about several logs.
+    let run = spock(d.path(), &["trace", "inbox.spock", "t.jsonl", "--at-least-once"]);
+    assert_eq!(run.code, 2, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn the_json_report_lists_receives_no_log_sends() {
+    let orchestrator = r#"{"state": {}}
+{"action": "State::take", "args": ["d1"], "receives": "d7"}
+"#;
+    let d = dir(&[("inbox.spock", INBOX), ("trusted.jsonl", TRUSTED), ("o.jsonl", orchestrator)]);
+    let run = spock(d.path(), &[&LOGS[..], &["o=o.jsonl", "--json"]].concat());
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let report = json(&run);
+    assert_eq!(report["sends"], "once");
+    let unmatched = serde_json::json!([{"log": "o", "line": 2, "id": "d7"}]);
+    assert_eq!(report["unmatched_receives"], unmatched, "{}", run.stdout);
 }

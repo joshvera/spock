@@ -3,42 +3,163 @@
 //! state whose only successors are stutters. The walk is the input of a test whose length a
 //! shortest witness can't give: a long random prefix that a shrinker later cuts down.
 //!
+//! Each step picks an action first, uniformly among the actions with a move, then one of that
+//! action's moves, so an action with many arguments isn't picked more often for it.
+//!
 //! The seed contract: the same binary, spec, model, seed and step count give the same walk,
 //! whatever the number of workers. The initial state is the seed's pick among the initial
-//! states in TLC's order, and each step the seed's pick among the successors in the order
-//! `next` emits them. Editing the spec or the model may change every walk, so a test should
-//! keep the walk's inputs (a pinned case), never its seed.
+//! states in TLC's order, and each step the seed's pick among the actions in the order `next`
+//! first emits them, then among that action's moves in the order `next` emits them. Editing
+//! the spec or the model may change every walk, so a test should keep the walk's inputs (a
+//! pinned case), never its seed.
+//!
+//! Walks and reaches both refuse a model with a symmetry or with state or step constraints:
+//! a replay of the inputs outside the search can't tell which steps the constraints allow.
+
+use std::sync::Mutex;
+
+use crate::report::State;
 
 /// A walk to take: its seed, and the most steps it takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct Walk {
     pub seed: u64,
     pub steps: u32,
+    /// The walk, once it has run.
+    pub found: Mutex<Walked>,
+}
+
+/// A walk taken.
+#[derive(Debug, Default, Clone)]
+pub struct Walked {
+    /// The behavior: the initial state, then each step, under its action and arguments.
+    pub trace: Vec<State>,
+    /// Why the walk ended.
+    pub stopped: Stopped,
+    /// The steps (1-based, as in the trace) whose input, the action and its arguments, the
+    /// model also takes to another state: a replay of the walk's inputs can't pin one state
+    /// there.
+    pub ambiguous: Vec<usize>,
+    /// Why there is no walk, if there isn't one.
+    pub refused: Option<Refused>,
+}
+
+/// Why a walk ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// It took the most steps it may.
+    #[default]
+    Limit,
+    /// It reached a state with no step but stutters.
+    NoMoves,
+}
+
+impl Stopped {
+    /// The name the JSON output uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stopped::Limit => "limit",
+            Stopped::NoMoves => "no_moves",
+        }
+    }
+}
+
+/// Why a walk or a reach didn't run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The model has a symmetry.
+    Symmetry,
+    /// The model has state or step constraints.
+    Constraints,
+    /// The model has no initial state.
+    NoInitialState,
+    /// The model takes no step for input `at` (0-based) after the ones before it.
+    NotTaken { at: usize },
+    /// The model takes input `at` (0-based) to more than one state.
+    Ambiguous { at: usize },
+}
+
+impl Refused {
+    /// The name the JSON output uses.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Refused::Symmetry => "symmetry",
+            Refused::Constraints => "constraints",
+            Refused::NoInitialState => "no_initial_state",
+            Refused::NotTaken { .. } => "not_taken",
+            Refused::Ambiguous { .. } => "ambiguous",
+        }
+    }
+
+    /// The input it is about, if any (0-based).
+    pub fn at(self) -> Option<usize> {
+        match self {
+            Refused::NotTaken { at } | Refused::Ambiguous { at } => Some(at),
+            _ => None,
+        }
+    }
+
+    /// For people.
+    pub fn message(self, command: &str) -> String {
+        match self {
+            Refused::Symmetry => format!("spock {command} doesn't support a model with a symmetry"),
+            Refused::Constraints => {
+                format!("spock {command} doesn't support state or step constraints")
+            }
+            Refused::NoInitialState => "the model has no initial state".into(),
+            Refused::NotTaken { at } => format!("the model takes no step for input {}", at + 1),
+            Refused::Ambiguous { at } => {
+                format!("the model takes input {} to more than one state", at + 1)
+            }
+        }
+    }
 }
 
 /// A reach to search for (`spock reach`): the inputs of a behavior, each an action and its
-/// arguments, which the model replays from an initial state; then a breadth-first search for
-/// a shortest behavior to each state the replay went through. A shrinker swaps a long prefix of
-/// a failing input for the shortest one to the same state (the model jump).
+/// arguments, which the model replays from an initial state; then a breadth-first search, for
+/// each place `i` of the replay, for a shortest behavior to a state the inputs from `i` on
+/// replay from (the last place's: any state). A shrinker swaps a long prefix of a failing input
+/// for that shorter one (the model jump).
 pub struct Reach<'a> {
     /// How many inputs there are.
     pub inputs: usize,
     /// Whether the `i`th input is a step of `action` with `args`.
     pub matches: &'a (dyn Fn(usize, spock_ir::ActionId, &[crate::Value]) -> bool + Sync),
-    /// What each place's target is.
-    pub goal: Goal,
     /// What the search found, once it has run.
-    pub found: std::sync::Mutex<Reached>,
+    pub found: Mutex<Reached>,
 }
 
-/// What a [`Reach`] searches for at each place `i` of the replay.
+/// What a case says the model does with one of its inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Goal {
-    /// The state the replay is in after `i` inputs.
-    State,
-    /// A state the inputs from `i` on replay from, the last one included: the rest of the
-    /// input needs no more of the state than that.
-    Rest,
+pub enum Expect {
+    /// The model takes it.
+    Taken,
+    /// The model refuses it: no step of its action with its arguments is enabled.
+    Refused,
+    /// Either: a step the implementation can't be told to take or refuse.
+    Either,
+}
+
+/// A case to replay (`spock cases check`): its inputs, each an action and its arguments, and
+/// what the model must do with each, from some initial state.
+pub struct Replay<'a> {
+    /// What the model must do with each input, in order.
+    pub expect: &'a [Expect],
+    /// Whether the `i`th input is a step of `action` with `args`.
+    pub matches: &'a (dyn Fn(usize, spock_ir::ActionId, &[crate::Value]) -> bool + Sync),
+    /// Where the model first disagrees with the case, once it has run: the first input no
+    /// behavior of the model so far does as the case expects. `None` when one agrees with every
+    /// input.
+    pub found: Mutex<Option<Disagreement>>,
+}
+
+/// The first input of a [`Replay`] the model doesn't take as the case expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disagreement {
+    /// Its place in the case.
+    pub input: usize,
+    /// Whether the model took it (the case expected a refusal) or refused it.
+    pub taken: bool,
 }
 
 /// What a [`Reach`] found.
@@ -46,11 +167,16 @@ pub enum Goal {
 pub struct Reached {
     /// How many of the inputs the model took, from the initial state that took the most.
     pub replayed: usize,
-    /// For each state of the replay, the initial one first: a shortest behavior to it, or
-    /// `None` if the search stopped (at `--max-distinct`) before reaching it.
-    pub paths: Vec<Option<Vec<crate::State>>>,
-    /// Whether every state of the replay was reached.
+    /// For each place of the replay, the initial one first: a shortest behavior to a state
+    /// the rest of the inputs replay from, or `None` if the search stopped (at
+    /// `--max-distinct`) before reaching one.
+    pub paths: Vec<Option<Vec<State>>>,
+    /// Whether every place was reached.
     pub complete: bool,
+    /// Whether the search stopped at `--max-distinct`.
+    pub budget_spent: bool,
+    /// Why the reach didn't run, if it didn't.
+    pub refused: Option<Refused>,
 }
 
 /// SplitMix64: small, seeded and the same on every platform.

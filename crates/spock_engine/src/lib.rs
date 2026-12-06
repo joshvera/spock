@@ -91,13 +91,9 @@ pub fn cover_actions(program: &spock_ir::Program, options: &Options) -> (Report,
 }
 
 /// A random walk through `program`'s model ([`walk`]): the initial states are checked as
-/// `check` checks them, then no state is explored but the walk's. The walk is the coverage's
-/// one behavior; the coverage is `None` when the initial states or the walk failed.
-pub fn walk(
-    program: &spock_ir::Program,
-    options: &Options,
-    walk: walk::Walk,
-) -> (Report, Option<Coverage>) {
+/// `check` checks them, then no state is explored but the walk's. The walk, or why there is
+/// none, is left in `walk.found`.
+pub fn walk(program: &spock_ir::Program, options: &Options, walk: &walk::Walk) -> Report {
     search::walk(program, options, Backend::default(), walk)
 }
 
@@ -107,6 +103,13 @@ pub fn walk(
 /// left in `reach.found`; the report says why the search stopped short, if it did.
 pub fn reach(program: &spock_ir::Program, options: &Options, reach: &walk::Reach<'_>) -> Report {
     search::reach(program, options, Backend::default(), reach)
+}
+
+/// Replays a case ([`walk::Replay`]): the initial states are checked as `check` checks them,
+/// then the case's inputs are replayed from each until one agrees with what the case expects of
+/// every input. Where the model disagrees is left in `replay.found`.
+pub fn replay(program: &spock_ir::Program, options: &Options, replay: &walk::Replay<'_>) -> Report {
+    search::replay(program, options, Backend::default(), replay)
 }
 
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,

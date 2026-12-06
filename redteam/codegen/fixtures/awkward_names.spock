@@ -1,0 +1,33 @@
+// Names that are legal in Spock and awkward in generated Rust and TypeScript: keywords that
+// can't be raw identifiers, the driver's own method and parameter names, and types named like
+// what the generated module uses. `spock types` must emit code that compiles for it
+// (redteam/codegen/compile_corpus.py).
+type Result = | Ok | Err(Int)
+type Vec;
+struct Box { kind: Bool, crate: 0..=1, self_: Bool }
+struct State { crate: Box, last: Option<Result>, items: Seq<Vec>, driver: Bool }
+impl State {
+    action init() -> State {
+        State {
+            crate: Box { kind: false, crate: 0, self_: false },
+            last: None, items: [], driver: false,
+        }
+    }
+    action close(self, driver: Bool, step: Vec) -> State {
+        Self { ..self, driver: driver, items: self.items.push(step) }
+    }
+    action observe(self, args: Result) -> State { Self { ..self, last: Some(args) } }
+    action next(self) -> State {
+        any {
+            any d: Bool, a: Vec { self.close(d, a) },
+            self.observe(Ok),
+        }
+    }
+    fn short(self) -> Bool { self.items.len() <= 1 }
+}
+model demo {
+    type Vec = {crate, super, Self};
+    init = State::init;
+    next = State::next;
+    constraints = [State::short];
+}

@@ -16,14 +16,6 @@ pub struct TraceFile<'a> {
     pub trace: &'a Trace,
 }
 
-/// The log action that maps `trace`'s lines to steps (RFD0008, slice 2), if any line goes
-/// through it: a match through it is a match of what the mapper makes of the lines, not of
-/// lines written in the spec's terms (#53).
-pub fn mapped_by(program: &Program, trace: &Trace) -> Option<spock_ir::ActionId> {
-    let log = program.model.log?;
-    trace.events.iter().any(|e| e.action.as_ref().is_some_and(|(id, _)| *id == log)).then_some(log)
-}
-
 impl TraceFile<'_> {
     /// The line of the trace where its state `event` starts.
     pub fn line(&self, event: usize) -> u32 {
@@ -142,7 +134,7 @@ impl Run<'_> {
         let total = self.file.trace.events.len();
         // A mapped log counts its lines, and names its mapper: the state before its first
         // line is the start the log is read from, not one of its lines.
-        let mapper = mapped_by(self.program(), self.file.trace);
+        let mapper = self.file.trace.mapped;
         let (noun, skip) = if mapper.is_some() { ("line", 1) } else { ("state", 0) };
         let total = total - skip;
         let states = |n: usize| if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") };
@@ -519,11 +511,8 @@ impl Logs<'_> {
         let total = self.places.len();
         let n = self.logs.len();
         let program = self.program();
-        let through = self
-            .logs
-            .iter()
-            .find_map(|log| mapped_by(program, log.file.trace))
-            .map_or_else(String::new, |id| {
+        let through =
+            self.logs.iter().find_map(|log| log.file.trace.mapped).map_or_else(String::new, |id| {
                 format!(" through {}", program.actions[id.index()].name)
             });
         let headline = match &r.outcome {

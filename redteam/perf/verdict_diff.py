@@ -14,7 +14,11 @@ plain ones in every mode, `--cover` included, which an older baseline may not ha
 Each check runs with `--json --no-cache`. With `--cover MODE`, it also compares that
 mode's report: the counts, and the coverage section with each witness's length (which
 witness a search finds first may legitimately differ only if counts differ, so both are
-compared). Exits 1 on any difference and prints a table either way.
+compared). Exits 1 on any difference, and on any run that errors or times out on either
+side, even the same error on both (a check that never ran proves nothing). The one
+exception is `--newer-than-baseline FILE`: `SPEC_STEM:MODEL` lines (`#` comments) the
+baseline can't read because they use newer syntax; there only the candidate must succeed.
+Prints a table either way.
 """
 
 import argparse
@@ -65,6 +69,9 @@ def run(binary, spec, model, workers, cover, timeout, env=None):
         report = json.loads(out.stdout)
     except json.JSONDecodeError:
         return {"error": f"exit {out.returncode}: {out.stderr.strip()[-300:]}"}, took
+    outcome = report.get("outcome") or {}
+    if outcome.get("kind") == "error":
+        return {"error": f"spock error: {str(outcome.get('message'))[:300]}"}, took
     return report, took
 
 
@@ -122,7 +129,19 @@ def main():
         help="KEY=VALUE set only for the baseline, e.g. SPOCK_PACK=0 to diff one build "
         "with packed seen sets off",
     )
+    ap.add_argument(
+        "--newer-than-baseline",
+        default=None,
+        help="file of SPEC_STEM:MODEL lines the baseline can't read; only the candidate "
+        "must succeed on them",
+    )
     a = ap.parse_args()
+    newer = set()
+    if a.newer_than_baseline:
+        for line in Path(a.newer_than_baseline).read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                newer.add(line)
     base_env = dict(kv.split("=", 1) for kv in a.baseline_env)
 
     root = Path(a.root)
@@ -142,7 +161,11 @@ def main():
                 ra, ta = run(a.baseline, spec, model, w, mode, a.timeout, base_env)
                 rb, tb = run(a.candidate, spec, model, w, mode, a.timeout)
                 ka, kb = key(ra), key(rb)
-                same = ka == kb
+                if f"{spec.stem}:{model}" in newer:
+                    same = "error" not in kb
+                    ka = {"distinct": "(newer)", "outcome": "(baseline skipped)"}
+                else:
+                    same = ka == kb and "error" not in ka and "error" not in kb
                 differ += not same
                 print(
                     f"| {spec.stem} | {model} | {mode or 'check'} | {w} | {ta:.2f} s | "
