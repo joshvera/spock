@@ -1180,7 +1180,7 @@ pub struct ProbeJudged {
     pub candidates: usize,
     /// `passed` (enabled in none), `failed` (in all), or `inconclusive` (in some).
     pub verdict: &'static str,
-    /// The log the refused input is in, under `--log` (RFD0019); `line` is that log's.
+    /// The log the refused input is in, under `--log` (F0004); `line` is that log's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
 }

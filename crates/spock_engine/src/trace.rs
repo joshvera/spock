@@ -943,7 +943,7 @@ struct Line {
     /// For a line of the system's own log: the line, interned, for the model's `log` action.
     mapped: Option<Word>,
     state: StatePat,
-    /// Matches only a stutter (RFD0019): no step of `next`, even one that changes nothing.
+    /// Matches only a stutter (F0004): no step of `next`, even one that changes nothing.
     stutter: bool,
 }
 

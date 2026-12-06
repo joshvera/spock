@@ -48,7 +48,7 @@ const RESERVED_TYPES: &[&str] = &[
     "Self",
 ];
 
-/// With `lanes`, also a `Lanes` trait for giving inputs from many threads at once (RFD0019).
+/// With `lanes`, also a `Lanes` trait for giving inputs from many threads at once (F0004).
 pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
     crate::types_cmd::traceable(program)?;
     let step_names = spock_engine::trace::step_actions(program);
@@ -385,7 +385,7 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
 const LANES_TYPES: &[&str] = &["Stepped", "Lanes", "Shown"];
 
 /// `--lanes`: `Shown`, what a lane's step result shows. A step under lanes may say only what
-/// it produced, which is often one key of a map field (`bal[A]`, RFD0019): `Observation`
+/// it produced, which is often one key of a map field (`bal[A]`, F0004): `Observation`
 /// holds whole fields only, so `Shown` adds a setter per key for each map field whose keys
 /// the trace reader takes in a path, as `--lang ts --driver` types them.
 fn shown_section(out: &mut String, g: &mut Gen, fields: &[spock_ir::Field]) -> Result<(), String> {
@@ -455,11 +455,11 @@ fn shown_section(out: &mut String, g: &mut Gen, fields: &[spock_ir::Field]) -> R
     Ok(())
 }
 
-/// `--lanes`: what a rig implements to give inputs from many lanes at once (RFD0019). Each
+/// `--lanes`: what a rig implements to give inputs from many lanes at once (F0004). Each
 /// step method takes `&self` and returns the step's own result, never a later read.
 fn lanes_section(out: &mut String, methods: &[Method]) {
     out.push_str(
-        "/// What a lane's step did, with what the step's own result shows (RFD0019).\n\
+        "/// What a lane's step did, with what the step's own result shows (F0004).\n\
          #[derive(Clone, Debug, PartialEq)]\n\
          pub enum Stepped {\n\
          \x20   /// The system took the step and its effects show to every later step. `Shown` holds\n\

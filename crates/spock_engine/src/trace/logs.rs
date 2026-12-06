@@ -60,7 +60,7 @@ pub struct LogsReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<Stats>,
     /// Each refused input of [`Logs::probes`] the search reached, by its index there, judged
-    /// in the states the run could be in at its cut (RFD0019), in the order reached.
+    /// in the states the run could be in at its cut (F0004), in the order reached.
     #[serde(default)]
     pub probes: Vec<(usize, Enabled)>,
 }
@@ -246,7 +246,7 @@ impl Shape {
     /// Each refused input's index, the event index it is read as (after every log's events),
     /// and its cut: its log matched through the event it follows, every other log done. It
     /// is an error unless every event of every other log comes before that event, by the
-    /// edges: only then is its cut the one the run is at, whatever the order (RFD0019).
+    /// edges: only then is its cut the one the run is at, whatever the order (F0004).
     fn probes(&self, logs: &Logs) -> Result<Vec<Placed>, String> {
         let total = *self.starts.last().expect("a start per log and one past the last");
         let mut out = Vec::new();

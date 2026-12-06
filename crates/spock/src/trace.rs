@@ -119,7 +119,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
     if args.trace.is_none() || args.depth_first {
         // The coverage gates are checked on one trace searched breadth first. Refuse them
         // here rather than pass a run whose gate nobody checked. `--strict` is judged under
-        // `--log` too, breadth first, for refused inputs after every other log (RFD0019).
+        // `--log` too, breadth first, for refused inputs after every other log (F0004).
         let logs_strict = |g: &&&str| !(**g == "--strict" && !args.depth_first);
         if let Some(gate) = gates(&args).iter().find(logs_strict) {
             let mode = if args.depth_first { "--depth-first" } else { "--log" };

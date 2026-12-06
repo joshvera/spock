@@ -1,4 +1,4 @@
-//! RFD0019's two changes to `spock trace`: a line that matches only a stutter, and refused
+//! F0004's two changes to `spock trace`: a line that matches only a stutter, and refused
 //! inputs judged under `--log` after every other log (`--strict`). The files are the RFD's
 //! worked example (`docs/rfds/rfd0019-example/`): two lanes of a bank store and a `last` log.
 

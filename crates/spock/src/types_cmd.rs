@@ -30,7 +30,7 @@ pub struct TypesArgs {
     #[arg(long)]
     driver: bool,
     /// Also emit a `Lanes` trait (`--lang rust`) or interface (`--lang ts --driver`), with
-    /// `Stepped` and `dispatch_lanes`, for giving inputs from many lanes at once (RFD0019).
+    /// `Stepped` and `dispatch_lanes`, for giving inputs from many lanes at once (F0004).
     #[arg(long)]
     lanes: bool,
 }
@@ -540,7 +540,7 @@ impl Generator<'_> {
 
         if lanes {
             out.push_str(
-                "/** What a lane's step did, with what the step's own result shows (RFD0019). */\n\
+                "/** What a lane's step did, with what the step's own result shows (F0004). */\n\
                  export type Stepped =\n\
                  \x20 /** Took, with only what the step's own result shows: a field left out is unknown. */\n\
                  \x20 | { readonly kind: \"took\"; readonly observation: StateObservation }\n\

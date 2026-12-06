@@ -113,7 +113,7 @@ fn strict_read(
 }
 
 /// [`strict_trace`] of a log, whose lines may have the keys of its order
-/// ([`ORDER_KEYS`]); a refused input has none (RFD0019).
+/// ([`ORDER_KEYS`]); a refused input has none (F0004).
 pub(crate) fn strict_log(
     program: &Program,
     path: &str,

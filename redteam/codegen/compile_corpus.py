@@ -2,7 +2,7 @@
 """Compile `spock types` output for every model of every spec in a corpus.
 
 For each model it runs `spock types --lang rust --lanes`, `spock types` (TypeScript
-declarations) and `spock types --driver --lanes` (TypeScript with the driver and RFD0019's
+declarations) and `spock types --driver --lanes` (TypeScript with the driver and F0004's
 lanes, a superset of `--driver` alone). All three must refuse the same models,
 with the spec-error exit code (150) and a message, never a crash. What they generate must
 compile: the Rust as modules of one scratch crate (`cargo check`), the TypeScript with

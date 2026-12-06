@@ -82,7 +82,7 @@ pub fn logs(
 }
 
 /// [`logs`], with refused inputs (`{"refused": true, ..}`) among their lines, for
-/// `spock trace --strict --log` (RFD0019): each becomes one of [`Logs::probes`].
+/// `spock trace --strict --log` (F0004): each becomes one of [`Logs::probes`].
 pub fn strict_logs(
     program: &Program,
     files: &[LogFile],
@@ -283,7 +283,7 @@ fn read_logs(
 /// spock writes one.
 fn order_of(file: &LogFile) -> Result<Vec<Said>, Vec<Diagnostic>> {
     let lines = lines(file.text);
-    // A refused input is no event, and says nothing of the order (RFD0019).
+    // A refused input is no event, and says nothing of the order (F0004).
     let refused = |text: &str| {
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text)
             .is_ok_and(|o| o.contains_key("refused"))

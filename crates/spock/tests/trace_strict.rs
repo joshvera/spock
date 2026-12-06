@@ -215,7 +215,7 @@ fn strict_is_searched_breadth_first() {
     let d = setup(&[INIT, SEND1]);
     let run = spock(d.path(), &["trace", "chan.spock", "t.jsonl", "--strict", "--depth-first"]);
     assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
-    // Under --log, --strict judges refusals that come after every other log (RFD0019): a
+    // Under --log, --strict judges refusals that come after every other log (F0004): a
     // log with none is judged as before.
     let run = spock(d.path(), &["trace", "chan.spock", "--log", "a=t.jsonl", "--strict"]);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
