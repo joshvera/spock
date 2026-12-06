@@ -1,7 +1,7 @@
 # RFD0017 - Action footprints: read and write sets for coverage, strict refusals and lints
 
 - Feature Name: `action_footprints`
-- Status: Draft
+- Status: Draft (open questions settled 2026-12-06)
 - Author: Josh Vera
 - Start Date: 2026-12-06
 - Builds on: [RFD0004](RFD0004-compiled-engine.md) (`Fields`),
@@ -248,36 +248,33 @@ The earlier draft found two issues that exist without footprints, tracked apart 
 
 ## Unresolved questions
 
-### Before acceptance (for Leo; the literature is in [OQ])
+### Settled (by Josh Vera, 2026-12-06; the literature is in [OQ])
 
-1. **Does a trace vouch for hidden steps after its last event?** Should the checker close
-   over them and check invariants? Neither mode does (Related issues found), against
-   RFD0008's settled Q2(b), "every state a matching behavior can reach", which the sentence
-   ba2895c added contradicts. TLA+ trace specs stop at the last line [TV], weak evidence as
-   they skip interior hidden states too. As a check of the model, which Q2(b) is, a trailing
-   violation is definite. (a) Close and check: prefix-monotone; some passing traces fail.
-   (b) Out of scope: narrow RFD0008's "may go on past the last line" and Q2(b). (c) Close,
-   report "possibly": a new outcome, at odds with the interior's hard exit. Recommendation
-   (a), with goal and `enabled` evaluated at the last line, before the closure, and the
-   closure's answer shown only when it differs. Deciding: whether an invariant may assert
-   something about the system, which only logged states show.
-2. **Should write coverage, guard lints and strict-under-hidden all read from one engine pass
-   at path grain?** `writes.rs` is a mutant generator: folding it in means sharing its site
-   walk, its update paths and a new bit, whether a site reaches the successor, that prunes
-   mutants which can't matter. LTSmin [KA] and ProB [BL; KL] share one analysis among
-   clients. (a) One pass at path grain, per action, branch and site, with function
-   summaries, not cloning: one checker for all, and one bug hits all. (b) Field grain, and
-   `writes.rs` keeps its walk: smaller, but walks drift and lints miss sub-field constants.
-   (c) A scan per consumer. Recommendation (a), keeping paths for G as well as W. Deciding:
-   the share of `--cover writes` mutants at `let`s no yield reads.
-3. **Which consumer ships with the pass?** No testbed has hidden actions and strict probes
-   together (Paxos is fully observed; the local Star model has no `hidden`), so (a) changes
-   no verdict run today, and `Session::enabled` already answers it dynamically. (a) Strict
-   refusals under hidden actions: engine-only, but a too-small footprint blames a correct
-   implementation. (b) Guard lints: smaller, fail soft, mostly overlap `--cover requires`.
-   (c) Both, behind flags. Recommendation (b), unless by Slice b a testbed with hidden
-   actions and strict probes exists and the static verdict agrees with `Session::enabled`
-   on every probe in it; then (a). Deciding: Paxos with a hidden message-loss action.
+1. **Does a trace vouch for hidden steps after its last event?** Settled, (a): close the final
+   set and the final cut under hidden steps and check invariants there, for one trace and for
+   several logs alike. This keeps RFD0008's settled Q2(b), "every state a matching behavior can
+   reach", and makes verdicts prefix-monotone; some traces that pass today will fail. Whether a
+   trace matches is unchanged. Goal and `enabled` report two counts: at the last line, before
+   the closure (for `enabled`, no hidden step before the event), and over the closure. The
+   refusals testbed [RT] showed why both are needed: the closure count alone kept only 2 of the
+   4 refusal bugs catchable right after a logged line. Built on branches `final-closure-fix`
+   (fbea56f) and `goal-closure`. RFD0008's wording is Leo's to confirm.
+2. **One engine pass at path grain for every consumer?** Settled, (a): one pass, per action,
+   branch and site, with function summaries, not cloning, keeping paths for G as well as W.
+   `writes.rs` stays a mutant generator and takes the pass's site walk, its update paths and a
+   reaches-successor bit that prunes mutants which can't matter. LTSmin [KA] and ProB [BL; KL]
+   share one analysis among clients the same way.
+3. **Which consumer ships with the pass?** Settled, (b), guard lints, by the refusals testbed
+   [RT] (lossy Paxos with hidden `lose_1a`, `resend_1a`, `lose_2a`; 5 seeded refusal bugs,
+   3 correct fault policies). The static rule ("no hidden W meets G") never disagreed with the
+   truth (1,272 of 1,272 records under `lossy`, 6,671 of 6,671 under `lossy_retransmit`) and
+   cost about a fifth of today's strict trick in `spock trace` calls, but it decided only 20%
+   of refused probes under `lossy`, below the 25% bar; under `lossy_retransmit` it decided 78%
+   but missed a bug the closure caught. Today's strict trick blamed correct implementations
+   (13 at the line, 43 after hidden steps), so the harness is right to refuse it under
+   `hidden`. Strict refusals under hidden actions go through `Session::enabled`'s two counts
+   instead; the static rule stays a cheap pre-check to revisit when a model has few hidden
+   writes.
 
 ## Rollout
 
@@ -338,3 +335,5 @@ The earlier draft found two issues that exist without footprints, tracked apart 
 - [TL] TraceLink. OOPSLA 2025.
 - [KN] K. Kingsbury. Computational techniques in Knossos.
 - [PI] Pine. arXiv:2608.17388.
+- [RT] Refusals testbed: joshvera/conformance-testbed, branch claude/project-thread-5qvhiz,
+  `cargo xtask refusals`; results in specs/lossy and crates/drivers/lossy.
