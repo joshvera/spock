@@ -25,7 +25,7 @@ import sys
 
 sys.setrecursionlimit(100000)
 
-INT_MIN, INT_MAX = -(2**31), 2**31 - 1
+INT_MIN, INT_MAX = -(2**31), 2**31 - 1  # TLC's range
 
 
 class Unsupported(Exception):
@@ -144,6 +144,8 @@ class Translator:
         self.helper_order = []
         self.type_ids = {}
         self.fresh = 0
+        self.state_reads = 0
+        self.big_literal = False
 
     # names
     def new_name(self, base):
@@ -248,8 +250,11 @@ class Translator:
         if k == "TlaInt":
             n = v["value"]
             n = int(n["bigInt"]) if isinstance(n, dict) else int(n)
-            if n < INT_MIN or n > INT_MAX:
-                return self.fail(("Int",))  # TLC: "can't handle a number this big"
+            if n <= INT_MIN or n > INT_MAX:  # FuzzTLA prints INT_MIN as -(2^31), too big for TLC
+                # TLC refuses the module ("can't handle a number this big") wherever the
+                # literal stands; spock_tlc.py answers so without running spock.
+                self.big_literal = True
+                return self.fail(("Int",))
             return str(n) if n >= 0 else f"({n})"
         if k == "TlaBool":
             return "true" if v["value"] else "false"
@@ -719,8 +724,15 @@ class Translator:
         init = self.action([(self.decls[init_name]["body"], {})], {}, Branch(self, init=True))
         nxt = self.action([(self.decls[next_name]["body"], {})], {}, Branch(self, init=False))
         invs = []
+        consts = []
         for i, n in enumerate(inv_names):
-            invs.append((f"inv_{i}", self.expr(self.decls[n]["body"], {}, Branch(self, init=False))))
+            before = self.state_reads
+            body = self.expr(self.decls[n]["body"], {}, Branch(self, init=False))
+            invs.append((f"inv_{i}", body))
+            if self.state_reads == before:
+                # TLC refuses a constant-level invariant that is FALSE before any state
+                # (error 2230, exit 151); a Spock assumption is checked at the same point.
+                consts.append((f"const_inv_{i}", body))
 
         out = []
         names = self.atom_names()
@@ -738,10 +750,14 @@ class Translator:
         for n, body in invs:
             out.append(f"    fn {n}(self) -> Bool {{ {body} }}")
         out.append("}")
+        for n, body in consts:
+            out.append(f"fn {n}() -> Bool {{ {body} }}")
         out.append("model fuzz {")
         out.append("    init = State::init;")
         out.append("    next = State::next;")
         out.append("    invariants = [" + ", ".join(f"State::{n}" for n, _ in invs) + "];")
+        if consts:
+            out.append("    assumptions = [" + ", ".join(n for n, _ in consts) + "];")
         out.append("    deadlock = false;")
         out.append("}")
         text = "\n".join(out) + "\n"
@@ -749,6 +765,7 @@ class Translator:
         def resolve(m):
             tname, s = m.group(1), json.loads(m.group(2))
             return names[tname][s]
+        self.constant_invariants = len(consts)
         return re.sub(r"\x00ATOM:([^:]+):(\".*?(?<!\\)\")\x00", resolve, text)
 
     def spec_parts(self, spec):
@@ -839,6 +856,7 @@ class Branch:
         return b
 
     def read(self, v):
+        self.tr.state_reads += 1
         if self.init:
             if v in self.assigned:
                 return self.assigned[v]
@@ -901,11 +919,36 @@ def read_cfg(text):
     return cfg
 
 
-def translate(ir, cfg_text):
+def has_big_literal(node):
+    stack = [node]
+    while stack:
+        e = stack.pop()
+        if isinstance(e, dict):
+            if e.get("kind") == "TlaInt":
+                n = e["value"]
+                n = int(n["bigInt"]) if isinstance(n, dict) else int(n)
+                if n <= INT_MIN or n > INT_MAX:
+                    return True
+            stack.extend(e.values())
+        elif isinstance(e, list):
+            stack.extend(e)
+    return False
+
+
+def translate(ir, cfg_text, info=None):
+    """The Spock text of a module. `info`, a dict if given, receives what TLC would refuse
+    before checking: `big_literal` and `constant_invariants`."""
     mods = ir["modules"]
     if len(mods) != 1:
         raise Unsupported("more than one module")
-    return Translator(mods[0]).translate(read_cfg(cfg_text))
+    tr = Translator(mods[0])
+    text = tr.translate(read_cfg(cfg_text))
+    # Expanding operators skips arguments they never use; TLC refuses the literal anyway.
+    tr.big_literal = tr.big_literal or has_big_literal(mods[0])
+    if info is not None:
+        info["big_literal"] = tr.big_literal
+        info["constant_invariants"] = tr.constant_invariants
+    return text
 
 
 def main():

@@ -67,14 +67,20 @@ def main():
         ir = json.load(f)
     with open(cfg_path) as f:
         cfg = f.read()
+    info = {}
     try:
-        text = tla2spock.translate(ir, cfg)
+        text = tla2spock.translate(ir, cfg, info)
     except tla2spock.Unsupported as e:
         print(f"Spock translation: unsupported: {e}")
         sys.exit(1)
     except RecursionError:
         print("Spock translation: unsupported: nesting too deep")
         sys.exit(1)
+
+    if info["big_literal"]:
+        # TLC: EC.TLC_INTEGER_TOO_BIG, wherever the literal stands.
+        print("TLC can't handle a number this big (an integer literal outside 32 bits)")
+        sys.exit(75)
 
     out = os.path.join(os.path.dirname(os.path.abspath(ir_path)), "FuzzInput.spock")
     with open(out, "w") as f:
@@ -103,6 +109,10 @@ def main():
         print(f"{report.get('generated', 0)} states generated, {report.get('distinct', 0)} distinct states "
               f"found, 0 states left on queue.")
         sys.exit(0)
+    if code == 10 and info["constant_invariants"]:
+        # TLC error 2230: a constant-level invariant that is FALSE; exit status 151.
+        print("Spock: a constant-level invariant is FALSE (TLC refuses it: use ASSUME)")
+        sys.exit(151)
     if code in (10, 11, 12, 13):
         print(f"Spock: {kind} {outcome.get('name', '')} violated ({report.get('distinct', 0)} distinct states)")
         sys.exit(code)

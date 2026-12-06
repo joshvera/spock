@@ -23,7 +23,7 @@ env:
   FUZZTLA_REPO: tlaplus/model-checker-hardening
   FUZZTLA_REV: fba710857834a9edade03bfcbb5a37ab117d78fe
   MODE: ${{ inputs.mode || 'campaign' }}
-  ENTRIES: ${{ inputs.entries || '200' }}
+  ENTRIES: ${{ inputs.entries || '1000' }}
 
 jobs:
   fuzztla:

@@ -28,8 +28,10 @@ if [ "$mode" != capture ]; then
   python3 "$mch/script/triager.py" "$corpus" || true
   cp "$corpus"/*triage.csv "$corpus/differ/" 2>/dev/null || true
 fi
-# Artifacts don't reach every reader, so the log carries them too, as a base64 tarball.
-if [ "$mode" = capture ]; then
+# Artifacts don't reach every reader, so on CI the log carries them too, as a base64 tarball.
+if [ -z "${CI:-}" ]; then
+  :
+elif [ "$mode" = capture ]; then
   echo "BEGIN-TARBALL"; tar czf - -C "$corpus" differ -C "$PWD" capture | base64 -w 0; echo; echo "END-TARBALL"
 else
   echo "BEGIN-TARBALL"; tar czf - -C "$corpus" differ summary.txt | base64 -w 0; echo; echo "END-TARBALL"

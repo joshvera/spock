@@ -1,0 +1,65 @@
+# Spock in FuzzTLA
+
+[FuzzTLA](https://github.com/tlaplus/model-checker-hardening) generates random TLA+ modules,
+checks each with TLC and other checkers, and reports where they disagree. Its generic checker
+slot (its ADR 0033) takes any tool that answers as TLC does. This directory makes Spock one:
+every generated module is translated to Spock, checked, and compared with TLC's verdict and
+distinct-state count. The spock binary still reads no TLA+: the translator is a test tool.
+
+| file | what |
+|---|---|
+| `tla2spock.py` | FuzzTLA's typed JSON IR (`{ir}`) to a `.spock` spec |
+| `spock_tlc.py` | the generic checker: translate, `spock check --json --workers 1`, TLC's exit statuses and statistics line |
+| `spock.toml` | the `[generic]` table for `fuzztla init --generic` |
+| `campaign.sh` | init a corpus with Spock vs TLC, run it, print the disagreements (TLA+ and IR) and triage them |
+| `run-local.sh` | the same on a Mac or any big machine, for runs past Actions' 6 h |
+| `capture.sh`, `capture.toml` | a stand-in checker that keeps FuzzTLA's inputs, for developing the translator |
+
+## Running
+
+On GitHub Actions: `.github/workflows/fuzztla.yml` runs a 1,000-entry campaign on every push
+that touches this directory, and on dispatch (from `main`) with `entries` and `mode`. The
+disagreements and the triage CSVs are the `fuzztla-campaign` artifact, and also a base64
+tarball between `BEGIN-TARBALL` and `END-TARBALL` in the Campaign step's log.
+
+Locally (JDK 25, Maven, Python 3, Rust): `redteam/fuzztla/run-local.sh [ENTRIES] [CORPUS]`.
+
+FuzzTLA limits each checker's memory with a systemd user scope, which CI runners and macOS
+lack, so campaigns set `[workflow.generic] max_heap_mb = 0` and `spock_tlc.py` limits spock's
+address space itself (`SPOCK_FUZZ_MEM_MB`, default 4096).
+
+## The fragment and TLC's semantics
+
+The corpus is invariants only (`properties = false`): no temporal properties or fairness,
+and no `Apalache`/`Variants` operators (`apalache = false`). The translator expands every
+operator, LET and LAMBDA where it is applied and keeps TLC's semantics where Spock's differ:
+
+- **Integers** are TLC's 32 bits: overflow, `\div` by 0, `%` by a nonpositive divisor, `^`
+  with a negative exponent and `0^0` are errors (exit 75); `\div` floors. A literal outside
+  32 bits anywhere in the module refuses it, as TLC does (FuzzTLA prints -2^31 as `-2147483648`,
+  which TLC reads as a too-big literal).
+- **Laziness:** operator arguments are evaluated where used (call by name), and
+  `[x \in S |-> e][a]` evaluates `e` at `a` only, as TLC's lazy functions do.
+- **A constant-level invariant** that is FALSE is TLC's error 2230 (exit 151). It becomes a
+  Spock assumption, and `spock_tlc.py` maps a false one to 151.
+- **CHOOSE** takes Spock's least element; TLC takes the first in its own order. They agree on
+  integers and Booleans; strings and model values are variant constructors in Java's string
+  order. **CASE** takes the first true guard; no true guard and no OTHER is an error.
+- Strings and model values are constructors of one variant type per TLA+ type; tuples and
+  records are structs; sequences index from 0 in Spock, so `s[i]` becomes `s[i - 1]`.
+- `Int`, `Nat`, `STRING` and `Seq(S)` are translated as the right side of `\in` only; TLC
+  can't enumerate them elsewhere, and neither can the translation (an error).
+
+What the translator can't handle exits 1 (a crash in FuzzTLA's terms) with
+`Spock translation: unsupported: ...`, so a gap in it never reads as a Spock verdict.
+
+## Exit statuses
+
+| Spock | spock_tlc.py | FuzzTLA reads |
+|---|---|---|
+| 0 | 0, with `N states generated, M distinct states found, 0 states left on queue.` | pass, and the state count |
+| 11, 12, 13 | same | counterexample |
+| 10 from a constant-level invariant | 151 | parse failure, as TLC |
+| 150, cause `undefined` | 75 | evaluation failure |
+| a literal outside 32 bits | 75 | evaluation failure |
+| anything else, or no translation | 1 | crash |
