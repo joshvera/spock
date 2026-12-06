@@ -6,7 +6,7 @@
 - Start Date: 2026-12-06
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`spock trace`, its Slice 4),
   [RFD0013](RFD0013-test-runner-integrations.md), [RFD0015](RFD0015-continuous-trace-monitor.md),
-  [RFD0016](RFD0016-test-generation.md)
+  [RFD0016](RFD0016-test-generation.md) (fork: [extensions](RFD0016-fork-extensions.md))
 
 ## Summary
 

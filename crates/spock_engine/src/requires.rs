@@ -133,6 +133,20 @@ pub(crate) struct Goal {
     state_ty: spock_ir::Ty,
 }
 
+/// Whether goals can be about `action`, one `next` binds: a method of the state (its first
+/// parameter `self`, as the goals' stutter yields it) of the program as written (below
+/// `base`), not `Init`, and not hidden. A free action, as `reset()`, has action goals only.
+pub(crate) fn probeable(program: &Program, action: ActionId, base: usize) -> bool {
+    let a = &program.actions[action.index()];
+    action != program.model.init
+        && !program.model.hidden.contains(&action)
+        && action.index() < base
+        && a.params > 0
+        && a.locals.first().is_some_and(|l| {
+            l.name == "self" && *program.ty(l.ty) == spock_ir::Type::Def(program.state)
+        })
+}
+
 /// The program with the negated and goal actions added, and `next` binding the goals. Only
 /// actions below `base`, those of the program as written, get goals.
 pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
@@ -141,9 +155,7 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| {
-        *a != program.model.init && !program.model.hidden.contains(a) && a.index() < base
-    });
+    bound.retain(|a| probeable(program, *a, base));
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 

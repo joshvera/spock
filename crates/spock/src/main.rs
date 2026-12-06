@@ -24,6 +24,7 @@
 //! it from the user's cache directory.
 
 mod cases;
+mod generate;
 mod inputs;
 mod lint_cmd;
 mod prove;
@@ -103,6 +104,8 @@ enum Command {
     Reach(reach_cmd::ReachArgs),
     /// Work with the case files `spock check --cover F --cases DIR` writes.
     Cases(cases::CasesArgs),
+    /// Discover model-derived test opportunities; search explicitly or select one ID.
+    Generate(generate::Args),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
     /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
@@ -218,6 +221,7 @@ fn main() -> ExitCode {
         Some(Command::Reach(args)) => reach_cmd::run(args),
         Some(Command::Lint(args)) => lint_cmd::run(args),
         Some(Command::Cases(args)) => cases::run(args),
+        Some(Command::Generate(args)) => generate::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
@@ -363,7 +367,11 @@ fn check_cover(
     families.sort();
     families.dedup();
     let started = std::time::Instant::now();
-    let (report, covered) = spock_engine::cover::cover(program, options, &families);
+    let (report, covered) = match spock_engine::cover::cover(program, options, &families) {
+        // The goals' search failed: report it, as a failed check, with no coverage.
+        (_, Some(spock_engine::cover::Covered { failure: Some(failed), .. })) => (failed, None),
+        found => found,
+    };
     // Every search the coverage took, the model's own included: `seconds` is that one's.
     let cover_seconds = started.elapsed().as_secs_f64();
     let color = in_color(&std::io::stdout());

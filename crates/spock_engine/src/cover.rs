@@ -37,7 +37,7 @@ pub enum Family {
 }
 
 /// What the search found for each family asked for.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Covered {
     pub actions: Coverage,
     pub guards: Option<Vec<RequireGoal>>,
@@ -48,6 +48,9 @@ pub struct Covered {
     /// How many state-space searches it took: 1 for actions alone, 2 when the goals fit in
     /// one search, more when a family needed its own.
     pub searches: u32,
+    /// The goals' search's report when it failed though the model's check passed: the
+    /// families other than actions then have no goals.
+    pub failure: Option<Report>,
 }
 
 /// Goals a cap kept out of a family.
@@ -61,20 +64,20 @@ pub enum Truncated {
     Rows { action: ActionId, index: u32, part: Option<u32>, conditions: usize, cap: usize },
 }
 
-/// The model's answer, and each family's goals with their witnesses. The report is the
-/// goals' search's when it fails (a limit, or an error outside any goal), with no coverage.
-pub fn cover(
-    program: &Program,
-    options: &Options,
-    families: &[Family],
-) -> (Report, Option<Covered>) {
-    let (report, coverage) = crate::cover_actions(program, options);
-    let Some(actions) = coverage else { return (report, None) };
+/// The goal families' program: `program` with every requested family's goal actions bound
+/// in `next`, and nothing to check. Shared by [`plan`] and [`cover`], so the goals a plan lists
+/// are the goals a search looks for.
+struct Augmented {
+    program: Program,
+    base: usize,
+    guards: Option<Vec<requires::Goal>>,
+    rows: Option<(Vec<conditions::Planned>, Vec<conditions::Planned>)>,
+    writes: Option<Vec<writes::Goal>>,
+    truncated: Vec<Truncated>,
+}
+
+fn augment(program: &Program, families: &[Family]) -> Augmented {
     let want = |f: Family| families.contains(&f);
-    let mut covered = Covered { actions, searches: 1, ..Covered::default() };
-    if !(want(Family::Guards) || want(Family::Conditions) || want(Family::Writes)) {
-        return (report, Some(covered));
-    }
     let mut augmented = program.clone();
     let model = &mut augmented.model;
     model.invariants.clear();
@@ -82,45 +85,48 @@ pub fn cover(
     model.properties.clear();
     model.fairness.clear();
     let base = augmented.actions.len();
-    let mut guards = None;
+    let mut out = Augmented {
+        program: augmented,
+        base,
+        guards: None,
+        rows: None,
+        writes: None,
+        truncated: Vec::new(),
+    };
     if want(Family::Guards) {
-        let (p, goals) = requires::augment(&augmented, base);
-        augmented = p;
-        guards = Some(goals);
+        let (p, goals) = requires::augment(&out.program, base);
+        out.program = p;
+        out.guards = Some(goals);
     }
-    let mut rows = None;
     if want(Family::Conditions) {
-        let (p, unique) = conditions::augment(&augmented, conditions::Form::UniqueCause, base);
+        let (p, unique) = conditions::augment(&out.program, conditions::Form::UniqueCause, base);
         let (p, masking) = conditions::augment(&p, conditions::Form::Masking, base);
-        augmented = p;
-        rows = Some((unique, masking));
+        out.program = p;
+        out.rows = Some((unique, masking));
     }
-    let mut writes = None;
     if want(Family::Writes) {
-        let (mut p, goals, left_out) = writes::augment(&augmented, base);
-        covered.truncated.extend(left_out.into_iter().map(|(action, left_out)| {
-            Truncated::Writes { action, cap: writes::MAX_PER_ACTION, left_out }
+        let (mut p, goals, left_out) = writes::augment(&out.program, base);
+        out.truncated.extend(left_out.into_iter().map(|(action, left_out)| Truncated::Writes {
+            action,
+            cap: writes::MAX_PER_ACTION,
+            left_out,
         }));
         let next = p.model.next.index();
         let mut body = p.actions[next].body.clone();
         writes::bind_goals(&mut body, &goals.iter().collect::<Vec<_>>());
         p.actions[next].body = body;
-        augmented = p;
-        writes = Some(goals);
+        out.program = p;
+        out.writes = Some(goals);
     }
-    // No family has a goal: nothing for a second search to find.
-    let found = if augmented.actions.len() == base {
-        Coverage { witnesses: Vec::new(), ..covered.actions.clone() }
-    } else {
-        let (searched, found) = crate::cover_actions(&augmented, options);
-        covered.searches += 1;
-        match found {
-            Some(found) => found,
-            None => return (searched, None),
-        }
-    };
+    out
+}
+
+/// Each family's goals from the witnesses `found` reached (none, for a [`plan`]).
+fn finish(covered: &mut Covered, augmented: Augmented, found: &Coverage) {
+    let Augmented { guards, rows, writes, truncated, .. } = augmented;
+    covered.truncated.extend(truncated);
     let mut reached: HashMap<ActionId, Vec<State>> = found.witnesses.iter().cloned().collect();
-    covered.guards = guards.map(|g| requires::finish(g, &mut reached, &found));
+    covered.guards = guards.map(|g| requires::finish(g, &mut reached, found));
     covered.conditions = rows.map(|(unique, masking)| {
         let (complete, depth, constrained) = (found.complete, found.depth, found.constrained);
         let decide = |p, form| conditions::decide(p, form, &reached, complete, depth, constrained);
@@ -155,6 +161,72 @@ pub fn cover(
             });
         }
     }
-    covered.writes = writes.map(|g| writes::finish(g, &mut reached, &found));
+    covered.writes = writes.map(|g| writes::finish(g, &mut reached, found));
+}
+
+/// Every goal the families of a [`cover`] would search for, without searching: the step
+/// actions of `next` are all missing and no goal has a witness. A plan's missing witnesses
+/// are not search results; its `actions.complete` is false and its depth 0.
+pub fn plan(program: &Program, families: &[Family]) -> Covered {
+    let names = crate::trace::step_actions(program);
+    let constrained =
+        !program.model.constraints.is_empty() || !program.model.step_constraints.is_empty();
+    let actions = Coverage {
+        unreachable: (0..program.actions.len())
+            .map(|i| ActionId(i as u32))
+            .filter(|id| names.contains(&program.actions[id.index()].name))
+            .collect(),
+        constrained,
+        ..Coverage::default()
+    };
+    let mut covered = Covered { actions, ..Covered::default() };
+    let augmented = augment(program, families);
+    let found = Coverage { complete: false, depth: 0, ..covered.actions.clone() };
+    finish(&mut covered, augmented, &found);
+    covered
+}
+
+/// The model's answer, and each family's goals with their witnesses. When the model's own
+/// check fails there is no coverage. When it passes but the goals' search fails (a limit, or an
+/// error outside any goal), the coverage has the actions and that search's report in
+/// [`Covered::failure`], with no goals: the model's answer is never replaced by the goals'.
+pub fn cover(
+    program: &Program,
+    options: &Options,
+    families: &[Family],
+) -> (Report, Option<Covered>) {
+    let (report, coverage) = crate::cover_actions(program, options);
+    let Some(actions) = coverage else { return (report, None) };
+    let mut covered = Covered { actions, searches: 1, ..Covered::default() };
+    if !families.iter().any(|f| *f != Family::Actions) {
+        return (report, Some(covered));
+    }
+    let augmented = augment(program, families);
+    // No family has a goal: nothing for a second search to find.
+    let found = if augmented.program.actions.len() == augmented.base {
+        Coverage { witnesses: Vec::new(), ..covered.actions.clone() }
+    } else {
+        let (searched, found) = crate::cover_actions(&augmented.program, options);
+        covered.searches += 1;
+        match found {
+            Some(found) => found,
+            None => {
+                covered.failure = Some(searched);
+                return (report, Some(covered));
+            }
+        }
+    };
+    finish(&mut covered, augmented, &found);
     (report, Some(covered))
+}
+
+/// The actions a guard, condition or write goal can be about ([`requires::probeable`]). Another
+/// step action of `next` gets action goals only.
+pub fn probed(program: &Program) -> Vec<ActionId> {
+    let mut bound = Vec::new();
+    requires::binds(&program.actions[program.model.next.index()].body, &mut bound);
+    bound.retain(|a| requires::probeable(program, *a, program.actions.len()));
+    bound.sort_by_key(|a| a.index());
+    bound.dedup();
+    bound
 }
