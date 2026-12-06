@@ -138,12 +138,16 @@ candidate and counts it (`other_bug`). Hypothesis keeps such a failure as its ow
 spock walk X.spock --seed N [--steps K] [--model NAME] [--json]
 ```
 
-From an initial state, take at most K steps (default 50), each the seed's pick among the
-current state's successors that change it, and stop sooner at a state with no such
-successor. Stutters are never picked: a stutter is no input. `--json` prints a
-`spock check --json` behavior under `trace`, so its steps' actions and arguments are replay
-inputs, plus `seed`, `steps`, `taken` and `stopped` (`limit` or `no_moves`). The exit code
-is `spock check`'s.
+From an initial state, take at most K steps (default 50), each the seed's pick of an action
+among those with a successor that changes the state, then of one of that action's
+successors, and stop sooner at a state with no such successor. Stutters are never picked:
+a stutter is no input. `--json` prints a `spock check --json` behavior under `trace`, so its
+steps' actions and arguments are replay inputs, plus `seed`, `steps`, `taken`, `stopped`
+(`limit` or `no_moves`) and `ambiguous`: the steps whose input (action and arguments) the
+model also takes to another state, which a replay can't pin to one state. The exit code is
+`spock check`'s for the initial states, and 150 for a model it refuses, with `refused.kind`
+`symmetry`, `constraints` or `no_initial_state`. A walk and a reach both refuse state and
+step constraints: a replay outside the search can't tell which steps they allow.
 
 `spock check --cover actions` cannot do this: it finishes the reachable state space before
 it reports a witness, and on the testbed's Paxos with `MAX_BALLOT = 4` we measured over 22
@@ -376,14 +380,18 @@ the passing case passes, which is `examples/README.md`'s acceptance rule.
 fails. `spock reach` asks the model for shorter ways to the same place:
 
 ```
-spock reach X.spock --inputs PIN [--goal rest|state] [--model NAME] [--max-distinct N] --json
+spock reach X.spock --inputs PIN [--model NAME] [--max-distinct N] --json
 ```
 
-It replays the pin's inputs in the model, then searches breadth-first for a shortest
-behavior to each place in the case, and stops once it has them all. `--goal state` asks
-for the exact state the replay is in there; `--goal rest` for any state the rest of the
-inputs replays from. Either way that behavior followed by the rest of the inputs is a
-behavior of the model. It refuses a model with a symmetry.
+It replays the pin's inputs in the model, then searches breadth-first, for each place in
+the case, for a shortest behavior to any state the rest of the inputs replays from, and
+stops once it has them all. That behavior followed by the rest of the inputs is a behavior
+of the model. (An earlier `--goal state`, the exact state the replay is in, gained nothing
+on these models and is gone; `--goal rest` is still accepted.) Exit 0 when every place was
+reached, 17 when `--max-distinct` stopped the search first (`stopped: "max_distinct"`), and
+150 with `refused.kind` `symmetry`, `constraints`, `not_taken` or `ambiguous` (an input the
+model takes to two states), and `refused.at`, the input, for the last two. The memo of
+which states the rest replays from is keyed on the whole state, not a hash.
 
 The `jump` variant tries each such prefix, shortest first, as a candidate like any other:
 kept only if the replay shows the same signature. Then `delete`, then jump again, until
@@ -482,17 +490,19 @@ as each `spock reach` on `small` takes about a second.
    `spock walk`:
 
    ```
-   spock reach X.spock --inputs PIN [--goal rest|state] [--model NAME] [--max-distinct N] --json
+   spock reach X.spock --inputs PIN [--model NAME] [--max-distinct N] --json
    ```
 
    - It reads a pin, the bare `[{action, args}]` array spock-pin and `--pin` write, and
      prints, for each place in it, a shortest behavior as `spock check --json` writes a
      trace, so a jump's prefix is a pin too.
-   - `--goal rest` is the default: any state the rest of the inputs replays from. `state`
-     (the exact state) stays as an option; it gained nothing on these models.
-   - A `--max-distinct` stop is not an error: the places it didn't reach are `null`, and
-     `complete` is false, as RFD0016's budget-stopped `--cover` keeps what it reached.
-   - It refuses a model with a symmetry, whose shortest behavior is to a class of states.
+   - Each place's target is any state the rest of the inputs replays from. The exact state
+     (`--goal state`) gained nothing on these models and was removed.
+   - A `--max-distinct` stop keeps what it reached: the places it didn't reach are `null`,
+     `complete` is false, and the exit code is 17, so a caller can't take it for a full
+     answer.
+   - It refuses a model with a symmetry, whose shortest behavior is to a class of states,
+     a model with constraints, and inputs the model doesn't take or takes to two states.
    - It stays separate from `walk`, which takes a seed and no inputs; both are ways to get
      inputs from a model, and neither needs `check`'s search of the whole state space.
 
@@ -538,13 +548,9 @@ as each `spock reach` on `small` takes about a second.
    Recommendation (a), as spock-pin never removes a case. The signature hash needs a fixed
    serialization (today it hashes a debug string), so renaming a field moves the
    directory; that is a rewrite a person should see.
-5. **How a walk picks.**
-   - (a) uniformly among the successors that change the state;
-   - (b) uniformly among the actions enabled, then among their arguments.
-
-   Recommendation (a) for now, measured. (b) would give an action with few arguments as
-   many steps as one with many; on Multi-Paxos, where 144 inputs share a few actions, two
-   bugs are caught by no walk in 20, and (b) is the first thing to try there.### During implementation
+5. **How a walk picks.** Settled, (b): uniformly among the actions with a move, then among
+   that action's moves, so an action with many arguments isn't picked more often for it.
+   (a), uniformly among the successors, was the first version.### During implementation
 
 - **Slippage.** Run two seeded bugs in one implementation (two inbox bugs together) and
   count shrinks that end at the other bug's signature.
