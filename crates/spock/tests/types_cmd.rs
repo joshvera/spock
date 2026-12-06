@@ -180,12 +180,31 @@ fn generates_a_rust_driver_with_a_method_per_step_action() {
     assert!(rust.contains("pub trait Driver: Sized {"), "{rust}");
     assert!(
         rust.contains(
-            "fn record(&mut self, who: Who, data: BitVec, verdict: SpockOption<Who>) -> Result<(), Self::Error>;"
+            "fn record(&mut self, who: Who, data: BitVec, verdict: SpockOption<Who>) -> Result<Applied, DriverError>;"
         ),
         "{rust}"
     );
     assert!(!rust.contains("fn unused("), "{rust}");
-    assert!(rust.contains("fn observe(&self) -> Observation;"), "{rust}");
+    assert!(rust.contains("fn observe(&self) -> Result<Observation, DriverError>;"), "{rust}");
+    // The driver contract: a step is taken, refused or unsupported, and an `Err` is the
+    // driver's own failure, which aborts a run.
+    assert!(rust.contains("pub enum Applied {\n"), "{rust}");
+    assert!(rust.contains("    Refused(String),\n    /// The driver can't"), "{rust}");
+    assert!(rust.contains("    Unsupported(String),\n}"), "{rust}");
+    assert!(rust.contains("pub struct DriverError(pub String);"), "{rust}");
+    assert!(rust.contains("    fn close(self) -> Result<(), DriverError> {"), "{rust}");
+    assert!(
+        rust.contains(
+            "pub fn dispatch<D: Driver>(driver: &mut D, action: &Action) -> Result<Applied, DriverError> {"
+        ),
+        "{rust}"
+    );
+    assert!(
+        rust.contains(
+            "        Action::Record { who: a0, data: a1, verdict: a2 } => driver.record(a0, a1, a2),"
+        ),
+        "{rust}"
+    );
     // Wire shapes the trace reader takes: maps as pairs, a recursive variant boxed.
     assert!(rust.contains("pub ledger: Option<Map<Who, (BitVec, bool)>>,"), "{rust}");
     assert!(rust.contains("rest: Box<Chain>"), "{rust}");
@@ -243,7 +262,17 @@ fn generates_a_typescript_driver_on_request() {
         "{ts}"
     );
     assert!(ts.contains("  init(state: State): Promise<void>;"), "{ts}");
-    assert!(ts.contains("  move(who: Spock_Who, to: number): Promise<void>;"), "{ts}");
+    assert!(ts.contains("  move(who: Spock_Who, to: number): Promise<Applied>;"), "{ts}");
+    assert!(
+        ts.contains("export function dispatch(driver: Driver, step: Action): Promise<Applied> {"),
+        "{ts}"
+    );
+    assert!(ts.contains("  | { readonly kind: \"refused\"; readonly reason: string }"), "{ts}");
+    assert!(
+        ts.contains("  | { readonly kind: \"unsupported\"; readonly reason: string };"),
+        "{ts}"
+    );
+    assert!(ts.contains("export class DriverError extends Error {"), "{ts}");
     assert!(ts.contains("  observe(): Promise<StateObservation>;"), "{ts}");
     assert!(ts.contains("      return driver.move(...step.args);"), "{ts}");
     // Inputs over finite domains: an Option is "None" or {"Some": v}, a struct an object; an
@@ -280,4 +309,108 @@ fn rust_driver_lists_every_finite_input() {
         ),
         "{rust}"
     );
+}
+
+fn spec_error(out: Output) -> String {
+    assert_eq!(out.status.code(), Some(150), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// A model with `body` in `impl State` and `state` as the state's fields.
+fn names_spec(state: &str, body: &str) -> String {
+    format!(
+        "type Who;\nstruct State {{ {state} }}\nimpl State {{\n{body}\n}}\n\
+         model demo {{ type Who = {{alice}}; init = State::init; next = State::next; }}\n"
+    )
+}
+
+#[test]
+fn rust_refuses_names_that_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "fields",
+            names_spec(
+                "foo_bar: Bool, fooBar: Bool",
+                "action init() -> State { State { foo_bar: false, fooBar: false } }\n\
+                 action next(self) -> State { self }",
+            ),
+            r#"fields of State: "foo_bar" and "fooBar" are both `foo_bar` in Rust; rename one"#,
+        ),
+        (
+            "parameters",
+            names_spec(
+                "on: Bool",
+                "action init() -> State { State { on: false } }\n\
+                 action set(self, to_who: Who, toWho: Who) -> State { self }\n\
+                 action next(self) -> State { any a: Who, b: Who { self.set(a, b) } }",
+            ),
+            r#"parameters of State::set: "to_who" and "toWho" are both `to_who` in Rust"#,
+        ),
+        (
+            "methods",
+            names_spec(
+                "on: Bool",
+                "action init() -> State { State { on: false } }\n\
+                 action go_on(self) -> State { Self { ..self, on: true } }\n\
+                 action goOn(self) -> State { Self { ..self, on: false } }\n\
+                 action next(self) -> State { any { self.go_on(), self.goOn() } }",
+            ),
+            r#"actions: "State::go_on" and "State::goOn" are both `GoOn` in Rust"#,
+        ),
+    ];
+    for (name, text, expected) in cases {
+        let spec = dir.path().join(format!("{name}.spock"));
+        std::fs::write(&spec, text).unwrap();
+        let err = spec_error(run(&["types", "--lang", "rust"], &spec, &[]));
+        assert!(err.contains(expected), "{name}: {err}");
+    }
+}
+
+#[test]
+fn rust_driver_names_avoid_its_own_code() {
+    // A parameter named `driver`, actions named like the driver's own methods, and a field
+    // named `crate` (which can't be `r#crate`) all compile: the CI corpus job compiles
+    // redteam/codegen/fixtures/awkward_names.spock; here the names are checked.
+    let spec = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../redteam/codegen/fixtures/awkward_names.spock");
+    let rust = success(run(&["types", "--lang", "rust"], &spec, &[]));
+    for expected in [
+        "    fn close_action(&mut self, driver: bool, step: Vec_1) -> Result<Applied, DriverError>;",
+        "    fn observe_action(&mut self, args: Result_0) -> Result<Applied, DriverError>;",
+        "        Action::Close { driver: a0, step: a1 } => driver.close_action(a0, a1),",
+        "    pub crate_: Option<Box_2>,",
+        "pub enum Result_0 {",
+        "    Self_,",
+    ] {
+        assert!(rust.contains(expected), "missing {expected:?}\n{rust}");
+    }
+    let ts = success(run(&["types", "--driver"], &spec, &[]));
+    assert!(
+        ts.contains("  close_action(driver: boolean, step: Spock_Vec): Promise<Applied>;"),
+        "{ts}"
+    );
+}
+
+#[test]
+fn driver_flag_is_for_typescript() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("demo.spock");
+    std::fs::write(&spec, FINITE).unwrap();
+    let out = run(&["types", "--lang", "rust", "--driver"], &spec, &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--driver is for --lang ts"));
+}
+
+#[test]
+fn rust_refuses_models_trace_cannot_check() {
+    // As TypeScript does: a driver for a model `spock trace` can't check has nothing to serve.
+    let spec = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../specs/recovery_choices.spock");
+    for lang in ["rust", "ts"] {
+        let err = spec_error(run(&["types", "--lang", lang], &spec, &["--model", "recoverable"]));
+        assert!(err.contains("does not check branching properties"), "{lang}: {err}");
+    }
 }

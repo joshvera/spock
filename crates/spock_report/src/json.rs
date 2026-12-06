@@ -184,6 +184,14 @@ struct Json<'a> {
     depth: u32,
     seconds: f64,
     unchecked: &'a [String],
+    /// How the search stored the states it saw: `plain`, `keyed` (under a symmetry) or
+    /// `packed` (RFD0004). Absent when no search ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seen_set: Option<&'static str>,
+    /// Distinct states of each depth or less, from depth 1 (the initial states), as far as
+    /// the search got. Absent when no search ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distinct_by_depth: Option<&'a [u64]>,
     trace: Vec<Step<'a>>,
     /// A branching prefix or an initial state outside a probability region is not a violating run.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +272,8 @@ pub fn report(
         depth: report.depth,
         seconds: report.elapsed.as_secs_f64(),
         unchecked: &report.unchecked,
+        seen_set: report.search.as_ref().map(|s| s.seen.as_str()),
+        distinct_by_depth: report.search.as_ref().map(|s| &s.distinct_by_depth[..]),
         trace: report.outcome.trace().iter().map(|state| Step { program, state }).collect(),
         trace_kind: match report.outcome {
             Outcome::TemporalViolated { ending: Ending::Branch, .. } => Some("branching_prefix"),
@@ -597,6 +607,8 @@ pub fn spec_error(
         depth: 0,
         seconds: 0.0,
         unchecked: &[],
+        seen_set: None,
+        distinct_by_depth: None,
         trace: Vec::new(),
         trace_kind: None,
         back_to: None,
@@ -1041,6 +1053,12 @@ struct TraceJson<'a> {
     /// The edges between the logs' lines, in `logs` mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     edges: Option<&'a serde_json::Value>,
+    /// In `logs` mode: `once` or `at_least_once`, how often the run may send one id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sends: Option<&'static str>,
+    /// In `logs` mode: the receives of ids that no log sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmatched_receives: Option<&'a [UnmatchedReceive<'a>]>,
     /// The log action the trace's lines go through, when they are written in the system's
     /// own terms: the match is of what it makes of them (RFD0008 slice 2, #53).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1203,7 +1221,19 @@ pub enum Checked<'a> {
         of: &'a [u32],
         edges: &'a serde_json::Value,
         frontier: &'a [spock_engine::trace::Cut],
+        /// `once` or `at_least_once`: how often the run may send one id.
+        sends: &'static str,
+        /// The receives of ids that no log sends.
+        unmatched: &'a [UnmatchedReceive<'a>],
     },
+}
+
+/// A receive of an id that no log sends: nothing orders it but its own log.
+#[derive(Serialize)]
+pub struct UnmatchedReceive<'a> {
+    pub log: &'a str,
+    pub line: u32,
+    pub id: &'a str,
 }
 
 /// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's
@@ -1263,6 +1293,10 @@ pub fn trace_report(
             (TraceKind::Error { message, location, line, log }, behavior)
         }
     };
+    let (sends, unmatched_receives) = match checked {
+        Checked::Trace { .. } => (None, None),
+        Checked::Logs { sends, unmatched, .. } => (Some(*sends), Some(*unmatched)),
+    };
     let (trace, logs, edges, frontier) = match checked {
         Checked::Trace { path } => (Some(*path), None, None, None),
         Checked::Logs { logs, edges, frontier, .. } => {
@@ -1295,6 +1329,8 @@ pub fn trace_report(
         trace,
         logs,
         edges,
+        sends,
+        unmatched_receives,
         log: log.map(|id| program.actions[id.index()].name.as_str()),
         outcome,
         states: lines.len(),
@@ -1349,6 +1385,8 @@ pub fn trace_error(
         trace,
         logs: None,
         edges: None,
+        sends: None,
+        unmatched_receives: None,
         log: None,
         outcome: TraceKind::Error { message, location, line: None, log: None },
         states: 0,

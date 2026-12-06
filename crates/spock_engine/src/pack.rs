@@ -495,4 +495,72 @@ pub(crate) mod tests {
         assert_eq!(off(4, id(Tag::Set, 8, 0)), None);
         assert_eq!(off(0, Word::ABSENT), None);
     }
+
+    /// A state of [`codec`]'s slots from `seeds`: mostly a value its slot's type predicts,
+    /// sometimes one it doesn't, and sometimes any word at all.
+    fn state_of(seeds: &[u64]) -> [Word; 7] {
+        let seed = |i: usize| seeds.get(i).copied().unwrap_or(2);
+        // Any word of a valid tag: a tag is at most `Tag::BitVec`.
+        let any = |x: u64| Word::from_bits((x % 11) << 56 | (x >> 8));
+        let pick = |i: usize, typed: Word| match seed(i) % 8 {
+            0 => any(seed(i + 7)),
+            1 => Word::small((seed(i + 7) as i64) >> 9).unwrap(),
+            _ => typed,
+        };
+        let s = |i: usize| seed(i) >> 3;
+        let offset = |i: usize| s(i) >> 3 & ((1 << WRITER_SHIFT) - 1);
+        [
+            pick(0, Word::small((s(0) % 7) as i64 - 3).unwrap()),
+            pick(1, [Word::TRUE, Word::FALSE, Word::ABSENT][(s(1) % 3) as usize]),
+            pick(2, Word::atom(4, (s(2) % 3) as u32)),
+            pick(
+                3,
+                match s(3) % 4 {
+                    0 => Word::ABSENT,
+                    1 | 2 => Word::ctor(5, (s(3) % 2) as u32),
+                    _ => id(Tag::Data, s(3) % 5, offset(3)),
+                },
+            ),
+            pick(4, id(Tag::Set, s(4) % 5, offset(4))),
+            pick(5, any(s(5))),
+            pick(6, Word::ctor(6, 0)),
+        ]
+    }
+
+    #[test]
+    fn packing_is_exact_for_any_state() {
+        fn prop(a: Vec<u64>, b: Vec<u64>) -> bool {
+            let codec = codec();
+            let (a, b) = (state_of(&a), state_of(&b));
+            let pack = |s: &[Word]| {
+                let raw: Vec<u64> = s.iter().map(|w| w.raw()).collect();
+                let mut packed = vec![0; codec.words()];
+                codec.pack(&raw, &mut packed).then_some(packed)
+            };
+            // A state packs only to an entry that unpacks to it, or escapes.
+            let roundtrips = [a, b].iter().all(|s| match roundtrip(&codec, s) {
+                Some(back) => back == s[..],
+                None => pack(s).is_none(),
+            });
+            // Two states that both pack are equal exactly when their entries are.
+            let exact = match (pack(&a), pack(&b)) {
+                (Some(pa), Some(pb)) => (pa == pb) == (a == b),
+                _ => true,
+            };
+            roundtrips && exact
+        }
+        quickcheck::QuickCheck::new()
+            .tests(5000)
+            .quickcheck(prop as fn(Vec<u64>, Vec<u64>) -> bool);
+    }
+
+    #[test]
+    fn every_state_its_types_predict_packs() {
+        fn prop(seeds: Vec<u64>) -> bool {
+            // Seeds that never pick an unpredicted word: their low three bits aren't 0 or 1.
+            let typed: Vec<u64> = seeds.iter().map(|s| s | 2).collect();
+            roundtrip(&codec(), &state_of(&typed)).is_some()
+        }
+        quickcheck::QuickCheck::new().tests(5000).quickcheck(prop as fn(Vec<u64>) -> bool);
+    }
 }

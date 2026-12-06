@@ -94,7 +94,10 @@ The pattern syntax above is a sketch; the built port is
   reader turns `{"line": .., "state": ..}` into it. `Model.log: Option<ActionId>` is the
   only addition to `spock_ir`.
 - **The start:** a log whose first line is a mapped line starts at an initial state no
-  line names (event line 0, printed `// start`).
+  line names (event line 0, printed `// start`). The reader says so in the trace's type:
+  `Trace.unnamed_start`, and `Trace.mapped` (the log action) when any line is the system's
+  own. A line that names the log action as `{"action": ..}` is a line in the spec's terms:
+  it is not mapped, and a first line must still be an initial state.
 - **Engine:** the mapper is compiled once as an entry with one parameter register
   (`Compiled.log`, `Vm::run_with`); per state, its successors go in a set, and `next`'s
   successors in that set match. Both backends; the CLI tests pass with `SPOCK_VM=1`.
@@ -109,7 +112,10 @@ The pattern syntax above is a sketch; the built port is
 
 - **A path's calls form one chain:** the first on `self`, each after it on the state the
   one before gave (`let t = self.incr(a); let u = t.incr(b); u`). The front end refuses a
-  call on any other state (it would be a branch, not a later step).
+  call on any other state (it would be a branch, not a later step). A chain is written in
+  the log action itself: an action the log action reaches that calls on a state another of
+  its calls gave is refused, since there the same words would make one step of that action,
+  not a step per call.
 - **Each call is a step of `next`** from the state before it, or a stutter. The compiler
   sets each chained state aside (`Inst::Note`, taken back by `Inst::Unnote` when the rest
   of the line is done; both backends) and the emitted state carries the list. The engine

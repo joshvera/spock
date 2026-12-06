@@ -575,6 +575,13 @@ Reports are deterministic, and in TLC's order:
   and the counts up to it, as TLC's single worker would. The depth is that of the deepest
   state counted, as TLC's: a new state that breaks an invariant counts; a state the
   constraints exclude, or a step into a state already seen, doesn't.
+- **The budget is checked at level boundaries.** `--max-distinct` is compared with the
+  distinct count only after a whole BFS level is expanded (and after the initial states), so
+  a run it stops has found every state of depth `d` or less and none deeper: a goal it
+  didn't reach has no witness of `d` steps or fewer, and one it did has the witness a full
+  search finds, on any number of workers. `--cover`'s `budget_exhausted` depth and its
+  cases from a cut run rest on this (RFD0016). A budget stop exits 20 with
+  `outcome.cause: "budget"`.
 - **Traces** walk back through each state's parent. Each step names its action: the
   engine runs `next` on the parent again, stops at the successor's place, and reads the
   emit site's action and arguments.
@@ -623,6 +630,23 @@ support yet is an error at compile time, with its span.
   elements passes. A comprehension over a collection that exists is no bigger than it and is
   never refused, so it can still leave a loop. A union or a concatenation is as big as its
   operands, and isn't checked. `tests/build_limit.rs` checks each on both backends.
+
+Every error has a kind (`rt::ErrorKind`): `undefined`, a value the spec asked for that
+doesn't exist (a missing key, `choose` with no element, `max` of nothing, division by zero);
+`limit`, a bound the engine keeps (`MAX_ELEMENTS`, recursion depth);
+`budget`, a search `--max-distinct` stopped; and `internal`. The check JSON says it as
+`outcome.cause`, and `docs/exit-codes.md` lists the exits.
+
+**Try regions.** `Builtin::Defined(e)` is true where `e` is, and false where evaluating it
+fails with an `undefined` error; any other kind still stops the check. It compiles to an
+`Inst::Try { handler, site }` / `Inst::EndTry` region. On an error inside one,
+`Vm::catch`, which both backends share, pops the frames the region pushed (restoring their
+saved registers), truncates the value stack, and jumps to the handler, which yields
+false; the machine code's exit block calls it through `H::Catch` when the code has a region.
+Inside `Defined`, `enabled(a)` is lenient: each `any` branch and `one of` value gets its own
+region, so one undefined branch doesn't hide another. Each region records the goal action
+that owns it, and `Coverage.undefined` lists the owners whose regions caught an error.
+Only `--cover`'s goals use it (RFD0016); a model can't write `Defined`.
 
 ### Invariants
 
@@ -791,11 +815,19 @@ reports as outside its types. Such a state can't be packed: its entry is the esc
 alone, its words are kept aside by id, and an escape entry matches only a state with the
 same words. Its hash is its state's, so escapes don't share a probe chain. A check whose
 states pack into no fewer words, and the keyed set under a symmetry, store states whole as
-before. `SPOCK_PACK=0` turns packing off.
+before.
 
-Measured against b8f68b3 on the fasttlc comparison's models (4 vCPU, medians of 3), packing
-cut peak RSS by a geometric mean of 27%, by 3.4x on Boulanger (1.55 GB to 456 MB) and 2x on
-Slush medium (1.87 GB to 1.0 GB), for 3 to 4% more time; every count and depth was the same.
+Measured on the fasttlc comparison's 14 models at 1 and 4 workers (GitHub Actions, 4 vCPU,
+medians of 3, `bench/perf/results/2026-12-06.md`), against the same build with packing off:
+packing cuts peak RSS by 21% in geometric mean, by 3.4x on Boulanger (1.54 GB to 455 MB) and
+2x on Slush medium (1.86 GB to 929 MB), and by 14 to 26% on the other models above 90 MB. It
+costs time where it saves most: the time geomean is +4%, but the worst cases are cf1s
+folklore and LamportMutex (+15%), Slush (+14%) and Boulanger (+8 to +12%), where packing and
+unpacking each state is a real share of a step; PaxosCommit is +5 to +6%. Models whose slots
+don't pack, and small ones, change by noise. Every count and depth was the same. An earlier
+measurement in a cloud container gave "3 to 4% more time": that was the geomean, and it hid
+these. `SPOCK_PACK=0` turns packing off, for
+tests and benchmarks only; the JSON report says which seen set a check used (`seen_set`).
 
 ### Other alternatives considered
 

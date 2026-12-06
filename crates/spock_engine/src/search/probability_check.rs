@@ -6,6 +6,7 @@ use spock_ir::{FnId, ProbabilityOp};
 
 use super::{Ending, Error, Outcome, Search, StateId, as_u32, as_words, temporal_error};
 use crate::probability::{Choice, Mdp};
+use crate::seen::Seen;
 
 // Replay stores the support and builds a reverse index. Bound their size before
 // collecting them; reaching the limit is an error, never a partial verdict.
@@ -86,9 +87,7 @@ impl Search<'_, '_> {
                         Some(source)
                     } else {
                         let words = as_u32(successor);
-                        let mut buf = Vec::new();
-                        let key = shared.seen.key(words, &mut buf);
-                        shared.seen.find_key(key, words, shared.seen.hash(key, words))
+                        shared.seen.find(words)
                     };
                     let target =
                         found.and_then(|id| numbers.get(&id).copied()).ok_or_else(|| {

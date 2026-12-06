@@ -53,7 +53,7 @@ fn main() {
             let action = named.then_some((put, args));
             events.push(Event { action, state, line: i as u32 + 2 });
         }
-        let trace = Trace { events };
+        let trace = Trace { events, ..Default::default() };
         let started = Instant::now();
         let report = validate(&program, &trace, &Options::default());
         let seconds = started.elapsed().as_secs_f64();

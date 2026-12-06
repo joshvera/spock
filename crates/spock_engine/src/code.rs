@@ -454,6 +454,25 @@ pub(crate) struct Site {
     pub action: u32,
     /// The arguments after `self`.
     pub args: Vec<Arg>,
+    /// The actions that reached `action` through tail calls on `self`, outermost first, each
+    /// with its arguments after `self`: `add` for a step `add` takes by calling `write`. A
+    /// trace's line may name any of them, as a driver calls `add`; the step is still named
+    /// `action`, as TLC names it.
+    pub outer: Vec<(u32, Vec<Arg>)>,
+}
+
+impl Site {
+    /// Each action the step may be named by, innermost first, with its arguments and where
+    /// their words start in what `trace::args_of` gives.
+    pub fn names(&self) -> impl Iterator<Item = (u32, &[Arg], usize)> {
+        let inner = std::iter::once((self.action, &self.args[..]));
+        let outer = self.outer.iter().rev().map(|(a, args)| (*a, &args[..]));
+        inner.chain(outer).scan(0, |at, (action, args)| {
+            let start = *at;
+            *at += args.len();
+            Some((action, args, start))
+        })
+    }
 }
 
 /// Where an argument is at an emit.

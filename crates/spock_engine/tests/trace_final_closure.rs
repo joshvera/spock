@@ -64,7 +64,7 @@ fn trace(program: &Program, lines: &[Line]) -> Trace {
         let action = name.map(|n| (action(program, &format!("State::{n}")), vec![]));
         events.push(Event { action, state: sees(x, y), line: i as u32 + 2 });
     }
-    Trace { events }
+    Trace { events, ..Default::default() }
 }
 
 fn named(names: &[&'static str]) -> Vec<Line> {

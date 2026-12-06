@@ -35,7 +35,7 @@ pub(crate) mod types;
 pub(crate) mod vm;
 pub mod walk;
 
-pub use report::{Coverage, Ending, Options, Outcome, Report, State, Status, Value};
+pub use report::{Coverage, Ending, Options, Outcome, Report, SearchStats, State, Status, Value};
 pub use rt::{ErrorKind, MAX_ELEMENTS};
 pub use search::Seed;
 
@@ -103,6 +103,13 @@ pub fn walk(program: &spock_ir::Program, options: &Options, walk: &walk::Walk) -
 /// left in `reach.found`; the report says why the search stopped short, if it did.
 pub fn reach(program: &spock_ir::Program, options: &Options, reach: &walk::Reach<'_>) -> Report {
     search::reach(program, options, Backend::default(), reach)
+}
+
+/// Replays a case ([`walk::Replay`]): the initial states are checked as `check` checks them,
+/// then the case's inputs are replayed from each until one agrees with what the case expects of
+/// every input. Where the model disagrees is left in `replay.found`.
+pub fn replay(program: &spock_ir::Program, options: &Options, replay: &walk::Replay<'_>) -> Report {
+    search::replay(program, options, Backend::default(), replay)
 }
 
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,

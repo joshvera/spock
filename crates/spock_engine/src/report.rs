@@ -44,6 +44,20 @@ pub struct Report {
     /// stopped before (RFD0006): the outcome is about the rest of the model, their other parts
     /// included.
     pub unchecked: Vec<String>,
+    /// What the explicit-state search did, when one ran.
+    #[serde(default)]
+    pub search: Option<SearchStats>,
+}
+
+/// Facts about an explicit-state search beyond its totals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchStats {
+    /// How the seen set stored the states (RFD0004).
+    pub seen: crate::seen::SeenMode,
+    /// Distinct states found at each depth or less: entry `i` counts the states of depth
+    /// `i + 1` or less, the initial states being of depth 1. Filled in as far as the search
+    /// got, also when the budget or a problem stopped it, so runs compare at equal depth.
+    pub distinct_by_depth: Vec<u64>,
 }
 
 /// What a `--cover` search found for one goal: an action, a guard, a row of conditions or a

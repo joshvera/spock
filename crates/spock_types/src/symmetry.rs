@@ -27,8 +27,8 @@ use spock_ir::{
 /// condition doesn't pin the value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Breaker {
-    /// The permuted type its values mention.
-    pub ty: TypeId,
+    /// The permuted types its values mention, at least one.
+    pub types: Vec<TypeId>,
     pub span: ir::Span,
 }
 
@@ -65,9 +65,10 @@ impl<'a> Mentions<'a> {
         Mentions { program, types }
     }
 
-    /// The first permuted type `ty` mentions, through sets, maps, sequences, tuples, struct
-    /// fields and variant payloads.
-    fn of(&self, ty: Ty) -> Option<TypeId> {
+    /// The permuted types `ty` mentions, through sets, maps, sequences, tuples, struct fields
+    /// and variant payloads.
+    fn of(&self, ty: Ty) -> Vec<TypeId> {
+        let mut found = Vec::new();
         let mut seen: HashSet<Ty> = HashSet::new();
         let mut defs: HashSet<TypeId> = HashSet::new();
         let mut todo = vec![ty];
@@ -85,7 +86,8 @@ impl<'a> Mentions<'a> {
                 ir::Type::Tuple(ts) => todo.extend(ts.iter().copied()),
                 ir::Type::Def(id) => {
                     if self.types.contains(id) {
-                        return Some(*id);
+                        found.push(*id);
+                        continue;
                     }
                     if !defs.insert(*id) {
                         continue;
@@ -104,15 +106,19 @@ impl<'a> Mentions<'a> {
                 }
             }
         }
-        None
+        found
     }
 }
 
 fn scan_one(mentions: &Mentions, locals: &[ir::Local], e: &Expr, found: &mut Vec<Breaker>) {
     let ExprKind::Choose { local, body, .. } = &e.kind else { return };
-    let Some(ty) = locals.get(local.index()).and_then(|l| mentions.of(l.ty)) else { return };
-    if !pins(*local, body) {
-        found.push(Breaker { ty, span: e.span });
+    let Some(l) = locals.get(local.index()) else { return };
+    if pins(*local, body) {
+        return;
+    }
+    let types = mentions.of(l.ty);
+    if !types.is_empty() {
+        found.push(Breaker { types, span: e.span });
     }
 }
 
@@ -259,4 +265,42 @@ fn temporal_roots<'a>(formula: &'a Temporal, fns: &mut Vec<FnId>, exprs: &mut Ve
             Temporal::Probability(_, f) => fns.push(*f),
         }
     }
+}
+
+/// An atom type the model could declare in `symmetry`: it has two atoms or more, isn't
+/// permuted already, and no `choose` the search runs may break a symmetry over it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub ty: TypeId,
+    pub atoms: usize,
+}
+
+/// The atom types a symmetry could permute, in declaration order. Nothing here checks the
+/// constants, as `spock check` does: a candidate whose constants name its atoms unevenly is
+/// still listed, and the check rejects it.
+pub fn candidates(program: &Program) -> Vec<Candidate> {
+    let model = &program.model;
+    if model.view.is_some() {
+        return Vec::new();
+    }
+    let atom_types: Vec<(TypeId, usize)> = program
+        .types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, def)| match &def.kind {
+            ir::TypeDefKind::Atoms(atoms) if atoms.len() >= 2 => {
+                Some((TypeId(i as u32), atoms.len()))
+            }
+            _ => None,
+        })
+        .filter(|(id, _)| !model.symmetry.contains(id))
+        .collect();
+    let types: Vec<TypeId> = atom_types.iter().map(|(id, _)| *id).collect();
+    let broken: HashSet<TypeId> =
+        breakers(program, &types).into_iter().flat_map(|b| b.types).collect();
+    atom_types
+        .into_iter()
+        .filter(|(id, _)| !broken.contains(id))
+        .map(|(ty, atoms)| Candidate { ty, atoms })
+        .collect()
 }

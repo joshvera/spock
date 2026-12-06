@@ -1,0 +1,137 @@
+# Weekly perf check: this branch's spock against a pinned reference build, on fixed models,
+# medians of 3 with the builds taking turns run by run on one runner. Fails when any model
+# gives a different answer, or is slower by more than 15% and 0.25 s, or peaks higher by
+# more than 10% and 16 MB (bench/perf/perf.py --check). The table of every model's delta,
+# with the geomean and the worst case, goes to the run's summary; the runs to an artifact.
+#
+# - perf: the fasttlc comparison's 14 models (bench/perf/models.txt) at 1 and 4 workers,
+#   against PERF_REFERENCE, with this build also run with packed seen sets off
+#   (SPOCK_PACK=0, answers checked but not gated) so packing's own cost stays visible.
+# - cover: `--cover actions` and `guards` on the conformance testbed (bench/perf/cover.txt),
+#   against COVER_REFERENCE, the commit before 804f40d ("find each action's first step
+#   during the search"), and 804f40d itself.
+#
+# Move a reference forward when a slowdown is accepted, in the commit that accepts it.
+# Schedules fire only from the default branch, so main's scheduled.yml dispatches this
+# weekly on test-generation; on a pull request it runs when the harness or this file changes.
+name: Perf
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [test-generation]
+    paths:
+      - bench/perf/**
+      - .github/workflows/perf.yml
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash   # -o pipefail: a failing check piped into tee fails the step
+
+env:
+  CARGO_TERM_COLOR: never
+  # A trunk commit with packed seen sets and set folds, so the gate measures regressions
+  # from here on, not packing's accepted cost (bench/perf/results/2026-12-06.md).
+  PERF_REFERENCE: 57f8864a97ce1e9918b8f8bc5d35ececd4b6bf48
+  COVER_REFERENCE: 7572a2d9ef1ce582ea612ed56ab44caab9806f19
+  COVER_AFTER: 804f40d693b44eaf5f0406ee91fa2504a0c3b997
+  TESTBED_SHA: 0e502bf7cf64b90f6812fb2d34ac2ec003a5cdd7
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        build: [head, reference, cover-reference, cover-after]
+    steps:
+      - name: Pick the commit
+        id: ref
+        run: |
+          case "${{ matrix.build }}" in
+            head) echo "sha=${{ github.sha }}" ;;
+            reference) echo "sha=$PERF_REFERENCE" ;;
+            cover-reference) echo "sha=$COVER_REFERENCE" ;;
+            cover-after) echo "sha=$COVER_AFTER" ;;
+          esac >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: perf-${{ matrix.build }}
+      - run: cargo build --release --locked -p spock-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spock-${{ matrix.build }}
+          path: target/release/spock
+          retention-days: 7
+
+  perf:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: spock-*
+          path: bin
+      - run: chmod +x bin/*/spock
+      - name: Time the models
+        run: |
+          set -o pipefail
+          python3 bench/perf/perf.py --models bench/perf/models.txt --workers 1,4 --repeats 3 \
+            --engine reference=bin/spock-reference/spock \
+            --engine head=bin/spock-head/spock \
+            --engine head-unpacked=bin/spock-head/spock,SPOCK_PACK=0 \
+            --out perf.json --table --check --gate head | tee perf.md
+      - if: always() && hashFiles('perf.md') != ''
+        run: |
+          { echo "## perf vs $PERF_REFERENCE"; cat perf.md; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always() && hashFiles('perf.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-runs
+          path: perf.json
+
+  cover:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: spock
+      - uses: actions/checkout@v4
+        with:
+          repository: joshvera/conformance-testbed
+          ref: ${{ env.TESTBED_SHA }}
+          path: testbed
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: spock-*
+          path: bin
+      - run: chmod +x bin/*/spock
+      - name: Time --cover
+        run: |
+          set -o pipefail
+          python3 spock/bench/perf/perf.py --models spock/bench/perf/cover.txt \
+            --root testbed --workers 1,4 --repeats 3 \
+            --engine before-804f40d=bin/spock-cover-reference/spock \
+            --engine 804f40d=bin/spock-cover-after/spock \
+            --engine head=bin/spock-head/spock \
+            --answer-keys outcome,distinct,generated,depth \
+            --out cover.json --table --check | tee cover.md
+      - if: always() && hashFiles('cover.md') != ''
+        run: |
+          { echo "## --cover vs $COVER_REFERENCE"; cat cover.md; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always() && hashFiles('cover.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: cover-runs
+          path: cover.json

@@ -538,7 +538,8 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 `--log`: `version`, `mode` (`trace` or `logs`), `search` (`breadth_first` or
 `depth_first`), `spec`, `model`, then `trace` (its path) in `trace` mode, or `logs` (each
 `{name, path}`) and `edges` (each `{from, to}` as `{log, event}`, and `why`: `{kind: clock}`,
-`{kind: join, id}` or `{kind: given}`) in `logs` mode; `outcome` with its `kind` as above,
+`{kind: join, id}` or `{kind: given}`), `sends` (`once` or `at_least_once`) and
+`unmatched_receives` (each `{log, line, id}`) in `logs` mode; `outcome` with its `kind` as above,
 `line`, and in `logs` mode `log`; `states`, `matched`, `most`, `generated`, `seconds`;
 `behavior`, each state with its `line` (and `log`); `coverage` for one trace searched
 breadth first; and in `logs` mode, on a divergence, `frontier`: each furthest cut's
@@ -700,10 +701,16 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   line may have besides its event:
   - `"clock": {"a": 3, "b": 1}`, a vector clock: the line follows every line of `b` whose own
     entry is at most 1. A log whose lines carry no entry of their own counts its steps from 1.
-    A clock that counts events the log doesn't write down still works, since a line follows
-    the last line the entry covers.
+    A log gives its own entry on every step or on none: one that mixes them is an error, as
+    no count for the lines without one agrees with the lines that have one. A log's own clock
+    that goes back is an error. A clock that counts events the log doesn't write down still
+    works, since a line follows the last line the entry covers.
   - `"sends": "d-17"` and `"receives": "d-17"`: each receive follows the id's send. An id is
-    sent once. A receive no log sends is a warning, and orders nothing.
+    sent once, unless `--at-least-once` says the run retries: then one log may send an id
+    again, and each receive follows the first send. Sends of one id from two logs are an
+    error either way, since a receive follows one of them and an edge can't say which. A
+    receive no log sends is a warning, orders nothing, and is listed in the JSON report's
+    `unmatched_receives`.
 
   Nothing else orders them. Timestamps don't, as RFD0014 says of telemetry: different
   machines' clocks disagree. The front end makes the edges, `spock_ir::Logs { logs, edges }`,
@@ -735,9 +742,13 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   are mostly ordered, far fewer: deciding a match is NP-complete in general, and tractable for
   a fixed number of logs (Gibbons and Korach; Lee Zheng Han and Umang Mathur, "Fixed Parameter Tractable
   Linearizability Monitoring", DOI 10.1145/3808315, arXiv 2509.05586: O(c^k·poly(n)), with at
-  most 1 + n·2^(k−1) cuts for k logs). A partial-order reduction,
-  taking only a log's next event when it is independent of every other log's, is the next
-  step once actions' footprints say which commute.
+  most 1 + n·2^(k−1) cuts for k logs). A partial-order reduction, taking only a log's next
+  event when it is independent of every other log's, is not planned: measured on matching
+  and on rejecting logs (redteam/perf/multilog/README.md), an ideal one saves under 3x on
+  the one case that takes over a second (Paxos, 5 acceptors, ballots to 6: 14 s rejecting),
+  whose cost is the width of a cut, not the interleavings: the same log with each
+  acceptor's line showing the ballot it moved to takes 0.04 s. On a rejecting log depth
+  first visits every pair breadth first does, so it is no faster there.
 - **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
   what a session's frontier is; coverage gates (`--require-*`, `--max-stutters`) apply to one
   trace searched breadth first, and `--log` or `--depth-first` refuse them.
