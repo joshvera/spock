@@ -1,0 +1,4 @@
+{"state": {"x": 0, "y": 0}}
+{"action": "State::incr"}
+{"action": "State::incr"}
+{"action": "State::incr"}

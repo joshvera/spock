@@ -329,6 +329,16 @@ pub(crate) enum Inst {
     StackReset {
         src: Reg,
     },
+    /// Begins a region that ends at the next `EndTry` of the same nesting: an error in it
+    /// that is undefined (`ErrorKind::Undefined`) goes on at `handler`, with the calls and
+    /// subroutines begun in the region ended, instead of ending the run. `Builtin::Defined`.
+    Try {
+        handler: Label,
+        /// The region's place in `Code::tries`.
+        site: u32,
+    },
+    /// Ends the last `Try`'s region.
+    EndTry,
 }
 
 impl Inst {
@@ -383,6 +393,8 @@ impl Inst {
             | Inst::BuildPush { .. }
             | Inst::RetFn { .. }
             | Inst::StackReset { .. }
+            | Inst::Try { .. }
+            | Inst::EndTry
             | Inst::Cached { .. } => None,
             Inst::Cache { .. } => unreachable!("Inst::writes takes Cache's two registers"),
         }
@@ -394,9 +406,18 @@ impl Inst {
             Inst::IterNext { done, .. } => Some(done),
             Inst::Cached { to, .. } => Some(to),
             Inst::Split { skip, .. } => Some(skip),
+            Inst::Try { handler, .. } => Some(handler),
             _ => None,
         }
     }
+}
+
+/// A `Try` region of the code.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrySite {
+    /// The action whose body holds the `Builtin::Defined` the region is for, or is in: a
+    /// `--cover` goal action. None outside any action.
+    pub owner: Option<spock_ir::ActionId>,
 }
 
 /// A compiled check, or walk: where it starts, and the register its value is left in.
@@ -453,7 +474,12 @@ pub(crate) struct Code {
     pub labels: Vec<u32>,
     pub masks: Vec<Vec<u32>>,
     pub sites: Vec<Site>,
-    pub messages: Vec<String>,
+    pub messages: Vec<(String, crate::rt::ErrorKind)>,
+    /// Each `Try` region: whose goal it is.
+    pub tries: Vec<TrySite>,
+    /// For each `Try` region, whether a run has caught an undefined error in it. Runs on
+    /// every worker set it; it only goes from false to true.
+    pub caught: Vec<std::sync::atomic::AtomicBool>,
     pub args: Vec<Reg>,
     pub functions: Vec<FnCode>,
     /// Where each field of the state lives.

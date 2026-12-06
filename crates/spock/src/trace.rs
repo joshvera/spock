@@ -8,10 +8,44 @@ use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
 
 use crate::{SPEC_ERROR, in_color, load, location};
 
-/// The exit code for a trace that no behavior of the model matches.
-const DIVERGES: u8 = 14;
-/// The exit code for a trace that conforms to the model but fails a coverage gate.
-const COVERAGE: u8 = 16;
+/// What `spock trace` exits with: one meaning a code, the table in RFD0008 (the report).
+/// 12 and 13 mean what they mean for `spock check`; 150 is any command's error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// A behavior of the model matches the trace, and every gate passed.
+    Matches = 0,
+    /// A state a behavior matching the trace up to a line can reach violates an invariant.
+    Invariant = 12,
+    /// Such a step violates a step property.
+    StepProperty = 13,
+    /// No behavior of the model matches the trace.
+    Diverges = 14,
+    /// The trace matches, but a gate the caller asked for failed.
+    GateFailed = 16,
+    // 17 (mapping_error) and 18 (inconclusive) are reserved for the outcomes that come next.
+    /// The spec, the trace or a flag has an error, or the check stopped.
+    Error = 150,
+}
+
+impl Exit {
+    /// What the engine's outcome exits with, given whether a gate failed.
+    pub(crate) fn of(outcome: &Outcome, gate_failed: bool) -> Exit {
+        match outcome {
+            Outcome::Matches { .. } if gate_failed => Exit::GateFailed,
+            Outcome::Matches { .. } => Exit::Matches,
+            Outcome::InvariantViolated { .. } => Exit::Invariant,
+            Outcome::PropertyViolated { .. } => Exit::StepProperty,
+            Outcome::Diverges { .. } => Exit::Diverges,
+            Outcome::Error { .. } => Exit::Error,
+        }
+    }
+}
+
+impl From<Exit> for ExitCode {
+    fn from(exit: Exit) -> ExitCode {
+        ExitCode::from(exit as u8)
+    }
+}
 
 #[derive(clap::Args)]
 pub struct TraceArgs {
@@ -27,7 +61,8 @@ pub struct TraceArgs {
     #[arg(long, value_name = "NAME=PATH")]
     log: Vec<String>,
     /// Search depth first, keeping every (state, position) seen: finds a matching behavior
-    /// quickly when lines say little, but checks invariants only on the states it visits.
+    /// quickly when lines say little and the model checks no invariant or step property;
+    /// otherwise it visits every state, as breadth first does, for the same verdict.
     #[arg(long)]
     depth_first: bool,
     /// The model to check the trace against, which a file with one model needn't name.
@@ -59,6 +94,22 @@ pub struct TraceArgs {
 
 pub fn run(args: TraceArgs) -> ExitCode {
     if args.trace.is_none() || args.depth_first {
+        // The coverage gates are checked on one trace searched breadth first. Refuse them
+        // here rather than pass a run whose gate nobody checked.
+        if let Some(gate) = gates(&args).first() {
+            let mode = if args.trace.is_none() { "--log" } else { "--depth-first" };
+            let message = format!(
+                "{gate} is checked on one trace searched breadth first; {mode} can't check it"
+            );
+            if args.json {
+                let (spec, model) = (args.spec.as_str(), args.model.as_deref());
+                let trace = args.trace.as_deref();
+                let text = json::trace_error(spec, model, trace, args.depth_first, &message, None);
+                println!("{text}");
+            }
+            eprintln!("error: {message}");
+            return ExitCode::from(SPEC_ERROR);
+        }
         return run_logs(&args);
     }
     let spec = args.spec.as_str();
@@ -68,7 +119,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
     let path = if from_stdin { "<stdin>" } else { trace_arg };
     let cannot = |message: &str, location: Option<json::Location>, text: &str| {
         if args.json {
-            println!("{}", json::trace_error(spec, model, path, message, location));
+            println!("{}", json::trace_error(spec, model, Some(path), false, message, location));
         }
         eprint!("{text}");
         ExitCode::from(SPEC_ERROR)
@@ -125,7 +176,8 @@ pub fn run(args: TraceArgs) -> ExitCode {
             "{}",
             json::trace_report(
                 spec,
-                path,
+                &json::Checked::Trace { path },
+                false,
                 &program,
                 &lines,
                 spock_report::mapped_by(&program, &trace),
@@ -144,14 +196,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
             }
         }
     }
-    ExitCode::from(match report.outcome {
-        Outcome::Matches { .. } if !coverage_errors.is_empty() => COVERAGE,
-        Outcome::Matches { .. } => 0,
-        Outcome::InvariantViolated { .. } => 12,
-        Outcome::PropertyViolated { .. } => 13,
-        Outcome::Diverges { .. } => DIVERGES,
-        Outcome::Error { .. } => SPEC_ERROR,
-    })
+    Exit::of(&report.outcome, !coverage_errors.is_empty()).into()
 }
 
 fn field_is_observed(cov: &TraceCoverage, wanted: &str) -> bool {
@@ -229,6 +274,20 @@ fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
     errors
 }
 
+/// The coverage gates `args` asks for, by flag.
+fn gates(args: &TraceArgs) -> Vec<&'static str> {
+    [
+        (args.require_all_actions, "--require-all-actions"),
+        (!args.require_actions.is_empty(), "--require-actions"),
+        (args.require_all_fields, "--require-all-fields"),
+        (!args.require_fields.is_empty(), "--require-fields"),
+        (args.max_stutters.is_some(), "--max-stutters"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .collect()
+}
+
 /// `spock trace --log a=a.jsonl --log b=b.jsonl`: several logs of one run, or one trace
 /// searched depth first.
 fn run_logs(args: &TraceArgs) -> ExitCode {
@@ -238,7 +297,9 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     let model = args.model.as_deref();
     let cannot = |message: &str, text: &str| {
         if args.json {
-            println!("{}", serde_json::json!({ "spec": spec, "error": message }));
+            let trace = args.trace.as_deref();
+            let json = json::trace_error(spec, model, trace, args.depth_first, message, None);
+            println!("{json}");
         }
         eprint!("{text}");
         ExitCode::from(SPEC_ERROR)
@@ -269,7 +330,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     for (_, path) in &named {
         match std::fs::read_to_string(path) {
             Ok(text) => texts.push(text),
-            Err(err) => return cannot(&err.to_string(), &format!("{path}: {err}\n")),
+            Err(err) => return cannot(&format!("{path}: {err}"), &format!("{path}: {err}\n")),
         }
     }
     let files: Vec<spock_types::LogFile> = named
@@ -298,27 +359,56 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     let search = if args.depth_first { Search::Depth } else { Search::Breadth };
     let report = spock_engine::validate_logs(&program, &logs, &options, search);
     if args.json {
-        let names: Vec<&str> = named.iter().map(|(n, _)| n.as_str()).collect();
         let lines: Vec<u32> = report
             .places
             .iter()
             .map(|p| logs.logs[p.log as usize].trace.events[p.event as usize].line)
             .collect();
-        let edges: Vec<_> = logs
-            .edges
-            .iter()
-            .map(|e| serde_json::json!({ "from": e.from, "to": e.to, "why": e.why }))
-            .collect();
-        println!(
-            "{}",
-            serde_json::json!({
-                "spec": spec,
-                "logs": names,
-                "edges": edges,
-                "lines": lines,
-                "report": report,
-            })
+        let of: Vec<u32> = report.places.iter().map(|p| p.log).collect();
+        let edges = serde_json::Value::Array(
+            logs.edges
+                .iter()
+                .map(|e| {
+                    let place = |p: spock_ir::Place| {
+                        let name = named[p.log as usize].0.as_str();
+                        serde_json::json!({ "log": name, "event": p.event })
+                    };
+                    let why = match &e.why {
+                        spock_ir::Order::Clock => serde_json::json!({ "kind": "clock" }),
+                        spock_ir::Order::Join(id) => {
+                            serde_json::json!({ "kind": "join", "id": id })
+                        }
+                        spock_ir::Order::Given => serde_json::json!({ "kind": "given" }),
+                    };
+                    serde_json::json!({ "from": place(e.from), "to": place(e.to), "why": why })
+                })
+                .collect(),
         );
+        let named: Vec<(&str, &str)> =
+            named.iter().map(|(n, p)| (n.as_str(), p.as_str())).collect();
+        let checked = match &args.trace {
+            Some(path) => json::Checked::Trace { path },
+            None => json::Checked::Logs {
+                logs: &named,
+                of: &of,
+                edges: &edges,
+                frontier: &report.frontier,
+            },
+        };
+        let mapped = logs.logs.iter().find_map(|l| spock_report::mapped_by(&program, &l.trace));
+        let text = json::trace_report(
+            spec,
+            &checked,
+            args.depth_first,
+            &program,
+            &lines,
+            mapped,
+            &report.report,
+            None,
+            None,
+            &[],
+        );
+        println!("{text}");
     } else {
         let color = in_color(&std::io::stdout());
         let sources =
@@ -332,13 +422,16 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
                 file: TraceFile { path, text, trace: &log.trace },
             })
             .collect();
+        println!("search: {}", search_name(search).replace('_', " "));
         print!("{}", spock_report::logs(&sources, &report_logs, &report));
     }
-    ExitCode::from(match report.report.outcome {
-        Outcome::Matches { .. } => 0,
-        Outcome::InvariantViolated { .. } => 12,
-        Outcome::PropertyViolated { .. } => 13,
-        Outcome::Diverges { .. } => DIVERGES,
-        Outcome::Error { .. } => SPEC_ERROR,
-    })
+    Exit::of(&report.report.outcome, false).into()
+}
+
+/// The search mode, as JSON names it.
+fn search_name(search: spock_engine::trace::Search) -> &'static str {
+    match search {
+        spock_engine::trace::Search::Breadth => "breadth_first",
+        spock_engine::trace::Search::Depth => "depth_first",
+    }
 }

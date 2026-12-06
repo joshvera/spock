@@ -1,0 +1,29 @@
+// The spec of `spock trace --json`'s golden reports (tests/trace_golden.rs): one per outcome
+// kind and mode. `incr` and `jump` are logged, `drift` is hidden.
+struct State { x: Int, y: Int }
+
+impl State {
+    action init() -> State { State { x: 0, y: 0 } }
+
+    action incr(self) -> State { require self.x < 4; Self { ..self, x: self.x + 1 } }
+    action jump(self) -> State { require self.y < 4; Self { ..self, y: self.y + 2 } }
+    action drift(self) -> State { require self.y == 1; Self { ..self, y: 0 } }
+
+    action next(self) -> State { any { self.incr(), self.jump(), self.drift() } }
+
+    fn small(self) -> Bool { self.x < 3 }
+    fn steady(self, next: State) -> Bool { next.y <= self.y + 1 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    hidden = [State::drift];
+    deadlock = false;
+}
+
+model checked {
+    ..m;
+    invariants = [State::small];
+    step_properties = [State::steady];
+}

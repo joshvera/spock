@@ -4350,6 +4350,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     ) -> Result<String, EncodeError> {
         match b {
             Builtin::BitVec(_) => Err(bitvec_error(args.first().map(|arg| arg.span))),
+            // Only `--cover`'s goals use it, which the engine searches for.
+            Builtin::Defined => {
+                Err(EncodeError::new("the SMT encoding doesn't take --cover's goals", Some(span)))
+            }
             Builtin::Len => {
                 let target = &args[0];
                 match &self.enc.p.tys[target.ty.index()] {

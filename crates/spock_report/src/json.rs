@@ -219,6 +219,10 @@ enum Kind<'a> {
     Error {
         message: &'a str,
         location: Option<Location>,
+        /// Why: `undefined` (a value the spec asked for doesn't exist), `limit` (more than
+        /// spock builds or searches) or `internal`. None for an error before any check ran.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<&'static str>,
     },
 }
 
@@ -236,7 +240,9 @@ pub fn report(
         Outcome::PropertyViolated { name, .. } => Kind::StepProperty { name },
         Outcome::TemporalViolated { name, .. } => Kind::Property { name },
         Outcome::Deadlock { .. } => Kind::Deadlock,
-        Outcome::Error { message, .. } => Kind::Error { message, location },
+        Outcome::Error { message, kind, .. } => {
+            Kind::Error { message, location, cause: Some(kind.name()) }
+        }
     };
     let (back_to, back_step) = match &report.outcome {
         Outcome::TemporalViolated { trace, ending, .. } => {
@@ -382,6 +388,9 @@ pub fn requires_report(
                         goal.depth,
                     ),
                 );
+                if goal.undefined {
+                    value["undefined"] = true.into();
+                }
                 value
             })
             .collect();
@@ -437,18 +446,19 @@ pub fn writes_report(
                         "args": serde_json::to_value(&args).expect("arguments are JSON"),
                     });
                 }
+                set_status(
+                    &mut value,
+                    spock_engine::Status::of(
+                        goal.witness.is_some(),
+                        goal.complete,
+                        goal.constrained,
+                        goal.depth,
+                    ),
+                );
+                // Without a witness: the mutant was undefined in some state it was evaluated
+                // in, so it may write something else there but for a value it fails on.
                 if goal.undefined {
-                    value["status"] = "undefined".into();
-                } else {
-                    set_status(
-                        &mut value,
-                        spock_engine::Status::of(
-                            goal.witness.is_some(),
-                            goal.complete,
-                            goal.constrained,
-                            goal.depth,
-                        ),
-                    );
+                    value["undefined"] = true.into();
                 }
                 value
             })
@@ -581,7 +591,7 @@ pub fn spec_error(
         version: 1,
         spec,
         model,
-        outcome: Kind::Error { message, location },
+        outcome: Kind::Error { message, location, cause: None },
         distinct: 0,
         generated: 0,
         depth: 0,
@@ -987,19 +997,36 @@ fn each<'a>(program: &'a Program, values: &'a [Value]) -> impl Iterator<Item = J
     values.iter().map(move |value| JsonValue { program, value })
 }
 
-/// The report of `spock trace`: whether a behavior of the model matches the trace.
+/// The version of `spock trace --json`'s report. 2: one schema for one trace, `--log` and
+/// `--depth-first`, with `mode` and `search`; a failed gate is `gate_failed`.
+pub const TRACE_VERSION: u32 = 2;
+
+/// The report of `spock trace`: whether a behavior of the model matches the trace, or the
+/// logs. One schema for every mode (RFD0008, the report).
 #[derive(Serialize)]
 struct TraceJson<'a> {
     version: u32,
+    /// `trace` for one trace, `logs` for `--log`s.
+    mode: &'static str,
+    /// `breadth_first` or `depth_first`.
+    search: &'static str,
     spec: &'a str,
     model: Option<&'a str>,
-    trace: &'a str,
+    /// The trace's path, in `trace` mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<&'a str>,
+    /// Each log's name and path, in `logs` mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logs: Option<Vec<NamedPath<'a>>>,
+    /// The edges between the logs' lines, in `logs` mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edges: Option<&'a serde_json::Value>,
     /// The log action the trace's lines go through, when they are written in the system's
     /// own terms: the match is of what it makes of them (RFD0008 slice 2, #53).
     #[serde(skip_serializing_if = "Option::is_none")]
     log: Option<&'a str>,
     outcome: TraceKind<'a>,
-    /// The trace's states.
+    /// The trace's states: the lines of every log, in `logs` mode.
     states: usize,
     /// How many of them, from the first, a behavior matches.
     matched: usize,
@@ -1011,26 +1038,63 @@ struct TraceJson<'a> {
     behavior: Vec<MatchedStep<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<&'a TraceCoverage>,
+    /// In `logs` mode, when no order matches: the furthest cuts, each log's position there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frontier: Option<Vec<CutJson<'a>>>,
+}
+
+#[derive(Serialize)]
+struct NamedPath<'a> {
+    name: &'a str,
+    path: &'a str,
+}
+
+/// A cut where every order of the logs stops: each log's events matched, the states there,
+/// and the logs whose next event no state takes (`blocked`) or must wait (`waiting`).
+#[derive(Serialize)]
+struct CutJson<'a> {
+    matched: Vec<NamedCount<'a>>,
+    states: usize,
+    blocked: Vec<&'a str>,
+    waiting: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct NamedCount<'a> {
+    log: &'a str,
+    events: u32,
+}
+
+/// Where an outcome is: the line, and in `logs` mode the log it is of.
+#[derive(Serialize)]
+struct At<'a> {
+    line: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum TraceKind<'a> {
     Matches,
-    Coverage {
+    /// The trace matches, but a gate the caller asked for failed: each one's error.
+    GateFailed {
         errors: &'a [String],
     },
     Invariant {
         name: &'a str,
-        line: u32,
+        #[serde(flatten)]
+        at: At<'a>,
     },
     StepProperty {
         name: &'a str,
-        line: u32,
+        #[serde(flatten)]
+        at: At<'a>,
     },
     /// No behavior matches the trace's state at `line`.
     Diverges {
-        line: u32,
+        #[serde(flatten)]
+        at: At<'a>,
         misses: Vec<MissJson<'a>>,
     },
     Error {
@@ -1038,15 +1102,34 @@ enum TraceKind<'a> {
         location: Option<Location>,
         /// The line of the trace the check had got to.
         line: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        log: Option<&'a str>,
     },
 }
 
-/// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's states,
-/// and `log` the log action they go through, if any (`spock_report::mapped_by`).
+/// What was checked: one trace, or several logs.
+pub enum Checked<'a> {
+    Trace {
+        path: &'a str,
+    },
+    Logs {
+        /// Each log's name and path.
+        logs: &'a [(&'a str, &'a str)],
+        /// The log of each event, in the order the check read them.
+        of: &'a [u32],
+        edges: &'a serde_json::Value,
+        frontier: &'a [spock_engine::trace::Cut],
+    },
+}
+
+/// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's
+/// states (of every log's, in the order the check read them), and `log` the log action they
+/// go through, if any (`spock_report::mapped_by`).
 #[allow(clippy::too_many_arguments)]
 pub fn trace_report(
     spec: &str,
-    path: &str,
+    checked: &Checked,
+    depth_first: bool,
     program: &Program,
     lines: &[u32],
     log: Option<spock_ir::ActionId>,
@@ -1055,31 +1138,63 @@ pub fn trace_report(
     coverage: Option<&TraceCoverage>,
     coverage_errors: &[String],
 ) -> String {
-    let line = |event: usize| lines[event];
+    let name_of = |event: usize| match checked {
+        Checked::Trace { .. } => None,
+        Checked::Logs { logs, of, .. } => Some(logs[of[event] as usize].0),
+    };
+    let at = |event: usize| At { line: lines[event], log: name_of(event) };
     let (outcome, behavior) = match &report.outcome {
         trace::Outcome::Matches { behavior } if !coverage_errors.is_empty() => {
-            (TraceKind::Coverage { errors: coverage_errors }, behavior)
+            (TraceKind::GateFailed { errors: coverage_errors }, behavior)
         }
         trace::Outcome::Matches { behavior } => (TraceKind::Matches, behavior),
-        trace::Outcome::InvariantViolated { name, at, behavior } => {
-            (TraceKind::Invariant { name, line: line(*at) }, behavior)
+        trace::Outcome::InvariantViolated { name, at: i, behavior } => {
+            (TraceKind::Invariant { name, at: at(*i) }, behavior)
         }
-        trace::Outcome::PropertyViolated { name, at, behavior } => {
-            (TraceKind::StepProperty { name, line: line(*at) }, behavior)
+        trace::Outcome::PropertyViolated { name, at: i, behavior } => {
+            (TraceKind::StepProperty { name, at: at(*i) }, behavior)
         }
-        trace::Outcome::Diverges { at, behavior, misses } => {
+        trace::Outcome::Diverges { at: i, behavior, misses } => {
             let misses = misses.iter().map(|miss| MissJson { program, miss }).collect();
-            (TraceKind::Diverges { line: line(*at), misses }, behavior)
+            (TraceKind::Diverges { at: at(*i), misses }, behavior)
         }
-        trace::Outcome::Error { message, at, behavior, .. } => {
-            (TraceKind::Error { message, location, line: at.map(line) }, behavior)
+        trace::Outcome::Error { message, at: i, behavior, .. } => {
+            let (line, log) = (i.map(|i| lines[i]), i.and_then(name_of));
+            (TraceKind::Error { message, location, line, log }, behavior)
+        }
+    };
+    let (trace, logs, edges, frontier) = match checked {
+        Checked::Trace { path } => (Some(*path), None, None, None),
+        Checked::Logs { logs, edges, frontier, .. } => {
+            let named = logs.iter().map(|&(name, path)| NamedPath { name, path }).collect();
+            let names = |ls: &[u32]| ls.iter().map(|&l| logs[l as usize].0).collect();
+            let frontier = frontier
+                .iter()
+                .map(|cut| CutJson {
+                    matched: (cut.matched.iter().enumerate())
+                        .map(|(l, &events)| NamedCount { log: logs[l].0, events })
+                        .collect(),
+                    states: cut.states,
+                    blocked: names(&cut.blocked),
+                    waiting: names(&cut.waiting),
+                })
+                .collect::<Vec<_>>();
+            let frontier = (!frontier.is_empty()).then_some(frontier);
+            (None, Some(named), Some(*edges), frontier)
         }
     };
     let json = TraceJson {
-        version: 1,
+        version: TRACE_VERSION,
+        mode: match checked {
+            Checked::Trace { .. } => "trace",
+            Checked::Logs { .. } => "logs",
+        },
+        search: if depth_first { "depth_first" } else { "breadth_first" },
         spec,
         model: Some(&program.model.name),
-        trace: path,
+        trace,
+        logs,
+        edges,
         log: log.map(|id| program.actions[id.index()].name.as_str()),
         outcome,
         states: lines.len(),
@@ -1091,29 +1206,41 @@ pub fn trace_report(
             .iter()
             .map(|matched| {
                 let event = matched.event.or(matched.part.map(|part| part.event));
-                MatchedStep { program, line: event.map(line), matched }
+                MatchedStep {
+                    program,
+                    line: event.map(|e| lines[e]),
+                    log: event.and_then(name_of),
+                    matched,
+                }
             })
             .collect(),
         coverage,
+        frontier,
     };
     to_string(&json)
 }
 
-/// What `spock trace` reports when it can't check: the spec or the trace has an error.
+/// What `spock trace` reports when it can't check: the spec, the trace or a flag has an error.
+/// `trace` is the trace's path in `trace` mode, none in `logs` mode.
 pub fn trace_error(
     spec: &str,
     model: Option<&str>,
-    path: &str,
+    trace: Option<&str>,
+    depth_first: bool,
     message: &str,
     location: Option<Location>,
 ) -> String {
     let json = TraceJson {
-        version: 1,
+        version: TRACE_VERSION,
+        mode: if trace.is_some() { "trace" } else { "logs" },
+        search: if depth_first { "depth_first" } else { "breadth_first" },
         spec,
         model,
-        trace: path,
+        trace,
+        logs: None,
+        edges: None,
         log: None,
-        outcome: TraceKind::Error { message, location, line: None },
+        outcome: TraceKind::Error { message, location, line: None, log: None },
         states: 0,
         matched: 0,
         most: 0,
@@ -1121,6 +1248,7 @@ pub fn trace_error(
         seconds: 0.0,
         behavior: Vec::new(),
         coverage: None,
+        frontier: None,
     };
     to_string(&json)
 }
@@ -1130,6 +1258,8 @@ pub fn trace_error(
 struct MatchedStep<'a> {
     program: &'a Program,
     line: Option<u32>,
+    /// The log of the line, in `logs` mode.
+    log: Option<&'a str>,
     matched: &'a Matched,
 }
 
@@ -1137,6 +1267,9 @@ impl Serialize for MatchedStep<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut map = s.serialize_map(None)?;
         map.serialize_entry("line", &self.line)?;
+        if let Some(log) = self.log {
+            map.serialize_entry("log", log)?;
+        }
         // A step of a line mapped to several (RFD0008 slice 2, phase B): which, `k` of `of`.
         if let Some(part) = self.matched.part {
             map.serialize_entry("part", &serde_json::json!({ "k": part.k, "of": part.of }))?;

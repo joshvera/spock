@@ -1,0 +1,26 @@
+// A counter under a state constraint: walks and reaches refuse it.
+
+struct State {
+    x: 0..9,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action next(self) -> State {
+        require self.x < 9;
+        Self { ..self, x: self.x + 1 }
+    }
+
+    fn small(self) -> Bool {
+        self.x < 5
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    constraints = [State::small];
+}

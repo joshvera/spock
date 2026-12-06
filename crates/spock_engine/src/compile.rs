@@ -20,7 +20,7 @@ use crate::{
     hoist::Hoist,
     layout::Layout,
     order::int_of,
-    rt::{Error, Heap, MAX_ELEMENTS},
+    rt::{Error, ErrorKind, Heap, MAX_ELEMENTS},
     types::TypeChecks,
     vm::Native,
     vm::Vm,
@@ -505,6 +505,13 @@ struct Compiler<'p, 'h, 's> {
     /// Whether a closed comprehension is being worked out now (`closed_value`), which
     /// compiles it as any other.
     folding: bool,
+    /// Whether the action body being compiled is an `enabled` that `Builtin::Defined` wraps
+    /// directly: each branch of an `any` and each iteration of a choice is its own `Try`
+    /// region, so a branch that is undefined only yields nothing.
+    lenient: bool,
+    /// The goal action of the `Builtin::Defined` being compiled, if any: the owner of the
+    /// `Try` regions in it.
+    owner: Option<ActionId>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -549,6 +556,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             log_naming: false,
             bound_calls: HashMap::new(),
             splits: false,
+            lenient: false,
+            owner: None,
         }
     }
 
@@ -606,8 +615,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         dst
     }
 
-    fn fail(&mut self, message: &str) {
-        self.code.messages.push(message.to_string());
+    fn fail(&mut self, message: &str, kind: ErrorKind) {
+        self.code.messages.push((message.to_string(), kind));
         let message = self.code.messages.len() as u32 - 1;
         self.emit(Inst::Fail { message });
     }
@@ -930,7 +939,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.each(domain, scope, |c, scope, elem| {
                     c.loops.push(it);
                     scope.set_at(*local, Bind::Reg(elem), c.loops.len() as u32);
-                    c.step(then, scope, y)?;
+                    c.region(|c| c.step(then, scope, y))?;
                     c.loops.pop();
                     Ok(())
                 })
@@ -949,7 +958,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             Step::Any(branches) => {
                 for b in branches {
-                    self.step(b, scope, y)?;
+                    self.region(|c| c.step(b, scope, y))?;
                 }
                 Ok(())
             }
@@ -964,7 +973,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.place(next);
                 }
                 let saved = std::mem::replace(&mut self.span, scrutinee.span);
-                self.fail("no arm of the match matched");
+                self.fail("no arm of the match matched", ErrorKind::Undefined);
                 self.span = saved;
                 self.place(end);
                 Ok(())
@@ -1139,7 +1148,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Yield::Flag { reg, mark, done } => {
                 // The successor must exist, so it is computed: an error in it is an error. It
                 // is built as a value, since `enabled` can run while a state is being built.
-                self.expr(e, scope)?;
+                // The current state exists already: an action that yields its `self`
+                // unchanged, as `--cover guards`' goal steps do, would otherwise store a copy
+                // of every state it's enabled in.
+                if self.state_of(e, scope) != Some(Src::Cur) {
+                    self.expr(e, scope)?;
+                }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
                 self.emit(Inst::StackReset { src: mark });
                 self.emit(Inst::Jump { to: done });
@@ -1475,7 +1489,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.emit(Inst::Jump { to: end });
                     self.place(next);
                 }
-                self.fail("no arm of the match matched");
+                self.fail("no arm of the match matched", ErrorKind::Undefined);
                 self.place(end);
                 dst
             }
@@ -1538,7 +1552,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     c.place(skip);
                     Ok(())
                 })?;
-                self.fail("choose found no element for which its condition holds");
+                self.fail(
+                    "choose found no element for which its condition holds",
+                    ErrorKind::Undefined,
+                );
                 self.place(found);
                 dst
             }
@@ -1837,9 +1854,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 return self.extreme_of(b == Builtin::Min, set.span, binders, filter, value, scope);
             }
         }
+        if b == Builtin::Defined {
+            return self.defined(&args[0], scope);
+        }
         let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
         let arg = |i: usize| regs[i];
         Ok(match b {
+            Builtin::Defined => unreachable!("compiled above"),
             Builtin::Len => self.op1(Op1::Len, arg(0)),
             Builtin::Keys => self.op1(Op1::Keys, arg(0)),
             Builtin::HasKey => self.op2(Op2::HasKey, arg(0), arg(1)),
@@ -1899,7 +1920,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let room = c.label();
                 let full = c.op2(Op2::Ge, n, words);
                 c.emit(Inst::Test { cond: full, when: false, to: room });
-                c.fail(TOO_MANY);
+                c.fail(TOO_MANY, ErrorKind::Limit);
                 c.place(room);
             }
             let more = c.op2(Op2::Add, n, one);
@@ -1913,7 +1934,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let fits = self.label();
             let over = self.op2(Op2::Gt, n, most);
             self.emit(Inst::Test { cond: over, when: false, to: fits });
-            self.fail(TOO_MANY);
+            self.fail(TOO_MANY, ErrorKind::Limit);
             self.place(fits);
         }
         self.span = outer;
@@ -1954,7 +1975,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         })?;
         let some = self.label();
         self.emit(Inst::Test { cond: found, when: true, to: some });
-        self.fail(if min { "min of an empty set" } else { "max of an empty set" });
+        self.fail(
+            if min { "min of an empty set" } else { "max of an empty set" },
+            ErrorKind::Undefined,
+        );
         self.place(some);
         self.span = outer;
         Ok(best)
@@ -2003,7 +2027,65 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// Whether `action(args)` has a successor: the action's code, stopping at its first yield.
+    /// `Builtin::Defined`: `e`, or false if evaluating it is undefined. `e` runs in a `Try`
+    /// region whose handler sets the result to false. An `enabled` it wraps directly is
+    /// lenient: a branch of the action that is undefined yields nothing, and the others are
+    /// still tried, so the answer doesn't depend on the order of the branches.
+    fn defined(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
+        let dst = self.reg();
+        let owner = self.owner.or_else(|| self.actions.last().map(|f| f.action));
+        let outer = std::mem::replace(&mut self.owner, owner);
+        let (handler, end) = (self.label(), self.label());
+        let site = self.try_site();
+        self.emit(Inst::Try { handler, site });
+        let v = match &e.kind {
+            ExprKind::Enabled(action, args) => self.enabled_as(*action, args, scope, true)?,
+            _ => self.expr(e, scope)?,
+        };
+        self.emit(Inst::EndTry);
+        self.emit(Inst::Move { dst, src: v });
+        self.emit(Inst::Jump { to: end });
+        self.place(handler);
+        self.emit(Inst::Const { dst, w: Word::FALSE });
+        self.place(end);
+        self.owner = outer;
+        Ok(dst)
+    }
+
+    /// A new `Try` region's site, owned by the goal being compiled.
+    fn try_site(&mut self) -> u32 {
+        self.code.tries.push(crate::code::TrySite { owner: self.owner });
+        self.code.caught.push(std::sync::atomic::AtomicBool::new(false));
+        self.code.tries.len() as u32 - 1
+    }
+
+    /// `then`, compiled in a `Try` region of its own when the action is lenient: an
+    /// undefined error in it ends only it, and the code after it goes on.
+    fn region(&mut self, then: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        if !self.lenient {
+            return then(self);
+        }
+        let handler = self.label();
+        let site = self.try_site();
+        self.emit(Inst::Try { handler, site });
+        then(self)?;
+        self.emit(Inst::EndTry);
+        self.place(handler);
+        Ok(())
+    }
+
     fn enabled(&mut self, action: ActionId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
+        self.enabled_as(action, args, scope, false)
+    }
+
+    /// `enabled(action(args))`, lenient or not ([`Compiler::defined`]).
+    fn enabled_as(
+        &mut self,
+        action: ActionId,
+        args: &[Expr],
+        scope: &mut Scope,
+        lenient: bool,
+    ) -> R<Reg> {
         let p = self.p;
         let a = &p.actions[action.index()];
         if self.actions.iter().any(|f| f.action == action) {
@@ -2020,7 +2102,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::StackMark { dst: mark });
         self.actions.push(Frame { action, args: Vec::new(), names: false });
         let body = self.body(action);
-        self.step(&body, &mut inner, Yield::Flag { reg, mark, done })?;
+        let outer = std::mem::replace(&mut self.lenient, lenient);
+        let stepped = self.step(&body, &mut inner, Yield::Flag { reg, mark, done });
+        self.lenient = outer;
+        stepped?;
         self.actions.pop();
         self.place(done);
         Ok(reg)

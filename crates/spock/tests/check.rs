@@ -817,17 +817,20 @@ fn cover_guards_tells_a_spent_budget_from_an_unreachable_goal() {
 }
 
 #[test]
-fn cover_requires_falls_back_to_short_circuit_goals_when_a_negated_require_is_undefined() {
+fn a_guard_whose_unique_cause_goal_is_undefined_takes_its_short_circuit_witness() {
     // `stop_smoking`'s `choose` finds a smoker only once its require holds, so negating the
-    // require makes the action undefined; the goals keep only the requires before each one.
+    // require makes the rest of the action undefined: its goal keeps only the requires before
+    // it. `start_smoking`'s require is defined either way and keeps its unique-cause goal.
     let (code, report) = json(&["check", "specs/cigarette_smokers.spock", "--cover", "guards"]);
     assert_eq!(code, 0, "{report}");
     let requires = report["coverage"]["guards"].as_array().expect("requires");
-    assert!(!requires.is_empty());
-    for r in requires {
-        assert_eq!(r["form"], "short_circuit");
-        assert!(r["probe"].is_object(), "{r}");
-    }
+    let form = |action: &str| {
+        let goal = requires.iter().find(|r| r["action"] == action).expect("a goal");
+        assert!(goal["probe"].is_object(), "{goal}");
+        goal["form"].clone()
+    };
+    assert_eq!(form("State::stop_smoking"), "short_circuit", "{report}");
+    assert_eq!(form("State::start_smoking"), "unique_cause", "{report}");
 }
 
 #[test]
@@ -1150,7 +1153,7 @@ fn a_budget_that_hides_a_short_circuit_fallback_pins_no_conflicting_case() {
     assert!(cases.join("stop.guard1.json").exists(), "{}", cut.stderr);
     let full = pin(&[]);
     assert_eq!(full.code, 0, "{}", full.stderr);
-    assert!(cases.join("stop.guard1.short.json").exists(), "{}", full.stderr);
+    assert!(cases.join("stop.guard2.short.json").exists(), "{}", full.stderr);
     let names: Vec<String> = std::fs::read_dir(&cases)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1220,21 +1223,34 @@ fn cover_values_and_all_are_not_families() {
     }
 }
 
-/// A guard goal undefined past its failing require (`head` of an empty queue) stops the
-/// combined search; it searches again with the short-circuit guards, the goals that
-/// `--cover guards` alone gives, not once per family.
+/// A guard goal whose action is undefined past its failing require (`head` of an empty queue)
+/// is still the unique-cause goal: only whether the action would have a successor is asked,
+/// and no goal stops the one search, whatever the families.
 #[test]
-fn a_cover_list_takes_each_familys_fallback_in_the_one_search() {
+fn a_cover_list_needs_no_fallback_search() {
     let (code, all) = json(&["check", "specs/fifo.spock", "--cover", "guards,conditions,writes"]);
     assert_eq!(code, 0, "{all}");
-    let searches = all["coverage"]["searches"].as_u64().unwrap();
-    assert!((3..=4).contains(&searches), "{searches}");
+    assert_eq!(all["coverage"]["searches"], json!(2), "{all}");
     for family in ["guards", "conditions", "writes"] {
         let (_, one) = json(&["check", "specs/fifo.spock", "--cover", family]);
         assert_eq!(all["coverage"][family], one["coverage"][family], "{family}");
     }
-    assert!(
-        all["coverage"]["guards"].as_array().unwrap().iter().any(|g| g["form"] == "short_circuit"),
-        "{all}"
-    );
+    let guards = all["coverage"]["guards"].as_array().unwrap();
+    assert!(guards.iter().all(|g| g["form"] == "unique_cause" && g["status"] == "reached"), "{all}");
+}
+
+#[test]
+fn an_error_says_whether_a_value_was_undefined_or_a_limit_was_hit() {
+    let path = "crates/spock/tests/fixtures/causes.spock";
+    for (model, cause) in [("undefined", "undefined"), ("limit", "limit")] {
+        let (code, report) = json(&["check", path, "--model", model, "--no-cache"]);
+        assert_eq!(code, 150, "{model}: {report}");
+        assert_eq!(report["outcome"]["kind"], "error", "{model}: {report}");
+        assert_eq!(report["outcome"]["cause"], cause, "{model}: {report}");
+    }
+    // A search cut short by its budget is neither an answer nor an error in the spec.
+    let (code, report) =
+        json(&["check", path, "--model", "budget", "--max-distinct", "5", "--no-cache"]);
+    assert_eq!(code, 20, "{report}");
+    assert_eq!(report["outcome"]["cause"], "budget", "{report}");
 }
