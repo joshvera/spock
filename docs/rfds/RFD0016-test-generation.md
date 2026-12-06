@@ -288,7 +288,10 @@ An `Action` is a trace line's `action` and `args`, so a test records a step with
 `toConformTo` or `checkTrace`. Methods are async, since a system under test in TypeScript
 usually is (a Durable Object, a queue, a database); a step that rejects is one the system
 refused, as an `Err` is in Rust. `init` resets the driver rather than constructing one, as
-an interface can't require a constructor. Without `--driver` the output stays declarations
+an interface can't require a constructor; a system with one fixed initial state (a
+Temporal dev server, an empty inbox) implements `init()` and ignores the model's state,
+which TypeScript allows. `observe` may leave fields out, and for a system that applies
+steps asynchronously it is where the driver waits for the last step to show. Without `--driver` the output stays declarations
 only, as before.
 
 `Action::all()` and `Action.all()` (built) list every input over the arguments' finite

@@ -414,7 +414,10 @@ impl Generator<'_> {
              \x20* rejects is one the system refused. Adding an action to the model breaks the build\n\
              \x20* until it's here.\n */\n\
              export interface Driver {\n\
-             \x20 /** A fresh system in `state`, an initial state of the model. */\n\
+             \x20 /**\n\
+             \x20  * A fresh system in `state`, an initial state of the model. A system with one fixed\n\
+             \x20  * initial state may ignore `state` and implement `init()` with no parameter.\n\
+             \x20  */\n\
              \x20 init(state: State): Promise<void>;\n",
         );
         for m in &methods {
@@ -429,7 +432,10 @@ impl Generator<'_> {
             .unwrap();
         }
         out.push_str(
-            "  /** The implementation's state now. A field left out is unknown to the trace checker. */\n\
+            "  /**\n\
+             \x20  * The implementation's state now. A field left out is unknown to the trace checker. If\n\
+             \x20  * the system applies steps asynchronously, wait here until the last step shows.\n\
+             \x20  */\n\
              \x20 observe(): Promise<StateObservation>;\n}\n\n\
              /** Take `step`'s step on `driver`. */\n\
              export function dispatch(driver: Driver, step: Action): Promise<void> {\n\
