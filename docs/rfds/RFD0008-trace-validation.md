@@ -518,8 +518,34 @@ pub enum Select {
 `State` is the report's: an action, its arguments, and the fields. `spock trace` prints a
 divergence as an error at the line, then each miss's reason, then the matched behavior as
 `spock check` prints one, with `// line N` or `// hidden` on each state, so it reads back as
-a trace. It exits with 0 when a behavior matches, 14 when none does, and 150 on an error.
-Its `--json` report is RFD0003's "The trace report".
+a trace.
+
+**Exit codes.** One meaning each; 12 and 13 mean what they mean for `spock check`, and 150
+is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
+
+| Code | `outcome.kind` | Meaning |
+|---|---|---|
+| 0 | `matches` | A behavior matches every line, and every gate passed. |
+| 12 | `invariant` | A state a behavior matching up to `line` can reach violates `name`. |
+| 13 | `step_property` | Such a step violates the step property `name`. |
+| 14 | `diverges` | No behavior matches `line`; `misses` say why. |
+| 16 | `gate_failed` | It matches, but a gate asked for (`--require-*`, `--max-stutters`) failed: `errors`. |
+| 17 | `mapping_error` | Reserved: the log action maps a line to a step `next` doesn't take. |
+| 18 | `inconclusive` | Reserved: `--strict` can't decide a refusal. |
+| 150 | `error` | The spec, the trace or a flag has an error, or the check stopped. |
+
+**The JSON report** (`--json`, version 2) has one schema for one trace, `--depth-first` and
+`--log`: `version`, `mode` (`trace` or `logs`), `search` (`breadth_first` or
+`depth_first`), `spec`, `model`, then `trace` (its path) in `trace` mode, or `logs` (each
+`{name, path}`) and `edges` (each `{from, to}` as `{log, event}`, and `why`: `{kind: clock}`,
+`{kind: join, id}` or `{kind: given}`) in `logs` mode; `outcome` with its `kind` as above,
+`line`, and in `logs` mode `log`; `states`, `matched`, `most`, `generated`, `seconds`;
+`behavior`, each state with its `line` (and `log`); `coverage` for one trace searched
+breadth first; and in `logs` mode, on a divergence, `frontier`: each furthest cut's
+`matched` (`{log, events}`), `states`, and the logs `blocked` and `waiting` there. A flag a
+mode can't honour is an `error`, never ignored. Golden files for every kind and mode are in
+`crates/spock/tests/golden/trace/`. Version 1, before Dec 2026, was one trace's only, called
+a failed gate `coverage`, and `--log` printed the engine's raw `LogsReport`.
 
 ### The library
 
@@ -690,8 +716,7 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   step once actions' footprints say which commute.
 - **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
   what a session's frontier is; coverage gates (`--require-*`, `--max-stutters`) apply to one
-trace searched breadth first, and `--log` or `--depth-first` refuse them; the JSON
-  report is the engine's `LogsReport` as is, not an RFD0003 report.
+  trace searched breadth first, and `--log` or `--depth-first` refuse them.
 
 ## Drawbacks
 

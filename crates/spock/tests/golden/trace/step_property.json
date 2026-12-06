@@ -1,0 +1,38 @@
+{
+  "behavior": [
+    {
+      "action": null,
+      "args": [],
+      "line": 1,
+      "state": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "action": "State::jump",
+      "args": [],
+      "line": 2,
+      "state": {
+        "x": 0,
+        "y": 2
+      }
+    }
+  ],
+  "generated": 3,
+  "matched": 1,
+  "mode": "trace",
+  "model": "checked",
+  "most": 1,
+  "outcome": {
+    "kind": "step_property",
+    "line": 2,
+    "name": "State::steady"
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 2,
+  "trace": "step_property.jsonl",
+  "version": 2
+}
