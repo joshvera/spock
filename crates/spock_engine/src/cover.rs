@@ -116,12 +116,14 @@ pub fn cover(
                 let unique = decide(u, conditions::Form::UniqueCause);
                 // The masking rows, where a condition the short circuit skips made a
                 // unique-cause row undefined, when they show more conditions deciding alone.
+                // Only after a complete search: a search the budget stopped may not have
+                // reached the unique-cause rows yet, and a larger budget must only add cases.
                 match other.and_then(Option::take) {
-                    Some(m) => {
+                    Some(m) if complete => {
                         let masked = decide(m, conditions::Form::Masking);
                         if masked.paired() > unique.paired() { masked } else { unique }
                     }
-                    None => unique,
+                    _ => unique,
                 }
             })
             .collect()

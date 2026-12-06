@@ -440,6 +440,19 @@ enum Mode<'r> {
     /// Replay the inputs, then search the levels until each state the replay went through
     /// is found ([`crate::walk::Reach`]).
     Reach(&'r crate::walk::Reach<'r>),
+    /// Explore nothing: replay a case's inputs from the initial states, checking whether the
+    /// model takes each one as the case expects ([`crate::walk::Replay`]).
+    Replay(&'r crate::walk::Replay<'r>),
+}
+
+/// Whether the model takes each of `replay`'s inputs as the case expects.
+pub(crate) fn replay(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    replay: &crate::walk::Replay<'_>,
+) -> Report {
+    checked(program, options, backend, Mode::Replay(replay)).0
 }
 
 /// The shortest behaviors to the states a replay of `reach`'s inputs goes through.
@@ -899,9 +912,21 @@ fn run(
                         0,
                     ),
                 },
+                (None, Mode::Replay(replay)) => match search.replayed(replay) {
+                    Ok(()) => (Outcome::Ok, 1),
+                    Err(message) => (
+                        Outcome::Error {
+                            message,
+                            span: None,
+                            trace: Vec::new(),
+                            kind: ErrorKind::Internal,
+                        },
+                        0,
+                    ),
+                },
                 (None, _) => search.levels(),
             };
-            if let Mode::Walk(_) | Mode::Reach(_) = mode {
+            if let Mode::Walk(_) | Mode::Reach(_) | Mode::Replay(_) = mode {
                 // A walk explores one behavior, so no graph check has a graph to check.
                 return (outcome, depth, false, Vec::new());
             }
@@ -1645,7 +1670,7 @@ impl<'a> Search<'a, '_> {
     /// The state that input `i` of `reach` steps to from `cur`, if the model takes it there.
     fn take(
         &mut self,
-        reach: &crate::walk::Reach<'_>,
+        matches: &(dyn Fn(usize, ActionId, &[Value]) -> bool + Sync),
         i: usize,
         cur: &[Word],
     ) -> Result<Option<Vec<Word>>, String> {
@@ -1674,7 +1699,7 @@ impl<'a> Search<'a, '_> {
                     ),
                 })
                 .collect();
-            if (reach.matches)(i, ActionId(site.action), &args) {
+            if matches(i, ActionId(site.action), &args) {
                 next = Some(succ[..vars].to_vec());
                 return Ok(false);
             }
@@ -1704,7 +1729,7 @@ impl<'a> Search<'a, '_> {
                 break known;
             }
             path.push(key);
-            match self.take(reach, i, &cur)? {
+            match self.take(reach.matches, i, &cur)? {
                 Some(next) => {
                     cur = next;
                     i += 1;
@@ -1769,6 +1794,45 @@ impl<'a> Search<'a, '_> {
         result.map(|()| done)
     }
 
+    /// [`Mode::Replay`]: replays the case from each initial state until one agrees with
+    /// every input's expectation. A refused input leaves the state as it was; an input the case
+    /// takes either way steps if the model takes it. Where none agrees, the disagreement
+    /// kept is the one furthest into the case.
+    fn replayed(&mut self, replay: &'a crate::walk::Replay<'a>) -> Result<(), String> {
+        use crate::walk::{Disagreement, Expect};
+        let shared = self.shared;
+        let vars = shared.compiled.vars;
+        let mut furthest: Option<Disagreement> = None;
+        for &init in self.frontiers[0].clone().iter() {
+            // SAFETY: every id here came from this set. A packed set unpacks it.
+            let got = unsafe { shared.seen.state(init) };
+            let mut cur = as_words(&got)[..vars].to_vec();
+            let mut disagreement = None;
+            for (i, expect) in replay.expect.iter().enumerate() {
+                match (self.take(replay.matches, i, &cur)?, expect) {
+                    (Some(next), Expect::Taken | Expect::Either) => cur = next,
+                    (None, Expect::Refused | Expect::Either) => {}
+                    (taken, _) => {
+                        disagreement = Some(Disagreement { input: i, taken: taken.is_some() });
+                        break;
+                    }
+                }
+            }
+            match disagreement {
+                None => {
+                    *replay.found.lock().expect("the replay") = None;
+                    return Ok(());
+                }
+                Some(d) if furthest.as_ref().is_none_or(|f| d.input > f.input) => {
+                    furthest = Some(d)
+                }
+                Some(_) => {}
+            }
+        }
+        *replay.found.lock().expect("the replay") = furthest;
+        Ok(())
+    }
+
     /// [`Mode::Reach`]: replays `reach`'s inputs from the initial state that takes the most,
     /// then searches the levels until each place of the replay is found (its state, or a state
     /// the rest of the inputs replay from), and leaves a shortest behavior to each in
@@ -1787,7 +1851,7 @@ impl<'a> Search<'a, '_> {
             let mut cur = as_words(&got)[..vars].to_vec();
             let mut states = vec![cur.clone()];
             for i in 0..reach.inputs {
-                match self.take(reach, i, &cur)? {
+                match self.take(reach.matches, i, &cur)? {
                     Some(next) => {
                         cur = next;
                         states.push(cur.clone());

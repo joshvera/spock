@@ -5,6 +5,7 @@
       "actions": [
         {
           "action": "State::read",
+          "id": "538d827eee36",
           "trace": [
             {
               "action": null,
@@ -50,6 +51,7 @@
         },
         {
           "action": "State::write",
+          "id": "ee43a5ae521b",
           "trace": [
             {
               "action": null,
@@ -129,6 +131,7 @@
           },
           "condition": "self.pc[p] == Read",
           "form": "unique_cause",
+          "id": "3c9e64b9855f",
           "part": null,
           "probe": {
             "action": "State::read",
@@ -190,6 +193,7 @@
           },
           "condition": "self.pc[p] == Write",
           "form": "unique_cause",
+          "id": "0875f1c96c55",
           "part": null,
           "probe": {
             "action": "State::write",
@@ -235,6 +239,7 @@
             "line": 25
           },
           "expression": "self.x",
+          "id": "0e1496e39b67",
           "mutant": 1,
           "op": "keep-old",
           "status": "unreachable",
@@ -249,6 +254,7 @@
             "line": 25
           },
           "expression": "self.x",
+          "id": "ef289f97a295",
           "mutant": 2,
           "op": "keep-old-when-set",
           "status": "unreachable",
@@ -263,6 +269,7 @@
             "line": 25
           },
           "expression": "Write",
+          "id": "c2c3beef51a6",
           "input": {
             "action": "State::read",
             "args": [
@@ -303,6 +310,7 @@
             "line": 25
           },
           "expression": "Write",
+          "id": "05589a916ace",
           "mutant": 4,
           "op": "keep-old-when-set",
           "status": "unreachable",
@@ -317,6 +325,7 @@
             "line": 25
           },
           "expression": "self.x",
+          "id": "142b62363107",
           "mutant": 5,
           "op": "read-init",
           "status": "unreachable",
@@ -331,6 +340,7 @@
             "line": 30
           },
           "expression": "self.reg[p] + 1",
+          "id": "bc0f77e9bca3",
           "input": {
             "action": "State::write",
             "args": [
@@ -392,6 +402,7 @@
             "line": 30
           },
           "expression": "self.reg[p] + 1",
+          "id": "691a87d8393a",
           "mutant": 2,
           "op": "keep-old-when-set",
           "status": "unreachable",
@@ -406,6 +417,7 @@
             "line": 30
           },
           "expression": "Done",
+          "id": "b5b34dd131f2",
           "input": {
             "action": "State::write",
             "args": [
@@ -467,6 +479,7 @@
             "line": 30
           },
           "expression": "Done",
+          "id": "ddcc63d50995",
           "input": {
             "action": "State::write",
             "args": [
@@ -528,6 +541,7 @@
             "line": 30
           },
           "expression": "self.reg[p]",
+          "id": "110d2b84b3fd",
           "mutant": 5,
           "op": "read-init",
           "status": "unreachable",

@@ -384,8 +384,11 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
                 let span = variant.span;
                 let enabled =
                     Expr { kind: ExprKind::Enabled(mutant, args.clone()), ty: bool_ty, span };
-                let cond =
-                    Expr { kind: ExprKind::Builtin(Builtin::Defined, vec![enabled]), ty: bool_ty, span };
+                let cond = Expr {
+                    kind: ExprKind::Builtin(Builtin::Defined, vec![enabled]),
+                    ty: bool_ty,
+                    span,
+                };
                 out.actions.push(Action {
                     name: format!("{}!{}?", original.name, index),
                     params: original.params,

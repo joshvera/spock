@@ -88,13 +88,14 @@ pub(crate) fn finish(
             (trace, probe)
         });
         let undefined = coverage.undefined.contains(&goal.goal);
-        let same = |g: &RequireGoal| {
-            (g.action, g.index, g.part) == (goal.action, goal.index, goal.part)
-        };
-        // The unique-cause goal comes first: the short-circuit one only fills in for it.
+        let same =
+            |g: &RequireGoal| (g.action, g.index, g.part) == (goal.action, goal.index, goal.part);
+        // The unique-cause goal comes first: the short-circuit one only fills in for it,
+        // and only once a complete search has shown it unreachable. A search the budget
+        // stopped may not have reached it yet, and a larger budget must only add cases.
         if let Some(have) = out.iter_mut().find(|g| same(g)) {
             if have.witness.is_none() {
-                if witness.is_some() {
+                if witness.is_some() && complete {
                     have.witness = witness;
                     have.form = goal.form;
                     have.undefined = false;
