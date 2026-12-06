@@ -917,6 +917,15 @@ fn run(
                         found.depth = depth as usize;
                         found.constrained = !shared.compiled.constraints.is_empty()
                             || !shared.compiled.step_constraints.is_empty();
+                        let code = &shared.compiled.code;
+                        let mut undefined: Vec<ActionId> = (code.tries.iter())
+                            .zip(&code.caught)
+                            .filter(|(_, c)| c.load(Ordering::Relaxed))
+                            .filter_map(|(t, _)| t.owner)
+                            .collect();
+                        undefined.sort();
+                        undefined.dedup();
+                        found.undefined = undefined;
                         coverage = Some(found);
                     }
                     Err(message) => {
@@ -1893,6 +1902,7 @@ impl<'a> Search<'a, '_> {
             complete: false,
             constrained: false,
             depth,
+            undefined: Vec::new(),
         })
     }
 

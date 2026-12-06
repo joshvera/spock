@@ -120,6 +120,11 @@ pub struct Coverage {
     /// model's own behaviors; every witness is still a behavior of the model.
     #[serde(default)]
     pub constrained: bool,
+    /// The goal actions whose `Builtin::Defined` caught an undefined value in some state the
+    /// search evaluated them in: a goal of one that has no witness may be undefined where it
+    /// would hold, not only false.
+    #[serde(default)]
+    pub undefined: Vec<ActionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
