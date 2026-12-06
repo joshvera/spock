@@ -18,6 +18,11 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
 
+mod logs;
+
+pub(crate) use logs::validate_logs;
+pub use logs::{Cut, LogsReport, Search};
+
 use crate::{
     Backend,
     clock::Instant,
@@ -579,9 +584,20 @@ impl Progress {
     /// Reads `event`, the next of the trace, interning the values it saw, or says why it
     /// can't.
     fn read(&mut self, model: &Model, heap: &mut Heap<'_>, event: &Event) -> Result<(), String> {
+        let first = self.events.is_empty();
+        self.read_as(model, heap, event, first)
+    }
+
+    /// [`Progress::read`], of an event that is a log's first when `first`.
+    fn read_as(
+        &mut self,
+        model: &Model,
+        heap: &mut Heap<'_>,
+        event: &Event,
+        first: bool,
+    ) -> Result<(), String> {
         // The values the events saw are interned, and may be many.
         grow(&model.store);
-        let first = self.events.is_empty();
         let (program, compiled, steps) = (&model.program, &model.compiled, &model.steps[..]);
         let mut reader = Reader { program, compiled, heap, steps };
         let line = reader
@@ -1286,14 +1302,26 @@ impl<'s> Check<'_, 's> {
         vm: &mut Vm<'_, 's>,
         checks: &mut Vm<'_, 's>,
     ) -> Result<Vec<u32>, Stop> {
+        self.initial_of(heap, vm, checks, &[0])
+    }
+
+    /// The initial states that match every one of the events `firsts`: the first of each log.
+    fn initial_of(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+        firsts: &[usize],
+    ) -> Result<Vec<u32>, Stop> {
         let m = &self.m;
-        let (line, nodes, generated) = (&m.lines[0], &mut self.nodes, &mut self.generated);
+        let (nodes, generated) = (&mut self.nodes, &mut self.generated);
         let (mut states, mut stop) = (Vec::new(), None);
         let mut seen = FxHashSet::<Box<[Word]>>::default();
         grow(m.store);
         let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
             *generated += 1;
-            if !m.state_matches(state, emitted.overflow, &line.state) {
+            if !firsts.iter().all(|&i| m.state_matches(state, emitted.overflow, &m.lines[i].state))
+            {
                 return Ok(true);
             }
             if let Some(name) = outside(m, heap.store, state, None, emitted.overflow) {
@@ -1353,9 +1381,24 @@ impl<'s> Check<'_, 's> {
         i: usize,
         before: &[u32],
     ) -> Result<Stepped, Stop> {
+        let (closure, mut after) = self.step_many(heap, vm, checks, &[i], before)?;
+        let after = after.pop().expect("one event, one set");
+        Ok(if after.is_empty() { Stepped::Missed(closure) } else { Stepped::Matched(after) })
+    }
+
+    /// The states the run could be in after each of the events `heads`, any one of which may
+    /// come next, from the states `before` it could be in: for each event, those after it,
+    /// in order, and the states before any of them, hidden steps included. Each event's
+    /// states are without duplicates; one state may follow several events.
+    fn step_many(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+        heads: &[usize],
+        before: &[u32],
+    ) -> Result<(Vec<u32>, Vec<Vec<u32>>), Stop> {
         let m = &self.m;
-        let line = &m.lines[i];
-        let event = i as u32;
         // Every state the run could be in before the event's step: those before it, and those
         // hidden steps reach from them.
         let mut closure = before.to_vec();
@@ -1363,19 +1406,28 @@ impl<'s> Check<'_, 's> {
         if m.any_hidden {
             in_closure.extend(before.iter().map(|&id| Box::from(self.nodes.slots(id))));
         }
-        let (mut after, mut in_after) = (Vec::new(), FxHashSet::<Box<[Word]>>::default());
+        let mut after: Vec<Vec<u32>> = vec![Vec::new(); heads.len()];
+        let mut in_after: Vec<FxHashSet<Box<[Word]>>> = vec![FxHashSet::default(); heads.len()];
+        // Whether some event takes a step of any action: then no step is skipped by its
+        // action before it is matched.
+        let any_action = heads.iter().any(|&i| m.lines[i].action.is_none());
         let (mut cur, mut args) = (vec![Word::FALSE; m.compiled.vars], Vec::new());
+        let mut matched = vec![false; heads.len()];
         let mut next = 0;
         while next < closure.len() {
             let from = closure[next];
             next += 1;
             cur.copy_from_slice(self.nodes.slots(from));
-            if line.action.is_none()
-                && m.state_matches(&cur, None, &line.state)
-                && !in_after.contains(&cur[..])
-            {
-                in_after.insert(Box::from(&cur[..]));
-                after.push(self.nodes.push(&cur, from, Step::Stutter { event }, &[]));
+            for (h, &i) in heads.iter().enumerate() {
+                let line = &m.lines[i];
+                if line.action.is_none()
+                    && m.state_matches(&cur, None, &line.state)
+                    && !in_after[h].contains(&cur[..])
+                {
+                    in_after[h].insert(Box::from(&cur[..]));
+                    let event = i as u32;
+                    after[h].push(self.nodes.push(&cur, from, Step::Stutter { event }, &[]));
+                }
             }
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
             let mut stop = None;
@@ -1384,27 +1436,40 @@ impl<'s> Check<'_, 's> {
                 *generated += 1;
                 let site = m.site(emitted.site);
                 let hidden = m.hidden[site.action as usize];
-                let named = line.action.as_ref();
-                if !hidden && named.is_some_and(|(action, _)| *action != site.action) {
+                if !hidden
+                    && !any_action
+                    && heads.iter().all(|&i| {
+                        m.lines[i].action.as_ref().is_some_and(|(a, _)| *a != site.action)
+                    })
+                {
                     return Ok(true);
                 }
                 args_of(site, emitted.regs, &mut args);
                 let overflow = emitted.overflow;
-                let matches = named.is_none_or(|(action, pats)| {
-                    *action == site.action && m.args_match(site, &args, &cur, succ, overflow, pats)
-                }) && m.state_matches(succ, overflow, &line.state);
-                if !hidden && !matches {
+                let mut first = None;
+                for (h, &i) in heads.iter().enumerate() {
+                    let line = &m.lines[i];
+                    let named = line.action.as_ref();
+                    matched[h] = named.is_none_or(|(action, pats)| {
+                        *action == site.action
+                            && m.args_match(site, &args, &cur, succ, overflow, pats)
+                    }) && m.state_matches(succ, overflow, &line.state);
+                    if matched[h] && first.is_none() {
+                        first = Some(i as u32);
+                    }
+                }
+                if !hidden && first.is_none() {
                     return Ok(true);
                 }
                 if let Some(name) = outside(m, heap.store, succ, Some(&cur[..]), overflow) {
                     stop = Some(Stop::Outside { name, from: Some(from) });
                     return Ok(false);
                 }
-                let seen_state = in_closure.contains(succ) || in_after.contains(succ);
-                let violating_step = if matches {
-                    Step::Event { event, site: emitted.site }
-                } else {
-                    Step::Hidden { site: emitted.site }
+                let seen_state =
+                    in_closure.contains(succ) || in_after.iter().any(|seen| seen.contains(succ));
+                let violating_step = match first {
+                    Some(event) => Step::Event { event, site: emitted.site },
+                    None => Step::Hidden { site: emitted.site },
                 };
                 // Every state already in `closure` or `after` passed the invariants. For a
                 // new state, `cur` already passed them too, so only invariants reading a
@@ -1457,12 +1522,14 @@ impl<'s> Check<'_, 's> {
                         &args,
                     ));
                 }
-                if matches && !in_after.contains(succ) {
-                    in_after.insert(Box::from(succ));
-                    let step = Step::Event { event, site: emitted.site };
-                    after.push(nodes.push(succ, from, step, &args));
+                for (h, &i) in heads.iter().enumerate() {
+                    if matched[h] && !in_after[h].contains(succ) {
+                        in_after[h].insert(Box::from(succ));
+                        let step = Step::Event { event: i as u32, site: emitted.site };
+                        after[h].push(nodes.push(succ, from, step, &args));
+                    }
                 }
-                if closure.len() > m.max_states || after.len() > m.max_states {
+                if closure.len() > m.max_states || after.iter().any(|a| a.len() > m.max_states) {
                     stop = Some(Stop::TooMany { from: Some(from) });
                     return Ok(false);
                 }
@@ -1475,12 +1542,23 @@ impl<'s> Check<'_, 's> {
                 return Err(stop);
             }
         }
-        self.most = self.most.max(closure.len()).max(after.len());
-        Ok(if after.is_empty() { Stepped::Missed(closure) } else { Stepped::Matched(after) })
+        let widest = after.iter().map(Vec::len).max().unwrap_or(0);
+        self.most = self.most.max(closure.len()).max(widest);
+        Ok((closure, after))
     }
 
     /// The divergence at the first event: no initial state matches it.
     fn diverges_initially(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Outcome {
+        self.diverges_at_start(heap, vm, 0)
+    }
+
+    /// The divergence at `first`, a log's first event: no initial state matches it.
+    fn diverges_at_start(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        first: usize,
+    ) -> Outcome {
         let m = &self.m;
         let mut states = Vec::new();
         grow(m.store);
@@ -1493,7 +1571,7 @@ impl<'s> Check<'_, 's> {
         if let Err(error) = run {
             return self.stopped(0, Stop::Spec { error, from: None });
         }
-        let line = &m.lines[0];
+        let line = &m.lines[first];
         let closest = states
             .iter()
             .map(|state| (state, m.differences(heap, state, &line.state)))
