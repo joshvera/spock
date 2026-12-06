@@ -16,9 +16,18 @@ for d in $dirs; do
   mkdir -p "$corpus/differ/$d"
   for f in "$corpus/$d"/*.cbor; do
     [ -e "$f" ] || continue
-    "$mch/bin/fuzztla" print --corpus "$corpus" "$f" > "$corpus/differ/$d/$(basename "$f" .cbor).tla" || true
+    h=$(basename "$f" .cbor)
+    "$mch/bin/fuzztla" print --corpus "$corpus" "$f" > "$corpus/differ/$d/$h.tla" || true
+    [ "$mode" = capture ] || "$mch/bin/fuzztla" print --corpus "$corpus" --apalache-ir "$f" \
+      > "$corpus/differ/$d/$h.json" 2>/dev/null || true
   done
 done
+# Classify the disagreements against FuzzTLA's known findings (NEW = unexplained).
+if [ "$mode" != capture ]; then
+  python3 -m pip install -q -r "$mch/script/requirements.txt" >/dev/null 2>&1 || true
+  python3 "$mch/script/triager.py" "$corpus" || true
+  cp "$corpus"/*triage.csv "$corpus/differ/" 2>/dev/null || true
+fi
 # Artifacts don't reach every reader, so the log carries them too, as a base64 tarball.
 if [ "$mode" = capture ]; then
   echo "BEGIN-TARBALL"; tar czf - -C "$corpus" differ -C "$PWD" capture | base64 -w 0; echo; echo "END-TARBALL"

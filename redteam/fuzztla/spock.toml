@@ -1,0 +1,23 @@
+# Spock as FuzzTLA's generic checker, compared with TLC (ADR 0033 of
+# tlaplus/model-checker-hardening). Build spock first (cargo build --release -p spock-cli),
+# then name this file at init:
+#
+#   ./bin/fuzztla init --how=pbt --corpus corpus-spock --generic PATH/TO/spock.toml
+#
+# spock_tlc.py translates each module's typed JSON IR ({ir}) to Spock with tla2spock.py, runs
+# `spock check`, and answers with TLC's exit statuses and statistics line. Spock reads no
+# TLA+, so the translation is part of what a campaign tests: see README.md.
+#
+# The translator covers state invariants only; it reads neither Apalache.tla nor Variants.tla,
+# and fairness needs temporal properties. FuzzTLA's memory scope needs a systemd user manager:
+# where none runs (CI runners, macOS), set [workflow.generic] max_heap_mb = 0; spock_tlc.py
+# limits spock's address space itself (SPOCK_FUZZ_MEM_MB, default 4096).
+[generic]
+name = "Spock"
+compatibility = "tlc"
+executable = "spock_tlc.py"
+files = ["tla2spock.py", "../../target/release/spock"]
+arguments = ["{ir}", "{config}"]
+apalache = false
+fairness = false
+properties = false
