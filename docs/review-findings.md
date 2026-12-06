@@ -13,7 +13,7 @@ phases 0 to 2).
 | 3 | The CI verdict step can't fail (no `pipefail`) | W5 | open | |
 | 4 | `trace --log` and `--depth-first` ignore `--require-*` and `--max-stutters` | W1 | fixed: they refuse them, exit 150 | `crates/spock/tests/trace_logs.rs::several_logs_or_depth_first_refuse_the_coverage_gates` |
 | 5 | The same trace gets opposite verdicts in breadth-first and depth-first | W1 | fixed: depth first searches every state when the model checks anything | `crates/spock_engine/tests/trace_final_closure.rs::every_way_of_checking_gives_the_reference_semantics_answer` |
-| 6 | `Session::enabled` is wrong for chained lines | W1 | open | |
+| 6 | `Session::enabled` is wrong for chained lines | W1 | fixed: `Check::takes` tries the line's action from each state | `crates/spock/tests/trace_strict.rs` |
 | 7 | Value pin names collide | P0 | removed with `--cover values` | |
 | 8 | Inserting a require renumbers every later guard pin | P2 | open | |
 | 9 | A cut search gives a stronger guard witness than the full search (family-wide fallback) | P2 | open | |
