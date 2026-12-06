@@ -66,7 +66,7 @@ fn a_large_outer_choice_is_split_itself() {
 #[test]
 fn an_error_in_init_stops_at_its_place_in_the_order() {
     let report = spec(3, 100, "let q = if a == 1 && b == 60 { 1 / 0 } else { 0 };", "");
-    let Outcome::Error { message, span: Some(_), trace } = &report.outcome else {
+    let Outcome::Error { message, span: Some(_), trace, .. } = &report.outcome else {
         panic!("not an error with a location: {:?}", report.outcome)
     };
     assert!(message.contains("division by zero"), "{message}");

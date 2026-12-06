@@ -1,6 +1,6 @@
 //! Every goal family of `spock check --cover` in one search (RFD0016).
 //!
-//! Each family (guards, condition rows, writes, values) is a transform of the program that
+//! Each family (guards, condition rows, writes) is a transform of the program that
 //! adds goal actions, each a stutter, and binds them in `next` beside the action they're
 //! about. Stutters add no states, so the goals of every family fit in one program whose
 //! states are the model's: one breadth-first search finds a shortest witness for each, where
@@ -21,7 +21,6 @@ use spock_ir::{ActionId, Program};
 use crate::conditions::{self, Decision};
 use crate::report::{Coverage, Options, Report, State};
 use crate::requires::{self, RequireGoal};
-use crate::values::{self, ValueGoal};
 use crate::writes::{self, WriteGoal};
 
 /// A goal family of `--cover`.
@@ -35,8 +34,6 @@ pub enum Family {
     Conditions,
     /// A state where each plausible wrong write would write something else.
     Writes,
-    /// A state where each `let` takes each of its values.
-    Values,
 }
 
 /// What the search found for each family asked for.
@@ -46,7 +43,6 @@ pub struct Covered {
     pub guards: Option<Vec<RequireGoal>>,
     pub conditions: Option<Vec<Decision>>,
     pub writes: Option<Vec<WriteGoal>>,
-    pub values: Option<Vec<ValueGoal>>,
     /// How many state-space searches it took: 1 for actions alone, 2 when the goals fit in
     /// one search, more when a family needed its own.
     pub searches: u32,
@@ -62,11 +58,7 @@ pub fn cover(
     let Some(actions) = coverage else { return (report, None) };
     let want = |f: Family| families.contains(&f);
     let mut covered = Covered { actions, searches: 1, ..Covered::default() };
-    if !(want(Family::Guards)
-        || want(Family::Conditions)
-        || want(Family::Writes)
-        || want(Family::Values))
-    {
+    if !(want(Family::Guards) || want(Family::Conditions) || want(Family::Writes)) {
         return (report, Some(covered));
     }
     let mut quiet = program.clone();
@@ -75,17 +67,6 @@ pub fn cover(
     model.step_properties.clear();
     model.properties.clear();
     model.fairness.clear();
-    // The constants, for the bounds of an `Int`; a model with no initial state has no
-    // behavior, so no value goals.
-    let consts = if want(Family::Values) {
-        match crate::seed(program, options) {
-            crate::Seed::Ready { consts, .. } => Some(consts),
-            crate::Seed::Done(_) => None,
-        }
-    } else {
-        None
-    };
-
     let base = quiet.actions.len();
     // Each family's fallback, as its own search would take it: a guard or condition goal
     // that is undefined switches its family to the form that doesn't evaluate past a
@@ -97,7 +78,7 @@ pub fn cover(
     let mut dropped: HashSet<ActionId> = HashSet::new();
     // Whether a family's unique-cause goals are known to be defined everywhere.
     let (mut guards_defined, mut rows_defined) = (false, false);
-    let (found, guards, rows, writes, values) = loop {
+    let (found, guards, rows, writes) = loop {
         let mut augmented = quiet.clone();
         let added = |p: Program, augmented: &mut Program| {
             let range = augmented.actions.len()..p.actions.len();
@@ -130,21 +111,15 @@ pub fn cover(
             augmented = p;
             writes = Some(goals);
         }
-        let mut values = None;
-        if let Some(consts) = &consts {
-            let (p, goals) = values::augment(&augmented, consts, base);
-            augmented = p;
-            values = Some(goals);
-        }
         // No family has a goal: nothing for a second search to find.
         if augmented.actions.len() == base {
             let none = Coverage { witnesses: Vec::new(), ..covered.actions.clone() };
-            break (none, guards, rows, writes, values);
+            break (none, guards, rows, writes);
         }
         let (searched, found) = crate::cover_actions(&augmented, options);
         covered.searches += 1;
         if let Some(found) = found {
-            break (found, guards, rows, writes, values);
+            break (found, guards, rows, writes);
         }
         // Whose goal the error is in: the goal action it names, or else each family whose
         // goals hold the expression it's in. When that's more than one family, or none,
@@ -220,9 +195,6 @@ pub fn cover(
             .collect()
     });
     covered.writes = writes.map(|g| writes::finish(g, &dropped, &mut reached, &found));
-    covered.values = values
-        .or_else(|| want(Family::Values).then(Vec::new))
-        .map(|g| values::finish(g, &mut reached, &found));
     (report, Some(covered))
 }
 
@@ -273,12 +245,6 @@ fn apart(
             Family::Writes => {
                 if let (_, Some((_, goals))) = writes::cover_writes(program, options) {
                     covered.writes = Some(goals);
-                }
-                covered.searches += 2;
-            }
-            Family::Values => {
-                if let (_, Some((_, goals))) = values::cover_values(program, options) {
-                    covered.values = Some(goals);
                 }
                 covered.searches += 2;
             }

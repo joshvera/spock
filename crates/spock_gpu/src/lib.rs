@@ -448,6 +448,7 @@ pub fn check_with_options(
                         message: format!("stopped after {distinct} distinct states (limit {max})"),
                         span: None,
                         trace: Vec::new(),
+                        kind: spock_engine::ErrorKind::Budget,
                     },
                     distinct,
                     generated,

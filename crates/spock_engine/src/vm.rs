@@ -16,7 +16,7 @@ pub(crate) use native::Native;
 use crate::{
     code::*,
     layout::Domain,
-    rt::{Arith, Error, Heap, MAX_ELEMENTS, Result, SetOp},
+    rt::{Arith, Error, ErrorKind, Heap, MAX_ELEMENTS, Result, SetOp},
     split::{Enter, Splitter},
     word::Word,
 };
@@ -273,6 +273,18 @@ pub(crate) struct Vm<'c, 's> {
     pub split: Option<Splitter<'c>>,
     /// The states the model's `log` action has set aside so far (`Inst::Note`).
     notes: Vec<Noted>,
+    /// The `Try` regions the code is in, innermost last.
+    tries: Vec<Try>,
+    /// How many of `tries` are a run's that this run is inside: this run catches none of them.
+    try_base: usize,
+}
+
+/// A `Try` region the code is in: where an undefined error in it goes on, and how deep the
+/// subroutine stack and the calls were when it began.
+struct Try {
+    handler: usize,
+    stack: usize,
+    frames: usize,
 }
 
 impl<'c, 's> Vm<'c, 's> {
@@ -297,6 +309,8 @@ impl<'c, 's> Vm<'c, 's> {
             cur_overflow: Overflow::new(code.layout.fields.len()),
             split: None,
             notes: Vec::new(),
+            tries: Vec::new(),
+            try_base: 0,
         }
     }
 
@@ -310,12 +324,15 @@ impl<'c, 's> Vm<'c, 's> {
         emit: Sink<'_, 's>,
     ) -> Result<bool> {
         let base = self.stack.len();
+        let outer = std::mem::replace(&mut self.try_base, self.tries.len());
         let code = self.code;
         let pc = code.pos(entry.at);
         let r = match &code.native {
             Some(native) => native.run(self, heap, pc, cur, emit, base),
             None => self.exec(heap, pc, cur, emit, base),
         };
+        self.tries.truncate(self.try_base);
+        self.try_base = outer;
         self.stack.truncate(base);
         for frame in self.frames.drain(..) {
             self.running[frame.func as usize] -= 1;
@@ -373,7 +390,7 @@ impl<'c, 's> Vm<'c, 's> {
     /// `CallFn`: [`Vm::enter`], unless the calls already go [`MAX_DEPTH`] deep.
     fn call_fn(&mut self, func: u32, args: u32, dst: Reg, ret: usize) -> Result<usize> {
         if self.frames.len() >= MAX_DEPTH {
-            return Err(Error::new(format!("a recursion deeper than {MAX_DEPTH} calls")));
+            return Err(Error::limit(format!("a recursion deeper than {MAX_DEPTH} calls")));
         }
         Ok(self.enter(func, args, dst, ret))
     }
@@ -389,7 +406,8 @@ impl<'c, 's> Vm<'c, 's> {
 
     /// `Fail`: the instruction's error.
     fn fail(&self, message: u32) -> Error {
-        Error::new(self.code.messages[message as usize].clone())
+        let (message, kind) = &self.code.messages[message as usize];
+        Error { kind: *kind, ..Error::new(message.clone()) }
     }
 
     /// `Fresh`: the next state holds no map field whole.
@@ -544,6 +562,14 @@ impl<'c, 's> Vm<'c, 's> {
     /// Returns from the last call with the result in `src`, and returns where to go on.
     pub(crate) fn leave(&mut self, src: Reg) -> usize {
         let v = self.regs[src as usize];
+        let (dst, ret) = self.pop_frame();
+        self.regs[dst as usize] = v;
+        ret
+    }
+
+    /// Ends the last call, putting back the registers, loops and builders it saved, and
+    /// returns where its result goes and where it returns to.
+    fn pop_frame(&mut self) -> (Reg, usize) {
         let frame = self.frames.pop().expect("a frame");
         self.running[frame.func as usize] -= 1;
         if let Some(saved) = frame.saved {
@@ -557,8 +583,34 @@ impl<'c, 's> Vm<'c, 's> {
                 self.builders[k as usize] = builder;
             }
         }
-        self.regs[frame.dst as usize] = v;
-        frame.ret
+        (frame.dst, frame.ret)
+    }
+
+    /// `Try`: an error that is undefined from here to the next `EndTry` goes on at `handler`
+    /// (an instruction for the loop, a dispatch number for machine code).
+    pub(crate) fn try_start(&mut self, handler: usize) {
+        let (stack, frames) = (self.stack.len(), self.frames.len());
+        self.tries.push(Try { handler, stack, frames });
+    }
+
+    /// `EndTry`: the last `Try`'s region is done.
+    pub(crate) fn try_end(&mut self) {
+        self.tries.pop();
+    }
+
+    /// Where to go on after `error`: the handler of the innermost `Try` of this run whose
+    /// region it is in, if it is undefined, with the calls and subroutines its region began
+    /// ended. None for any other error, which ends the run.
+    pub(crate) fn catch(&mut self, error: &Error) -> Option<usize> {
+        if error.kind != ErrorKind::Undefined || self.tries.len() <= self.try_base {
+            return None;
+        }
+        let t = self.tries.pop().expect("a try");
+        while self.frames.len() > t.frames {
+            self.pop_frame();
+        }
+        self.stack.truncate(t.stack);
+        Some(t.handler)
     }
 
     /// Whether a check holds: in `cur`, or on the step from `cur` to `next`.
@@ -631,7 +683,7 @@ impl<'c, 's> Vm<'c, 's> {
         let (slots, domain) = self.map_field(field);
         match domain.index(heap.store, key).map(|i| self.state(cur, src)[slots.start + i]) {
             Some(w) if w != Word::ABSENT => Ok(w),
-            _ => Err(Error::new("the key isn't in the map")),
+            _ => Err(Error::undefined("the key isn't in the map")),
         }
     }
 
@@ -717,12 +769,22 @@ impl<'c, 's> Vm<'c, 's> {
             let at = pc;
             let inst = code.insts[pc];
             pc += 1;
-            // An operation that fails reports where its instruction came from.
+            // An operation that fails reports where its instruction came from, and goes on at
+            // the handler of the `Try` it is in, if it is undefined.
             macro_rules! tri {
                 ($e:expr) => {
                     match $e {
                         Ok(v) => v,
-                        Err(e) => return Err(e.at(code.spans[at])),
+                        Err(e) => {
+                            let e = e.at(code.spans[at]);
+                            match self.catch(&e) {
+                                Some(handler) => {
+                                    pc = handler;
+                                    continue;
+                                }
+                                None => return Err(e),
+                            }
+                        }
                     }
                 };
             }
@@ -796,7 +858,11 @@ impl<'c, 's> Vm<'c, 's> {
                     Enter::Stop => return Ok(false),
                 },
                 Inst::Unsplit => self.unsplit(),
-                Inst::Fail { message } => return Err(self.fail(message).at(code.spans[at])),
+                Inst::Fail { message } => {
+                    tri!(Err::<(), Error>(self.fail(message)));
+                }
+                Inst::Try { handler } => self.try_start(handler.0 as usize),
+                Inst::EndTry => self.try_end(),
                 Inst::IterStart { it, src } => {
                     self.epochs[it as usize] += 1;
                     let words = heap.store.words(self.regs[src as usize]);
@@ -882,7 +948,7 @@ const MAX_WORDS: usize = 2 * MAX_ELEMENTS;
 
 /// The error for a comprehension that builds more than the runtime does.
 fn too_many(kind: Build) -> Error {
-    Error::new(match kind {
+    Error::limit(match kind {
         Build::Map | Build::SortedMap => "this map has more keys than spock builds",
         _ => "this set has more elements than spock builds",
     })
