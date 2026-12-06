@@ -284,9 +284,9 @@ The earlier draft found two issues that exist without footprints, tracked apart 
    field grain as a projection; G per conjunct and domain, U, W, function summaries, binds
    and `enabled`; the write check and perturbation over `specs/` and the examples;
    `spock_oracle --baseline` shows no answer changes; and one shipped consumer, guard lints
-   as warnings, or strict refusals under hidden actions if question 3's condition holds.
+   as warnings (question 3).
 3. **Slice c:** write and guard coverage on the pass; `writes.rs` skips mutants at sites
-   that reach no successor, tested against what `specs/` killed before. The other consumer.
+   that reach no successor, tested against what `specs/` killed before.
 4. **Slice d:** cut and width counters in multi-log reports, already on branch
    `multilog-counters`.
 
