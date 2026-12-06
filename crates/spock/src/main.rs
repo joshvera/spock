@@ -485,7 +485,7 @@ fn conditions_text(
         let _ = writeln!(
             text,
             "  (the budget stopped the search: what it didn't reach has no witness of {} \
-             steps or fewer, and may be reachable)",
+             inputs or fewer, and may be reachable)",
             d.depth
         );
     }

@@ -738,3 +738,80 @@ fn every_cover_criterion_refuses_what_can_hide_a_witness() {
         }
     }
 }
+
+/// The inputs a goal's witness replays: the trace's steps, and a guard's probe.
+fn inputs(goal: &Value) -> Vec<Value> {
+    let mut steps: Vec<Value> = goal["trace"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["action"].is_string())
+        .map(|s| json!({ "action": s["action"], "args": s["args"] }))
+        .collect();
+    if goal["probe"].is_object() {
+        steps.push(goal["probe"].clone());
+    }
+    steps
+}
+
+#[test]
+fn a_spent_budget_bounds_every_missing_witness_by_the_depth_searched() {
+    // `--max-distinct` stops only between BFS levels, so a goal the budget didn't reach has
+    // no witness of `searched_depth` inputs or fewer, and one it did reach has the witness a
+    // full search finds.
+    let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"];
+    let (code, full) = json(&args);
+    assert_eq!(code, 0, "{full}");
+    let goals = |r: &Value| -> Vec<Value> {
+        let c = &r["coverage"];
+        let mut all: Vec<Value> = c["actions"].as_array().expect("actions").clone();
+        all.extend(c["guards"].as_array().expect("guards").iter().cloned());
+        all
+    };
+    let key = |g: &Value| format!("{}/{}/{}", g["action"], g["require"], g["part"]);
+    let full: Vec<Value> = goals(&full);
+    for cap in ["3", "30", "300"] {
+        let (code, cut) = json(&[&args[..], &["--max-distinct", cap]].concat());
+        assert_ne!(code, 0, "{cut}");
+        let depth = cut["depth"].as_u64().expect("a depth") as usize;
+        let mut missed = 0;
+        for g in cut["coverage"]["guards"].as_array().expect("guards") {
+            let whole = full.iter().find(|f| key(f) == key(g)).expect("the same goal");
+            match g["status"].as_str() {
+                Some("reached") => assert_eq!(inputs(g), inputs(whole), "cap {cap}: {g}"),
+                Some("budget_exhausted") => {
+                    missed += 1;
+                    assert_eq!(g["searched_depth"].as_u64(), Some(depth as u64), "{g}");
+                    assert!(inputs(whole).len() > depth, "cap {cap}: {whole}");
+                }
+                other => panic!("cap {cap}: {other:?} in {g}"),
+            }
+        }
+        for a in cut["coverage"]["actions"].as_array().expect("actions") {
+            let whole = full.iter().find(|f| key(f) == key(a)).expect("the same action");
+            assert_eq!(inputs(a), inputs(whole), "cap {cap}: {a}");
+        }
+        assert!(missed > 0, "cap {cap} should leave a guard unreached");
+        // The text says the same bound.
+        let run = spock(&[&args[..], &["--max-distinct", cap]].concat());
+        let bound = format!("no witness of {depth} inputs or fewer");
+        assert!(run.stdout.contains(&bound), "{}", run.stdout);
+    }
+}
+
+#[test]
+fn a_spent_budget_reports_the_same_on_any_number_of_workers() {
+    let run = |workers: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args(["check", "specs/paxos.spock", "--model", "three_acceptors"])
+            .args(["--cover", "guards", "--max-distinct", "30", "--json", "--no-cache"])
+            .args(["--workers", workers])
+            .output()
+            .expect("spock runs");
+        let mut report: Value = serde_json::from_slice(&output.stdout).expect("a report");
+        report.as_object_mut().expect("an object").remove("seconds");
+        report
+    };
+    assert_eq!(run("1"), run("4"));
+}

@@ -146,6 +146,15 @@ probe; the test fails because no behavior of the model has the step `phase1b(a1,
 step takes it, in the order TLC would find it; actions no behavior takes are listed as
 unreachable. It refuses symmetry and state or step constraints, which can hide a witness.
 
+Every criterion gives each goal one status: `reached`, `unreachable` (the search explored
+every reachable state), or `budget_exhausted` with `searched_depth: d` when `--max-distinct`
+stopped it first. The engine checks the budget only after expanding a whole BFS level, so
+`d` is exact: the goal has no witness of `d` inputs or fewer, counting its own (the action's
+step, or the probe), and a goal the cut search did reach has the same witness a full search
+finds, on any number of workers (tested on Paxos `three_acceptors` at three budgets). The
+run's own invariants are checked one step less deep, `d - 1` steps, since the last level's
+successors are looked at only for goals.
+
 `--cover requires`: an action's path conditions, the conjunction of its `require`s along
 each branch after `let` and `match` are resolved, are what RFD0009's prover already builds.
 For a branch with requires `c1 .. cn`, and each `ci`:

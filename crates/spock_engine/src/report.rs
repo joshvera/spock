@@ -55,8 +55,9 @@ pub enum Status {
     Reached,
     /// No reachable state has it: the search explored every one.
     Unreachable,
-    /// `--max-distinct` stopped the search first: no behavior to it is `depth` steps long or
-    /// shorter, but a longer one may be.
+    /// `--max-distinct` stopped the search first: no behavior to it has `depth` inputs or
+    /// fewer, counting the goal's own (the action's step, or a guard's or row's probe), but a
+    /// longer one may. The search stops only between BFS levels, so this is exact.
     BudgetExhausted { depth: usize },
 }
 
@@ -82,7 +83,7 @@ impl Status {
     pub fn missed(self, unreachable: &str) -> String {
         match self {
             Status::BudgetExhausted { depth } => {
-                format!("not reached within the budget (no witness of {depth} steps or fewer)")
+                format!("not reached within the budget (no witness of {depth} inputs or fewer)")
             }
             _ => unreachable.to_string(),
         }
