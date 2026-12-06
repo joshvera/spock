@@ -515,10 +515,9 @@ pub struct StoreWriter<'s> {
 struct Scratch {
     /// The epoch the scratch holds values of: 0 before the first.
     epoch: u64,
-    /// The chunk values go to, the next free word in it, and its size.
+    /// The chunk values go to, and the next free word in it.
     chunk: Option<usize>,
     offset: usize,
-    size: usize,
     /// The next chunk to use, and how many the arena has: chunks are kept for later epochs.
     next: usize,
     made: usize,
@@ -568,9 +567,9 @@ impl<'s> StoreWriter<'s> {
             return self.shared(kind, words, hash, true).expect("inserted");
         }
         // A value larger than a chunk goes to the shared table, as before, if every value
-        // in it is shared: it can't be in the scratch then, whose values each hold a scratch
-        // value. One that holds a scratch value is scratch too, so that a promoted state
-        // never holds a scratch word inside it.
+        // in it is shared: such a value never goes to the scratch, so this writer can't have
+        // it there under another word. One that holds a scratch value is scratch too, so
+        // that a promoted state never holds a scratch word inside it.
         if words.len() >= CHUNK
             && (holds_bits(kind) || words.iter().all(|w| !self.store.is_scratch(*w)))
         {
@@ -650,7 +649,6 @@ impl<'s> StoreWriter<'s> {
         s.epoch = epoch;
         s.chunk = None;
         s.offset = 0;
-        s.size = 0;
         s.next = 0;
         s.index.fill(0);
         s.len = 0;
@@ -694,12 +692,13 @@ impl<'s> StoreWriter<'s> {
         }
         let need = words.len() + 1;
         let s = &mut self.scratch;
+        // An id's offset is less than CHUNK, so small values use at most CHUNK words of a
+        // chunk, and a value larger than a chunk gets one to itself, at offset 0.
         let chunk = match s.chunk {
-            Some(chunk) if s.offset + need <= s.size => chunk,
+            Some(chunk) if s.offset + need <= CHUNK => chunk,
             _ => {
                 let chunk = s.next;
                 s.next += 1;
-                // A value larger than a chunk gets one its size, kept for later epochs.
                 let size = need.max(CHUNK);
                 let arena = self.store.writers + self.writer;
                 if chunk == s.made {
@@ -711,16 +710,17 @@ impl<'s> StoreWriter<'s> {
                     unsafe { self.free_chunk_in(arena, chunk) };
                     self.alloc_chunk_in(arena, chunk, size);
                 }
-                let s = &mut self.scratch;
-                s.chunk = Some(chunk);
-                s.offset = 0;
-                s.size = self.store.arenas[arena].sizes[chunk].load(Ordering::Relaxed);
+                self.scratch.chunk = Some(chunk);
+                self.scratch.offset = 0;
                 chunk
             }
         };
         let s = &mut self.scratch;
         let offset = s.offset;
         s.offset += need;
+        if need > CHUNK {
+            s.chunk = None;
+        }
         let writer = self.store.writers + self.writer;
         let base = self.store.arenas[writer].chunks[chunk].load(Ordering::Relaxed);
         // SAFETY: only this writer writes its scratch arena, at words no live id names: the
@@ -962,6 +962,23 @@ pub(crate) mod tests {
         let (kind, words) = store.get(kept);
         assert_eq!((kind, words.len()), (Kind::Seq, CHUNK));
         assert_eq!(store.get(words[0]), (Kind::Seq, &[Word::int(1)][..]));
+    }
+
+    #[test]
+    fn small_values_in_a_reused_large_scratch_chunk_stay_within_an_ids_offset() {
+        let store = Store::new(8, 1);
+        let mut w = store.writer(0);
+        store.begin_epoch();
+        let child = w.intern(Kind::Seq, &[Word::int(1)]);
+        // Chunk 0 holds `child`; chunk 1, of more than CHUNK words, the large value.
+        w.intern(Kind::Seq, &vec![child; CHUNK + 1000]);
+        // The next epoch fills chunk 0 and goes on into chunk 1 and past it.
+        store.begin_epoch();
+        let words: Vec<Word> =
+            (0..CHUNK as i32 + 400).map(|i| w.intern(Kind::Seq, &[Word::int(i)])).collect();
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(store.get(*word), (Kind::Seq, &[Word::int(i as i32)][..]), "value {i}");
+        }
     }
 
     #[test]
