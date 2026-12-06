@@ -1,7 +1,7 @@
 # RFD0018 - Shrinking a failing input to the smallest one that shows the same bug
 
 - Feature Name: `shrinking`
-- Status: Draft (open questions settled 2026-12-06)
+- Status: Accepted (2026-12-06)
 - Author: Josh Vera
 - Start Date: 2026-12-06
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`spock trace`, its Slice 4),
@@ -405,9 +405,9 @@ passing input passes, which is `examples/README.md`'s acceptance rule.
 difference, so a change to the shrinker, `spock walk` or `spock trace` that changes what a
 bug shrinks to shows in review. `delete` and `best` give the same case on 27 of the 30;
 `best` is shorter on circbuf `still-bad-rem` (8 to 5), inbox `remember-duplicates` (9 to 6)
-and Paxos `propose-twice` (9 to 5). Walks that pick an action first moved the first failing
-seed of two bugs (inbox `ring-wraps-to-one` 11 to 55, Paxos `vote-keeps-old-value` 9 to 36),
-so golden settings name their seeds.
+and Multi-Paxos `prepare-on-equal` (3 to 2). Walks that pick an action first moved the first
+failing seed of two bugs (inbox `ring-wraps-to-one` 11 to 55, Paxos `vote-keeps-old-value` 9
+to 36), so golden settings name their seeds.
 
 RFD0016's `--pin DIR` has been replaced by `--cases DIR` (spock PR 35: case files with an
 expectation per input, and a manifest). `reach --inputs` reads a case file as well as a bare
@@ -578,9 +578,10 @@ as each `spock reach` on `small` takes about a second.
    finer paths appear only under partial observation, which is out of scope, and would tie
    the signature to how a driver encodes observations. Values are recorded in the read, not
    matched, and a shorter input showing another signature is kept as its own case (Passes,
-   Slippage). The merge of `not_enabled` and `arguments` is still to be built: it re-hashes
-   the 9 golden pin directories whose kind is `took_disabled`, a rewrite reviewed as any
-   pin change is.
+   Slippage). The merge, `not_taken` (testbed PR 16), re-hashed the 7 golden pin folders
+   whose signature had either kind, and it shortened two of them: the two kinds had been
+   blocking shrinks, and `delete` now takes Paxos `propose-twice` from 9 to 5 inputs and
+   Multi-Paxos `prepare-on-equal` from 4 to 3.
 7. **Pins a shorter shrink supersedes.** Settled, (a): every pin is kept, and a person
    deletes the longer one when reviewing the shorter. Pins are created new and never
    overwritten, as RFD0016's settled Q5 keeps cases, and a run pins each signature once, so
@@ -634,12 +635,14 @@ after an independent review approved each.
 | 4 | Pins: failing, passing, read; golden pin per seeded bug | testbed `harness::pin`, `cargo xtask golden` | built (testbed PR 7); 30 golden pins (PR 14) |
 | 5 | `best`: normalization; benchmarks with known shortest inputs | testbed | built (testbed PRs 2 and 4) |
 | 6 | `spock reach`, the `jump` variants | fork branch `shrink` (spock#12), testbed PR 6 | built; `jump` alone kept, opt-in |
-| 7 | This RFD | `test-generation` | draft |
+| 7 | This RFD | `test-generation` | accepted |
 
 `walk` and `reach` are on `test-generation` (spock PR 26); a `shrink-goldens` CI job
 replays the golden pins of ring, inbox and one Paxos bug (spock PR 37). The
 shrinker stays in the testbed until a second driver (a non-Rust one, or a process) needs it;
 then it moves to a crate beside RFD0016's driver code.
+
+Next: shrunk pins written as case files (`--cases`), which `reach --inputs` already reads.
 
 Deferred: a `spock trace` batch or session mode for the model check (only if its 80 ms a
 call dominates); dropping disabled inputs inside `trace` (only if repair's extra calls
