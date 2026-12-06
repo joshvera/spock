@@ -829,7 +829,26 @@ scratch each would keep its own copy where the shared table keeps one. GameOfLif
 set of all 65,536 grids there, and with scratch in `init` its peak memory doubled at four
 workers (55 to 118 MB) and grew by about 21 MB with each worker.
 
-RESULTS
+Measured against main (2fabdd8) on an Apple M4 Max (12 performance and 4 efficiency cores,
+128 GB), medians of three runs of `spock check --no-cache` at one and four workers, with
+states and depth unchanged everywhere: cf1s folklore (4) peaks at 494 MB instead of 724 at
+one worker and 516 instead of 697 at four, and runs 2 to 4% faster. The other eight models
+(TwoPhase, Paxos, Lamport's mutex, MultiPaxos, PaxosCommit, Slush, Boulanger, GameOfLife)
+keep their peak memory within 3%. Time costs 4% by geometric mean at either worker count;
+on the models that run longer than 0.8 s it ranges from 2% faster to 9% slower (Slush, one
+worker). The work added is promoting each successor's values before the seen-set lookup,
+and the look in the scratch for shared entries made this epoch.
+
+A large model can cost more on both counts. QuePaxa's `round` (1,018,167,019 states, all 16
+cores, one run each) took 707 s instead of 613 and peaked at a 137 GB footprint instead of
+125. Likely its intermediate values repeat from state to state: the shared table keeps each
+once for the run, while scratch makes each again in every worker at every level. With
+`--cover guards` (the test-generation branch), which searches the model four times, the
+later ones a program that also evaluates its guards' conditions, scratch went the other way:
+the check finished in 56 minutes at a 140 GB peak footprint, while without scratch it
+reached 169 GB at depth 28 of the second search and was stopped there, swapping. Whether
+scratch pays thus depends on the spec; a cap on scratch per level, or keeping in the shared
+table the values a worker makes again level after level, are what to try next.
 
 ### Other alternatives considered
 
