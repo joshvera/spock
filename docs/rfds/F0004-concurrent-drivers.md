@@ -10,8 +10,8 @@
 - Start Date: 2026-12-06
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`--strict`, several logs),
   [F0001](F0001-fork-extensions.md) (case files, probes, driver contract v2)
-- Followed by: [F0006](F0006-keyed-case-lanes.md), a staged exploration of guard cases in
-  lanes on separate keys
+- Followed by: [F0006](F0006-keyed-case-lanes.md), guard cases in lanes on separate keys
+  (explored, closed at stage 1)
 
 ## Summary
 
@@ -736,9 +736,11 @@ order:
 
 ## Future possibilities
 
-- **Guard cases in lanes on separate keys** (F0006), staged: first whether walks already
-  catch the bugs it targets, and its non-interference oracle (a case as expected alone and
-  missed beside cases on other keys).
+- **A rig's own assertions in lane runs.** F0006's stage 1 (closed) found that a stress
+  test checking implementation state the model lacks (stripe totals, reservations) caught
+  guard bugs F0004 caught in 5-19% of runs. A rig could run its own assertions on a
+  consistent snapshot after each lane step and at the barrier, reported beside the trace
+  verdict. Such a failure is the rig's claim, not a model verdict.
 - **Probing from the barrier's state.** A rig that can snapshot and restore its system
   could probe every input from the barrier's own state, as F0001 does per state, instead of
   in sequence.
