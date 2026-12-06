@@ -81,8 +81,10 @@ families against walks on unconstrained models only.
 
 ## Rollout
 
-1. **Guards:** lift `unsupported` for the guard family under step constraints. Tests: the
-   counter spec from the review, `specs/tcp.spock`, and `graph_fuzz.py` with step constraints.
+1. **Guards:** lift `unsupported` for the guard family under step constraints in
+   `check --cover` (done with this RFD: `cover_searches_guards_but_not_conditions_or_writes_under_step_constraints`
+   in `crates/spock/tests/check.rs`). `generate` keeps upstream's `unsupported` until this
+   is proposed upstream.
 2. **Writes:** check the constraints on the built successor in the write entry; lift
    `unsupported`.
 3. **Condition rows (fork only, F0001):** the shared taken-row entry, then lift
