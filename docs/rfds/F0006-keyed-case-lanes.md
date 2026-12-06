@@ -109,8 +109,11 @@ and 4, 100 seeds each, two reruns.
 - **Baseline:** the same walks, the same driver-call budget, as `k` threads on the store,
   with invariant assertions in the store (conservation of the total, no negative balance or
   hold, each stripe's counts equal to the sum over its keys, checked after every operation
-  under a global lock the assertions alone take). The store's author writes them with the
-  store, before and blind to the bugs. A catch is a failed assertion. Class bugs must stay
+  on a consistent snapshot: the check holds every store lock, so no operation is mid-flight).
+  The store's author writes them with the store, before and blind to the bugs. A catch is a
+  failed assertion, and counts only if the baseline failed no run on the correct store and
+  none on a control where its bug didn't show (the baseline's gate, as the miss gate is the
+  arms'). Class bugs must stay
   in safe Rust (no unsynchronised memory), so the baseline and the arms see the same bug;
   a data race would be ThreadSanitizer's to find, not this document's.
 
