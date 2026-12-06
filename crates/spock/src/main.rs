@@ -245,13 +245,15 @@ fn load_with(
         message: err.to_string(),
         location: None,
     })?;
-    let loaded = if allow_abstract {
-        spock_types::load_abstract(spec, &source, model)
-    } else {
-        spock_types::load_all(spec, &source, model)
-    };
-    let diagnostics = match loaded {
-        Ok(program) => return Ok((source, program)),
+    let diagnostics = match spock_types::load_warned(spec, &source, model, allow_abstract) {
+        Ok((program, warnings)) => {
+            let color = in_color(&std::io::stderr());
+            for warning in &warnings {
+                let one = std::slice::from_ref(warning);
+                eprint!("{}", spock_report::diagnostics(one, spec, &source, color));
+            }
+            return Ok((source, program));
+        }
         Err(diagnostics) => diagnostics,
     };
     let text = spock_report::diagnostics(&diagnostics, spec, &source, in_color(&std::io::stderr()));
