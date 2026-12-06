@@ -575,6 +575,13 @@ Reports are deterministic, and in TLC's order:
   and the counts up to it, as TLC's single worker would. The depth is that of the deepest
   state counted, as TLC's: a new state that breaks an invariant counts; a state the
   constraints exclude, or a step into a state already seen, doesn't.
+- **The budget is checked at level boundaries.** `--max-distinct` is compared with the
+  distinct count only after a whole BFS level is expanded (and after the initial states), so
+  a run it stops has found every state of depth `d` or less and none deeper: a goal it
+  didn't reach has no witness of `d` steps or fewer, and one it did has the witness a full
+  search finds, on any number of workers. `--cover`'s `budget_exhausted` depth and its
+  cases from a cut run rest on this (RFD0016). A budget stop exits 20 with
+  `outcome.cause: "budget"`.
 - **Traces** walk back through each state's parent. Each step names its action: the
   engine runs `next` on the parent again, stops at the successor's place, and reads the
   emit site's action and arguments.
@@ -623,6 +630,23 @@ support yet is an error at compile time, with its span.
   elements passes. A comprehension over a collection that exists is no bigger than it and is
   never refused, so it can still leave a loop. A union or a concatenation is as big as its
   operands, and isn't checked. `tests/build_limit.rs` checks each on both backends.
+
+Every error has a kind (`rt::ErrorKind`): `undefined`, a value the spec asked for that
+doesn't exist (a missing key, `choose` with no element, `max` of nothing, division by zero);
+`limit`, a bound the engine keeps (`MAX_ELEMENTS`, recursion depth, a closure's iterations);
+`budget`, a search `--max-distinct` stopped; and `internal`. The check JSON says it as
+`outcome.cause`, and `docs/exit-codes.md` lists the exits.
+
+**Try regions.** `Builtin::Defined(e)` is true where `e` is, and false where evaluating it
+fails with an `undefined` error; any other kind still stops the check. It compiles to an
+`Inst::Try { handler, site }` / `Inst::EndTry` region. On an error inside one,
+`Vm::catch`, which both backends share, pops the frames the region pushed (restoring their
+saved registers), truncates the value stack, and jumps to the handler, which yields
+false; the machine code's exit block calls it through `H::Catch` when the code has a region.
+Inside `Defined`, `enabled(a)` is lenient: each `any` branch and `one of` value gets its own
+region, so one undefined branch doesn't hide another. Each region records the goal action
+that owns it, and `Coverage.undefined` lists the owners whose regions caught an error.
+Only `--cover`'s goals use it (RFD0016); a model can't write `Defined`.
 
 ### Invariants
 
