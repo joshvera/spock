@@ -928,6 +928,112 @@ fn cases_check_refuses_a_case_file_it_cannot_trust() {
 }
 
 #[test]
+fn cover_guards_gives_goals_to_the_requires_of_actions_reached_by_tail_calls() {
+    // `next` binds only `process`, which calls `step`, which calls `mv`: a trace names the
+    // step `mv`, so `mv`'s require is a guard of an input as much as `step`'s is. Found by
+    // redteam/testgen/graph_fuzz.py: they had no goal, and no word in the report.
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("calls.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=4 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action mv(self, v: 0..=4) -> State {
+                require v != 2;
+                State { x: v }
+            }
+            action step(self) -> State {
+                require self.x < 4;
+                self.mv(self.x + 1)
+            }
+            action process(self) -> State { any { self.step() } }
+            action next(self) -> State { self.process() }
+        }
+        model calls { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
+    assert_eq!(code, 0, "{report}");
+    let goals: Vec<(&str, &str, &str, Value, usize)> = report["coverage"]["guards"]
+        .as_array()
+        .expect("guards")
+        .iter()
+        .map(|g| {
+            (
+                g["action"].as_str().unwrap(),
+                g["condition"].as_str().unwrap(),
+                g["status"].as_str().unwrap(),
+                g["probe"].clone(),
+                g["trace"].as_array().map_or(0, |t| t.len() - 1),
+            )
+        })
+        .collect();
+    // `mv(2)` from x = 1, one step in; `step` refused at x = 4 is unreachable, since `mv`
+    // never takes 2.
+    assert_eq!(
+        goals,
+        [
+            ("State::mv", "v != 2", "reached", json!({"action": "State::mv", "args": [2]}), 1),
+            ("State::step", "self.x < 4", "unreachable", Value::Null, 0),
+        ]
+    );
+    // A PlusCal port: `next` binds `process`, whose labels hold every require.
+    let (code, report) =
+        json(&["check", "specs/dijkstra_mutex.spock", "--model", "three", "--cover", "guards"]);
+    assert_eq!(code, 0, "{report}");
+    let guards = report["coverage"]["guards"].as_array().expect("guards");
+    assert_eq!(guards.len(), 13, "{guards:?}");
+    assert!(guards.iter().all(|g| g["status"] == "reached"), "{guards:?}");
+}
+
+#[test]
+fn inserting_a_require_keeps_every_other_goal_id() {
+    // Review finding 8: guard pins were named by place, so a require inserted first renamed
+    // every later one. Ids digest the goal's own text, so the old goals keep theirs.
+    let dir = tempfile::tempdir().unwrap();
+    let source = |extra: &str| {
+        format!(
+            r#"
+            struct State {{ x: 0..=3, on: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ x: 0, on: false }} }}
+                action up(self) -> State {{
+                    {extra}
+                    require self.on;
+                    require self.x < 3;
+                    State {{ ..self, x: self.x + 1 }}
+                }}
+                action flip(self) -> State {{ State {{ ..self, on: !self.on }} }}
+                action next(self) -> State {{ any {{ self.up(), self.flip() }} }}
+            }}
+            model m {{ init = State::init; next = State::next; deadlock = false; }}
+            "#
+        )
+    };
+    let ids = |text: String| {
+        let spec = dir.path().join("m.spock");
+        std::fs::write(&spec, text).unwrap();
+        let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
+        assert_eq!(code, 0, "{report}");
+        report["coverage"]["guards"]
+            .as_array()
+            .expect("guards")
+            .iter()
+            .map(|g| (g["condition"].as_str().unwrap().to_string(), g["id"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let before = ids(source(""));
+    let after = ids(source("require self.x >= 0;"));
+    assert_eq!(after.len(), before.len() + 1, "{after:?}");
+    for goal in &before {
+        assert!(after.contains(goal), "{goal:?} lost its id: {after:?}");
+    }
+}
+
+#[test]
 fn cover_guards_tells_a_spent_budget_from_an_unreachable_goal() {
     let (code, report) = json(&[
         "check",
