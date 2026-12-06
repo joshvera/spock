@@ -3,7 +3,8 @@
 - Feature Name: `concurrent_drivers`
 - Status: Draft
 - Author: Josh Vera (drafted with Claude; the soundness arguments below are reasoning, not
-  published results, except where cited)
+  published results, except where cited; the experiment in Evidence was built and run by
+  Claude)
 - Start Date: 2026-12-06
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`--strict`, several logs),
   [RFD0016](RFD0016-test-generation.md) (case files, driver contract v2)
@@ -41,7 +42,9 @@ Three pieces, none of which changes what a model means:
 Case files, goal ids, verdicts and exit codes stay as they are. The RFD adds two things to
 `spock trace` (a stutter-only line, and `--strict` under `--log` after a barrier), a
 generated `Lanes` trait, and a run record the harness writes. The worked example's runs
-(`rfd0019-example/`) use today's `spock trace --log`, unchanged.
+(`rfd0019-example/`) use today's `spock trace --log`, unchanged. All three are prototyped on
+branch `claude/rfd0019-prototype`, and a threaded store driven by lanes found no wrong edge
+in 5,802 and no failed correct run in 100 seeds (Evidence).
 
 ### Terms
 
@@ -260,7 +263,7 @@ prefix inputs, which lanes give at once, and `Driver` for `init`, the barrier's 
 each followed by `observe`, as in RFD0016:
 
 ```rust
-pub enum Stepped { Took(Observation), Refused(String), Unsupported(String) }
+pub enum Stepped { Took(Shown), Refused(String), Unsupported(String) }
 
 pub trait Lanes: Sync {
     fn deposit(&self, a: Account, n: i64) -> Result<Stepped, DriverError>;
@@ -270,8 +273,18 @@ pub trait Lanes: Sync {
 pub fn dispatch_lanes<L: Lanes>(lanes: &L, step: &Action) -> Result<Stepped, DriverError>;
 ```
 
-`Took(observation)` carries only what the step's result shows; a field it leaves out is
-unknown, as in `observe`. TypeScript:
+`Took(shown)` carries only what the step's result shows. That is usually one key of a map
+field (`bal[A]`), which the generated `Observation` can't say: it holds whole fields. So
+`--lanes` also generates `Shown`, a JSON object with a setter per field and one per key of
+each map field whose key the trace reader takes in a path (atoms and integers, as `--lang ts
+--driver` types them), and `From<Observation>`:
+
+```rust
+let shown = Shown::default().bal_at(&from, &f).bal_at(&to, &o); // {"bal[A]": 1, "bal[B]": 1}
+```
+
+What `Shown` leaves out is unknown. TypeScript needs no new type: `StateObservation` under
+`--driver` already takes `"bal[A]"`.
 
 ```ts
 export type Stepped =
@@ -335,8 +348,10 @@ of every other log comes before a line, the cut there is unique. The change:
   ..}`, no clock). A refused line stands after the event before it in its log, as in one
   trace.
 - Each must come after an event that every event of every other log precedes, by the edges
-  transitively. Any other refused line under `--log` is an error naming the first event not
-  before it (exit 150).
+  transitively. Every log's first line, the initial state, counts as before it: the search
+  matches all first lines before any step, so a lane that took nothing needs no clock entry.
+  Any other refused line under `--log` is an error naming the first event not before it
+  (exit 150).
 - F is the states at that event's cut, closed under hidden steps, as RFD0008 defines it. The
   breadth-first search over (state, cut) already holds that set; the front end reads the
   refused lines (today `strict_trace` reads one file), and the engine judges each from its
@@ -508,27 +523,70 @@ its record's path. Nothing about a run goes into a case file.
 4. **Barriers:** one, after every lane, as a stutter-only line; last inputs after it, refused
    ones first.
 5. **The step's result:** a second generated trait, `Lanes`, not a field on `Applied::Took`,
-   so existing drivers don't change.
+   so existing drivers don't change. It returns `Shown`, not `Observation`, so a step can say
+   one key of a map (found building the testbed's driver).
 6. **The stutter line:** a `stutter: true` key, not a new line kind.
 7. **`k = 1` first,** and missed is never green.
+8. **Edge soundness** (was open question 1): the bank-store experiment found no wrong edge
+   from a driver that keeps the rules, no failed correct run, every seeded bug only at
+   `k > 1`, and every failure under a driver bug traced to a wrong edge (Evidence).
 
 ### Open
 
-1. **Is the design right?** The edge-soundness experiment (Rollout 1) decides it: every
-   lane edge in the true order, correct runs passing, bugs caught only at `k > 1`.
-2. **Lane assignment.** One case per lane overlaps only different cases, and shared prefix
-   inputs cause mid-run refusals; splitting a case's independent inputs needs a dependence
-   relation (RFD0017's footprints). Proposal: one case per lane, and measure the miss rate.
+1. **What lanes give.** The bank store's seven generated cases overlapped only deposits:
+   they caught lost update in 97 of 100 runs at `k = 2`, and never overdraft or torn
+   transfer, which random inputs over the same lanes caught. Cases aim at guards, not at
+   overlaps. Proposal: lanes give RFD0016's random walks as well as cases, and the walks'
+   share of bugs found decides whether cases go in lanes at all. Needs a second system
+   (raft-rs) before it is settled.
+2. **Lane assignment and the aim metric.** As expected was 55% at `k = 2` and also 55% with
+   one lane giving every case to one store (`1 shared`): the misses came from sharing a
+   store (deposits fill accounts to `CAP`), not from overlap. The stop rule's 50% therefore
+   measured the suite, not lanes; the rule should compare `k > 1` with `1 shared`. One case
+   per lane stays; a fresh instance per case would remove overlap altogether.
 3. **The goal's predicate over F,** for "as expected" to mean "reached", and for write cases
    at `k > 1`. Waits for a measured case that a `k > 1` run misses only for want of it.
 4. **Reruns of missed cases:** whether, and how many, from the measured miss rates.
 
+## Evidence
+
+The bank-store experiment (Rollout 1) is conformance-testbed's `crates/drivers/bank`
+(`README.md`, `results/`), run on the prototype branch. The store has a lock per account
+and takes a ticket from one global counter at each operation's linearization point: the
+true order, which no log or verdict reads. Lanes follow "Lanes and their clocks"; each
+operation holds its locks 0-300 µs and returns 0-300 µs after letting go, and a bug's
+window is 300 µs. Two workloads: the seven `--cover guards` cases of `specs/bank`'s
+`two_accounts` on one store, and 12 random inputs split over the lanes. 100 seeds; seeds
+fix dealing and delays, not the OS schedule.
+
+| Claim | Result |
+|---|---|
+| Every lane edge is in the true order | 5,802 edges from the correct driver, 0 wrong |
+| A correct run passes | 0 of 400 correct-store runs at `k > 1` failed; no buggy-store run failed unless its bug showed |
+| Seeded bugs need `k > 1` | none showed at `k = 1` (per case, shared, or random) |
+| ... and are caught there | lost update: every run it showed in (cases 97/100 at `k = 2`, 100/100 at `k = 4`; random 57 and 71 runs at `k = 2`, `4`); overdraft: every run it showed in (random 11 and 28); torn transfer: 25 of 62 and 30 of 63, where "showed" also counts a step that touched an account mid-transfer harmlessly |
+| Driver bugs fail through wrong edges | every failure under `late_clock` or `early_count` had a wrong edge; case runs: 35 of 35 with one failed; random: 57 of 97 (the rest only between steps that commute) |
+| Aim | as expected 100% at `k = 1` per case, 55% `1 shared`, 55% `k = 2`, 57% `k = 4`; 0 inconclusive (every field observed, no hidden actions) |
+| Cost | about 6 ms per `spock trace`; at most 7 candidate (state, cut) pairs |
+
+The stop rule holds: 55% is at least half, and every seeded bug was caught only at `k > 1`.
+Its first half proved the weaker test (open question 2). Building it found one engine bug and
+one design gap: a lane that took nothing blocked every refusal after the barrier (fixed:
+first lines count as before), and `Observation` couldn't say one map key (`Shown`).
+
+What it doesn't show: a system with its own threads beyond locks, hidden steps, wide cuts,
+or lanes in more than one process. raft-rs is the next target for those.
+
 ## Rollout
 
-Nothing in the engine is built. The worked example (`rfd0019-example/`) runs on today's
-`spock trace --log`. The order:
+Prototyped on spock branch `claude/rfd0019-prototype`: the stutter-only line (a `stutter`
+flag on `Event` with the parse-time checks; the `Step | Any | Stutter` enum is for the
+merge), `--strict` under `--log` after every other log, and `spock types --lanes`. The
+worked example (`rfd0019-example/`) runs on today's `spock trace --log`, and the prototype's
+tests (`crates/spock/tests/rfd0019.rs`) turn its `absorb` run into one that must fail. The
+order:
 
-1. **The edge-soundness experiment,** on a new conformance-testbed crate: the bank store of
+1. **The edge-soundness experiment** (done, Evidence), on a new conformance-testbed crate: the bank store of
    the example, in Rust, with a lock per account and threads, at `k ∈ {1, 2, 4}`.
    - Ground truth: a debug-only global sequence number taken while an operation holds its
      locks, at its linearization point.
@@ -552,11 +610,14 @@ Nothing in the engine is built. The worked example (`rfd0019-example/`) runs on 
    serialize behind one lock. raft-rs (a contract-v2 driver over `RawNode`, in progress) is
    the second target once its driver exists, with a threaded transport around it, as the
    first real system.
-2. **The two `spock trace` changes,** the stutter-only line and `--strict` after the
-   barrier, each tested against the single-log `--strict` on the same run written as one
-   order, and the example's `absorb` run turned into a test that must fail.
-3. **`spock types --lanes`,** Rust and TypeScript, compiled by `redteam/codegen` for the
-   corpus.
+2. **The two `spock trace` changes** (prototyped): the stutter-only line and `--strict`
+   after the barrier, the example's `absorb` run a test that must fail, and the `probe`
+   run's two verdicts the same under `--log` as in one trace. Before merge: the `Event`
+   enum, and the RFD0008 and `docs/exit-codes.md` text.
+3. **`spock types --lanes`** (prototyped): Rust and TypeScript, with `Shown`; the
+   `redteam/codegen` corpus compiles it for every model (205 Rust modules, 410 TypeScript
+   files).
+4. **raft-rs with lanes,** for open question 1, once its contract-v2 driver exists.
 
 ## Future possibilities
 
