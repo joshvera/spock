@@ -37,6 +37,9 @@ pub struct RequireGoal {
     /// sites of `next` already imply, such as a message being in the set it's chosen from.
     pub witness: Option<(Vec<State>, State)>,
     pub form: Form,
+    /// Whether the search for it explored every reachable state. A goal without a witness
+    /// is unreachable when it did, and not reached within the budget when it didn't.
+    pub complete: bool,
 }
 
 /// What a goal asks of the action's other requires.
@@ -82,6 +85,7 @@ pub fn cover_requires(
         }
     }
     let (form, goals, coverage) = found.expect("the short-circuit form returns or is found");
+    let complete = coverage.complete;
     let mut reached: std::collections::HashMap<ActionId, Vec<State>> =
         coverage.witnesses.into_iter().collect();
     let requires = goals
@@ -102,6 +106,7 @@ pub fn cover_requires(
                 span: goal.span,
                 witness,
                 form,
+                complete,
             }
         })
         .collect();

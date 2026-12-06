@@ -295,10 +295,19 @@ pub fn coverage_report(
                 serde_json::json!({ "action": name(*id), "trace": steps })
             })
             .collect();
-        let unreachable: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
+        // Actions no state found takes: unreachable after a complete search, or not reached
+        // before the budget (`--max-distinct`) stopped it.
+        let missed: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
+        let (unreachable, not_reached) =
+            if coverage.complete { (missed, Vec::new()) } else { (Vec::new(), missed) };
         map.insert(
             "coverage".into(),
-            serde_json::json!({ "actions": actions, "unreachable": unreachable }),
+            serde_json::json!({
+                "complete": coverage.complete,
+                "actions": actions,
+                "unreachable": unreachable,
+                "budget_exhausted": not_reached,
+            }),
         );
     }
     to_string(&json)
@@ -347,17 +356,21 @@ pub fn requires_report(
                         trace.iter().map(|state| Step { program, state }).collect();
                     let args: Vec<JsonValue> = each(program, &probe.args).collect();
                     value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
+                    value["outcome"] = "reached".into();
                     value["probe"] = serde_json::json!({
                         "action": program.actions[goal.action.index()].name,
                         "args": serde_json::to_value(&args).expect("arguments are JSON"),
                     });
-                } else {
+                } else if goal.complete {
+                    value["outcome"] = "unreachable".into();
                     value["unreachable"] = serde_json::Value::Bool(true);
+                } else {
+                    value["outcome"] = "budget_exhausted".into();
                 }
                 value
             })
             .collect();
-        cov.insert("requires".into(), serde_json::Value::Array(entries));
+        cov.insert("guards".into(), serde_json::Value::Array(entries));
     }
     to_string(&json)
 }

@@ -430,9 +430,9 @@ fn cover_actions_gives_a_shortest_behavior_for_each_action() {
 #[test]
 fn cover_requires_gives_each_require_a_state_where_it_alone_refuses() {
     let (code, report) =
-        json(&["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "requires"]);
+        json(&["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"]);
     assert_eq!(code, 0, "{report}");
-    let requires = report["coverage"]["requires"].as_array().expect("requires");
+    let requires = report["coverage"]["guards"].as_array().expect("requires");
     let goals: Vec<(&str, u64, usize)> = requires
         .iter()
         .map(|r| {
@@ -479,9 +479,9 @@ fn cover_requires_gives_each_conjunct_of_a_require_its_own_goal() {
         "#,
     )
     .unwrap();
-    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "requires"]);
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
     assert_eq!(code, 0, "{report}");
-    let goals: Vec<(u64, Value, &str, usize)> = report["coverage"]["requires"]
+    let goals: Vec<(u64, Value, &str, usize)> = report["coverage"]["guards"]
         .as_array()
         .expect("requires")
         .iter()
@@ -502,7 +502,7 @@ fn cover_requires_gives_each_conjunct_of_a_require_its_own_goal() {
 fn cover_requires_pins_cases_and_keeps_existing_ones() {
     let dir = tempfile::tempdir().expect("a temporary directory").keep().join("cases");
     let out = dir.to_str().expect("a path");
-    let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "requires"];
+    let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"];
     let pin = |extra: &[&str]| {
         let mut all = args.to_vec();
         all.extend_from_slice(&["--pin", out]);
@@ -512,7 +512,7 @@ fn cover_requires_pins_cases_and_keeps_existing_ones() {
     let first = pin(&[]);
     assert_eq!(first.code, 0, "{}", first.stderr);
     let case: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("phase1b.require1.json")).expect("a case"),
+        &std::fs::read_to_string(dir.join("phase1b.guard1.json")).expect("a case"),
     )
     .expect("JSON");
     // Inputs only: a 1a in ballot 0, a1's promise, then the same promise again.
@@ -534,12 +534,38 @@ fn cover_requires_pins_cases_and_keeps_existing_ones() {
 }
 
 #[test]
+fn cover_guards_tells_a_spent_budget_from_an_unreachable_goal() {
+    let (code, report) = json(&[
+        "check",
+        "specs/paxos.spock",
+        "--model",
+        "three_acceptors",
+        "--cover",
+        "guards",
+        "--max-distinct",
+        "3",
+    ]);
+    assert_ne!(code, 0, "{report}");
+    let coverage = &report["coverage"];
+    assert_eq!(coverage["complete"], false, "{report}");
+    assert!(coverage["unreachable"].as_array().expect("a list").is_empty());
+    let outcomes: Vec<&str> = coverage["guards"]
+        .as_array()
+        .expect("guards")
+        .iter()
+        .map(|g| g["outcome"].as_str().expect("an outcome"))
+        .collect();
+    assert!(outcomes.contains(&"budget_exhausted"), "{outcomes:?}");
+    assert!(!outcomes.contains(&"unreachable"), "{outcomes:?}");
+}
+
+#[test]
 fn cover_requires_falls_back_to_short_circuit_goals_when_a_negated_require_is_undefined() {
     // `stop_smoking`'s `choose` finds a smoker only once its require holds, so negating the
     // require makes the action undefined; the goals keep only the requires before each one.
-    let (code, report) = json(&["check", "specs/cigarette_smokers.spock", "--cover", "requires"]);
+    let (code, report) = json(&["check", "specs/cigarette_smokers.spock", "--cover", "guards"]);
     assert_eq!(code, 0, "{report}");
-    let requires = report["coverage"]["requires"].as_array().expect("requires");
+    let requires = report["coverage"]["guards"].as_array().expect("requires");
     assert!(!requires.is_empty());
     for r in requires {
         assert_eq!(r["form"], "short_circuit");

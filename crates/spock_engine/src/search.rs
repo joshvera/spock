@@ -583,6 +583,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             started,
             last_progress: started,
             options,
+            budget_spent: false,
         };
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
             if let Some((outcome, depth)) = search.initial() {
@@ -752,6 +753,7 @@ fn run(
             started,
             last_progress: started,
             options,
+            budget_spent: false,
         };
         // The workers wait at the start of a task whenever this thread runs, so if it panics
         // they are released, and the check reports the bug.
@@ -763,9 +765,14 @@ fn run(
             };
             // Every level is still kept, so the coverage walks them again before the graph
             // checks; it is kept only if they pass too.
-            if cover && outcome == Outcome::Ok {
+            // A search the budget stopped still covers what it reached; what it didn't is
+            // reported as not reached within the budget, not as unreachable.
+            if cover && (outcome == Outcome::Ok || search.budget_spent) {
                 match search.cover() {
-                    Ok(found) => coverage = Some(found),
+                    Ok(mut found) => {
+                        found.complete = !search.budget_spent;
+                        coverage = Some(found);
+                    }
                     Err(message) => {
                         outcome = Outcome::Error { message, span: None, trace: Vec::new() }
                     }
@@ -788,7 +795,7 @@ fn run(
         shared.start.wait();
         match levels {
             Ok((outcome, depth, live, unchecked)) => {
-                let coverage = coverage.filter(|_| outcome == Outcome::Ok);
+                let coverage = coverage.filter(|_| outcome == Outcome::Ok || search.budget_spent);
                 let mut report = report(search.distinct, search.generated, depth, outcome);
                 report.unchecked = unchecked;
                 (report, live, coverage)
@@ -837,6 +844,8 @@ struct Search<'a, 'm> {
     started: Instant,
     last_progress: Instant,
     options: &'a Options,
+    /// Whether the search stopped at `options.max_distinct`.
+    budget_spent: bool,
 }
 
 impl Search<'_, '_> {
@@ -869,6 +878,7 @@ impl Search<'_, '_> {
             && self.distinct as u64 > max
         {
             let message = format!("stopped after {} distinct states (limit {max})", self.distinct);
+            self.budget_spent = true;
             return Some((Outcome::Error { message, span: None, trace: Vec::new() }, 1));
         }
         None
@@ -1015,6 +1025,7 @@ impl Search<'_, '_> {
             {
                 let message =
                     format!("stopped after {} distinct states (limit {max})", self.distinct);
+                self.budget_spent = true;
                 return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
             }
             self.progress(depth);

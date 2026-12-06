@@ -53,7 +53,12 @@ pub struct Report {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coverage {
     pub witnesses: Vec<(ActionId, Vec<State>)>,
+    /// The actions no state found takes a step of: unreachable when `complete`, and not
+    /// reached within the budget (`--max-distinct`) when not.
     pub unreachable: Vec<ActionId>,
+    /// Whether every reachable state was explored.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
