@@ -43,7 +43,11 @@ fn fails(n: i64, holds: &str, message: &str) {
     for backend in [Backend::MachineCode, Backend::Vm] {
         match check(n, holds, backend).outcome {
             Outcome::Error { message: m, .. } => {
-                assert_eq!(m, format!("evaluating State::holds: {message}"), "{holds} on {backend:?}")
+                assert_eq!(
+                    m,
+                    format!("evaluating State::holds: {message}"),
+                    "{holds} on {backend:?}"
+                )
             }
             outcome => panic!("{holds} on {backend:?}: not an error: {outcome:?}"),
         }

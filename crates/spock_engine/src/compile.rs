@@ -133,7 +133,12 @@ pub(crate) fn unbounded<'d>(mut domains: impl Iterator<Item = &'d Domain>) -> bo
 fn reads_back(p: &Program, value: &Expr, binders: &[(LocalId, Domain)]) -> bool {
     /// A binder and the components or fields to its part, outermost first.
     type Path = (LocalId, Vec<u32>);
-    fn walk(e: &Expr, lets: &mut Vec<(LocalId, Path)>, binders: &[LocalId], leaves: &mut Vec<Path>) -> bool {
+    fn walk(
+        e: &Expr,
+        lets: &mut Vec<(LocalId, Path)>,
+        binders: &[LocalId],
+        leaves: &mut Vec<Path>,
+    ) -> bool {
         if let Some(path) = path_of(e, lets, binders) {
             leaves.push(path);
             return true;
@@ -643,10 +648,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.folding = true;
         let result = self.expr(e, &mut Scope::new(locals)).ok();
         self.folding = false;
-        let result = result.map(|result| {
+        if result.is_some() {
             self.emit(Inst::Ret);
-            result
-        });
+        }
         // A closed comprehension calls nothing (`closed`), so this code has no subroutines,
         // and the functions pending are the main code's, to compile there.
         let mut code = std::mem::replace(&mut self.code, main);
