@@ -1,5 +1,6 @@
-# FuzzTLA (tlaplus/model-checker-hardening) campaigns with Spock as its generic checker
-# (redteam/fuzztla/README.md). Dispatch only, or a push that touches redteam/fuzztla.
+# A smoke check of the TLA+-to-Spock translator (redteam/fuzztla/README.md): a 200-entry
+# FuzzTLA campaign, Spock vs TLC, on a push that touches redteam/fuzztla. Real campaigns run
+# on a big machine (run-local.sh) and keep their reports in joshvera/model-checker-hardening.
 name: FuzzTLA
 
 on:
@@ -23,7 +24,7 @@ env:
   FUZZTLA_REPO: joshvera/model-checker-hardening
   FUZZTLA_REV: 4db5488140a07c1df9b31897fa1b9fbf920c3fdf
   MODE: ${{ inputs.mode || 'campaign' }}
-  ENTRIES: ${{ inputs.entries || '1000' }}
+  ENTRIES: ${{ inputs.entries || '200' }}
 
 jobs:
   fuzztla:

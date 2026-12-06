@@ -17,17 +17,21 @@ distinct-state count. The spock binary still reads no TLA+: the translator is a 
 
 ## Running
 
-Campaigns build FuzzTLA from Josh's fork, `joshvera/model-checker-hardening`, pinned by
-`FUZZTLA_REV` in the workflow (`run-local.sh` reads it too). Bump it after pulling upstream
-into the fork. Findings go to the fork only; nothing is filed on tlaplus/model-checker-hardening
-without Josh's say-so.
+Campaigns run on a big machine with a persistent corpus: `redteam/fuzztla/run-local.sh
+[ENTRIES] [CORPUS]` (JDK 25, Maven, Python 3, Rust). It builds FuzzTLA from Josh's fork,
+`joshvera/model-checker-hardening`, at `FUZZTLA_REV` in the workflow; bump it after pulling
+upstream into the fork. Disagreements land in `CORPUS/differ/` with each entry's TLA+, IR,
+envelope (both verdicts) and the triage CSVs. Grow a corpus with `fuzztla run --continue`.
 
-On GitHub Actions: `.github/workflows/fuzztla.yml` runs a 1,000-entry campaign on every push
-that touches this directory, and on dispatch (from `main`) with `entries` and `mode`. The
-disagreements and the triage CSVs are the `fuzztla-campaign` artifact, and also a base64
-tarball between `BEGIN-TARBALL` and `END-TARBALL` in the Campaign step's log.
+Results live on the fork, as upstream keeps its own: a campaign report in
+`docs/reports/corpusNN-spock-pbt.md`, real Spock bugs in `findings/spock/`, and intended
+Spock-vs-TLC differences in `conformance/`. Translator gaps are fixed here. Nothing is filed on
+tlaplus/model-checker-hardening without Josh's say-so.
 
-Locally (JDK 25, Maven, Python 3, Rust): `redteam/fuzztla/run-local.sh [ENTRIES] [CORPUS]`.
+GitHub Actions (`.github/workflows/fuzztla.yml`) only smoke-tests the translator: a fresh
+200-entry campaign on every push that touches this directory. Its disagreements are the
+`fuzztla-campaign` artifact, and a base64 tarball between `BEGIN-TARBALL` and `END-TARBALL` in
+the Campaign step's log.
 
 FuzzTLA limits each checker's memory with a systemd user scope, which CI runners and macOS
 lack, so campaigns set `[workflow.generic] max_heap_mb = 0` and `spock_tlc.py` limits spock's
