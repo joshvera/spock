@@ -57,7 +57,15 @@ pub fn validate_guards(
     };
     let only = forms.len() == 1;
     for form in forms {
-        let (augmented, planned) = augment(program, form);
+        let (mut augmented, planned) = augment(program, form);
+        // The goals go into a copy of `next` that the model steps by, so an action that calls
+        // `next` itself, as a `log` action may, still calls the model's own.
+        let next = program.model.next;
+        let mut stepping = augmented.actions[next.index()].clone();
+        stepping.name = format!("{}@goals", stepping.name);
+        augmented.actions[next.index()] = program.actions[next.index()].clone();
+        augmented.model.next = ActionId(augmented.actions.len() as u32);
+        augmented.actions.push(stepping);
         let mut map = vec![NO_GOAL; augmented.actions.len()];
         for (i, goal) in planned.iter().enumerate() {
             map[goal.goal.index()] = i as u32;

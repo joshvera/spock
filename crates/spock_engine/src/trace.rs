@@ -1984,7 +1984,9 @@ impl<'s> Check<'_, 's> {
         let mut succs = Vec::new();
         grow(m.store);
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
-            if emitted.overflow.is_none() {
+            let action = m.site(emitted.site).action as usize;
+            let goal = m.goals.get(action).is_some_and(|&g| g != NO_GOAL);
+            if emitted.overflow.is_none() && !goal {
                 let mut args = Vec::new();
                 args_of(m.site(emitted.site), emitted.regs, &mut args);
                 succs.push(Succ { site: emitted.site, args, slots: succ.to_vec() });
