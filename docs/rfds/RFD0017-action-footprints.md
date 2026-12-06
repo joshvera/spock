@@ -24,8 +24,8 @@ R = G ∪ U. Nothing in `spock_ir` changes. Every consumer is sound when the set
 large, and loses only precision.
 
 The consumers are RFD0016's: strict refusals under hidden actions, guard lints, and write and
-guard coverage, with `cover-writes`' own `writes.rs` folded in. **The pass does not merge
-without one of them shipped beside it.**
+guard coverage, with `writes.rs` moved onto the pass's site walk and paths. **The pass does
+not merge without one of them shipped beside it.**
 
 Partial-order reduction (POR) in multi-log search is out of scope; Future possibilities says
 when it could return, and the earlier sketch is an unreviewed
@@ -39,14 +39,15 @@ and actions get nothing. Work in flight needs the sets and derives them ad hoc o
 
 - **Strict refusals.** RFD0016's strict mode is exact only without hidden actions.
   `Session::enabled` (branch `goal-check`) answers whether an input is enabled in all, some
-  or none of the states the run could be in, but a static fact is stronger and cheaper: if
-  no hidden action's W meets an action's G, hidden steps cannot change whether that action
-  is enabled, and a refusal of it is the implementation's.
+  or none of the states the run could be in; a static fact is cheaper and known before the
+  run: if no hidden action's W meets an action's G, hidden steps cannot change whether that
+  action is enabled, and a refusal of it is the implementation's.
 - **Guard lints.** A guard whose G no action writes is constant. A goal reachable only
   through a hidden action's writes is ill-posed as a test target. Both are cheap and fail
   soft.
-- **Write coverage.** `cover-writes` computes write targets in its own `writes.rs`. A pass
-  that records write paths can replace it.
+- **Write coverage.** `writes.rs` is a mutant generator, not a write-set analysis. The pass
+  can give it its walk over `let`s and yields, its update paths, and which sites reach the
+  successor: a mutant of a `let` only guards read can't change a state.
 
 ## Goals
 
@@ -116,7 +117,9 @@ An action is a `Step` tree: `If { cond, then, otherwise: Stop }` for a `require`
 for `any`, `Bind` for a call to another action, `Yield(Expr)` for a successor. A write is not
 an IR node; it is the yielded expression, usually `Update { base: Local(self), updates }`
 with nested updates flattened to one path such as `[Field(m), Index(p), Field(a)]`. Slice b
-keeps those paths for W; the field grain is the path's first step.
+keeps paths for G as well as W, per action, branch and site (each `let` and yield); a field
+chain in a guard is a path too. Field grain, action unions and the union of hidden W are
+cached projections: the path's first step, and unions.
 
 Reads are every `Field(Local self, i)` in guards, `let` values, `OneOf` and `Random` domains,
 `Match` scrutinees, update values, path keys and bind arguments, and transitively the reads
@@ -140,6 +143,10 @@ Four constructs rule out a one-level scan:
 
 A yield that is not `Update { base: self }` writes every field. Hidden actions are analysed
 like any other; `use`, `..base` models, symmetry and views add no IR constructs.
+
+The pass runs on the model's `Program`, never on `writes.rs`'s copy with goal actions. A
+goal copy `a!k` has G(a), R(a) and the mutated expression's reads, and an empty W, since it
+yields `self` or nothing.
 
 ### The contract
 
@@ -175,9 +182,9 @@ The pass is the link no proof covers, so a debug-mode check runs it against the 
 | Consumer | Sets | Grain | Too large / too small |
 |---|---|---|---|
 | Strict refusals under hidden actions | G of the input's action; W of hidden actions | Field | More inconclusive refusals / a refusal blamed on the implementation that a hidden step caused |
-| Guard lints | G per conjunct; W of all actions; hidden W | Conjunct × field | Fewer lints / a constant guard reported as live, or the reverse |
+| Guard lints | G per conjunct; W of all actions; hidden W | Conjunct × path | Fewer lints / a constant guard reported as live, or the reverse |
 | Guard coverage | G per conjunct; hidden W ∩ G | Conjunct × path | Labelled noise / an ill-posed goal looks reachable |
-| Write coverage | W per branch and path | Branch × path | Unreachable targets, the gate fails closed / **false green** |
+| Write coverage | Sites, update paths per yield, which `let`s reach U or W | Branch × site × path | Mutants searched in vain / **false green** |
 | Step-property reads | Pre and post reads, from `Compiler::read` | Field | Skips fewer checks / misses a violation |
 
 ### Related issues found
@@ -189,14 +196,17 @@ The earlier draft found two issues that exist without footprints, tracked apart 
    without that node's hidden closure, while `step_many` closes and checks every interior
    cut. BFS explores every order, so the verdict is not order-dependent; the wart is that a
    trailing hidden step is checked only if an unrelated event is still pending on another
-   log. Whether that is a bug is a semantic question for Leo (question 1): RFD0008 says
-   hidden steps come "between any two events". A failing test is on branch
-   `final-closure-test`; whether single-log `spock trace` has the gap is unverified.
+   log. Single-log `spock trace` has the same gap: `step_many` closes only before an event
+   (read from the code at ba2895c, untested). Interior closure checks dead-end hidden
+   branches too, so verdicts aren't prefix-monotone: a trace can match while it and any one
+   more line fail on a state reachable before that line. A failing multi-log test is on
+   branch `final-closure-test`. Whether this is a bug is question 1.
 2. **Goal and `enabled` counts use raw states.** On branch `goal-check` (5a19498),
    `Progress::goal`, behind `Session::goal`, counts over the post-match candidate states
    without their hidden closure, and `Progress::enabled`, behind `Session::enabled`, uses the
-   same raw set as its denominator (`crates/spock_engine/src/trace.rs`). If question 1's
-   answer is yes, both should count over the closure.
+   same raw set as its denominator (`crates/spock_engine/src/trace.rs`). That raw set is
+   where the run was at its last line, the one point the log pins, so question 1's
+   recommendation keeps both on it and shows the closure's answer only when it differs.
 
 ## Drawbacks
 
@@ -238,29 +248,48 @@ The earlier draft found two issues that exist without footprints, tracked apart 
 
 ## Unresolved questions
 
-### Before acceptance (for Leo)
+### Before acceptance (for Leo; the literature is in [OQ])
 
-1. **Does a trace vouch for hidden steps after its last event?** RFD0008 says hidden steps
-   come "between any two events". If yes, multi-log search closes the final cut and goal
-   and `enabled` counts are over closures (Related issues found); if no, an invariant a
-   hidden step breaks after the last line is not a violation of that trace. This changes
-   verdicts regardless of footprints.
+1. **Does a trace vouch for hidden steps after its last event?** Should the checker close
+   over them and check invariants? Neither mode does (Related issues found), against
+   RFD0008's settled Q2(b), "every state a matching behavior can reach", which the sentence
+   ba2895c added contradicts. TLA+ trace specs stop at the last line [TV], weak evidence as
+   they skip interior hidden states too. As a check of the model, which Q2(b) is, a trailing
+   violation is definite. (a) Close and check: prefix-monotone; some passing traces fail.
+   (b) Out of scope: narrow RFD0008's "may go on past the last line" and Q2(b). (c) Close,
+   report "possibly": a new outcome, at odds with the interior's hard exit. Recommendation
+   (a), with goal and `enabled` evaluated at the last line, before the closure, and the
+   closure's answer shown only when it differs. Deciding: whether an invariant may assert
+   something about the system, which only logged states show.
 2. **Should write coverage, guard lints and strict-under-hidden all read from one engine pass
-   at path grain, with `writes.rs` folded in?** If not, the pass has too few consumers to
-   exist, and each keeps its own scan.
-3. **Which consumer ships with the pass?** (a) strict refusals under hidden actions, or (b)
-   guard lints. Recommendation (a): it widens where RFD0016's strict mode is exact, and
-   `Session::enabled` gives a dynamic answer to test it against.
+   at path grain?** `writes.rs` is a mutant generator: folding it in means sharing its site
+   walk, its update paths and a new bit, whether a site reaches the successor, that prunes
+   mutants which can't matter. LTSmin [KA] and ProB [BL; KL] share one analysis among
+   clients. (a) One pass at path grain, per action, branch and site, with function
+   summaries, not cloning: one checker for all, and one bug hits all. (b) Field grain, and
+   `writes.rs` keeps its walk: smaller, but walks drift and lints miss sub-field constants.
+   (c) A scan per consumer. Recommendation (a), keeping paths for G as well as W. Deciding:
+   the share of `--cover writes` mutants at `let`s no yield reads.
+3. **Which consumer ships with the pass?** No testbed has hidden actions and strict probes
+   together (Paxos is fully observed; the local Star model has no `hidden`), so (a) changes
+   no verdict run today, and `Session::enabled` already answers it dynamically. (a) Strict
+   refusals under hidden actions: engine-only, but a too-small footprint blames a correct
+   implementation. (b) Guard lints: smaller, fail soft, mostly overlap `--cover requires`.
+   (c) Both, behind flags. Recommendation (b), unless by Slice b a testbed with hidden
+   actions and strict probes exists and the static verdict agrees with `Session::enabled`
+   on every probe in it; then (a). Deciding: Paxos with a hidden message-loss action.
 
 ## Rollout
 
 1. **Slice a:** step-property reads via `Compiler::read` split by `Src` (`Src::Cur`,
    `Src::Next`), replacing `Fields::ALL` for step predicates. Independent of the pass.
-2. **Slice b:** `footprint.rs` at field grain with write paths, G per conjunct and domain, U,
-   W, function summaries, binds and `enabled`; the write check and perturbation over
-   `specs/` and the examples; `spock_oracle --baseline` shows no answer changes; and one
-   shipped consumer, strict refusals under hidden actions or guard lints (question 3).
-3. **Slice c:** write and guard coverage on the pass, folding in `writes.rs`.
+2. **Slice b:** `footprint.rs` at path grain for G and W, per action, branch and site, with
+   field grain as a projection; G per conjunct and domain, U, W, function summaries, binds
+   and `enabled`; the write check and perturbation over `specs/` and the examples;
+   `spock_oracle --baseline` shows no answer changes; and one shipped consumer, guard lints
+   as warnings, or strict refusals under hidden actions if question 3's condition holds.
+3. **Slice c:** write and guard coverage on the pass; `writes.rs` skips mutants at sites
+   that reach no successor, tested against what `specs/` killed before. The other consumer.
 4. **Slice d:** cut and width counters in multi-log reports, already on branch
    `multilog-counters`.
 
@@ -289,6 +318,7 @@ The earlier draft found two issues that exist without footprints, tracked apart 
 ## References
 
 - [R] Research notes "Spock action read and write footprints", incl. `por_alternatives.md`.
+- [OQ] Report "RFD0017 open questions literature", 2026-12-06.
 - [CL] E. Clarke. CMU 15-820A, lecture 7, partial order reduction.
 - [KA] G. Kant et al. LTSmin. TACAS 2015.
 - [PA] E. Pater. Partial Order Reduction for PINS. MSc thesis, Twente, 2011.
