@@ -381,6 +381,69 @@ pub fn requires_report(
     to_string(&json)
 }
 
+/// A mutant of what an action writes, with its source text and place, for a report.
+pub struct WriteEntry<'a> {
+    pub goal: &'a spock_engine::writes::WriteGoal,
+    /// The expression the mutant replaces, as written.
+    pub text: Option<String>,
+    pub location: Option<Location>,
+}
+
+/// [`coverage_report`], with each mutant of what an action writes: the behavior to a state
+/// where the action takes `input` and the mutant would write something else (RFD0016).
+pub fn writes_report(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    coverage: Option<&spock_engine::Coverage>,
+    writes: &[WriteEntry<'_>],
+    location: Option<Location>,
+) -> String {
+    let base = coverage_report(spec, program, report, coverage, location);
+    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
+    if let (Some(_), Some(cov)) =
+        (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut()))
+    {
+        let entries: Vec<serde_json::Value> = writes
+            .iter()
+            .map(|entry| {
+                let goal = entry.goal;
+                let name = &program.actions[goal.action.index()].name;
+                let mut value = serde_json::json!({
+                    "action": name,
+                    "mutant": goal.index,
+                    "op": goal.op.name(),
+                    "expression": entry.text,
+                    "with": goal.with,
+                    "at": entry.location,
+                });
+                if let Some((trace, input)) = &goal.witness {
+                    let steps: Vec<Step<'_>> =
+                        trace.iter().map(|state| Step { program, state }).collect();
+                    let args: Vec<JsonValue> = each(program, &input.args).collect();
+                    value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
+                    value["status"] = "reached".into();
+                    value["input"] = serde_json::json!({
+                        "action": name,
+                        "args": serde_json::to_value(&args).expect("arguments are JSON"),
+                    });
+                } else if goal.undefined {
+                    value["status"] = "undefined".into();
+                } else if goal.complete {
+                    value["status"] = "unreachable".into();
+                    value["unreachable"] = serde_json::Value::Bool(true);
+                } else {
+                    value["status"] = "budget_exhausted".into();
+                    value["searched_depth"] = goal.depth.into();
+                }
+                value
+            })
+            .collect();
+        cov.insert("writes".into(), serde_json::Value::Array(entries));
+    }
+    to_string(&json)
+}
+
 /// [`coverage_report`], with each require with `||`: its conditions, its rows of condition
 /// values with a behavior to each and the input then taken or refused, and each condition's
 /// pair of rows (RFD0016).
