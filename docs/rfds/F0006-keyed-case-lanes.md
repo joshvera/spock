@@ -1,9 +1,9 @@
 # F0006 - Guard cases in lanes on separate keys (exploration)
 
 - Feature Name: `keyed_case_lanes`
-- Status: Exploration, staged. Stage 1 needs no Spock change (it needs a test store, bugs
-  and a baseline) and may close it; nothing is built in Spock unless stage 2's
-  pre-registered rule passes. Runs only once someone owns Open question 1.
+- Status: **Closed at stage 1** (2026-12-06). F0004's walks and probes, or the stress
+  baseline, caught every class bug in at least 50 of 100 seeds at `k = 4`, in both reruns
+  (Outcome). Nothing is built.
 - Number: F0006 (fork-only)
 - Author: Josh Vera (drafted with Claude; nothing here is measured beyond what F0004's
   Evidence reports)
@@ -12,6 +12,26 @@
   [F0001](F0001-fork-extensions.md) (guard cases). Related:
   [F0002](F0002-action-footprints.md) (static footprints), which this exploration does not
   need.
+
+## Outcome
+
+Stage 1 ran as pre-registered in conformance-testbed's `crates/drivers/striped`.
+`PREREG.md` was committed before any class bug existed. Another agent wrote the three class
+bugs from `store.rs` alone, blind to the assertions and the harness. Caught at `k = 4`, out
+of 100 seeds, in two reruns:
+
+| Bug | Kind | F0004 (walks + probes) | Stress + assertions |
+|---|---|---|---|
+| `stale_row` | shared stripe state | 71, 72 | 98, 99 |
+| `total_guard` | guard reading stripe-wide state | 14, 19 | 100, 100 |
+| `held_leak` | guard-only leak | 5, 6 | 90, 89 |
+
+Neither oracle failed a run on the correct store, so both passed the gate. By the stage-1
+rule, F0006 closes. The baseline wins by asserting on state the model doesn't have:
+stripe totals, reservations and the ledger. F0004, which sees only the model's state,
+catches the two guard bugs only when a wrong decision leaves a visible mark. That points
+at F0004's Future possibilities (a rig's own assertions in lane runs), not at grouping
+cases by key.
 
 ## Summary
 
