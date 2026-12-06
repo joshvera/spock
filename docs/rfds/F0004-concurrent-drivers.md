@@ -50,9 +50,9 @@ generated `Lanes` trait, and a run record the harness writes. The worked example
 (`f0004-example/`) use today's `spock trace --log`, unchanged. All three are prototyped on
 branch `claude/rfd0019-prototype`. On a threaded bank store no correct run failed in 1,600;
 walks in lanes caught each of the three seeded state bugs, none of which showed in any
-one-lane run (torn transfer in about a third of the runs where it showed); barrier probes
-caught a bug that mostly shows as wrong refusals (14 runs of 123 where it showed, against 1
-of 122 without them); and held contract tests on a deposit caught each broken driver rule
+one-lane run (torn transfer in 35-49% of the runs where it showed, by `k`); barrier probes
+caught a bug that mostly shows as wrong refusals (14 runs of 123 where it showed, 12 of
+them by a strict refusal verdict, against 1 of 122 without them); and held contract tests on a deposit caught each broken driver rule
 in every run.
 
 ### Terms
@@ -243,8 +243,8 @@ RFD:
 - **No reused input.** A driver that retries inside a step method retries the same step; if
   the system applied it twice, the second is a step no line names, and the run diverges.
 
-The edges also need the lines to be right, which is a fourth rule, for the verdicts rather
-than the order:
+The verdicts need one more rule, about what the lines say rather than how they are
+ordered:
 
 - **`Shown` from inside the step.** What a lane line says is produced inside the step's
   atomic section ("What a lane line says"). A value read after the return may include
@@ -605,10 +605,12 @@ A run has no id beyond its record's path.
    open; measure on raft-rs before adding either.
 3. **The stop rule for raft-rs,** set before the run. Three seeded concurrency bugs,
    chosen and written down before the run, one of them guard-only. Lanes stay if walks at
-   `k > 1` catch at least one that walks and cases at `k = 1` don't; probes stay if, for at
-   least one, walks with probes catch it in at least 5 more of 100 seeds than the same walks
-   without, in each of two reruns (the bank store's reruns move counts by a few runs).
-   Otherwise that piece stops at the bank store.
+   `k > 1` catch at least one that walks and cases at `k = 1` don't. Probes stay if, for at
+   least one, walks with probes catch it in at least 10 more of 200 seeds (100 at `k = 2`
+   plus 100 at `k = 4`) than the same walks without, in each of two reruns. The bar is set
+   above the noise seen on the bank store, where the same walks with and without probes
+   differed by up to 4 runs on bugs probes can't see; the bank store's `leaked_hold` gives
+   +13. Otherwise that piece stops at the bank store.
 
 ## Evidence
 
@@ -663,9 +665,9 @@ another lost, or a nonzero counter at the end.
 |---|---|
 | A driver that keeps the contract makes no wrong edge | 14,996 edges, 0 wrong, from the two contract-keeping drivers over every store (10,250 of them in buggy-store runs). True by construction here: every ticket is taken before its step returns. It checks the lane code, not the contract |
 | A correct run passes | 0 of 1,600 runs at `k > 1` with a correct store and a contract-keeping driver failed: 400 walks with probes (this design), 400 walks, 400 cases, 400 held. No buggy-store run failed unless its bug showed |
-| Walks in lanes catch state bugs one lane can't | every lost update and overdraft that showed, in every workload; torn transfer in about a third of the runs it showed in |
+| Walks in lanes catch state bugs one lane can't | every lost update and overdraft that showed, in every workload; torn transfer in 35-49% of the runs it showed in, by `k` (22/61, 33/67; with probes 21/60, 31/67) |
 | Cases in lanes don't | lost update only: the cases' one taken transfer never overlaps another transfer or an audit |
-| Probes catch a guard-only bug | 14 of 123 runs where `leaked_hold` showed, against 1 of 122 for the same walks without probes; they change nothing for the state bugs (within a few runs, the rerun noise). The one no-probe catch, and some probe catches, are an overdraw after a lost release, not a refusal |
+| Probes catch a guard-only bug | 14 of 123 runs where `leaked_hold` showed, against 1 of 122 for the same walks without probes; they change nothing for the state bugs (within a few runs, the rerun noise). Of the 14, 12 are a refused probe the model enables (`failure` in `runs.csv.gz`), 1 a taken probe and 1 a lane line no order matches; the one no-probe catch is a lane line, an overdraw after a lost release. So the catch rests on `--strict` under `--log` |
 | Probe order matters | a fixed order (deposits first) caught `leaked_hold` in 0 of 20 trial runs, before the seeded order (not kept in `results/`): the deposits filled both accounts and every later guard passed |
 | The contract tests catch a broken rule | `early_count` and `ack_before_apply` fail *return before effect* 100/100, `late_clock` fails *clock read late* 100/100, every hold met and each with a wrong edge; the controls pass 400/400 with every hold they can meet met (0 errors). A hold a correct driver can always meet waits five times as long as one it can't |
 | Without them, a broken count or clock mostly passes | out of 200 runs at `k > 1`: `early_count` failed 12 case runs, 26 walk runs and 26 walk-and-probe runs (0 of each 100 walks at `k = 2`, 26 at `k = 4`); `late_clock` 19, 33 and 27 (13 and 20, 12 and 15 by `k`); every failure with a wrong edge. 40 walk runs and 42 walk-and-probe runs with a wrong edge passed |
@@ -720,8 +722,10 @@ order:
    probes the second.
 3. **`spock types --lanes`:** Rust and TypeScript, with `Shown`; the `redteam/codegen`
    corpus compiles it for every model (205 Rust modules, 410 TypeScript files).
-4. **A lane runner in the testbed,** from the bank crate's: walks, barrier, probes, run
-   record, and the two held tests as a template a rig fills in.
+4. **A lane runner in the testbed,** from the bank crate's: walks, barrier, probes, the
+   run record, and the two held tests per writing step as a template a rig fills in, with
+   transfer held as well as deposit. The record's `probes[]` and `counts` are specified here
+   but not prototyped: the bank crate writes its own `truth` and `last` fields.
 5. **raft-rs with lanes,** against Open question 3's stop rule, once its contract-v2 driver
    exists, with a threaded transport around it. The Paxos testbed is the wrong target: its
    implementation is sans-IO and single-threaded, so no bug there needs two inputs in

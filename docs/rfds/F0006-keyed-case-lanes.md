@@ -1,8 +1,9 @@
 # F0006 - Guard cases in lanes on separate keys (exploration)
 
 - Feature Name: `keyed_case_lanes`
-- Status: Exploration, staged. Stage 1 needs nothing new and may close it; nothing is built
-  unless stage 2's pre-registered rule passes.
+- Status: Exploration, staged. Stage 1 needs no Spock change (it needs a test store, bugs
+  and a baseline) and may close it; nothing is built in Spock unless stage 2's
+  pre-registered rule passes. Runs only once someone owns Open question 1.
 - Number: F0006 (fork-only)
 - Author: Josh Vera (drafted with Claude; nothing here is measured beyond what F0004's
   Evidence reports)
@@ -22,8 +23,9 @@ This document asks whether guard cases can come back into lanes if each run puts
 only cases on separate keys, so each case keeps its state and its last input, given after
 the barrier, is judged where it aims. The question is not whether that can be built but
 whether it finds anything F0004 doesn't. It is answered in two stages, set out here before
-anything is built. Stage 1 runs F0004 as specified on a model and implementation chosen to
-favour this idea; if walks already catch the bugs, the document closes there.
+anything is built. Stage 1 runs F0004 as specified, and an implementation-level baseline,
+on a model and implementation chosen to favour this idea; if either already catches the
+bugs, the document closes there.
 
 It was first drafted to wait for F0002's static footprints, bound to argument values. That
 binding is a non-goal of F0002, and its other consumers don't need it, so this exploration
@@ -65,70 +67,84 @@ finding; if not, it is a grouping bug, which the run record must let a reader te
 
 A case is concrete: its inputs are fixed values. Its *keys* are the values of the
 arguments the rig declares as keys (`Account` for the bank), over all its inputs, plus
-every key whose value changes along its witness in the model, plus every key if any input's
-guard or update ranges over the whole domain (the bank's `audit()` reads every account, so
-it conflicts with every case). Two cases conflict if their keys meet. A run takes a set of
+every key whose value changes along its witness in the model, plus the keys the rig
+declares an action reads beyond its arguments: all of them for an action that reads the
+whole domain (the bank's `audit()` reads every account, so it conflicts with every case),
+or a fixed key a guard names. The rig declares these, as it declares key arguments; F0002's
+action-level read sets could check the declaration but are not needed for it. Two cases conflict if their keys meet. A run takes a set of
 pairwise non-conflicting cases, deals them to `k` lanes, gives the prefixes under F0004's
 clocks, and after the barrier gives each last input alone, refused ones first, then F0004's
 probes. Cases with an empty prefix aim at the initial state and are left out.
 
 The declaration is the rig's claim, as the driver contract is: a wrong one shows as misses,
 never as a wrong verdict, since `spock trace` judges the run as F0004 does whatever was
-grouped.
+grouped. Hence the miss gate below: on the correct store, an arm's grouping must give no
+misses at all before its misses count as catches.
 
-## Stage 1: does F0004 already catch the class?
+**Cases per key.** `--cover guards` gives one case per guard conjunct, on whichever key its
+shortest witness picked, so a four-account model still yields about seven cases. When the
+model is symmetric in the key type, a case with its key values permuted is again a
+behavior of the model; the harness makes one copy per permutation onto unused keys and
+checks each with `spock cases check` before use. A model that isn't symmetric in its keys
+doesn't qualify.
+
+## Stage 1: does F0004, or a race detector, already catch the class?
 
 On a model and implementation meeting the conditions below, with the class bugs seeded,
-run F0004 as specified (walks plus probes, cases at `k = 1`) and the implementation-level
-baseline, at `k` = 2 and 4, 100 seeds each.
+run F0004 as specified (walks plus probes, cases at `k = 1`) and the baseline, at `k` = 2
+and 4, 100 seeds each, two reruns.
 
-- **Model and implementation:** at least four keys, at least two balance-dependent guard
-  cases per key whose keys are that key alone, and an implementation with one of the shared
-  structures above. The bank store at four accounts over a striped store is the candidate;
-  its two-account version doesn't qualify, since every one of its seven cases touches A
-  (`audit()` reads both accounts).
+- **Model and implementation:** at least four keys, symmetric in them, at least two
+  balance-dependent guard cases whose keys are one key alone (after copying per key, above),
+  and an implementation with one of the shared structures above. The bank store at four
+  accounts over a striped store is the candidate; its two-account version doesn't qualify,
+  since every one of its seven cases touches A (`audit()` reads both accounts).
 - **Bugs:** three of the class (one stripe-state bug, one global-counter guard, one
   guard-only leak), each written by someone other than the author of the grouping (another
   thread, given only the store and the class description), or taken from a real report of a
   striped or sharded store. F0004's four seeded bugs on the same keys are controls.
+- **Baseline:** the same walks, the same driver-call budget, as `k` threads on the store
+  built with ThreadSanitizer, plus the store's own debug assertions. A catch is a race report
+  in the store's code or a failed assertion.
 
-**Rule, set before the run.** If F0004 catches every class bug in at least 5 of 100 seeds at
-`k = 4`, in each of two reruns, this document closes: walks suffice. Otherwise stage 2.
+**Rule, set before the run.** The document closes if, for every class bug, F0004 or the
+baseline catches it in at least 50 of 100 seeds at `k = 4`, in both reruns: the class is
+already served, and a feature for it would add cost for a margin no one needs. Otherwise
+stage 2, for the bugs neither catches that often.
 
 ## Stage 2: arms against F0004
 
 Each arm runs at `k` = 2 and 4, 100 seeds, two reruns, with the same budget of driver calls
-per run as arm A (its walk inputs plus probes), cutting groups or walks to fit:
+in lanes per run as arm A (its walk inputs plus probes), cutting groups or walks to fit; the
+`k = 1` cases run in every arm and are not counted.
 
 - **A:** F0004 as specified.
 - **B:** cases grouped by key, as above, then probes.
 - **C:** one guard case in lane 1, and in the other lanes walks restricted to inputs whose
   declared keys are not the case's. Needs no grouping, only the key declaration.
-- **D:** A with walks biased toward guard boundaries: each lane draws, with probability 1/2,
-  among inputs whose require holds by at most one unit in the state the lane last saw (its
-  own line's `Shown` and the barrier's), else uniformly. Needs no keys at all.
 
 A catch is a failed run (a line no behavior matches, or a failed refusal), attributed to a
 case's last input, a probe, or a lane line. For B and C a *miss* of a case that is as
 expected in its own `1 fresh` runs also counts, as the non-interference oracle, reported
-apart.
+apart, and only if the arm's runs on the correct store had no miss at all (the miss gate:
+a miss there means the grouping, not the store, is wrong, and the arm's misses are void).
 
-**Rule, set before the run.** An arm passes if, for at least one class bug, it catches it in
-at least 5 more of 100 seeds at `k = 4` than A does, in each rerun, without any control bug
-or correct run failing more often than under A. Of the arms that pass, the cheapest (D, then
-C, then B) is specified in a feature RFD that replaces this document; the baseline's result
-is reported beside it, and if the baseline catches the same bug in every seed, the feature
-RFD has to say what Spock adds (the model's verdict, a shrinkable case) or not be written.
-If no arm passes, this document closes and F0004's choice stands.
+**Rule, set before the run.** An arm passes if, for at least one class bug left by stage 1,
+it catches it in at least 10 more of 100 seeds at `k = 4` than A does, in each rerun, with
+misses counted only under the gate, and without any control bug or correct run failing more
+often than under A. Of the arms that pass, the cheaper (C, then B) is specified in a feature
+RFD that replaces this document, which reports the baseline beside it and says what Spock
+adds over it for that bug (the model's verdict, a case a person can replay). If no arm
+passes, this document closes and F0004's choice stands.
 
 A positive result shows the arm catches bugs of a class chosen to suit it, on one store;
 the feature RFD names that limit. A negative one closes the question for the class.
 
 ## Costs, if B were built
 
-- A grouping step in the harness (greedy colouring of the conflict graph), and the aim
-  outcome and refused-first ordering F0004 dropped.
-- A key declaration per rig, and the rule that a wrong one shows only as misses.
+- A grouping step in the harness (greedy colouring of the conflict graph), the per-key
+  copies, and the aim outcome and refused-first ordering F0004 dropped.
+- A key declaration per rig, with the miss gate as its only check.
 - Fewer cases per run as models share state: a guard over a whole map conflicts with every
   case.
 
@@ -137,15 +153,17 @@ the feature RFD names that limit. A negative one closes the question for the cla
 - **Cases in lanes on a shared store** (F0004's earlier draft): measured; aim falls to
   0-6% for balance-dependent guards.
 - **A store per case:** nothing overlaps, so nothing is tested beyond `k = 1`.
-- **Static key-grain footprints** (F0002 bound to arguments): sound where the declaration is
-  a claim, but F0002 lists the binding as a non-goal, no other consumer needs it, and a
-  concrete case can give its keys directly.
+- **Static key-grain footprints** (F0002 bound to arguments): F0002 lists the binding as a
+  non-goal, no other consumer needs it, and a concrete case can give its keys directly.
+- **Walks biased toward guard boundaries:** needs each lane to know how far a guard is from
+  false, in a state it sees only partly (its own `Shown`) while other lanes run; no API
+  gives that. Revisit only if stage 2's arms all fail and walks miss the boundary states.
 - **Partial-order reduction from footprints** in Slice 3's search: dropped from F0002 by
   measurement (the ideal saving on the widest testbed run was 4.55x).
 
 ## Open questions
 
-1. Who writes the striped four-account store and the class bugs, so the bugs are blind to
-   the arms.
-2. Whether D's "holds by at most one unit" generalizes past integer guards; if not, D is a
-   bank-store heuristic and is reported as such.
+1. Who writes the striped four-account store, the class bugs (blind to the arms) and the
+   baseline harness. Until someone does, this document waits; if no one is assigned by the
+   time F0004's raft-rs run (its Rollout 5) is done, it closes as not pursued and keeps one
+   paragraph in F0004's Future possibilities.
