@@ -169,9 +169,16 @@ type is renamed by each generator of the group, one transposition per type. Any 
 an error at the constant: "symmetry over Acceptor, but the constant LEADER isn't the same
 when its atoms are renamed". TLC checks the assumptions and never this. So when a model's
 constants break both, spock reports the false assumption, as TLC does, and so it does under
-liveness, which it refuses under a symmetry (2026-11-29, raised by the syntax session). Constants are values, so this check is exact. Code that names an atom of a
-permuted type, or chooses one by spock's order (`choose`, `min`), can also break
-symmetry, and isn't checked (Unresolved questions).
+liveness, which it refuses under a symmetry (2026-11-29, raised by the syntax session). Constants are values, so this check is exact. A spec can't name an atom, and
+`min` and `max` take `Set<Int>`, so the one way left for code to break the symmetry is
+`choose` over values whose type mentions a permuted type: it picks the least match in
+spock's order, and when several values match, renaming the atoms changes which one. Whether
+several can match depends on the reachable states, so loading the model warns at each such
+`choose` the search runs (`spock_types::symmetry`, 2026-12-06), and names a model of the file
+without the symmetry, or one to add, to compare answers with. A condition that pins one
+value, `x == e` or `Some(x) == e` as a conjunct, doesn't warn. On a two-atom model whose
+invariant depends on which atom `choose` returns, the check finds the violation without the
+symmetry and reports ok with it.
 
 ### Liveness
 

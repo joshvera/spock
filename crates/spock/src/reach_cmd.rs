@@ -1,18 +1,22 @@
-//! `spock reach X.spock --inputs FILE [--goal rest|state] [--model NAME] [--max-distinct N]
-//! [--json]`: replays a
+//! `spock reach X.spock --inputs FILE [--model NAME] [--max-distinct N] [--json]`: replays a
 //! behavior's inputs (a pinned case: a JSON array of `{action, args}`) in a model from an
-//! initial state, then searches the model breadth-first for a shortest behavior to each state
-//! the replay went through ([`spock_engine::walk::Reach`]). The search stops once it has found
-//! them all, so it costs the states up to the deepest one's shortest depth, not the model's.
+//! initial state, then searches the model breadth-first, for each place `i` of the replay, for
+//! a shortest behavior to a state the inputs from `i` on replay from
+//! ([`spock_engine::walk::Reach`]). The search stops once it has found them all, so it costs
+//! the states up to the deepest one's shortest depth, not the model's.
 //!
 //! A shrinker uses it to jump: a failing input's prefix up to its `i`th input can be swapped
-//! for the shortest behavior to the same model state, and the rest of the input still
-//! replays from there. Whether the implementation still fails is for the shrinker to check.
+//! for place `i`'s behavior, and the rest of the input still replays from there. Whether the
+//! implementation still fails is for the shrinker to check.
 //!
-//! The JSON: `replayed`, how many inputs the model took (from the initial state that took the
-//! most); `paths`, for each state of the replay (the initial one first), its shortest behavior
-//! as `spock check --json` writes a trace, or `null` if the search stopped (at
-//! `--max-distinct`) first; and `complete`.
+//! The JSON: `replayed`, how many inputs the model took; `paths`, for each place (the initial
+//! state first), its shortest behavior as `spock check --json` writes a trace, or `null` if
+//! the search stopped first; `complete`; and `stopped`, `null` or `max_distinct`. A model or
+//! inputs it refuses give `refused`: `kind` (`symmetry`, `constraints`, `no_initial_state`,
+//! `not_taken`, `ambiguous`), `at` (the 0-based input, for the last two) and `message`.
+//!
+//! Exit codes: 0 when every place was reached, 17 when `--max-distinct` stopped the search
+//! first, and 150 for refused inputs or models, an engine error or a spec error.
 
 use std::process::ExitCode;
 
@@ -20,6 +24,14 @@ use spock_engine::Options;
 use spock_report::json;
 
 use crate::{SPEC_ERROR, load};
+
+/// The exit code for a search `--max-distinct` stopped before it reached every place.
+const INCOMPLETE: u8 = 17;
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Goal {
+    Rest,
+}
 
 #[derive(clap::Args)]
 pub struct ReachArgs {
@@ -31,13 +43,10 @@ pub struct ReachArgs {
     /// The inputs: a JSON array of `{"action": NAME, "args": [..]}`.
     #[arg(long, value_name = "FILE")]
     inputs: String,
-    /// What to search for at each place `i`: `rest` (the default), any state the inputs from
-    /// `i` on replay from; or `state`, the state the replay is in after `i` inputs. Each
-    /// place's shortest behavior, then the rest of the inputs, is a behavior of the model
-    /// either way. `rest` is what shortens a shrinker's cases: on models that keep history,
-    /// every state a walk reaches is already at its shortest depth.
-    #[arg(long, value_name = "GOAL", default_value = "rest")]
-    goal: String,
+    /// What to search for at each place: only `rest` (a state the rest of the inputs replay
+    /// from) is left. Kept so older callers that pass `--goal rest` still run.
+    #[arg(long, value_enum, default_value_t = Goal::Rest, hide = true)]
+    goal: Goal,
     /// Stop the search after this many distinct states.
     #[arg(long, value_name = "N")]
     max_distinct: Option<u64>,
@@ -94,33 +103,47 @@ pub fn run(args: ReachArgs) -> ExitCode {
             values.iter().map(|v| json::value_json(&program, v)).collect();
         *want == serde_json::Value::Array(got)
     };
-    let goal = match args.goal.as_str() {
-        "state" => spock_engine::walk::Goal::State,
-        "rest" => spock_engine::walk::Goal::Rest,
-        other => {
-            eprintln!("spock reach: --goal is state or rest, not {other}");
-            return ExitCode::from(SPEC_ERROR);
-        }
-    };
+    let Goal::Rest = args.goal;
     let reach = spock_engine::walk::Reach {
         inputs: inputs.len(),
         matches: &matches,
-        goal,
         found: Default::default(),
     };
     let options =
         Options { progress: false, max_distinct: args.max_distinct, ..Options::default() };
     let report = spock_engine::reach(&program, &options, &reach);
     let found = reach.found.into_inner().expect("the reach");
-    let error = match &report.outcome {
-        spock_engine::Outcome::Ok => None,
-        // A search the budget stopped still has what it found.
-        _ if !found.paths.is_empty() => Some(format!("{:?}", report.outcome)),
-        other => {
-            eprintln!("spock reach: {other:?}");
+    if let Some(why) = found.refused {
+        if args.json {
+            let out = serde_json::json!({
+                "version": 1,
+                "spec": spec,
+                "model": program.model.name,
+                "inputs": inputs.len(),
+                "refused": {"kind": why.kind(), "at": why.at(), "message": why.message("reach")},
+            });
+            println!("{out}");
+        }
+        eprintln!("spock reach: {}", why.message("reach"));
+        return ExitCode::from(SPEC_ERROR);
+    }
+    // A search the budget stopped still has what it found; any other stop is an error.
+    match &report.outcome {
+        spock_engine::Outcome::Ok => {}
+        _ if found.budget_spent => {}
+        spock_engine::Outcome::Error { message, .. } => {
+            eprintln!("spock reach: {message}");
             return ExitCode::from(SPEC_ERROR);
         }
-    };
+        other => {
+            eprintln!(
+                "spock reach: the initial states fail the check (exit {})",
+                other.exit_code()
+            );
+            return ExitCode::from(SPEC_ERROR);
+        }
+    }
+    let stopped = (!found.complete).then_some("max_distinct");
     if args.json {
         let paths: Vec<serde_json::Value> = found
             .paths
@@ -128,13 +151,14 @@ pub fn run(args: ReachArgs) -> ExitCode {
             .map(|p| p.as_ref().map_or(serde_json::Value::Null, |t| json::trace_json(&program, t)))
             .collect();
         let out = serde_json::json!({
+            "version": 1,
             "spec": spec,
             "model": program.model.name,
             "inputs": inputs.len(),
             "replayed": found.replayed,
             "complete": found.complete,
             "distinct": report.distinct,
-            "stopped": error,
+            "stopped": stopped,
             "paths": paths,
         });
         println!("{out}");
@@ -146,9 +170,9 @@ pub fn run(args: ReachArgs) -> ExitCode {
                 None => println!("{i:>4}: not reached"),
             }
         }
-        if let Some(e) = error {
-            println!("stopped: {e}");
+        if stopped.is_some() {
+            println!("stopped at --max-distinct {}", args.max_distinct.unwrap_or_default());
         }
     }
-    ExitCode::SUCCESS
+    if found.complete { ExitCode::SUCCESS } else { ExitCode::from(INCOMPLETE) }
 }
