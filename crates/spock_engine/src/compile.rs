@@ -373,6 +373,7 @@ pub(crate) fn compile(
     let init = c.action_entry(model.init, false)?;
     c.splits = false;
     let next = c.action_entry(model.next, true)?;
+    let log = model.log.map(|id| c.log_entry(id)).transpose()?;
     let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<Predicate>> {
         fns.iter()
             .map(|f| {
@@ -412,6 +413,7 @@ pub(crate) fn compile(
         [&assumptions, &invariants, &initial, &step_properties, &constraints, &step_constraints];
     let entries = [init, next]
         .into_iter()
+        .chain(log.iter().map(|p| p.entry))
         .chain(predicates.into_iter().flatten().map(|p| p.entry))
         .chain(terminal.iter().map(|p| p.entry))
         .chain(params.values().map(|p| p.entry))
@@ -424,6 +426,7 @@ pub(crate) fn compile(
         vars,
         init,
         next,
+        log,
         assumptions,
         types,
         invariants,
@@ -701,6 +704,27 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Ret);
         self.check_size()?;
         Ok(Entry { at, result: 0 })
+    }
+
+    /// The model's `log` action, `(self, line) -> State`: from the current state, with the
+    /// line in the one register of its parameters (RFD0008 Slice 2).
+    fn log_entry(&mut self, id: ActionId) -> R<Param> {
+        let p = self.p;
+        let a = &p.actions[id.index()];
+        self.span = a.span;
+        let at = self.label();
+        self.place(at);
+        let mut scope = Scope::new(a.locals.len());
+        scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
+        let line = self.reg();
+        scope.set(LocalId(1), Bind::Reg(line));
+        self.actions.push(Frame { action: id, args: Vec::new(), names: true });
+        let body = self.body(id);
+        self.step(&body, &mut scope, Yield::Emit)?;
+        self.actions.pop();
+        self.emit(Inst::Ret);
+        self.check_size()?;
+        Ok(Param { entry: Entry { at, result: 0 }, params: vec![line] })
     }
 
     /// A check on the state, or on a step: `self`, and `next`, read the fields of `srcs`.

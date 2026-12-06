@@ -17,6 +17,9 @@ pub enum TraceEvent {
     Step { action: String, args: Vec<Value>, state: Value },
     /// An unnamed step or stutter observation (`saw`).
     Saw { state: Value },
+    /// A line of the system's own log, for the model's `log` action to map to steps
+    /// (RFD0008 Slice 2), with what the code sees of the state after it, if anything.
+    Line { line: Value, state: Value },
     /// A pre-formatted trace JSON object (`{"action": ..., "args": ..., "state": ...}`).
     Raw(Map<String, Value>),
 }
@@ -44,6 +47,12 @@ impl TraceEvent {
         Self::Saw { state: to_json(state) }
     }
 
+    /// A line of the system's own log (`{"line": ...}`): a value of the type of the model's
+    /// `log` action's line, as serde writes it.
+    pub fn line(line: impl Serialize) -> Self {
+        Self::Line { line: to_json(line), state: Value::Null }
+    }
+
     /// Serializes this event to one NDJSON line as `spock trace` reads it.
     pub(crate) fn into_json_line(self) -> String {
         let obj = match self {
@@ -58,6 +67,14 @@ impl TraceEvent {
                 let mut map = Map::new();
                 map.insert("action".to_owned(), Value::String(action));
                 map.insert("args".to_owned(), Value::Array(args));
+                if !state.is_null() {
+                    map.insert("state".to_owned(), state);
+                }
+                map
+            }
+            Self::Line { line, state } => {
+                let mut map = Map::new();
+                map.insert("line".to_owned(), line);
                 if !state.is_null() {
                     map.insert("state".to_owned(), state);
                 }

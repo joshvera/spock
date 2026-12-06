@@ -1070,6 +1070,10 @@ impl Serialize for WhyJson<'_> {
                     lists.iter().map(|args| each(program, args).collect()).collect();
                 map.serialize_entry("arguments", &lists)?;
             }
+            Why::NotNext { step } => {
+                map.serialize_entry("kind", "not_next")?;
+                map.serialize_entry("step", &Step { program, state: step })?;
+            }
             Why::Differs { step, differences } => {
                 map.serialize_entry("kind", "differs")?;
                 map.serialize_entry("step", &step.as_ref().map(|state| Step { program, state }))?;

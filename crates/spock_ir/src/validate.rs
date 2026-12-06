@@ -666,6 +666,22 @@ impl<'p> Validator<'p> {
                 ));
             }
         }
+        if let Some(id) = m.log {
+            let action = self.action_id(id, m.span)?;
+            if id == m.init
+                || id == m.next
+                || action.params != 2
+                || !is_state(action.locals.first())
+            {
+                return Err(invalid(
+                    action.span,
+                    format!(
+                        "log action {} must take self: State and one line, and not be init or next",
+                        action.name
+                    ),
+                ));
+            }
+        }
         let bool_ty = p.tys.iter().position(|t| *t == Type::Bool).map(|i| Ty(i as u32));
         let predicate = |id: FnId, states: usize, what: &str| -> Result {
             let f = self.fn_id(id, m.span)?;

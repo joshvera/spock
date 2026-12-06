@@ -305,6 +305,21 @@ impl<'c, 's> Vm<'c, 's> {
         r
     }
 
+    /// [`Vm::run`] of `param`'s code with `args` in its parameters' registers.
+    pub fn run_with(
+        &mut self,
+        heap: &mut Heap<'s>,
+        param: &Param,
+        args: &[Word],
+        cur: &[Word],
+        emit: Sink<'_, 's>,
+    ) -> Result<bool> {
+        for (reg, arg) in param.params.iter().zip(args) {
+            self.regs[*reg as usize] = *arg;
+        }
+        self.run(heap, &param.entry, cur, emit)
+    }
+
     /// Calls function `func` with the arguments at `args`, to return to `ret` with the result
     /// in `dst`, and returns where its body starts. Only a function's own body uses its
     /// registers, loops and builders, so they are kept for its return only when the function
