@@ -16,9 +16,12 @@
 //! Scratch values. A search makes far more values than its states hold: the sets, maps and
 //! tuples its guards, invariants and actions build on the way. While the search runs
 //! ([`Store::begin_epoch`]), a writer interns a value the table doesn't have into its own
-//! scratch arena instead, indexed by a table only it reads. A writer looks in its scratch
-//! first, then in the shared table, so within an epoch it has one word for each value: the
-//! values it reads come from states stored before the epoch began, which are shared. A value
+//! scratch arena instead, indexed by a table only it reads. A writer looks in the shared table
+//! first, where most values are, and in its scratch when the value is missing there or was
+//! put there in this epoch (after the writer may have made it in its scratch), so within an
+//! epoch it has one word for each value: the values it reads come from states stored before
+//! the epoch began, which are shared. The search's first epoch begins after the initial
+//! states are found, since every worker builds the same values there. A value
 //! that is to outlive the epoch, a stored state's above all, is copied into the shared table
 //! by [`StoreWriter::promote`]. A new epoch, which the search begins after each level while
 //! its workers wait, empties every scratch arena for reuse. Scratch arenas are arenas
@@ -460,6 +463,12 @@ pub(crate) fn put_rehashed(slots: &[AtomicU64], mask: usize, hash: u64, raw: u64
     }
 }
 
+/// Whether an entry of `kind` holds bits rather than values: a large integer's words and a
+/// bit vector's are bits, which may look like any word.
+fn holds_bits(kind: Kind) -> bool {
+    matches!(kind, Kind::Big | Kind::BitVec)
+}
+
 /// Puts `raw`, an entry of hash `hash`, in a scratch index, which has a free slot.
 fn put_index(index: &mut [u64], hash: u64, raw: u64) {
     let mask = index.len() - 1;
@@ -541,8 +550,9 @@ impl<'s> StoreWriter<'s> {
             return self.shared(kind, words, hash, true).expect("inserted");
         }
         debug_assert!(
-            words.iter().all(|w| !self.store.is_scratch(*w)
-                || (w.id() >> WRITER_SHIFT) as usize == self.store.writers + self.writer),
+            holds_bits(kind)
+                || words.iter().all(|w| !self.store.is_scratch(*w)
+                    || (w.id() >> WRITER_SHIFT) as usize == self.store.writers + self.writer),
             "another writer's scratch value"
         );
         let hash = entry_hash(kind, words);
@@ -587,9 +597,7 @@ impl<'s> StoreWriter<'s> {
             return *shared;
         }
         let (kind, words) = self.store.entry(word.id());
-        // A large integer's and a scalar's words are bits, not values.
-        let bits = matches!(kind, Kind::Big | Kind::BitVec);
-        let shared = if bits || words.iter().all(|w| !self.store.is_scratch(*w)) {
+        let shared = if holds_bits(kind) || words.iter().all(|w| !self.store.is_scratch(*w)) {
             let hash = entry_hash(kind, words);
             self.shared(kind, words, hash, true).expect("inserted")
         } else {
@@ -879,6 +887,20 @@ pub(crate) mod tests {
         READ.set(0);
         drop(store);
         assert_eq!(READ.get(), 1, "one chunk made, of {CHUNKS} in each of two arenas");
+    }
+
+    #[test]
+    fn a_large_integers_bits_in_scratch_are_not_read_as_values() {
+        let store = Store::new(8, 1);
+        let mut w = store.writer(0);
+        store.begin_epoch();
+        // Bits whose tag field is no tag a value has (127), as i64::MAX's are.
+        let bits = Word::from_bits(i64::MAX as u64);
+        let big = w.intern(Kind::Big, &[bits]);
+        assert!(store.is_scratch(big));
+        assert_eq!(w.intern(Kind::Big, &[bits]), big);
+        let shared = w.promote(big);
+        assert_eq!(store.get(shared), (Kind::Big, &[bits][..]));
     }
 
     #[test]
