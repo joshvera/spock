@@ -297,8 +297,9 @@ Each goal is reached by a shortest behavior, from the engine's breadth-first sea
 gives short repros and is stable as the spec changes. Shortest behaviors also take the
 shortest way around the logic under test: model-checker traps averaged about one step and
 found fewer seeded faults than random tests in Heimdahl et al. [HGW]. Random prefixes are
-future work (question 9). Enumerating every distinct bounded input to a goal, as #37 and #39
-ask, is a separate mode, not part of this RFD.
+future work; question 9 recommends goals for the values an action computes instead.
+Enumerating every distinct bounded input to a goal, as #37 asks, is a separate mode, not
+part of this RFD.
 
 ### Drivers
 
@@ -466,15 +467,26 @@ seeded faults (Rollout).
    - (b) `--pin` writes nothing from such a run, as spock-pin.
 
    Recommendation (a). Why does spock-pin refuse the crossing level?
-9. **More than one input per goal.** One shortest witness per goal misses bugs on a longer
-   route: on Multi-Paxos, two extra witnesses from a seeded random prefix caught one more
-   of 12 seeded bugs, and a third caught nothing. A seed would be a parameter like
-   `--max-distinct`, in RFD0002's cache key.
-   - (a) seeded random prefixes, seed 0 always the shortest witness;
-   - (b) only deterministic enumeration of distinct witnesses, as #37 and #39 ask.
+9. **More than one input per goal.** One shortest witness per goal can miss a bug that
+   needs a value the shortest route never gives. On the testbed's Multi-Paxos, a follower
+   that refuses every commit notice after slot 1 survives actions, guards, strict replay and
+   writes: each witness of `handle_commit_notice` commits slot 1 only, since
+   `let s = n.commit_up_to + 1` is 1 on the shortest route. Two seeded random walks of 8
+   steps before a shortest suffix caught it (14 steps); a third caught nothing new, and
+   one other bug was caught only by the shortest witness. A goal for each reachable value of
+   `s`, written by hand as a `seek_*` model, reaches `s == 2` in 10 steps and the notice,
+   passes on the implementation, and fails on the bug ("refused handle_commit_notice(s2)").
+   - (a) seeded random prefixes, seed 0 always the shortest witness, the seed a parameter
+     in RFD0002's cache key;
+   - (b) deterministic enumeration of distinct witnesses up to a bound, as #37 asks;
+   - (c) a goal for each reachable value of each value an action computes from its state
+     and arguments and then uses in a guard or a write (`let s = ...`), each a shortest
+     witness, as #39 asks for user-named projections.
 
-   No recommendation: the fork dropped its random-prefix prototype as fragile, and one
-   bug on one protocol is not enough to choose.
+   Recommendation (c): it needs no randomness, gives the shortest witness for the value, and
+   names why each case exists. (b) grows with every interleaving of independent steps, and
+   shortest witnesses of one goal differ mostly in arguments, not route. The fork dropped
+   its random-prefix prototype as fragile.
 
 ## Rollout
 
