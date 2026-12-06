@@ -30,6 +30,7 @@ pub(crate) mod threads;
 pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
+pub mod walk;
 
 pub use report::{Coverage, Ending, Options, Outcome, Report, State, Value};
 pub use rt::MAX_ELEMENTS;

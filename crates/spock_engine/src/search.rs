@@ -1378,6 +1378,26 @@ impl Search<'_, '_> {
             }
         }
         let mut coverage = Coverage::default();
+        if let Some(walk) = crate::walk::get() {
+            let mut found = self.walked(walk, &wanted)?;
+            for &action in &wanted {
+                if let Some(trace) = found.remove(&action) {
+                    coverage.witnesses.push((ActionId(action), trace));
+                    first.remove(&action);
+                    continue;
+                }
+                match first.remove(&action) {
+                    Some((level, parent, k, succ)) => {
+                        let mut trace = self.trace(level, parent);
+                        let fields = self.fields(&succ[..compiled.vars]);
+                        trace.push(self.step_of(parent, k, fields));
+                        coverage.witnesses.push((ActionId(action), trace));
+                    }
+                    None => coverage.unreachable.push(ActionId(action)),
+                }
+            }
+            return Ok(coverage);
+        }
         for &action in &wanted {
             match first.remove(&action) {
                 Some((level, parent, k, succ)) => {
@@ -1397,6 +1417,131 @@ impl Search<'_, '_> {
             coverage.witnesses.push((ActionId(action), trace));
         }
         Ok(coverage)
+    }
+
+    /// The random-prefix witnesses (prototype, see [`crate::walk`]): a seeded walk of
+    /// `walk.steps` steps from a random initial state, then for each wanted action a shortest
+    /// suffix from the walk's last state to a step of it. An action no state reachable from
+    /// there takes gets the walk's latest state that takes it, if any; the rest are left out,
+    /// for the caller's shortest witnesses.
+    fn walked(
+        &mut self,
+        walk: crate::walk::Walk,
+        wanted: &[u32],
+    ) -> Result<std::collections::HashMap<u32, Vec<State>>, String> {
+        use std::collections::{HashMap, VecDeque};
+        let started = Instant::now();
+        let shared = self.shared;
+        let compiled = shared.compiled;
+        let vars = compiled.vars;
+        let mut rng = crate::walk::Rng::new(walk.seed);
+        let inits = self.frontiers[0].clone();
+        let init = inits[rng.below(inits.len())];
+        // SAFETY: every id here came from this set.
+        let start = as_words(unsafe { shared.seen.get(init) })[..vars].to_vec();
+        // Each successor of `cur`: its action, and its slots.
+        let successors = |this: &mut Self, cur: &[Word]| -> Result<Vec<(u32, Vec<Word>)>, String> {
+            let mut out = Vec::new();
+            this.walk
+                .run(&mut this.heap, &compiled.next, cur, &mut |_, succ, emitted| {
+                    out.push((compiled.code.sites[emitted.site as usize].action, succ[..vars].to_vec()));
+                    Ok(true)
+                })
+                .map_err(|err| format!("running next for the walk: {}", err.message))?;
+            Ok(out)
+        };
+        // The walk: each state, and the successor index that left it.
+        let mut path: Vec<(Vec<Word>, u64)> = Vec::new();
+        let mut cur = start.clone();
+        // For each wanted action, the latest walk state that takes it, and the step's index.
+        let mut on_walk: HashMap<u32, (usize, u64)> = HashMap::new();
+        for _ in 0..walk.steps {
+            let succs = successors(self, &cur)?;
+            for (i, (action, _)) in succs.iter().enumerate() {
+                on_walk.insert(*action, (path.len(), i as u64));
+            }
+            // Stutters don't move the walk; the goal steps of `--cover requires` and
+            // `--cover conditions` are stutters, so the walk is the same with or without them.
+            let moves: Vec<usize> = (0..succs.len()).filter(|&i| succs[i].1 != cur).collect();
+            if moves.is_empty() {
+                break;
+            }
+            let pick = moves[rng.below(moves.len())];
+            path.push((cur.clone(), pick as u64));
+            cur = succs[pick].1.clone();
+        }
+        let prefix_len = path.len();
+        // A shortest suffix from the walk's end: a BFS, each node its slots, its parent and
+        // the successor index that reached it.
+        let mut nodes: Vec<(Vec<Word>, usize, u64)> = vec![(cur.clone(), usize::MAX, 0)];
+        let mut index: HashMap<Vec<Word>, usize> = HashMap::new();
+        index.insert(cur.clone(), 0);
+        let mut queue = VecDeque::from([0usize]);
+        let mut hit: HashMap<u32, (usize, u64)> = HashMap::new();
+        let left = |hit: &HashMap<u32, (usize, u64)>| wanted.iter().filter(|a| !hit.contains_key(a)).count();
+        let mut expanded = 0usize;
+        while let Some(n) = queue.pop_front() {
+            if left(&hit) == 0 {
+                break;
+            }
+            expanded += 1;
+            let here = nodes[n].0.clone();
+            for (i, (action, succ)) in successors(self, &here)?.into_iter().enumerate() {
+                hit.entry(action).or_insert((n, i as u64));
+                if !index.contains_key(&succ) {
+                    index.insert(succ.clone(), nodes.len());
+                    queue.push_back(nodes.len());
+                    nodes.push((succ, n, i as u64));
+                }
+            }
+        }
+        // The behaviors: the walk's states, then the suffix.
+        let mut found = HashMap::new();
+        let (mut from_end, mut from_walk, mut suffix_total) = (0, 0, 0);
+        for &action in wanted {
+            let steps: Vec<(Vec<Word>, u64)> = if let Some(&(n, k)) = hit.get(&action) {
+                let mut suffix = vec![(nodes[n].0.clone(), k)];
+                let mut m = n;
+                while nodes[m].1 != usize::MAX {
+                    let parent = nodes[m].1;
+                    suffix.push((nodes[parent].0.clone(), nodes[m].2));
+                    m = parent;
+                }
+                suffix.reverse();
+                from_end += 1;
+                suffix_total += suffix.len();
+                path.iter().cloned().chain(suffix).collect()
+            } else if let Some(&(at, k)) = on_walk.get(&action) {
+                from_walk += 1;
+                path[..at].iter().cloned().chain([(walk_state(&path, at, &cur), k)]).collect()
+            } else {
+                continue;
+            };
+            let mut trace = vec![self.values(init)];
+            for (state, k) in steps {
+                let succ = {
+                    let succs = successors(self, &state)?;
+                    succs[k as usize].1.clone()
+                };
+                let fields = self.fields(&succ);
+                trace.push(self.step_from(&state, |i, _| i == k, fields));
+            }
+            found.insert(action, trace);
+        }
+        eprintln!(
+            "walk seed {}: {} steps, suffix search {} states in {:.1?}; {} of {} goals after the walk \
+             (mean suffix {:.1}), {} on the walk, {} left to the shortest",
+            walk.seed,
+            prefix_len,
+            expanded,
+            started.elapsed(),
+            from_end,
+            wanted.len(),
+            if from_end > 0 { suffix_total as f64 / from_end as f64 } else { 0.0 },
+            from_walk,
+            wanted.len() - from_end - from_walk,
+        );
+        Ok(found)
     }
 
     fn values(&self, id: StateId) -> State {
@@ -1434,13 +1579,25 @@ impl Search<'_, '_> {
     fn step_where(
         &mut self,
         parent: StateId,
+        is_it: impl FnMut(u64, &[Word]) -> bool,
+        fields: Vec<Value>,
+    ) -> State {
+        let shared = self.shared;
+        // SAFETY: every id here came from this set.
+        let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
+        self.step_from(&cur, is_it, fields)
+    }
+
+    /// [`Self::step_where`] from the state whose slots are `cur`.
+    fn step_from(
+        &mut self,
+        cur: &[Word],
         mut is_it: impl FnMut(u64, &[Word]) -> bool,
         fields: Vec<Value>,
     ) -> State {
         let shared = self.shared;
         let (program, store) = (shared.program, shared.store);
-        // SAFETY: every id here came from this set.
-        let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
+        let cur = cur.to_vec();
         let (mut i, mut site) = (0, None);
         let _ =
             self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, succ, emitted| {
@@ -2084,4 +2241,9 @@ fn expand_level<'s>(
             }
         }
     }
+}
+
+/// The walk's state at `at`: a state the walk left, or its last.
+fn walk_state(path: &[(Vec<Word>, u64)], at: usize, last: &[Word]) -> Vec<Word> {
+    path.get(at).map_or_else(|| last.to_vec(), |(state, _)| state.clone())
 }

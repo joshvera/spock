@@ -155,6 +155,14 @@ struct CheckArgs {
     /// existing case is never replaced.
     #[arg(long, value_name = "DIR", requires = "cover")]
     pin: Option<std::path::PathBuf>,
+    /// With `--cover`, take each witness after a random walk (prototype): a walk of
+    /// `--walk-steps` steps chosen by seed N from a random initial state, then a shortest
+    /// suffix to the goal.
+    #[arg(long, value_name = "N", requires = "cover")]
+    walk_seed: Option<u64>,
+    /// The random walk's length [default: 8].
+    #[arg(long, value_name = "N", requires = "walk_seed")]
+    walk_steps: Option<u32>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
     #[arg(long)]
     symbolic: bool,
@@ -245,6 +253,12 @@ fn check(args: CheckArgs) -> ExitCode {
         progress: true,
         max_distinct: args.max_distinct,
     };
+    if let Some(seed) = args.walk_seed {
+        spock_engine::walk::set(spock_engine::walk::Walk {
+            seed,
+            steps: args.walk_steps.unwrap_or(8),
+        });
+    }
     let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
     let spec = args.spec.as_str();
     let loaded = if args.symbolic {
