@@ -219,6 +219,10 @@ enum Kind<'a> {
     Error {
         message: &'a str,
         location: Option<Location>,
+        /// Why: `undefined` (a value the spec asked for doesn't exist), `limit` (more than
+        /// spock builds or searches) or `internal`. None for an error before any check ran.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<&'static str>,
     },
 }
 
@@ -236,7 +240,9 @@ pub fn report(
         Outcome::PropertyViolated { name, .. } => Kind::StepProperty { name },
         Outcome::TemporalViolated { name, .. } => Kind::Property { name },
         Outcome::Deadlock { .. } => Kind::Deadlock,
-        Outcome::Error { message, .. } => Kind::Error { message, location },
+        Outcome::Error { message, kind, .. } => {
+            Kind::Error { message, location, cause: Some(kind.name()) }
+        }
     };
     let (back_to, back_step) = match &report.outcome {
         Outcome::TemporalViolated { trace, ending, .. } => {
@@ -581,7 +587,7 @@ pub fn spec_error(
         version: 1,
         spec,
         model,
-        outcome: Kind::Error { message, location },
+        outcome: Kind::Error { message, location, cause: None },
         distinct: 0,
         generated: 0,
         depth: 0,

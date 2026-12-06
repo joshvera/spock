@@ -1,0 +1,19 @@
+{
+  "exit": 20,
+  "report": {
+    "depth": 6,
+    "distinct": 6,
+    "generated": 6,
+    "model": "budget",
+    "outcome": {
+      "cause": "budget",
+      "kind": "error",
+      "location": null,
+      "message": "stopped after 6 distinct states (limit 5)"
+    },
+    "spec": "crates/spock/tests/fixtures/causes.spock",
+    "trace": [],
+    "unchecked": [],
+    "version": 1
+  }
+}

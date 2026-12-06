@@ -1238,3 +1238,19 @@ fn a_cover_list_takes_each_familys_fallback_in_the_one_search() {
         "{all}"
     );
 }
+
+#[test]
+fn an_error_says_whether_a_value_was_undefined_or_a_limit_was_hit() {
+    let path = "crates/spock/tests/fixtures/causes.spock";
+    for (model, cause) in [("undefined", "undefined"), ("limit", "limit")] {
+        let (code, report) = json(&["check", path, "--model", model, "--no-cache"]);
+        assert_eq!(code, 150, "{model}: {report}");
+        assert_eq!(report["outcome"]["kind"], "error", "{model}: {report}");
+        assert_eq!(report["outcome"]["cause"], cause, "{model}: {report}");
+    }
+    // A search cut short by its budget is neither an answer nor an error in the spec.
+    let (code, report) =
+        json(&["check", path, "--model", "budget", "--max-distinct", "5", "--no-cache"]);
+    assert_eq!(code, 20, "{report}");
+    assert_eq!(report["outcome"]["cause"], "budget", "{report}");
+}
