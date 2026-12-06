@@ -428,7 +428,7 @@ the case, for a shortest behavior to any state the rest of the inputs replays fr
 stops once it has them all. That behavior followed by the rest of the inputs is a behavior
 of the model. (An earlier `--goal state`, the exact state the replay is in, gained nothing
 on these models and is gone; `--goal rest` is still accepted.) Exit 0 when every place was
-reached, 17 when `--max-distinct` stopped the search first (`stopped: "max_distinct"`), and
+reached, 20 (the budget code, as `spock check`'s) when `--max-distinct` stopped the search first (`stopped: "max_distinct"`), and
 150 with `refused.kind` `symmetry`, `constraints`, `not_taken` or `ambiguous` (an input the
 model takes to two states), and `refused.at`, the input, for the last two. The memo of
 which states the rest replays from is keyed on the whole state, not a hash.

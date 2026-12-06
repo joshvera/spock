@@ -15,8 +15,8 @@
 //! inputs it refuses give `refused`: `kind` (`symmetry`, `constraints`, `no_initial_state`,
 //! `not_taken`, `ambiguous`), `at` (the 0-based input, for the last two) and `message`.
 //!
-//! Exit codes: 0 when every place was reached, 17 when `--max-distinct` stopped the search
-//! first, and 150 for refused inputs or models, an engine error or a spec error.
+//! Exit codes: 0 when every place was reached, 20 (the budget code, docs/exit-codes.md) when
+//! `--max-distinct` stopped the search first, and 150 for refused inputs or models, an engine error or a spec error.
 
 use std::process::ExitCode;
 
@@ -26,7 +26,7 @@ use spock_report::json;
 use crate::{SPEC_ERROR, load};
 
 /// The exit code for a search `--max-distinct` stopped before it reached every place.
-const INCOMPLETE: u8 = 17;
+const INCOMPLETE: u8 = 20;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Goal {

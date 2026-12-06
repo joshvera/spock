@@ -107,11 +107,11 @@ fn a_model_with_constraints_is_refused() {
 }
 
 #[test]
-fn a_search_the_budget_stops_exits_17_and_says_so() {
+fn a_search_the_budget_stops_exits_20_and_says_so() {
     let (_, walk) = run(&["walk", "specs/barrier.spock", "--json", "--seed", "1", "--steps", "30"]);
     let walk = inputs(&walk["trace"]);
     let (code, report) = reach_in("specs/barrier.spock", &walk, &["--max-distinct", "3"]);
-    assert_eq!(code, 17, "{report}");
+    assert_eq!(code, 20, "{report}");
     assert_eq!(report["complete"], false);
     assert_eq!(report["stopped"], "max_distinct");
     assert!(report["paths"].as_array().unwrap().iter().any(Value::is_null));
@@ -119,7 +119,7 @@ fn a_search_the_budget_stops_exits_17_and_says_so() {
     let (_, walk) = run(&["walk", "specs/channel.spock", "--json", "--seed", "1", "--steps", "30"]);
     let walk = inputs(&walk["trace"]);
     let (code, report) = reach_in("specs/channel.spock", &walk, &["--max-distinct", "3"]);
-    assert_eq!(code, 17, "{report}");
+    assert_eq!(code, 20, "{report}");
     assert_eq!(report["stopped"], "max_distinct");
 }
 
