@@ -10,7 +10,9 @@
 //! - `symmetry-choose` (warning, `soundness`): a `choose` the search runs may break the
 //!   model's symmetry ([`spock_types::symmetry`]).
 //! - `symmetry-undeclared` (note, `exact`): an atom type that a symmetry could permute. With
-//!   `--measure`, the model is checked with and without it, and the answers compared.
+//!   `--measure`, the model is checked with and without it, and the answers compared; when
+//!   the budget stops either search, the states each found within the deepest level both
+//!   finished are compared instead (`at_depth`).
 //! - `dead-action` (warning, `spec-bug`): an action of `next` no reachable state takes, from
 //!   `spock check --cover actions`. Its implementation goes untested.
 //! - `redundant-guard` (note, `simplify`): a `require` that never alone refuses its action in
@@ -358,8 +360,34 @@ fn compare(without: &Program, with: &Program, budget: u64) -> Value {
     if both && reduced.distinct > 0 {
         out["factor"] = json!(plain.distinct as f64 / reduced.distinct as f64);
         out["same_answer"] = json!(answer(&plain.outcome) == answer(&reduced.outcome));
+    } else if let Some((depth, a, b)) = equal_depth(&plain, &reduced, budget)
+        && b > 0
+    {
+        // The budget stopped a search: compare the states each found within the deepest
+        // level both finished. A symmetry's factor there is close to its final one; another
+        // reduction's may still grow with depth, so this is a lower bound, not an estimate.
+        out["at_depth"] = json!({
+            "depth": depth,
+            "without": a,
+            "with": b,
+            "factor": a as f64 / b as f64,
+        });
     }
     out
+}
+
+/// The deepest level both searches finished, and the distinct states each had found by then.
+fn equal_depth(a: &Report, b: &Report, budget: u64) -> Option<(usize, u64, u64)> {
+    // A complete search's counts stop changing, and trailing equal levels are trimmed.
+    let at = |r: &Report, i: usize| -> Option<u64> {
+        let levels = &r.search.as_ref()?.distinct_by_depth;
+        levels.get(i).copied().or_else(|| levels.last().copied().filter(|_| r.distinct < budget))
+    };
+    let deepest = |r: &Report| r.search.as_ref().map_or(0, |s| s.distinct_by_depth.len());
+    let finished = |r: &Report| if r.distinct < budget { usize::MAX } else { deepest(r) };
+    let depth = finished(a).min(finished(b)).min(deepest(a).max(deepest(b)));
+    let i = depth.checked_sub(1)?;
+    Some((depth, at(a, i)?, at(b, i)?))
 }
 
 fn summary(report: &Report, budget: u64) -> Value {
@@ -431,6 +459,16 @@ fn text(model: &str, lints: &[Lint]) -> String {
             };
             out += &format!("  measured without: {}\n", side("without"));
             out += &format!("  measured with:    {}\n", side("with"));
+            if let Some(d) = m.get("at_depth") {
+                out += &format!(
+                    "  measured: {:.1}x fewer states within depth {} ({} vs {}), the deepest \
+                     level both finished before the budget\n",
+                    d["factor"].as_f64().unwrap_or(0.0),
+                    d["depth"],
+                    d["without"],
+                    d["with"]
+                );
+            }
             if let Some(f) = m["factor"].as_f64() {
                 let same = m["same_answer"].as_bool() == Some(true);
                 out += &format!(
