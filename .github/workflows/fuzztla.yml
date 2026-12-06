@@ -42,7 +42,7 @@ jobs:
           java-version: "25"
           cache: maven
       - name: Build FuzzTLA
-        run: cd mch && make package && ./bin/fuzztla --version
+        run: cd mch && mvn -B -q -DskipTests package && ./bin/fuzztla --version
       - name: Build spock
         if: env.MODE != 'capture'
         run: cargo build --release -p spock-cli
