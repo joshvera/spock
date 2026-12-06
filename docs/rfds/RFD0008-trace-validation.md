@@ -528,10 +528,10 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 | 0 | `matches` | A behavior matches every line, and every gate passed. |
 | 12 | `invariant` | A state a behavior matching up to `line` can reach violates `name`. |
 | 13 | `step_property` | Such a step violates the step property `name`. |
-| 14 | `diverges` | No behavior matches `line`; `misses` say why. |
+| 14 | `diverges` | No behavior matches `line`; `misses` say why. With `--strict`, also a refused input enabled in all of F: `refused` names it. |
 | 16 | `gate_failed` | It matches, but a gate asked for (`--require-*`, `--max-stutters`) failed: `errors`. |
 | 17 | `mapping_error` | No behavior matches `line`, and from every state `misses` names, the log action maps it only to states no step of `next` reaches (`not_next`, `step_not_next`): the mapper or the log is wrong, not the run. |
-| 18 | `inconclusive` | Reserved: `--strict` can't decide a refusal. |
+| 18 | `inconclusive` | `--strict`: more refusals than `--max-inconclusive` are enabled in some but not all of F (`count`, `max`). |
 | 150 | `error` | The spec, the trace or a flag has an error, or the check stopped. |
 
 **The JSON report** (`--json`, version 2) has one schema for one trace, `--depth-first` and
@@ -546,6 +546,30 @@ breadth first; and in `logs` mode, on a divergence, `frontier`: each furthest cu
 mode can't honour is an `error`, never ignored. Golden files for every kind and mode are in
 `crates/spock/tests/golden/trace/`. Version 1, before Dec 2026, was one trace's only, called
 a failed gate `coverage`, and `--log` printed the engine's raw `LogsReport`.
+
+### Refused inputs (`--strict`)
+
+A driver that offers the system an input the model's state says nothing about, and sees
+it refused, records the refusal as a line of its own: `{"refused": true, "action":
+"State::recv", "args": [2]}`. It is no step of the run. `spock trace --strict` judges each in
+F, the states the run could be in after the lines before it, closed under hidden steps (the
+reference semantics' closure, checked as there):
+
+- **failed** if the input is enabled in every state of F: no behavior of the model refuses
+  it. The check stops there, as at a line no behavior matches: `diverges` (14), with
+  `refused`.
+- **passed** if it is enabled in none.
+- **inconclusive** if in some: what the trace says can't tell. Counted; more than
+  `--max-inconclusive` (default 0) is `inconclusive` (18). Log more, or stop hiding the
+  action that makes the states differ.
+
+Enabled means a step of `next` with the input's action and arguments exists from the
+state, whatever it leads to, even a state that breaks an invariant. A line that fails
+before a refusal is the verdict, and the refusal isn't judged. A refused input names an
+action, sees no state, and comes after the initial state; it is one trace's, searched
+breadth first, so `--log` and `--depth-first` refuse `--strict`. The engine's query is
+`Session::enabled`; the JSON report adds `strict`: each refusal's `line`, `action`, `args`,
+`enabled`, `candidates` and `verdict`, and the counts.
 
 ### The library
 

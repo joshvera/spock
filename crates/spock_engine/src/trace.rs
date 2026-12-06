@@ -627,13 +627,15 @@ impl Session {
         })
     }
 
-    /// Whether `event` could be the trace's next in each state the run could be in: from how
-    /// many a step, after any hidden steps, matches it. An event that names only an action
-    /// and its arguments asks whether that input is enabled, as a driver's strict refusal
-    /// does (RFD0016). It changes nothing. Before the first event, the run is in no state.
-    /// An error, its `at` the event's index, where the event can't be read, the step from a
-    /// state stops the check (an invariant or a property fails, the spec fails), or there
-    /// was no stack.
+    /// Whether the input `event` names is enabled in the states the run could be in, as a
+    /// driver's strict refusal asks (`spock trace --strict`, RFD0016): those right after the
+    /// last event closed under hidden steps, F, counting each state from which a step of
+    /// `next` with the event's action and arguments, to a state that matches what it saw,
+    /// exists, whatever that step leads to. Refusing it is wrong when it is enabled in all of
+    /// F, right when in none, and undecided otherwise. It changes nothing. Before the first
+    /// event, the run is in no state. An error where the event names no action or can't be
+    /// read (its `at` the event's index), a state of F breaks an invariant or a property
+    /// (the prefix's own verdict), the spec fails, or there was no stack.
     pub fn enabled(&mut self, event: &Event) -> Result<Enabled, Outcome> {
         let Session { model, progress } = self;
         let at = progress.events.len();
@@ -791,6 +793,12 @@ impl Progress {
             self.lines.truncate(before.0);
             return Err(Outcome::Error { message, span: None, at: Some(i), behavior: Vec::new() });
         }
+        if self.lines[i].action.is_none() {
+            self.events.truncate(before.0);
+            self.lines.truncate(before.0);
+            let message = format!("line {}: a refused input names an action", event.line);
+            return Err(Outcome::Error { message, span: None, at: Some(i), behavior: Vec::new() });
+        }
         let Machines { heap, vm, checks } = machines;
         let (events, lines) = (&self.events[..], &self.lines[..]);
         let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
@@ -811,11 +819,8 @@ impl Progress {
             }
         };
         for &from in &closure {
-            match check.step(heap, vm, checks, i, &[from]) {
-                Ok(Stepped::Matched(after)) => {
-                    enabled.push(after.iter().any(|&a| check.nodes.parent(a) == from));
-                }
-                Ok(Stepped::Missed(_)) => enabled.push(false),
+            match check.takes(heap, vm, i, from) {
+                Ok(takes) => enabled.push(takes),
                 Err(stop) => {
                     stopped = Some(check.stopped(i, stop));
                     break;
@@ -1543,10 +1548,6 @@ impl Nodes {
         &self.slots[id as usize * self.vars..][..self.vars]
     }
 
-    fn parent(&self, id: u32) -> u32 {
-        self.nodes[id as usize].parent
-    }
-
     fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -1696,6 +1697,42 @@ impl<'s> Check<'_, 's> {
             Ok((closure, _)) => Ok(closure),
             Err(stop) => Err(self.stopped(last, stop)),
         }
+    }
+
+    /// Whether `from` has a step of `next` that event `i` names: its action, with arguments
+    /// that match, to a state that matches what the event saw. A step counts whatever it
+    /// leads to, even a state that breaks an invariant: this asks only whether one exists
+    /// (`--strict`, RFD0016). Nothing is kept or checked. An event that names no action, or a
+    /// line of the system's log, has no step to ask about.
+    fn takes(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        i: usize,
+        from: u32,
+    ) -> Result<bool, Stop> {
+        let m = &self.m;
+        let line = &m.lines[i];
+        let Some((action, pats)) = &line.action else { return Ok(false) };
+        let cur: Vec<Word> = self.nodes.slots(from).to_vec();
+        let (generated, mut args, mut found) = (&mut self.generated, Vec::new(), false);
+        grow(m.store);
+        let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
+            *generated += 1;
+            let site = m.site(emitted.site);
+            if site.action != *action {
+                return Ok(true);
+            }
+            args_of(site, emitted.regs, &mut args);
+            let overflow = emitted.overflow;
+            found = m.args_match(site, &args, &cur, succ, overflow, pats)
+                && m.state_matches(succ, overflow, &line.state);
+            Ok(!found)
+        });
+        if let Err(error) = run {
+            return Err(Stop::Spec { error, from: Some(from) });
+        }
+        Ok(found)
     }
 
     /// The states the run could be in after event `i`, from the states `before` it could be

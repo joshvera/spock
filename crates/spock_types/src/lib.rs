@@ -23,7 +23,7 @@ pub use lower::{
     lower, lower_abstract, lower_with_expect, lower_with_expect_abstract, lower_with_expect_files,
 };
 pub use spock_syntax::{Disk, Files};
-pub use trace::trace;
+pub use trace::{Probe, strict_trace, trace};
 
 #[inline(always)]
 pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
