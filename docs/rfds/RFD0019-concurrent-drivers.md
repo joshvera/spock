@@ -95,7 +95,9 @@ driver counts returns itself, in one process, and writes the counts as Slice 3's
   given the driver keeps the rules below.
 - No timestamps, no inferred order, no order a driver claims but didn't wait for.
 - Keep case files, goal ids and the driver contract as they are.
-- Keep `k = 1` exactly RFD0016's sequential replay.
+- Keep RFD0016's sequential replay as it is. In this RFD, `k = 1` *means* that replay: one
+  case per fresh instance, one trace, with its gates (`--require-all-fields --max-stutters
+  0`), and no lanes or barrier. Lanes start at `k = 2`.
 - Report a case whose last input didn't get its expected outcome, so a suite can't pass on
   runs that tested nothing.
 
@@ -167,12 +169,17 @@ unnamed line lets a step no line names pass: a deposit that also adds 1 to B, wh
 response doesn't show, matches, because the barrier line is read as `deposit(B, 1)`
 (`absorb`, exit 0). That is why the barrier must match only a stutter.
 
-After the barrier the harness gives each case's last input alone. A guard case's last input
+After the barrier the harness gives each case's last input alone, through `Driver`. A
+taken one already works on trunk: the example's `taken` run adds two last inputs to `last`
+and matches "in the order a:2 b:2 a:3 last:2 last:3 last:4". A guard case's last input
 is a probe the model refuses at the goal. The implementation refuses it, and the harness
 writes a refused line after the barrier in `last`. With this RFD's second change,
 `spock trace --strict --log ...` judges it over F, the states at the cut where every lane is
 done: refused as expected if the input is enabled in none of F, a failure if in all,
-inconclusive if in some.
+inconclusive if in some. The example's `probe` run is the same check on the order `spock
+trace` found, written as one trace, which trunk's `--strict` takes today: refusing
+`transfer(B, A, 2)` passes (B holds 1), and refusing `deposit(A, 1)` fails, exit 14,
+"enabled in 1 of 1 state the run could be in: no behavior refuses it".
 
 ## Reference-level explanation
 
@@ -247,8 +254,10 @@ atomic, applied to the driver: a step's result is produced inside the step, a la
 
 The generated `Driver` returns `Applied` from a step and gives state only through
 `observe`, with `&mut self`. Lanes call steps at once and need each step's result, so
-`spock types --lanes` adds a second trait. A rig implements both: `Driver` for `init`,
-`observe` (called only at the barrier) and `close`, and `Lanes` for the steps:
+`spock types --lanes` adds a second trait. A rig implements all of both: `Lanes` for the
+prefix inputs, which lanes give at once, and `Driver` for `init`, the barrier's `observe`,
+`close`, and the last inputs, which run after the barrier through `Driver`'s step methods,
+each followed by `observe`, as in RFD0016:
 
 ```rust
 pub enum Stepped { Took(Observation), Refused(String), Unsupported(String) }
@@ -281,9 +290,12 @@ export function dispatchLanes(lanes: Lanes, step: Action): Promise<Stepped>;
 ### The barrier and the last inputs
 
 When every lane has finished, no input is in flight. `observe` then reads a state no lane
-is changing, provided the system takes no steps of its own when no input is in flight
-(every step of the model is driven, or `hidden`) and `observe` reads the state atomically,
-under the system's locks or from a snapshot.
+is changing, provided the system takes no non-hidden step of its own when no input is in
+flight (every non-hidden step of the model is driven) and `observe` reads the state
+atomically, under the system's locks or from a snapshot. A model with hidden actions is in
+scope: the system may still take hidden steps while idle, so the barrier's state is one of
+the states hidden steps reach, which is what F's closure under hidden steps already
+allows.
 
 The harness writes a log of its own, `last`:
 
@@ -291,7 +303,9 @@ The harness writes a log of its own, `last`:
 2. the barrier: the full state from `observe`, on a stutter-only line, with a clock holding
    every lane's final count;
 3. each case's last input, one at a time, as RFD0016's sequential replay writes them: a
-   named step with the full observed state after it if taken, a refused line if refused.
+   named step with the full observed state after it if taken; if refused, a refused line,
+   then a stutter-only line with the state observed after it, so a refusal that changed
+   something fails (RFD0016: a refused input must change nothing).
    Cases whose last input expects `refused` go first, in case-id order, then those that
    expect `taken`, in case-id order: a refusal changes nothing, so a refused probe leaves
    the next one the same F; a taken input moves it.
@@ -305,9 +319,13 @@ change, in any trace or log:
   `receives`.
 - It is an error for it to have `action` or `args`, for `stutter` to be anything but `true`,
   or to be a log's first line (exit 150, with the line).
-- `spock_ir::Event` gains `stutter: bool`; `action` stays `None` on such an event.
-  RFD0008's sentence that `Event` and `Trace` are unchanged by Slice 3 is amended.
-- The JSON report needs nothing new: the line is reported as any line.
+- In one trace it counts toward `--max-stutters` like any stutter.
+- `spock_ir::Event`'s `action: Option<..>` becomes an enum, `Step(action, args) | Any |
+  Stutter`, so a named stutter can't be built. RFD0008's sentence that `Event` and `Trace`
+  are unchanged by Slice 3 is amended, and `spock_ir` is the two sessions' contract, so the
+  change is announced (AGENTS.md).
+- The generated trace types (`spock types`) gain the stutter line; the JSON report needs
+  nothing new: the line is reported as any line.
 
 **Strict refusals after the barrier.** Today `--log` refuses `--strict`, because a refused
 line is judged in one set of states, F, and several logs have one per cut. Once every event
@@ -349,8 +367,9 @@ A case's inputs were the shortest behavior to a goal. Under concurrency the syst
 a legal branch the case didn't aim at, and its last input then lands somewhere the goal
 doesn't hold. The verdict is still exact; the test tested something else.
 
-The harness gives each case one outcome, from the last input's `expect`, what its step
-returned, and the engine's report:
+A run with lanes always uses `--strict`: without it, a refused last input has no verdict
+and no outcome. The harness gives each case one outcome, from the last input's `expect`,
+what its step returned, and the engine's report:
 
 | Last input `expect` | Returned | Engine says | Outcome |
 |---|---|---|---|
@@ -366,7 +385,8 @@ returned, and the engine's report:
 | `taken` | `Refused` | in all | the run fails |
 | any | a prefix input refused mid-run | | missed (the refusal unjudged) |
 | any | a prefix input unsupported | | skipped and counted, as RFD0016 |
-| any | after a failed refusal | | unjudged |
+| any | the last input returned `Unsupported` | | skipped and counted |
+| any | after the run failed (a failed refusal, a taken line no behavior matches, or a lane line that diverged) | | unjudged |
 
 **What "as expected" says.** The last input got the outcome its case expects in every state
 the run could be in. It doesn't say the goal held: a guard goal is a state where one require
@@ -391,24 +411,36 @@ Rules for a runner:
 ### Run records
 
 Nothing about a concurrent run goes into a case file: cases are byte-compared regression
-tests and never replaced (RFD0016). A run writes `run.json` beside its logs (ids here are
-illustrative):
+tests and never replaced (RFD0016). A run writes `run.json` beside its logs; `rfd0019-example/taken/` has one, with the
+`trace.json` it points at:
 
 ```json
-{"version": 1, "spec": "specs/bank.spock", "model": "two_accounts",
- "spec_digest": "3be1c0a99f20", "k": 2, "seed": 7,
- "lanes": {"a": ["c41d08a19e2b", "9a07f3e2b1c4"], "b": ["5e12aa0c7d31"]},
+{"version": 1, "spec": "bank.spock", "model": "two_accounts", "k": 2, "seed": 1,
+ "lanes": {"a": ["0a1b2c3d4e5f"], "b": ["6f5e4d3c2b1a"]},
  "inputs": [
-   {"case": "c41d08a19e2b", "index": 0, "lane": "a", "returned": "took", "line": 2},
-   {"case": "5e12aa0c7d31", "index": 0, "lane": "b", "returned": "refused", "unjudged": true}],
- "last": [{"case": "9a07f3e2b1c4", "line": 3, "returned": "refused"}],
- "outcomes": {"c41d08a19e2b": "as_expected", "5e12aa0c7d31": "missed",
-              "9a07f3e2b1c4": "as_expected"},
+   {"case": "0a1b2c3d4e5f", "index": 0, "lane": "a", "returned": "took", "line": 2},
+   {"case": "6f5e4d3c2b1a", "index": 0, "lane": "b", "returned": "took", "line": 2},
+   {"case": "0a1b2c3d4e5f", "index": 1, "lane": "a", "returned": "took", "line": 3}],
+ "last": [
+   {"case": "0a1b2c3d4e5f", "expect": "taken", "returned": "took", "line": 3},
+   {"case": "6f5e4d3c2b1a", "expect": "taken", "returned": "took", "line": 4}],
+ "outcomes": {"0a1b2c3d4e5f": "as_expected", "6f5e4d3c2b1a": "as_expected"},
  "trace": {"exit": 0, "report": "trace.json"}}
 ```
 
-Cases are named by their own ids; a run has no id beyond its record's path. `seed` is what
-dealt cases to lanes, a diagnostic, never an oracle.
+| Field | Meaning |
+|---|---|
+| `version` | 1 |
+| `spec`, `model` | what `spock trace` ran against |
+| `k`, `seed` | lanes, and the seed that dealt cases to them: a diagnostic, never an oracle |
+| `lanes` | each lane's cases, by id, in the order it gave them |
+| `inputs[]` | each prefix input: `case`, `index` in the case, `lane`, `returned` (`took`, `refused`, `unsupported`), `line` in the lane's log when it wrote one, `unjudged: true` for a mid-run refusal |
+| `last[]` | each last input, in the order given: `case`, `expect`, `returned`, `line` in `last` |
+| `outcomes` | case id to `as_expected`, `missed`, `inconclusive`, `skipped` or `unjudged` (Aim) |
+| `trace` | `spock trace`'s exit code, and its `--json` report's path |
+
+Cases are named by their own ids (the ids above are illustrative); a run has no id beyond
+its record's path. Nothing about a run goes into a case file.
 
 ## Drawbacks
 
@@ -419,6 +451,9 @@ dealt cases to lanes, a diagnostic, never an oracle.
 - **The barrier serializes.** The last inputs, where guard cases test what they test, run
   alone; concurrency reaches the prefixes only, and the search stays wide until the
   barrier.
+- **No coverage gates.** `--log` refuses `--require-all-fields` and `--max-stutters`, which
+  RFD0016's replays use, so a run with lanes can't ask that every field be seen. The `k = 1`
+  runs keep them.
 - **Breadth first only.** `--strict` refuses depth first, so a concurrent run pays breadth
   first's cost, which on wide cuts is seconds to minutes (Motivation).
 - **Every step is driven.** A rig over a real network can't run this yet.
@@ -436,7 +471,7 @@ dealt cases to lanes, a diagnostic, never an oracle.
 - **A per-action ack declaration** (`applied` or `accepted`), from the earlier research.
   Driver contract v2 settles it: `Took` means applied.
 - **Inconclusive as a trace verdict for a missed goal.** The engine already has one where it
-  can decide (strict, exit 18). Whether a case hit its aim is the case's intent, so the
+  can decide (strict, exit 18). Whether a case's last input got its expected outcome is the case's intent, so the
   harness decides it from engine facts, never from a snapshot.
 - **Edges or seeds in the case file.** A case is the model's witness and stays valid while
   the model does; what overlapped is in the run record. A stored order goes stale silently.
@@ -506,6 +541,11 @@ Nothing in the engine is built. The worked example (`rfd0019-example/`) runs on 
    - Report: every lane edge in the true order (100%, or the design is wrong); correct runs
      pass; seeded bugs caught at `k > 1` and not at `k = 1`; driver bugs caught; outcome
      rates per case; `spock trace` time and widest cut.
+   - Stop rule, set before the run: if fewer than half of the cases come out `as_expected`
+     at `k = 2`, or no seeded bug is caught only at `k > 1`, lanes as specified test too
+     little, and lane assignment (open question 2) is redesigned before anything is built.
+     Every case shares one instance from one `init`, so prefixes interfere throughout, not
+     only at shared inputs.
 
    The Paxos testbed is the wrong first target: its implementation is sans-IO and single
    threaded, so no bug there needs two inputs in flight, and lanes over it would only

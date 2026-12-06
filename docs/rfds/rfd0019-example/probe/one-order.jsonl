@@ -1,0 +1,7 @@
+{"state": {"bal": {"A": 0, "B": 0}}}
+{"action": "State::deposit", "args": ["A", 2], "state": {"bal[A]": 2}}
+{"action": "State::deposit", "args": ["A", 1], "state": {"bal[A]": 3}}
+{"action": "State::transfer", "args": ["A", "B", 1], "state": {"bal[A]": 2, "bal[B]": 1}}
+{"state": {"bal": {"A": 2, "B": 1}}}
+{"refused": true, "action": "State::transfer", "args": ["B", "A", 2]}
+{"refused": true, "action": "State::deposit", "args": ["A", 1]}
