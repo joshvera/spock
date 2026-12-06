@@ -3,12 +3,19 @@
   "report": {
     "depth": 5,
     "distinct": 12,
+    "distinct_by_depth": [
+      1,
+      3,
+      6,
+      10
+    ],
     "generated": 13,
     "model": "two_procs",
     "outcome": {
       "kind": "invariant",
       "name": "State::no_lost_update"
     },
+    "seen_set": "packed",
     "spec": "specs/lost_update.spock",
     "trace": [
       {

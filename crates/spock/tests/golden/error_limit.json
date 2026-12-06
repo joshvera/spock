@@ -3,6 +3,7 @@
   "report": {
     "depth": 1,
     "distinct": 1,
+    "distinct_by_depth": [],
     "generated": 1,
     "model": "limit",
     "outcome": {
@@ -15,6 +16,7 @@
       },
       "message": "computing the initial states: evaluating State::shallow: a recursion deeper than 100000 calls"
     },
+    "seen_set": "plain",
     "spec": "crates/spock/tests/fixtures/causes.spock",
     "trace": [
       {

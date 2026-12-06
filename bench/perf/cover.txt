@@ -1,0 +1,7 @@
+# `--cover` on the conformance testbed's specs (joshvera/conformance-testbed, pinned in
+# .github/workflows/perf.yml). SPEC relative to the testbed checkout. 804f40d's claim:
+# raft-vote guards 37 -> 14 s, Multi-Paxos 27 -> 10 s on a Mac; this measures the testbed's two.
+paxos_actions        specs/paxos/paxos.spock            three_acceptors  --cover actions
+paxos_guards         specs/paxos/paxos.spock            three_acceptors  --cover guards
+multipaxos_actions   specs/multipaxos/multipaxos.spock  small            --cover actions
+multipaxos_guards    specs/multipaxos/multipaxos.spock  small            --cover guards

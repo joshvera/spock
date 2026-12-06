@@ -815,11 +815,19 @@ reports as outside its types. Such a state can't be packed: its entry is the esc
 alone, its words are kept aside by id, and an escape entry matches only a state with the
 same words. Its hash is its state's, so escapes don't share a probe chain. A check whose
 states pack into no fewer words, and the keyed set under a symmetry, store states whole as
-before. `SPOCK_PACK=0` turns packing off.
+before.
 
-Measured against b8f68b3 on the fasttlc comparison's models (4 vCPU, medians of 3), packing
-cut peak RSS by a geometric mean of 27%, by 3.4x on Boulanger (1.55 GB to 456 MB) and 2x on
-Slush medium (1.87 GB to 1.0 GB), for 3 to 4% more time; every count and depth was the same.
+Measured on the fasttlc comparison's 14 models at 1 and 4 workers (GitHub Actions, 4 vCPU,
+medians of 3, `bench/perf/results/2026-12-06.md`), against the same build with packing off:
+packing cuts peak RSS by 21% in geometric mean, by 3.4x on Boulanger (1.54 GB to 455 MB) and
+2x on Slush medium (1.86 GB to 929 MB), and by 14 to 26% on the other models above 90 MB. It
+costs time where it saves most: the time geomean is +4%, but the worst cases are cf1s
+folklore and LamportMutex (+15%), Slush (+14%) and Boulanger (+8 to +12%), where packing and
+unpacking each state is a real share of a step; PaxosCommit is +5 to +6%. Models whose slots
+don't pack, and small ones, change by noise. Every count and depth was the same. An earlier
+measurement in a cloud container gave "3 to 4% more time": that was the geomean, and it hid
+these. `SPOCK_PACK=0` turns packing off, for
+tests and benchmarks only; the JSON report says which seen set a check used (`seen_set`).
 
 ### Other alternatives considered
 

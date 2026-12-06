@@ -362,7 +362,10 @@ fn check_cover(
         .collect();
     families.sort();
     families.dedup();
+    let started = std::time::Instant::now();
     let (report, covered) = spock_engine::cover::cover(program, options, &families);
+    // Every search the coverage took, the model's own included: `seconds` is that one's.
+    let cover_seconds = started.elapsed().as_secs_f64();
     let color = in_color(&std::io::stdout());
     let sources = Sources { spec, source, program, files: &spock_report::Disk, color };
     let text_of = |span| require_text(&sources, span);
@@ -412,6 +415,7 @@ fn check_cover(
             cov.insert("writes".into(), family(text, "writes"));
         }
         cov.insert("searches".into(), c.searches.into());
+        cov.insert("seconds".into(), cover_seconds.into());
         cov.insert("truncated".into(), truncated_json(program, &c.truncated));
     }
     if let Some(cov) = value.get_mut("coverage").filter(|c| c.is_object())

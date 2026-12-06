@@ -35,7 +35,7 @@ pub(crate) mod types;
 pub(crate) mod vm;
 pub mod walk;
 
-pub use report::{Coverage, Ending, Options, Outcome, Report, State, Status, Value};
+pub use report::{Coverage, Ending, Options, Outcome, Report, SearchStats, State, Status, Value};
 pub use rt::{ErrorKind, MAX_ELEMENTS};
 pub use search::Seed;
 
