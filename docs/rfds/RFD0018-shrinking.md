@@ -218,10 +218,10 @@ What is *not* in the signature, and why:
   the wrong effect is `Diverged`. Before this, `best` stopped one input over the shortest on
   two circular-buffer bugs.
 - **Errors.** `trace` exit 150 and `max_states` reached are not a failure of any signature
-  (RFD0013 calls them non-evidence); today they stop the shrink with an error. A driver
-  that returns an error from an input is read as not taking it, so today a driver crash or
-  timeout is a `RefusedEnabled`. Telling the two apart is a requirement before pins are
-  written: a driver must say "did not take the step" in a way an error can't.
+  (RFD0013 calls them non-evidence); they stop the shrink with an error. A driver answers
+  each input with `Took`, `Refused` or `Unsupported`, or fails with a `DriverError`
+  (testbed PR 12): only `Refused` can make a `RefusedEnabled`, a driver error aborts the
+  run, and an unsupported input shows nothing, neither a pass nor the same bug.
 
 Because the miss sets are unions over the misses `trace` shows, and those are capped, a
 shrink that changes arguments can move the trigger between `not_enabled` and `arguments`,
@@ -369,29 +369,49 @@ implementations fail none of the walks, and the Paxos shrinks are identical on a
 the same seeds. Two Multi-Paxos bugs (`peak-lowest-vote`; `lead-known-ballot`, which the
 driver can't observe) are caught by no walk in 20.
 
-### Pins (in progress)
+### Pins
 
 Goal-named pins (`ACTION.require1.json`) would collide across every walk that finds the
 same bug, and RFD0016's rule that a pin is never overwritten would turn each rerun into an
-error. Shrunk cases are therefore content-addressed under their signature:
+error. Shrunk cases are therefore content-addressed under their signature
+(`harness::pin`, testbed PR 7):
 
 ```
-pins/shrunk/<signature hash>/<case hash>.json        the failing input
-pins/shrunk/<signature hash>/<case hash>.pass.json   the nearby passing input
-pins/shrunk/<signature hash>/<case hash>.read.json   the read, and how the case was made
+PINS/<kind>.<action>.<signature hash>/<case hash>.json       the failing input
+PINS/<kind>.<action>.<signature hash>/<case hash>.pass.json  the nearby passing input
+PINS/<kind>.<action>.<signature hash>/<case hash>.read.json  the read, and how the case was made
 ```
 
-Both inputs are bare `[{action, args}]` arrays, so spock-pin's readers and RFD0016's
-replay tests read them unchanged; the trigger is the last input. The `.read.json` sidecar
-holds the signature, the `seen` and `spec` values at the signature's paths for the failing
-case, the passing case's observed value at the same paths, the walk's length, seed and
-spock version (for people, not for replay), the variant, and the driver's configuration.
+The hashes are 64-bit FNV-1a, stable across platforms and toolchains: the signature's of
+its fixed serialization, the case's of the case file's bytes (and whether its last input is
+a probe). A rerun that shrinks to the same case names the same files. Both inputs are bare
+`[{action, args}]` arrays, so the replay that reads `--cover` witnesses reads them
+unchanged; the trigger is the last input, tried as a probe when the read says `probe`.
+The `.read.json` sidecar holds the signature, the `seen` and `spec` values that differed,
+the edit from the case to its passing input (`deleted` or `replaced`), where the case came
+from (spec, model, seed, walk settings, variant, and `slipped_from` for a slipped case),
+and how many fresh replays reproduced both. A pin is refused unless all 3 replays show the
+signature and the passing input passes all 3.
 
-Files are created new (`O_EXCL`, as spock-pin's `flag: "wx"`). An identical case is
-skipped. A shorter shrink of the same bug arrives as a new file under the same directory,
-for review, never as a rewrite. The test asserting a pin replays it and its passing
-neighbour and checks the read; it passes only if the failing case shows the signature and
-the passing case passes, which is `examples/README.md`'s acceptance rule.
+Files are created new. An identical file is left as it is; a different passing input or
+read for a case already pinned (the same case reached from another walk) is reported as
+kept, never written over. A shorter shrink of the same bug arrives as a new file under the
+same directory, for review. The tests replay every pin: on the correct implementation the
+failing case must pass, and under its seeded bug it must show its signature while the
+passing input passes, which is `examples/README.md`'s acceptance rule.
+
+**Golden pins.** One pin per seeded bug is committed (30, across the seven testbeds), and
+`cargo xtask golden check` shrinks each again from its seed and fails on any byte
+difference, so a change to the shrinker, `spock walk` or `spock trace` that changes what a
+bug shrinks to shows in review. `delete` and `best` give the same case on 27 of the 30;
+`best` is shorter on circbuf `still-bad-rem` (8 to 5), inbox `remember-duplicates` (9 to 6)
+and Paxos `propose-twice` (9 to 5). Walks that pick an action first moved the first failing
+seed of two bugs (inbox `ring-wraps-to-one` 11 to 55, Paxos `vote-keeps-old-value` 9 to 36),
+so golden settings name their seeds.
+
+RFD0016's `--pin DIR` is being replaced by `--cases DIR` (case files with an expectation
+per input, and a manifest); shrunk pins will follow that format when it lands, and `reach
+--inputs` will accept a case file.
 
 ### Model-guided jump
 
@@ -513,7 +533,7 @@ as each `spock reach` on `small` takes about a second.
    spock reach X.spock --inputs PIN [--model NAME] [--max-distinct N] --json
    ```
 
-   - It reads a pin, the bare `[{action, args}]` array spock-pin and `--pin` write, and
+   - It reads a pin, a bare `[{action, args}]` array (a case file once `--cases` lands), and
      prints, for each place in it, a shortest behavior as `spock check --json` writes a
      trace, so a jump's prefix is a pin too.
    - Each place's target is any state the rest of the inputs replays from. The exact state
@@ -556,7 +576,8 @@ as each `spock reach` on `small` takes about a second.
      differ, with `not_enabled` and `arguments` merged;
    - (b) the same, with full `differences[].path`s, indices and map keys removed.
 
-   Recommendation (a), pending a run with two bugs in one implementation. Either way the
+   Recommendation (a); the two-bugs run (During implementation, Slippage) found no pair a
+   finer signature would separate that (a) does not. Either way the
    values are recorded in the read, not matched. A shorter input that shows another
    signature is kept as its own case, as Hypothesis does [HM] (Passes, Slippage).
 4. **Pins that a shorter shrink supersedes.** Under a signature directory, pins are
@@ -565,23 +586,35 @@ as each `spock reach` on `small` takes about a second.
    - (a) keep every pin; a person deletes the longer one when reviewing the shorter;
    - (b) the shrinker deletes pins it has a shorter case for, under the same signature.
 
-   Recommendation (a), as spock-pin never removes a case. The signature hash needs a fixed
-   serialization (today it hashes a debug string), so renaming a field moves the
-   directory; that is a rewrite a person should see.
+   Recommendation (a), as spock-pin never removes a case. The signature hash is of a fixed
+   serialization, so only a change to the signature's parts moves a directory, and that is
+   a rewrite a person should see.
 5. **How a walk picks.** Settled, (b): uniformly among the actions with a move, then among
    that action's moves, so an action with many arguments isn't picked more often for it.
-   (a), uniformly among the successors, was the first version.### During implementation
+   (a), uniformly among the successors, was the first version.
 
-- **Slippage.** Run two seeded bugs in one implementation (two inbox bugs together) and
-  count shrinks that end at the other bug's signature.
-- **Driver errors.** A driver must tell "did not take the step" from an error; until it
-  does, `RefusedEnabled` pins are not written.
+### During implementation
+
+- **Slippage.** Run two seeded bugs in one implementation and count shrinks that end at
+  the other bug's signature. Run (Dec 6, `cargo xtask shrink A+B`, 20 walks a pair,
+  `delete` and `best`): every pair of the ring's and the inbox's mutants that can be seeded
+  together, 15 pairs. The signature separates the two bugs in 9: one bug of the pair has a
+  signature of its own (ring `no-size-check` takes a disabled `put`; inbox
+  `ack-whole-batch` moves `cursor`), and slipped cases land on each side. In the other 6
+  the two bugs have the same signature alone, so nothing tells them apart: ring
+  `full-is-empty`, `bad-rem` and `still-bad-rem` all diverge at `put` on `items`, and
+  inbox `window-too-small`, `lookup-skips-last-slot` and `remember-duplicates` all diverge
+  at `poll_ok` on `applied` (a row applied twice). `bad-rem` and `full-is-empty` even
+  show the same values (`items` seen `[]`, spec `[0]`). These are different faults with one
+  symptom, and no signature built from what `spock trace` observes can separate them; a
+  shrink between them keeps the symptom, which is what the pin is for. The signature is a
+  symptom class, not a fault identity, and Q3 stays (a): a finer one (values, paths with
+  indices) wouldn't separate these pairs either.
 - **Several model states.** The model check needs each input to pin one state; a model
   where it doesn't is refused, naming the input. None of the seven testbed models needs
   more.
-- **Reliability.** Replay the final pair K times; every replay must show the signature and
-  the passing case must always pass. Proposed: K = 3 for in-process drivers, none needed
-  yet.
+- **Reliability.** Settled at K = 3 for in-process drivers: a pin is written only when 3
+  fresh replays show the signature and the passing input passes all 3.
 - **Walk length.** Default `--steps 50`; every model tried stops on its own before that.
 
 ### Out of scope
@@ -599,19 +632,20 @@ as each `spock reach` on `small` takes about a second.
 | 1 | `spock walk` | fork branch `shrink` | built (aec3ef7, merged with `test-generation` at e5fe759) |
 | 2 | Failure signature, replay of a case | testbed `harness` | built (testbed PR 2) |
 | 3 | `truncate`, `delete`, `ddmin`, `repair`; `cargo xtask shrink` | testbed `harness::shrink` | built (testbed PR 2); `ddmin` and `repair` cut in Phase 5 |
-| 4 | Pins: failing, passing, read; golden pin per seeded bug | testbed | in progress |
+| 4 | Pins: failing, passing, read; golden pin per seeded bug | testbed `harness::pin`, `cargo xtask golden` | built (testbed PR 7); 30 golden pins (PR 14) |
 | 5 | `best`: normalization; benchmarks with known shortest inputs | testbed | built (testbed PRs 2 and 4) |
 | 6 | `spock reach`, the `jump` variants | fork branch `shrink` (spock#12), testbed PR 6 | built; `jump` alone kept, opt-in |
-| 7 | This RFD | fork branch `rfd-shrinking` | draft |
+| 7 | This RFD | `test-generation` | draft |
 
-`walk` and `reach` (branch `shrink`) merge into `test-generation` with this RFD. The
+`walk` and `reach` are on `test-generation` (spock PR 26); a `shrink-goldens` CI job
+replays the golden pins of ring, inbox and one Paxos bug (spock PR 37). The
 shrinker stays in the testbed until a second driver (a non-Rust one, or a process) needs it;
 then it moves to a crate beside RFD0016's driver code.
 
 Deferred: a `spock trace` batch or session mode for the model check (only if its 80 ms a
 call dominates); dropping disabled inputs inside `trace` (only if repair's extra calls
-dominate); a driver-process protocol for a `spock shrink` command; the full 12-bug
-Multi-Paxos table; and K-of-K reliability, which no benchmark has needed yet.
+dominate); a driver-process protocol for a `spock shrink` command; and the full 12-bug
+Multi-Paxos table (2 of its bugs have golden pins).
 
 ## Future possibilities
 
