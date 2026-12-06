@@ -23,7 +23,7 @@ phases 0 to 2).
 | 13 | `--cover conditions --pin` writes no rows, silently | P2 | open | |
 | 14 | Writes have a fifth status, `"undefined"`, outside `Status` | P2 | open | |
 | 15 | Silent caps `MAX_PER_ACTION = 200`, `MAX_ALL_ROWS = 6` | P2 | open | |
-| 16 | Control flow on error-message text (`culprit`, `writes::blame`, harness `whys.contains`) | P2 | open | |
+| 16 | Control flow on error-message text (`culprit`, `writes::blame`, harness `whys.contains`) | P2 | in progress: errors are typed (`ErrorKind`) and `Builtin::Defined` catches only undefined ones; P2 deletes `culprit` and `blame` | `defined::defined_is_false_where_its_argument_is_undefined`, `defined::defined_does_not_catch_a_limit` |
 | 17 | `--cover all` is 2x slower than separate runs | P0 | removed | `crates/spock/tests/check.rs::cover_values_and_all_are_not_families` |
 | 18 | Shrink default `jump` is unsupported on Paxos and Multi-Paxos | W2 | open | |
 | 19 | `spock reach` exits 0 when incomplete; `stopped` is a Debug string | W2 | open | |
