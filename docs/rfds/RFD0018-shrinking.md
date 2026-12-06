@@ -24,7 +24,8 @@ Four pieces, none of which changes what a model means:
    the full search `spock check` does first.
 2. **A failure signature**, taken from `spock trace --json`, says when a shorter input shows
    the *same* bug.
-3. **A shrinker** deletes inputs, and swaps and renames them, keeping a candidate only when
+3. **A shrinker** deletes inputs, swaps and renames them, and replaces a prefix with a
+   shorter path the model knows (`spock reach`), keeping a candidate only when
    (i) the model takes it, checked by an inputs-only `spock trace` that costs no
    implementation run, and (ii) replaying it shows the same signature.
 4. **Pins**: the shrunk input, the nearby passing input and the read, written as spock-pin
@@ -369,16 +370,48 @@ for review, never as a rewrite. The test asserting a pin replays it and its pass
 neighbour and checks the read; it passes only if the failing case shows the signature and
 the passing case passes, which is `examples/README.md`'s acceptance rule.
 
-### Model-guided jump (in progress)
+### Model-guided jump
 
-`spock check` counterexamples are shortest (RFD0001, RFD0003). Given a case whose trigger
-is `a(args)`, a seek model can ask for the shortest behavior to a state where `a(args)` is
-enabled and some projection of the matched pre-state holds, append `a(args)`, and offer
-that as a candidate in one replay. No published tool does this. The bug may
-depend on implementation state the model doesn't hold (a cache, a counter, a window's
-history), and the shortest path to the same model state can skip it. So the jump is a
-candidate generator over the passes above, accepted only if its replay shows the same
-signature, and off by default until measured on the five benchmarks (Q7).
+`spock check` counterexamples are shortest (RFD0001, RFD0003), and a walk wanders before it
+fails. `spock reach` asks the model for shorter ways to the same place:
+
+```
+spock reach X.spock --inputs PIN [--goal state|rest] [--model NAME] [--max-distinct N] --json
+```
+
+It replays the pin's inputs in the model, then searches breadth-first for a shortest
+behavior to each place in the case, and stops once it has them all. `--goal state` asks
+for the exact state the replay is in there; `--goal rest` for any state the rest of the
+inputs replays from. Either way that behavior followed by the rest of the inputs is a
+behavior of the model. It refuses a model with a symmetry.
+
+The `jump` variant tries each such prefix, shortest first, as a candidate like any other:
+kept only if the replay shows the same signature. Then `delete`, then jump again, until
+neither shortens the case. No published tool does this, and it can't be trusted alone: the
+bug may depend on implementation state the model doesn't hold (a cache, a counter, a
+window's history), and the shortest path to the same model state can skip it.
+
+Measured on the same 71 walks as above, cases that reach the shortest length:
+
+| variant | reach the shortest | median candidates | median seconds |
+|---|---|---|---|
+| `delete` | 28 of 71 | 5 | 0.10 |
+| `repair` | 41 of 71 | 5 | 0.13 |
+| `jump`, `--goal state` only | 29 of 71 | 5 | 0.10 |
+| `jump` | 50 of 71 | 5 | 0.14 |
+| `jump`, then normalize | 65 of 71 | 43 | 1.01 |
+| `best` | 66 of 71 | 64 | 1.38 |
+| `best` with `jump` | 66 of 71 | 69 | 1.50 |
+
+The exact state gains nothing: these models keep history (message sets, applied rows), so
+every state a walk reaches is already at its shortest depth. The gain is all from `rest`,
+which asks only for what the rest of the input needs. On the inbox, `jump` finds
+`window-too-small`'s 5 inputs in 4 candidates where `delete` stops at 7. It adds nothing to
+`best`, whose misses need two changes at once, and shortest-first can lose: one
+`ring-wraps-to-one` walk ends at 9 where `delete` finds 7. On Paxos it gives `delete`'s
+lengths, at 0.4 to 2.7 s a case against 0.1 to 1.3 s; on Multi-Paxos `refuse-later-notice`
+both end at 11 to 12, `jump` with 15 candidates to `delete`'s 23, but 3.1 s against 1.9 s,
+as each `spock reach` on `small` takes about a second.
 
 ## Drawbacks
 
@@ -445,10 +478,10 @@ signature, and off by default until measured on the five benchmarks (Q7).
      `spock walk` and `spock trace`;
    - (b) a `spock shrink` command, with the driver as a subprocess.
 
-   Recommendation (a). The driver is the user's code either way, both checks exist, and
-   the testbed built it with no engine change but `walk`. (b) needs a driver protocol
-   (inputs in, observations out) that RFD0013 doesn't have yet.
-2. **How a walk reaches upstream.** `walk` is the only engine change.
+   Recommendation (a). The driver is the user's code either way, both checks exist, and the
+   testbed built it with no engine change but `walk` and `reach`. (b) needs a driver
+   protocol (inputs in, observations out) that RFD0013 doesn't have yet.
+2. **How a walk reaches upstream.** `walk` and `reach` are the only engine changes.
    - (a) a `spock walk` command, as on the fork;
    - (b) a strategy of `spock check --cover`, beside `shortest`.
 
@@ -465,11 +498,13 @@ signature, and off by default until measured on the five benchmarks (Q7).
    values are recorded in the read, not matched. And a shorter input that shows another
    signature: count it, as today, or keep it as its own case, as Hypothesis does [HM]?
 4. **Which variant by default.**
-   - (a) `delete` in the test loop, and `best` once per bug, when writing a pin;
-   - (b) `best` always.
+   - (a) `jump` in the test loop, and `best` once per bug, when writing a pin;
+   - (b) `delete` in the test loop, and `best` when writing a pin;
+   - (c) `best` always.
 
-   Recommendation (a). `best` is shortest on 66 of 71, but takes 128 s against `delete`'s
-   2 s a case on Multi-Paxos.
+   Recommendation (a). `jump` reaches the shortest on 50 of 71 for `delete`'s median 5
+   candidates; `best` gets 66 of 71 but takes 128 s against `delete`'s 2 s a case on
+   Multi-Paxos. (b) avoids `spock reach`, a second engine command, if Q7 drops it.
 5. **Pins that a shorter shrink supersedes.** Under a signature directory, pins are
    content-addressed and created new, so a directory only grows. RFD0016 Q5 makes a
    changed goal pin an error.
@@ -486,12 +521,15 @@ signature, and off by default until measured on the five benchmarks (Q7).
    Recommendation (a) for now, measured. (b) would give an action with few arguments as
    many steps as one with many; on Multi-Paxos, where 144 inputs share a few actions, two
    bugs are caught by no walk in 20, and (b) is the first thing to try there.
-7. **The model-guided jump** (in progress). If measurement keeps it:
-   - (a) a `spock check` option naming a state to reach, as a partial trace line;
-   - (b) a generated seek model per case, pinned by `--cover`'s machinery.
+7. **The shape of the jump.** It needs a shortest behavior to each place in a case.
+   - (a) `spock reach`, a command of its own, as on the fork;
+   - (b) a `spock check` option naming the goal as a pin of inputs;
+   - (c) a generated seek model per place, run by `spock check`.
 
-   No recommendation until it is measured. It is the one piece with no published
-   precedent.
+   Recommendation (a). One search answers every place in a case, which (c) would need a
+   model and a search for each; and its goal, "a state the rest of the inputs replays
+   from", is not a state predicate a seek model can write. Should `reach` and `walk` share
+   a command, as two ways to get inputs from a model?
 
 ### During implementation
 
@@ -524,12 +562,12 @@ signature, and off by default until measured on the five benchmarks (Q7).
 | 3 | `truncate`, `delete`, `ddmin`, `repair`; `cargo xtask shrink` | testbed `harness::shrink` | built (testbed PR 2) |
 | 4 | Pins: failing, passing, read; golden pin per seeded bug | testbed | in progress |
 | 5 | `best`: normalization; benchmarks with known shortest inputs | testbed | built (testbed PRs 2 and 4) |
-| 6 | Model-guided jump | fork and testbed | in progress |
+| 6 | `spock reach`, the `jump` variants | fork branch `shrink` (spock#12), testbed PR 6 | built |
 | 7 | This RFD | fork branch `rfd-shrinking` | draft |
 
-`walk` merges into `test-generation` with this RFD. The shrinker stays in the testbed until a
-second driver (a non-Rust one, or a process) needs it; then it moves to a crate beside
-RFD0016's driver code.
+`walk` and `reach` (branch `shrink`) merge into `test-generation` with this RFD. The
+shrinker stays in the testbed until a second driver (a non-Rust one, or a process) needs it;
+then it moves to a crate beside RFD0016's driver code.
 
 Deferred: a `spock trace` batch or session mode for the model check (only if its 80 ms a
 call dominates); dropping disabled inputs inside `trace` (only if repair's extra calls
