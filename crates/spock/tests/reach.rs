@@ -141,3 +141,66 @@ fn goal_rest_is_still_accepted_and_goal_state_is_gone() {
         .unwrap();
     assert_eq!(state.status.code(), Some(2), "clap refuses an unknown --goal");
 }
+
+/// A case file (`spock check --cover F --cases DIR`, or a shrinker's) as `spock reach`'s
+/// `--inputs`.
+fn case_file(model: &Value, inputs: &[Value], expect: &str) -> Value {
+    let inputs: Vec<Value> = inputs
+        .iter()
+        .map(|i| json!({"action": i["action"], "args": i["args"], "expect": expect}))
+        .collect();
+    json!({
+        "version": 1, "spec": "specs/two_phase.spock", "model": model, "goal": "0123456789abcdef",
+        "family": "guard", "action": null, "describes": null, "source": "shrunk",
+        "drivable": true, "inputs": inputs,
+    })
+}
+
+fn reach_file(file: &Value) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("case.json");
+    std::fs::write(&path, file.to_string()).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .args(["reach", "specs/two_phase.spock", "--json", "--inputs"])
+        .arg(&path)
+        .output()
+        .expect("spock runs")
+}
+
+#[test]
+fn a_case_file_is_read_as_its_inputs() {
+    let (_, walk) =
+        run(&["walk", "specs/two_phase.spock", "--json", "--seed", "3", "--steps", "1000"]);
+    let steps = inputs(&walk["trace"]);
+    let (code, want) = reach(&steps);
+    assert_eq!(code, 0, "{want}");
+    let out = reach_file(&case_file(&walk["model"], &steps, "taken"));
+    let got: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(out.status.code(), Some(0), "{got}");
+    assert_eq!(got["paths"], want["paths"]);
+    assert_eq!(got["replayed"], steps.len());
+}
+
+#[test]
+fn a_case_file_with_inputs_not_expected_taken_is_refused() {
+    let (_, walk) =
+        run(&["walk", "specs/two_phase.spock", "--json", "--seed", "3", "--steps", "1000"]);
+    let steps = inputs(&walk["trace"]);
+    for expect in ["refused", "either"] {
+        let out = reach_file(&case_file(&walk["model"], &steps, expect));
+        assert_eq!(out.status.code(), Some(150), "{expect}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expect), "{expect}: {stderr}");
+    }
+    // Another model than the case's.
+    let out = reach_file(&case_file(&json!("no_such_model"), &steps, "taken"));
+    assert_eq!(out.status.code(), Some(150));
+    // A field no case file has.
+    let mut extra = case_file(&walk["model"], &steps, "taken");
+    extra["seed"] = json!(3);
+    let out = reach_file(&extra);
+    assert_eq!(out.status.code(), Some(150));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("seed"));
+}

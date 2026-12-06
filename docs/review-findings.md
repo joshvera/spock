@@ -41,16 +41,16 @@ phases 0 to 2).
 | 31 | `trace --goal` prints an inverted message; exit 16 has three meanings | W1 | fixed: `--goal` removed, 16 means a coverage gate failed | `crates/spock/tests/trace_logs.rs::trace_has_no_goal_or_stats_flag` |
 | 32 | The closure is implemented three times; batch and session disagree | W1 | fixed: one closure (`Check::close`), `Session::finish` | `crates/spock_engine/tests/trace_final_closure.rs::every_way_of_checking_gives_the_reference_semantics_answer` |
 | 33 | A mapper bug exits 14 as a divergence | W1 | fixed: `mapping_error`, exit 17 | `crates/spock/tests/golden/trace/mapping_error.json` (`trace_golden`) |
-| 34 | RFD0016, RFD0008, RFD0018 disagree with the code | P7 | in progress: RFD0016 and RFD0004 rewritten (PR 35); RFD0008 by W1 (PR 32); RFD0017, RFD0018 left | |
+| 34 | RFD0016, RFD0008, RFD0018 disagree with the code | P7 | in progress: RFD0016 and RFD0004 rewritten (PR 35); RFD0008 by W1 (PR 32); RFD0017 reviewed against the code ("State of the code"); RFD0018 left (W2) | |
 | 35 | Strict mode treats only `Matches` as enabled, so a refused input whose step breaks an invariant passes | W3 | fixed (testbed harness) | testbed `crates/harness/tests/contract.rs::strict_fails_a_refusal_whose_step_breaks_an_invariant` |
 | 36 | The Multi-Paxos driver re-checks spec guards, so its refusals test the driver | W3 | fixed (environment refusals in a labelled `environment` module) | testbed `crates/drivers/multipaxos` tiers in Testbeds CI |
 | 37 | Rust and TS driver contracts differ (sync/async aside: init, teardown, refusal) | W3 | fixed | `crates/spock/tests/types_cmd.rs::generates_a_typescript_driver_on_request`; testbed `ts/test/replay.test.ts` |
 | 38 | "All specs compile" isn't pinned by a test; TS `dispatch` didn't compile for one-action models | W3 | fixed | `.github/workflows/codegen.yml` (`redteam/codegen/compile_corpus.py`) |
-| 39 | The packed seen set had panicking accessors (`SeenSet::get` on a packed set) | W6 | open: PR 33 seals them behind `Seen` | |
-| 40 | The seen set's insert ignored the hash it was given | W6 | open: PR 33 | |
-| 41 | `SPOCK_PACK` isn't echoed in the check JSON, so a run can't say which seen set it used | W6 | open: PR 33 adds `seen_set` | |
-| 42 | `closed_value` has no budget: a closure can run unbounded | W6 | open: PR 33 caps it at 2^20 iterations (a `limit` error) | |
-| 43 | `--cover writes` hides where its time goes (no per-search seconds) | W6 | open: PR 33 adds `coverage.seconds` | |
+| 39 | The packed seen set had panicking accessors (`SeenSet::get` on a packed set) | W6 | fixed: typed seen sets behind `Seen`, no panicking accessor (PR 33) | PR 33 tests |
+| 40 | The seen set's insert ignored the hash it was given | W6 | fixed (PR 33) | PR 33 tests |
+| 41 | `SPOCK_PACK` isn't echoed in the check JSON, so a run can't say which seen set it used | W6 | fixed: check JSON `seen_set` (PR 33) | PR 33 tests |
+| 42 | `closed_value` has no budget: a closure can run unbounded | W6 | fixed: capped at 2^20 iterations, a `limit` error (PR 33) | PR 33 tests |
+| 43 | `--cover writes` hides where its time goes (no per-search seconds) | W6 | fixed: `coverage.seconds` (PR 33) | PR 33 tests |
 | 44 | Guard probes name the outer action, but a trace step is named by the innermost action it tail-calls, so `spock trace` refuses the probe line | W1 | fixed: trace and `cases check` take any name of the tail-call chain (PRs 36, 39) | `crates/spock/tests/check.rs::cases_check_takes_an_input_named_by_the_action_that_tail_calls` |
 | 45 | `--cover writes` drops wrong versions past `MAX_PER_ACTION = 200`, and `--cover conditions` searches only N+1 rows past 6 conditions, both silently | P2 | fixed: `coverage.truncated` and a text note say what each cap left out | `crates/spock/tests/check.rs::a_decision_over_the_row_cap_says_so` |
 | 46 | `spock cases check` read case files untyped: version 99, missing or empty inputs, unknown keys, another model or spec, and a manifest of version 99 all passed (exit 0); errors printed Rust `Debug` | P2 (Specular) | fixed: typed case and manifest with unknown keys refused, version 1 required, model and spec must match the manifest, readable errors, exit 150 | `crates/spock/tests/check.rs::cases_check_refuses_a_case_file_it_cannot_trust` |
