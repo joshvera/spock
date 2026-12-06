@@ -364,7 +364,7 @@ pub struct Options {
   past the last line.
 
 Two consequences are guaranteed, for a model with no `hidden` actions, because test
-generation (RFD0016) and shrinking (RFD0018) rely on them:
+generation (RFD0016) and shrinking (F0003) rely on them:
 
 - **An input-only line asks whether the model takes that input.** A line that names an
   action and its arguments and leaves out the state matches exactly the steps of that
