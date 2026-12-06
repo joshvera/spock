@@ -1383,3 +1383,17 @@ fn load_all_with_reads_used_files_from_memory() {
     let errs = spock_types::load_all_with("mem/a.spock", a, None, &cyc).expect_err("cycle fails");
     assert!(errs[0].message.contains("uses itself"), "{}", errs[0].message);
 }
+
+#[test]
+fn a_literal_gives_each_field_once() {
+    // The rewrite fuzzer's review found constructor literals took a field twice, the last
+    // one winning, where struct literals refuse it; reordering the fields changed the value.
+    assert_eq!(
+        error("impl State { fn j(self) -> Pc { Busy { job: 1, job: 2 } } }", ""),
+        "field job is given twice"
+    );
+    assert_eq!(
+        error("impl State { fn s(self) -> State { State { pc: self.pc, n: 1, n: 2 } } }", ""),
+        "field n is given twice"
+    );
+}

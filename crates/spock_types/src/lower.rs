@@ -2555,6 +2555,9 @@ impl<'a> Lowerer<'a> {
             let Some(i) = ctor.fields.iter().position(|d| d.name == field.text) else {
                 return err(field.span, format!("{} has no field {}", ctor.name, field.text));
             };
+            if given[i].is_some() {
+                return err(field.span, format!("field {} is given twice", field.text));
+            }
             given[i] = Some(value_of(self, b, field, value, ctor.fields[i].ty)?);
         }
         if let Some(i) = given.iter().position(Option::is_none) {
