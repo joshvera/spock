@@ -364,6 +364,34 @@ fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
     assert!(!uncached.stderr.contains("answered from the cache"), "{}", uncached.stderr);
 }
 
+/// `SPOCK_PACK=0` changes the report's `seen_set`, so a run without packing must not print a
+/// packed run's cached report (found by redteam/engine/cache_fuzz.py).
+#[test]
+fn a_run_without_packing_is_not_answered_by_a_packed_runs_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |pack: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spock"));
+        command
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args(["check", "specs/die_hard.spock", "--json", "--workers", "2", "--cache-dir"])
+            .arg(dir.path())
+            .env_remove("SPOCK_PACK");
+        if let Some(pack) = pack {
+            command.env("SPOCK_PACK", pack);
+        }
+        let output = command.output().expect("spock runs");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("a JSON report");
+        (report["seen_set"].clone(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let (packed, _) = run(None);
+    assert_eq!(packed, "packed");
+    let (plain, stderr) = run(Some("0"));
+    assert_eq!(plain, "plain", "{stderr}");
+    let (again, stderr) = run(Some("0"));
+    assert_eq!(again, "plain");
+    assert!(stderr.contains("answered from the cache"), "{stderr}");
+}
+
 #[test]
 fn exclusive_range_with_i64_min_is_empty_without_overflow() {
     let dir = tempfile::tempdir().unwrap();

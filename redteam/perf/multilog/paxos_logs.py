@@ -1,6 +1,8 @@
 """Random walk of specs/paxos.spock's State::next; writes one log per acceptor and one for the
 leader (phase1a, phase2a). Usage: paxos_logs.py N_ACCEPTORS MAX_BALLOT SEED OUTDIR [ids] [seen]
-With seen, each acceptor line also shows the ballot it moved to: max_bal[a] or max_vbal[a]."""
+With seen, each acceptor line also shows the ballot it moved to: max_bal[a] or max_vbal[a].
+Sets are iterated in sorted order, so the same arguments write the same logs on every run
+(b6.sh checks this against the logs checked in under paxos_b6/)."""
 import itertools, json, os, random, sys
 n, maxb, seed, out = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 ids = "ids" in sys.argv[5:]
@@ -18,15 +20,15 @@ def enabled():
         if not any(m[0] == b for m in p2a):
             for v in V:
                 for q in Q:
-                    q1b = [m for m in p1b if m[0] in q and m[1] == b]
+                    q1b = [m for m in sorted(p1b, key=repr) if m[0] in q and m[1] == b]
                     if not all(any(m[0] == a for m in q1b) for a in q): continue
                     q1bv = [m for m in q1b if m[2] >= 0]
                     if not q1bv or any(m[3] == v and all(m[2] >= mm[2] for mm in q1bv) for m in q1bv):
                         out.append(("phase2a", b, v)); break
     for a in A:
-        for b in p1a:
+        for b in sorted(p1a):
             if b > max_bal[a]: out.append(("phase1b", a, b))
-        for m in p2a:
+        for m in sorted(p2a):
             if m[0] >= max_bal[a] and (a, m[0], m[1]) not in p2b: out.append(("phase2b", a, m))
     return out
 steps = 0

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # campaign.sh MCH CORPUS MODE ENTRIES: init a FuzzTLA corpus with Spock (or the capture
 # stand-in) as the generic checker against TLC, run it, and print the disagreements.
+# MAX_CPUS caps the cores the run uses (default: all of them).
 set -euo pipefail
 mch=$1 corpus=$2 mode=$3 entries=$4
 here=$(cd "$(dirname "$0")" && pwd)
@@ -8,7 +9,7 @@ if [ "$mode" = capture ]; then toml=$here/capture.toml; export FUZZTLA_CAPTURE=$
 else toml=$here/spock.toml; fi
 "$mch/bin/fuzztla" init --how=pbt --corpus "$corpus" --generic "$toml"
 python3 "$here/configure.py" "$corpus/config.toml" "$entries"
-"$mch/bin/fuzztla" run --corpus "$corpus" 2>&1 | tail -80 | tee "$corpus/summary.txt"
+"$mch/bin/fuzztla" run --corpus "$corpus" ${MAX_CPUS:+--max-cpus="$MAX_CPUS"} 2>&1 | tail -80 | tee "$corpus/summary.txt"
 # The modules behind each disagreement, and in capture mode TLC's verdict of every entry.
 dirs="03aggregator-fail 02gen-crash"
 [ "$mode" = capture ] && dirs="02tlc-pass 02tlc-counterexample 02tlc-fail 02tlc-crash"
