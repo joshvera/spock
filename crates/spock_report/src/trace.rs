@@ -16,6 +16,14 @@ pub struct TraceFile<'a> {
     pub trace: &'a Trace,
 }
 
+/// The log action that maps `trace`'s lines to steps (RFD0008, slice 2), if any line goes
+/// through it: a match through it is a match of what the mapper makes of the lines, not of
+/// lines written in the spec's terms (#53).
+pub fn mapped_by(program: &Program, trace: &Trace) -> Option<spock_ir::ActionId> {
+    let log = program.model.log?;
+    trace.events.iter().any(|e| e.action.as_ref().is_some_and(|(id, _)| *id == log)).then_some(log)
+}
+
 impl TraceFile<'_> {
     /// The line of the trace where its state `event` starts.
     pub fn line(&self, event: usize) -> u32 {
@@ -130,7 +138,16 @@ impl Run<'_> {
         let model = &self.program().model.name;
         let path = self.file.path;
         let total = self.file.trace.events.len();
-        let states = |n: usize| if n == 1 { "1 state".to_owned() } else { format!("{n} states") };
+        // A mapped log counts its lines, and names its mapper: the state before its first
+        // line is the start the log is read from, not one of its lines.
+        let mapper = mapped_by(self.program(), self.file.trace);
+        let (noun, skip) = if mapper.is_some() { ("line", 1) } else { ("state", 0) };
+        let total = total - skip;
+        let states = |n: usize| if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") };
+        let path = match mapper {
+            Some(id) => format!("{path} through {}", self.program().actions[id.index()].name),
+            None => path.to_owned(),
+        };
         let where_ = |behavior: &[Matched]| {
             if behavior.last().is_some_and(|m| m.event.is_none()) { "before" } else { "at" }
         };
@@ -158,8 +175,12 @@ impl Run<'_> {
                 (format!("error at line {} of {path}", self.line(*at)), "")
             }
             (Outcome::Error { at: None, .. }, _) => (format!("error checking {path}"), ""),
-            (_, 0) => (format!("no behavior matches the first of {} of {path}", states(total)), ""),
-            (_, n) => (format!("a behavior matches {n} of {} of {path}", states(total)), ""),
+            (_, n) if n <= skip => {
+                (format!("no behavior matches the first of {} of {path}", states(total)), "")
+            }
+            (_, n) => {
+                (format!("a behavior matches {} of {} of {path}", n - skip, states(total)), "")
+            }
         };
         let most = match report.most {
             1 => "1 candidate state".to_owned(),
@@ -475,13 +496,21 @@ impl Logs<'_> {
         };
         let total = self.places.len();
         let n = self.logs.len();
+        let program = self.program();
+        let through = self
+            .logs
+            .iter()
+            .find_map(|log| mapped_by(program, log.file.trace))
+            .map_or_else(String::new, |id| {
+                format!(" through {}", program.actions[id.index()].name)
+            });
         let headline = match &r.outcome {
             Outcome::Matches { .. } => {
-                format!("ok, a behavior matches all {total} states of {n} logs")
+                format!("ok, a behavior matches all {total} states of {n} logs{through}")
             }
             Outcome::Diverges { .. } => {
                 format!(
-                    "no order of {n} logs matches: the furthest matches {} of {total} states",
+                    "no order of {n} logs matches{through}: the furthest matches {} of {total} states",
                     r.matched
                 )
             }

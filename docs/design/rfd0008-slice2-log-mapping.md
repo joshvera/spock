@@ -98,6 +98,12 @@ The pattern syntax above is a sketch; the built port is
 - **Engine:** the mapper is compiled once as an entry with one parameter register
   (`Compiled.log`, `Vm::run_with`); per state, its successors go in a set, and `next`'s
   successors in that set match. Both backends; the CLI tests pass with `SPOCK_VM=1`.
+- **The report names the mapper (#53).** The summary counts a mapped log's lines (not its
+  states, which include the start) and says what they went through: `two: ok, a behavior
+  matches all 4 lines of ok.jsonl through State::from_log`. The JSON report has
+  `"log": "State::from_log"` (absent for a trace in the spec's terms), so a tool reading it
+  can't take a match through a mapper for a match of lines written in the spec's terms.
+  `spock trace --log` (slice 3) names the mapper in its headline too.
 
 ## Phases
 
@@ -191,4 +197,5 @@ touches only the reader, so it can come later without changing the mapper or the
 3. Settled (Josh, Dec 5): decoding on the host; the tag table is rejected for now.
 4. As built: a step `next` doesn't take matches nothing (TLC's semantics), not an error.
 5. As built: a mapped log has no init line; the model's `init` starts it.
-6. Open: naming steps by the mapper's call (#45), and the mapper in the summary (#53).
+6. Built: the mapper in the summary and the JSON report (#53). Naming steps by the
+   mapper's call (#45) is its own PR.
