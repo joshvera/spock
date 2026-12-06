@@ -59,6 +59,10 @@ pub struct Coverage {
     /// Whether every reachable state was explored.
     #[serde(default)]
     pub complete: bool,
+    /// The levels explored in full: when not `complete`, no witness missing here is
+    /// `depth` steps long or shorter.
+    #[serde(default)]
+    pub depth: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

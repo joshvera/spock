@@ -62,9 +62,14 @@ pub struct Decision {
     /// For each condition, the two rows (indices into `rows`) that show it alone decides the
     /// decision, or `None` when no two reachable rows do.
     pub pairs: Vec<Option<(usize, usize)>>,
-    /// MUMCUT's points that are possible but no reachable state has.
+    /// MUMCUT's points that are possible but no reachable state has (none found within the
+    /// budget, when not `complete`).
     pub unmet: Vec<String>,
     pub form: Form,
+    /// Whether the search for the rows explored every reachable state. When not, a row
+    /// without a witness has none `depth` steps long or shorter, and no row replaces it.
+    pub complete: bool,
+    pub depth: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,8 +272,10 @@ pub fn cover_conditions(
         }
     }
     let (form, planned, coverage) = found.expect("the masking form returns or is found");
+    let (complete, depth) = (coverage.complete, coverage.depth);
     let reached: HashMap<ActionId, Vec<State>> = coverage.witnesses.into_iter().collect();
-    let decisions = planned.into_iter().map(|p| decide(p, form, &reached)).collect();
+    let decisions =
+        planned.into_iter().map(|p| decide(p, form, &reached, complete, depth)).collect();
     (report, Some((actions, decisions)))
 }
 
@@ -278,7 +285,13 @@ type Valued = (Vec<Option<bool>>, bool);
 /// Picks a decision's rows from those reached: the planned N+1, then for each condition left
 /// without a pair, the reachable pair that adds the fewest rows, then rows for MUMCUT's
 /// points that those leave out.
-fn decide(p: Planned, form: Form, reached: &HashMap<ActionId, Vec<State>>) -> Decision {
+fn decide(
+    p: Planned,
+    form: Form,
+    reached: &HashMap<ActionId, Vec<State>>,
+    complete: bool,
+    depth: usize,
+) -> Decision {
     let witness = |goal: ActionId| {
         reached.get(&goal).cloned().map(|mut trace| {
             let last = trace.pop().expect("a witness has its step");
@@ -313,7 +326,9 @@ fn decide(p: Planned, form: Form, reached: &HashMap<ActionId, Vec<State>>) -> De
             .iter()
             .flat_map(|&a| live.iter().map(move |&b| (a, b)))
             .find(|&(a, b)| a < b && pair(&row(a), &row(b), c));
-        if have.is_some() {
+        // A planned row the budget didn't reach isn't known to be unreachable, so nothing
+        // takes its place.
+        if have.is_some() || !complete {
             pairs[c] = have;
             continue;
         }
@@ -426,6 +441,8 @@ fn decide(p: Planned, form: Form, reached: &HashMap<ActionId, Vec<State>>) -> De
         pairs,
         unmet,
         form,
+        complete,
+        depth,
     }
 }
 

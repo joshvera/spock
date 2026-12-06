@@ -356,16 +356,17 @@ pub fn requires_report(
                         trace.iter().map(|state| Step { program, state }).collect();
                     let args: Vec<JsonValue> = each(program, &probe.args).collect();
                     value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
-                    value["outcome"] = "reached".into();
+                    value["status"] = "reached".into();
                     value["probe"] = serde_json::json!({
                         "action": program.actions[goal.action.index()].name,
                         "args": serde_json::to_value(&args).expect("arguments are JSON"),
                     });
                 } else if goal.complete {
-                    value["outcome"] = "unreachable".into();
+                    value["status"] = "unreachable".into();
                     value["unreachable"] = serde_json::Value::Bool(true);
                 } else {
-                    value["outcome"] = "budget_exhausted".into();
+                    value["status"] = "budget_exhausted".into();
+                    value["searched_depth"] = goal.depth.into();
                 }
                 value
             })
@@ -419,8 +420,14 @@ pub fn conditions_report(
                                 "action": name,
                                 "args": serde_json::to_value(&args).expect("arguments are JSON"),
                             });
-                        } else {
+                            value["status"] = "reached".into();
+                        } else if d.complete {
+                            value["status"] = "unreachable".into();
                             value["unreachable"] = serde_json::Value::Bool(true);
+                        } else {
+                            // No witness this many steps long or shorter.
+                            value["status"] = "budget_exhausted".into();
+                            value["searched_depth"] = d.depth.into();
                         }
                         value
                     })
@@ -445,6 +452,7 @@ pub fn conditions_report(
                         })
                         .collect::<Vec<_>>(),
                     "unmet": d.unmet,
+                    "complete": d.complete,
                     "pairs": d.pairs,
                     "rows": rows,
                 })
