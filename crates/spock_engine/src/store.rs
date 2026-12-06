@@ -12,6 +12,18 @@
 //!
 //! The table grows only when no other thread uses the store ([`Store::grow`]): the search
 //! grows it between levels, while its workers wait.
+//!
+//! Scratch values. A search makes far more values than its states hold: the sets, maps and
+//! tuples its guards, invariants and actions build on the way. While the search runs
+//! ([`Store::begin_epoch`]), a writer interns a value the table doesn't have into its own
+//! scratch arena instead, indexed by a table only it reads. A writer looks in its scratch
+//! first, then in the shared table, so within an epoch it has one word for each value: the
+//! values it reads come from states stored before the epoch began, which are shared. A value
+//! that is to outlive the epoch, a stored state's above all, is copied into the shared table
+//! by [`StoreWriter::promote`]. A new epoch, which the search begins after each level while
+//! its workers wait, empties every scratch arena for reuse. Scratch arenas are arenas
+//! `writers..2 * writers`, so their ids are distinct from shared ones and machine code reads
+//! them as it reads any other.
 
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
@@ -21,6 +33,8 @@ use std::{
         atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+use rustc_hash::FxHashMap;
 
 use crate::word::{Tag, Word};
 
@@ -94,6 +108,12 @@ struct Arena {
     in_intern: AtomicBool,
 }
 
+/// Where a writer was, as an id's chunk and offset bits, when it began the scratch epoch:
+/// every entry it puts in the epoch has bits as high or higher. Other writers read it on most
+/// interns, so it has a cache line of its own.
+#[repr(align(128))]
+struct Mark(AtomicU64);
+
 pub struct Store {
     /// Replaced only by `grow` (or `grow_live`, which quiesces all `in_intern` writers first).
     slots: UnsafeCell<Box<[AtomicU64]>>,
@@ -106,6 +126,14 @@ pub struct Store {
     tables: Box<[*const AtomicPtr<u64>]>,
     /// Set while `grow_live` is quiescing writers and rehashing `slots`.
     growing: AtomicBool,
+    /// Writers with arenas of their own: the arenas from `writers` on are their scratch.
+    writers: usize,
+    /// The scratch epoch, or 0 when writers intern into the shared table alone.
+    epoch: AtomicU64,
+    /// The last epoch begun.
+    epochs: AtomicU64,
+    /// Each writer's [`Mark`].
+    marks: Box<[Mark]>,
     grow_mu: Mutex<()>,
     grow_cv: Condvar,
 }
@@ -186,7 +214,8 @@ impl Store {
                 in_intern: AtomicBool::new(false),
             })
         };
-        let arenas = (0..writers).map(|_| arena()).collect::<Result<Box<[Arena]>, _>>()?;
+        // Each writer's arena, then its scratch arena.
+        let arenas = (0..2 * writers).map(|_| arena()).collect::<Result<Box<[Arena]>, _>>()?;
         let tables = arenas.iter().map(|a| a.chunks.as_ptr()).collect();
         Ok(Store {
             slots: UnsafeCell::new(slots),
@@ -194,9 +223,46 @@ impl Store {
             arenas,
             tables,
             growing: AtomicBool::new(false),
+            writers,
+            epoch: AtomicU64::new(0),
+            epochs: AtomicU64::new(0),
+            marks: (0..writers).map(|_| Mark(AtomicU64::new(0))).collect(),
             grow_mu: Mutex::new(()),
             grow_cv: Condvar::new(),
         })
+    }
+
+    /// Begins a new scratch epoch: from now on writers intern values the shared table lacks
+    /// into their scratch, and every word interned in an earlier epoch's scratch is invalid.
+    /// Call it only while no writer is interning or holds scratch words it will use again.
+    pub(crate) fn begin_epoch(&self) {
+        let epoch = self.epochs.fetch_add(1, Ordering::Relaxed) + 1;
+        self.epoch.store(epoch, Ordering::Release);
+    }
+
+    /// Ends scratch: writers intern into the shared table alone, and every scratch word is
+    /// invalid. The same conditions as [`Store::begin_epoch`] hold.
+    pub(crate) fn end_epochs(&self) {
+        self.epoch.store(0, Ordering::Release);
+    }
+
+    /// The scratch epoch, or 0 if there is none.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Whether the shared entry `id` may have been put in this epoch: a writer may then have
+    /// the same value in its scratch from before. True of a few older ones too.
+    #[inline]
+    fn is_new(&self, id: u64) -> bool {
+        let mark = &self.marks[(id >> WRITER_SHIFT) as usize];
+        id & ((1 << WRITER_SHIFT) - 1) >= mark.0.load(Ordering::Relaxed)
+    }
+
+    /// Whether `word` is a value in a writer's scratch, which no stored state may hold.
+    #[inline]
+    pub(crate) fn is_scratch(&self, word: Word) -> bool {
+        word.is_compound() && (word.id() >> WRITER_SHIFT) as usize >= self.writers
     }
 
     /// Each writer's table of chunks: an entry with id `id` has its header at word
@@ -218,16 +284,19 @@ impl Store {
     /// appends are where a writer that lived on would put them. Panics if the arena has a
     /// writer now.
     pub fn writer(&self, writer: usize) -> StoreWriter<'_> {
+        assert!(writer < self.writers, "store arena {writer} of {}", self.writers);
         let arena = &self.arenas[writer];
         let claimed = arena.claimed.swap(true, Ordering::AcqRel);
         assert!(!claimed, "store arena {writer} has a writer already");
         let (chunk, offset, next_chunk) = *arena.left.lock().expect("the arena's position");
-        StoreWriter { store: self, writer, chunk, offset, next_chunk }
+        let made = self.arenas[self.writers + writer].left.lock().expect("scratch's position").2;
+        let scratch = Scratch { made, ..Scratch::default() };
+        StoreWriter { store: self, writer, chunk, offset, next_chunk, scratch }
     }
 
-    /// How many entries the store holds.
+    /// How many entries the shared table holds.
     pub fn len(&self) -> usize {
-        self.arenas.iter().map(|a| a.count.load(Ordering::Relaxed)).sum()
+        self.arenas[..self.writers].iter().map(|a| a.count.load(Ordering::Relaxed)).sum()
     }
 
     pub fn capacity(&self) -> usize {
@@ -391,6 +460,16 @@ pub(crate) fn put_rehashed(slots: &[AtomicU64], mask: usize, hash: u64, raw: u64
     }
 }
 
+/// Puts `raw`, an entry of hash `hash`, in a scratch index, which has a free slot.
+fn put_index(index: &mut [u64], hash: u64, raw: u64) {
+    let mask = index.len() - 1;
+    let mut i = hash as usize & mask;
+    while index[i] != 0 {
+        i = (i + 1) & mask;
+    }
+    index[i] = raw;
+}
+
 /// The right to append to one arena. An arena has at most one at a time, and it borrows its
 /// store.
 pub struct StoreWriter<'s> {
@@ -400,14 +479,39 @@ pub struct StoreWriter<'s> {
     chunk: Option<usize>,
     offset: usize,
     next_chunk: usize,
+    scratch: Scratch,
+}
+
+/// A writer's scratch: its arena's chunks, reused from epoch to epoch, and an index of the
+/// values in it, which only this writer reads.
+#[derive(Default)]
+struct Scratch {
+    /// The epoch the scratch holds values of: 0 before the first.
+    epoch: u64,
+    /// The chunk values go to, and the next free word in it.
+    chunk: Option<usize>,
+    offset: usize,
+    /// The next chunk to use, and how many the arena has: chunks are kept for later epochs.
+    next: usize,
+    made: usize,
+    /// Open addressing: 16 bits of an entry's hash and its id, or 0.
+    index: Vec<u64>,
+    len: usize,
+    /// The shared word of each scratch value promoted this epoch, by id.
+    promoted: FxHashMap<u64, Word>,
+    /// Whether there is an epoch: if not, values go to the shared table.
+    on: bool,
 }
 
 impl Drop for StoreWriter<'_> {
-    /// Gives the arena back, with where this writer left off.
+    /// Gives the arena back, with where this writer left off. Its scratch is forgotten but
+    /// its chunks kept, for the next writer or the store's drop to find.
     fn drop(&mut self) {
         let arena = &self.store.arenas[self.writer];
         *arena.left.lock().expect("the arena's position") =
             (self.chunk, self.offset, self.next_chunk);
+        let scratch = &self.store.arenas[self.store.writers + self.writer];
+        *scratch.left.lock().expect("scratch's position") = (None, 0, self.scratch.made);
         arena.claimed.store(false, Ordering::Release);
     }
 }
@@ -424,9 +528,176 @@ impl<'s> StoreWriter<'s> {
         self.store
     }
 
-    /// The word of the value `kind` and `words` make, stored once.
+    /// The word of the value `kind` and `words` make, stored once: in the shared table, or
+    /// during a scratch epoch in this writer's scratch if the table lacks it.
     pub fn intern(&mut self, kind: Kind, words: &[Word]) -> Word {
+        let epoch = self.store.epoch();
+        if epoch != self.scratch.epoch {
+            self.reset_scratch(epoch);
+        }
+        // A value larger than a chunk goes to the shared table, as before.
+        if !self.scratch.on || words.len() >= CHUNK {
+            let hash = entry_hash(kind, words);
+            return self.shared(kind, words, hash, true).expect("inserted");
+        }
+        debug_assert!(
+            words.iter().all(|w| !self.store.is_scratch(*w)
+                || (w.id() >> WRITER_SHIFT) as usize == self.store.writers + self.writer),
+            "another writer's scratch value"
+        );
         let hash = entry_hash(kind, words);
+        // The shared table first, where most values are. A value put there in this epoch may
+        // be in the scratch from before, under the word this writer has been using.
+        match self.shared(kind, words, hash, false) {
+            Some(word) if !self.store.is_new(word.id()) => word,
+            Some(word) => self.scratch_find(kind, words, hash).unwrap_or(word),
+            None => match self.scratch_find(kind, words, hash) {
+                Some(word) => word,
+                None => self.scratch_insert(kind, words, hash),
+            },
+        }
+    }
+
+    /// Whether this writer may have made scratch values: if not, every word it has is in the
+    /// shared table already, and [`StoreWriter::promote`] returns it.
+    #[inline]
+    pub fn has_scratch(&self) -> bool {
+        self.scratch.len > 0
+    }
+
+    /// `word`, a value in the shared table: itself, or the copy there of a value in this
+    /// writer's scratch, and of the values in it.
+    #[inline]
+    pub fn promote(&mut self, word: Word) -> Word {
+        if !self.store.is_scratch(word) {
+            return word;
+        }
+        self.promote_scratch(word)
+    }
+
+    #[inline(never)]
+    fn promote_scratch(&mut self, word: Word) -> Word {
+        debug_assert_eq!(
+            (word.id() >> WRITER_SHIFT) as usize,
+            self.store.writers + self.writer,
+            "another writer's scratch value"
+        );
+        debug_assert_eq!(self.scratch.epoch, self.store.epoch(), "a value of an old epoch");
+        if let Some(shared) = self.scratch.promoted.get(&word.id()) {
+            return *shared;
+        }
+        let (kind, words) = self.store.entry(word.id());
+        // A large integer's and a scalar's words are bits, not values.
+        let bits = matches!(kind, Kind::Big | Kind::BitVec);
+        let shared = if bits || words.iter().all(|w| !self.store.is_scratch(*w)) {
+            let hash = entry_hash(kind, words);
+            self.shared(kind, words, hash, true).expect("inserted")
+        } else {
+            let mut words = words.to_vec();
+            for w in &mut words {
+                *w = self.promote(*w);
+            }
+            let hash = entry_hash(kind, &words);
+            self.shared(kind, &words, hash, true).expect("inserted")
+        };
+        self.scratch.promoted.insert(word.id(), shared);
+        shared
+    }
+
+    /// Forgets the scratch's values, keeping its chunks, for `epoch`.
+    fn reset_scratch(&mut self, epoch: u64) {
+        // Before this writer puts anything in the epoch. A writer that reads the old mark
+        // takes more entries for new, which costs it a look in its scratch.
+        let at = self.chunk.map_or(0, |c| ((c as u64) << OFFSET_BITS) | self.offset as u64);
+        self.store.marks[self.writer].0.store(at, Ordering::Release);
+        let s = &mut self.scratch;
+        s.epoch = epoch;
+        s.chunk = None;
+        s.offset = 0;
+        s.next = 0;
+        s.index.fill(0);
+        s.len = 0;
+        s.promoted.clear();
+        s.on = epoch != 0;
+    }
+
+    fn scratch_find(&self, kind: Kind, words: &[Word], hash: u64) -> Option<Word> {
+        let index = &self.scratch.index;
+        if self.scratch.len == 0 {
+            return None;
+        }
+        let tag = (hash >> ID_BITS) | 1;
+        let mask = index.len() - 1;
+        let mut i = hash as usize & mask;
+        loop {
+            let slot = index[i];
+            if slot == 0 {
+                return None;
+            }
+            if slot >> ID_BITS == tag {
+                let id = slot & ID_MASK;
+                let (k, w) = self.store.entry(id);
+                if k == kind && w == words {
+                    return Some(Word::compound(kind.tag(), id));
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn scratch_insert(&mut self, kind: Kind, words: &[Word], hash: u64) -> Word {
+        let s = &mut self.scratch;
+        if (s.len + 1) * 2 > s.index.len() {
+            let len = (s.index.len() * 2).max(1 << 12);
+            let old = std::mem::replace(&mut s.index, vec![0; len]);
+            for slot in old.into_iter().filter(|slot| *slot != 0) {
+                let (k, w) = self.store.entry(slot & ID_MASK);
+                put_index(&mut self.scratch.index, entry_hash(k, w), slot);
+            }
+        }
+        let need = words.len() + 1;
+        let s = &mut self.scratch;
+        let chunk = match s.chunk {
+            Some(chunk) if s.offset + need <= CHUNK => chunk,
+            _ => {
+                let chunk = s.next;
+                s.next += 1;
+                if chunk == s.made {
+                    self.alloc_chunk_in(self.store.writers + self.writer, chunk, CHUNK);
+                    self.scratch.made += 1;
+                }
+                self.scratch.chunk = Some(chunk);
+                self.scratch.offset = 0;
+                chunk
+            }
+        };
+        let s = &mut self.scratch;
+        let offset = s.offset;
+        s.offset += need;
+        let writer = self.store.writers + self.writer;
+        let base = self.store.arenas[writer].chunks[chunk].load(Ordering::Relaxed);
+        // SAFETY: only this writer writes its scratch arena, at words no live id names: the
+        // ids of earlier epochs are invalid. The chunk has room for the header and the words.
+        unsafe {
+            *base.add(offset) = ((kind as u64) << 56) | words.len() as u64;
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr().cast::<u64>(),
+                base.add(offset + 1),
+                words.len(),
+            );
+        }
+        let id =
+            ((writer as u64) << WRITER_SHIFT) | ((chunk as u64) << OFFSET_BITS) | offset as u64;
+        let tag = (hash >> ID_BITS) | 1;
+        put_index(&mut s.index, hash, (tag << ID_BITS) | id);
+        s.len += 1;
+        Word::compound(kind.tag(), id)
+    }
+
+    /// The word of the value `kind` and `words` make in the shared table, where it is put if
+    /// `insert`; none if it isn't there and not put.
+    #[inline(always)]
+    fn shared(&mut self, kind: Kind, words: &[Word], hash: u64, insert: bool) -> Option<Word> {
         let tag = (hash >> ID_BITS) | 1;
         let store = self.store;
         let arena = &store.arenas[self.writer];
@@ -451,6 +722,9 @@ impl<'s> StoreWriter<'s> {
 
             let result = loop {
                 let mut slot = slots[i].load(Ordering::Acquire);
+                if slot == 0 && !insert {
+                    break Some(None);
+                }
                 if slot == 0 {
                     let id = *staged.get_or_insert_with(|| self.stage(kind, words));
                     match slots[i].compare_exchange(
@@ -465,7 +739,7 @@ impl<'s> StoreWriter<'s> {
                             if (prev & 0xfff) == 0xfff && store.len() * 2 > slots.len() {
                                 need_grow = true;
                             }
-                            break Some(Word::compound(kind.tag(), id));
+                            break Some(Some(Word::compound(kind.tag(), id)));
                         }
                         Err(winner) => slot = winner,
                     }
@@ -477,7 +751,7 @@ impl<'s> StoreWriter<'s> {
                         if let Some(staged) = staged.take() {
                             self.abandon(staged);
                         }
-                        break Some(Word::compound(kind.tag(), id));
+                        break Some(Some(Word::compound(kind.tag(), id)));
                     }
                 }
                 i = (i + 1) & mask;
@@ -547,16 +821,21 @@ impl<'s> StoreWriter<'s> {
 
     fn alloc_chunk(&mut self, words: usize) -> usize {
         let chunk = self.next_chunk;
-        assert!(chunk < CHUNKS, "store arena {} is full", self.writer);
         self.next_chunk += 1;
+        self.alloc_chunk_in(self.writer, chunk, words);
+        chunk
+    }
+
+    /// Makes chunk `chunk` of arena `arena`, of `words` words.
+    fn alloc_chunk_in(&self, arena: usize, chunk: usize, words: usize) {
+        assert!(chunk < CHUNKS, "store arena {arena} is full");
         let layout = Layout::array::<u64>(words).expect("a chunk this size");
         // SAFETY: the layout isn't empty.
         let base = unsafe { alloc_zeroed(layout) }.cast::<u64>();
         assert!(!base.is_null(), "out of memory for a chunk of {words} words");
-        let arena = &self.store.arenas[self.writer];
+        let arena = &self.store.arenas[arena];
         arena.sizes[chunk].store(words, Ordering::Relaxed);
         arena.chunks[chunk].store(base, Ordering::Release);
-        chunk
     }
 }
 
@@ -600,6 +879,51 @@ pub(crate) mod tests {
         READ.set(0);
         drop(store);
         assert_eq!(READ.get(), 1, "one chunk made, of {CHUNKS} in each of two arenas");
+    }
+
+    #[test]
+    fn scratch_values_are_the_writers_own_until_promoted_and_freed_by_a_new_epoch() {
+        let store = Store::new(8, 2);
+        let mut w = store.writer(0);
+        let old = w.intern(Kind::Seq, &[Word::int(1)]);
+        assert!(!store.is_scratch(old), "no epoch: shared");
+        store.begin_epoch();
+        assert_eq!(w.intern(Kind::Seq, &[Word::int(1)]), old, "a shared value stays shared");
+        let a = w.intern(Kind::Seq, &[Word::int(2)]);
+        assert!(store.is_scratch(a));
+        assert_eq!(w.intern(Kind::Seq, &[Word::int(2)]), a, "one word for a value");
+        let outer = w.intern(Kind::Set, &[old, a]);
+        assert!(store.is_scratch(outer));
+        assert_eq!(store.len(), 1, "scratch values aren't in the shared table");
+        let p = w.promote(outer);
+        assert!(!store.is_scratch(p));
+        let (kind, words) = store.get(p);
+        assert_eq!(kind, Kind::Set);
+        assert_eq!(words[0], old);
+        assert!(!store.is_scratch(words[1]), "promoted with what it holds");
+        assert_eq!(store.get(words[1]), (Kind::Seq, &[Word::int(2)][..]));
+        assert_eq!(w.promote(outer), p, "promoted once");
+        assert_eq!(w.promote(old), old);
+        assert_eq!(store.len(), 3);
+        // Another writer finds what was promoted, and keeps its own scratch.
+        let mut v = store.writer(1);
+        assert_eq!(v.intern(Kind::Seq, &[Word::int(2)]), words[1]);
+        assert!(store.is_scratch(v.intern(Kind::Seq, &[Word::int(3)])));
+        // A new epoch: the scratch starts over in the same chunk, and finds shared values.
+        store.begin_epoch();
+        let b = w.intern(Kind::Seq, &[Word::int(4)]);
+        assert_eq!(b, a, "the first scratch entry again");
+        assert_eq!(w.intern(Kind::Seq, &[Word::int(2)]), words[1]);
+        store.end_epochs();
+        assert!(!store.is_scratch(w.intern(Kind::Seq, &[Word::int(5)])));
+        // Many scratch values: the index grows, and each is found again.
+        store.begin_epoch();
+        let many: Vec<Word> =
+            (0..10_000).map(|i| w.intern(Kind::Seq, &[Word::int(i + 100)])).collect();
+        for (i, word) in many.iter().enumerate() {
+            assert_eq!(w.intern(Kind::Seq, &[Word::int(i as i32 + 100)]), *word);
+        }
+        assert_eq!(store.len(), 4);
     }
 
     #[test]

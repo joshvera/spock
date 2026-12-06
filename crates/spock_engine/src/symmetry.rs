@@ -235,6 +235,8 @@ fn generators(sizes: &[Option<usize>]) -> Vec<Perm> {
 pub(crate) struct Renamer {
     /// Renamed compound values, by value and renaming.
     cache: FxHashMap<(Word, u32), Word>,
+    /// The scratch epoch the cache's words are of: a new one invalidates them.
+    epoch: u64,
     best: Vec<Word>,
     candidate: Vec<Word>,
 }
@@ -245,8 +247,10 @@ const CACHE_MAX: usize = 1 << 20;
 impl Renamer {
     /// The least renaming of `state` in spock's order: the state's key.
     pub(crate) fn key(&mut self, sym: &Symmetry, heap: &mut Heap, state: &[Word]) -> &[Word] {
-        if self.cache.len() > CACHE_MAX {
+        let epoch = heap.store.epoch();
+        if self.cache.len() > CACHE_MAX || epoch != self.epoch {
             self.cache.clear();
+            self.epoch = epoch;
         }
         self.best.clear();
         self.best.extend_from_slice(state);

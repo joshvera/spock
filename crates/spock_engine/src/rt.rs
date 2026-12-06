@@ -177,6 +177,26 @@ impl<'s> Heap<'s> {
         Heap { store: writer.store(), writer, scratch: Vec::new() }
     }
 
+    /// `word` in the shared table: see [`StoreWriter::promote`].
+    pub fn promote(&mut self, word: Word) -> Word {
+        self.writer.promote(word)
+    }
+
+    /// Whether any word this heap has made may be a scratch value.
+    pub fn has_scratch(&self) -> bool {
+        self.writer.has_scratch()
+    }
+
+    /// `words`, each in the shared table, into `out`.
+    pub fn promote_all(&mut self, words: &[Word], out: &mut Vec<Word>) {
+        out.clear();
+        if self.writer.has_scratch() {
+            out.extend(words.iter().map(|w| self.writer.promote(*w)));
+        } else {
+            out.extend_from_slice(words);
+        }
+    }
+
     pub fn cmp(&self, a: Word, b: Word) -> Ordering {
         cmp(self.store, a, b)
     }

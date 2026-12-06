@@ -122,6 +122,8 @@ struct Found {
 struct Keys {
     renamer: Renamer,
     entry: Vec<Word>,
+    /// An entry in the shared table.
+    stored: Vec<Word>,
 }
 
 impl Keys {
@@ -162,6 +164,62 @@ struct LiveTask {
 struct InitUnits {
     next: AtomicU64,
     cut: AtomicU64,
+}
+
+/// The steps the search found, as a graph built a level at a time ([`live::GraphBuilder`]):
+/// each level's steps are numbered and added once the level's new states have numbers, so
+/// only one level's steps are ever kept as pairs of ids.
+#[derive(Default)]
+struct Steps {
+    /// Each state's number, its place in the frontiers, by the worker that stored it and its
+    /// place in that worker's arena, which are dense: a table, not a map.
+    number: Vec<Vec<u32>>,
+    numbered: usize,
+    graph: live::GraphBuilder,
+    /// Whether a step was outside the numbered states, or the states outgrew `u32`.
+    error: bool,
+}
+
+impl Steps {
+    /// Numbers the states of `frontier`, the next frontier.
+    fn number(&mut self, frontier: &[StateId]) {
+        for id in frontier {
+            if self.numbered >= u32::MAX as usize {
+                self.error = true;
+                return;
+            }
+            if self.number.len() <= id.worker() {
+                self.number.resize_with(id.worker() + 1, Vec::new);
+            }
+            let at = &mut self.number[id.worker()];
+            if at.len() <= id.index() {
+                at.resize(id.index() + 1, u32::MAX);
+            }
+            at[id.index()] = self.numbered as u32;
+            self.numbered += 1;
+        }
+    }
+
+    fn of(&self, id: StateId) -> Option<u32> {
+        self.number.get(id.worker())?.get(id.index()).copied().filter(|&n| n != u32::MAX)
+    }
+
+    /// Adds the steps from `frontier`, the next states to add, once every state they reach
+    /// has a number.
+    fn add(&mut self, frontier: &[StateId], steps: impl Iterator<Item = (StateId, StateId)>) {
+        let steps: Option<Vec<(u32, u32)>> =
+            steps.map(|(s, t)| Some((self.of(s)?, self.of(t)?))).collect();
+        match steps {
+            Some(steps)
+                if frontier.first().and_then(|id| self.of(*id))
+                    == Some(self.graph.states() as u32)
+                    || frontier.is_empty() =>
+            {
+                self.graph.add(frontier.len(), &steps)
+            }
+            _ => self.error = true,
+        }
+    }
 }
 
 /// Lets a worker grow the tables while every other one waits.
@@ -616,7 +674,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             walk: Vm::new(&compiled.code, vars),
             crew: crew(s, &shared),
             frontiers: Vec::new(),
-            steps: Vec::new(),
+            graph: Steps::default(),
             distinct: 0,
             generated: 0,
             started,
@@ -625,7 +683,9 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             budget_spent: false,
         };
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Some((outcome, depth)) = search.initial() {
+            let initial = search.initial();
+            shared.store.end_epochs();
+            if let Some((outcome, depth)) = initial {
                 return Seed::Done(report(search.distinct, search.generated, depth, outcome));
             }
             let init_ids = search.frontiers.first().map(|f| f.as_ref()).unwrap_or(&[]);
@@ -802,7 +862,7 @@ fn run(
             walk: Vm::new(&compiled.code, vars),
             crew: crew(s, &shared),
             frontiers: Vec::new(),
-            steps: Vec::new(),
+            graph: Steps::default(),
             distinct: 0,
             generated: 0,
             started,
@@ -818,6 +878,8 @@ fn run(
                 Some(stopped) => stopped,
                 None => search.levels(),
             };
+            // What follows evaluates stored states and keeps what it makes: no scratch.
+            shared.store.end_epochs();
             // Every level is still kept, so the coverage walks them again before the graph
             // checks; it is kept only if they pass too.
             // A search the budget stopped still covers what it reached; what it didn't is
@@ -895,8 +957,9 @@ struct Search<'a, 'm> {
     crew: Option<Worker<'a, 'm>>,
     /// Every level's states, in TLC's order.
     frontiers: Vec<Arc<[StateId]>>,
-    /// The in-model steps, when recorded for the temporal checks.
-    steps: Vec<(StateId, StateId)>,
+    /// The in-model steps, when recorded for the temporal checks: the graph of the levels
+    /// expanded so far, by the states' numbers.
+    graph: Steps,
     distinct: usize,
     generated: u64,
     started: Instant,
@@ -911,7 +974,13 @@ impl Search<'_, '_> {
     /// alone would find them. Returns the outcome if the check stops there.
     fn initial(&mut self) -> Option<(Outcome, u32)> {
         let shared = self.shared;
+        // No scratch while finding the initial states: they are few, but the values that
+        // make them, as a set of every grid that one state is chosen from, are often the
+        // same in every worker, and in scratch each would keep a copy (crate::store).
         shared.run_task(Task::Init, self.crew.as_mut());
+        // From the first level on, values the workers make finding states live in their
+        // scratch.
+        shared.store.begin_epoch();
         if shared.needs_growth() {
             // SAFETY: the workers wait at the start barrier.
             unsafe { shared.grow_tables() };
@@ -932,6 +1001,9 @@ impl Search<'_, '_> {
         self.generated = units.iter().map(|(_, n)| n).sum();
         self.distinct = new.len();
         self.frontiers.push(new.into_iter().map(|(_, id)| id).collect());
+        if shared.record {
+            self.graph.number(self.frontiers.last().expect("a frontier"));
+        }
         if let Some(max) = self.options.max_distinct
             && self.distinct as u64 > max
         {
@@ -1052,6 +1124,10 @@ impl Search<'_, '_> {
                 shared.run_task(Task::Level(level.clone()), self.crew.as_mut());
                 std::mem::take(&mut *shared.found.lock().expect("found"))
             };
+            // The level's states are stored in the shared table, and everything else made
+            // finding them is garbage: a new epoch frees it, before the coordinator checks
+            // anything. Every worker waits, holding no scratch word.
+            shared.store.begin_epoch();
             if shared.needs_growth() {
                 // SAFETY: all workers wait at the start barrier.
                 unsafe { shared.grow_tables() };
@@ -1060,9 +1136,6 @@ impl Search<'_, '_> {
             self.keep(&mut found, Some(&level.frontier));
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
                 return (outcome, depth + u32::from(deeper));
-            }
-            for f in &found {
-                self.steps.extend_from_slice(&f.steps);
             }
             let mut new: Vec<(u64, StateId)> = found
                 .iter()
@@ -1079,6 +1152,10 @@ impl Search<'_, '_> {
                 depth += 1;
             }
             self.frontiers.push(new.into_iter().map(|(_, id)| id).collect());
+            if shared.record {
+                self.graph.number(self.frontiers.last().expect("a frontier"));
+                self.graph.add(&frontier, found.iter().flat_map(|f| f.steps.iter().copied()));
+            }
             if let Some(max) = self.options.max_distinct
                 && self.distinct as u64 > max
             {
@@ -1184,37 +1261,14 @@ impl Search<'_, '_> {
     }
 
     fn graph(&mut self, ids: &[StateId]) -> Result<live::Graph, Error> {
-        if ids.len() >= u32::MAX as usize || self.steps.len() >= u32::MAX as usize {
-            return Err(Error::new("too many states or steps for the temporal graph"));
+        let steps = std::mem::take(&mut self.graph);
+        if steps.error || steps.graph.states() != ids.len() {
+            return Err(Error::new("a temporal graph step is outside the reachable states"));
         }
-        let graph = {
-            // Each state's number, by the worker that stored it and its place in that worker's
-            // arena, which are dense: a table, not a map.
-            let mut number: Vec<Vec<u32>> = Vec::new();
-            for (n, id) in ids.iter().enumerate() {
-                if number.len() <= id.worker() {
-                    number.resize_with(id.worker() + 1, Vec::new);
-                }
-                let at = &mut number[id.worker()];
-                if at.len() <= id.index() {
-                    at.resize(id.index() + 1, u32::MAX);
-                }
-                at[id.index()] = n as u32;
-            }
-            let of = |id: StateId| {
-                number.get(id.worker())?.get(id.index()).copied().filter(|&n| n != u32::MAX)
-            };
-            let steps = std::mem::take(&mut self.steps);
-            let steps = steps
-                .into_iter()
-                .map(|(s, t)| Some((of(s)?, of(t)?)))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    Error::new("a temporal graph step is outside the reachable states")
-                })?;
-            live::Graph::new(ids.len(), &steps)
-        };
-        Ok(graph)
+        steps
+            .graph
+            .finish()
+            .ok_or_else(|| Error::new("too many states or steps for the temporal graph"))
     }
 
     /// Plans LTL here, has the workers evaluate its predicates, then searches the product.
@@ -1825,8 +1879,13 @@ fn find_initial<'c, 's>(
             }
             return Ok(true);
         }
-        let words = as_u32(keys.entry(compiled, heap, state));
-        match writer.put(words, emit.pos) {
+        let mut stored = std::mem::take(&mut keys.stored);
+        let entry = keys.entry(compiled, heap, state);
+        heap.promote_all(entry, &mut stored);
+        let inserted = writer.put(as_u32(&stored), emit.pos);
+        let kept = stored[..state.len()].to_vec();
+        keys.stored = stored;
+        match inserted {
             Inserted::New(id) => {
                 found.new.push(id);
                 let checked = violated(checks, heap, compiled, state, None, Fields::ALL);
@@ -1841,7 +1900,7 @@ fn find_initial<'c, 's>(
             }
             Inserted::Seen(id) => {
                 if seen.lower_mark(id, emit.pos) && compiled.symmetry.is_some() {
-                    found.kept.push((id, emit.pos, state.to_vec()));
+                    found.kept.push((id, emit.pos, kept));
                 }
             }
         }
@@ -1936,7 +1995,10 @@ const BATCH: usize = 16;
 struct Batch {
     /// Words of an entry: the state, and under a symmetry then its key.
     width: usize,
+    /// The entries as the worker made them, which it checks: in its scratch world.
     entries: Vec<Word>,
+    /// The same entries in the shared table ([`Heap::promote`]), which the seen set stores.
+    stored: Vec<Word>,
     /// When the seen set packs its states, each one's packed entry, of `key_words` words.
     keys: Vec<u64>,
     key_words: usize,
@@ -1947,13 +2009,20 @@ impl Batch {
     fn new(width: usize, key_words: usize) -> Self {
         let entries = Vec::with_capacity(BATCH * width);
         let keys = Vec::with_capacity(BATCH * key_words);
-        Batch { width, entries, keys, key_words, found: Vec::with_capacity(BATCH) }
+        let stored = Vec::with_capacity(BATCH * width);
+        Batch { width, entries, stored, keys, key_words, found: Vec::with_capacity(BATCH) }
     }
 
     /// Adds the successor `entry`, the `at`th, and returns its hash in `seen`.
-    fn push(&mut self, seen: &SeenSet, at: u32, entry: &[Word]) -> u64 {
+    fn push(&mut self, seen: &SeenSet, heap: &mut Heap, at: u32, entry: &[Word]) -> u64 {
         debug_assert_eq!(entry.len(), self.width);
-        let state = as_u32(entry);
+        let from = self.stored.len();
+        if heap.has_scratch() {
+            self.stored.extend(entry.iter().map(|w| heap.promote(*w)));
+        } else {
+            self.stored.extend_from_slice(entry);
+        }
+        let state = as_u32(&self.stored[from..]);
         let key = seen.key(state, &mut self.keys);
         let hash = seen.hash(key, state);
         self.entries.extend_from_slice(entry);
@@ -1961,10 +2030,15 @@ impl Batch {
         hash
     }
 
+    /// The `i`th successor's entry in the shared table.
+    fn stored(&self, i: usize) -> &[Word] {
+        &self.stored[i * self.width..(i + 1) * self.width]
+    }
+
     /// The `i`th successor's seen-set entry.
     fn key(&self, i: usize) -> &[u32] {
         if self.key_words == 0 {
-            return as_u32(&self.entries[i * self.width..(i + 1) * self.width]);
+            return as_u32(self.stored(i));
         }
         let key = &self.keys[i * self.key_words..(i + 1) * self.key_words];
         // SAFETY: a u64 is two u32s.
@@ -1977,6 +2051,7 @@ impl Batch {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.stored.clear();
         self.keys.clear();
         self.found.clear();
     }
@@ -2019,7 +2094,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         let mut stop = None;
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
             let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];
-            let event = match self.look(heap, at, entry, batch.key(i), hash) {
+            let event = match self.look(heap, at, entry, batch.stored(i), batch.key(i), hash) {
                 Ok(Flow::Go) => continue,
                 Ok(Flow::Stop) => None,
                 Ok(Flow::Problem(problem)) => Some((at, problem)),
@@ -2034,19 +2109,22 @@ impl<'s> Look<'_, '_, '_, 's> {
     }
 
     /// Checks the successor of seen-set entry `entry`, the `at`th of the state, and adds it
-    /// to the seen set if the constraints let it in. `key` is what the seen set stores of it,
-    /// and `hash` its hash there.
+    /// to the seen set if the constraints let it in. `stored` is the entry in the shared
+    /// table, `key` what the seen set stores of it, and `hash` its hash there.
+    #[allow(clippy::too_many_arguments)]
     fn look(
         &mut self,
         heap: &mut Heap<'s>,
         at: u32,
         entry: &[Word],
+        stored: &[Word],
         key: &[u32],
         hash: u64,
     ) -> Result<Flow, Error> {
         let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
         let (compiled, seen) = (shared.compiled, shared.seen);
         let succ = &entry[..compiled.vars];
+        debug_assert!(stored.iter().all(|w| !heap.store.is_scratch(*w)), "a scratch value stored");
         let checks = &mut *self.checks;
         // Worked out only for the checks that need it: most successors are seen.
         let changed = std::cell::OnceCell::new();
@@ -2056,7 +2134,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         // Under a symmetry the state stored is a renaming of this one, which may not hold
         // them.
         let known = (compiled.symmetry.is_none() && !compiled.constraints.is_empty())
-            .then(|| seen.find_key(key, as_u32(entry), hash))
+            .then(|| seen.find_key(key, as_u32(stored), hash))
             .flatten();
         let in_model = (known.is_some()
             || failing(checks, heap, &compiled.constraints, succ, None, changed())?.is_none())
@@ -2075,12 +2153,13 @@ impl<'s> Look<'_, '_, '_, 's> {
             let found = &mut *self.found;
             let inserted = match known {
                 Some(id) => Inserted::Seen(id),
-                None => self.writer.insert_key(key, as_u32(entry), hash, pos),
+                None => self.writer.insert_key(key, as_u32(stored), hash, pos),
             };
             match inserted {
                 Inserted::New(id) => {
                     found.new.push(id);
-                    if shared.record {
+                    // A stutter isn't a step of the graph.
+                    if shared.record && level.frontier[p] != id {
                         found.steps.push((level.frontier[p], id));
                     }
                     let checked = violated(checks, heap, compiled, succ, Some(cur), changed());
@@ -2100,9 +2179,11 @@ impl<'s> Look<'_, '_, '_, 's> {
                         && seen.lower_mark(id, pos)
                         && compiled.symmetry.is_some()
                     {
-                        found.kept.push((id, pos, succ.to_vec()));
+                        // The coordinator checks it after the epoch: in the shared table.
+                        found.kept.push((id, pos, stored[..compiled.vars].to_vec()));
                     }
-                    if shared.record {
+                    // A stutter isn't a step of the graph.
+                    if shared.record && level.frontier[p] != id {
                         found.steps.push((level.frontier[p], id));
                     }
                 }
@@ -2115,7 +2196,8 @@ impl<'s> Look<'_, '_, '_, 's> {
             && let Some(name) =
                 failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
         {
-            return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
+            let succ = succ.iter().map(|w| heap.promote(*w)).collect();
+            return Ok(Flow::Problem(Problem::StepProperty(name, succ)));
         }
         Ok(Flow::Go)
     }
@@ -2217,7 +2299,7 @@ fn expand_level<'s>(
                 // Its slot starts loading now, and the batch looks it up after more
                 // successors are found.
                 let entry = look.keys.entry(compiled, heap, succ);
-                let hash = batch.push(seen, at, entry);
+                let hash = batch.push(seen, heap, at, entry);
                 seen.prefetch(hash);
                 if batch.is_full() {
                     stop = look.flush(heap, batch);
