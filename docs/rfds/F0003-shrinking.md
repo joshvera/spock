@@ -1,4 +1,4 @@
-# RFD0018 - Shrinking a failing input to the smallest one that shows the same bug
+# F0003 - Shrinking a failing input to the smallest one that shows the same bug
 
 - Feature Name: `shrinking`
 - Status: Accepted (2026-12-06)
@@ -6,7 +6,7 @@
 - Start Date: 2026-12-06
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`spock trace`, its Slice 4),
   [RFD0013](RFD0013-test-runner-integrations.md), [RFD0015](RFD0015-continuous-trace-monitor.md),
-  [RFD0016](RFD0016-test-generation.md) (fork: [extensions](RFD0016-fork-extensions.md))
+  [RFD0016](RFD0016-test-generation.md) (fork: [extensions](F0001-fork-extensions.md))
 
 ## Summary
 

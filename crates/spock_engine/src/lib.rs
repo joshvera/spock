@@ -156,7 +156,7 @@ pub fn validate_logs(
 }
 
 /// [`validate_logs`], measuring the search too: its [`trace::Stats`], with a second, reduced
-/// breadth first search to bound what a partial-order reduction could save (RFD0017). The
+/// breadth first search to bound what a partial-order reduction could save (F0002). The
 /// answer is the unmeasured search's; its time and `generated` include the measuring.
 pub fn validate_logs_stats(
     program: &spock_ir::Program,

@@ -59,7 +59,7 @@ pub struct LogsReport {
 }
 
 /// How big a search of several logs was, and how much an ideal partial-order reduction could
-/// have saved it (RFD0017). Measurement only: the answer doesn't depend on it.
+/// have saved it (F0002). Measurement only: the answer doesn't depend on it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stats {
     /// The cuts expanded: for breadth first each cut once, for depth first each cut once

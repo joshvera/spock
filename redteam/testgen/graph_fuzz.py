@@ -36,7 +36,7 @@ The oracle is a BFS over `(at, b)`. Per seed, for `--cover guards` (which implie
   inputs stay the same too.
 - PARITY: the cover JSON and the case files are identical at 1 and 3 workers, on the VM's
   loop (`SPOCK_VM=1`) and with the plain seen set (`SPOCK_PACK=0`).
-- WALK / REACH (the shrinker's inputs, RFD0018): `spock walk` gives a behavior of the model,
+- WALK / REACH (the shrinker's inputs, F0003): `spock walk` gives a behavior of the model,
   the same one for the same seed; `spock reach` on it gives, for each place, a behavior of
   the model to a state the rest of the walk replays from, as short as the oracle's.
 - CRASH / EXIT: no panic, every run exits with its documented code.
@@ -376,7 +376,7 @@ class Oracle:
             # A step of the action is a witness only if its successor is in the constraints
             # (a stutter always is): coverage drops the steps they exclude, as upstream's
             # RFD0016 asks ("State and step constraints filter coverage just as they filter
-            # search") and docs/rfds/RFD0016-fork-extensions.md states.
+            # search") and docs/rfds/F0001-fork-extensions.md states.
             def en(s, d, name=name):
                 if not self.enabled(name, s, d):
                     return False
@@ -839,7 +839,7 @@ def check_parity(S, report, spec, cases):
 
 def check_walk(S, o, spec):
     if o.m.get("constraint"):
-        # walk and reach refuse constraints (RFD0018): exit 150 with a typed refusal.
+        # walk and reach refuse constraints (F0003): exit 150 with a typed refusal.
         for cmd in (["walk", spec, "--seed", "0", "--json"], ["reach", spec, "--inputs", os.devnull, "--json"]):
             code, out, err = S.spock_run(cmd, cmd[0] + "-constrained", want=(150,))
             try:
