@@ -20,8 +20,8 @@ defaults:
     shell: bash
 
 env:
-  FUZZTLA_REPO: tlaplus/model-checker-hardening
-  FUZZTLA_REV: fba710857834a9edade03bfcbb5a37ab117d78fe
+  FUZZTLA_REPO: joshvera/model-checker-hardening
+  FUZZTLA_REV: 4db5488140a07c1df9b31897fa1b9fbf920c3fdf
   MODE: ${{ inputs.mode || 'campaign' }}
   ENTRIES: ${{ inputs.entries || '1000' }}
 

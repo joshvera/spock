@@ -16,7 +16,7 @@ rev=$(sed -n 's/^  FUZZTLA_REV: //p' "$spock_root/.github/workflows/fuzztla.yml"
 mch=${FUZZTLA_DIR:-$HOME/github/model-checker-hardening}
 
 if [ ! -d "$mch/.git" ]; then
-  git clone https://github.com/tlaplus/model-checker-hardening.git "$mch"
+  git clone https://github.com/joshvera/model-checker-hardening.git "$mch"
 fi
 git -C "$mch" fetch -q origin "$rev" 2>/dev/null || git -C "$mch" fetch -q origin
 git -C "$mch" -c advice.detachedHead=false checkout -q "$rev"

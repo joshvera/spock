@@ -17,6 +17,11 @@ distinct-state count. The spock binary still reads no TLA+: the translator is a 
 
 ## Running
 
+Campaigns build FuzzTLA from Josh's fork, `joshvera/model-checker-hardening`, pinned by
+`FUZZTLA_REV` in the workflow (`run-local.sh` reads it too). Bump it after pulling upstream
+into the fork. Findings go to the fork only; nothing is filed on tlaplus/model-checker-hardening
+without Josh's say-so.
+
 On GitHub Actions: `.github/workflows/fuzztla.yml` runs a 1,000-entry campaign on every push
 that touches this directory, and on dispatch (from `main`) with `entries` and `mode`. The
 disagreements and the triage CSVs are the `fuzztla-campaign` artifact, and also a base64
