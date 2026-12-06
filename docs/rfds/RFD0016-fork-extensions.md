@@ -264,7 +264,12 @@ element, or `max` of nothing, is a spec artifact, not a write). It is weak mutat
 model, the encoding of Aichernig and Jöbstl: an action `a!k` that runs the action's body
 with the mutated value computed beside the original, and yields `self` where they differ,
 and a goal action `a!k?` that yields `self` where `Defined(enabled(a!k(args)))`; guards
-read the original values. Nothing about what the model means changes, and only the input
+read the original values. An action that yields once, through `let`s and `require`s only,
+runs its body once for all its goals: an entry `a!?` calls each `a!k?` at the yield with
+the yielded state and the `let`s, and the goal computes only the mutated site and the `let`s
+that read it, in its own `Defined`. Those are evaluated at the yield, so a mutant undefined
+before a `require` that fails is not marked `"undefined"` there, where the action yields
+nothing anyway. Nothing about what the model means changes, and only the input
 is in the case, ending in an input the model takes; the verdict is `spock trace` on the state the implementation then writes. A goal no reachable
 state meets is a wrong version the model can't tell from itself at these bounds (reported
 as such): wider bounds may separate them, as Multi-Paxos's lowest-ballot vote needs three
