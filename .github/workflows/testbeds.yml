@@ -6,7 +6,8 @@
 # `quepaxa`) and joshvera/raft-vote-testbed.
 #
 # The Multi-Paxos mutant table takes about an hour, so it runs weekly and on manual
-# dispatch; Paxos and Raft run theirs on every push.
+# dispatch; Paxos and Raft run theirs on every push. The lossy-network refusals testbed
+# (`cargo xtask refusals`) runs only weekly and on dispatch too.
 #
 # Mutant tables: each `cargo xtask mutants` run's summary ("TIER: N of M mutants caught")
 # must equal .github/testbeds/<protocol>.expected. A change in what a tier catches fails
@@ -89,6 +90,15 @@ jobs:
               if [ "${{ github.event_name }}" != push ] && [ "${{ github.event_name }}" != pull_request ]; then
                 cargo xtask mutants multipaxos | tee mutants.txt
               fi
+          - name: lossy
+            ref: ""
+            run: |
+              # Refusals under hidden actions (RFD0017 Q3): about 6.5 minutes, and the
+              # table is research output, not a pass/fail gate, so only weekly and on demand.
+              if [ "${{ github.event_name }}" != push ] && [ "${{ github.event_name }}" != pull_request ]; then
+                cargo test --locked -p lossy-driver
+                cargo xtask refusals | tee refusals.txt
+              fi
           - name: quepaxa
             ref: quepaxa
             run: |
@@ -129,6 +139,8 @@ jobs:
         run: diff -u spock/.github/testbeds/${{ matrix.name }}.expected <(grep ' mutants caught$' testbed/mutants.txt)
       - if: always() && hashFiles('testbed/mutants.txt') != ''
         run: cat testbed/mutants.txt >> "$GITHUB_STEP_SUMMARY"
+      - if: always() && hashFiles('testbed/refusals.txt') != ''
+        run: cat testbed/refusals.txt >> "$GITHUB_STEP_SUMMARY"
 
   raft-vote:
     needs: build
