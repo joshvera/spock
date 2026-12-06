@@ -243,12 +243,7 @@ fn a_line_mapped_to_a_chain_of_calls_takes_each_as_a_step() {
         .collect();
     assert_eq!(
         steps,
-        [
-            "0 null null",
-            r#"1 1 "State::incr""#,
-            r#"1 2 "State::incr""#,
-            r#"2 null "State::reset""#,
-        ],
+        ["0 null null", r#"1 1 "State::incr""#, r#"1 2 "State::incr""#, r#"2 null "State::reset""#,],
         "{report}"
     );
 }
