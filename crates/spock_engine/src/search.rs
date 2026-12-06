@@ -311,6 +311,20 @@ impl<'s> Shared<'s> {
 /// state that reads none of the fields in `changed` is skipped: those of a successor, when
 /// the state it came from holds every check, as a state the search explores does.
 #[inline]
+/// Whether the step from `cur` to `succ` is in the model: `succ` holds the state constraints
+/// and the step the step constraints. Only coverage asks this of every step; the search asks
+/// it of the successors it stores.
+fn constrained_in<'s>(
+    vm: &mut Vm<'_, 's>,
+    heap: &mut Heap<'s>,
+    compiled: &Compiled,
+    cur: &[Word],
+    succ: &[Word],
+) -> Result<bool, Error> {
+    Ok(failing(vm, heap, &compiled.constraints, succ, None, Fields::ALL)?.is_none()
+        && failing(vm, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?.is_none())
+}
+
 pub(crate) fn failing<'s>(
     vm: &mut Vm<'_, 's>,
     heap: &mut Heap<'s>,
@@ -1661,6 +1675,7 @@ impl<'a> Search<'a, '_> {
         // walked here, as before.
         let levels = self.frontiers.len();
         let from = if self.budget_spent { levels.saturating_sub(1) } else { levels };
+        let mut checks = Vm::new(&compiled.code, compiled.vars);
         'levels: for level in from..levels {
             if wanted.iter().all(|a| first.contains_key(a)) {
                 break;
@@ -1671,15 +1686,27 @@ impl<'a> Search<'a, '_> {
                 let cur = as_words(&unsafe { shared.seen.state(parent) })[..compiled.vars].to_vec();
                 let mut hits: Vec<(u32, u64, Vec<Word>)> = Vec::new();
                 let mut i = 0u64;
-                let ran =
-                    self.walk.run(&mut self.heap, &compiled.next, &cur, &mut |_, succ, emitted| {
+                let ran = self.walk.run(
+                    &mut self.heap,
+                    &compiled.next,
+                    &cur,
+                    &mut |heap, succ, emitted| {
                         let action = compiled.code.sites[emitted.site as usize].action;
-                        if !first.contains_key(&action) && !hits.iter().any(|h| h.0 == action) {
-                            hits.push((action, i, succ.to_vec()));
-                        }
+                        let k = i;
                         i += 1;
+                        // As the search counts steps: one the constraints exclude is none.
+                        if succ != cur.as_slice()
+                            && emitted.overflow.is_none()
+                            && !constrained_in(&mut checks, heap, compiled, &cur, succ)?
+                        {
+                            return Ok(true);
+                        }
+                        if !first.contains_key(&action) && !hits.iter().any(|h| h.0 == action) {
+                            hits.push((action, k, succ.to_vec()));
+                        }
                         Ok(true)
-                    });
+                    },
+                );
                 if let Err(err) = ran {
                     return Err(format!("running next again for coverage: {}", err.message));
                 }
@@ -2765,7 +2792,13 @@ fn expand_level<'s>(
                     )));
                 };
                 k += 1;
-                if let Some(firsts) = &shared.firsts {
+                if let Some(firsts) = &shared.firsts
+                    && (succ == cur
+                        || emitted.overflow.is_some()
+                        || constrained_in(look.checks, heap, compiled, cur, succ)?)
+                {
+                    // A step the constraints exclude is no witness: coverage is of the
+                    // behaviors the search explores. A stutter is its parent, already in.
                     let action = compiled.code.sites[emitted.site as usize].action as usize;
                     firsts.saw(action, level.index, ((p as u64) << SUCC_BITS) | u64::from(at));
                 }

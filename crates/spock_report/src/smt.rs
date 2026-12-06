@@ -76,16 +76,17 @@ fn write_failure(out: &mut String, sources: &Sources, f: &Failure) {
     match (&f.cti.pre, &f.cti.post) {
         (Some(pre), Some(post)) => {
             *out += "counterexample to induction:\n";
-            *out += &show::cti(program, &as_state(pre), Some(&as_state(post)));
+            *out +=
+                &show::cti_in_color(program, &as_state(pre), Some(&as_state(post)), sources.color);
         }
         (Some(pre), None) => {
             *out += "counterexample state:\n";
-            *out += &show::cti(program, &as_state(pre), None);
+            *out += &show::cti_in_color(program, &as_state(pre), None, sources.color);
         }
         (None, Some(post)) => {
             let one = [as_state(post)];
             *out += "counterexample initial state:\n";
-            *out += &show::trace(program, &one);
+            *out += &show::trace_in_color(program, &one, sources.color);
         }
         (None, None) => {}
     }
@@ -103,14 +104,15 @@ fn write_unknowns(out: &mut String, unknowns: &[spock_smt::UnknownObligation]) {
     }
 }
 
-fn write_triage(out: &mut String, program: &Program, reachability: &CtiReachability) {
+fn write_triage(out: &mut String, sources: &Sources, reachability: &CtiReachability) {
+    let program = sources.program;
     match reachability {
         CtiReachability::Reachable { witness } => {
             let steps = witness.len().saturating_sub(1);
             let unit = if steps == 1 { "step" } else { "steps" };
             let _ = writeln!(out, "triage: pre-state is reachable in {steps} {unit} (real bug):");
             let states: Vec<State> = witness.iter().map(as_state).collect();
-            *out += &show::trace(program, &states);
+            *out += &show::trace_in_color(program, &states, sources.color);
         }
         CtiReachability::Unreachable { depth } => {
             let unit = if *depth == 1 { "step" } else { "steps" };
@@ -142,7 +144,7 @@ pub fn prove_with_triage(
             for (i, f) in failures.iter().enumerate() {
                 write_failure(&mut out, sources, f);
                 if let Some(Some(reach)) = triage.get(i) {
-                    write_triage(&mut out, program, reach);
+                    write_triage(&mut out, sources, reach);
                 }
             }
             write_unknowns(&mut out, &report.unknowns);
@@ -211,7 +213,11 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
             return "  (counterexample trace could not be decoded completely)\n".to_owned();
         }
         let converted: Vec<State> = trace.iter().map(as_state).collect();
-        format!("{what}, {}:\n{}", states(converted.len()), show::trace(program, &converted))
+        format!(
+            "{what}, {}:\n{}",
+            states(converted.len()),
+            show::trace_in_color(program, &converted, sources.color)
+        )
     };
     let mut out = match &report.outcome {
         SymbolicOutcome::Ok => String::new(),

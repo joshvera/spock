@@ -1667,3 +1667,43 @@ fn cases_check_takes_an_input_named_by_the_action_that_tail_calls() {
     let (code, report) = json(&["cases", "check", c]);
     assert_eq!(code, 0, "{report}");
 }
+
+#[test]
+fn cover_marks_goal_families_unsupported_under_step_constraints() {
+    // Guard, condition and write goals are stutters, which a step constraint can't judge:
+    // until they can, a model with step constraints has none, and the report says why.
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("rising.spock");
+    std::fs::write(
+        &path,
+        "
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action inc(self) -> State { require self.x < 2; State { x: self.x + 1 } }
+            fn rising(self, after: State) -> Bool { after.x > self.x }
+            action next(self) -> State { self.inc() }
+        }
+        model m { init = State::init; next = State::next; deadlock = false;
+                  step_constraints = [State::rising]; }
+    ",
+    )
+    .expect("the spec is written");
+    let path = path.to_str().expect("a UTF-8 path");
+    let (code, report) =
+        json(&["check", path, "--model", "m", "--cover", "guards,conditions,writes"]);
+    assert_eq!(code, 0, "{report}");
+    let coverage = &report["coverage"];
+    assert_eq!(coverage["actions"].as_array().expect("actions").len(), 1);
+    for family in ["guards", "conditions", "writes"] {
+        assert!(coverage.get(family).is_none(), "{family}: {coverage}");
+    }
+    assert_eq!(
+        coverage["unsupported"],
+        json!([
+            {"family": "guards", "reason": "step_constraints"},
+            {"family": "conditions", "reason": "step_constraints"},
+            {"family": "writes", "reason": "step_constraints"},
+        ])
+    );
+}

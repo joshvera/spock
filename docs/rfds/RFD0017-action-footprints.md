@@ -6,7 +6,7 @@
 - Author: Josh Vera
 - Start Date: 2026-12-06
 - Builds on: [RFD0004](RFD0004-compiled-engine.md) (`Fields`),
-  [RFD0008](RFD0008-trace-validation.md), [RFD0016](RFD0016-test-generation.md)
+  [RFD0008](RFD0008-trace-validation.md), [RFD0016](RFD0016-test-generation.md) (fork: [extensions](RFD0016-fork-extensions.md))
 
 ## Summary
 

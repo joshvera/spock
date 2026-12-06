@@ -1,0 +1,42 @@
+// expect: break #56
+type P;
+
+struct State { x: Set<P>, n: Int }
+
+impl State {
+    action init() -> State { State { x: {}, n: 0 } }
+
+    action pick(self, p: P) -> State {
+        require self.n == 0;
+        Self { x: {p}, n: 1 }
+    }
+
+    action step(self) -> State {
+        require self.n >= 1 && self.n < 3;
+        Self { ..self, n: self.n + 1 }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: P { self.pick(p) },
+            self.step(),
+        }
+    }
+
+    // Excludes the state (x, 2) whose x holds the least atom.
+    fn keep(self) -> Bool {
+        self.n != 2 || !((choose p: P { true }) in self.x)
+    }
+
+    fn inv(self) -> Bool { self.n < 3 }
+}
+
+model plain {
+    type P = {a, b};
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    constraints = [State::keep];
+    deadlock = false;
+}
+model sym { ..plain; symmetry = [P]; }
