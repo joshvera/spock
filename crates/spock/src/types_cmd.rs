@@ -17,7 +17,9 @@ const USAGE: u8 = 2;
 pub struct TypesArgs {
     /// The `.spock` file.
     spec: String,
-    /// The model to describe, which a file with one model needn't name.
+    /// The model to describe, which a file with one model needn't name. Its hidden actions
+    /// are left out: a log never names them and a test can't make the system take them. To
+    /// drive a step, describe a model that doesn't hide it.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
     /// The language to emit: TypeScript trace types, or Rust types with a `Driver` trait for

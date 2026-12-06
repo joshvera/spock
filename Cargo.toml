@@ -5,7 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.13.0"
 edition = "2024"
-rust-version = "1.90"
+# cranelift 0.138 needs Rust 1.97, so nothing older builds the workspace.
+rust-version = "1.97"
 license = "MIT"
 repository = "https://github.com/leostera/spock"
 
