@@ -10,7 +10,6 @@ pub mod report;
 pub mod requires;
 pub mod seen;
 pub(crate) mod store;
-pub mod values;
 pub mod word;
 pub mod writes;
 
