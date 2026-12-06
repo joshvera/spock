@@ -43,6 +43,8 @@ type Line =
     | Maybe { who: Proc }
     | Reset
     | Forced
+    | Both { first: Proc, second: Proc, value: Int }
+    | ResetThenBump { who: Proc }
 
 impl State {
     action init() -> State {
@@ -94,6 +96,19 @@ impl State {
             Forced => {
                 require self.x == 1;
                 self.reset()
+            }
+            // One line, two steps of next (phase B): each is checked, and so is the state
+            // between them.
+            Both { first, second, value } => {
+                let t = self.incr(first);
+                let u = t.incr(second);
+                require u.x == value;
+                u
+            }
+            // Two steps, the first of which next never takes from one bump.
+            ResetThenBump { who } => {
+                let t = self.reset();
+                t.incr(who)
             }
         }
     }
@@ -224,15 +239,74 @@ fn a_model_without_a_log_action_refuses_mapped_lines() {
 }
 
 #[test]
-fn a_log_action_that_chains_two_calls_is_refused() {
+fn a_line_mapped_to_a_chain_of_calls_takes_each_as_a_step() {
+    let both = r#"{"line":{"Both":{"first":"a","second":"b","value":2}}}"#;
+    let dir = setup("both.jsonl", &[both, r#"{"line":"Reset"}"#]);
+    let args = ["trace", "counter.spock", "both.jsonl", "--model", "two"];
+    let run = spock(dir.path(), &args);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let run = spock(dir.path(), &[&args[..], &["--json"]].concat());
+    let report: Value = serde_json::from_str(&run.stdout).expect("a JSON report");
+    let behavior = report["behavior"].as_array().expect("a behavior");
+    let steps: Vec<String> = behavior
+        .iter()
+        .map(|s| format!("{} {} {}", s["line"], s["part"]["k"], s["action"]))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "0 null null",
+            r#"1 1 "State::incr""#,
+            r#"1 2 "State::incr""#,
+            r#"2 null "State::reset""#,
+        ],
+        "{report}"
+    );
+}
+
+#[test]
+fn an_invariant_is_checked_between_a_lines_steps() {
+    let spec = SPEC.replace("model two {", "model two {\n    invariants = [State::never_one];");
+    let spec = spec
+        .replace("impl State {", "impl State {\n    fn never_one(self) -> Bool { self.x != 1 }");
+    let both = r#"{"line":{"Both":{"first":"a","second":"b","value":2}}}"#;
+    let dir = setup("both.jsonl", &[both]);
+    std::fs::write(dir.path().join("counter.spock"), spec).unwrap();
+    let run = spock(dir.path(), &["trace", "counter.spock", "both.jsonl", "--model", "two"]);
+    assert_ne!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("invariant State::never_one is violated at line 1"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("State::incr(a)  // line 1.1"), "{}", run.stdout);
+}
+
+#[test]
+fn a_step_of_a_chain_next_doesnt_take_is_named() {
+    let dir = setup("rtb.jsonl", &[A1, r#"{"line":{"ResetThenBump":{"who":"b"}}}"#]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "rtb.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "State::from_log maps the line to 2 steps, and step 1, State::reset, is no step of \
+             State::next from the one before"
+        ),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_log_action_that_calls_on_self_after_a_call_is_refused() {
     let spec =
-        SPEC.replace("Reset => self.reset(),", "Reset => { let t = self.reset(); t.lose() },");
+        SPEC.replace("Reset => self.reset(),", "Reset => { let t = self.reset(); self.lose() },");
     let dir = setup("x.jsonl", &[A1]);
     std::fs::write(dir.path().join("counter.spock"), spec).unwrap();
     let run = spock(dir.path(), &["trace", "counter.spock", "x.jsonl", "--model", "two"]);
     let out = format!("{}{}", run.stdout, run.stderr);
     assert_ne!(run.code, 0, "{out}");
-    assert!(out.contains("on a state another call gave"), "{out}");
+    assert!(out.contains("calls State::lose on another state"), "{out}");
 }
 
 #[test]

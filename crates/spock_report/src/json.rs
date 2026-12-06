@@ -991,7 +991,10 @@ pub fn trace_report(
         seconds: report.elapsed.as_secs_f64(),
         behavior: behavior
             .iter()
-            .map(|matched| MatchedStep { program, line: matched.event.map(line), matched })
+            .map(|matched| {
+                let event = matched.event.or(matched.part.map(|part| part.event));
+                MatchedStep { program, line: event.map(line), matched }
+            })
             .collect(),
         coverage,
     };
@@ -1034,8 +1037,12 @@ struct MatchedStep<'a> {
 
 impl Serialize for MatchedStep<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut map = s.serialize_map(Some(4))?;
+        let mut map = s.serialize_map(None)?;
         map.serialize_entry("line", &self.line)?;
+        // A step of a line mapped to several (RFD0008 slice 2, phase B): which, `k` of `of`.
+        if let Some(part) = self.matched.part {
+            map.serialize_entry("part", &serde_json::json!({ "k": part.k, "of": part.of }))?;
+        }
         step_entries::<S>(&mut map, self.program, &self.matched.state)?;
         map.end()
     }
@@ -1080,6 +1087,12 @@ impl Serialize for WhyJson<'_> {
             }
             Why::NotNext { step } => {
                 map.serialize_entry("kind", "not_next")?;
+                map.serialize_entry("step", &Step { program, state: step })?;
+            }
+            Why::StepNotNext { k, of, step } => {
+                map.serialize_entry("kind", "step_not_next")?;
+                map.serialize_entry("k", k)?;
+                map.serialize_entry("of", of)?;
                 map.serialize_entry("step", &Step { program, state: step })?;
             }
             Why::Differs { step, differences } => {

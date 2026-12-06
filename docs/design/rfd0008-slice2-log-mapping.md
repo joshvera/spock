@@ -105,6 +105,24 @@ The pattern syntax above is a sketch; the built port is
   can't take a match through a mapper for a match of lines written in the spec's terms.
   `spock trace --log` (slice 3) names the mapper in its headline too.
 
+### As built (phase B, chains)
+
+- **A path's calls form one chain:** the first on `self`, each after it on the state the
+  one before gave (`let t = self.incr(a); let u = t.incr(b); u`). The front end refuses a
+  call on any other state (it would be a branch, not a later step).
+- **Each call is a step of `next`** from the state before it, or a stutter. The compiler
+  sets each chained state aside (`Inst::Note`, taken back by `Inst::Unnote` when the rest
+  of the line is done; both backends) and the emitted state carries the list. The engine
+  checks each hop against `next`'s successors (cached per state), checks invariants and
+  step properties on every state between, and matches only the last state against what
+  the line saw. A state bound but never stepped from (`let t = self.a(); require ..; t`)
+  is not set aside: that is still one step.
+- **Witness:** each step shows as `// line N.k` and the JSON behavior gives
+  `"part": {"k": k, "of": n}`. A step is named by the call that made it (#45).
+- **Divergence:** `Why::StepNotNext` ("maps the line to 2 steps, and step 1,
+  State::reset, is no step of State::next from the one before"; JSON `step_not_next`).
+- Not built yet: batches (`for item in line.items`), and coverage by mapper arm.
+
 ## Phases
 
 **Phase A (build first, enough for EWD998ChanTrace and most of Star):** each path of the

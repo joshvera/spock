@@ -2,7 +2,7 @@
 
 use spock_engine::{
     State, Value,
-    trace::{Cut, Difference, LogsReport, Matched, Miss, Outcome, Report, Why},
+    trace::{Cut, Difference, LogsReport, Matched, Miss, Outcome, Part, Report, Why},
 };
 use spock_ir::{Place, Program, Seen, Trace};
 use spock_syntax::{Diagnostic, Span};
@@ -81,11 +81,12 @@ impl Run<'_> {
             Outcome::Matches { .. } => String::new(),
             Outcome::InvariantViolated { name, at, behavior } => {
                 let line = self.line(*at);
-                let where_ = if behavior.last().is_some_and(|m| m.event.is_none()) {
-                    "before"
-                } else {
-                    "at"
-                };
+                let where_ =
+                    if behavior.last().is_some_and(|m| m.event.is_none() && m.part.is_none()) {
+                        "before"
+                    } else {
+                        "at"
+                    };
                 let message = format!(
                     "invariant {name} is violated {where_} line {line} of {}",
                     self.file.path
@@ -94,11 +95,12 @@ impl Run<'_> {
             }
             Outcome::PropertyViolated { name, at, behavior } => {
                 let line = self.line(*at);
-                let where_ = if behavior.last().is_some_and(|m| m.event.is_none()) {
-                    "before"
-                } else {
-                    "at"
-                };
+                let where_ =
+                    if behavior.last().is_some_and(|m| m.event.is_none() && m.part.is_none()) {
+                        "before"
+                    } else {
+                        "at"
+                    };
                 let message = format!(
                     "step property {name} is violated {where_} line {line} of {}",
                     self.file.path
@@ -149,7 +151,11 @@ impl Run<'_> {
             None => path.to_owned(),
         };
         let where_ = |behavior: &[Matched]| {
-            if behavior.last().is_some_and(|m| m.event.is_none()) { "before" } else { "at" }
+            if behavior.last().is_some_and(|m| m.event.is_none() && m.part.is_none()) {
+                "before"
+            } else {
+                "at"
+            }
         };
         let (headline, salute) = match (&report.outcome, report.matched) {
             (Outcome::Matches { .. }, _) => {
@@ -204,11 +210,13 @@ impl Run<'_> {
             format!("{} states", behavior.len())
         };
         let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
-        let note = |i: usize| match behavior[i].event {
+        let note = |i: usize| match (behavior[i].event, behavior[i].part) {
+            // A step of a line mapped to several: `line 4.2`, the second of line 4's.
+            (_, Some(Part { event, k, .. })) => Some(format!("line {}.{k}", self.line(event))),
             // A log in the system's own terms starts at an initial state no line names.
-            Some(event) if self.line(event) == 0 => Some("start".to_owned()),
-            Some(event) => Some(format!("line {}", self.line(event))),
-            None => Some("hidden".to_owned()),
+            (Some(event), None) if self.line(event) == 0 => Some("start".to_owned()),
+            (Some(event), None) => Some(format!("line {}", self.line(event))),
+            (None, None) => Some("hidden".to_owned()),
         };
         format!(
             "a behavior to the violating state, {states}:\n{}",
@@ -239,11 +247,13 @@ impl Run<'_> {
             format!("{} states", behavior.len())
         };
         let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
-        let note = |i: usize| match behavior[i].event {
+        let note = |i: usize| match (behavior[i].event, behavior[i].part) {
+            // A step of a line mapped to several: `line 4.2`, the second of line 4's.
+            (_, Some(Part { event, k, .. })) => Some(format!("line {}.{k}", self.line(event))),
             // A log in the system's own terms starts at an initial state no line names.
-            Some(event) if self.line(event) == 0 => Some("start".to_owned()),
-            Some(event) => Some(format!("line {}", self.line(event))),
-            None => Some("hidden".to_owned()),
+            (Some(event), None) if self.line(event) == 0 => Some("start".to_owned()),
+            (Some(event), None) => Some(format!("line {}", self.line(event))),
+            (None, None) => Some("hidden".to_owned()),
         };
         format!(
             "a behavior that matches {lines}, {states}:\n{}",
@@ -315,6 +325,18 @@ impl Run<'_> {
                 let log = event.action.as_ref().map_or_else(String::new, |(id, _)| name(*id));
                 vec![format!(
                     "{log} maps the line only to states that no step of {} reaches",
+                    name(program.model.next)
+                )]
+            }
+            Why::StepNotNext { k, of, step } => {
+                let log = event.action.as_ref().map_or_else(String::new, |(id, _)| name(*id));
+                let call = match &step.action {
+                    Some(id) => show::call(program, &name(*id), &step.args),
+                    None => "a stutter".to_owned(),
+                };
+                vec![format!(
+                    "{log} maps the line to {of} steps, and step {k}, {call}, is no step of {} \
+                     from the one before",
                     name(program.model.next)
                 )]
             }
@@ -577,10 +599,11 @@ impl Logs<'_> {
             format!("{} states", behavior.len())
         };
         let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
-        let note = |i: usize| match behavior[i].event {
-            Some(_) if i == 0 => Some("every log's first line".to_owned()),
-            Some(event) => Some(self.place(event)),
-            None => Some("hidden".to_owned()),
+        let note = |i: usize| match (behavior[i].event, behavior[i].part) {
+            (Some(_), _) if i == 0 => Some("every log's first line".to_owned()),
+            (_, Some(Part { event, k, .. })) => Some(format!("{}.{k}", self.place(event))),
+            (Some(event), None) => Some(self.place(event)),
+            (None, None) => Some("hidden".to_owned()),
         };
         format!(
             "a behavior that matches the logs to there, {states}:\n{}",
