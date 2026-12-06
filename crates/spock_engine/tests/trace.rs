@@ -1767,3 +1767,41 @@ fn a_session_says_whether_its_goal_holds_after_each_event() {
     let mut session = Session::open(&program, &Options::default()).expect("it compiles");
     assert_eq!(session.goal().expect("a stack"), None);
 }
+
+#[test]
+fn a_session_says_whether_an_input_is_enabled_in_the_states_the_run_could_be_in() {
+    use spock_engine::trace::{Enabled, Holds};
+    let program = load(SEEK, "checked");
+    let mut session = Session::open(&program, &Options::default()).expect("it compiles");
+    let text = "State::init\n  inbox = {}\n  got = {}\nState::send(1)\nState::send(2)\n\
+                State::recv(1)\nState::recv(2)\nState::send(1)\nState::recv(0)\n";
+    let events = read(&program, text).events;
+    let probe = |session: &mut Session, i: usize| {
+        let Enabled { holds, enabled, candidates } = session.enabled(&events[i]).expect("no error");
+        (holds, enabled, candidates)
+    };
+    // Before the first event, the run is in no state.
+    assert_eq!(probe(&mut session, 1), (Holds::None, 0, 0));
+    for event in &events[..3] {
+        session.push(event).expect("it matches");
+    }
+    // 1 may have been lost before 2 was sent: the run is in {1, 2} or {2}.
+    assert_eq!(probe(&mut session, 3), (Holds::Some, 1, 2));
+    assert_eq!(probe(&mut session, 4), (Holds::All, 2, 2));
+    // Sending 1 again is enabled from both, after a hidden loss from {1, 2}.
+    assert_eq!(probe(&mut session, 5), (Holds::All, 2, 2));
+    assert_eq!(probe(&mut session, 6), (Holds::None, 0, 2));
+    // An event the check can't read is an error at its index: next names no step.
+    let next = Event { action: Some((action(&program, "State::next"), vec![])), ..open(9) };
+    let Err(Outcome::Error { message, at, .. }) = session.enabled(&next) else { panic!() };
+    assert_eq!(at, Some(3));
+    assert!(message.starts_with("line 9: State::next names no step of next"), "{message}");
+    // Probing changed nothing: the session takes the next event as one never probed does.
+    let mut fresh = Session::open(&program, &Options::default()).expect("it compiles");
+    for event in &events[..3] {
+        fresh.push(event).expect("it matches");
+    }
+    assert_eq!(session.matched(), 3);
+    assert_eq!(session.push(&events[3]).map_err(answer), fresh.push(&events[3]).map_err(answer));
+    assert_eq!(session.behavior().expect("a stack"), fresh.behavior().expect("a stack"));
+}

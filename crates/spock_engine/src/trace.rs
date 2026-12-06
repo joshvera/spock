@@ -82,14 +82,29 @@ pub struct Goal {
     pub candidates: usize,
 }
 
-impl Goal {
-    fn of(name: String, holding: usize, candidates: usize) -> Goal {
-        let holds = match holding {
+/// In how many of the states the run could be in an event's step is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enabled {
+    pub holds: Holds,
+    /// The states from which a step matches the event, hidden steps before it included.
+    pub enabled: usize,
+    /// The states the run could be in.
+    pub candidates: usize,
+}
+
+impl Holds {
+    fn of(holding: usize, candidates: usize) -> Holds {
+        match holding {
             0 => Holds::None,
             n if n == candidates => Holds::All,
             _ => Holds::Some,
-        };
-        Goal { name, holds, holding, candidates }
+        }
+    }
+}
+
+impl Goal {
+    fn of(name: String, holding: usize, candidates: usize) -> Goal {
+        Goal { name, holds: Holds::of(holding, candidates), holding, candidates }
     }
 }
 
@@ -602,6 +617,21 @@ impl Session {
         evaluated.unwrap_or_else(|no| Err(no_stack(no, None)))
     }
 
+    /// Whether `event` could be the trace's next in each state the run could be in: from how
+    /// many a step, after any hidden steps, matches it. An event that names only an action
+    /// and its arguments asks whether that input is enabled, as a driver's strict refusal
+    /// does (RFD0016). It changes nothing. Before the first event, the run is in no state.
+    /// An error, its `at` the event's index, where the event can't be read, the step from a
+    /// state stops the check (an invariant or a property fails, the spec fails), or there
+    /// was no stack.
+    pub fn enabled(&mut self, event: &Event) -> Result<Enabled, Outcome> {
+        let Session { model, progress } = self;
+        let at = progress.events.len();
+        let enabled =
+            threads::on_session_stack(|| progress.enabled(model, &mut Machines::new(model), event));
+        enabled.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
+    }
+
     /// How many events a behavior matches: every one pushed.
     pub fn matched(&self) -> usize {
         self.progress.matched
@@ -704,6 +734,51 @@ impl Progress {
                 Err(outcome)
             }
         }
+    }
+
+    /// [`Session::enabled`].
+    fn enabled<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        event: &Event,
+    ) -> Result<Enabled, Outcome> {
+        let i = self.matched;
+        if i == 0 {
+            return Ok(Enabled { holds: Holds::None, enabled: 0, candidates: 0 });
+        }
+        let before = (self.events.len(), self.nodes.len(), self.generated, self.most);
+        if let Err(message) = self.read(model, &mut machines.heap, event) {
+            self.events.truncate(before.0);
+            self.lines.truncate(before.0);
+            return Err(Outcome::Error { message, span: None, at: Some(i), behavior: Vec::new() });
+        }
+        let Machines { heap, vm, checks } = machines;
+        let (events, lines) = (&self.events[..], &self.lines[..]);
+        let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
+        let mut enabled = 0;
+        let mut stopped = None;
+        for &from in &self.states {
+            match check.step(heap, vm, checks, i, &[from]) {
+                Ok(Stepped::Matched(_)) => enabled += 1,
+                Ok(Stepped::Missed(_)) => {}
+                Err(stop) => {
+                    stopped = Some(check.stopped(i, stop));
+                    break;
+                }
+            }
+        }
+        // Leave the session as it was.
+        let (events, nodes, generated, most) = before;
+        self.events.truncate(events);
+        self.lines.truncate(events);
+        self.nodes.truncate(nodes);
+        (self.generated, self.most) = (generated, most);
+        if let Some(outcome) = stopped {
+            return Err(outcome);
+        }
+        let candidates = self.states.len();
+        Ok(Enabled { holds: Holds::of(enabled, candidates), enabled, candidates })
     }
 
     /// [`Session::goal`].

@@ -268,7 +268,8 @@ as green: exit 16 with a goal gate is **inconclusive**, a test that didn't test 
 pin aimed at, not a pass and not a runner skip. A `some` is never retried; a `none` may
 be, under a fresh recorded seed. The library has the same fact for drivers that check as
 they go: `Options::goal`, `Report::goal`, and the read-only `Session::goal()`, which
-answers after any event without changing the session.
+answers after any event without changing the session; `Session::enabled(&event)` answers
+all, some or none for the next pinned input in the same way.
 
 ### Probes
 
@@ -290,8 +291,10 @@ Without strict mode a refusal is never a failure: refinement always allows an
 implementation to do less. Strict mode is exact when the run is fully observed and the
 model has no hidden actions, so the run is in one state. Otherwise a match says the input
 is enabled in *some* state the run could be in, too weak to blame the implementation; the
-verdict should then be inconclusive, which needs the engine to report enabledness per
-candidate state (Future possibilities).
+verdict should then be inconclusive. The library reports enabledness per candidate state,
+`Session::enabled(&event)`: whether the input's step (after any hidden steps) is enabled
+in all, some or none of them, read-only. Only `all` makes a refusal a failure; deciding
+which guards the environment owns is still open (Future possibilities).
 
 Probing from a state needs the driver to be cloned there or replayed from `init`; the
 generated `Driver` trait leaves that to the test (the testbed's drivers are `Clone`).
@@ -453,7 +456,7 @@ seeded faults (Rollout).
    action witnesses, eight with guard witnesses in strict mode, nine with every input of
    `Action.all()` probed. Left: deleting the hand-written searches.
 3. **Goal check, built on 2026-12-06 on the fork's branch `goal-check`:** `spock trace
-   --goal` and `Session::goal()` (Goal check on replay).
+   --goal`, `Session::goal()` and `Session::enabled()` (Goal check on replay).
 4. **Slice 3:** a second and third protocol (Multi-Paxos, QuePaxa) in the testbed, and
    conditions inside a guard (`a || b`) on the fork's `cover-conditions`: on
    joshvera/raft-vote-testbed (etcd-raft's vote rules) its rows with MUMCUT's points and
@@ -466,8 +469,9 @@ seeded faults (Rollout).
   breaks one is not a valid test. Lamport assigns blame
   to the conjuncts of a closed spec, environment's or system's [SS §10.7]; Abadi and Lamport
   attribute a step by the variables it changes [OS]; Spec Explorer by whether the harness
-  can cause an action [SE]. Settling which, and a read-only `Session` call that says
-  whether an input is enabled in the states a run could be in, is a separate RFD.
+  can cause an action [SE]. Settling which is a separate RFD; the read-only
+  `Session::enabled` that says whether an input is enabled in the states a run could be
+  in is built (Goal check on replay).
 - **Exploring the state space.** Three independent knobs: a criterion (`actions`,
   `requires`, `transitions`, a user's trap), a strategy (`shortest`, a seeded random
   prefix then a shortest suffix as Spec Explorer does [SE], or novelty search that keeps
