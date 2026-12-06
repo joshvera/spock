@@ -210,4 +210,3 @@ touches only the reader, so it can come later without changing the mapper or the
 4. As built: a step `next` doesn't take matches nothing (TLC's semantics), not an error.
 5. As built: a mapped log has no init line; the model's `init` starts it.
 6. Open: naming steps by the mapper's call (#45), and the mapper in the summary (#53).
-7. Built: chains (phase B). Batches come next, as their own change.
