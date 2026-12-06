@@ -121,7 +121,12 @@ The pattern syntax above is a sketch; the built port is
   `"part": {"k": k, "of": n}`. A step is named by the call that made it (#45).
 - **Divergence:** `Why::StepNotNext` ("maps the line to 2 steps, and step 1,
   State::reset, is no step of State::next from the one before"; JSON `step_not_next`).
-- Not built yet: batches (`for item in line.items`), and coverage by mapper arm.
+- **Batches are split on the host** (Josh, Dec 6): a record that stands for several items
+  maps to one line per item (`Mapped::Events` in `spock_trace`; a `RecordMapper` in
+  vitest-spock may return an array). Each line is then its own step, or chain. No
+  mapper-only `for` in Spock: that would be a language change, and host decoding (RFD0014)
+  already owns splitting records.
+- Not built yet: coverage by mapper arm.
 
 ## Phases
 
