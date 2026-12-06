@@ -896,6 +896,10 @@ struct TraceJson<'a> {
     spec: &'a str,
     model: Option<&'a str>,
     trace: &'a str,
+    /// The log action the trace's lines go through, when they are written in the system's
+    /// own terms: the match is of what it makes of them (RFD0008 slice 2, #53).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log: Option<&'a str>,
     outcome: TraceKind<'a>,
     /// The trace's states.
     states: usize,
@@ -939,13 +943,15 @@ enum TraceKind<'a> {
     },
 }
 
-/// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's states.
+/// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's states,
+/// and `log` the log action they go through, if any (`spock_report::mapped_by`).
 #[allow(clippy::too_many_arguments)]
 pub fn trace_report(
     spec: &str,
     path: &str,
     program: &Program,
     lines: &[u32],
+    log: Option<spock_ir::ActionId>,
     report: &trace::Report,
     location: Option<Location>,
     coverage: Option<&TraceCoverage>,
@@ -976,6 +982,7 @@ pub fn trace_report(
         spec,
         model: Some(&program.model.name),
         trace: path,
+        log: log.map(|id| program.actions[id.index()].name.as_str()),
         outcome,
         states: lines.len(),
         matched: report.matched,
@@ -1004,6 +1011,7 @@ pub fn trace_error(
         spec,
         model,
         trace: path,
+        log: None,
         outcome: TraceKind::Error { message, location, line: None },
         states: 0,
         matched: 0,

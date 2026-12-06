@@ -139,7 +139,13 @@ fn a_log_in_the_systems_terms_matches_through_the_log_action() {
     );
     let run = spock(dir.path(), &["trace", "counter.spock", "ok.jsonl", "--model", "two"]);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("matches all 5 states"), "{}", run.stdout);
+    // The summary counts the log's lines and names the mapper (#53): this is a match of what
+    // State::from_log makes of the lines, not of lines in the spec's terms.
+    assert!(
+        run.stdout.contains("matches all 4 lines of ok.jsonl through State::from_log"),
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -162,6 +168,11 @@ fn a_line_the_log_action_maps_to_nothing_diverges() {
     assert!(run.stdout.contains("no behavior of two matches line 2"), "{}", run.stdout);
     assert!(run.stdout.contains("State::from_log maps the line to no step here"), "{}", run.stdout);
     assert!(run.stdout.contains("State::init  // start"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("a behavior matches 1 of 2 lines of bad.jsonl through State::from_log"),
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -232,6 +243,7 @@ fn the_json_report_says_why_a_mapped_line_fails() {
     assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
     let report: Value = serde_json::from_str(&run.stdout).expect("a JSON report");
     assert!(run.stdout.contains("\"not_next\""), "{report}");
+    assert_eq!(report["log"], "State::from_log", "{report}");
 }
 
 #[test]
@@ -256,6 +268,7 @@ fn mapped_logs_merge_by_their_ids_as_slice_3_merges_logs() {
     };
     let run = b(r#"{"line":{"Bumped":{"who":"b","value":2}}}"#);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("of 2 logs through State::from_log"), "{}", run.stdout);
     let run = b(r#"{"line":{"Bumped":{"who":"b","value":1}}}"#);
     assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
     assert!(run.stdout.contains("matches b line 2"), "{}", run.stdout);
