@@ -53,11 +53,20 @@ possibilities.
 This test is built on the striped crate, as Fable proposed. It is pre-registered here
 before it is built.
 
-- **Model.** `CAP = 16`, `n` in 1..=2, eight accounts over two or four stripes.
-  - First, on the correct store, measure how often 24-input walks reach each guard
-    boundary.
-  - At least two guards must be reached in under 5% of runs; otherwise deepen the model
-    until they are.
+- **Model.** Four accounts over two stripes, `CAP = 8`, `n` in 1..=2.
+  - The guard boundaries must be rare for walks: on the correct store, at least two guards
+    must be reached in under 5% of 24-input walks.
+  - A sequential simulation of the walk (2026-12-06, 20,000 runs per configuration) puts
+    CAP = 8 inside that bar:
+    - a deposit refused at the cap in 1.0% of walks;
+    - a transfer refused because the destination is full in 0.9%;
+    - any account within one of the cap in 10%.
+
+    The insufficient-funds guard stays common.
+  - At `CAP = 16` the walks never reached a boundary, at four or eight accounts.
+  - Eight accounts at `CAP = 16` were dropped: about 7·10⁹ states is too many for
+    `--cover guards`. Four accounts at `CAP = 8` is 6,561.
+  - The rate is measured again on the store before any bug exists.
 - **Bugs.** Three, written blind. Each must couple keys the model calls independent, and
   at least two must do harm only at a guard boundary (a fast path, quota, pool or threshold
   consulted near a limit). `stale_row`, `lost_update` and `held_leak` stay as controls.
