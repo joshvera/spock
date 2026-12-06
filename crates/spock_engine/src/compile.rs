@@ -1050,6 +1050,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             inner.set_at(LocalId(i as u32), bind, scope.depth(arg));
             binds.push(bind);
         }
+        // In the log action a chain of calls is the line's steps, one per call. An action it
+        // calls that chains calls would make them one step of its own: a chain means what it
+        // says only where the log action writes it, so it is refused anywhere else.
+        if self.log_naming
+            && let Some((first, then_action)) = chained(&self.body(action))
+        {
+            let name = |id: ActionId| p.actions[id.index()].name.as_str();
+            let message = format!(
+                "{} steps by {} from the state {} gave, and the log action reaches it: a \
+                 line's chain of steps is written in the log action itself, where each call is \
+                 one of the line's steps",
+                a.name,
+                name(then_action),
+                name(first)
+            );
+            return Err(Error::new(message).at(a.span));
+        }
         let tail =
             matches!(then, Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == local);
         // A frame that names has the current state as `self`, so a call on `self` is one whose
@@ -2395,6 +2412,37 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
         Ok(out)
     }
+}
+
+/// A call in `body` on the state an earlier call in it gave, if there is one: the earlier
+/// call's action and the later's.
+fn chained(body: &Step) -> Option<(ActionId, ActionId)> {
+    let mut todo: Vec<(&Step, Vec<(LocalId, ActionId)>)> = vec![(body, Vec::new())];
+    while let Some((step, bound)) = todo.pop() {
+        match step {
+            Step::Yield(_) | Step::Stop | Step::Random { .. } => {}
+            Step::Let { then, .. } | Step::OneOf { then, .. } => todo.push((then, bound)),
+            Step::Any(branches) => todo.extend(branches.iter().map(|b| (b, bound.clone()))),
+            Step::If { then, otherwise, .. } => {
+                todo.push((then, bound.clone()));
+                todo.push((otherwise, bound));
+            }
+            Step::Match { arms, .. } => todo.extend(arms.iter().map(|(_, a)| (a, bound.clone()))),
+            Step::Bind { local, action, args, then } => {
+                let from = args.first().and_then(|a| match a.kind {
+                    ExprKind::Local(l) => bound.iter().find(|(b, _)| *b == l),
+                    _ => None,
+                });
+                if let Some(&(_, first)) = from {
+                    return Some((first, *action));
+                }
+                let mut bound = bound;
+                bound.push((*local, *action));
+                todo.push((then, bound));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

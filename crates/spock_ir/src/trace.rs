@@ -40,6 +40,16 @@ pub struct Event {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trace {
     pub events: Vec<Event>,
+    /// Whether the first event is an initial state no line names: a log in the system's own
+    /// terms starts there, as its first line is already a step (RFD0008, slice 2). Its
+    /// `line` is 0, which only reports read.
+    #[serde(default)]
+    pub unnamed_start: bool,
+    /// The model's `log` action, when lines of the trace are the system's own
+    /// (`{"line": ..}`), each read as a step of it: a match is then of what the mapper makes
+    /// of them (RFD0008, slice 2).
+    #[serde(default)]
+    pub mapped: Option<ActionId>,
 }
 
 /// Several logs of one run, each in its own order, with what is known of the order between

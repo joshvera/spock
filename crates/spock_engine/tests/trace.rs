@@ -355,10 +355,10 @@ model m { type Proc = {a, b}; init = State::init; next = State::next; deadlock =
         line,
     };
     let start = Event { action: None, state: Seen::Unknown, line: 1 };
-    let trace = Trace { events: vec![start.clone(), event(&a, 2)] };
+    let trace = Trace { events: vec![start.clone(), event(&a, 2)], ..Default::default() };
     let report = validate(&program, &trace, &Options::default());
     assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
-    let trace = Trace { events: vec![start, event(&b, 2)] };
+    let trace = Trace { events: vec![start, event(&b, 2)], ..Default::default() };
     let report = validate(&program, &trace, &Options::default());
     let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
     let votes_b =
@@ -386,10 +386,17 @@ model m { init = State::init; next = State::next; deadlock = false; }
         line: 2,
     };
     let start = Event { action: None, state: Seen::Unknown, line: 1 };
-    let report =
-        validate(&program, &Trace { events: vec![start.clone(), event(0)] }, &Options::default());
+    let report = validate(
+        &program,
+        &Trace { events: vec![start.clone(), event(0)], ..Default::default() },
+        &Options::default(),
+    );
     assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
-    let report = validate(&program, &Trace { events: vec![start, event(1)] }, &Options::default());
+    let report = validate(
+        &program,
+        &Trace { events: vec![start, event(1)], ..Default::default() },
+        &Options::default(),
+    );
     assert!(matches!(report.outcome, Outcome::Diverges { at: 1, .. }), "{report:?}");
 }
 
@@ -416,7 +423,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
         state: Seen::Unknown,
         line: i + 1,
     });
-    let trace = Trace { events: events.collect() };
+    let trace = Trace { events: events.collect(), ..Default::default() };
     let report = validate(&program, &trace, &Options::default());
     let Outcome::Matches { behavior } = &report.outcome else { panic!("{:?}", report.outcome) };
     assert_eq!(behavior.last().map(|m| &m.state.fields[0]), Some(&int(399_999)));
@@ -515,6 +522,7 @@ fn a_map_with_a_slot_per_key_matches_by_key_or_whole() {
                 ),
             ),
         ],
+        ..Default::default()
     };
     let report = validate(&program, &trace, &Options::default());
     assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
@@ -598,7 +606,11 @@ model m { init = State::init; next = State::next; deadlock = false; }
         state: Seen::Fields(vec![Seen::Unknown, Seen::Is(outside)]),
         line: 1,
     };
-    let report = validate(&program, &Trace { events: vec![start] }, &Options::default());
+    let report = validate(
+        &program,
+        &Trace { events: vec![start], ..Default::default() },
+        &Options::default(),
+    );
     assert!(matches!(report.outcome, Outcome::Diverges { at: 0, .. }), "{report:?}");
     // A step outside its types that the line doesn't match is no behavior's.
     let report = check(&program, "{\"state\": {}}\n{\"action\": \"put\", \"args\": [1]}\n");
@@ -733,7 +745,7 @@ fn a_value_of_another_kind_than_its_place_is_refused_not_read() {
     let mut session = Session::open(&program, &options).expect("it compiles");
     assert_eq!(session.push(&start), Ok(1));
     for (event, refused) in &events {
-        let trace = Trace { events: vec![start.clone(), event.clone()] };
+        let trace = Trace { events: vec![start.clone(), event.clone()], ..Default::default() };
         let report = validate(&program, &trace, &options);
         let Outcome::Error { message, at: Some(1), .. } = &report.outcome else {
             panic!("{event:?}: {report:?}")
@@ -1116,7 +1128,7 @@ fn the_answer_is_the_brute_force_one_on_random_traces() {
         // Every third case hides the reads.
         let hidden = (case % 3 == 2).then_some(1);
         let program = if hidden.is_some() { &reads_hidden } else { &program };
-        let trace = Trace { events: events.clone() };
+        let trace = Trace { events: events.clone(), ..Default::default() };
         let report = validate(program, &trace, &Options::default());
         let expected = brute::expected(&events, hidden);
         match (&report.outcome, expected) {
@@ -1183,7 +1195,11 @@ fn a_session_answers_an_event_at_a_time_as_validate_does_the_trace() {
     for case in 0..300 {
         let events = random_trace(&mut rng);
         let program = if case % 3 == 2 { &reads_hidden } else { &program };
-        let whole = validate(program, &Trace { events: events.clone() }, &Options::default());
+        let whole = validate(
+            program,
+            &Trace { events: events.clone(), ..Default::default() },
+            &Options::default(),
+        );
         let mut session = Session::open(program, &Options::default()).expect("it compiles");
         let stopped = events.iter().enumerate().find_map(|(i, event)| match session.push(event) {
             Ok(states) => {

@@ -92,7 +92,7 @@ pub fn logs(
                 match order_of(file) {
                     // A log in the system's own terms starts at an initial state no line
                     // names (line 0): its lines are its events from the second on.
-                    Ok(mut these) if trace.events.first().is_some_and(|e| e.line == 0) => {
+                    Ok(mut these) if trace.unnamed_start => {
                         if !these.is_empty() {
                             these.insert(0, Said::default());
                         }

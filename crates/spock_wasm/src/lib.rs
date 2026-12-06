@@ -280,7 +280,7 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         false,
         &program,
         &lines,
-        spock_report::mapped_by(&program, &trace),
+        trace.mapped,
         &report,
         location,
         coverage.as_ref(),
