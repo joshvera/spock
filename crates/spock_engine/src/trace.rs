@@ -21,7 +21,7 @@ use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, T
 mod logs;
 
 pub(crate) use logs::validate_logs;
-pub use logs::{Cut, LogsReport, Search};
+pub use logs::{Cut, LogsReport, Search, Stats};
 
 use crate::{
     Backend,
