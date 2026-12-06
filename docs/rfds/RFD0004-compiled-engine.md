@@ -633,7 +633,7 @@ support yet is an error at compile time, with its span.
 
 Every error has a kind (`rt::ErrorKind`): `undefined`, a value the spec asked for that
 doesn't exist (a missing key, `choose` with no element, `max` of nothing, division by zero);
-`limit`, a bound the engine keeps (`MAX_ELEMENTS`, recursion depth, a closure's iterations);
+`limit`, a bound the engine keeps (`MAX_ELEMENTS`, recursion depth);
 `budget`, a search `--max-distinct` stopped; and `internal`. The check JSON says it as
 `outcome.cause`, and `docs/exit-codes.md` lists the exits.
 
