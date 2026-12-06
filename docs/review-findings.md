@@ -46,11 +46,11 @@ phases 0 to 2).
 | 36 | The Multi-Paxos driver re-checks spec guards, so its refusals test the driver | W3 | fixed (environment refusals in a labelled `environment` module) | testbed `crates/drivers/multipaxos` tiers in Testbeds CI |
 | 37 | Rust and TS driver contracts differ (sync/async aside: init, teardown, refusal) | W3 | fixed | `crates/spock/tests/types_cmd.rs::generates_a_typescript_driver_on_request`; testbed `ts/test/replay.test.ts` |
 | 38 | "All specs compile" isn't pinned by a test; TS `dispatch` didn't compile for one-action models | W3 | fixed | `.github/workflows/codegen.yml` (`redteam/codegen/compile_corpus.py`) |
-| 39 | The packed seen set had panicking accessors (`SeenSet::get` on a packed set) | W6 | open: PR 33 seals them behind `Seen` | |
-| 40 | The seen set's insert ignored the hash it was given | W6 | open: PR 33 | |
-| 41 | `SPOCK_PACK` isn't echoed in the check JSON, so a run can't say which seen set it used | W6 | open: PR 33 adds `seen_set` | |
-| 42 | `closed_value` has no budget: a closure can run unbounded | W6 | open: PR 33 caps it at 2^20 iterations (a `limit` error) | |
-| 43 | `--cover writes` hides where its time goes (no per-search seconds) | W6 | open: PR 33 adds `coverage.seconds` | |
+| 39 | The packed seen set had panicking accessors (`SeenSet::get` on a packed set) | W6 | fixed: typed seen sets behind `Seen`, no panicking accessor (PR 33) | PR 33 tests |
+| 40 | The seen set's insert ignored the hash it was given | W6 | fixed (PR 33) | PR 33 tests |
+| 41 | `SPOCK_PACK` isn't echoed in the check JSON, so a run can't say which seen set it used | W6 | fixed: check JSON `seen_set` (PR 33) | PR 33 tests |
+| 42 | `closed_value` has no budget: a closure can run unbounded | W6 | fixed: capped at 2^20 iterations, a `limit` error (PR 33) | PR 33 tests |
+| 43 | `--cover writes` hides where its time goes (no per-search seconds) | W6 | fixed: `coverage.seconds` (PR 33) | PR 33 tests |
 | 44 | Guard probes name the outer action, but a trace step is named by the innermost action it tail-calls, so `spock trace` refuses the probe line | W1 | fixed: trace and `cases check` take any name of the tail-call chain (PRs 36, 39) | `crates/spock/tests/check.rs::cases_check_takes_an_input_named_by_the_action_that_tail_calls` |
 | 45 | `--cover writes` drops wrong versions past `MAX_PER_ACTION = 200`, and `--cover conditions` searches only N+1 rows past 6 conditions, both silently | P2 | fixed: `coverage.truncated` and a text note say what each cap left out | `crates/spock/tests/check.rs::a_decision_over_the_row_cap_says_so` |
 | 46 | `spock cases check` read case files untyped: version 99, missing or empty inputs, unknown keys, another model or spec, and a manifest of version 99 all passed (exit 0); errors printed Rust `Debug` | P2 (Specular) | fixed: typed case and manifest with unknown keys refused, version 1 required, model and spec must match the manifest, readable errors, exit 150 | `crates/spock/tests/check.rs::cases_check_refuses_a_case_file_it_cannot_trust` |
