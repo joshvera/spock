@@ -45,7 +45,7 @@ fn ewd998(record: &Map<String, Value>) -> Mapped {
 }
 
 fn spec() -> String {
-    format!("{DIR}/ewd998_chan_trace.spock")
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/ewd998_chan.spock").to_owned()
 }
 
 #[test]

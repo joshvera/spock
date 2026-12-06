@@ -2,7 +2,7 @@
 
 use spock_engine::{
     State, Value,
-    trace::{Cut, Difference, LogsReport, Matched, Miss, Outcome, Report, Why},
+    trace::{Cut, Difference, LogsReport, Matched, Miss, Outcome, Part, Report, Why},
 };
 use spock_ir::{Place, Program, Seen, Trace};
 use spock_syntax::{Diagnostic, Span};
@@ -14,6 +14,14 @@ pub struct TraceFile<'a> {
     pub path: &'a str,
     pub text: &'a str,
     pub trace: &'a Trace,
+}
+
+/// The log action that maps `trace`'s lines to steps (RFD0008, slice 2), if any line goes
+/// through it: a match through it is a match of what the mapper makes of the lines, not of
+/// lines written in the spec's terms (#53).
+pub fn mapped_by(program: &Program, trace: &Trace) -> Option<spock_ir::ActionId> {
+    let log = program.model.log?;
+    trace.events.iter().any(|e| e.action.as_ref().is_some_and(|(id, _)| *id == log)).then_some(log)
 }
 
 impl TraceFile<'_> {
@@ -73,11 +81,12 @@ impl Run<'_> {
             Outcome::Matches { .. } => String::new(),
             Outcome::InvariantViolated { name, at, behavior } => {
                 let line = self.line(*at);
-                let where_ = if behavior.last().is_some_and(|m| m.event.is_none()) {
-                    "before"
-                } else {
-                    "at"
-                };
+                let where_ =
+                    if behavior.last().is_some_and(|m| m.event.is_none() && m.part.is_none()) {
+                        "before"
+                    } else {
+                        "at"
+                    };
                 let message = format!(
                     "invariant {name} is violated {where_} line {line} of {}",
                     self.file.path
@@ -86,11 +95,12 @@ impl Run<'_> {
             }
             Outcome::PropertyViolated { name, at, behavior } => {
                 let line = self.line(*at);
-                let where_ = if behavior.last().is_some_and(|m| m.event.is_none()) {
-                    "before"
-                } else {
-                    "at"
-                };
+                let where_ =
+                    if behavior.last().is_some_and(|m| m.event.is_none() && m.part.is_none()) {
+                        "before"
+                    } else {
+                        "at"
+                    };
                 let message = format!(
                     "step property {name} is violated {where_} line {line} of {}",
                     self.file.path
@@ -130,9 +140,22 @@ impl Run<'_> {
         let model = &self.program().model.name;
         let path = self.file.path;
         let total = self.file.trace.events.len();
-        let states = |n: usize| if n == 1 { "1 state".to_owned() } else { format!("{n} states") };
+        // A mapped log counts its lines, and names its mapper: the state before its first
+        // line is the start the log is read from, not one of its lines.
+        let mapper = mapped_by(self.program(), self.file.trace);
+        let (noun, skip) = if mapper.is_some() { ("line", 1) } else { ("state", 0) };
+        let total = total - skip;
+        let states = |n: usize| if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") };
+        let path = match mapper {
+            Some(id) => format!("{path} through {}", self.program().actions[id.index()].name),
+            None => path.to_owned(),
+        };
         let where_ = |behavior: &[Matched]| {
-            if behavior.last().is_some_and(|m| m.event.is_none()) { "before" } else { "at" }
+            if behavior.last().is_some_and(|m| m.event.is_none() && m.part.is_none()) {
+                "before"
+            } else {
+                "at"
+            }
         };
         let (headline, salute) = match (&report.outcome, report.matched) {
             (Outcome::Matches { .. }, _) => {
@@ -158,8 +181,12 @@ impl Run<'_> {
                 (format!("error at line {} of {path}", self.line(*at)), "")
             }
             (Outcome::Error { at: None, .. }, _) => (format!("error checking {path}"), ""),
-            (_, 0) => (format!("no behavior matches the first of {} of {path}", states(total)), ""),
-            (_, n) => (format!("a behavior matches {n} of {} of {path}", states(total)), ""),
+            (_, n) if n <= skip => {
+                (format!("no behavior matches the first of {} of {path}", states(total)), "")
+            }
+            (_, n) => {
+                (format!("a behavior matches {} of {} of {path}", n - skip, states(total)), "")
+            }
         };
         let most = match report.most {
             1 => "1 candidate state".to_owned(),
@@ -183,11 +210,13 @@ impl Run<'_> {
             format!("{} states", behavior.len())
         };
         let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
-        let note = |i: usize| match behavior[i].event {
+        let note = |i: usize| match (behavior[i].event, behavior[i].part) {
+            // A step of a line mapped to several: `line 4.2`, the second of line 4's.
+            (_, Some(Part { event, k, .. })) => Some(format!("line {}.{k}", self.line(event))),
             // A log in the system's own terms starts at an initial state no line names.
-            Some(event) if self.line(event) == 0 => Some("start".to_owned()),
-            Some(event) => Some(format!("line {}", self.line(event))),
-            None => Some("hidden".to_owned()),
+            (Some(event), None) if self.line(event) == 0 => Some("start".to_owned()),
+            (Some(event), None) => Some(format!("line {}", self.line(event))),
+            (None, None) => Some("hidden".to_owned()),
         };
         format!(
             "a behavior to the violating state, {states}:\n{}",
@@ -218,11 +247,13 @@ impl Run<'_> {
             format!("{} states", behavior.len())
         };
         let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
-        let note = |i: usize| match behavior[i].event {
+        let note = |i: usize| match (behavior[i].event, behavior[i].part) {
+            // A step of a line mapped to several: `line 4.2`, the second of line 4's.
+            (_, Some(Part { event, k, .. })) => Some(format!("line {}.{k}", self.line(event))),
             // A log in the system's own terms starts at an initial state no line names.
-            Some(event) if self.line(event) == 0 => Some("start".to_owned()),
-            Some(event) => Some(format!("line {}", self.line(event))),
-            None => Some("hidden".to_owned()),
+            (Some(event), None) if self.line(event) == 0 => Some("start".to_owned()),
+            (Some(event), None) => Some(format!("line {}", self.line(event))),
+            (None, None) => Some("hidden".to_owned()),
         };
         format!(
             "a behavior that matches {lines}, {states}:\n{}",
@@ -294,6 +325,18 @@ impl Run<'_> {
                 let log = event.action.as_ref().map_or_else(String::new, |(id, _)| name(*id));
                 vec![format!(
                     "{log} maps the line only to states that no step of {} reaches",
+                    name(program.model.next)
+                )]
+            }
+            Why::StepNotNext { k, of, step } => {
+                let log = event.action.as_ref().map_or_else(String::new, |(id, _)| name(*id));
+                let call = match &step.action {
+                    Some(id) => show::call(program, &name(*id), &step.args),
+                    None => "a stutter".to_owned(),
+                };
+                vec![format!(
+                    "{log} maps the line to {of} steps, and step {k}, {call}, is no step of {} \
+                     from the one before",
                     name(program.model.next)
                 )]
             }
@@ -475,13 +518,21 @@ impl Logs<'_> {
         };
         let total = self.places.len();
         let n = self.logs.len();
+        let program = self.program();
+        let through = self
+            .logs
+            .iter()
+            .find_map(|log| mapped_by(program, log.file.trace))
+            .map_or_else(String::new, |id| {
+                format!(" through {}", program.actions[id.index()].name)
+            });
         let headline = match &r.outcome {
             Outcome::Matches { .. } => {
-                format!("ok, a behavior matches all {total} states of {n} logs")
+                format!("ok, a behavior matches all {total} states of {n} logs{through}")
             }
             Outcome::Diverges { .. } => {
                 format!(
-                    "no order of {n} logs matches: the furthest matches {} of {total} states",
+                    "no order of {n} logs matches{through}: the furthest matches {} of {total} states",
                     r.matched
                 )
             }
@@ -548,10 +599,11 @@ impl Logs<'_> {
             format!("{} states", behavior.len())
         };
         let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
-        let note = |i: usize| match behavior[i].event {
-            Some(_) if i == 0 => Some("every log's first line".to_owned()),
-            Some(event) => Some(self.place(event)),
-            None => Some("hidden".to_owned()),
+        let note = |i: usize| match (behavior[i].event, behavior[i].part) {
+            (Some(_), _) if i == 0 => Some("every log's first line".to_owned()),
+            (_, Some(Part { event, k, .. })) => Some(format!("{}.{k}", self.place(event))),
+            (Some(event), None) => Some(self.place(event)),
+            (None, None) => Some("hidden".to_owned()),
         };
         format!(
             "a behavior that matches the logs to there, {states}:\n{}",

@@ -208,3 +208,107 @@ model three {
     refines = [ewd998::main via State::as_ewd998];
     deadlock = false;
 }
+
+// EWD998ChanTrace (tlaplus/Examples): the Java implementation's log, checked through a `log`
+// action as TLC checks it through TraceNextConstraint (RFD0008 Slice 2). Its test and how it
+// was compared with TLC: crates/spock/tests/fixtures/ewd998_trace.
+
+// A message as the implementation logs it: EWD998Chan's, and the termination message the
+// spec doesn't model.
+type LogMsg = | LogTok { q: Int, color: Color } | LogPl | LogTrm
+
+// A line of the implementation's log, decoded by the host: `event` ">" is Send, "<" Recv,
+// "d" Deactivate, and a line with `failure` is Failed. Vector clocks only order lines.
+type Line =
+    | Send { snd: Node, rcv: Node, msg: LogMsg }
+    | Recv { snd: Node, rcv: Node, msg: LogMsg }
+    | Deactivate { node: Node }
+    | Failed
+
+fn payloads(msgs: Seq<Msg>) -> Int {
+    number_of_msg(msgs)
+}
+
+// IsRecvToken: the payloads stay, so do active, counter and color, and the receiver's
+// inbox holds the logged token after the step.
+fn recv_token(s: State, t: State, rcv: Node, q: Int, color: Color) -> Bool {
+    all n: Node { payloads(s.inbox[n]) == payloads(t.inbox[n]) }
+        && s.active == t.active
+        && s.counter == t.counter
+        && s.color == t.color
+        && any j in 0..t.inbox[rcv].len() { t.inbox[rcv][j] == Tok { q, color } }
+}
+
+impl State {
+    // TraceInit: Init's counter and inbox, every node active and white.
+    action trace_init() -> State {
+        any holder: Node {
+            State {
+                active: { n -> true for n: Node },
+                color: { n -> White for n: Node },
+                counter: { n -> 0 for n: Node },
+                inbox: {
+                    n -> if n == holder { [Tok { q: 0, color: Black }] } else { [] } for n: Node
+                },
+            }
+        }
+    }
+
+    // TraceNextConstraint's disjunction, a line at a time. Every step is also one of next's,
+    // or a stutter, as TraceSpec's [Next \/ UNCHANGED vars]_vars.
+    action from_log(self, line: Line) -> State {
+        match line {
+            // IsInitiateToken.
+            Send { snd: 0, rcv, msg: LogTok { .. } } => {
+                require rcv == N - 1;
+                self.initiate_probe()
+            }
+            // IsPassToken.
+            Send { snd, msg: LogTok { .. }, .. } => self.pass_token(snd),
+            // IsSendMsg: send_msg picks the receiver; the line names it.
+            Send { snd, rcv, msg: LogPl } => {
+                let t = self.send_msg(snd);
+                require payloads(self.inbox[rcv]) < payloads(t.inbox[rcv]);
+                t
+            }
+            // IsRecvToken: a stutter, or a step of next, that leaves the token at rcv.
+            Recv { rcv, msg: LogTok { q, color }, .. } => any {
+                {
+                    require recv_token(self, self, rcv, q, color);
+                    self
+                },
+                {
+                    let t = self.next();
+                    require recv_token(self, t, rcv, q, color);
+                    t
+                },
+            },
+            // IsRecvMsg.
+            Recv { rcv, msg: LogPl, .. } => self.recv_msg(rcv),
+            // IsDeactivate.
+            Deactivate { node } => self.deactivate(node),
+            // IsTrm: a stutter once every node is inactive.
+            Send { msg: LogTrm, .. } => {
+                require all n: Node { !self.active[n] };
+                self
+            }
+            Recv { msg: LogTrm, .. } => {
+                require all n: Node { !self.active[n] };
+                self
+            }
+            // "failure" \notin DOMAIN logline.
+            Failed => {
+                require false;
+                self
+            }
+        }
+    }
+}
+
+model trace {
+    const N = 5;
+    init = State::trace_init;
+    next = State::next;
+    log = State::from_log;
+    deadlock = false;
+}

@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
 
@@ -36,7 +36,7 @@ use crate::{
     search::{failing, panic_message},
     store::{FIRST_LOG2, Store},
     threads::{self, NoStack},
-    vm::Vm,
+    vm::{Emitted, Noted, Vm},
     word::Word,
 };
 
@@ -98,6 +98,18 @@ pub struct Matched {
     /// The state, with the step to it. Its action is None for an initial state and for a
     /// stutter.
     pub state: State,
+    /// For a step of a line the model's `log` action maps to several (RFD0008 slice 2, phase
+    /// B): which. Its event is None before the line's last step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<Part>,
+}
+
+/// The step `k` (from 1) of the `of` steps the line of event `event` maps to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    pub event: usize,
+    pub k: u32,
+    pub of: u32,
 }
 
 /// Why an event's step fails from one of the states the run could be in before it.
@@ -122,6 +134,9 @@ pub enum Why {
     /// The event is a line of the system's own log, and the model's `log` action maps it, from
     /// this state, only to `step`: a state no step of `next` reaches (RFD0008 Slice 2).
     NotNext { step: State },
+    /// The line is mapped to several steps, and the `k`th of them (from 1), to `step`, is no
+    /// step of `next` from the one before (RFD0008 slice 2, phase B).
+    StepNotNext { k: u32, of: u32, step: State },
 }
 
 /// A place where a state differs from what an event saw of it.
@@ -407,6 +422,7 @@ impl Model {
             lines,
             hidden: &self.hidden,
             any_hidden: self.any_hidden,
+            steps: &self.steps,
             max_states: self.max_states,
         };
         Check { m, nodes, generated, most }
@@ -1041,6 +1057,63 @@ fn args_of(site: &Site, regs: &[Word], out: &mut Vec<Word>) {
     }));
 }
 
+/// The step a state is from the one before: the site that took it, and its arguments' words.
+type Named = Option<(u32, Vec<Word>)>;
+
+/// The steps of a chained line (RFD0008 slice 2, phase B): those the `log` action set aside,
+/// then `succ`, the state it emitted.
+fn chain_of(m: &Matcher, succ: &[Word], emitted: &Emitted) -> Vec<Noted> {
+    let mut args = Vec::new();
+    args_of(m.site(emitted.site), emitted.regs, &mut args);
+    let mut chain = emitted.notes.to_vec();
+    chain.push(Noted { site: emitted.site, slots: Box::from(succ), args: args.into() });
+    chain
+}
+
+/// The step each of `chain`'s states is from the one before, the first from `from`: by the
+/// call that made it where that names a step of next, otherwise as next takes it, and None
+/// for a stutter the call doesn't name. `Err(k)` if the `k`th (from 1) is no step of next.
+fn hops<'s>(
+    m: &Matcher<'_, 's>,
+    heap: &mut Heap<'s>,
+    vm: &mut Vm<'_, 's>,
+    generated: &mut u64,
+    next_of: &mut FxHashMap<Box<[Word]>, Vec<Succ>>,
+    from: &[Word],
+    chain: &[Noted],
+) -> Result<std::result::Result<Vec<Named>, u32>, Error> {
+    let mut before = from;
+    let mut names = Vec::with_capacity(chain.len());
+    for (k, step) in chain.iter().enumerate() {
+        let by_call =
+            m.steps[m.site(step.site).action as usize].then(|| (step.site, step.args.to_vec()));
+        if step.slots[..] != *before {
+            if !next_of.contains_key(before) {
+                let mut succs = Vec::new();
+                grow(m.store);
+                vm.run(heap, &m.compiled.next, before, &mut |_, succ, emitted| {
+                    *generated += 1;
+                    if emitted.overflow.is_none() {
+                        let mut args = Vec::new();
+                        args_of(m.site(emitted.site), emitted.regs, &mut args);
+                        succs.push(Succ { site: emitted.site, args, slots: succ.to_vec() });
+                    }
+                    Ok(true)
+                })?;
+                next_of.insert(Box::from(before), succs);
+            }
+            let Some(succ) = next_of[before].iter().find(|s| s.slots[..] == step.slots[..]) else {
+                return Ok(Err(k as u32 + 1));
+            };
+            names.push(by_call.or_else(|| Some((succ.site, succ.args.clone()))));
+        } else {
+            names.push(by_call);
+        }
+        before = &step.slots;
+    }
+    Ok(Ok(names))
+}
+
 /// Grows the store's table while it is more than half full, as the search does.
 fn grow(store: &Store) {
     while store.len() * 2 > store.capacity() {
@@ -1061,6 +1134,8 @@ struct Matcher<'a, 's> {
     /// Whether the system logs each action, by index: a hidden one it doesn't.
     hidden: &'a [bool],
     any_hidden: bool,
+    /// Whether each action names a step of `next`, by index.
+    steps: &'a [bool],
     max_states: usize,
 }
 
@@ -1236,6 +1311,9 @@ enum Step {
     Hidden { site: u32 },
     /// By a stutter matching the event.
     Stutter { event: u32 },
+    /// By the step `k` (from 1) of the `of` the event's line maps to, taken at `site`, or a
+    /// stutter when None. The last one matches the event.
+    Part { event: u32, k: u32, of: u32, site: Option<u32> },
 }
 
 struct Node {
@@ -1440,7 +1518,14 @@ impl<'s> Check<'_, 's> {
         // For each event that is a line of the system's log: the states the model's `log`
         // action maps it to from the state the run is in. Of them, the event's steps are those
         // `next` takes too, and the state itself, a stutter.
-        let mut mapped_to: Vec<FxHashSet<Box<[Word]>>> = vec![FxHashSet::default(); heads.len()];
+        // Each with the step the log action named it by, where that names a step of `next`
+        // (#45): the call it made, and the call's arguments.
+        let mut mapped_to: Vec<FxHashMap<Box<[Word]>, Named>> =
+            vec![FxHashMap::default(); heads.len()];
+        // The lines it maps to several steps instead (phase B): each chain's steps, in order.
+        let mut chains: Vec<Vec<Vec<Noted>>> = vec![Vec::new(); heads.len()];
+        // The steps of next from the states a chain goes through, as worked out.
+        let mut next_of = FxHashMap::<Box<[Word]>, Vec<Succ>>::default();
         let mut next = 0;
         while next < closure.len() {
             let from = closure[next];
@@ -1450,13 +1535,26 @@ impl<'s> Check<'_, 's> {
                 let Some(word) = m.lines[i].mapped else { continue };
                 let to = &mut mapped_to[h];
                 to.clear();
+                let chained = &mut chains[h];
+                chained.clear();
                 let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
                 grow(m.store);
                 let generated = &mut self.generated;
-                let run = vm.run_with(heap, log, &[word], &cur, &mut |_, succ, _| {
+                let run = vm.run_with(heap, log, &[word], &cur, &mut |_, succ, emitted| {
                     *generated += 1;
-                    if !to.contains(succ) {
-                        to.insert(Box::from(succ));
+                    if !emitted.notes.is_empty() {
+                        let chain = chain_of(m, succ, &emitted);
+                        if !chained.contains(&chain) {
+                            chained.push(chain);
+                        }
+                    } else if !to.contains_key(succ) {
+                        let site = m.site(emitted.site);
+                        let named = m.steps[site.action as usize].then(|| {
+                            let mut args = Vec::new();
+                            args_of(site, emitted.regs, &mut args);
+                            (emitted.site, args)
+                        });
+                        to.insert(Box::from(succ), named);
                     }
                     Ok(true)
                 });
@@ -1465,7 +1563,7 @@ impl<'s> Check<'_, 's> {
                 }
             }
             let mapped = |h: usize, slots: &[Word]| {
-                m.lines[heads[h]].mapped.is_none() || mapped_to[h].contains(slots)
+                m.lines[heads[h]].mapped.is_none() || mapped_to[h].contains_key(slots)
             };
             for (h, &i) in heads.iter().enumerate() {
                 let line = &m.lines[i];
@@ -1576,8 +1674,12 @@ impl<'s> Check<'_, 's> {
                 for (h, &i) in heads.iter().enumerate() {
                     if matched[h] && !in_after[h].contains(succ) {
                         in_after[h].insert(Box::from(succ));
-                        let step = Step::Event { event: i as u32, site: emitted.site };
-                        after[h].push(nodes.push(succ, from, step, &args));
+                        // A line of the system's log: the step the log action named.
+                        let named = mapped_to[h].get(succ).and_then(Option::as_ref);
+                        let (site, args) =
+                            named.map_or((emitted.site, &args[..]), |(s, a)| (*s, a));
+                        let step = Step::Event { event: i as u32, site };
+                        after[h].push(nodes.push(succ, from, step, args));
                     }
                 }
                 if closure.len() > m.max_states || after.iter().any(|a| a.len() > m.max_states) {
@@ -1591,6 +1693,60 @@ impl<'s> Check<'_, 's> {
             }
             if let Some(stop) = stop {
                 return Err(stop);
+            }
+            // The lines mapped to several steps: each step must be one of next's from the one
+            // before, every state between passes the invariants, and the last matches the line.
+            for (h, &i) in heads.iter().enumerate() {
+                for chain in std::mem::take(&mut chains[h]) {
+                    let line = &m.lines[i];
+                    let last = chain.last().expect("a chain has steps");
+                    if in_after[h].contains(&last.slots)
+                        || !m.state_matches(&last.slots, None, &line.state)
+                    {
+                        continue;
+                    }
+                    let hopped = hops(m, heap, vm, &mut self.generated, &mut next_of, &cur, &chain);
+                    let names = match hopped {
+                        Ok(Ok(names)) => names,
+                        Ok(Err(_)) => continue,
+                        Err(error) => return Err(Stop::Spec { error, from: Some(from) }),
+                    };
+                    let of = chain.len() as u32;
+                    let (mut parent, mut before) = (from, &cur[..]);
+                    for (k, (step, name)) in chain.iter().zip(&names).enumerate() {
+                        let (site, args) = match name {
+                            Some((site, args)) => (Some(*site), &args[..]),
+                            None => (None, &[][..]),
+                        };
+                        let kind = Step::Part { event: i as u32, k: k as u32 + 1, of, site };
+                        let id = self.nodes.push(&step.slots, parent, kind, args);
+                        if step.slots[..] != *before {
+                            let checks_of = [
+                                (&m.compiled.invariants, None),
+                                (&m.compiled.step_properties, Some(before)),
+                            ];
+                            for (n, (preds, prior)) in checks_of.into_iter().enumerate() {
+                                let (state, next) = match prior {
+                                    Some(prior) => (prior, Some(&step.slots[..])),
+                                    None => (&step.slots[..], None),
+                                };
+                                match failing(checks, heap, preds, state, next, Fields::ALL) {
+                                    Ok(Some(name)) if n == 0 => {
+                                        return Err(Stop::Invariant { name, at: id });
+                                    }
+                                    Ok(Some(name)) => return Err(Stop::Property { name, at: id }),
+                                    Err(error) => {
+                                        return Err(Stop::Spec { error, from: Some(id) });
+                                    }
+                                    Ok(None) => {}
+                                }
+                            }
+                        }
+                        (parent, before) = (id, &step.slots);
+                    }
+                    in_after[h].insert(last.slots.clone());
+                    after[h].push(parent);
+                }
             }
         }
         let widest = after.iter().map(Vec::len).max().unwrap_or(0);
@@ -1749,41 +1905,88 @@ impl<'s> Check<'_, 's> {
         let m = &self.m;
         let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
         let mut mapped: Vec<Vec<Word>> = Vec::new();
+        let mut chains: Vec<Vec<Noted>> = Vec::new();
         grow(m.store);
-        let run = vm.run_with(heap, log, &[word], cur, &mut |_, succ, _| {
-            if !mapped.iter().any(|s| s[..] == *succ) {
+        let run = vm.run_with(heap, log, &[word], cur, &mut |_, succ, emitted| {
+            if !emitted.notes.is_empty() {
+                let chain = chain_of(m, succ, &emitted);
+                if !chains.contains(&chain) {
+                    chains.push(chain);
+                }
+            } else if !mapped.iter().any(|s| s[..] == *succ) {
                 mapped.push(succ.to_vec());
             }
-            Ok(mapped.len() < CANDIDATES)
+            Ok(mapped.len() + chains.len() < CANDIDATES)
         });
         if let Err(error) = run {
             return Err(Stop::Spec { error, from: Some(from) });
         }
-        let Some(first) = mapped.first() else { return Ok(Why::NotEnabled) };
+        if mapped.is_empty() && chains.is_empty() {
+            return Ok(Why::NotEnabled);
+        }
         let line = &m.lines[i];
-        // The candidates: the stutter, if the line maps to it, and the steps of next it maps to.
-        let mut closest: Option<(Option<&Succ>, Vec<Difference>)> = None;
-        let stutter = mapped.iter().any(|s| s[..] == *cur);
-        let steps = succs.iter().filter(|s| mapped.contains(&s.slots));
-        for candidate in steps.map(Some).chain(stutter.then_some(None)) {
-            let slots = candidate.map_or(cur, |s| &s.slots[..]);
-            let differences = m.differences(heap, slots, &line.state);
-            if closest.as_ref().is_none_or(|(_, best)| differences.len() < best.len()) {
-                closest = Some((candidate, differences));
+        // The candidates: the stutter, if the line maps to it, the steps of next it maps to,
+        // and the last states of the chains of steps of next it maps to.
+        let mut candidates: Vec<(&[Word], Option<State>)> = Vec::new();
+        for succ in succs.iter().filter(|s| mapped.contains(&s.slots)) {
+            let step = State {
+                action: Some(ActionId(m.site(succ.site).action)),
+                args: m.args(succ.site, &succ.args, cur, &succ.slots),
+                fields: m.fields(&succ.slots),
+            };
+            candidates.push((&succ.slots, Some(step)));
+        }
+        if mapped.iter().any(|s| s[..] == *cur) {
+            candidates.push((cur, None));
+        }
+        let mut broken = None;
+        let mut next_of = FxHashMap::default();
+        let mut generated = 0;
+        for chain in &chains {
+            let hopped = hops(m, heap, vm, &mut generated, &mut next_of, cur, chain);
+            match hopped.map_err(|error| Stop::Spec { error, from: Some(from) })? {
+                Ok(names) => {
+                    let (last, name) = (chain.len() - 1, names.last().expect("a step"));
+                    let before = if last == 0 { cur } else { &chain[last - 1].slots[..] };
+                    let slots = &chain[last].slots;
+                    let (action, args) = match name {
+                        Some((site, args)) => (
+                            Some(ActionId(m.site(*site).action)),
+                            m.args(*site, args, before, slots),
+                        ),
+                        None => (None, Vec::new()),
+                    };
+                    candidates.push((slots, Some(State { action, args, fields: m.fields(slots) })));
+                }
+                Err(k) if broken.is_none() => {
+                    let step = &chain[k as usize - 1];
+                    let before = if k == 1 { cur } else { &chain[k as usize - 2].slots[..] };
+                    let site = step.site;
+                    broken = Some(Why::StepNotNext {
+                        k,
+                        of: chain.len() as u32,
+                        step: State {
+                            action: Some(ActionId(m.site(site).action)),
+                            args: m.args(site, &step.args, before, &step.slots),
+                            fields: m.fields(&step.slots),
+                        },
+                    });
+                }
+                Err(_) => {}
             }
         }
-        Ok(match closest {
-            Some((candidate, differences)) => Why::Differs {
-                step: candidate.map(|succ| State {
-                    action: Some(ActionId(m.site(succ.site).action)),
-                    args: m.args(succ.site, &succ.args, cur, &succ.slots),
-                    fields: m.fields(&succ.slots),
-                }),
-                differences,
-            },
-            None => Why::NotNext {
+        self.generated += generated;
+        let closest = candidates
+            .into_iter()
+            .map(|(slots, step)| (step, m.differences(heap, slots, &line.state)))
+            .min_by_key(|(_, differences)| differences.len());
+        Ok(match (closest, broken, mapped.first()) {
+            (Some((step, differences)), _, _) => Why::Differs { step, differences },
+            (None, _, Some(first)) => Why::NotNext {
                 step: State { action: None, args: Vec::new(), fields: m.fields(first) },
             },
+            (None, Some(broken), None) => broken,
+            (None, None, None) => unreachable!("a chain that breaks nowhere is a candidate"),
         })
     }
 
@@ -1831,11 +2034,16 @@ impl<'s> Check<'_, 's> {
     fn matched_at(&self, id: u32) -> Matched {
         let (m, node) = (&self.m, &self.nodes.nodes[id as usize]);
         let slots = self.nodes.slots(id);
+        let mut part = None;
         let (event, site) = match node.step {
             Step::Init => (Some(0), None),
             Step::Stutter { event } => (Some(event as usize), None),
             Step::Event { event, site } => (Some(event as usize), Some(site)),
             Step::Hidden { site } => (None, Some(site)),
+            Step::Part { event, k, of, site } => {
+                part = Some(Part { event: event as usize, k, of });
+                ((k == of).then_some(event as usize), site)
+            }
         };
         let (action, args) = match site {
             None => (None, Vec::new()),
@@ -1846,7 +2054,7 @@ impl<'s> Check<'_, 's> {
                 (Some(ActionId(m.site(site).action)), m.args(site, words, parent, slots))
             }
         };
-        Matched { event, state: State { action, args, fields: m.fields(slots) } }
+        Matched { event, state: State { action, args, fields: m.fields(slots) }, part }
     }
 }
 
