@@ -136,6 +136,11 @@ pub fn cover(
             augmented = p;
             values = Some(goals);
         }
+        // No family has a goal: nothing for a second search to find.
+        if augmented.actions.len() == base {
+            let none = Coverage { witnesses: Vec::new(), ..covered.actions.clone() };
+            break (none, guards, rows, writes, values);
+        }
         let (searched, found) = crate::cover_actions(&augmented, options);
         covered.searches += 1;
         if let Some(found) = found {

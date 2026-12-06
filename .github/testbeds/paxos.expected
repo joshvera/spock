@@ -1,6 +1,7 @@
-actions: 1 of 9 mutants caught
-goals + probes: 8 of 9 mutants caught
-+ strict: 9 of 9 mutants caught
-generated guards: 8 of 9 mutants caught
-+ strict: 8 of 9 mutants caught
-+ all probes: 9 of 9 mutants caught
+actions: 1 of 12 mutants caught
+goals + probes: 9 of 12 mutants caught
++ strict: 10 of 12 mutants caught
+generated guards: 8 of 12 mutants caught
++ strict: 8 of 12 mutants caught
++ all probes: 10 of 12 mutants caught
+guards + writes, strict: 11 of 12 mutants caught
