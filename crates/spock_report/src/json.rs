@@ -1024,9 +1024,15 @@ enum TraceKind<'a> {
     Coverage {
         errors: &'a [String],
     },
+    /// `states` of the `of` states the run could be in at `line` violate the invariant: left
+    /// out when there were too many to count.
     Invariant {
         name: &'a str,
         line: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        states: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        of: Option<usize>,
     },
     StepProperty {
         name: &'a str,
@@ -1065,8 +1071,9 @@ pub fn trace_report(
             (TraceKind::Coverage { errors: coverage_errors }, behavior)
         }
         trace::Outcome::Matches { behavior } => (TraceKind::Matches, behavior),
-        trace::Outcome::InvariantViolated { name, at, behavior } => {
-            (TraceKind::Invariant { name, line: line(*at) }, behavior)
+        trace::Outcome::InvariantViolated { name, at, census, behavior } => {
+            let (states, of) = (census.map(|c| c.states), census.map(|c| c.of));
+            (TraceKind::Invariant { name, line: line(*at), states, of }, behavior)
         }
         trace::Outcome::PropertyViolated { name, at, behavior } => {
             (TraceKind::StepProperty { name, line: line(*at) }, behavior)

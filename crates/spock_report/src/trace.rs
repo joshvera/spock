@@ -2,7 +2,7 @@
 
 use spock_engine::{
     State, Value,
-    trace::{Cut, Difference, LogsReport, Matched, Miss, Outcome, Part, Report, Why},
+    trace::{Census, Cut, Difference, LogsReport, Matched, Miss, Outcome, Part, Report, Why},
 };
 use spock_ir::{Place, Program, Seen, Trace};
 use spock_syntax::{Diagnostic, Span};
@@ -79,7 +79,7 @@ impl Run<'_> {
         let model = &program.model.name;
         let mut out = match &report.outcome {
             Outcome::Matches { .. } => String::new(),
-            Outcome::InvariantViolated { name, at, behavior } => {
+            Outcome::InvariantViolated { name, at, census, behavior } => {
                 let line = self.line(*at);
                 let where_ =
                     if behavior.last().is_some_and(|m| m.event.is_none() && m.part.is_none()) {
@@ -88,8 +88,9 @@ impl Run<'_> {
                         "at"
                     };
                 let message = format!(
-                    "invariant {name} is violated {where_} line {line} of {}",
-                    self.file.path
+                    "invariant {name} is violated {where_} line {line} of {}{}",
+                    self.file.path,
+                    among(*census)
                 );
                 self.error_at(*at, message) + &self.violating_behavior(behavior)
             }
@@ -161,11 +162,12 @@ impl Run<'_> {
             (Outcome::Matches { .. }, _) => {
                 (format!("ok, a behavior matches all {} of {path}", states(total)), " 🖖")
             }
-            (Outcome::InvariantViolated { name, at, behavior }, _) => (
+            (Outcome::InvariantViolated { name, at, census, behavior }, _) => (
                 format!(
-                    "invariant {name} is violated {} line {} of {path}",
+                    "invariant {name} is violated {} line {} of {path}{}",
                     where_(behavior),
-                    self.line(*at)
+                    self.line(*at),
+                    among(*census)
                 ),
                 "",
             ),
@@ -473,16 +475,15 @@ impl Logs<'_> {
                     .collect();
                 format!("in the order {}\n", order.join(" "))
             }
-            Outcome::InvariantViolated { name, at, behavior }
+            Outcome::InvariantViolated { name, at, behavior, .. }
             | Outcome::PropertyViolated { name, at, behavior } => {
-                let kind = if matches!(r.outcome, Outcome::InvariantViolated { .. }) {
-                    "invariant"
-                } else {
-                    "step property"
+                let (kind, among) = match r.outcome {
+                    Outcome::InvariantViolated { census, .. } => ("invariant", among(census)),
+                    _ => ("step property", String::new()),
                 };
                 let (run, event, log) = self.run(*at);
                 let message = format!(
-                    "{kind} {name} is violated by a behavior that matches the logs up to {} line {}",
+                    "{kind} {name} is violated by a behavior that matches the logs up to {} line {}{among}",
                     log.name,
                     run.line(event)
                 );
@@ -536,7 +537,9 @@ impl Logs<'_> {
                     r.matched
                 )
             }
-            Outcome::InvariantViolated { name, .. } => format!("invariant {name} is violated"),
+            Outcome::InvariantViolated { name, census, .. } => {
+                format!("invariant {name} is violated{}", among(*census))
+            }
             Outcome::PropertyViolated { name, .. } => format!("step property {name} is violated"),
             Outcome::Error { .. } => format!("error checking {n} logs"),
         };
@@ -609,5 +612,17 @@ impl Logs<'_> {
             "a behavior that matches the logs to there, {states}:\n{}",
             show::noted(self.program(), &trace, note)
         )
+    }
+}
+
+/// ` in 1 of 3 states the run could be in`: how much of what the trace left open violates an
+/// invariant. Nothing when the run could be in only the one state.
+fn among(census: Option<Census>) -> String {
+    match census {
+        None | Some(Census { of: 0 | 1, .. }) => String::new(),
+        Some(Census { states, of }) if states == of => {
+            format!(" in all {of} states the run could be in")
+        }
+        Some(Census { states, of }) => format!(" in {states} of {of} states the run could be in"),
     }
 }

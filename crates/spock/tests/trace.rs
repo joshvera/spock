@@ -341,7 +341,9 @@ model m {
     assert_eq!(code, 12);
     assert_eq!(
         report["outcome"],
-        serde_json::json!({ "kind": "invariant", "name": "State::small", "line": 3 })
+        serde_json::json!({
+            "kind": "invariant", "name": "State::small", "line": 3, "states": 1, "of": 1
+        })
     );
 
     let run = spock(d.path(), &["trace", "s.spock", "step.jsonl"]);
@@ -800,4 +802,137 @@ fn a_mismatch_or_an_error_comes_before_the_goal() {
         assert_eq!(v["outcome"]["kind"], "error");
         assert!(v["outcome"]["message"].as_str().unwrap().starts_with(says), "{v}");
     }
+}
+
+/// With a hidden action the run may or may not have taken, the invariant fails in only some of
+/// the states it could be in after the line: the report says how many (exit stays 12).
+#[test]
+fn an_invariant_violated_under_partial_observation_says_in_how_many_states() {
+    let spec = r#"
+struct State { x: Int, bumped: Bool }
+impl State {
+    action init() -> State { State { x: 0, bumped: false } }
+    action step(self) -> State { Self { ..self, x: self.x + 1 } }
+    action bump(self) -> State {
+        require !self.bumped;
+        Self { x: self.x + 2, bumped: true }
+    }
+    action next(self) -> State { any { self.step(), self.bump() } }
+    fn small(self) -> Bool { self.x <= 1 }
+    fn zero(self) -> Bool { self.x == 0 }
+}
+model some {
+    init = State::init;
+    next = State::next;
+    hidden = [State::bump];
+    invariants = [State::small];
+}
+model every {
+    init = State::init;
+    next = State::next;
+    hidden = [State::bump];
+    invariants = [State::zero];
+}
+"#;
+    let trace = "{\"state\":{\"x\":0,\"bumped\":false}}\n{\"action\":\"step\"}\n";
+    let d = dir(&[("h.spock", spec), ("h.jsonl", trace)]);
+
+    // After line 2 the run is at x = 1, at x = 3 (bump, then step), or at x = 2 (the bump taken
+    // before line 2 and no step yet): `small` fails in 2 of the 3.
+    let args = ["trace", "h.spock", "h.jsonl", "--model", "some"];
+    let run = spock(d.path(), &args);
+    assert_eq!(run.code, 12, "{}", run.stdout);
+    assert!(
+        run.stdout.contains(
+            "invariant State::small is violated before line 2 of h.jsonl in 2 of 3 states the run could be in"
+        ),
+        "{}",
+        run.stdout
+    );
+    let (code, report) = json(d.path(), &args);
+    assert_eq!(code, 12);
+    assert_eq!(
+        report["outcome"],
+        serde_json::json!({
+            "kind": "invariant", "name": "State::small", "line": 2, "states": 2, "of": 3
+        })
+    );
+
+    let args = ["trace", "h.spock", "h.jsonl", "--model", "every"];
+    let run = spock(d.path(), &args);
+    assert_eq!(run.code, 12, "{}", run.stdout);
+    assert!(
+        run.stdout.contains("is violated at line 2 of h.jsonl in all 3 states the run could be in"),
+        "{}",
+        run.stdout
+    );
+    let (_, report) = json(d.path(), &args);
+    assert_eq!((&report["outcome"]["states"], &report["outcome"]["of"]), (&3.into(), &3.into()));
+}
+
+/// Six hidden actions, each setting `y`, from which the run may have taken any one before
+/// line 2: 13 states it could be in after it, 12 of them with `y` set.
+const SIX_HIDDEN: &str = r#"
+struct State { y: Int, x: Int }
+impl State {
+    action init() -> State { State { y: 0, x: 0 } }
+    action step(self) -> State { Self { ..self, x: self.x + 1 } }
+    action h1(self) -> State { require self.y == 0; Self { ..self, y: 1 } }
+    action h2(self) -> State { require self.y == 0; Self { ..self, y: 2 } }
+    action h3(self) -> State { require self.y == 0; Self { ..self, y: 3 } }
+    action h4(self) -> State { require self.y == 0; Self { ..self, y: 4 } }
+    action h5(self) -> State { require self.y == 0; Self { ..self, y: 5 } }
+    action h6(self) -> State { require self.y == 0; Self { ..self, y: 6 } }
+    action next(self) -> State {
+        any { self.step(), self.h1(), self.h2(), self.h3(), self.h4(), self.h5(), self.h6() }
+    }
+    fn unset(self) -> Bool { self.y == 0 }
+    // Undefined at y = 3, which the census reaches after h1's state has violated it.
+    fn clean(self) -> Bool { self.y == 0 || 10 / (self.y - 3) > 100 }
+}
+model w {
+    init = State::init;
+    next = State::next;
+    hidden = [State::h1, State::h2, State::h3, State::h4, State::h5, State::h6];
+    invariants = [State::unset];
+}
+model divides {
+    ..w;
+    invariants = [State::clean];
+}
+"#;
+
+const SIX_TRACE: &str = "{\"state\":{\"y\":0,\"x\":0}}\n{\"action\":\"step\"}\n";
+
+/// A census cut short by --max-states is not reported as if it were all of them: the verdict
+/// stands, uncounted.
+#[test]
+fn a_census_cut_short_by_max_states_is_left_out() {
+    let d = dir(&[("six.spock", SIX_HIDDEN), ("six.jsonl", SIX_TRACE)]);
+    let args = ["trace", "six.spock", "six.jsonl", "--model", "w"];
+    let (code, report) = json(d.path(), &args);
+    assert_eq!(code, 12, "{report}");
+    assert_eq!((&report["outcome"]["states"], &report["outcome"]["of"]), (&12.into(), &13.into()));
+    for most in ["2", "4"] {
+        let (code, report) = json(d.path(), &[&args[..], &["--max-states", most]].concat());
+        assert_eq!(code, 12, "--max-states {most}: {report}");
+        assert_eq!(report["outcome"]["kind"], "invariant", "{report}");
+        assert!(report["outcome"].get("states").is_none(), "--max-states {most}: {report}");
+        assert!(report["outcome"].get("of").is_none(), "--max-states {most}: {report}");
+        let run = spock(d.path(), &[&args[..], &["--max-states", most]].concat());
+        assert!(!run.stdout.contains("states the run could be in"), "{}", run.stdout);
+    }
+}
+
+/// An invariant that fails to evaluate in a state the census counts after the violation was
+/// found leaves the violation standing: the first violation wins, uncounted.
+#[test]
+fn an_error_while_counting_keeps_the_violation() {
+    let d = dir(&[("six.spock", SIX_HIDDEN), ("six.jsonl", SIX_TRACE)]);
+    let args = ["trace", "six.spock", "six.jsonl", "--model", "divides"];
+    let (code, report) = json(d.path(), &args);
+    assert_eq!(code, 12, "{report}");
+    assert_eq!(report["outcome"]["kind"], "invariant", "{report}");
+    assert_eq!(report["outcome"]["name"], "State::clean", "{report}");
+    assert!(report["outcome"].get("of").is_none(), "{report}");
 }

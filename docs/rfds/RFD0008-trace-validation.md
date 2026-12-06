@@ -428,7 +428,9 @@ pub enum Outcome {
     Matches { behavior: Vec<Matched> },
     /// A state a behavior matching up to `at` can reach violates invariant `name`.
     /// `behavior` ends in that state (`event` is `None` for a hidden step before `at`).
-    InvariantViolated { name: String, at: usize, behavior: Vec<Matched> },
+    /// `census` says in how many of the states the run could be in at `at` it fails: with
+    /// hidden actions or an ambiguous log mapper the behavior shown is one of several.
+    InvariantViolated { name: String, at: usize, census: Option<Census>, behavior: Vec<Matched> },
     /// An initial state or step along a behavior matching up to `at` violates property
     /// `name`. `behavior` ends in that state.
     PropertyViolated { name: String, at: usize, behavior: Vec<Matched> },
@@ -731,7 +733,10 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
    `spock check`'s order: types first, then `invariants`, then initial parts of `properties`
    on line 1, and `step_properties` (plus safety parts of `properties` and `refines`) on
    every changing step. Violations return `InvariantViolated` (exit 12) or `PropertyViolated`
-   (exit 13).
+   (exit 13). An invariant verdict counts the states the run could be in at that line
+   (`census`: `states` of `of`, in text "in 1 of 3 states the run could be in", in JSON
+   `outcome.states` and `outcome.of`). The exit code doesn't depend on the count, and a step
+   property verdict has none.
 3. **An unnamed line:**
    - (a) any step of `next`, or a stutter;
    - (b) a step only, with a stutter written as such.

@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use spock_engine::{
     State, Value,
-    trace::{Difference, Matched, Miss, Options, Outcome, Report, Select, Session, Why},
+    trace::{Census, Difference, Matched, Miss, Options, Outcome, Report, Select, Session, Why},
     validate,
 };
 use spock_ir::{ActionId, Event, Program, Seen, Trace};
@@ -1135,7 +1135,7 @@ fn the_answer_is_the_brute_force_one_on_random_traces() {
                 diverges += 1;
             }
             (
-                Outcome::InvariantViolated { name, at, behavior },
+                Outcome::InvariantViolated { name, at, behavior, .. },
                 brute::Expected::Invariant(exp),
             ) => {
                 assert_eq!(name, "no_lost_update", "case {case}");
@@ -1352,11 +1352,11 @@ fn an_invariant_violated_on_an_initial_state_reports_line_1() {
     // Line 1 sees x = 0: violates `State::positive` at event 0.
     let bad = check(&program, r#"{"state":{"x":0}}"#);
     assert_eq!(bad.matched, 0);
-    let Outcome::InvariantViolated { name, at, behavior } = bad.outcome else {
+    let Outcome::InvariantViolated { name, at, behavior, census } = bad.outcome else {
         panic!("expected InvariantViolated, got {:?}", bad.outcome);
     };
     assert_eq!(name, "State::positive");
-    assert_eq!(at, 0);
+    assert_eq!((at, census), (0, Some(Census { states: 1, of: 1 })));
     assert_eq!(behavior.len(), 1);
     assert_eq!(behavior[0].event, Some(0));
     assert_eq!(behavior[0].state.fields, vec![int(0)]);
@@ -1390,16 +1390,70 @@ fn an_invariant_violated_on_an_event_or_hidden_step_stops_there() {
 {"action":"step","state":{"x":1}}"#,
     );
     assert_eq!(report.matched, 1);
-    let Outcome::InvariantViolated { name, at, behavior } = report.outcome else {
+    let Outcome::InvariantViolated { name, at, behavior, census } = report.outcome else {
         panic!("expected InvariantViolated, got {:?}", report.outcome);
     };
     assert_eq!(name, "State::small");
     assert_eq!(at, 1);
+    // The hidden bump can repeat without end: too many states to count them.
+    assert_eq!(census, None);
     assert_eq!(behavior.len(), 2);
     assert_eq!(behavior[0].event, Some(0));
     assert_eq!(behavior[1].event, None);
     assert_eq!(behavior[1].state.action, Some(action(&program, "State::bump")));
     assert_eq!(behavior[1].state.fields, vec![int(2)]);
+}
+
+/// A hidden `bump` the run may have taken once, from a state that has not: a counter `x`
+/// and whether it has. `small` fails after a bump, `zero` after any step.
+const BUMPED: &str = r#"
+struct State { x: Int, bumped: Bool }
+impl State {
+    action init() -> State { State { x: 0, bumped: false } }
+    action step(self) -> State { Self { ..self, x: self.x + 1 } }
+    action bump(self) -> State {
+        require !self.bumped;
+        Self { x: self.x + 2, bumped: true }
+    }
+    action next(self) -> State { any { self.step(), self.bump() } }
+    fn small(self) -> Bool { self.x <= 1 }
+    fn zero(self) -> Bool { self.x == 0 }
+}
+model some {
+    init = State::init;
+    next = State::next;
+    hidden = [State::bump];
+    invariants = [State::small];
+}
+model every {
+    init = State::init;
+    next = State::next;
+    hidden = [State::bump];
+    invariants = [State::zero];
+}
+"#;
+
+#[test]
+fn an_invariant_violation_counts_the_states_the_run_could_be_in() {
+    let trace = r#"{"state":{"x":0,"bumped":false}}
+{"action":"step"}"#;
+    // After line 2 the run is at x = 1, at x = 3 (bump, then step), or at x = 2 (the bump taken
+    // before line 2 and no step yet): `small` fails in 2 of the 3.
+    let some = check(&load(BUMPED, "some"), trace);
+    let Outcome::InvariantViolated { name, at, census, .. } = some.outcome else {
+        panic!("expected InvariantViolated, got {:?}", some.outcome);
+    };
+    assert_eq!((name.as_str(), at), ("State::small", 1));
+    let census = census.expect("a few states");
+    assert_eq!((census.states, census.of), (2, 3));
+
+    // `zero` fails in every state the run could be in after a step.
+    let every = check(&load(BUMPED, "every"), trace);
+    let Outcome::InvariantViolated { census, .. } = every.outcome else {
+        panic!("expected InvariantViolated, got {:?}", every.outcome);
+    };
+    let census = census.expect("a few states");
+    assert_eq!((census.states, census.of), (3, 3));
 }
 
 #[test]
