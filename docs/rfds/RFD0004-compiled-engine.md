@@ -829,7 +829,15 @@ scratch each would keep its own copy where the shared table keeps one. GameOfLif
 set of all 65,536 grids there, and with scratch in `init` its peak memory doubled at four
 workers (55 to 118 MB) and grew by about 21 MB with each worker.
 
-RESULTS
+Measured against main (2fabdd8) on an Apple M4 Max (12 performance and 4 efficiency cores,
+128 GB), medians of three runs of `spock check --no-cache` at one and four workers, with
+states and depth unchanged everywhere: cf1s folklore (4) peaks at 494 MB instead of 724 at
+one worker and 516 instead of 697 at four, and runs 2 to 4% faster. The other eight models
+(TwoPhase, Paxos, Lamport's mutex, MultiPaxos, PaxosCommit, Slush, Boulanger, GameOfLife)
+keep their peak memory within 3%. Time costs 4% by geometric mean at either worker count;
+on the models that run longer than 0.8 s it ranges from 2% faster to 9% slower (Slush, one
+worker). The work added is promoting each successor's values before the seen-set lookup, and the
+look in the scratch for shared entries made this epoch.
 
 ### Other alternatives considered
 
