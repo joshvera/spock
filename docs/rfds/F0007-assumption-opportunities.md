@@ -1,4 +1,4 @@
-# F0006 - Assumption opportunities: the implementation's constants
+# F0007 - Assumption opportunities: the implementation's constants
 
 - Feature Name: `assumption_opportunities`
 - Status: Draft (fork: joshvera/spock `test-generation`). Written against
