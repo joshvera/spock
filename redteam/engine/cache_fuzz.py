@@ -268,10 +268,10 @@ class Seed:
             return
         second = self.run(config, True, step)
         plain = self.run(config, False, step)
-        loaded = plain[0] not in ("timeout", 150)
+        loaded = plain[0] not in ("timeout", 150) and test_loaded(config, plain[1])
         self.log["loads"] += loaded
         # `spock test`'s text marks only a passing model as cached, so it can't tell a miss.
-        tells = config.mode == "check" or config.json
+        tells = config.mode == "check" or (config.mode == "test" and config.json)
         if loaded and tells and not second[2] and step >= 0:
             self.finding("P3 CACHE-MISSED", step, config.describe(), "the second cached run explored again")
         for tag, got in (("first", first), ("second", second)):
@@ -367,6 +367,18 @@ class Seed:
 
     def do_rerun(self):
         return "nothing"
+
+
+def test_loaded(config, stdout):
+    """Whether `spock test`, which exits 1 on a spec that doesn't load as on a failing model,
+    checked the model: its result isn't an error (load errors and errors while checking alike,
+    so the latter go unjudged)."""
+    if config.mode != "test":
+        return True
+    try:
+        return all(not r["actual"].startswith("error") for r in json.loads(stdout)["results"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def toggle(env, k, v):
