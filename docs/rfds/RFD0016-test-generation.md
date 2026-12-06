@@ -292,7 +292,7 @@ an interface can't require a constructor. Without `--driver` the output stays de
 only, as before.
 
 `Action::all()` and `Action.all()` (built) list every input over the arguments' finite
-domains: booleans, ranges whose bounds are integer constants, atoms, and structs,
+domains: booleans, ranges (with bounds the engine evaluates, as `spock check` does), atoms, and structs,
 variants, options, tuples, sets and maps of those, written as the trace writes them. An
 action with an `Int`, sequence or fixed-width argument, or with more than 10,000 inputs,
 is left out and named, with the reason, in `OMITTED` (`Action.omitted`).
@@ -389,7 +389,8 @@ seeded faults (Rollout).
    replays the generated searches beside the hand-written ones: eight of nine, nine with
    every input tried strictly. `Action::all()` and the TypeScript driver
    (`spock types --driver`) on the fork's branch `types-ts-driver`; the testbed's probes
-   come from `Action::all()`, and a TypeScript port of its Paxos, driven through the
+   come from `Action::all()` (Multi-Paxos's hand-written list is the generated one without
+   `cmd: None` accepts), and a TypeScript port of its Paxos, driven through the
    generated TypeScript driver and `vitest-spock`, scores the same: one of nine mutants with
    action witnesses, eight with guard witnesses in strict mode, nine with every input of
    `Action.all()` probed. Left: deleting the hand-written searches.

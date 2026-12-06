@@ -194,6 +194,7 @@ fn generates_a_rust_driver_with_a_method_per_step_action() {
 
 const FINITE: &str = r#"
     type Who;
+    const TOP: Int = { w for w: Who }.len();
     struct Note { who: Who, urgent: Bool }
     struct State { at: Map<Who, 0..=2>, notes: Set<Note> }
     impl State {
@@ -206,11 +207,13 @@ const FINITE: &str = r#"
             Self { ..self, notes: self.notes | {note} }
         }
         action count(self, n: Int) -> State { self }
+        action wait(self, k: 1..=TOP) -> State { self }
         action next(self) -> State {
             any {
                 any who: Who, to: 0..=2 { self.move(who, to) },
                 any n: Note { self.post(n, None) },
                 self.count(0),
+                any k: 1..=TOP { self.wait(k) },
             }
         }
     }
@@ -246,11 +249,15 @@ fn generates_a_typescript_driver_on_request() {
     // Inputs over finite domains: an Option is "None" or {"Some": v}, a struct an object; an
     // action with an Int argument is left out of Action.all(), and says why.
     assert!(ts.contains(r#"  ["State::move", [["alice","bob"],[0,1,2]]],"#), "{ts}");
+    // A computed constant bounds a range as the engine evaluates it.
+    assert!(ts.contains(r#"  ["State::wait", [[1,2]]],"#), "{ts}");
     assert!(ts.contains(r#"["None",{"Some":"alice"},{"Some":"bob"}]"#), "{ts}");
     assert!(ts.contains(r#"{"urgent":false,"who":"alice"}"#), "{ts}");
     assert!(!ts.contains(r#"  ["State::count","#), "{ts}");
     assert!(
-        ts.contains(r#"omitted: { "State::count": "an Int argument has no finite list of values" }"#),
+        ts.contains(
+            r#"omitted: { "State::count": "an Int argument has no finite list of values" }"#
+        ),
         "{ts}"
     );
     assert!(ts.contains("  \"move\": [\"State::move\", 2],"), "{ts}");
