@@ -34,11 +34,13 @@ use crate::{
     clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
-    hash, live, past,
+    hash, live,
+    pack::Codec,
+    past,
     properties::{self, Live, Lowered},
     report::{
-        ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode, decode_fields,
-        decode_overflowing, decode_state,
+        Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode,
+        decode_fields, decode_overflowing, decode_state,
     },
     rt::{Error, Heap},
     seen::{Inserted, SeenSet, StateId},
@@ -183,8 +185,6 @@ struct Shared<'a> {
     done: AtomicBool,
     /// Whether to record the steps explored, for the liveness check (RFD0006).
     record: bool,
-    /// Where a seen-set entry's key starts, in `u32`s: 0 when the key is the state.
-    key_at: usize,
 }
 
 impl<'s> Shared<'s> {
@@ -386,6 +386,25 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
+    checked(program, options, backend, false).0
+}
+
+/// [`check`], then the coverage of `next`'s actions when nothing was violated
+/// ([`crate::cover_actions`]).
+pub(crate) fn cover_actions(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+) -> (Report, Option<Coverage>) {
+    checked(program, options, backend, true)
+}
+
+fn checked(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    cover: bool,
+) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
     let joined = threads::on_big_stack(|| {
@@ -396,7 +415,7 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
         {
             Ok(lowered) => lowered,
             Err(err) => {
-                return Report {
+                let report = Report {
                     distinct: 0,
                     generated: 0,
                     depth: 0,
@@ -404,9 +423,10 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
                     outcome: temporal_error(err),
                     unchecked: program.model.properties.iter().map(|p| p.name.clone()).collect(),
                 };
+                return (report, None);
             }
         };
-        let (mut report, reached_graph_checks) = run(&lowered, options, backend);
+        let (mut report, reached_graph_checks, coverage) = run(&lowered, options, backend, cover);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
         } else if lowered.past.plan.is_some() {
@@ -416,15 +436,18 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
                 .filter(|name| report.unchecked.contains(name))
                 .collect();
         }
-        report
+        (report, coverage)
     });
-    joined.unwrap_or_else(|panic| Report {
-        distinct: 0,
-        generated: 0,
-        depth: 0,
-        elapsed: started.elapsed(),
-        outcome: failed(&*panic),
-        unchecked: Vec::new(),
+    joined.unwrap_or_else(|panic| {
+        let report = Report {
+            distinct: 0,
+            generated: 0,
+            depth: 0,
+            elapsed: started.elapsed(),
+            outcome: failed(&*panic),
+            unchecked: Vec::new(),
+        };
+        (report, None)
     })
 }
 
@@ -526,7 +549,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         .collect();
 
     let vars = compiled.vars;
-    let seen = SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1);
+    let seen = seen_set(program, &compiled, &store, workers);
     let shared = Shared {
         workers,
         program,
@@ -545,7 +568,6 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         },
         done: AtomicBool::new(false),
         record: false,
-        key_at: 0,
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -560,6 +582,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             started,
             last_progress: started,
             options,
+            budget_spent: false,
         };
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
             if let Some((outcome, depth)) = search.initial() {
@@ -572,7 +595,8 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             let mut init_states = Vec::with_capacity(init_ids.len());
             for &id in init_ids {
                 // SAFETY: `id` was inserted into `seen` during `search.initial()`.
-                let words = as_words(unsafe { seen.get(id) });
+                let got = unsafe { seen.state(id) };
+                let words = as_words(&got);
                 let slots = if vars == 0 { &[][..] } else { &words[..vars] };
                 init_states.push(decode_fields(program, &compiled.code.layout, &store, slots));
             }
@@ -585,6 +609,21 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             Err(panic) => Seed::Done(report(search.distinct, search.generated, 0, failed(&*panic))),
         }
     })
+}
+
+/// The seen set of a search without a symmetry, by `workers` workers: one that packs its
+/// states when the state's types let it pack them into fewer words (`crate::pack`), unless
+/// `SPOCK_PACK=0`.
+fn seen_set(program: &Program, compiled: &Compiled, store: &Store, workers: usize) -> SeenSet {
+    let width = 2 * compiled.vars.max(1);
+    let off = std::env::var_os("SPOCK_PACK").is_some_and(|v| v == "0");
+    let codec = (!off)
+        .then(|| Codec::new(program, &compiled.code.layout, store, &compiled.consts, workers + 1))
+        .flatten();
+    match codec {
+        Some(codec) => SeenSet::packed(width, codec, FIRST_LOG2, workers + 1),
+        None => SeenSet::new(width, FIRST_LOG2, workers + 1),
+    }
 }
 
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
@@ -606,8 +645,14 @@ fn temporal_error(err: Error) -> Outcome {
     Outcome::Error { message: err.message, span: err.span, trace: Vec::new() }
 }
 
-/// The report, and whether the post-search properties were reached.
-fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, bool) {
+/// The report, whether the post-search properties were reached, and, if `cover` and nothing
+/// was violated, the coverage of `next`'s actions.
+fn run(
+    lowered: &Lowered<'_>,
+    options: &Options,
+    backend: Backend,
+    cover: bool,
+) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past) =
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
     let started = Instant::now();
@@ -625,7 +670,7 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
     if past.plan.is_some()
         && let Err(err) = past::product::check_model(&program.model)
     {
-        return (report(0, 0, 0, temporal_error(err)), false);
+        return (report(0, 0, 0, temporal_error(err)), false, None);
     }
     let probability = &lowered.probability;
     let mut fns = live.fns.clone();
@@ -636,11 +681,11 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
         Err(err) => {
             let outcome =
                 Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
-            return (report(0, 0, 0, outcome), false);
+            return (report(0, 0, 0, outcome), false, None);
         }
     };
     if let Some(outcome) = assumptions(&compiled, &mut heap) {
-        return (report(0, 0, 0, outcome), false);
+        return (report(0, 0, 0, outcome), false, None);
     }
     // The symmetry checks that no renaming changes a constant, which TLC doesn't. It comes
     // after the assumptions, so a model whose constants break both is reported as TLC
@@ -652,7 +697,7 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
             Err(err) => {
                 let outcome =
                     Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
-                return (report(0, 0, 0, outcome), false);
+                return (report(0, 0, 0, outcome), false, None);
             }
         };
     if compiled.symmetry.is_some() && !live.properties.is_empty() {
@@ -663,7 +708,7 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
             span: Some(program.model.span),
             trace: Vec::new(),
         };
-        return (report(0, 0, 0, outcome), false);
+        return (report(0, 0, 0, outcome), false, None);
     }
     if !branch.formulas.is_empty() {
         let why = if !program.model.symmetry.is_empty() {
@@ -681,14 +726,14 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
             let err =
                 Error::new(format!("the engine doesn't check branching properties with {why}"))
                     .at(program.model.span);
-            return (report(0, 0, 0, temporal_error(err)), false);
+            return (report(0, 0, 0, temporal_error(err)), false, None);
         }
     }
     let vars = compiled.vars;
     // Under a symmetry, an entry is the state and then its key, of the same width.
-    let (seen, key_at) = match &compiled.symmetry {
-        Some(_) => (SeenSet::keyed(4 * vars, 2 * vars, 20, workers + 1), 2 * vars),
-        None => (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0),
+    let seen = match &compiled.symmetry {
+        Some(_) => SeenSet::keyed(4 * vars, 2 * vars, 20, workers + 1),
+        None => seen_set(program, &compiled, &store, workers),
     };
     let shared = Shared {
         workers,
@@ -708,7 +753,6 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
         },
         done: AtomicBool::new(false),
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
-        key_at,
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -723,14 +767,32 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
             started,
             last_progress: started,
             options,
+            budget_spent: false,
         };
         // The workers wait at the start of a task whenever this thread runs, so if it panics
         // they are released, and the check reports the bug.
+        let mut coverage = None;
         let levels = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let (outcome, depth) = match search.initial() {
+            let (mut outcome, depth) = match search.initial() {
                 Some(stopped) => stopped,
                 None => search.levels(),
             };
+            // Every level is still kept, so the coverage walks them again before the graph
+            // checks; it is kept only if they pass too.
+            // A search the budget stopped still covers what it reached; what it didn't is
+            // reported as not reached within the budget, not as unreachable.
+            if cover && (outcome == Outcome::Ok || search.budget_spent) {
+                match search.cover() {
+                    Ok(mut found) => {
+                        found.complete = !search.budget_spent;
+                        found.depth = depth as usize;
+                        coverage = Some(found);
+                    }
+                    Err(message) => {
+                        outcome = Outcome::Error { message, span: None, trace: Vec::new() }
+                    }
+                }
+            }
             // No graph check gets a partial graph (e.g. a state-limit stop).
             if outcome == Outcome::Ok {
                 if !probability.is_empty() {
@@ -748,11 +810,14 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
         shared.start.wait();
         match levels {
             Ok((outcome, depth, live, unchecked)) => {
+                let coverage = coverage.filter(|_| outcome == Outcome::Ok || search.budget_spent);
                 let mut report = report(search.distinct, search.generated, depth, outcome);
                 report.unchecked = unchecked;
-                (report, live)
+                (report, live, coverage)
             }
-            Err(panic) => (report(search.distinct, search.generated, 0, failed(&*panic)), false),
+            Err(panic) => {
+                (report(search.distinct, search.generated, 0, failed(&*panic)), false, None)
+            }
         }
     })
 }
@@ -794,6 +859,8 @@ struct Search<'a, 'm> {
     started: Instant,
     last_progress: Instant,
     options: &'a Options,
+    /// Whether the search stopped at `options.max_distinct`.
+    budget_spent: bool,
 }
 
 impl Search<'_, '_> {
@@ -826,6 +893,7 @@ impl Search<'_, '_> {
             && self.distinct as u64 > max
         {
             let message = format!("stopped after {} distinct states (limit {max})", self.distinct);
+            self.budget_spent = true;
             return Some((Outcome::Error { message, span: None, trace: Vec::new() }, 1));
         }
         None
@@ -972,6 +1040,7 @@ impl Search<'_, '_> {
             {
                 let message =
                     format!("stopped after {} distinct states (limit {max})", self.distinct);
+                self.budget_spent = true;
                 return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
             }
             self.progress(depth);
@@ -1005,7 +1074,7 @@ impl Search<'_, '_> {
             let parent = frontier.map(|frontier| {
                 let id = frontier[(pos >> SUCC_BITS) as usize];
                 // SAFETY: frontier ids came from this set.
-                as_words(unsafe { seen.get(id) })[..vars].to_vec()
+                as_words(&unsafe { seen.state(id) })[..vars].to_vec()
             });
             let changed = changes(shared.compiled, &state, parent.as_deref());
             let checked = violated(
@@ -1115,7 +1184,7 @@ impl Search<'_, '_> {
         let shared = self.shared;
         let vars = shared.compiled.vars;
         // SAFETY: every id here came from this set, and the workers wait.
-        let any = as_words(unsafe { shared.seen.get(ids[0]) })[..vars].to_vec();
+        let any = as_words(&unsafe { shared.seen.state(ids[0]) })[..vars].to_vec();
         let mut env = live::Env {
             params: &shared.compiled.params,
             store: shared.store,
@@ -1271,10 +1340,96 @@ impl Search<'_, '_> {
         }
     }
 
+    /// For each action a step of `next` can be named by, the step of least position that takes
+    /// it, and a shortest behavior through it; and the actions no reachable state takes. It
+    /// runs `next` again on each level's states in TLC's order, stopping once every action has
+    /// a step, so a model whose actions are all reachable early costs little.
+    fn cover(&mut self) -> Result<Coverage, String> {
+        let shared = self.shared;
+        let (program, compiled) = (shared.program, shared.compiled);
+        if compiled.symmetry.is_some() {
+            return Err("--cover actions doesn't support a model with a symmetry yet".into());
+        }
+        if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
+            return Err("--cover actions doesn't support state or step constraints yet".into());
+        }
+        // The actions a step can be named by: those whose emits yield the state, except init.
+        let state = spock_ir::Type::Def(program.state);
+        let mut wanted: Vec<u32> = compiled
+            .code
+            .sites
+            .iter()
+            .map(|site| site.action)
+            .filter(|&a| a != program.model.init.0)
+            .filter(|&a| {
+                let action = &program.actions[a as usize];
+                action
+                    .locals
+                    .first()
+                    .is_some_and(|l| l.name == "self" && *program.ty(l.ty) == state)
+            })
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        // For each action, its first step: the parent's level, the parent, the successor's
+        // index among the parent's, and the successor's slots.
+        let mut first: std::collections::BTreeMap<u32, (usize, StateId, u64, Vec<Word>)> =
+            Default::default();
+        let levels = self.frontiers.len();
+        'levels: for level in 0..levels {
+            let frontier = self.frontiers[level].clone();
+            for &parent in frontier.iter() {
+                // SAFETY: every id here came from this set.
+                let cur = as_words(&unsafe { shared.seen.state(parent) })[..compiled.vars].to_vec();
+                let mut hits: Vec<(u32, u64, Vec<Word>)> = Vec::new();
+                let mut i = 0u64;
+                let ran =
+                    self.walk.run(&mut self.heap, &compiled.next, &cur, &mut |_, succ, emitted| {
+                        let action = compiled.code.sites[emitted.site as usize].action;
+                        if !first.contains_key(&action) && !hits.iter().any(|h| h.0 == action) {
+                            hits.push((action, i, succ.to_vec()));
+                        }
+                        i += 1;
+                        Ok(true)
+                    });
+                if let Err(err) = ran {
+                    return Err(format!("running next again for coverage: {}", err.message));
+                }
+                for (action, k, succ) in hits {
+                    first.insert(action, (level, parent, k, succ));
+                }
+                if wanted.iter().all(|a| first.contains_key(a)) {
+                    break 'levels;
+                }
+            }
+        }
+        let mut coverage = Coverage::default();
+        for &action in &wanted {
+            match first.remove(&action) {
+                Some((level, parent, k, succ)) => {
+                    let mut trace = self.trace(level, parent);
+                    let fields = self.fields(&succ[..compiled.vars]);
+                    trace.push(self.step_of(parent, k, fields));
+                    coverage.witnesses.push((ActionId(action), trace));
+                }
+                None => coverage.unreachable.push(ActionId(action)),
+            }
+        }
+        // A step named by an action not counted above (none, if the sites are all there is).
+        for (action, (level, parent, k, succ)) in first {
+            let mut trace = self.trace(level, parent);
+            let fields = self.fields(&succ[..compiled.vars]);
+            trace.push(self.step_of(parent, k, fields));
+            coverage.witnesses.push((ActionId(action), trace));
+        }
+        Ok(coverage)
+    }
+
     fn values(&self, id: StateId) -> State {
         let shared = self.shared;
         // SAFETY: every id here came from this set.
-        let words = &as_words(unsafe { shared.seen.get(id) })[..shared.compiled.vars];
+        let got = unsafe { shared.seen.state(id) };
+        let words = &as_words(&got)[..shared.compiled.vars];
         decode_state(shared.program, &shared.compiled.code.layout, shared.store, words)
     }
 
@@ -1296,7 +1451,7 @@ impl Search<'_, '_> {
     fn step_into(&mut self, parent: StateId, child: StateId) -> State {
         let shared = self.shared;
         // SAFETY: every id here came from this set.
-        let child = as_words(unsafe { shared.seen.get(child) })[..shared.compiled.vars].to_vec();
+        let child = as_words(&unsafe { shared.seen.state(child) })[..shared.compiled.vars].to_vec();
         let fields = self.fields(&child);
         self.step_where(parent, |_, succ| succ == child, fields)
     }
@@ -1312,7 +1467,7 @@ impl Search<'_, '_> {
         let shared = self.shared;
         let (program, store) = (shared.program, shared.store);
         // SAFETY: every id here came from this set.
-        let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
+        let cur = as_words(&unsafe { shared.seen.state(parent) })[..shared.compiled.vars].to_vec();
         let (mut i, mut site) = (0, None);
         let _ =
             self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, succ, emitted| {
@@ -1356,7 +1511,8 @@ impl Search<'_, '_> {
             let mark = self.shared.seen.mark(id);
             let frontier = self.frontiers[level - 1].clone();
             // SAFETY: every id here came from this set.
-            let words = &as_words(unsafe { self.shared.seen.get(id) })[..self.shared.compiled.vars];
+            let got = unsafe { self.shared.seen.state(id) };
+            let words = &as_words(&got)[..self.shared.compiled.vars];
             let fields = self.fields(words);
             trace.push(self.step_at(&frontier, mark, fields));
             id = frontier[(mark >> SUCC_BITS) as usize];
@@ -1400,7 +1556,8 @@ impl Search<'_, '_> {
             self.generated += before(mark) + (mark & SUCC_MASK) + 1;
             let mut trace = self.trace(depth, parent_of(mark));
             // SAFETY: the id came from this set.
-            let words = &as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars];
+            let got = unsafe { seen.state(id) };
+            let words = &as_words(&got)[..self.shared.compiled.vars];
             let fields = self.fields(words);
             trace.push(self.step_at(&level.frontier, mark, fields));
             let outcome = match result {
@@ -1575,7 +1732,7 @@ fn find_initial<'c, 's>(
             return Ok(true);
         }
         let words = as_u32(keys.entry(compiled, heap, state));
-        match writer.insert(words, hash::words(&words[shared.key_at..]), emit.pos) {
+        match writer.put(words, emit.pos) {
             Inserted::New(id) => {
                 found.new.push(id);
                 let checked = violated(checks, heap, compiled, state, None, Fields::ALL);
@@ -1639,6 +1796,7 @@ fn evaluate_live<'s>(
     let (seen, vars) = (shared.seen, shared.compiled.vars);
     let ids = &task.ids;
     let mut bits = live::LocalBits::new(&task.eval);
+    let mut scratch = [Vec::new(), Vec::new()];
     while let Some(units) = task.job.claim(&task.eval) {
         for i in units {
             if shared.grow.requested.load(Ordering::Acquire) {
@@ -1646,9 +1804,26 @@ fn evaluate_live<'s>(
             }
             // SAFETY: every id here came from this set, and no one grows it until this worker
             // parks, after the unit.
-            let words = |n: u32| &as_words(unsafe { seen.get(ids[n as usize]) })[..vars];
+            let words = |n: u32, out: &mut Vec<Word>| {
+                let id = ids[n as usize];
+                out.clear();
+                if seen.packs() {
+                    out.resize(vars.max(1), Word::FALSE);
+                    // SAFETY: a Word is a u64, two u32s.
+                    unsafe {
+                        let words = std::slice::from_raw_parts_mut(
+                            out.as_mut_ptr().cast::<u32>(),
+                            2 * out.len(),
+                        );
+                        seen.get_into(id, words);
+                    }
+                    out.truncate(vars);
+                } else {
+                    out.extend_from_slice(&as_words(unsafe { seen.get(id) })[..vars]);
+                }
+            };
             let params = &shared.compiled.params;
-            task.job.run(i, &task.eval, params, vm, heap, &words, &mut bits);
+            task.job.run(i, &task.eval, params, vm, heap, &words, &mut scratch, &mut bits);
             if i % 16 == 0 && shared.needs_growth() {
                 shared.grow.requested.store(true, Ordering::Release);
             }
@@ -1668,19 +1843,38 @@ struct Batch {
     /// Words of an entry: the state, and under a symmetry then its key.
     width: usize,
     entries: Vec<Word>,
+    /// When the seen set packs its states, each one's packed entry, of `key_words` words.
+    keys: Vec<u64>,
+    key_words: usize,
     found: Vec<(u32, u64)>,
 }
 
 impl Batch {
-    fn new(width: usize) -> Self {
+    fn new(width: usize, key_words: usize) -> Self {
         let entries = Vec::with_capacity(BATCH * width);
-        Batch { width, entries, found: Vec::with_capacity(BATCH) }
+        let keys = Vec::with_capacity(BATCH * key_words);
+        Batch { width, entries, keys, key_words, found: Vec::with_capacity(BATCH) }
     }
 
-    fn push(&mut self, at: u32, entry: &[Word], hash: u64) {
+    /// Adds the successor `entry`, the `at`th, and returns its hash in `seen`.
+    fn push(&mut self, seen: &SeenSet, at: u32, entry: &[Word]) -> u64 {
         debug_assert_eq!(entry.len(), self.width);
+        let state = as_u32(entry);
+        let key = seen.key(state, &mut self.keys);
+        let hash = seen.hash(key, state);
         self.entries.extend_from_slice(entry);
         self.found.push((at, hash));
+        hash
+    }
+
+    /// The `i`th successor's seen-set entry.
+    fn key(&self, i: usize) -> &[u32] {
+        if self.key_words == 0 {
+            return as_u32(&self.entries[i * self.width..(i + 1) * self.width]);
+        }
+        let key = &self.keys[i * self.key_words..(i + 1) * self.key_words];
+        // SAFETY: a u64 is two u32s.
+        unsafe { std::slice::from_raw_parts(key.as_ptr().cast::<u32>(), 2 * key.len()) }
     }
 
     fn is_full(&self) -> bool {
@@ -1689,6 +1883,7 @@ impl Batch {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.keys.clear();
         self.found.clear();
     }
 }
@@ -1730,7 +1925,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         let mut stop = None;
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
             let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];
-            let event = match self.look(heap, at, entry, hash) {
+            let event = match self.look(heap, at, entry, batch.key(i), hash) {
                 Ok(Flow::Go) => continue,
                 Ok(Flow::Stop) => None,
                 Ok(Flow::Problem(problem)) => Some((at, problem)),
@@ -1745,12 +1940,14 @@ impl<'s> Look<'_, '_, '_, 's> {
     }
 
     /// Checks the successor of seen-set entry `entry`, the `at`th of the state, and adds it
-    /// to the seen set if the constraints let it in. `hash` is its key's hash.
+    /// to the seen set if the constraints let it in. `key` is what the seen set stores of it,
+    /// and `hash` its hash there.
     fn look(
         &mut self,
         heap: &mut Heap<'s>,
         at: u32,
         entry: &[Word],
+        key: &[u32],
         hash: u64,
     ) -> Result<Flow, Error> {
         let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
@@ -1765,7 +1962,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         // Under a symmetry the state stored is a renaming of this one, which may not hold
         // them.
         let known = (compiled.symmetry.is_none() && !compiled.constraints.is_empty())
-            .then(|| seen.find(as_u32(entry), hash))
+            .then(|| seen.find_key(key, as_u32(entry), hash))
             .flatten();
         let in_model = (known.is_some()
             || failing(checks, heap, &compiled.constraints, succ, None, changed())?.is_none())
@@ -1784,7 +1981,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             let found = &mut *self.found;
             let inserted = match known {
                 Some(id) => Inserted::Seen(id),
-                None => self.writer.insert(as_u32(entry), hash, pos),
+                None => self.writer.insert_key(key, as_u32(entry), hash, pos),
             };
             match inserted {
                 Inserted::New(id) => {
@@ -1845,7 +2042,10 @@ fn expand_level<'s>(
     let vars = compiled.vars;
     let n = level.frontier.len();
     // Under a symmetry, an entry is the state and then its key, of the same width.
-    let batch = &mut Batch::new(if compiled.symmetry.is_some() { 2 * vars } else { vars });
+    let width = if compiled.symmetry.is_some() { 2 * vars } else { vars };
+    let batch = &mut Batch::new(width, seen.key_words());
+    // The state being expanded, unpacked, when the seen set packs its states.
+    let mut unpacked = vec![Word::FALSE; vars.max(1)];
     loop {
         let start = level.claim.fetch_add(CLAIM, Ordering::Relaxed);
         if start >= n || start > level.cut.load(Ordering::Relaxed) {
@@ -1859,7 +2059,21 @@ fn expand_level<'s>(
                 shared.park();
             }
             // SAFETY: frontier ids came from this set.
-            let cur = &as_words(unsafe { seen.get(level.frontier[p]) })[..vars];
+            let id = level.frontier[p];
+            let cur: &[Word] = if seen.packs() {
+                // SAFETY: a Word is a u64, two u32s; frontier ids came from this set.
+                unsafe {
+                    let words = std::slice::from_raw_parts_mut(
+                        unpacked.as_mut_ptr().cast::<u32>(),
+                        2 * unpacked.len(),
+                    );
+                    seen.get_into(id, words);
+                }
+                &unpacked[..vars]
+            } else {
+                // SAFETY: frontier ids came from this set.
+                &as_words(unsafe { seen.get(id) })[..vars]
+            };
             let mut look = Look { shared, level, p, cur, writer, checks, keys, found };
             let mut k = 0u64;
             let mut stop = None;
@@ -1897,9 +2111,8 @@ fn expand_level<'s>(
                 // Its slot starts loading now, and the batch looks it up after more
                 // successors are found.
                 let entry = look.keys.entry(compiled, heap, succ);
-                let hash = hash::words(&as_u32(entry)[shared.key_at..]);
+                let hash = batch.push(seen, at, entry);
                 seen.prefetch(hash);
-                batch.push(at, entry, hash);
                 if batch.is_full() {
                     stop = look.flush(heap, batch);
                     if stop.is_none() {

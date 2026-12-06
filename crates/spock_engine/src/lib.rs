@@ -2,9 +2,11 @@
 //! register bytecode over machine words, and checks it breadth first on every core, with one
 //! lock-free set of the states seen so far.
 
+pub mod conditions;
 pub mod hash;
 pub mod probability;
 pub mod report;
+pub mod requires;
 pub mod seen;
 pub(crate) mod store;
 pub mod word;
@@ -18,6 +20,7 @@ pub(crate) mod hoist;
 pub(crate) mod layout;
 pub(crate) mod live;
 pub(crate) mod order;
+pub(crate) mod pack;
 pub(crate) mod past;
 pub(crate) mod properties;
 pub(crate) mod rt;
@@ -29,7 +32,7 @@ pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
 
-pub use report::{Ending, Options, Outcome, Report, State, Value};
+pub use report::{Coverage, Ending, Options, Outcome, Report, State, Value};
 pub use rt::MAX_ELEMENTS;
 pub use search::Seed;
 
@@ -73,6 +76,14 @@ pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
 /// [`check`], with the code run by `backend`.
 pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend) -> Report {
     search::check(program, options, backend)
+}
+
+/// [`check`], and then, if nothing was violated, the actions of `next` with a shortest
+/// behavior ending in a step of each, and those no reachable state takes (RFD0008, slice 4).
+/// The coverage is `None` when the check found a problem; a model it can't cover yet (one with
+/// a symmetry or constraints) is an [`Outcome::Error`].
+pub fn cover_actions(program: &spock_ir::Program, options: &Options) -> (Report, Option<Coverage>) {
+    search::cover_actions(program, options, Backend::default())
 }
 
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,

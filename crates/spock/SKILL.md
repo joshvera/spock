@@ -387,7 +387,7 @@ A model picks the values to check with and what must hold. A file may have sever
 | `spock prove FILE [--model NAME]` | automatic inductive proof (pure-Rust EPR + Z3/cvc5) |
 | `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect` |
 | `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) against a model |
-| `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout |
+| `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout; `--driver` adds an `Action` union, an async `Driver` interface, `dispatch` and `Action.all()`; `--lang rust` writes Rust types and a `Driver` trait |
 | `--filter SUBSTR` | `spock test`: run only models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | uses N threads, one per core by default |
 | `--max-distinct N` | stops with an error after N distinct states |

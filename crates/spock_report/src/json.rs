@@ -272,6 +272,202 @@ pub fn report(
     to_string(&json)
 }
 
+/// The report of `spock check --cover actions --json`: [`report`]'s, with a `coverage` object
+/// when the check passed: for each action of `next`, a shortest behavior whose last step takes
+/// it, in the trace's format, the actions no reachable state takes (RFD0008, slice 4), and the
+/// model's hidden actions.
+pub fn coverage_report(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    coverage: Option<&spock_engine::Coverage>,
+    location: Option<Location>,
+) -> String {
+    let base = self::report(spec, program, report, location);
+    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
+    if let (Some(coverage), Some(map)) = (coverage, json.as_object_mut()) {
+        let name = |id: spock_ir::ActionId| program.actions[id.index()].name.clone();
+        let actions: Vec<serde_json::Value> = coverage
+            .witnesses
+            .iter()
+            .map(|(id, trace)| {
+                let steps: Vec<Step<'_>> =
+                    trace.iter().map(|state| Step { program, state }).collect();
+                serde_json::json!({ "action": name(*id), "trace": steps })
+            })
+            .collect();
+        // Actions no state found takes: unreachable after a complete search, or not reached
+        // before the budget (`--max-distinct`) stopped it.
+        let missed: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
+        let (unreachable, not_reached) =
+            if coverage.complete { (missed, Vec::new()) } else { (Vec::new(), missed) };
+        // The model's hidden actions (RFD0008): steps a trace never names. A tool that reads
+        // a match as "the model enables this here" is exact only when this is empty.
+        let hidden: Vec<String> = program.model.hidden.iter().map(|id| name(*id)).collect();
+        map.insert(
+            "coverage".into(),
+            serde_json::json!({
+                "complete": coverage.complete,
+                "hidden": hidden,
+                "actions": actions,
+                "unreachable": unreachable,
+                "budget_exhausted": not_reached,
+            }),
+        );
+    }
+    to_string(&json)
+}
+
+/// A require of `spock check --cover requires`, located for the report.
+pub struct RequireEntry<'a> {
+    pub goal: &'a spock_engine::requires::RequireGoal,
+    /// The require's condition, as written.
+    pub text: Option<String>,
+    pub location: Option<Location>,
+}
+
+/// [`coverage_report`], with each require's goal: the behavior to a state where it alone
+/// refuses an input, and that input as `probe` (RFD0016).
+pub fn requires_report(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    coverage: Option<&spock_engine::Coverage>,
+    requires: &[RequireEntry<'_>],
+    location: Option<Location>,
+) -> String {
+    let base = coverage_report(spec, program, report, coverage, location);
+    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
+    if let (Some(_), Some(cov)) =
+        (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut()))
+    {
+        let entries: Vec<serde_json::Value> = requires
+            .iter()
+            .map(|entry| {
+                let goal = entry.goal;
+                let mut value = serde_json::json!({
+                    "action": program.actions[goal.action.index()].name,
+                    "require": goal.index,
+                    "part": goal.part,
+                    "condition": entry.text,
+                    "at": entry.location,
+                    "form": match goal.form {
+                        spock_engine::requires::Form::UniqueCause => "unique_cause",
+                        spock_engine::requires::Form::ShortCircuit => "short_circuit",
+                    },
+                });
+                if let Some((trace, probe)) = &goal.witness {
+                    let steps: Vec<Step<'_>> =
+                        trace.iter().map(|state| Step { program, state }).collect();
+                    let args: Vec<JsonValue> = each(program, &probe.args).collect();
+                    value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
+                    value["status"] = "reached".into();
+                    value["probe"] = serde_json::json!({
+                        "action": program.actions[goal.action.index()].name,
+                        "args": serde_json::to_value(&args).expect("arguments are JSON"),
+                    });
+                } else if goal.complete {
+                    value["status"] = "unreachable".into();
+                    value["unreachable"] = serde_json::Value::Bool(true);
+                } else {
+                    value["status"] = "budget_exhausted".into();
+                    value["searched_depth"] = goal.depth.into();
+                }
+                value
+            })
+            .collect();
+        cov.insert("guards".into(), serde_json::Value::Array(entries));
+    }
+    to_string(&json)
+}
+
+/// [`coverage_report`], with each require with `||`: its conditions, its rows of condition
+/// values with a behavior to each and the input then taken or refused, and each condition's
+/// pair of rows (RFD0016).
+pub fn conditions_report(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    coverage: Option<&spock_engine::Coverage>,
+    decisions: &[spock_engine::conditions::Decision],
+    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
+    location: Option<Location>,
+) -> String {
+    let base = coverage_report(spec, program, report, coverage, location);
+    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
+    if let (Some(_), Some(cov)) =
+        (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut()))
+    {
+        let entries: Vec<serde_json::Value> = decisions
+            .iter()
+            .map(|d| {
+                let name = &program.actions[d.action.index()].name;
+                let rows: Vec<serde_json::Value> = d
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let mut value = serde_json::json!({
+                            "values": row.values,
+                            "value": row.value,
+                            "outcome": row.outcome,
+                            "kind": match row.kind {
+                                spock_engine::conditions::RowKind::Planned => "planned",
+                                spock_engine::conditions::RowKind::Replacement => "replacement",
+                                spock_engine::conditions::RowKind::Mumcut => "mumcut",
+                            },
+                        });
+                        if let Some((trace, probe)) = &row.witness {
+                            let steps: Vec<Step<'_>> =
+                                trace.iter().map(|state| Step { program, state }).collect();
+                            let args: Vec<JsonValue> = each(program, &probe.args).collect();
+                            value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
+                            value["probe"] = serde_json::json!({
+                                "action": name,
+                                "args": serde_json::to_value(&args).expect("arguments are JSON"),
+                            });
+                            value["status"] = "reached".into();
+                        } else if d.complete {
+                            value["status"] = "unreachable".into();
+                            value["unreachable"] = serde_json::Value::Bool(true);
+                        } else {
+                            // No witness this many steps long or shorter.
+                            value["status"] = "budget_exhausted".into();
+                            value["searched_depth"] = d.depth.into();
+                        }
+                        value
+                    })
+                    .collect();
+                serde_json::json!({
+                    "action": name,
+                    "require": d.index,
+                    "part": d.part,
+                    "condition": text_of(d.span),
+                    "form": match d.form {
+                        spock_engine::conditions::Form::UniqueCause => "unique_cause",
+                        spock_engine::conditions::Form::Masking => "masking",
+                    },
+                    "within": d.within.and_then(text_of),
+                    "conditions": d
+                        .conditions
+                        .iter()
+                        .zip(&d.labels)
+                        .map(|(s, l)| match l {
+                            Some(l) => Some(format!("{l} {}", text_of(*s).unwrap_or_default())),
+                            None => text_of(*s),
+                        })
+                        .collect::<Vec<_>>(),
+                    "unmet": d.unmet,
+                    "complete": d.complete,
+                    "pairs": d.pairs,
+                    "rows": rows,
+                })
+            })
+            .collect();
+        cov.insert("conditions".into(), serde_json::Value::Array(entries));
+    }
+    to_string(&json)
+}
+
 /// One line, or indented for a terminal.
 fn to_string(json: &impl Serialize) -> String {
     use std::io::IsTerminal as _;
@@ -617,6 +813,11 @@ impl Serialize for Fields<'_> {
         }
         map.end()
     }
+}
+
+/// `value` as trace JSON: the encoding `spock check --json` writes and `spock trace` reads.
+pub fn value_json(program: &Program, value: &Value) -> serde_json::Value {
+    serde_json::to_value(JsonValue { program, value }).expect("a value is JSON")
 }
 
 /// A value as serde writes the Rust type it would be: a struct is an object, a tuple, a set or

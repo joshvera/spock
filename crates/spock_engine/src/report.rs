@@ -46,6 +46,25 @@ pub struct Report {
     pub unchecked: Vec<String>,
 }
 
+/// What `spock check --cover actions` found (RFD0008, slice 4): for each action a step of
+/// `next` can be named by, a shortest behavior whose last step it takes, and the actions no
+/// reachable state takes a step of. Behaviors are in TLC's order: the first such step of the
+/// least position, so they are the same on any number of workers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Coverage {
+    pub witnesses: Vec<(ActionId, Vec<State>)>,
+    /// The actions no state found takes a step of: unreachable when `complete`, and not
+    /// reached within the budget (`--max-distinct`) when not.
+    pub unreachable: Vec<ActionId>,
+    /// Whether every reachable state was explored.
+    #[serde(default)]
+    pub complete: bool,
+    /// The levels explored in full: when not `complete`, no witness missing here is
+    /// `depth` steps long or shorter.
+    #[serde(default)]
+    pub depth: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     /// Every state was explored and nothing was violated.

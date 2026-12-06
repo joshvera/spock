@@ -23,10 +23,12 @@
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
 //! it from the user's cache directory.
 
+mod inputs;
 mod prove;
 mod test_cmd;
 mod trace;
 mod types_cmd;
+mod types_rust;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -99,6 +101,20 @@ enum Command {
     Skill,
 }
 
+/// What `spock check --cover` covers.
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum Cover {
+    /// Every action of `next`.
+    Actions,
+    /// Every action of `next`, and each of its guards (`require`s, a conjunction's parts
+    /// apart): a state where that guard alone disables an input (RFD0016).
+    Guards,
+    /// Every action of `next`, and each `require` with `||`: N+1 rows of its conditions'
+    /// values (Robin's Rule), each with a state where the conditions take them, so each
+    /// condition is shown to decide the require alone (RFD0016).
+    Conditions,
+}
+
 #[derive(clap::Args)]
 struct CheckArgs {
     /// The `.spock` file.
@@ -128,6 +144,18 @@ struct CheckArgs {
     /// falling back to the CPU engine otherwise.
     #[arg(long, conflicts_with = "symbolic")]
     gpu: bool,
+    /// After a check that passes, find a shortest behavior ending in a step of each action of
+    /// `next`, and list the actions no reachable state takes: inputs for implementation tests
+    /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Models with a symmetry or
+    /// constraints aren't supported yet.
+    #[arg(long, value_enum, value_name = "WHAT", conflicts_with_all = ["symbolic", "gpu"])]
+    cover: Option<Cover>,
+    /// With `--cover`, write each behavior's inputs to DIR as a case for implementation
+    /// tests, in spock-pin's format (`[{action, args}]`): `ACTION.json` for each action, and
+    /// `ACTION.guardK.json` (`ACTION.guardK.partP.json`) for the Kth require, ending in the
+    /// input it disables. An existing case is never replaced.
+    #[arg(long, value_name = "DIR", requires = "cover")]
+    pin: Option<std::path::PathBuf>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
     #[arg(long)]
     symbolic: bool,
@@ -250,21 +278,352 @@ fn check(args: CheckArgs) -> ExitCode {
         };
         return prove::run_symbolic(spec, &source, &program, options, args.json);
     }
-    let cache = cache.as_deref().and_then(Cache::open);
-    let report = run_check(&program, &options, cache.as_ref(), args.gpu);
+    if let Some(Cover::Conditions) = args.cover {
+        let (report, covered) = spock_engine::conditions::cover_conditions(&program, &options);
+        let color = in_color(&std::io::stdout());
+        let sources =
+            Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+        let (coverage, decisions) = match covered {
+            Some((c, d)) => (Some(c), d),
+            None => (None, vec![]),
+        };
+        let text_of = |span| require_text(&sources, span);
+        if args.json {
+            let location = match &report.outcome {
+                Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+                _ => None,
+            };
+            let text = json::conditions_report(
+                spec,
+                &program,
+                &report,
+                coverage.as_ref(),
+                &decisions,
+                &text_of,
+                location,
+            );
+            println!("{text}");
+        } else {
+            print!("{}", spock_report::check(&sources, &report));
+            if let Some(coverage) = &coverage {
+                print!("{}", coverage_text(&program, coverage));
+            }
+            print!("{}", conditions_text(&program, &decisions, &text_of));
+        }
+        return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
+    }
+    let (report, coverage, requires) = match args.cover {
+        Some(Cover::Actions) | Some(Cover::Conditions) => {
+            let (report, coverage) = spock_engine::cover_actions(&program, &options);
+            (report, coverage, None)
+        }
+        Some(Cover::Guards) => {
+            let (report, covered) = spock_engine::requires::cover_requires(&program, &options);
+            match covered {
+                Some((coverage, requires)) => (report, Some(coverage), Some(requires)),
+                None => (report, None, None),
+            }
+        }
+        None => {
+            let cache = cache.as_deref().and_then(Cache::open);
+            (run_check(&program, &options, cache.as_ref(), args.gpu), None, None)
+        }
+    };
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+    if let (Some(dir), Some(coverage)) = (&args.pin, &coverage) {
+        let entries: Vec<json::RequireEntry<'_>> = requires
+            .iter()
+            .flatten()
+            .map(|goal| json::RequireEntry { goal, text: None, location: None })
+            .collect();
+        let text = json::requires_report(spec, &program, &report, Some(coverage), &entries, None);
+        if let Err(message) = pin_cases(dir, &text) {
+            eprintln!("error: {message}");
+            return ExitCode::from(SPEC_ERROR);
+        }
+    }
     if args.json {
         let location = match &report.outcome {
             Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
             _ => None,
         };
-        println!("{}", json::report(spec, &program, &report, location));
+        let text = match (args.cover, &requires) {
+            (Some(_), Some(requires)) => {
+                let entries: Vec<json::RequireEntry<'_>> = requires
+                    .iter()
+                    .map(|goal| json::RequireEntry {
+                        goal,
+                        text: require_text(&sources, goal.span),
+                        location: span_location(&sources, goal.span),
+                    })
+                    .collect();
+                json::requires_report(
+                    spec,
+                    &program,
+                    &report,
+                    coverage.as_ref(),
+                    &entries,
+                    location,
+                )
+            }
+            (Some(_), None) => {
+                json::coverage_report(spec, &program, &report, coverage.as_ref(), location)
+            }
+            (None, _) => json::report(spec, &program, &report, location),
+        };
+        println!("{text}");
     } else {
         print!("{}", spock_report::check(&sources, &report));
+        if let Some(coverage) = &coverage {
+            print!("{}", coverage_text(&program, coverage));
+        }
+        if let Some(requires) = &requires {
+            print!("{}", requires_text(&sources, &program, requires));
+        }
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// `--cover actions` for a terminal: each action with the length of its shortest behavior,
+/// then the actions no reachable state takes. `--json` has the behaviors.
+fn coverage_text(program: &Program, coverage: &spock_engine::Coverage) -> String {
+    use std::fmt::Write as _;
+    let name = |id: spock_ir::ActionId| program.actions[id.index()].name.as_str();
+    let mut text = String::new();
+    let covered = coverage.witnesses.len();
+    let total = covered + coverage.unreachable.len();
+    let _ = writeln!(text, "coverage: {covered} of {total} actions have a step");
+    for (id, trace) in &coverage.witnesses {
+        let steps = trace.len().saturating_sub(1);
+        let _ =
+            writeln!(text, "  {}: {steps} step{}", name(*id), if steps == 1 { "" } else { "s" });
+    }
+    let missed = if coverage.complete { "unreachable" } else { "not reached within the budget" };
+    for id in &coverage.unreachable {
+        let _ = writeln!(text, "  {}: {missed}", name(*id));
+    }
+    text
+}
+
+/// `--cover guards` for a terminal: each guard, with the length of the behavior to its
+/// goal and the input it refuses there.
+fn requires_text(
+    sources: &Sources,
+    program: &Program,
+    requires: &[spock_engine::requires::RequireGoal],
+) -> String {
+    use std::fmt::Write as _;
+    let reached = requires.iter().filter(|g| g.witness.is_some()).count();
+    let mut text = String::new();
+    let _ = writeln!(text, "coverage: {reached} of {} guards have a goal", requires.len());
+    if requires.first().is_some_and(|g| g.form == spock_engine::requires::Form::ShortCircuit) {
+        let _ = writeln!(
+            text,
+            "  (short-circuit goals: only the earlier requires hold, as a later one is undefined)"
+        );
+    }
+    let part = |p: Option<u32>| p.map(|p| format!(", part {p}")).unwrap_or_default();
+    for goal in requires {
+        let name = &program.actions[goal.action.index()].name;
+        let cond = require_text(sources, goal.span).unwrap_or_default();
+        match &goal.witness {
+            Some((trace, probe)) => {
+                let steps = trace.len().saturating_sub(1);
+                let args: Vec<String> =
+                    probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
+                let _ = writeln!(
+                    text,
+                    "  {name} require {}{} ({cond}): {steps} step{}, then {name}({})",
+                    goal.index,
+                    part(goal.part),
+                    if steps == 1 { "" } else { "s" },
+                    args.join(", ")
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    text,
+                    "  {name} require {}{} ({cond}): {}",
+                    goal.index,
+                    part(goal.part),
+                    if goal.complete {
+                        "unreachable from next's calls"
+                    } else {
+                        "not reached within the budget"
+                    }
+                );
+            }
+        }
+    }
+    text
+}
+
+/// `--cover conditions` for a terminal: each require with `||`, its rows, and each
+/// condition's pair.
+fn conditions_text(
+    program: &Program,
+    decisions: &[spock_engine::conditions::Decision],
+    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
+) -> String {
+    use spock_engine::conditions::{Form, RowKind};
+    use std::fmt::Write as _;
+    let one_line =
+        |s: Option<String>| s.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut text = String::new();
+    let conds: usize = decisions.iter().map(|d| d.conditions.len()).sum();
+    let paired: usize = decisions.iter().map(|d| d.pairs.iter().flatten().count()).sum();
+    let unmet: usize = decisions.iter().map(|d| d.unmet.len()).sum();
+    let _ = writeln!(
+        text,
+        "conditions: {paired} of {conds} conditions in {} decisions have a pair; \
+         {unmet} MUMCUT points unreached",
+        decisions.len()
+    );
+    for d in decisions {
+        let name = &program.actions[d.action.index()].name;
+        let form = match d.form {
+            Form::UniqueCause => "",
+            Form::Masking => " (masking)",
+        };
+        let part = d.part.map(|p| format!(" part {p}")).unwrap_or_default();
+        let within = match d.within {
+            Some(q) => {
+                let q = one_line(text_of(q));
+                let q = if q.len() > 60 {
+                    format!("{}...", &q[..q.floor_char_boundary(57)])
+                } else {
+                    q
+                };
+                format!(", in some binding of `{q}`")
+            }
+            None => String::new(),
+        };
+        let _ = writeln!(
+            text,
+            "  {name} require {}{part}{within} ({}){form}:",
+            d.index,
+            one_line(text_of(d.span))
+        );
+        for (c, span) in d.conditions.iter().enumerate() {
+            let pair = match d.pairs[c] {
+                Some((a, b)) => format!("rows {} and {}", a + 1, b + 1),
+                None => "no reachable pair".to_string(),
+            };
+            let label = d.labels[c].as_deref().map(|l| format!("{l} ")).unwrap_or_default();
+            let _ = writeln!(text, "    c{} {label}{}: {pair}", c + 1, one_line(text_of(*span)));
+        }
+        for (r, row) in d.rows.iter().enumerate() {
+            let values: String = row
+                .values
+                .iter()
+                .map(|v| match v {
+                    Some(true) => 'T',
+                    Some(false) => 'F',
+                    None => '-',
+                })
+                .collect();
+            let reach = match &row.witness {
+                Some((trace, probe)) => {
+                    let args: Vec<String> =
+                        probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
+                    format!(
+                        "{} steps, then {name}({}) {}",
+                        trace.len().saturating_sub(1),
+                        args.join(", "),
+                        if row.outcome { "taken" } else { "refused" }
+                    )
+                }
+                None => "unreachable".to_string(),
+            };
+            let kind = match row.kind {
+                RowKind::Planned => "",
+                RowKind::Replacement => " (replacement)",
+                RowKind::Mumcut => " (MUMCUT)",
+            };
+            let _ = writeln!(
+                text,
+                "    row {} {values} -> {}{kind}: {reach}",
+                r + 1,
+                if row.value { 'T' } else { 'F' },
+            );
+        }
+        for point in &d.unmet {
+            let _ = writeln!(text, "    unreached: {point}");
+        }
+    }
+    text
+}
+
+/// Writes the cases of a `--cover` report to `dir`: the inputs of each behavior, never the
+/// states it predicts. A case already there is kept: identical, it's skipped; different, it's
+/// an error, as spock-pin never replaces a regression case.
+fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let report: serde_json::Value =
+        serde_json::from_str(report).map_err(|e| format!("reading the coverage report: {e}"))?;
+    let coverage = &report["coverage"];
+    let inputs = |trace: &serde_json::Value| -> Vec<serde_json::Value> {
+        trace
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|step| step["action"].is_string())
+            .map(|step| serde_json::json!({ "action": step["action"], "args": step["args"] }))
+            .collect()
+    };
+    let short = |action: &serde_json::Value| {
+        let name = action.as_str().unwrap_or("action");
+        name.rsplit("::").next().unwrap_or(name).to_string()
+    };
+    let mut cases: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+    for entry in coverage["actions"].as_array().into_iter().flatten() {
+        cases.push((format!("{}.json", short(&entry["action"])), inputs(&entry["trace"])));
+    }
+    for entry in coverage["guards"].as_array().into_iter().flatten() {
+        if entry["probe"].is_null() {
+            continue;
+        }
+        let mut steps = inputs(&entry["trace"]);
+        steps.push(entry["probe"].clone());
+        let part = entry["part"].as_u64().map(|p| format!(".part{p}")).unwrap_or_default();
+        let name = format!("{}.guard{}{part}.json", short(&entry["action"]), entry["require"]);
+        cases.push((name, steps));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let mut kept = Vec::new();
+    for (name, steps) in cases {
+        let path = dir.join(&name);
+        let text = serde_json::to_string_pretty(&steps).expect("inputs are JSON") + "\n";
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => file
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("writing {}: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let old = std::fs::read_to_string(&path).unwrap_or_default();
+                if old != text {
+                    kept.push(path.display().to_string());
+                }
+            }
+            Err(e) => return Err(format!("writing {}: {e}", path.display())),
+        }
+    }
+    if !kept.is_empty() {
+        return Err(format!(
+            "kept {} existing case{} that the model now pins differently: {}",
+            kept.len(),
+            if kept.len() == 1 { "" } else { "s" },
+            kept.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// The source text of `span`.
+fn require_text(sources: &Sources, span: spock_ir::Span) -> Option<String> {
+    let (_, source) = sources.source(span)?;
+    source.get(span.lo as usize..span.hi as usize).map(str::to_string)
 }
 
 fn gpu_label() -> &'static str {
