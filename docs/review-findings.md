@@ -15,8 +15,8 @@ phases 0 to 2).
 | 5 | The same trace gets opposite verdicts in breadth-first and depth-first | W1 | fixed: depth first searches every state when the model checks anything | `crates/spock_engine/tests/trace_final_closure.rs::every_way_of_checking_gives_the_reference_semantics_answer` |
 | 6 | `Session::enabled` is wrong for chained lines | W1 | fixed: `Check::takes` tries the line's action from each state | `crates/spock/tests/trace_strict.rs` |
 | 7 | Value pin names collide | P0 | removed with `--cover values` | |
-| 8 | Inserting a require renumbers every later guard pin | P2 | open | |
-| 9 | A cut search gives a stronger guard witness than the full search (family-wide fallback) | P2 | open | |
+| 8 | Inserting a require renumbers every later guard pin | P2 | fixed: goal ids digest the goal's own text (Phase 2b, PR 35); `graph_fuzz.py`'s `insert-require` rewrite checks it on every seed | `crates/spock/tests/check.rs::inserting_a_require_keeps_every_other_goal_id` |
+| 9 | A cut search gives a stronger guard witness than the full search (family-wide fallback) | P2 | fixed: one search, no fallback; a cut search reports only unique-cause witnesses (Phase 2a, PR 29); `graph_fuzz.py`'s budget check compares every cut witness with the full one | `crates/spock/tests/check.rs::a_budget_that_hides_a_short_circuit_fallback_writes_no_conflicting_case` |
 | 10 | Codegen emits Rust that doesn't compile on name collisions, exit 0 | W3 | fixed | `crates/spock/tests/types_cmd.rs::rust_refuses_names_that_collide`, `::rust_driver_names_avoid_its_own_code` |
 | 11 | A driver refusal and a harness error are the same value | W3 | fixed (`Applied` + `DriverError`) | `crates/spock/tests/types_cmd.rs::generates_a_rust_driver_with_a_method_per_step_action`; testbed `crates/harness/tests/contract.rs::a_driver_error_aborts_the_run` |
 | 12 | The testbed harness reads only `coverage.unreachable`, so budget-missed goals pass | P0 | fixed (testbed) | testbed `harness::goal_status_tests` |
@@ -33,7 +33,7 @@ phases 0 to 2).
 | 23 | `verdict_diff` baseline "main" already holds the perf changes | W5 | open | |
 | 24 | No CI job runs `cargo test` | W5 | open | |
 | 25 | `.expected` tables pin counts, not mutant names, across repos at an unpinned ref | W5 | open | |
-| 26 | `SeenSet` has accessors that panic depending on the model's types | W6 | open | |
+| 26 | `SeenSet` has accessors that panic depending on the model's types | W6 | fixed: same as 39 (typed seen sets, PR 33) | PR 33 tests; `graph_fuzz.py` parity (`SPOCK_PACK=0`) |
 | 27 | RFD0004's packing cost hides the worst case (PaxosCommit +10-15%) | W6 | open | |
 | 28 | `--cover writes` takes 84 s vs 1.2 s plain on Multi-Paxos `small` | W6 | open | |
 | 29 | Mutant edits stay in the tree when a run is killed | W4 | open | |
@@ -54,3 +54,7 @@ phases 0 to 2).
 | 44 | Guard probes name the outer action, but a trace step is named by the innermost action it tail-calls, so `spock trace` refuses the probe line | W1 | fixed: trace and `cases check` take any name of the tail-call chain (PRs 36, 39) | `crates/spock/tests/check.rs::cases_check_takes_an_input_named_by_the_action_that_tail_calls` |
 | 45 | `--cover writes` drops wrong versions past `MAX_PER_ACTION = 200`, and `--cover conditions` searches only N+1 rows past 6 conditions, both silently | P2 | fixed: `coverage.truncated` and a text note say what each cap left out | `crates/spock/tests/check.rs::a_decision_over_the_row_cap_says_so` |
 | 46 | `spock cases check` read case files untyped: version 99, missing or empty inputs, unknown keys, another model or spec, and a manifest of version 99 all passed (exit 0); errors printed Rust `Debug` | P2 (Specular) | fixed: typed case and manifest with unknown keys refused, version 1 required, model and spec must match the manifest, readable errors, exit 150 | `crates/spock/tests/check.rs::cases_check_refuses_a_case_file_it_cannot_trust` |
+| 47 | `--cover guards` gives no goal to the requires of an action `next` reaches only through a tail call, and says nothing: every PlusCal port whose `next` binds a `process` action had 0 guards (Dijkstra mutex: 0 of 13; 70 such actions in 32 corpus specs) | testgen fuzz | fixed: goals for every action `next` reaches through calls on `self` (the calls that name a step), met through any caller; a call on a state the caller made stays the caller's step | `crates/spock/tests/check.rs::cover_guards_gives_goals_to_the_requires_of_actions_reached_by_tail_calls`; `redteam/testgen/graph_fuzz.py` (trunk fails 60 of 200 seeds) |
+| 48 | `--cover conditions` and `--cover writes` have the same gap as 47: no rows or wrong writes for a tail-called action | testgen fuzz | open: fix if the families survive the 3b cut | |
+| 49 | RFD0016 said the domains `next` calls an action on get goals as requires do; no code built them | testgen fuzz | fixed (docs): RFD0016 says they get none | |
+| 50 | Under state constraints a goal is looked for only at expanded states, while an invariant is also checked at a state the constraints exclude, so a goal met only there is `unreachable_within_constraints` while `!goal` as an invariant fails | testgen fuzz | documented in RFD0016 (kept: constraints only prune goals) | `graph_fuzz.py` trap check |
