@@ -110,3 +110,19 @@ fn inputs_the_model_does_not_take_are_counted() {
         .unwrap();
     assert_eq!(rest.status.code(), Some(150));
 }
+
+#[test]
+fn the_default_goal_is_rest() {
+    let (walk, _) = long_walk();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inputs.json");
+    std::fs::write(&path, Value::Array(walk.clone()).to_string()).unwrap();
+    let default = spock(&[
+        "reach",
+        "specs/two_phase.spock",
+        "--json",
+        "--inputs",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(default, reach(&walk, "rest"));
+}
