@@ -209,7 +209,7 @@ fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
 }
 
 /// The actions `step` binds.
-fn binds(step: &Step, out: &mut Vec<ActionId>) {
+pub(crate) fn binds(step: &Step, out: &mut Vec<ActionId>) {
     each_child(step, &mut |s| binds(s, out));
     if let Step::Bind { action, .. } = step {
         out.push(*action);
@@ -240,7 +240,7 @@ fn conjuncts(e: &Expr) -> Vec<Expr> {
 }
 
 /// How many conjuncts each require of `step` has, in `requires`' order.
-fn conjunctions(step: &Step, out: &mut Vec<u32>) {
+pub(crate) fn conjunctions(step: &Step, out: &mut Vec<u32>) {
     if let Step::If { cond, otherwise, .. } = step
         && matches!(**otherwise, Step::Stop)
     {
@@ -251,7 +251,7 @@ fn conjunctions(step: &Step, out: &mut Vec<u32>) {
 
 /// `step` with each require of a conjunction written as one require per conjunct, nested in
 /// order, which takes the same steps: `require a && b;` is `require a; require b;`.
-fn split(step: &Step) -> Step {
+pub(crate) fn split(step: &Step) -> Step {
     let mut out = step.clone();
     each_child_mut(&mut out, &mut |s| *s = split(s));
     if let Step::If { cond, then, otherwise } = &out
@@ -339,7 +339,7 @@ fn bind_goals(step: &mut Step, goals: &[Goal]) {
     }
 }
 
-fn each_child(step: &Step, f: &mut impl FnMut(&Step)) {
+pub(crate) fn each_child(step: &Step, f: &mut impl FnMut(&Step)) {
     match step {
         Step::Yield(_) | Step::Stop | Step::Random { .. } => {}
         Step::Let { then, .. } | Step::OneOf { then, .. } | Step::Bind { then, .. } => f(then),
@@ -352,7 +352,7 @@ fn each_child(step: &Step, f: &mut impl FnMut(&Step)) {
     }
 }
 
-fn each_child_mut(step: &mut Step, f: &mut impl FnMut(&mut Step)) {
+pub(crate) fn each_child_mut(step: &mut Step, f: &mut impl FnMut(&mut Step)) {
     match step {
         Step::Yield(_) | Step::Stop | Step::Random { .. } => {}
         Step::Let { then, .. } | Step::OneOf { then, .. } | Step::Bind { then, .. } => f(then),
