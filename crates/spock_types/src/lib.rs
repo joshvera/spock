@@ -12,6 +12,7 @@ mod files;
 mod logs;
 mod lower;
 mod order;
+pub mod symmetry;
 mod trace;
 
 use std::fmt;
@@ -76,6 +77,9 @@ impl fmt::Display for Expect {
 pub struct Loaded {
     pub program: spock_ir::Program,
     pub expect: Expect,
+    /// What the model may get wrong without failing to load: a `symmetry` the code may
+    /// break ([`symmetry`]).
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// The names of the file's models, in order.
@@ -129,6 +133,22 @@ pub fn load_with_expect(
 ) -> Result<Loaded, Vec<Diagnostic>> {
     let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
     lower_with_expect(&file, path, model)
+}
+
+/// As [`load_all`], with the model's warnings; with `allow_abstract`, as [`load_abstract`].
+pub fn load_warned(
+    path: &str,
+    source: &str,
+    model: Option<&str>,
+    allow_abstract: bool,
+) -> Result<(spock_ir::Program, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
+    let loaded = if allow_abstract {
+        lower_with_expect_abstract(&file, path, model)?
+    } else {
+        lower_with_expect(&file, path, model)?
+    };
+    Ok((loaded.program, loaded.warnings))
 }
 
 /// As [`load_all`], but leaves unbound abstract `type T;` and `const C: Ty;` declarations
