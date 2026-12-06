@@ -162,6 +162,62 @@ struct InitUnits {
     cut: AtomicU64,
 }
 
+/// The steps the search found, as a graph built a level at a time ([`live::GraphBuilder`]):
+/// each level's steps are numbered and added once the level's new states have numbers, so
+/// only one level's steps are ever kept as pairs of ids.
+#[derive(Default)]
+struct Steps {
+    /// Each state's number, its place in the frontiers, by the worker that stored it and its
+    /// place in that worker's arena, which are dense: a table, not a map.
+    number: Vec<Vec<u32>>,
+    numbered: usize,
+    graph: live::GraphBuilder,
+    /// Whether a step was outside the numbered states, or the states outgrew `u32`.
+    error: bool,
+}
+
+impl Steps {
+    /// Numbers the states of `frontier`, the next frontier.
+    fn number(&mut self, frontier: &[StateId]) {
+        for id in frontier {
+            if self.numbered >= u32::MAX as usize {
+                self.error = true;
+                return;
+            }
+            if self.number.len() <= id.worker() {
+                self.number.resize_with(id.worker() + 1, Vec::new);
+            }
+            let at = &mut self.number[id.worker()];
+            if at.len() <= id.index() {
+                at.resize(id.index() + 1, u32::MAX);
+            }
+            at[id.index()] = self.numbered as u32;
+            self.numbered += 1;
+        }
+    }
+
+    fn of(&self, id: StateId) -> Option<u32> {
+        self.number.get(id.worker())?.get(id.index()).copied().filter(|&n| n != u32::MAX)
+    }
+
+    /// Adds the steps from `frontier`, the next states to add, once every state they reach
+    /// has a number.
+    fn add(&mut self, frontier: &[StateId], steps: impl Iterator<Item = (StateId, StateId)>) {
+        let steps: Option<Vec<(u32, u32)>> =
+            steps.map(|(s, t)| Some((self.of(s)?, self.of(t)?))).collect();
+        match steps {
+            Some(steps)
+                if frontier.first().and_then(|id| self.of(*id))
+                    == Some(self.graph.states() as u32)
+                    || frontier.is_empty() =>
+            {
+                self.graph.add(frontier.len(), &steps)
+            }
+            _ => self.error = true,
+        }
+    }
+}
+
 /// Lets a worker grow the tables while every other one waits.
 struct Grow {
     requested: AtomicBool,
@@ -553,7 +609,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             walk: Vm::new(&compiled.code, vars),
             crew: crew(s, &shared),
             frontiers: Vec::new(),
-            steps: Vec::new(),
+            graph: Steps::default(),
             distinct: 0,
             generated: 0,
             started,
@@ -731,7 +787,7 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
             walk: Vm::new(&compiled.code, vars),
             crew: crew(s, &shared),
             frontiers: Vec::new(),
-            steps: Vec::new(),
+            graph: Steps::default(),
             distinct: 0,
             generated: 0,
             started,
@@ -801,8 +857,9 @@ struct Search<'a, 'm> {
     crew: Option<Worker<'a, 'm>>,
     /// Every level's states, in TLC's order.
     frontiers: Vec<Arc<[StateId]>>,
-    /// The in-model steps, when recorded for the temporal checks.
-    steps: Vec<(StateId, StateId)>,
+    /// The in-model steps, when recorded for the temporal checks: the graph of the levels
+    /// expanded so far, by the states' numbers.
+    graph: Steps,
     distinct: usize,
     generated: u64,
     started: Instant,
@@ -836,6 +893,9 @@ impl Search<'_, '_> {
         self.generated = units.iter().map(|(_, n)| n).sum();
         self.distinct = new.len();
         self.frontiers.push(new.into_iter().map(|(_, id)| id).collect());
+        if shared.record {
+            self.graph.number(self.frontiers.last().expect("a frontier"));
+        }
         if let Some(max) = self.options.max_distinct
             && self.distinct as u64 > max
         {
@@ -963,9 +1023,6 @@ impl Search<'_, '_> {
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
                 return (outcome, depth + u32::from(deeper));
             }
-            for f in &found {
-                self.steps.extend_from_slice(&f.steps);
-            }
             let mut new: Vec<(u64, StateId)> = found
                 .iter()
                 .flat_map(|f| f.new.iter().map(|id| (shared.seen.mark(*id), *id)))
@@ -981,6 +1038,10 @@ impl Search<'_, '_> {
                 depth += 1;
             }
             self.frontiers.push(new.into_iter().map(|(_, id)| id).collect());
+            if shared.record {
+                self.graph.number(self.frontiers.last().expect("a frontier"));
+                self.graph.add(&frontier, found.iter().flat_map(|f| f.steps.iter().copied()));
+            }
             if let Some(max) = self.options.max_distinct
                 && self.distinct as u64 > max
             {
@@ -1085,37 +1146,14 @@ impl Search<'_, '_> {
     }
 
     fn graph(&mut self, ids: &[StateId]) -> Result<live::Graph, Error> {
-        if ids.len() >= u32::MAX as usize || self.steps.len() >= u32::MAX as usize {
-            return Err(Error::new("too many states or steps for the temporal graph"));
+        let steps = std::mem::take(&mut self.graph);
+        if steps.error || steps.graph.states() != ids.len() {
+            return Err(Error::new("a temporal graph step is outside the reachable states"));
         }
-        let graph = {
-            // Each state's number, by the worker that stored it and its place in that worker's
-            // arena, which are dense: a table, not a map.
-            let mut number: Vec<Vec<u32>> = Vec::new();
-            for (n, id) in ids.iter().enumerate() {
-                if number.len() <= id.worker() {
-                    number.resize_with(id.worker() + 1, Vec::new);
-                }
-                let at = &mut number[id.worker()];
-                if at.len() <= id.index() {
-                    at.resize(id.index() + 1, u32::MAX);
-                }
-                at[id.index()] = n as u32;
-            }
-            let of = |id: StateId| {
-                number.get(id.worker())?.get(id.index()).copied().filter(|&n| n != u32::MAX)
-            };
-            let steps = std::mem::take(&mut self.steps);
-            let steps = steps
-                .into_iter()
-                .map(|(s, t)| Some((of(s)?, of(t)?)))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    Error::new("a temporal graph step is outside the reachable states")
-                })?;
-            live::Graph::new(ids.len(), &steps)
-        };
-        Ok(graph)
+        steps
+            .graph
+            .finish()
+            .ok_or_else(|| Error::new("too many states or steps for the temporal graph"))
     }
 
     /// Plans LTL here, has the workers evaluate its predicates, then searches the product.
@@ -1846,7 +1884,8 @@ impl<'s> Look<'_, '_, '_, 's> {
             match inserted {
                 Inserted::New(id) => {
                     found.new.push(id);
-                    if shared.record {
+                    // A stutter isn't a step of the graph.
+                    if shared.record && level.frontier[p] != id {
                         found.steps.push((level.frontier[p], id));
                     }
                     let checked = violated(checks, heap, compiled, succ, Some(cur), changed());
@@ -1868,7 +1907,8 @@ impl<'s> Look<'_, '_, '_, 's> {
                     {
                         found.kept.push((id, pos, succ.to_vec()));
                     }
-                    if shared.record {
+                    // A stutter isn't a step of the graph.
+                    if shared.record && level.frontier[p] != id {
                         found.steps.push((level.frontier[p], id));
                     }
                 }
