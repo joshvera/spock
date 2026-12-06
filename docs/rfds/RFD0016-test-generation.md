@@ -173,8 +173,10 @@ For a branch with requires `c1 .. cn`, and each `ci`:
   with a true row of `l` (`||` the same with false rows). Conditions share state (`x == 0`
   and `x == 1` can't both hold), so a planned row can be unreachable; for up to 6
   conditions every row is searched for at once, and a condition whose planned pair is
-  unreachable takes another reachable pair. One with no reachable pair is reported: no
-  test the model allows shows it matters alone. Where evaluating a condition the short
+  unreachable takes another reachable pair. One with no reachable pair after a complete
+  search is reported: no test the model allows shows it matters alone. When `--max-distinct`
+  stops the search first, a row without a witness is `budget_exhausted` with the depth
+  searched, no replacement pair is taken, and nothing is said about the condition. Where evaluating a condition the short
   circuit skips is undefined, the rows fall back to masking form, leaving it out.
   MC/DC shows each condition matters but never varies a masked one, so a condition added to
   or dropped from a term can pass it: `a || (b && c)` implemented as `(a && c) || (b && c)`
@@ -359,7 +361,9 @@ seeded faults (Rollout).
    - (b) generated searches stay a recipe that writes `seek_*` models for spock-pin.
 
    Recommendation (a): one search over the model as written, no generated source. The
-   fork reports reached and unreachable today; budget exhausted would come with #42.
+   fork reports all three for actions, guards and condition rows: `unreachable` only after
+   a complete search, and `budget_exhausted` with `searched_depth`, the depth below which no
+   witness exists, when `--max-distinct` stopped it first.
 2. **The name of a guard.** RFD0009 has `require` on an action (false: no step) and
    `requires` on a `fn` (false: a bug). `--cover requires` reads as covering contracts.
    - (a) keep `require`, and name the criterion `--cover guards`;

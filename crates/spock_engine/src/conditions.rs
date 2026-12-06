@@ -17,8 +17,9 @@
 //! true), so a row may have no reachable state. The search looks for every row of up to
 //! `MAX_ALL_ROWS` conditions at once, and where one of the N+1 rows is unreachable, it takes
 //! another reachable pair for each condition it left without one. A condition with no
-//! reachable pair is reported as such: no test the model allows can show it matters on its
-//! own.
+//! reachable pair after a complete search is reported as such: no test the model allows can
+//! show it matters on its own. When the budget (`--max-distinct`) stops the search first, a
+//! row without a witness is only not reached within it, and no row takes its place.
 //!
 //! Like `--cover requires`, it is a transform of the program: `a%k:r` is `a` with require `k`
 //! replaced by the row's literals, and the goal action `a?k:r` yields `self`, a stutter, when
