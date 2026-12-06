@@ -12,13 +12,11 @@
 #   during the search"), and 804f40d itself.
 #
 # Move a reference forward when a slowdown is accepted, in the commit that accepts it.
-# Scheduled runs fire only from the default branch; on a pull request the job runs when the
-# harness or this file changes.
+# Schedules fire only from the default branch, so main's scheduled.yml dispatches this
+# weekly on test-generation; on a pull request it runs when the harness or this file changes.
 name: Perf
 
 on:
-  schedule:
-    - cron: "41 6 * * 0"
   workflow_dispatch:
   pull_request:
     branches: [test-generation]
@@ -29,6 +27,10 @@ on:
 concurrency:
   group: perf-${{ github.ref }}
   cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash   # -o pipefail: a failing check piped into tee fails the step
 
 env:
   CARGO_TERM_COLOR: never
