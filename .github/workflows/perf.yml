@@ -32,9 +32,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  # Upstream main before the perf changes (packed seen sets, set folds); the verdicts'
-  # baseline too.
-  PERF_REFERENCE: b8f68b359413164983c49b827f05b132a0475509
+  # A trunk commit with packed seen sets and set folds, so the gate measures regressions
+  # from here on, not packing's accepted cost (bench/perf/results/2026-12-06.md).
+  PERF_REFERENCE: 57f8864a97ce1e9918b8f8bc5d35ececd4b6bf48
   COVER_REFERENCE: 7572a2d9ef1ce582ea612ed56ab44caab9806f19
   COVER_AFTER: 804f40d693b44eaf5f0406ee91fa2504a0c3b997
   TESTBED_SHA: 0e502bf7cf64b90f6812fb2d34ac2ec003a5cdd7
