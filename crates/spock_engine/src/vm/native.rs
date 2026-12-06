@@ -331,8 +331,8 @@ fn perf_map(code: &Code, ctx: &Context, start: *const u8) {
     let _ = std::fs::write(format!("/tmp/perf-{}.code", std::process::id()), dump);
 }
 
-/// The places a run may start or a return may go: entries, and the instruction after each
-/// `Call` and `CallFn`. Each gets a number, in order.
+/// The places a run may start or a return may go: entries, the instruction after each `Call`
+/// and `CallFn`, and each `Try`'s handler. Each gets a number, in order.
 fn dispatched(code: &Code, entries: &[usize]) -> Vec<u32> {
     let mut ids = vec![u32::MAX; code.insts.len() + 1];
     let mut n = 0;
@@ -348,6 +348,10 @@ fn dispatched(code: &Code, entries: &[usize]) -> Vec<u32> {
     for (pc, inst) in code.insts.iter().enumerate() {
         if matches!(inst, Inst::Call { .. } | Inst::CallFn { .. }) {
             add(pc + 1, &mut ids);
+        }
+        // A `Try`'s handler, where an undefined error in its region goes on.
+        if let Inst::Try { handler } = inst {
+            add(handler.0 as usize, &mut ids);
         }
     }
     ids
@@ -569,9 +573,31 @@ fn translate(
 }
 
 impl Gen<'_, '_> {
+    /// Returns `r`; but a failure, in code that has `Try` regions, goes on at the handler of
+    /// the region it is in if [`Vm::catch`] says so.
     fn exit_block(&mut self) {
         self.b.switch_to_block(self.exit);
         let r = self.b.block_params(self.exit)[0];
+        if !self.code.insts.iter().any(|i| matches!(i, Inst::Try { .. })) {
+            self.b.ins().return_(&[r]);
+            return;
+        }
+        let (catch, leave) = (self.b.create_block(), self.b.create_block());
+        self.b.append_block_param(leave, I64);
+        let failed = self.b.ins().icmp_imm_s(IntCC::Equal, r, FAILED);
+        self.b.ins().brif(failed, catch, &[], leave, &[BlockArg::Value(r)]);
+        self.b.switch_to_block(catch);
+        let id = self.call(H::Catch, &[]);
+        let caught = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, id, 0);
+        self.b.ins().brif(
+            caught,
+            self.dispatch,
+            &[BlockArg::Value(id)],
+            leave,
+            &[BlockArg::Value(id)],
+        );
+        self.b.switch_to_block(leave);
+        let r = self.b.block_params(leave)[0];
         self.b.ins().return_(&[r]);
     }
 
@@ -1081,6 +1107,13 @@ impl Gen<'_, '_> {
             Inst::StackReset { src } => {
                 self.call(H::StackReset, &[r(src)]);
             }
+            Inst::Try { handler } => {
+                let id = self.code_id(handler.0 as usize);
+                self.call(H::Try, &[id]);
+            }
+            Inst::EndTry => {
+                self.call(H::EndTry, &[]);
+            }
         }
         true
     }
@@ -1464,6 +1497,9 @@ enum H {
     BitVec,
     Note,
     Unnote,
+    Try,
+    EndTry,
+    Catch,
 }
 
 type Helper = (&'static str, *const u8, usize);
@@ -1496,6 +1532,9 @@ const HELPERS: &[Helper] = &[
     ("spock_bitvec", h_bitvec as *const u8, 1),
     ("spock_note", h_note as *const u8, 1),
     ("spock_unnote", h_unnote as *const u8, 0),
+    ("spock_try", h_try as *const u8, 1),
+    ("spock_end_try", h_end_try as *const u8, 0),
+    ("spock_catch", h_catch as *const u8, 0),
 ];
 
 /// A run's state, as a helper sees it.
@@ -1843,6 +1882,36 @@ extern "C" fn h_stack_reset(ctx: *mut Ctx, src: i64) -> i64 {
     })
 }
 
+/// Begins a `Try` region whose handler is the dispatch number `handler`.
+extern "C" fn h_try(ctx: *mut Ctx, handler: i64) -> i64 {
+    helper(ctx, |r| {
+        r.vm.try_start(handler as usize);
+        0
+    })
+}
+
+extern "C" fn h_end_try(ctx: *mut Ctx) -> i64 {
+    helper(ctx, |r| {
+        r.vm.try_end();
+        0
+    })
+}
+
+/// The dispatch number of the handler the run's error goes on at, as [`Vm::catch`] says, or
+/// `FAILED`, with the error kept, when it ends the run.
+extern "C" fn h_catch(ctx: *mut Ctx) -> i64 {
+    helper(ctx, |r| {
+        let error = r.ctx.error.as_ref().expect("a failed run's error");
+        match r.vm.catch(error) {
+            Some(handler) => {
+                r.ctx.error = None;
+                handler as i64
+            }
+            None => FAILED,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1856,6 +1925,9 @@ mod tests {
         assert_eq!(HELPERS[H::BitVec as usize], ("spock_bitvec", h_bitvec as *const u8, 1));
         assert_eq!(HELPERS[H::Note as usize], ("spock_note", h_note as *const u8, 1));
         assert_eq!(HELPERS[H::Unnote as usize], ("spock_unnote", h_unnote as *const u8, 0));
-        assert_eq!(HELPERS.len(), H::Unnote as usize + 1);
+        assert_eq!(HELPERS[H::Try as usize], ("spock_try", h_try as *const u8, 1));
+        assert_eq!(HELPERS[H::EndTry as usize], ("spock_end_try", h_end_try as *const u8, 0));
+        assert_eq!(HELPERS[H::Catch as usize], ("spock_catch", h_catch as *const u8, 0));
+        assert_eq!(HELPERS.len(), H::Catch as usize + 1);
     }
 }

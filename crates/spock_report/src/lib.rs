@@ -179,7 +179,7 @@ pub fn check(sources: &Sources, report: &Report) -> String {
             sources.error("deadlock".to_owned(), None)
                 + &behavior("a shortest behavior to a state with no successor", trace)
         }
-        Outcome::Error { message, span, trace } => {
+        Outcome::Error { message, span, trace, .. } => {
             let mut out = sources.error(message.clone(), *span);
             if !trace.is_empty() {
                 out += &behavior("while exploring the last state of", trace);

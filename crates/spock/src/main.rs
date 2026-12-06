@@ -128,12 +128,6 @@ enum Cover {
     /// off by one, max for min, a condition or update left out): a state where the action
     /// takes an input and the wrong version would write something else (RFD0016).
     Writes,
-    /// Every action of `next`, and each value of each `let` it binds (a `Bool`, an atom or
-    /// payload-free variant type, a range, an `Int` bounded by ranges and constants): a state
-    /// where the action is enabled with the `let` at that value (RFD0016).
-    Values,
-    /// All of the above, in one search.
-    All,
 }
 
 #[derive(clap::Args)]
@@ -169,8 +163,8 @@ struct CheckArgs {
     /// `next`, and list the actions no reachable state takes: inputs for implementation tests
     /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Under a symmetry each
     /// witness is a real behavior; under constraints, what isn't reached is unreachable within
-    /// them, not unreachable. A comma-separated list (`--cover guards,writes,values`) finds
-    /// every family's goals in one search; `all` is every family.
+    /// them, not unreachable. A comma-separated list (`--cover guards,writes`) finds
+    /// every family's goals in one search.
     #[arg(
         long,
         value_enum,
@@ -351,8 +345,6 @@ fn check_cover(
             Cover::Guards => vec![Family::Guards],
             Cover::Conditions => vec![Family::Conditions],
             Cover::Writes => vec![Family::Writes],
-            Cover::Values => vec![Family::Values],
-            Cover::All => vec![Family::Guards, Family::Conditions, Family::Writes, Family::Values],
         })
         .collect();
     families.sort();
@@ -406,17 +398,6 @@ fn check_cover(
             let text = json::writes_report(spec, program, &report, actions, &entries, None);
             cov.insert("writes".into(), family(text, "writes"));
         }
-        if let Some(values) = &c.values {
-            let entries: Vec<json::ValueEntry<'_>> = values
-                .iter()
-                .map(|goal| json::ValueEntry {
-                    goal,
-                    text: require_text(&sources, goal.span),
-                    location: span_location(&sources, goal.span),
-                })
-                .collect();
-            cov.insert("values".into(), json::values_entries(program, &entries));
-        }
         cov.insert("searches".into(), c.searches.into());
     }
     let mut pins = None;
@@ -455,9 +436,6 @@ fn check_cover(
             if let Some(writes) = &c.writes {
                 print!("{}", writes_text(&sources, program, writes));
             }
-            if let Some(values) = &c.values {
-                print!("{}", values_text(&sources, program, values));
-            }
         }
     }
     if let Some(pins) = pins.as_ref().filter(|p| !p.conflicts.is_empty()) {
@@ -475,7 +453,7 @@ fn check_cover(
 /// How many goals of every family in a coverage report have `status`, with the actions
 /// the budget left unreached.
 fn count_status(coverage: &serde_json::Value, status: &str) -> usize {
-    let goals = ["guards", "writes", "values"]
+    let goals = ["guards", "writes"]
         .iter()
         .flat_map(|k| coverage[*k].as_array().into_iter().flatten())
         .chain(
@@ -493,50 +471,6 @@ fn count_status(coverage: &serde_json::Value, status: &str) -> usize {
         0
     };
     goals + actions
-}
-
-/// `--cover values` for a terminal: each `let`, and each of its values with the length of
-/// the behavior to a state where the action computes it.
-fn values_text(
-    sources: &Sources,
-    program: &Program,
-    values: &[spock_engine::values::ValueGoal],
-) -> String {
-    use std::fmt::Write as _;
-    let reached = values.iter().filter(|g| g.witness.is_some()).count();
-    let mut text = String::new();
-    let _ = writeln!(text, "values: {reached} of {} values of lets have a state", values.len());
-    let mut last: Option<(spock_ir::ActionId, u32)> = None;
-    for goal in values {
-        let name = &program.actions[goal.action.index()].name;
-        if last != Some((goal.action, goal.index)) {
-            let expr = require_text(sources, goal.span).unwrap_or_default();
-            let expr: String = expr.split_whitespace().collect::<Vec<_>>().join(" ");
-            let _ = writeln!(text, "  {name} let {} = {expr}:", goal.name);
-            last = Some((goal.action, goal.index));
-        }
-        let shown = goal.value.show(program);
-        match &goal.witness {
-            Some((trace, input)) => {
-                let steps = trace.len().saturating_sub(1);
-                let args: Vec<String> =
-                    input.args.iter().map(|v| spock_report::show::value(program, v)).collect();
-                let _ = writeln!(
-                    text,
-                    "    {shown}: {steps} step{}, then {name}({})",
-                    if steps == 1 { "" } else { "s" },
-                    args.join(", ")
-                );
-            }
-            None => {
-                let missed =
-                    spock_engine::Status::of(false, goal.complete, goal.constrained, goal.depth)
-                        .missed("unreachable");
-                let _ = writeln!(text, "    {shown}: {missed}");
-            }
-        }
-    }
-    text
 }
 
 /// `--cover writes` for a terminal: each mutant, with the length of the behavior to a state
@@ -867,26 +801,6 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<Pinned, String> {
         let mut steps = inputs(&entry["trace"]);
         steps.push(entry["input"].clone());
         let name = format!("{}.write{}.json", short(&entry["action"]), entry["mutant"]);
-        cases.push((name, steps));
-    }
-    for entry in coverage["values"].as_array().into_iter().flatten() {
-        if entry["input"].is_null() {
-            continue;
-        }
-        let mut steps = inputs(&entry["trace"]);
-        steps.push(entry["input"].clone());
-        // A value as a file name: `true`, `Idle`, `-1`; anything else to `_`.
-        let value: String = entry["value"]
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-            .collect();
-        let name = format!(
-            "{}.value.{}.{value}.json",
-            short(&entry["action"]),
-            entry["let"].as_str().unwrap_or("let")
-        );
         cases.push((name, steps));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
