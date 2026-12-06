@@ -169,7 +169,6 @@ fn undeclared(
         breaks: vec![
             "`spock walk` and `spock reach` refuse a model with a symmetry".into(),
             "liveness isn't checked under a symmetry".into(),
-            "`--cover values` may misreport values of a `let` of this type under a symmetry".into(),
         ],
         measured,
     }
