@@ -18,7 +18,7 @@ fn dir() -> PathBuf {
 const CASES: &[(&str, &[&str], i32)] = &[
     ("matches", &["matches.jsonl", "--model", "checked"], 0),
     ("gate_failed", &["gate.jsonl", "--model", "checked", "--max-stutters", "0"], 16),
-    ("budget", &["budget.jsonl", "--model", "checked", "--max-states", "1"], 20),
+    ("budget_error", &["budget.jsonl", "--model", "checked", "--max-states", "1"], 20),
     ("invariant", &["invariant.jsonl", "--model", "checked"], 12),
     ("step_property", &["step_property.jsonl", "--model", "checked"], 13),
     ("diverges", &["diverges.jsonl", "--model", "checked"], 14),
@@ -104,9 +104,10 @@ fn the_modes_say_what_they_are() {
         (v["mode"].as_str().unwrap().to_owned(), v["search"].as_str().unwrap().to_owned())
     };
     let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
-    assert_eq!(mode(CASES[0].1), pair("trace", "breadth_first"));
-    assert_eq!(mode(CASES[11].1), pair("trace", "depth_first"));
-    assert_eq!(mode(CASES[14].1), pair("logs", "breadth_first"));
+    let case = |name: &str| CASES.iter().find(|c| c.0 == name).expect("a case").1;
+    assert_eq!(mode(case("matches")), pair("trace", "breadth_first"));
+    assert_eq!(mode(case("depth_first_matches")), pair("trace", "depth_first"));
+    assert_eq!(mode(case("logs_matches")), pair("logs", "breadth_first"));
 }
 
 #[test]
