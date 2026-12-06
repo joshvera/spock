@@ -26,8 +26,9 @@ Three pieces, none of which changes what a model means:
    *probe*). If the implementation takes the step, it must be a step of the model; if it
    doesn't, its state must not change. In strict mode, an input the implementation doesn't
    take must also be one the model disables.
-3. **Drivers.** `spock types --lang rust` emits the model's types, an `Action` enum and a
-   `Driver` trait with a method per action (built); `Action::all()` lists a model's inputs.
+3. **Drivers.** `spock types --lang rust`, and `spock types --driver` for TypeScript, emit
+   the model's types, an `Action` type, a `Driver` with a method per action, and
+   `Action::all()` (`Action.all()`), which lists a model's inputs (built).
 
 Strict mode needs no new engine call or trace format: a line with only an action and its
 arguments asks `spock trace` whether the model enables that input. It is exact for fully
@@ -252,13 +253,54 @@ future work.
 
 ### Drivers
 
+A driver is what a test writes once per implementation: start the system in an initial
+state, take each step action with its arguments, and read the state back through the
+implementation's own API. `spock types` generates its interface, so adding an action or an
+argument to the model breaks the test's build until the driver handles it.
+
 `spock types --lang rust` (built in 97a8cdc) emits `State`, an `Observation` with every
-field optional, the model's types, `enum Action` with `from_step`, a `Driver` trait with
-`init`, a method per step action and `observe`, and `dispatch`. `Action::all()` will list
-every input over the model's finite domains, for probing.
+field optional, the model's types, `enum Action` with `name`, `args` and `from_step`, a
+`Driver` trait with `init`, a method per step action and `observe`, and `dispatch`.
+
+`spock types --driver` (TypeScript, the default language) adds the same to the trace
+declarations, as a module beside `vitest-spock`:
+
+```ts
+export type Action =
+  | { readonly action: "State::phase1a"; readonly args: readonly [number] }
+  | { readonly action: "State::phase2b"; readonly args: readonly [Spock_Acceptor, Spock_Phase2a] }
+  | ...;
+
+export interface Driver {
+  init(state: State): Promise<void>;
+  phase1a(b: number): Promise<void>;
+  phase2b(a: Spock_Acceptor, m: Spock_Phase2a): Promise<void>;
+  ...
+  observe(): Promise<StateObservation>;
+}
+
+export function dispatch(driver: Driver, step: Action): Promise<void>;
+export const Action: { all(): Action[]; fromStep(action, args): Action; omitted: ... };
+```
+
+An `Action` is a trace line's `action` and `args`, so a test records a step with
+`trace.step(step.action, step.args, await driver.observe())` and checks it with
+`toConformTo` or `checkTrace`. Methods are async, since a system under test in TypeScript
+usually is (a Durable Object, a queue, a database); a step that rejects is one the system
+refused, as an `Err` is in Rust. `init` resets the driver rather than constructing one, as
+an interface can't require a constructor. Without `--driver` the output stays declarations
+only, as before.
+
+`Action::all()` and `Action.all()` (built) list every input over the arguments' finite
+domains: booleans, ranges (with bounds the engine evaluates, as `spock check` does), atoms, and structs,
+variants, options, tuples, sets and maps of those, written as the trace writes them. An
+action with an `Int`, sequence or fixed-width argument, or with more than 10,000 inputs,
+is left out and named, with the reason, in `OMITTED` (`Action.omitted`).
 
 Tests run `spock check --cover ... --json` once and `spock trace` per run and probe, as
-the testbed does; an in-process driver is future work.
+the testbed does; an in-process driver is future work. The testbed runs the same tiers in
+both languages, through the generated Rust and TypeScript drivers, and they catch the same
+seeded faults (Rollout).
 
 ## Drawbacks
 
@@ -345,8 +387,13 @@ the testbed does; an in-process driver is future work.
 2. **Slice 2, built on 2026-12-05 on the fork's branch `test-generation`:** `--cover
    requires` and `--pin DIR` (0837ffb), one goal per conjunct (ec74aff). Testbed 042b25a
    replays the generated searches beside the hand-written ones: eight of nine, nine with
-   every input tried strictly. Left: `Action::all()`, and deleting the hand-written
-   searches.
+   every input tried strictly. `Action::all()` and the TypeScript driver
+   (`spock types --driver`) on the fork's branch `types-ts-driver`; the testbed's probes
+   come from `Action::all()` (Multi-Paxos's hand-written list is the generated one without
+   `cmd: None` accepts), and a TypeScript port of its Paxos, driven through the
+   generated TypeScript driver and `vitest-spock`, scores the same: one of nine mutants with
+   action witnesses, eight with guard witnesses in strict mode, nine with every input of
+   `Action.all()` probed. Left: deleting the hand-written searches.
 3. **Slice 3:** a second and third protocol (Multi-Paxos, QuePaxa) in the testbed, and
    conditions inside a guard (`a || b`) on the fork's `cover-conditions`: on
    joshvera/raft-vote-testbed (etcd-raft's vote rules) its rows with MUMCUT's points and
