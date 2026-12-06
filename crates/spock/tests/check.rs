@@ -832,6 +832,85 @@ fn cases_check_says_which_input_the_spec_now_takes_differently() {
 }
 
 #[test]
+fn cases_check_refuses_a_case_file_it_cannot_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("dial.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=2, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action turn(self) -> State { State { ..self, x: (self.x + 1) % 3 } }
+            action stop(self) -> State {
+                require !self.done;
+                require self.x == 1;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.turn(), self.stop() } }
+        }
+        model dial { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let cases = dir.path().join("cases");
+    let (s, c) = (spec.to_str().unwrap(), cases.to_str().unwrap());
+    let run = spock(&["check", s, "--cover", "guards", "--cases", c]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let manifest_path = cases.join("goals.json");
+    let manifest_text = std::fs::read_to_string(&manifest_path).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+    let id = manifest["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|g| g["case"].as_str().map(str::to_string))
+        .expect("a goal with a case");
+    let path = cases.join(&id);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let case: Value = serde_json::from_str(&original).unwrap();
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let edits: Vec<(&str, Edit)> = vec![
+        ("version 99", Box::new(|c| c["version"] = json!(99))),
+        ("no inputs", Box::new(|c| c["inputs"] = json!([]))),
+        (
+            "inputs missing",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("inputs");
+            }),
+        ),
+        ("unknown key", Box::new(|c| c["extra"] = json!(true))),
+        ("unknown expect", Box::new(|c| c["inputs"][0]["expect"] = json!("maybe"))),
+        (
+            "input missing args",
+            Box::new(|c| {
+                c["inputs"][0].as_object_mut().unwrap().remove("args");
+            }),
+        ),
+        ("other model", Box::new(|c| c["model"] = json!("other"))),
+        ("other spec", Box::new(|c| c["spec"] = json!("other.spock"))),
+    ];
+    for (what, edit) in &edits {
+        let mut bad = case.clone();
+        edit(&mut bad);
+        std::fs::write(&path, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+        let checked = spock(&["cases", "check", c]);
+        assert_eq!(checked.code, 150, "{what}: {}{}", checked.stdout, checked.stderr);
+        assert!(checked.stderr.contains(&id), "{what}: {}", checked.stderr);
+        assert!(!checked.stderr.contains("Some("), "{what}: {}", checked.stderr);
+    }
+    std::fs::write(&path, &original).unwrap();
+    let mut bad = manifest.clone();
+    bad["version"] = json!(99);
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+    let checked = spock(&["cases", "check", c]);
+    assert_eq!(checked.code, 150, "{}", checked.stderr);
+    assert!(checked.stderr.contains("version 99"), "{}", checked.stderr);
+    std::fs::write(&manifest_path, &manifest_text).unwrap();
+    assert_eq!(spock(&["cases", "check", c]).code, 0);
+}
+
+#[test]
 fn cover_guards_tells_a_spent_budget_from_an_unreachable_goal() {
     let (code, report) = json(&[
         "check",
