@@ -3,6 +3,14 @@
   "report": {
     "depth": 6,
     "distinct": 6,
+    "distinct_by_depth": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
     "generated": 6,
     "model": "budget",
     "outcome": {
@@ -11,6 +19,7 @@
       "location": null,
       "message": "stopped after 6 distinct states (limit 5)"
     },
+    "seen_set": "plain",
     "spec": "crates/spock/tests/fixtures/causes.spock",
     "trace": [],
     "unchecked": [],

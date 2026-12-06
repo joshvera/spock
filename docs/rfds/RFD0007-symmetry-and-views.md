@@ -180,6 +180,30 @@ value, `x == e` or `Some(x) == e` as a conjunct, doesn't warn. On a two-atom mod
 invariant depends on which atom `choose` returns, the check finds the violation without the
 symmetry and reports ok with it.
 
+### Evaluation order
+
+`all`, `any`, `choose` and `enabled` loop over their domains in spock's order, which compares
+atoms, and stop at the first element that decides them. Whether a state errors can then
+depend on its atoms' names: with `m = {b -> 1}`, `all p: P { m[p] == 0 }` reads `m[a]` first
+and errors, while with `m = {a -> 1}` it stops at `m[a] == 0` and doesn't. The plain model
+reaches both states and reports the error; under a symmetry the state kept for their class
+is `{a -> 1}`, so before this was fixed (2026-12-06) the check said ok.
+
+So under a symmetry, a loop over a domain whose values can hold an atom of a permuted type
+runs to its end: `all` and `any` evaluate their body for every element, `choose` evaluates
+its condition for every element and returns the least match, and `enabled` runs the action's
+other choices after its first successor. A state then errors if any element's evaluation
+errors, which doesn't change under renaming. A model without a symmetry still stops early.
+
+With one binder, the plain model reaches that error too: the renaming that makes the
+erroring element the least atom puts it first. With several binders, a false element before
+it in every renaming can hide it from the plain run, and then the symmetric check reports an
+error that the plain run never reaches. That error is real under every evaluation order that
+reads the whole domain, and is the safe side.
+
+What a `choose` with several matches picks still depends on the atoms' names: that is the
+`choose` warning (Unresolved questions).
+
 ### Liveness
 
 A model with a symmetry or a view and a liveness part is an error before the search:
@@ -257,7 +281,8 @@ deepest. Traces and positions are the states kept. Nothing in `--json` changes.
 - **Liveness under symmetry and views.** Checking on the classes, as TLC does, can miss
   violations under fairness. Emerson and Sistla's annotated quotient keeps fairness.
   MCKVsnap (symmetry) and EWD998ChanID (view) need it.
-- **Code that breaks symmetry.** Should an atom of a permuted type named in code be an
+- **Code that breaks symmetry.** Loops no longer stop early under a symmetry (Evaluation
+  order). Should an atom of a permuted type named in code be an
   error, as a constant that isn't symmetric is? And should `choose` or `min` over a
   permuted type be one? TLC checks neither.
 

@@ -29,6 +29,8 @@ corosensei = { workspace = true }
 [dev-dependencies]
 # The tests check the ports in specs/, lowered by the front end.
 spock_types = { workspace = true }
+# Property tests of the pack codec.
+quickcheck = { workspace = true }
 # The multilog_stats bench prints JSON.
 serde_json = { workspace = true }
 

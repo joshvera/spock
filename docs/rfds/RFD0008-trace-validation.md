@@ -363,6 +363,19 @@ pub struct Options {
 - **The trace is accepted** iff some behavior of the model matches it. A behavior may go on
   past the last line.
 
+Two consequences are guaranteed, for a model with no `hidden` actions, because test
+generation (RFD0016) and shrinking (RFD0018) rely on them:
+
+- **An input-only line asks whether the model takes that input.** A line that names an
+  action and its arguments and leaves out the state matches exactly the steps of that
+  action with those arguments. So a trace of such lines after an initial state is accepted
+  iff the model takes those inputs in that order, and when it diverges, its line is the
+  first input the model doesn't take. With hidden actions, any number of unlogged steps may
+  come before each line, and the answer is about the inputs with those steps between them.
+- **`most` is stable.** The report's `most`, the largest number of states the run could
+  have been in at any one line, is part of the report's contract: `most` is 1 exactly when
+  every line pins one state.
+
 The model's constraints, symmetry and view don't apply. A trace's states are concrete, so a
 symmetry's renamings would change what they match. A constraint bounds model checking, not
 the system. Its invariants and step properties do apply, as the reference semantics below
@@ -742,9 +755,13 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   are mostly ordered, far fewer: deciding a match is NP-complete in general, and tractable for
   a fixed number of logs (Gibbons and Korach; Lee Zheng Han and Umang Mathur, "Fixed Parameter Tractable
   Linearizability Monitoring", DOI 10.1145/3808315, arXiv 2509.05586: O(c^k·poly(n)), with at
-  most 1 + n·2^(k−1) cuts for k logs). A partial-order reduction,
-  taking only a log's next event when it is independent of every other log's, is the next
-  step once actions' footprints say which commute.
+  most 1 + n·2^(k−1) cuts for k logs). A partial-order reduction, taking only a log's next
+  event when it is independent of every other log's, is not planned: measured on matching
+  and on rejecting logs (redteam/perf/multilog/README.md), an ideal one saves under 3x on
+  the one case that takes over a second (Paxos, 5 acceptors, ballots to 6: 14 s rejecting),
+  whose cost is the width of a cut, not the interleavings: the same log with each
+  acceptor's line showing the ballot it moved to takes 0.04 s. On a rejecting log depth
+  first visits every pair breadth first does, so it is no faster there.
 - **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
   what a session's frontier is; coverage gates (`--require-*`, `--max-stutters`) apply to one
   trace searched breadth first, and `--log` or `--depth-first` refuse them.

@@ -3,9 +3,9 @@
 # Every push and PR (the quick part, about 15 min wall clock, jobs in parallel):
 #   gate             ci/gate.sh --no-testbed: clippy, tests without solvers or GPU, the
 #                    --cover parity check on small models
-#   workspace-tests  the whole workspace; only ci/known-failures.txt may fail (no z3,
-#                    cvc5 or CUDA here), and a listed test that passes fails too, so the
-#                    list only shrinks
+#   workspace-tests  the whole workspace with z3 5.3.3 and cvc5; only ci/known-failures.txt
+#                    may fail (no CUDA here), and a listed test that passes fails too, so
+#                    the list only shrinks
 #   conformance      the conformance testbed's quick tests (its ci/gate.sh) and the
 #                    Paxos mutant table
 #   raft-vote        raft-vote-testbed's tests and mutant table
@@ -13,6 +13,9 @@
 #                    still fails under its mutant, `delete` shrinks its walk to the length
 #                    and signature golden/PROTOCOL/lengths.json records, none below the
 #                    shortest failure in golden/shortest.json
+#   testgen-fuzz     redteam/testgen/graph_fuzz.py seeds 0-299: --cover guards, case files,
+#                    cases check, budgets, rewrites, parity, walk and reach against a
+#                    Python BFS on known-answer graphs (~2 min)
 #   verdicts         same verdicts and state counts as b8f68b3 (before the perf work) on
 #                    the 14 bench models and the testbeds' models; every --cover mode with
 #                    packed seen sets off, each mode alone and all together
@@ -23,6 +26,8 @@
 #                    mutant table (~1 h); the lossy refusals table (research output)
 #   long-verdicts    spock_oracle --baseline b8f68b3 on all pairs; --cover writes parity
 #                    on Multi-Paxos small
+#   long-testgen     graph_fuzz.py on 10,000 fresh seeds a night (run N takes seeds
+#                    N*10000 to N*10000+9999), so each night searches new graphs
 #
 # Room for later jobs: the parity matrix (workers 1 vs 4, packed vs plain, symmetry vs
 # plain, budget top-up) once goals have one model, and JSON golden files.
@@ -124,6 +129,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: workspace-tests
+      # z3 5.3.3, the last release before 5.4's regression on array and quantifier queries
+      # (Z3Prover/z3#11154), so the solver tests check full answers; cvc5 for the oracles.
+      - name: Install z3 5.3.3 and cvc5 1.4.2
+        run: |
+          python3 -m venv "$RUNNER_TEMP/solvers"
+          "$RUNNER_TEMP/solvers/bin/pip" install --quiet z3-solver==5.3.3.0
+          curl -fsSL -o "$RUNNER_TEMP/cvc5.zip" \
+            https://github.com/cvc5/cvc5/releases/download/cvc5-1.4.2/cvc5-Linux-x86_64-static.zip
+          unzip -q -j "$RUNNER_TEMP/cvc5.zip" '*/bin/cvc5' -d "$RUNNER_TEMP/solvers/bin"
+          echo "$RUNNER_TEMP/solvers/bin" >> "$GITHUB_PATH"
+      - run: z3 --version && cvc5 --version | head -1
       - run: ci/test-known.sh out | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
@@ -239,6 +255,32 @@ jobs:
           } 2>&1 | tee golden.txt
       - if: always() && hashFiles('testbed/golden.txt') != ''
         run: cat testbed/golden.txt >> "$GITHUB_STEP_SUMMARY"
+
+  testgen-fuzz:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock
+          path: bin
+      - run: chmod +x bin/spock
+      - name: Known-answer graphs (seeds 0-299)
+        run: |
+          python3 redteam/testgen/graph_fuzz.py 0 300 --jobs 4 --spock bin/spock \
+            --out fuzz --summary | tee fuzz.txt
+      - if: always() && hashFiles('fuzz.txt') != ''
+        run: |
+          { echo '### graph_fuzz.py 0-299'; echo '```'; cat fuzz.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testgen-fuzz-findings
+          path: fuzz
+          retention-days: 14
 
   verdicts:
     needs: [build, baseline]
@@ -380,3 +422,35 @@ jobs:
           python3 redteam/perf/verdict_diff.py bin/spock bin/spock --no-bench --workers 1,4 \
             --baseline-env SPOCK_PACK=0 --cover writes \
             --extra testbed/specs/multipaxos/multipaxos.spock:small | tee -a "$GITHUB_STEP_SUMMARY"
+
+  long-testgen:
+    # Nightly / long=true: 10,000 seeds no earlier night ran.
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.long
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock
+          path: bin
+      - run: chmod +x bin/spock
+      - name: Known-answer graphs, 10,000 fresh seeds
+        run: |
+          from=$(( ${{ github.run_number }} * 10000 ))
+          python3 redteam/testgen/graph_fuzz.py "$from" "$(( from + 10000 ))" --jobs 4 \
+            --spock bin/spock --out fuzz --summary | tee fuzz.txt
+      - if: always() && hashFiles('fuzz.txt') != ''
+        run: |
+          { echo '### graph_fuzz.py, 10,000 seeds'; echo '```'; tail -50 fuzz.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-testgen
+          path: |
+            fuzz.txt
+            fuzz/log.jsonl
+            fuzz/seed-*
+          retention-days: 14

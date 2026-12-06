@@ -1,0 +1,30 @@
+// expect: agree
+// #55: under a symmetry, `all`, `any`, `choose` and `enabled` stopped early in atom order, so
+// the state kept for a class could hide the error the plain model reports.
+type P;
+struct State { m: Map<P, Int> }
+impl State {
+    action init() -> State { State { m: {} } }
+    action put(self, p: P) -> State {
+        require self.m.len() == 0;
+        Self { m: self.m.update(p, 1) }
+    }
+    action next(self) -> State { any p: P { self.put(p) } }
+    action probe(self) -> State { any p: P { self.hit(p) } }
+    action hit(self, p: P) -> State {
+        require self.m[p] == 1;
+        self
+    }
+    fn all_(self) -> Bool { self.m.len() == 0 || !(all p: P { self.m[p] == 0 }) }
+    fn any_(self) -> Bool { self.m.len() == 0 || any p: P { self.m[p] == 1 } }
+    fn choose_(self) -> Bool { self.m.len() == 0 || (choose p: P { self.m[p] == 1 }) in self.m.keys() }
+    fn enabled_(self) -> Bool { self.m.len() == 0 || enabled(self.probe()) }
+}
+model plain {
+    type P = {a, b};
+    init = State::init;
+    next = State::next;
+    invariants = [State::all_, State::any_, State::choose_, State::enabled_];
+    deadlock = false;
+}
+model sym { ..plain; symmetry = [P]; }

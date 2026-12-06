@@ -40,6 +40,37 @@ first's verdict. Paxos with 5 acceptors then takes 1.24 s depth first (1.13 s br
 it was 0.01 s), with the same 1,009,905 successors generated. EWD998's `trace` model checks
 no invariant, so it still stops at the first match (0.06 s).
 
+## Rejecting logs (2026-12-06, release build, 4 vCPU cloud container)
+
+Every row above matches. A log that no order matches is the worst case: no search can stop
+early, so depth first visits every pair breadth first does. Each row below is a row above with
+one impossible line near the end: EWD998 with node 1's last `Recv` of a payload logged twice,
+Paxos with the leader's last `phase2a` logged twice. Times are `spock trace`'s.
+
+| Case | Breadth first | Depth first | Cuts / pairs | Bound |
+|---|---|---|---|---|
+| EWD998 with vector clocks | 0.53 s | 0.69 s | 27,480 / 28,279 | 46.44x |
+| EWD998 without clocks | 1.15 s | 1.25 s | 54,998 / 57,504 | 12.99x |
+| Paxos, 5 acceptors | 1.01 s | 1.15 s | 1,743 / 78,171 (widest 9,380) | 5.55x |
+| Paxos, 5 acceptors, ballots to 6, ids | 14.3 s | 14.5 s | 1,588 / 540,902 (widest 72,046) | 2.80x |
+| Same run, lines that show the ballot (`seen`) | 0.04 s | 0.04 s | 593 / 593 (widest 52) | 19.13x |
+
+What changes: depth first is no faster than breadth first on a rejecting log (the matching
+stress case took it 0.06 s; rejecting, 14.5 s). By the decision rule above, only the last row
+is a case for a reduction: over 1 s, with a 2.80x bound, an ideal reduction would take it to
+about 5 s. Its cost is still the width of a cut (72,046 states), as in the matching rows. So
+POR stays out of RFD0008 as a plan: the measured gain is under 3x on the one slow case, and
+narrower cuts (lines that see more of the state) attack the width it comes from.
+
+The last row checks that: the same run, with each acceptor's line also showing the ballot it
+moved to (`max_bal[a]` for `phase1b`, `max_vbal[a]` for `phase2b`; `paxos_logs.py ... ids
+seen`). The widest cut goes from 72,046 states to 52 and the rejecting check from 14.3 s to
+0.04 s, about 350x, where an ideal reduction bounds at 2.8x. A log line that says a little
+more of the state is the fix for width, and it costs no new engine code.
+
+Reproduce: build as below, write the logs, then append the duplicate line to the log named and
+run `run.sh` on the directory.
+
 ## Reproducing
 
 ```bash

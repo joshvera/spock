@@ -3,6 +3,9 @@
   "report": {
     "depth": 2,
     "distinct": 2,
+    "distinct_by_depth": [
+      1
+    ],
     "generated": 2,
     "model": "undefined",
     "outcome": {
@@ -15,6 +18,7 @@
       },
       "message": "evaluating State::keyed: the key isn't in the map"
     },
+    "seen_set": "plain",
     "spec": "crates/spock/tests/fixtures/causes.spock",
     "trace": [
       {

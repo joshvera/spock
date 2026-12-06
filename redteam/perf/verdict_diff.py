@@ -48,8 +48,9 @@ BENCH = [
 ]
 
 
-# Coverage keys that describe the model, not the search, and may be new in a candidate.
-IGNORED = {"hidden"}
+# Coverage keys that describe the model, not the search, and may be new in a candidate, and
+# `seconds`, the cover passes' time, which differs run to run.
+IGNORED = {"hidden", "seconds"}
 
 
 def run(binary, spec, model, workers, cover, timeout, env=None):

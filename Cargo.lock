@@ -1062,6 +1062,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "spock_cache",
  "spock_check",
  "spock_engine",
  "spock_gpu",
@@ -1113,6 +1114,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "quickcheck",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -1152,12 +1154,14 @@ dependencies = [
 name = "spock_report"
 version = "0.13.0"
 dependencies = [
+ "anstyle",
  "serde",
  "serde_json",
  "spock_engine",
  "spock_ir",
  "spock_smt",
  "spock_syntax",
+ "spock_types",
 ]
 
 [[package]]

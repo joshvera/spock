@@ -273,6 +273,9 @@ pub(crate) struct Vm<'c, 's> {
     pub split: Option<Splitter<'c>>,
     /// The states the model's `log` action has set aside so far (`Inst::Note`).
     notes: Vec<Noted>,
+    /// Loop iterations this machine may still start, counted when a loop starts: unbounded
+    /// but for a run at compile time ([`Vm::budgeted`]).
+    fuel: u64,
     /// The `Try` regions the code is in, innermost last.
     tries: Vec<Try>,
     /// How many of `tries` are a run's that this run is inside: this run catches none of them.
@@ -310,8 +313,28 @@ impl<'c, 's> Vm<'c, 's> {
             cur_overflow: Overflow::new(code.layout.fields.len()),
             split: None,
             notes: Vec::new(),
+            fuel: u64::MAX,
             tries: Vec::new(),
             try_base: 0,
+        }
+    }
+
+    /// A machine for `code` that fails once the loops it starts would iterate more than
+    /// `iterations` times in all: for a run whose cost nothing else bounds, as a closed
+    /// comprehension worked out while compiling.
+    pub fn budgeted(code: &'c Code, vars: usize, iterations: u64) -> Self {
+        Vm { fuel: iterations, ..Vm::new(code, vars) }
+    }
+
+    /// Spends the fuel of a loop of `n` iterations starting.
+    #[inline]
+    fn spend(&mut self, n: usize) -> Result<()> {
+        match self.fuel.checked_sub(n as u64) {
+            Some(left) => {
+                self.fuel = left;
+                Ok(())
+            }
+            None => Err(Error::limit("a run past its budget of loop iterations")),
         }
     }
 
@@ -487,11 +510,14 @@ impl<'c, 's> Vm<'c, 's> {
                 } else {
                     (h - l) as usize
                 };
+                self.spend(n)?;
                 Iter::range(l, n)
             }
             _ => {
                 let set = if inclusive { heap.range(lo, hi)? } else { heap.range_excl(lo, hi)? };
-                Iter::slice(heap.store.words(set))
+                let words = heap.store.words(set);
+                self.spend(words.len())?;
+                Iter::slice(words)
             }
         };
         self.iters[it as usize] = iter;
@@ -873,6 +899,7 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::IterStart { it, src } => {
                     self.epochs[it as usize] += 1;
                     let words = heap.store.words(self.regs[src as usize]);
+                    tri!(self.spend(words.len()));
                     self.iters[it as usize] = Iter::slice(words);
                 }
                 Inst::IterRange { it, lo, hi, inclusive } => {

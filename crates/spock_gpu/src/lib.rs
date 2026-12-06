@@ -433,6 +433,7 @@ pub fn check_with_options(
                     depth,
                     elapsed: t_total.elapsed(),
                     unchecked: Vec::new(),
+                    search: None,
                 };
                 return Ok(GpuCheckResult::Checked {
                     report,
@@ -455,6 +456,7 @@ pub fn check_with_options(
                     depth,
                     elapsed: t_total.elapsed(),
                     unchecked: Vec::new(),
+                    search: None,
                 };
                 return Ok(GpuCheckResult::Checked {
                     report,
