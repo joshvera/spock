@@ -10,7 +10,7 @@ else toml=$here/spock.toml; fi
 python3 "$here/configure.py" "$corpus/config.toml" "$entries"
 "$mch/bin/fuzztla" run --corpus "$corpus" 2>&1 | tail -80 | tee "$corpus/summary.txt"
 # The modules behind each disagreement, and in capture mode TLC's verdict of every entry.
-dirs="03aggregator-fail"
+dirs="03aggregator-fail 02gen-crash"
 [ "$mode" = capture ] && dirs="02tlc-pass 02tlc-counterexample 02tlc-fail 02tlc-crash"
 for d in $dirs; do
   mkdir -p "$corpus/differ/$d"
@@ -18,8 +18,9 @@ for d in $dirs; do
     [ -e "$f" ] || continue
     h=$(basename "$f" .cbor)
     "$mch/bin/fuzztla" print --corpus "$corpus" "$f" > "$corpus/differ/$d/$h.tla" || true
-    [ "$mode" = capture ] || "$mch/bin/fuzztla" print --corpus "$corpus" --apalache-ir "$f" \
-      > "$corpus/differ/$d/$h.json" 2>/dev/null || true
+    [ "$mode" = capture ] && continue
+    "$mch/bin/fuzztla" print --corpus "$corpus" --apalache-ir "$f" > "$corpus/differ/$d/$h.json" 2>/dev/null || true
+    "$mch/bin/fuzztla" print --corpus "$corpus" --envelope "$f" > "$corpus/differ/$d/$h.envelope" 2>&1 || true
   done
 done
 # Classify the disagreements against FuzzTLA's known findings (NEW = unexplained).
