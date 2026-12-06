@@ -3,9 +3,9 @@
 # Every push and PR (the quick part, about 15 min wall clock, jobs in parallel):
 #   gate             ci/gate.sh --no-testbed: clippy, tests without solvers or GPU, the
 #                    --cover parity check on small models
-#   workspace-tests  the whole workspace; only ci/known-failures.txt may fail (no z3,
-#                    cvc5 or CUDA here), and a listed test that passes fails too, so the
-#                    list only shrinks
+#   workspace-tests  the whole workspace with z3 5.3.3 and cvc5; only ci/known-failures.txt
+#                    may fail (no CUDA here), and a listed test that passes fails too, so
+#                    the list only shrinks
 #   conformance      the conformance testbed's quick tests (its ci/gate.sh) and the
 #                    Paxos mutant table
 #   raft-vote        raft-vote-testbed's tests and mutant table
@@ -124,6 +124,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: workspace-tests
+      # z3 5.3.3, the last release before 5.4's regression on array and quantifier queries
+      # (Z3Prover/z3#11154), so the solver tests check full answers; cvc5 for the oracles.
+      - name: Install z3 5.3.3 and cvc5 1.4.2
+        run: |
+          python3 -m venv "$RUNNER_TEMP/solvers"
+          "$RUNNER_TEMP/solvers/bin/pip" install --quiet z3-solver==5.3.3.0
+          curl -fsSL -o "$RUNNER_TEMP/cvc5.zip" \
+            https://github.com/cvc5/cvc5/releases/download/cvc5-1.4.2/cvc5-Linux-x86_64-static.zip
+          unzip -q -j "$RUNNER_TEMP/cvc5.zip" '*/bin/cvc5' -d "$RUNNER_TEMP/solvers/bin"
+          echo "$RUNNER_TEMP/solvers/bin" >> "$GITHUB_PATH"
+      - run: z3 --version && cvc5 --version | head -1
       - run: ci/test-known.sh out | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4

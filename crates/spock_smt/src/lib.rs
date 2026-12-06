@@ -23,7 +23,7 @@ pub use encode::EncodeError;
 pub use prove::{
     Cti, Failure, ObligationKind, ProveOptions, ProveOutcome, ProveReport, UnknownObligation, prove,
 };
-pub use solver::Solver;
+pub use solver::{Solver, z3_gives_up_on_arrays, z3_version};
 pub use symbolic::{
     CtiReachability, SymbolicOptions, SymbolicOutcome, SymbolicReport, TriageOptions,
     check_symbolic, triage_cti_reachability, triage_failure_ctis,

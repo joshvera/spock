@@ -9,7 +9,7 @@
 # 1. clippy -D warnings, without spock_smt and spock_gpu (the fork doesn't change them).
 #    Clean on Rust 1.97 (CI pins it); a newer clippy may add lints.
 # 2. Workspace tests without spock_smt, spock_gpu and the two `spock test` tests that need
-#    z3: nothing here needs a solver, a GPU or a baseline (ci/known-failures.txt lists what
+#    z3: nothing here needs a solver, a GPU or a baseline (ci/known-failures*.txt list what
 #    those fail on a machine without them; CI's workspace-tests job runs them).
 # 3. An optimized `spock` with the `gate` profile: release's optimizations without LTO and
 #    with incremental builds, seconds to rebuild where release takes about 2 minutes.
