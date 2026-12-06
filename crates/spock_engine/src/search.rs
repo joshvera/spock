@@ -386,7 +386,29 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, false).0
+    checked(program, options, backend, Mode::Check).0
+}
+
+/// What a run of the engine does after the initial states.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Explore every reachable state.
+    Check,
+    /// [`Mode::Check`], then a shortest behavior to a step of each action.
+    Cover,
+    /// Explore nothing: walk from an initial state at random ([`crate::walk`]).
+    Walk(crate::walk::Walk),
+}
+
+/// A random walk through `program`'s model ([`crate::walk`]): the report of its initial
+/// states, and the walk as the coverage's one behavior, or why there is none.
+pub(crate) fn walk(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    walk: crate::walk::Walk,
+) -> (Report, Option<Coverage>) {
+    checked(program, options, backend, Mode::Walk(walk))
 }
 
 /// [`check`], then the coverage of `next`'s actions when nothing was violated
@@ -396,14 +418,14 @@ pub(crate) fn cover_actions(
     options: &Options,
     backend: Backend,
 ) -> (Report, Option<Coverage>) {
-    checked(program, options, backend, true)
+    checked(program, options, backend, Mode::Cover)
 }
 
 fn checked(
     program: &Program,
     options: &Options,
     backend: Backend,
-    cover: bool,
+    mode: Mode,
 ) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
@@ -426,7 +448,7 @@ fn checked(
                 return (report, None);
             }
         };
-        let (mut report, reached_graph_checks, coverage) = run(&lowered, options, backend, cover);
+        let (mut report, reached_graph_checks, coverage) = run(&lowered, options, backend, mode);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
         } else if lowered.past.plan.is_some() {
@@ -636,7 +658,7 @@ fn run(
     lowered: &Lowered<'_>,
     options: &Options,
     backend: Backend,
-    cover: bool,
+    mode: Mode,
 ) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past) =
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
@@ -759,10 +781,23 @@ fn run(
         // they are released, and the check reports the bug.
         let mut coverage = None;
         let levels = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let (mut outcome, depth) = match search.initial() {
-                Some(stopped) => stopped,
-                None => search.levels(),
+            let (mut outcome, depth) = match (search.initial(), mode) {
+                (Some(stopped), _) => stopped,
+                (None, Mode::Walk(walk)) => match search.walked(walk) {
+                    Ok(walked) => {
+                        let depth = walked.depth as u32;
+                        coverage = Some(walked);
+                        (Outcome::Ok, depth)
+                    }
+                    Err(message) => (Outcome::Error { message, span: None, trace: Vec::new() }, 0),
+                },
+                (None, _) => search.levels(),
             };
+            if let Mode::Walk(_) = mode {
+                // A walk explores one behavior, so no graph check has a graph to check.
+                return (outcome, depth, false, Vec::new());
+            }
+            let cover = matches!(mode, Mode::Cover);
             // Every level is still kept, so the coverage walks them again before the graph
             // checks; it is kept only if they pass too.
             // A search the budget stopped still covers what it reached; what it didn't is
@@ -1409,6 +1444,94 @@ impl Search<'_, '_> {
             coverage.witnesses.push((ActionId(action), trace));
         }
         Ok(coverage)
+    }
+
+    /// The walk of [`Mode::Walk`], as a coverage whose one behavior is the walk, named by its
+    /// last step's action, and whose `depth` is its length.
+    fn walked(&mut self, walk: crate::walk::Walk) -> Result<Coverage, String> {
+        let shared = self.shared;
+        let (program, compiled) = (shared.program, shared.compiled);
+        if compiled.symmetry.is_some() {
+            return Err("spock walk doesn't support a model with a symmetry yet".into());
+        }
+        if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
+            return Err("spock walk doesn't support state or step constraints yet".into());
+        }
+        let vars = compiled.vars;
+        let mut rng = crate::walk::Rng::new(walk.seed);
+        let inits = self.frontiers[0].clone();
+        if inits.is_empty() {
+            return Err("the model has no initial state".into());
+        }
+        let init = inits[rng.below(inits.len())];
+        let mut trace = vec![self.values(init)];
+        // SAFETY: every id here came from this set.
+        let mut cur = as_words(unsafe { shared.seen.get(init) })[..vars].to_vec();
+        for _ in 0..walk.steps {
+            let mut succs: Vec<Vec<Word>> = Vec::new();
+            self.walk
+                .run(&mut self.heap, &compiled.next, &cur, &mut |_, succ, _| {
+                    succs.push(succ[..vars].to_vec());
+                    Ok(true)
+                })
+                .map_err(|err| format!("running next for the walk: {}", err.message))?;
+            // Stutters don't move the walk; it ends where nothing else is left.
+            let moves: Vec<usize> = (0..succs.len()).filter(|&i| succs[i] != cur).collect();
+            if moves.is_empty() {
+                break;
+            }
+            let k = moves[rng.below(moves.len())];
+            let next = std::mem::take(&mut succs[k]);
+            let fields = self.fields(&next);
+            trace.push(self.step_from(&cur, |i, _| i == k as u64, fields));
+            cur = next;
+        }
+        let depth = trace.len() - 1;
+        let last = trace.last().and_then(|step| step.action).unwrap_or(program.model.init);
+        Ok(Coverage {
+            witnesses: vec![(last, trace)],
+            unreachable: Vec::new(),
+            complete: false,
+            depth,
+        })
+    }
+
+    /// The first successor of the state whose slots are `cur` that `is_it` accepts, given its
+    /// place and slots, whose fields are `fields`, as a trace step.
+    fn step_from(
+        &mut self,
+        cur: &[Word],
+        mut is_it: impl FnMut(u64, &[Word]) -> bool,
+        fields: Vec<Value>,
+    ) -> State {
+        let shared = self.shared;
+        let (program, store) = (shared.program, shared.store);
+        let (mut i, mut site) = (0, None);
+        let _ =
+            self.walk.run(&mut self.heap, &shared.compiled.next, cur, &mut |_, succ, emitted| {
+                if is_it(i, succ) {
+                    site = Some(emitted.site);
+                    return Ok(false);
+                }
+                i += 1;
+                Ok(true)
+            });
+        let Some(site) = site else {
+            return State { action: None, args: Vec::new(), fields };
+        };
+        // The emit stopped the run, so the registers still hold the action's arguments.
+        let site = &shared.compiled.code.sites[site as usize];
+        let action = &program.actions[site.action as usize];
+        let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
+        let params = &action.locals[skip..action.params as usize];
+        let layout = &shared.compiled.code.layout;
+        let parent = Value::Struct(program.state, decode_fields(program, layout, store, cur));
+        let args = site.args.iter().zip(params).map(|(arg, param)| match arg {
+            Arg::Reg(reg) => decode(program, store, self.walk.regs[*reg as usize], param.ty),
+            Arg::Cur => parent.clone(),
+            Arg::Next => Value::Struct(program.state, fields.clone()),
+        });
+        State { action: Some(ActionId(site.action)), args: args.collect(), fields }
     }
 
     fn values(&self, id: StateId) -> State {

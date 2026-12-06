@@ -1,0 +1,62 @@
+//! Random walks through a model (`spock walk`): from an initial state, take `steps` steps,
+//! each chosen at random among the state's successors that change it, and stop sooner at a
+//! state whose only successors are stutters. The walk is the input of a test whose length a
+//! shortest witness can't give: a long random prefix that a shrinker later cuts down.
+//!
+//! The seed contract: the same binary, spec, model, seed and step count give the same walk,
+//! whatever the number of workers. The initial state is the seed's pick among the initial
+//! states in TLC's order, and each step the seed's pick among the successors in the order
+//! `next` emits them. Editing the spec or the model may change every walk, so a test should
+//! keep the walk's inputs (a pinned case), never its seed.
+
+/// A walk to take: its seed, and the most steps it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Walk {
+    pub seed: u64,
+    pub steps: u32,
+}
+
+/// SplitMix64: small, seeded and the same on every platform.
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    pub(crate) fn new(seed: u64) -> Self {
+        Rng(seed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A number in `0..n`, `n > 0`, by rejection, so every number is equally likely.
+    pub(crate) fn below(&mut self, n: usize) -> usize {
+        let n = n as u64;
+        let zone = u64::MAX - u64::MAX % n;
+        loop {
+            let x = self.next();
+            if x < zone {
+                return (x % n) as usize;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rng;
+
+    #[test]
+    fn the_same_seed_gives_the_same_picks() {
+        let picks = |seed| {
+            let mut rng = Rng::new(seed);
+            (0..32).map(|_| rng.below(7)).collect::<Vec<_>>()
+        };
+        assert_eq!(picks(42), picks(42));
+        assert_ne!(picks(42), picks(43));
+        assert!(picks(1).iter().all(|&p| p < 7));
+    }
+}

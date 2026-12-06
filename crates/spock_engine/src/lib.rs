@@ -30,6 +30,7 @@ pub(crate) mod threads;
 pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
+pub mod walk;
 
 pub use report::{Coverage, Ending, Options, Outcome, Report, State, Value};
 pub use rt::MAX_ELEMENTS;
@@ -83,6 +84,17 @@ pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend
 /// a symmetry or constraints) is an [`Outcome::Error`].
 pub fn cover_actions(program: &spock_ir::Program, options: &Options) -> (Report, Option<Coverage>) {
     search::cover_actions(program, options, Backend::default())
+}
+
+/// A random walk through `program`'s model ([`walk`]): the initial states are checked as
+/// `check` checks them, then no state is explored but the walk's. The walk is the coverage's
+/// one behavior; the coverage is `None` when the initial states or the walk failed.
+pub fn walk(
+    program: &spock_ir::Program,
+    options: &Options,
+    walk: walk::Walk,
+) -> (Report, Option<Coverage>) {
+    search::walk(program, options, Backend::default(), walk)
 }
 
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,
