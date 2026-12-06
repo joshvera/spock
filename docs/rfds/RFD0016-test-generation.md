@@ -175,8 +175,20 @@ For a branch with requires `c1 .. cn`, and each `ci`:
   unreachable takes another reachable pair. One with no reachable pair is reported: no
   test the model allows shows it matters alone. Where evaluating a condition the short
   circuit skips is undefined, the rows fall back to masking form, leaving it out.
-  `||` under a quantifier (`all s in q { s == i || voted(s) }`) is one condition, not yet
-  decomposed.
+  MC/DC shows each condition matters but never varies a masked one, so a condition added to
+  or dropped from a term can pass it: `a || (b && c)` implemented as `(a && c) || (b && c)`
+  differs only where `a` alone holds and `c` is false. For up to 6 conditions the rows also
+  meet MUMCUT's points (Chen and Lau, 2001), over the decision's DNF: for each term, a
+  unique true point (it alone holds) and near false points (one of its literals flipped,
+  the decision false), each with every condition outside the term at both values (MUTP,
+  MNFP, CUTPNFP). Each is met by a reachable row, added greedily, or reported as unreached.
+- conditions inside a quantifier are decisions too. A record in a set, `S { f: x, g: y }
+  in s`, is unfolded to `any v in s { v.f == x && v.g == y }`, one condition per field; and
+  each quantifier body of several conditions gets rows as a decision of its own, where a
+  row is a state with some binding of the quantifiers that lead to it taking the row's
+  values, once with the require true and once false. In `become_leader`'s
+  `all s in q { s == i || Granted { from: s, to: i, term: t } in granted }`, that asks for
+  a vote from `s` to `i` in another term: a stale vote, which a candidate must not count.
 - the domains `next` calls an action on (`any b in self.phase1a { self.phase1b(a, b) }`)
   are guards too, and get goals as requires do.
 - a goal no behavior reaches falls back to the short-circuit form, reported as such; a
@@ -336,7 +348,9 @@ the testbed does; an in-process driver is future work.
    every input tried strictly. Left: `Action::all()`, and deleting the hand-written
    searches.
 3. **Slice 3:** a second and third protocol (Multi-Paxos, QuePaxa) in the testbed, and
-   conditions inside a guard (`a || b`) on the fork's `cover-conditions`.
+   conditions inside a guard (`a || b`) on the fork's `cover-conditions`: on
+   joshvera/raft-vote-testbed (etcd-raft's vote rules) its rows with MUMCUT's points and
+   unfolded quantifiers catch 9 of 9 seeded bugs, against 2 of 9 for `--cover requires`.
 
 ## Future possibilities
 

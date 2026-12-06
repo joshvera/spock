@@ -389,8 +389,13 @@ pub fn conditions_report(
                     .map(|row| {
                         let mut value = serde_json::json!({
                             "values": row.values,
+                            "value": row.value,
                             "outcome": row.outcome,
-                            "planned": row.planned,
+                            "kind": match row.kind {
+                                spock_engine::conditions::RowKind::Planned => "planned",
+                                spock_engine::conditions::RowKind::Replacement => "replacement",
+                                spock_engine::conditions::RowKind::Mumcut => "mumcut",
+                            },
                         });
                         if let Some((trace, probe)) = &row.witness {
                             let steps: Vec<Step<'_>> =
@@ -416,7 +421,17 @@ pub fn conditions_report(
                         spock_engine::conditions::Form::UniqueCause => "unique_cause",
                         spock_engine::conditions::Form::Masking => "masking",
                     },
-                    "conditions": d.conditions.iter().map(|s| text_of(*s)).collect::<Vec<_>>(),
+                    "within": d.within.and_then(text_of),
+                    "conditions": d
+                        .conditions
+                        .iter()
+                        .zip(&d.labels)
+                        .map(|(s, l)| match l {
+                            Some(l) => Some(format!("{l} {}", text_of(*s).unwrap_or_default())),
+                            None => text_of(*s),
+                        })
+                        .collect::<Vec<_>>(),
+                    "unmet": d.unmet,
                     "pairs": d.pairs,
                     "rows": rows,
                 })

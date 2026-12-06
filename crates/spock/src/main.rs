@@ -460,34 +460,52 @@ fn conditions_text(
     decisions: &[spock_engine::conditions::Decision],
     text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
 ) -> String {
+    use spock_engine::conditions::{Form, RowKind};
     use std::fmt::Write as _;
+    let one_line =
+        |s: Option<String>| s.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
     let mut text = String::new();
     let conds: usize = decisions.iter().map(|d| d.conditions.len()).sum();
     let paired: usize = decisions.iter().map(|d| d.pairs.iter().flatten().count()).sum();
+    let unmet: usize = decisions.iter().map(|d| d.unmet.len()).sum();
     let _ = writeln!(
         text,
-        "conditions: {paired} of {conds} conditions in {} requires with `||` have a pair",
+        "conditions: {paired} of {conds} conditions in {} decisions have a pair; \
+         {unmet} MUMCUT points unreached",
         decisions.len()
     );
     for d in decisions {
         let name = &program.actions[d.action.index()].name;
         let form = match d.form {
-            spock_engine::conditions::Form::UniqueCause => "",
-            spock_engine::conditions::Form::Masking => " (masking)",
+            Form::UniqueCause => "",
+            Form::Masking => " (masking)",
         };
         let part = d.part.map(|p| format!(" part {p}")).unwrap_or_default();
+        let within = match d.within {
+            Some(q) => {
+                let q = one_line(text_of(q));
+                let q = if q.len() > 60 {
+                    format!("{}...", &q[..q.floor_char_boundary(57)])
+                } else {
+                    q
+                };
+                format!(", in some binding of `{q}`")
+            }
+            None => String::new(),
+        };
         let _ = writeln!(
             text,
-            "  {name} require {}{part} ({}){form}:",
+            "  {name} require {}{part}{within} ({}){form}:",
             d.index,
-            text_of(d.span).unwrap_or_default()
+            one_line(text_of(d.span))
         );
         for (c, span) in d.conditions.iter().enumerate() {
             let pair = match d.pairs[c] {
                 Some((a, b)) => format!("rows {} and {}", a + 1, b + 1),
                 None => "no reachable pair".to_string(),
             };
-            let _ = writeln!(text, "    c{} {}: {pair}", c + 1, text_of(*span).unwrap_or_default());
+            let label = d.labels[c].as_deref().map(|l| format!("{l} ")).unwrap_or_default();
+            let _ = writeln!(text, "    c{} {label}{}: {pair}", c + 1, one_line(text_of(*span)));
         }
         for (r, row) in d.rows.iter().enumerate() {
             let values: String = row
@@ -512,13 +530,20 @@ fn conditions_text(
                 }
                 None => "unreachable".to_string(),
             };
+            let kind = match row.kind {
+                RowKind::Planned => "",
+                RowKind::Replacement => " (replacement)",
+                RowKind::Mumcut => " (MUMCUT)",
+            };
             let _ = writeln!(
                 text,
-                "    row {} {values} -> {}{}: {reach}",
+                "    row {} {values} -> {}{kind}: {reach}",
                 r + 1,
-                if row.outcome { 'T' } else { 'F' },
-                if row.planned { "" } else { " (replacement)" }
+                if row.value { 'T' } else { 'F' },
             );
+        }
+        for point in &d.unmet {
+            let _ = writeln!(text, "    unreached: {point}");
         }
     }
     text

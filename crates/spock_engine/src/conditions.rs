@@ -47,14 +47,23 @@ pub struct Decision {
     pub index: u32,
     /// For a require `a && (b || c)`, which conjunct, from 1, as `--cover requires` splits it.
     pub part: Option<u32>,
+    /// The decision: the require, or a quantifier body inside it.
     pub span: Span,
+    /// For a quantifier body, the quantifier. Its rows are a binding's: each is a state where
+    /// some binding has the row's values, with the require true and, separately, false.
+    pub within: Option<Span>,
     /// The conditions, in the order they're written.
     pub conditions: Vec<Span>,
-    /// The N+1 rows, then any row taken in place of one that is unreachable.
+    /// A condition the report must name itself, as `vote.term ==` for a field of a record
+    /// `in` a set, which is unfolded into one condition per field.
+    pub labels: Vec<Option<String>>,
+    /// The N+1 rows, then any row taken in place of one that is unreachable, then MUMCUT's.
     pub rows: Vec<Row>,
     /// For each condition, the two rows (indices into `rows`) that show it alone decides the
-    /// require, or `None` when no two reachable rows do.
+    /// decision, or `None` when no two reachable rows do.
     pub pairs: Vec<Option<(usize, usize)>>,
+    /// MUMCUT's points that are possible but no reachable state has.
+    pub unmet: Vec<String>,
     pub form: Form,
 }
 
@@ -62,13 +71,25 @@ pub struct Decision {
 pub struct Row {
     /// Each condition's value, or `None` where the short circuit skips it (masking form).
     pub values: Vec<Option<bool>>,
-    /// The require's value in this row.
+    /// The decision's value in this row.
+    pub value: bool,
+    /// The require's value in this row's goal: the input is taken when it holds.
     pub outcome: bool,
-    /// One of the N+1 rows the expression's tree gives, rather than a replacement.
-    pub planned: bool,
+    pub kind: RowKind,
     /// The behavior to the state and the input: taken when `outcome`, refused otherwise.
     /// `None` when no reachable state and arguments of `next` have this row.
     pub witness: Option<(Vec<State>, State)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    /// One of the N+1 rows the expression's tree gives.
+    Planned,
+    /// A reachable row in place of an unreachable planned one.
+    Replacement,
+    /// A point MUMCUT asks for that the others leave out: a unique true point or near false
+    /// point with a condition outside its term at a given value.
+    Mumcut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,15 +226,21 @@ struct Planned {
     index: u32,
     part: Option<u32>,
     span: Span,
+    /// The quantifier whose body this decision is, for a decision inside one.
+    within: Option<Span>,
     conditions: Vec<Span>,
+    labels: Vec<Option<String>>,
     tree: Tree,
     /// The N+1 rows, as a row's values.
     planned: Vec<Vec<Option<bool>>>,
-    /// Every row searched for, with its goal action.
+    /// Every row searched for, with the require's outcome its goal asks for, and the goal.
     searched: Vec<(Vec<Option<bool>>, bool, ActionId)>,
+    /// Whether every row was searched for, so MUMCUT's rows can be picked from them.
+    exhaustive: bool,
 }
 
-/// `--cover actions`, and the rows of each require with `||` of every step action.
+/// `--cover actions`, and the rows of each require with `||`, and of each quantifier body of
+/// several conditions inside a require, of every step action.
 pub fn cover_conditions(
     program: &Program,
     options: &Options,
@@ -240,8 +267,8 @@ pub fn cover_conditions(
         }
     }
     let (form, planned, coverage) = found.expect("the masking form returns or is found");
-    let mut reached: HashMap<ActionId, Vec<State>> = coverage.witnesses.into_iter().collect();
-    let decisions = planned.into_iter().map(|p| decide(p, form, &mut reached)).collect();
+    let reached: HashMap<ActionId, Vec<State>> = coverage.witnesses.into_iter().collect();
+    let decisions = planned.into_iter().map(|p| decide(p, form, &reached)).collect();
     (report, Some((actions, decisions)))
 }
 
@@ -249,26 +276,30 @@ pub fn cover_conditions(
 type Valued = (Vec<Option<bool>>, bool);
 
 /// Picks a decision's rows from those reached: the planned N+1, then for each condition left
-/// without a pair, the reachable pair that adds the fewest rows.
-fn decide(p: Planned, form: Form, reached: &mut HashMap<ActionId, Vec<State>>) -> Decision {
-    let witness = |goal: ActionId, reached: &HashMap<ActionId, Vec<State>>| {
+/// without a pair, the reachable pair that adds the fewest rows, then rows for MUMCUT's
+/// points that those leave out.
+fn decide(p: Planned, form: Form, reached: &HashMap<ActionId, Vec<State>>) -> Decision {
+    let witness = |goal: ActionId| {
         reached.get(&goal).cloned().map(|mut trace| {
             let last = trace.pop().expect("a witness has its step");
             (trace, State { action: Some(p.action), args: last.args, fields: last.fields })
         })
     };
-    let reachable: Vec<(Vec<Option<bool>>, bool)> = p
-        .searched
-        .iter()
-        .filter(|(_, _, goal)| reached.contains_key(goal))
-        .map(|(v, o, _)| (v.clone(), *o))
-        .collect();
-    let mut chosen: Vec<(Vec<Option<bool>>, bool, bool)> = Vec::new();
+    // Rows by the decision's own value: inside a quantifier, that is the body's value for
+    // the binding, which the require's outcome needn't follow.
+    let value = |v: &[Option<bool>]| eval_masked(&p.tree, v);
+    let mut reachable: Vec<Valued> = Vec::new();
+    for (v, _, goal) in &p.searched {
+        if reached.contains_key(goal) && !reachable.iter().any(|(w, _)| w == v) {
+            reachable.push((v.clone(), value(v)));
+        }
+    }
+    let mut chosen: Vec<(Vec<Option<bool>>, bool, RowKind)> = Vec::new();
     for v in &p.planned {
         let v = if form == Form::Masking { mask(&p.tree, v) } else { v.clone() };
         if !chosen.iter().any(|(w, ..)| *w == v) {
-            let o = eval_masked(&p.tree, &v);
-            chosen.push((v, o, true));
+            let o = value(&v);
+            chosen.push((v, o, RowKind::Planned));
         }
     }
     let n = p.conditions.len();
@@ -300,9 +331,9 @@ fn decide(p: Planned, form: Form, reached: &mut HashMap<ActionId, Vec<State>>) -
             }
         }
         if let Some((_, a, b)) = best {
-            let mut index = |x: (Vec<Option<bool>>, bool)| {
+            let mut index = |x: Valued| {
                 chosen.iter().position(|(w, ..)| *w == x.0).unwrap_or_else(|| {
-                    chosen.push((x.0, x.1, false));
+                    chosen.push((x.0, x.1, RowKind::Replacement));
                     chosen.len() - 1
                 })
             };
@@ -310,23 +341,90 @@ fn decide(p: Planned, form: Form, reached: &mut HashMap<ActionId, Vec<State>>) -
             pairs[c] = Some((i.min(j), i.max(j)));
         }
     }
-    let goal_of: HashMap<&Vec<Option<bool>>, ActionId> =
-        p.searched.iter().map(|(v, _, g)| (v, *g)).collect();
+    // MUMCUT: the points that catch an inserted or omitted condition, which MC/DC's pairs
+    // needn't include. Each is met by a reachable row, added greedily, or reported.
+    let mut unmet = Vec::new();
+    if p.exhaustive && form == Form::UniqueCause {
+        let terms = dnf(&p.tree);
+        let full =
+            |v: &[Option<bool>]| -> Vec<bool> { v.iter().map(|x| x.unwrap_or(false)).collect() };
+        let all_points: Vec<Vec<bool>> = (0..1u32 << n)
+            .map(|bits| (0..n).map(|i| bits >> (n - 1 - i) & 1 == 1).collect())
+            .collect();
+        let mut open: Vec<Req> = mumcut(&terms, n)
+            .into_iter()
+            .filter(|r| all_points.iter().any(|v| r.holds(&terms, v)))
+            .filter(|r| !chosen.iter().any(|(w, ..)| is_reachable(w) && r.holds(&terms, &full(w))))
+            .collect();
+        loop {
+            let best = reachable
+                .iter()
+                .filter(|(w, _)| !chosen.iter().any(|(x, ..)| x == w))
+                .map(|(w, o)| (open.iter().filter(|r| r.holds(&terms, &full(w))).count(), w, *o))
+                .max_by_key(|(k, ..)| *k);
+            match best {
+                Some((k, w, o)) if k > 0 => {
+                    let w = w.clone();
+                    open.retain(|r| !r.holds(&terms, &full(&w)));
+                    chosen.push((w, o, RowKind::Mumcut));
+                }
+                _ => break,
+            }
+        }
+        unmet = open.iter().map(|r| r.describe(&terms)).collect();
+    }
     let rows = chosen
         .into_iter()
-        .map(|(values, outcome, planned)| {
-            let witness = goal_of.get(&values).and_then(|g| witness(*g, reached));
-            Row { values, outcome, planned, witness }
+        .flat_map(|(values, own, kind)| {
+            let goals: Vec<(bool, ActionId)> = p
+                .searched
+                .iter()
+                .filter(|(v, ..)| *v == values)
+                .map(|(_, o, g)| (*o, *g))
+                .collect();
+            let mut rows: Vec<Row> = goals
+                .iter()
+                .filter_map(|&(outcome, g)| {
+                    witness(g).map(|w| Row {
+                        values: values.clone(),
+                        value: own,
+                        outcome,
+                        kind,
+                        witness: Some(w),
+                    })
+                })
+                .collect();
+            if rows.is_empty() {
+                let outcome = if p.within.is_none() { own } else { false };
+                rows.push(Row { values, value: own, outcome, kind, witness: None });
+            }
+            rows
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // Pairs index the rows by values; with two outcomes a row is listed twice, so map each
+    // pair to the first listing of each of its rows.
+    let keys: Vec<Vec<Option<bool>>> = {
+        let mut seen: Vec<Vec<Option<bool>>> = Vec::new();
+        for r in &rows {
+            if !seen.contains(&r.values) {
+                seen.push(r.values.clone());
+            }
+        }
+        seen
+    };
+    let first = |k: usize| rows.iter().position(|r| r.values == keys[k]).expect("listed");
+    let pairs = pairs.into_iter().map(|p| p.map(|(a, b)| (first(a), first(b)))).collect();
     Decision {
         action: p.action,
         index: p.index,
         part: p.part,
         span: p.span,
+        within: p.within,
         conditions: p.conditions,
+        labels: p.labels,
         rows,
         pairs,
+        unmet,
         form,
     }
 }
@@ -335,6 +433,238 @@ fn decide(p: Planned, form: Form, reached: &mut HashMap<ActionId, Vec<State>>) -
 fn eval_masked(t: &Tree, row: &[Option<bool>]) -> bool {
     let full: Vec<bool> = row.iter().map(|v| v.unwrap_or(false)).collect();
     eval_short(t, &full, &mut vec![false; row.len()])
+}
+
+/// A term of a disjunctive normal form: each condition it reads, with the value it needs.
+type Term = Vec<(usize, bool)>;
+
+/// `t` as a sum of products, without contradictory terms or terms another term absorbs.
+fn dnf(t: &Tree) -> Vec<Term> {
+    fn go(t: &Tree, neg: bool) -> Vec<Term> {
+        match t {
+            Tree::Leaf(i) => vec![vec![(*i, !neg)]],
+            Tree::Not(x) => go(x, !neg),
+            Tree::And(l, r) | Tree::Or(l, r) => {
+                let (a, b) = (go(l, neg), go(r, neg));
+                if matches!(t, Tree::And(..)) != neg {
+                    let mut out = Vec::new();
+                    for x in &a {
+                        for y in &b {
+                            let mut m = x.clone();
+                            for lit in y {
+                                if !m.contains(lit) {
+                                    m.push(*lit);
+                                }
+                            }
+                            if !m.iter().any(|(i, v)| m.contains(&(*i, !v))) {
+                                m.sort();
+                                out.push(m);
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    a.into_iter().chain(b).collect()
+                }
+            }
+        }
+    }
+    let mut terms = go(t, false);
+    terms.sort();
+    terms.dedup();
+    let all = terms.clone();
+    terms.retain(|t| !all.iter().any(|u| u != t && u.iter().all(|l| t.contains(l))));
+    terms
+}
+
+/// A point MUMCUT asks for (Chen and Lau, 2001), over a DNF's terms.
+#[derive(Debug, Clone)]
+enum Req {
+    /// A unique true point of term `t`: it alone is true. With `c`, also that condition, one
+    /// `t` doesn't read, has that value (MUTP), so a condition wrongly added to `t` shows.
+    Utp { t: usize, c: Option<(usize, bool)> },
+    /// A near false point of term `t` for its literal `l`: the decision is false, and flipping
+    /// `l` alone makes `t` true. With `c`, as for `Utp` (MNFP), so an omitted one shows.
+    Nfp { t: usize, l: usize, c: Option<(usize, bool)> },
+}
+
+impl Req {
+    fn holds(&self, terms: &[Term], v: &[bool]) -> bool {
+        let sat = |t: &Term| t.iter().all(|&(i, b)| v[i] == b);
+        let c_ok = |c: &Option<(usize, bool)>| c.is_none_or(|(i, b)| v[i] == b);
+        match self {
+            Req::Utp { t, c } => {
+                sat(&terms[*t])
+                    && terms.iter().enumerate().all(|(u, x)| u == *t || !sat(x))
+                    && c_ok(c)
+            }
+            Req::Nfp { t, l, c } => {
+                let (i, b) = terms[*t][*l];
+                v[i] != b
+                    && terms[*t].iter().enumerate().all(|(k, &(j, w))| k == *l || v[j] == w)
+                    && terms.iter().all(|x| !sat(x))
+                    && c_ok(c)
+            }
+        }
+    }
+
+    fn describe(&self, terms: &[Term]) -> String {
+        let show = |t: &Term| {
+            t.iter()
+                .map(|(i, b)| format!("{}c{}", if *b { "" } else { "!" }, i + 1))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        };
+        let with = |c: &Option<(usize, bool)>| match c {
+            Some((i, b)) => format!(" with c{} {}", i + 1, if *b { "true" } else { "false" }),
+            None => String::new(),
+        };
+        match self {
+            Req::Utp { t, c } => {
+                format!("a point where only `{}` holds{}", show(&terms[*t]), with(c))
+            }
+            Req::Nfp { t, l, c } => {
+                let (i, _) = terms[*t][*l];
+                format!(
+                    "a false point one flip of c{} from `{}`{}",
+                    i + 1,
+                    show(&terms[*t]),
+                    with(c)
+                )
+            }
+        }
+    }
+}
+
+/// MUMCUT's points for `terms` over `n` conditions: MUTP, MNFP, and a unique true point and
+/// near false points for each term (CUTPNFP's, which the MC/DC pairs mostly give already).
+fn mumcut(terms: &[Term], n: usize) -> Vec<Req> {
+    let mut out = Vec::new();
+    for (t, term) in terms.iter().enumerate() {
+        let outside: Vec<usize> = (0..n).filter(|i| !term.iter().any(|(j, _)| j == i)).collect();
+        let cs = std::iter::once(None)
+            .chain(outside.iter().flat_map(|&i| [Some((i, true)), Some((i, false))]))
+            .collect::<Vec<_>>();
+        for &c in &cs {
+            out.push(Req::Utp { t, c });
+        }
+        for l in 0..term.len() {
+            for &c in &cs {
+                out.push(Req::Nfp { t, l, c });
+            }
+        }
+    }
+    out
+}
+
+/// A decision to cover in a require: the require itself when it has `||`, and each quantifier
+/// body inside it of several conditions, with the binders that lead to it.
+struct Spec {
+    cond: Expr,
+    path: Vec<(spock_ir::LocalId, spock_ir::Domain)>,
+    within: Option<Span>,
+}
+
+fn specs(
+    cond: &Expr,
+    path: Vec<(spock_ir::LocalId, spock_ir::Domain)>,
+    within: Option<Span>,
+    out: &mut Vec<Spec>,
+) {
+    let mut leaves = Vec::new();
+    let t = tree(cond, &mut leaves);
+    if (within.is_none() && has_or(&t)) || (within.is_some() && leaves.len() >= 2) {
+        out.push(Spec { cond: cond.clone(), path: path.clone(), within });
+    }
+    for leaf in &leaves {
+        if let ExprKind::Quant { binders, body, .. } = &leaf.kind {
+            let mut p = path.clone();
+            p.extend(binders.iter().cloned());
+            specs(body, p, Some(leaf.span), out);
+        }
+    }
+}
+
+/// `e` with each `S { f: x, .. } in s` among its conditions written as `any v in s { v.f == x
+/// && .. }`, which holds for the same states, so each field is a condition of its own.
+fn unfold(e: &Expr, locals: &mut Vec<spock_ir::Local>, program: &Program) -> Expr {
+    let mut out = e.clone();
+    match &mut out.kind {
+        ExprKind::Unary(UnOp::Not, x) => **x = unfold(x, locals, program),
+        ExprKind::Binary(BinOp::And | BinOp::Or | BinOp::Implies, l, r) => {
+            **l = unfold(l, locals, program);
+            **r = unfold(r, locals, program);
+        }
+        ExprKind::Quant { body, .. } => **body = unfold(body, locals, program),
+        ExprKind::Binary(BinOp::In, x, s) => {
+            if let (ExprKind::Struct(tid, fields), Type::Set(elem)) = (&x.kind, program.ty(s.ty))
+                && let spock_ir::TypeDefKind::Struct(decl) = &program.def(*tid).kind
+                && !fields.is_empty()
+            {
+                let local = spock_ir::LocalId(locals.len() as u32);
+                locals.push(spock_ir::Local {
+                    name: program.def(*tid).name.to_lowercase(),
+                    ty: *elem,
+                    span: x.span,
+                });
+                let var = Expr { kind: ExprKind::Local(local), ty: *elem, span: x.span };
+                let mut body: Option<Expr> = None;
+                for (k, (value, field)) in fields.iter().zip(decl).enumerate() {
+                    let eq = Expr {
+                        kind: ExprKind::Binary(
+                            BinOp::Eq,
+                            Box::new(Expr {
+                                kind: ExprKind::Field(Box::new(var.clone()), k as u32),
+                                ty: field.ty,
+                                span: value.span,
+                            }),
+                            Box::new(value.clone()),
+                        ),
+                        ty: e.ty,
+                        span: value.span,
+                    };
+                    body = Some(match body {
+                        None => eq,
+                        Some(b) => Expr {
+                            kind: ExprKind::Binary(BinOp::And, Box::new(b), Box::new(eq)),
+                            ty: e.ty,
+                            span: e.span,
+                        },
+                    });
+                }
+                out = Expr {
+                    kind: ExprKind::Quant {
+                        exists: true,
+                        binders: vec![(local, spock_ir::Domain::Set((**s).clone()))],
+                        body: Box::new(body.expect("a struct with fields")),
+                    },
+                    ty: e.ty,
+                    span: e.span,
+                };
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A condition `unfold` made, `v.f == x`, labelled `v.f ==` for reports.
+fn label(
+    leaf: &Expr,
+    locals: &[spock_ir::Local],
+    made: usize,
+    program: &Program,
+) -> Option<String> {
+    if let ExprKind::Binary(BinOp::Eq, l, _) = &leaf.kind
+        && let ExprKind::Field(v, k) = &l.kind
+        && let ExprKind::Local(id) = v.kind
+        && id.index() >= made
+        && let Type::Def(tid) = program.ty(v.ty)
+        && let spock_ir::TypeDefKind::Struct(decl) = &program.def(*tid).kind
+    {
+        return Some(format!("{}.{} ==", locals[id.index()].name, decl[*k as usize].name));
+    }
+    None
 }
 
 /// The program with a row action and a goal action for every row searched, and `next`
@@ -362,103 +692,160 @@ fn augment(program: &Program, form: Form) -> (Program, Vec<Planned>) {
             .flat_map(|(i, &n)| (1..=n).map(move |j| (i as u32 + 1, (n > 1).then_some(j))))
             .collect();
         original.body = split(&original.body);
+        let made = original.locals.len();
         let mut conds = Vec::new();
         require_conds(&original.body, &mut conds);
-        for (k, cond) in conds.into_iter().enumerate() {
+        let conds: Vec<Expr> =
+            conds.iter().map(|c| unfold(c, &mut original.locals, program)).collect();
+        for (k, cond) in conds.iter().enumerate() {
             let (index, part) = places[k];
-            let mut leaves = Vec::new();
-            let t = tree(&cond, &mut leaves);
-            if !has_or(&t) {
-                continue;
-            }
-            let n = leaves.len();
-            let plan = rows(&t, n);
-            // The rows to search for: all of them for a small decision, else the plan.
-            let mut search: Vec<Vec<Option<bool>>> = if n <= MAX_ALL_ROWS {
-                (0..1u32 << n)
-                    .map(|bits| (0..n).map(|i| Some(bits >> (n - 1 - i) & 1 == 1)).collect())
-                    .collect()
-            } else {
-                plan.clone()
-            };
-            if form == Form::Masking {
-                search = search.iter().map(|v| mask(&t, v)).collect();
-            }
-            let mut seen = HashSet::new();
-            search.retain(|v| seen.insert(v.clone()));
-            let mut searched = Vec::new();
-            for (r, values) in search.into_iter().enumerate() {
-                let outcome = eval_masked(&t, &values);
-                let row_action = ActionId(out.actions.len() as u32);
-                let mut body = original.body.clone();
-                let literal = row_pred(&leaves, &values, bool_ty, cond.span);
-                replace(&mut body, k, &mut 0, &literal);
-                // Only steps through this require count: another branch of the action, which
-                // doesn't read it, must not enable the row.
-                only_through(&mut body, k, &mut 0, false);
-                out.actions.push(Action {
-                    name: format!("{}%{}:{}", original.name, k + 1, r + 1),
-                    params: original.params,
-                    locals: original.locals.clone(),
-                    body,
-                    span: original.span,
-                });
-                let goal = ActionId(out.actions.len() as u32);
-                let params = &original.locals[..original.params as usize];
-                let args: Vec<Expr> = params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| Expr {
-                        kind: ExprKind::Local(spock_ir::LocalId(i as u32)),
-                        ty: l.ty,
-                        span: l.span,
-                    })
-                    .collect();
-                let enabled = |a: ActionId| Expr {
-                    kind: ExprKind::Enabled(a, args.clone()),
-                    ty: bool_ty,
-                    span: cond.span,
+            let mut found = Vec::new();
+            specs(cond, vec![], None, &mut found);
+            for spec in found {
+                // A quantifier body's condition can be undefined for a binding the
+                // quantifier's short circuit never reaches; masking leaves bodies out.
+                if spec.within.is_some() && form == Form::Masking {
+                    continue;
+                }
+                let mut leaves = Vec::new();
+                let t = tree(&spec.cond, &mut leaves);
+                let n = leaves.len();
+                let plan = rows(&t, n);
+                let exhaustive = n <= MAX_ALL_ROWS;
+                let mut search: Vec<Vec<Option<bool>>> = if exhaustive {
+                    (0..1u32 << n)
+                        .map(|bits| (0..n).map(|i| Some(bits >> (n - 1 - i) & 1 == 1)).collect())
+                        .collect()
+                } else {
+                    plan.clone()
                 };
-                let mut test = enabled(row_action);
-                if !outcome {
-                    test = Expr {
-                        kind: ExprKind::Binary(
-                            BinOp::And,
-                            Box::new(test),
-                            Box::new(Expr {
-                                kind: ExprKind::Unary(UnOp::Not, Box::new(enabled(action))),
+                if form == Form::Masking {
+                    search = search.iter().map(|v| mask(&t, v)).collect();
+                }
+                let mut seen = HashSet::new();
+                search.retain(|v| seen.insert(v.clone()));
+                let mut searched = Vec::new();
+                for values in search {
+                    let pred = row_pred(&leaves, &values, bool_ty, spec.cond.span);
+                    // At the top, the row decides the require. Inside a quantifier, it is a
+                    // binding's, and the require may go either way: one goal for each.
+                    let variants: Vec<(bool, Expr)> = if spec.within.is_none() {
+                        vec![(eval_masked(&t, &values), pred)]
+                    } else {
+                        let witness = Expr {
+                            kind: ExprKind::Quant {
+                                exists: true,
+                                binders: spec.path.clone(),
+                                body: Box::new(pred),
+                            },
+                            ty: bool_ty,
+                            span: spec.cond.span,
+                        };
+                        [true, false]
+                            .into_iter()
+                            .map(|o| {
+                                let whole = if o {
+                                    cond.clone()
+                                } else {
+                                    Expr {
+                                        kind: ExprKind::Unary(UnOp::Not, Box::new(cond.clone())),
+                                        ty: bool_ty,
+                                        span: cond.span,
+                                    }
+                                };
+                                let both = Expr {
+                                    kind: ExprKind::Binary(
+                                        BinOp::And,
+                                        Box::new(whole),
+                                        Box::new(witness.clone()),
+                                    ),
+                                    ty: bool_ty,
+                                    span: cond.span,
+                                };
+                                (o, both)
+                            })
+                            .collect()
+                    };
+                    for (outcome, literal) in variants {
+                        let r = searched.len() + 1;
+                        let row_action = ActionId(out.actions.len() as u32);
+                        let mut body = original.body.clone();
+                        replace(&mut body, k, &mut 0, &literal);
+                        // Only steps through this require count: another branch of the
+                        // action, which doesn't read it, must not enable the row.
+                        only_through(&mut body, k, &mut 0, false);
+                        let d = planned.len();
+                        out.actions.push(Action {
+                            name: format!("{}%{}.{}:{}", original.name, k + 1, d, r),
+                            params: original.params,
+                            locals: original.locals.clone(),
+                            body,
+                            span: original.span,
+                        });
+                        let goal = ActionId(out.actions.len() as u32);
+                        let params = &original.locals[..original.params as usize];
+                        let args: Vec<Expr> = params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| Expr {
+                                kind: ExprKind::Local(spock_ir::LocalId(i as u32)),
+                                ty: l.ty,
+                                span: l.span,
+                            })
+                            .collect();
+                        let enabled = |a: ActionId| Expr {
+                            kind: ExprKind::Enabled(a, args.clone()),
+                            ty: bool_ty,
+                            span: cond.span,
+                        };
+                        let mut test = enabled(row_action);
+                        if !outcome {
+                            test = Expr {
+                                kind: ExprKind::Binary(
+                                    BinOp::And,
+                                    Box::new(test),
+                                    Box::new(Expr {
+                                        kind: ExprKind::Unary(UnOp::Not, Box::new(enabled(action))),
+                                        ty: bool_ty,
+                                        span: cond.span,
+                                    }),
+                                ),
                                 ty: bool_ty,
                                 span: cond.span,
-                            }),
-                        ),
-                        ty: bool_ty,
-                        span: cond.span,
-                    };
+                            };
+                        }
+                        out.actions.push(Action {
+                            name: format!("{}?{}.{}:{}", original.name, k + 1, d, r),
+                            params: original.params,
+                            locals: params.to_vec(),
+                            body: Step::If {
+                                cond: test,
+                                then: Box::new(Step::Yield(args[0].clone())),
+                                otherwise: Box::new(Step::Stop),
+                            },
+                            span: original.span,
+                        });
+                        goals.push((action, goal, cond.span, params[0].ty));
+                        searched.push((values.clone(), outcome, goal));
+                    }
                 }
-                out.actions.push(Action {
-                    name: format!("{}?{}:{}", original.name, k + 1, r + 1),
-                    params: original.params,
-                    locals: params.to_vec(),
-                    body: Step::If {
-                        cond: test,
-                        then: Box::new(Step::Yield(args[0].clone())),
-                        otherwise: Box::new(Step::Stop),
-                    },
-                    span: original.span,
+                planned.push(Planned {
+                    action,
+                    index,
+                    part,
+                    span: spec.cond.span,
+                    within: spec.within,
+                    conditions: leaves.iter().map(|l| l.span).collect(),
+                    labels: leaves
+                        .iter()
+                        .map(|l| label(l, &original.locals, made, program))
+                        .collect(),
+                    tree: t,
+                    planned: plan,
+                    searched,
+                    exhaustive,
                 });
-                goals.push((action, goal, cond.span, params[0].ty));
-                searched.push((values, outcome, goal));
             }
-            planned.push(Planned {
-                action,
-                index,
-                part,
-                span: cond.span,
-                conditions: leaves.iter().map(|l| l.span).collect(),
-                tree: t,
-                planned: plan,
-                searched,
-            });
         }
     }
     let mut body = out.actions[next.index()].body.clone();
@@ -597,6 +984,23 @@ mod tests {
             ),
             5,
         );
+    }
+
+    #[test]
+    fn mumcut_asks_for_the_point_an_inserted_condition_changes() {
+        // a || (b && c): the bug `(a && c) || (b && c)` differs only where a alone holds and
+        // c is false, which MUTP asks for and the N+1 rows don't have.
+        let t = Tree::Or(leaf(0), Box::new(Tree::And(leaf(1), leaf(2))));
+        let terms = dnf(&t);
+        assert_eq!(terms, vec![vec![(0, true)], vec![(1, true), (2, true)]]);
+        let reqs = mumcut(&terms, 3);
+        let point = [true, false, false];
+        assert!(reqs.iter().any(
+            |r| matches!(r, Req::Utp { t: 0, c: Some((2, false)) }) && r.holds(&terms, &point)
+        ));
+        let planned: Vec<Vec<bool>> =
+            rows(&t, 3).iter().map(|r| r.iter().map(|v| v.unwrap()).collect()).collect();
+        assert!(!planned.contains(&point.to_vec()));
     }
 
     #[test]
