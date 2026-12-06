@@ -4127,40 +4127,48 @@ impl<'a> Lowerer<'a> {
         if let Some(message) = problem {
             return err(value.span, message);
         }
-        // A call on a state another call bound is a second step.
-        let mut todo = vec![(&self.program.actions[id.index()].body, Vec::new())];
-        while let Some((step, mut bound)) = todo.pop() {
+        // Each call is a step of the line, so a path's calls form one chain: the first on
+        // `self`, each one after on the state the call before it gave (RFD0008 slice 2,
+        // phase B). A call on any other state would be a branch, not a step after the last.
+        let mut todo = vec![(&self.program.actions[id.index()].body, None)];
+        while let Some((step, last)) = todo.pop() {
             match step {
                 ir::Step::Yield(_) | ir::Step::Stop | ir::Step::Random { .. } => {}
                 ir::Step::Let { then, .. } | ir::Step::OneOf { then, .. } => {
-                    todo.push((then, bound))
+                    todo.push((then, last))
                 }
-                ir::Step::Any(branches) => {
-                    todo.extend(branches.iter().map(|b| (b, bound.clone())));
-                }
+                ir::Step::Any(branches) => todo.extend(branches.iter().map(|b| (b, last))),
                 ir::Step::If { then, otherwise, .. } => {
-                    todo.push((otherwise, bound.clone()));
-                    todo.push((then, bound));
+                    todo.push((otherwise, last));
+                    todo.push((then, last));
                 }
-                ir::Step::Match { arms, .. } => {
-                    todo.extend(arms.iter().map(|(_, b)| (b, bound.clone())));
-                }
+                ir::Step::Match { arms, .. } => todo.extend(arms.iter().map(|(_, b)| (b, last))),
                 ir::Step::Bind { local, action, args, then } => {
-                    let on_bound = args.first().is_some_and(
-                        |a| matches!(a.kind, ir::ExprKind::Local(l) if bound.contains(&l)),
-                    );
-                    if on_bound {
+                    let on = args.first().and_then(|a| match a.kind {
+                        ir::ExprKind::Local(l) => Some(l),
+                        _ => None,
+                    });
+                    let callee_self = self.program.actions[action.index()]
+                        .locals
+                        .first()
+                        .is_some_and(|l| l.name == "self");
+                    let expected = last.unwrap_or(ir::LocalId(0));
+                    if callee_self && on != Some(expected) {
                         let callee = &self.program.actions[action.index()].name;
+                        let after = match last {
+                            None => "a line's first step is a call on `self`".to_owned(),
+                            Some(l) => format!(
+                                "a line's next step is a call on `{}`, the state the call before \
+                                 it gave",
+                                self.program.actions[id.index()].locals[l.index()].name
+                            ),
+                        };
                         return err(
                             value.span,
-                            format!(
-                                "{name} calls {callee} on a state another call gave: a line maps \
-                                 to one step of next, or none, until chained steps come"
-                            ),
+                            format!("{name} calls {callee} on another state: {after}"),
                         );
                     }
-                    bound.push(*local);
-                    todo.push((then, bound));
+                    todo.push((then, Some(*local)));
                 }
             }
         }

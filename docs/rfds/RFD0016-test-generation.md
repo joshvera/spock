@@ -218,6 +218,37 @@ every require holds, which is the action's witness. Goals and paths are orthogon
 goal can be reached by any path strategy (see Future possibilities), and probes apply at
 every state a path reaches.
 
+`--cover writes` (built on branch `cover-writes`): guards say when an action may step,
+not what it writes, and a guard goal never asks for a state where a wrong write would show.
+A new leader that re-proposes the lowest-ballot vote instead of the highest passes every
+guard goal: none needs two votes in different ballots with different values. For each
+expression a step computes (each `let`'s value and the state it yields, and the bodies of
+the functions they call, each call site apart), a small set of plausible wrong versions:
+
+- `boundary`: `<` for `<=`, `>` for `>=`, and back; `flip`: `>=` for `<=`, `>` for `<`;
+- `extremum`: `min` for `max` and back;
+- `drop-condition`: one side of `&&` or `||` left out; `drop-filter`: a comprehension's
+  filter left out; `branch`: an `if` that always takes one branch;
+- `keep-old`: one path of an update left out; `keep-old-when-set`: left out only once it
+  holds something other than its initial value (the first write happens, a later one
+  doesn't; plain `keep-old` is met by the first write, where such a bug is right);
+- `drop-set-op`: `a` for `a | b` or `a - b`, as a message not sent;
+- `read-init`: a read of the state replaced by the initial value of what it reads, so a
+  write that doesn't depend on it differs (data flow, within one step).
+
+Each wrong version is a goal: a state and arguments where the action takes the input and
+the wrong version would yield a different state, where it is defined (a `choose` with no
+element, or `max` of nothing, is a spec artifact, not a write). It is weak mutation of the
+model, the encoding of Aichernig and Jöbstl: a stutter goal action that runs the action's
+body with the mutated value computed beside the original, and yields `self` where they
+differ; guards read the original values. Nothing about what the model means changes, and
+only the input is pinned, `ACTION.writeK.json`, ending in an input the model takes; the
+verdict is `spock trace` on the state the implementation then writes. A goal no reachable
+state meets is a wrong version the model can't tell from itself at these bounds (reported
+as such): wider bounds may separate them, as Multi-Paxos's lowest-ballot vote needs three
+ballots. A wrong write to a field the driver doesn't observe is only caught if it reaches
+one that is.
+
 Each goal is a reachability question over states and arguments, so it is checked like an
 invariant: the engine looks for a state where `any args { goal }` holds and reports the
 shortest behavior to it, plus the arguments. The JSON adds, per goal, the action, the

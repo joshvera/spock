@@ -1071,6 +1071,7 @@ fn corpus_census() {
                 label.as_str(),
                 "ewd998.spock::four"
                     | "ewd998_chan.spock::four"
+                    | "ewd998_chan.spock::trace"
                     | "ewd998_pcal.spock::four"
                     | "lamport_mutex.spock::four"
                     | "paxos_commit.spock::three"
