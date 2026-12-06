@@ -621,3 +621,181 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
 }
+
+/// A channel whose system doesn't log losses, and a seek model whose search invariant's
+/// violation is the goal: message 1 in flight.
+const SEEK: &str = r#"
+struct State {
+    inbox: Set<Int>,
+    got: Set<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { inbox: {}, got: {} }
+    }
+
+    action send(self, m: Int) -> State {
+        require !(m in self.inbox) && !(m in self.got);
+        Self { ..self, inbox: self.inbox | {m} }
+    }
+
+    action recv(self, m: Int) -> State {
+        require m in self.inbox;
+        Self { ..self, inbox: self.inbox - {m}, got: self.got | {m} }
+    }
+
+    action lose(self, m: Int) -> State {
+        require m in self.inbox;
+        Self { ..self, inbox: self.inbox - {m} }
+    }
+
+    action next(self) -> State {
+        any m in 0..3 { any { self.send(m), self.recv(m), self.lose(m) } }
+    }
+
+    fn no_one_in_flight(self) -> Bool { !(1 in self.inbox) }
+}
+
+model checked {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    hidden = [State::lose];
+}
+
+model seek_one_in_flight {
+    ..checked;
+    invariants = [State::no_one_in_flight];
+    expect = invariant(State::no_one_in_flight);
+}
+"#;
+
+const SENT: &str = "State::init\n  inbox = {}\n  got = {}\nState::send(1)\n";
+
+fn seek_dir() -> tempfile::TempDir {
+    let received = format!("{SENT}State::recv(1)\n");
+    let unsure = format!("{SENT}State::send(2)\n");
+    let wrong = format!("{SENT}State::recv(2)\n");
+    dir(&[
+        ("seek.spock", SEEK),
+        ("sent.trace", SENT),
+        ("received.trace", &received),
+        ("unsure.trace", &unsure),
+        ("wrong.trace", &wrong),
+    ])
+}
+
+fn goal_args<'a>(trace: &'a str, goal: &'a str) -> [&'a str; 7] {
+    ["trace", "seek.spock", trace, "--model", "checked", "--goal", goal]
+}
+
+#[test]
+fn a_goal_that_holds_in_every_candidate_state_passes() {
+    let d = seek_dir();
+    for goal in ["seek_one_in_flight", "State::no_one_in_flight", "no_one_in_flight"] {
+        let run = spock(d.path(), &goal_args("sent.trace", goal));
+        assert_eq!(run.code, 0, "{goal}: {}{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains(&format!("\ngoal {goal}: holds in all 1 candidate state\n")),
+            "{}",
+            run.stdout
+        );
+        let (code, v) = json(d.path(), &goal_args("sent.trace", goal));
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["outcome"]["kind"], "matches");
+        assert_eq!(
+            v["goal"],
+            serde_json::json!({"name": "State::no_one_in_flight", "holds": "all", "holding": 1,
+                               "candidates": 1})
+        );
+        assert!(v.get("gates").is_none(), "{v}");
+    }
+    // Without --goal, the report has no goal.
+    let (code, v) = json(d.path(), &["trace", "seek.spock", "sent.trace", "--model", "checked"]);
+    assert_eq!(code, 0);
+    assert!(v.get("goal").is_none() && v.get("gates").is_none(), "{v}");
+}
+
+#[test]
+fn a_goal_a_hidden_step_may_have_undone_is_inconclusive_and_exits_16() {
+    let d = seek_dir();
+    // Message 1 may have been lost, unlogged, before 2 was sent.
+    let args = goal_args("unsure.trace", "seek_one_in_flight");
+    let run = spock(d.path(), &args);
+    assert_eq!(run.code, 16, "{}{}", run.stdout, run.stderr);
+    let line = "goal seek_one_in_flight: holds in 1 of 2 candidate states (inconclusive: observe \
+                more fields or stop hiding actions)";
+    assert!(run.stdout.contains(&format!("\n{line}\n")), "{}", run.stdout);
+    assert!(!run.stdout.contains("trace coverage failed"), "{}", run.stdout);
+    let (code, v) = json(d.path(), &args);
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(v["outcome"]["errors"], serde_json::json!([line]));
+    assert_eq!(v["goal"]["holds"], "some");
+    assert_eq!(
+        v["gates"],
+        serde_json::json!([{"kind": "goal", "name": "State::no_one_in_flight", "holds": "some",
+                            "holding": 1, "candidates": 2}])
+    );
+    // A matching trace's behavior is still reported.
+    assert_eq!(v["matched"], 3);
+}
+
+#[test]
+fn a_goal_the_run_went_past_exits_16_with_none() {
+    let d = seek_dir();
+    let args = goal_args("received.trace", "State::no_one_in_flight");
+    let run = spock(d.path(), &args);
+    assert_eq!(run.code, 16, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "\ngoal State::no_one_in_flight: holds in none of 1 candidate state (the run took a \
+             branch away from the goal; retry with another seed)\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    let (code, v) = json(d.path(), &args);
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(v["gates"][0]["holds"], "none");
+    assert_eq!(v["gates"][0]["candidates"], 1);
+    // With another gate failing too, both are listed, the goal's last.
+    let args = [&args[..], &["--require-actions", "lose"]].concat();
+    let (code, v) = json(d.path(), &args);
+    assert_eq!(code, 16, "{v}");
+    let errors = v["outcome"]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{v}");
+    assert!(errors[1].as_str().unwrap().starts_with("goal State::no_one_in_flight: holds in none"));
+}
+
+#[test]
+fn a_mismatch_or_an_error_comes_before_the_goal() {
+    let d = seek_dir();
+    // No behavior receives 2, which was never sent.
+    let (code, v) = json(d.path(), &goal_args("wrong.trace", "seek_one_in_flight"));
+    assert_eq!(code, 14, "{v}");
+    assert_eq!(v["outcome"]["kind"], "diverges");
+    assert!(v.get("goal").is_none() && v.get("gates").is_none(), "{v}");
+    // Checked against the seek model itself, the search invariant fails: 12, not a goal.
+    let args = ["trace", "seek.spock", "sent.trace", "--model", "seek_one_in_flight"];
+    let (code, v) = json(d.path(), &[&args[..], &["--goal", "seek_one_in_flight"]].concat());
+    assert_eq!(code, 12, "{v}");
+    assert_eq!(v["outcome"]["kind"], "invariant");
+    assert!(v.get("goal").is_none(), "{v}");
+    // A goal that names nothing, or a model that has no search invariant, is an error.
+    for (goal, says) in [
+        ("missing", "the goal missing names no function"),
+        ("checked", "--goal checked: a seek model names its search invariant"),
+    ] {
+        let run = spock(d.path(), &goal_args("sent.trace", goal));
+        assert_eq!(run.code, 150, "{goal}: {}{}", run.stdout, run.stderr);
+        let (code, v) = json(d.path(), &goal_args("sent.trace", goal));
+        assert_eq!(code, 150, "{v}");
+        assert_eq!(v["outcome"]["kind"], "error");
+        assert!(v["outcome"]["message"].as_str().unwrap().starts_with(says), "{v}");
+    }
+}
