@@ -333,6 +333,9 @@ fn run(
             return progress.report(started, outcome);
         }
     }
+    if let Err(outcome) = progress.close(model, &mut machines) {
+        return progress.report(started, outcome);
+    }
     let outcome = Outcome::Matches { behavior: progress.behavior(model) };
     progress.report(started, outcome)
 }
@@ -667,6 +670,19 @@ impl Progress {
                 Err(outcome)
             }
         }
+    }
+
+    /// Checks the states hidden steps reach from those the run could be in after the last
+    /// event: a behavior may go on past the last line, and every state a matching behavior
+    /// can reach is checked (RFD0008).
+    fn close<'m>(&mut self, model: &'m Model, machines: &mut Machines<'m>) -> Result<(), Outcome> {
+        let Machines { heap, vm, checks } = machines;
+        let last = self.matched.saturating_sub(1);
+        let (events, lines) = (&self.events[..], &self.lines[..]);
+        let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
+        let closed = check.close(heap, vm, checks, last, &self.states);
+        (self.generated, self.most) = (check.generated, check.most);
+        closed
     }
 
     /// [`Session::behavior`].
@@ -1475,6 +1491,28 @@ impl<'s> Check<'_, 's> {
 
     /// The states the run could be in after event `i`, from the states `before` it could be
     /// in after the event before it.
+    /// Closes `states`, those the run could be in after the event `last`, under hidden steps,
+    /// checking every state and step they reach as between two events. A behavior may go on
+    /// past the last line (RFD0008), so a hidden step there that breaks an invariant is a
+    /// violation at `last`.
+    fn close(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+        last: usize,
+        states: &[u32],
+    ) -> Result<(), Outcome> {
+        if !self.m.any_hidden {
+            return Ok(());
+        }
+        // With no events, `step_many` takes only hidden steps.
+        match self.step_many(heap, vm, checks, &[], states) {
+            Ok(_) => Ok(()),
+            Err(stop) => Err(self.stopped(last, stop)),
+        }
+    }
+
     fn step(
         &mut self,
         heap: &mut Heap<'s>,

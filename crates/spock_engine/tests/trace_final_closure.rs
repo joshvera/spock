@@ -1,8 +1,10 @@
-//! Hidden steps after the last line (RFD0008). Hidden steps come between any two events, so
-//! every state before an event is closed under them and checked. After the last event a match
-//! needs none, and the states they would reach there aren't checked: a hidden step that only
-//! the last event enables, and that breaks an invariant, isn't a violation. These tests pin
-//! that down, for one trace and for several logs, and check that one log gives the answer one
+//! Hidden steps after the last line (RFD0008). A behavior matching a trace may go on past its
+//! last line, and every state a behavior matching the trace up to an event can reach is
+//! checked. So the states after the last event are closed under hidden steps and checked, as
+//! every state before an event is: a hidden step that only the last event enables, and that
+//! breaks an invariant, is a violation at the last event. A match itself needs no hidden step
+//! after the last line, so closing never turns a match into a divergence. These tests pin that
+//! down, for one trace and for several logs, and check that one log gives the answer one
 //! trace does on a model with a hidden action and an invariant.
 
 use spock_engine::{
@@ -93,20 +95,24 @@ fn a_hidden_step_between_lines_that_breaks_an_invariant_is_a_violation() {
 }
 
 #[test]
-fn a_hidden_step_only_the_last_line_enables_is_not_checked() {
-    // e then f, and h breaks the invariant from there: past the last line, so a match.
+fn a_hidden_step_only_the_last_line_enables_is_a_violation_at_that_line() {
+    // e then f, and h breaks the invariant from there, past the last line.
     let p = load(SPEC);
     let report = validate(&p, &trace(&p, &named(&["e", "f"])), &Options::default());
-    assert_matches(&report.outcome, "h after the last line");
+    assert_inv_violated(&report.outcome, "h after the last line");
+    let Outcome::InvariantViolated { at, behavior, .. } = &report.outcome else { unreachable!() };
+    assert_eq!(*at, 2, "the violation is at f, the last line");
+    // The behavior ends in h's state: a hidden step, no event.
+    let last = behavior.last().expect("a behavior");
+    assert_eq!(last.event, None, "{behavior:?}");
 }
 
 #[test]
-fn a_trace_of_one_line_is_not_closed_under_hidden_steps() {
+fn a_trace_of_one_line_is_closed_under_hidden_steps() {
     // x starts at 1, so h is enabled from the initial state, the only line.
     let p = load(&SPEC.replace("State { x: 0, y: 0, z: 0 }", "State { x: 1, y: 0, z: 0 }"));
     let report = validate(&p, &trace(&p, &[]), &Options::default());
-    assert_matches(&report.outcome, "h after the only line");
-    // One more line, and h's state is before it: checked.
+    assert_inv_violated(&report.outcome, "h after the only line");
     let report = validate(&p, &trace(&p, &named(&["e"])), &Options::default());
     assert_inv_violated(&report.outcome, "h before e");
 }
@@ -127,21 +133,23 @@ fn ordered_logs(p: &Program, edge: bool) -> Logs {
 }
 
 #[test]
-fn several_logs_dont_close_the_last_cut_either() {
+fn several_logs_close_the_last_cut_too() {
     let p = load(SPEC);
     for search in [Search::Breadth, Search::Depth] {
         let report = validate_logs(&p, &ordered_logs(&p, true), &Options::default(), search);
-        assert_matches(&report.report.outcome, &format!("{search:?}, f after e"));
+        assert_inv_violated(&report.report.outcome, &format!("{search:?}, f after e"));
     }
 }
 
 #[test]
 fn without_the_edge_an_order_with_h_before_the_last_event_is_a_violation() {
-    // f then e is an order too, and there h comes before e: breadth first finds it. Depth
-    // first stops at the first order that matches, so its answer depends on which it tries.
+    // f then e is an order too, and there h comes before e. Either way h's state is checked:
+    // before e, or after the last event, so depth first finds it whichever order it tries.
     let p = load(SPEC);
-    let report = validate_logs(&p, &ordered_logs(&p, false), &Options::default(), Search::Breadth);
-    assert_inv_violated(&report.report.outcome, "breadth first, no edge");
+    for search in [Search::Breadth, Search::Depth] {
+        let report = validate_logs(&p, &ordered_logs(&p, false), &Options::default(), search);
+        assert_inv_violated(&report.report.outcome, &format!("{search:?}, no edge"));
+    }
 }
 
 /// Every trace of up to `len` lines over the spec's actions and unnamed lines, each seeing
@@ -240,4 +248,16 @@ fn one_log_gives_the_answer_one_trace_does_with_a_hidden_action_and_an_invariant
 #[test]
 fn one_log_gives_the_answer_one_trace_does_with_a_hidden_action_alone() {
     assert_eq!(parity(&SPEC.replace("invariants = [State::inv];", "")), 0);
+}
+
+#[test]
+fn closing_after_the_last_line_never_turns_a_match_into_a_failure() {
+    // Without the invariant, h after the last line is just a state the run could be in.
+    let p = load(&SPEC.replace("invariants = [State::inv];", ""));
+    let one = validate(&p, &trace(&p, &named(&["e", "f"])), &Options::default());
+    assert_matches(&one.outcome, "one trace");
+    for search in [Search::Breadth, Search::Depth] {
+        let logs = validate_logs(&p, &ordered_logs(&p, true), &Options::default(), search);
+        assert_matches(&logs.report.outcome, &format!("{search:?}"));
+    }
 }

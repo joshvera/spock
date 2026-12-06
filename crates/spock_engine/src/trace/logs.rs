@@ -307,6 +307,11 @@ fn initial<'m>(
     }
 }
 
+/// The event a state at the last cut came after: the last of its behavior's.
+fn last_event(check: &Check, id: u32) -> usize {
+    check.behavior(id).iter().rev().find_map(|m| m.event).unwrap_or(0)
+}
+
 fn plus(cut: &[u32], log: usize) -> Box<[u32]> {
     let mut next: Box<[u32]> = cut.into();
     next[log] += 1;
@@ -341,6 +346,12 @@ fn breadth<'m>(
     let mut matched = shape.logs();
     loop {
         if let Some((_, states)) = layer.iter().find(|(cut, _)| shape.done(cut)) {
+            let Machines { heap, vm, checks } = machines;
+            if let Err(outcome) =
+                check.close(heap, vm, checks, last_event(&check, states[0]), states)
+            {
+                return (report(&check, matched, outcome), Vec::new());
+            }
             let behavior = check.behavior(states[0]);
             return (report(&check, matched, Outcome::Matches { behavior }), Vec::new());
         }
@@ -440,6 +451,10 @@ fn depth<'m>(
     while let Some((id, cut)) = stack.pop() {
         let matched: usize = cut.iter().map(|&c| c as usize).sum();
         if shape.done(&cut) {
+            let Machines { heap, vm, checks } = machines;
+            if let Err(outcome) = check.close(heap, vm, checks, last_event(&check, id), &[id]) {
+                return (report(&check, matched, seen.len(), outcome), Vec::new());
+            }
             let behavior = check.behavior(id);
             return (
                 report(&check, matched, seen.len(), Outcome::Matches { behavior }),
