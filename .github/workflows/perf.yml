@@ -6,7 +6,7 @@
 #
 # - perf: the fasttlc comparison's 14 models (bench/perf/models.txt) at 1 and 4 workers,
 #   against PERF_REFERENCE, with this build also run with packed seen sets off
-#   (SPOCK_PACK=0) so packing's own cost stays visible.
+#   (SPOCK_PACK=0, answers checked but not gated) so packing's own cost stays visible.
 # - cover: `--cover actions` and `guards` on the conformance testbed (bench/perf/cover.txt),
 #   against COVER_REFERENCE, the commit before 804f40d ("find each action's first step
 #   during the search"), and 804f40d itself.
@@ -89,7 +89,7 @@ jobs:
             --engine reference=bin/spock-reference/spock \
             --engine head=bin/spock-head/spock \
             --engine head-unpacked=bin/spock-head/spock,SPOCK_PACK=0 \
-            --out perf.json --table --check | tee perf.md
+            --out perf.json --table --check --gate head | tee perf.md
       - if: always() && hashFiles('perf.md') != ''
         run: |
           { echo "## perf vs $PERF_REFERENCE"; cat perf.md; } >> "$GITHUB_STEP_SUMMARY"

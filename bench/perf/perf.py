@@ -13,7 +13,8 @@ distinct states and depth (for `--cover`, the JSON minus `seconds`).
     python3 bench/perf/perf.py --engine ref=OLD --engine new=NEW \\
         --models bench/perf/models.txt --workers 1,4 --repeats 3 --out run.json
 
-`--check` compares every engine with the reference and exits 1 when any model:
+`--check` compares every engine with the reference (or only the `--gate` engines, for time
+and memory) and exits 1 when any model:
 - gives a different answer, or a run fails or times out;
 - takes longer than the reference by more than `--max-time` (default 15%) and by more than
   `--min-seconds` (default 0.25 s, so tiny models' noise doesn't count);
@@ -172,7 +173,8 @@ def ratio(new, old):
 
 
 def compare(points, ref, args):
-    """Problems of every engine against the reference."""
+    """Every engine's wrong answers, and the gated engines' regressions, against the
+    reference."""
     problems = []
     for p in points:
         r = p["engines"][ref]
@@ -185,6 +187,8 @@ def compare(points, ref, args):
                 continue
             if e["answer"] != r["answer"]:
                 problems.append(f"{where}: answer differs from {ref}")
+            if args.gate is not None and name not in args.gate:
+                continue
             dt = e["wall"] - r["wall"]
             if dt > args.min_seconds and ratio(e["wall"], r["wall"]) > 1 + args.max_time:
                 problems.append(f"{where}: {e['wall']:.2f}s vs {r['wall']:.2f}s "
@@ -272,6 +276,9 @@ def main():
     ap.add_argument("--load", help="read runs from this JSON file instead of measuring")
     ap.add_argument("--table", action="store_true", help="print a Markdown table")
     ap.add_argument("--check", action="store_true", help="exit 1 on a regression")
+    ap.add_argument("--gate", default=None, type=lambda s: s.split(","),
+                    help="comma-separated engines whose time and RSS --check gates "
+                         "(default: all); every engine's answers are checked")
     ap.add_argument("--max-time", type=float, default=0.15)
     ap.add_argument("--min-seconds", type=float, default=0.25)
     ap.add_argument("--max-rss", type=float, default=0.10)
@@ -283,6 +290,8 @@ def main():
     engines = args.engine
     if len({e["name"] for e in engines}) != len(engines):
         raise SystemExit("engine names must differ")
+    if args.gate and set(args.gate) - {e["name"] for e in engines[1:]}:
+        raise SystemExit(f"--gate names no compared engine: {args.gate}")
     if args.load:
         with open(args.load) as f:
             points = json.load(f)["points"]
