@@ -878,10 +878,12 @@ impl Search<'_, '_> {
     /// alone would find them. Returns the outcome if the check stops there.
     fn initial(&mut self) -> Option<(Outcome, u32)> {
         let shared = self.shared;
-        // Values the workers make finding the states live in their scratch (crate::store).
-        shared.store.begin_epoch();
+        // No scratch while finding the initial states: they are few, but the values that
+        // make them, as a set of every grid that one state is chosen from, are often the
+        // same in every worker, and in scratch each would keep a copy (crate::store).
         shared.run_task(Task::Init, self.crew.as_mut());
-        // A new epoch for what follows: the stored states are shared, the scratch is free.
+        // From the first level on, values the workers make finding states live in their
+        // scratch.
         shared.store.begin_epoch();
         if shared.needs_growth() {
             // SAFETY: the workers wait at the start barrier.

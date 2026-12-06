@@ -558,8 +558,6 @@ impl<'s> StoreWriter<'s> {
         }
     }
 
-    /// `word`, a value in the shared table: itself, or the copy there of a value in this
-    /// writer's scratch, and of the values in it.
     /// Whether this writer may have made scratch values: if not, every word it has is in the
     /// shared table already, and [`StoreWriter::promote`] returns it.
     #[inline]
@@ -567,6 +565,8 @@ impl<'s> StoreWriter<'s> {
         self.scratch.len > 0
     }
 
+    /// `word`, a value in the shared table: itself, or the copy there of a value in this
+    /// writer's scratch, and of the values in it.
     #[inline]
     pub fn promote(&mut self, word: Word) -> Word {
         if !self.store.is_scratch(word) {

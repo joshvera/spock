@@ -823,6 +823,12 @@ in this epoch: each writer publishes where its arena stood when it began the epo
 shared entry above that mark is new. Values larger than a chunk go to the shared table, and
 symmetry's renaming cache is cleared each epoch, because it may hold scratch words.
 
+Finding the initial states uses no scratch; the first epoch begins with the first level.
+Every worker runs `init` whole, so a value `init` builds is the same in every worker, and in
+scratch each would keep its own copy where the shared table keeps one. GameOfLife builds the
+set of all 65,536 grids there, and with scratch in `init` its peak memory doubled at four
+workers (55 to 118 MB) and grew by about 21 MB with each worker.
+
 RESULTS
 
 ### Other alternatives considered
