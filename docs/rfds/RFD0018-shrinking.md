@@ -552,7 +552,11 @@ as each `spock reach` on `small` takes about a second.
    from" is not a state predicate a seek model can write. A `check` option would give
    `check` a second kind of goal with its own output.
 
-### Before acceptance (for Leo)
+3. **How a walk picks.** Settled, (b): uniformly among the actions with a move, then among
+   that action's moves, so an action with many arguments isn't picked more often for it.
+   (a), uniformly among the successors, was the first version.
+
+### Before acceptance (for Josh)
 1. **Where shrinking lives.**
    - (a) beside the driver, as spock-pin lives beside `spock check`: a harness calls
      `spock walk` and `spock trace`;
@@ -561,8 +565,8 @@ as each `spock reach` on `small` takes about a second.
    Recommendation (a). The driver is the user's code either way, both checks exist, and the
    testbed built it with no engine change but `walk` and `reach`. (b) needs a driver
    protocol (inputs in, observations out) that RFD0013 doesn't have yet.
-2. **How a walk reaches upstream.** `walk` and `reach` are the only engine changes, and
-   `reach`'s form is settled.
+2. **How walks are exposed.** `walk` and `reach` are the only engine changes, and `reach`'s
+   form is settled.
    - (a) a `spock walk` command, as on the fork;
    - (b) a strategy of `spock check --cover`, beside `shortest`.
 
@@ -589,9 +593,6 @@ as each `spock reach` on `small` takes about a second.
    Recommendation (a), as spock-pin never removes a case. The signature hash is of a fixed
    serialization, so only a change to the signature's parts moves a directory, and that is
    a rewrite a person should see.
-5. **How a walk picks.** Settled, (b): uniformly among the actions with a move, then among
-   that action's moves, so an action with many arguments isn't picked more often for it.
-   (a), uniformly among the successors, was the first version.
 
 ### During implementation
 
