@@ -40,5 +40,5 @@ phases 0 to 2).
 | 30 | Evidence fitted to features (co-designed mutants, no random-walk baseline) | W4 | open | |
 | 31 | `trace --goal` prints an inverted message; exit 16 has three meanings | W1 | fixed: `--goal` removed, 16 means a coverage gate failed | `crates/spock/tests/trace_logs.rs::trace_has_no_goal_or_stats_flag` |
 | 32 | The closure is implemented three times; batch and session disagree | W1 | fixed: one closure (`Check::close`), `Session::finish` | `crates/spock_engine/tests/trace_final_closure.rs::every_way_of_checking_gives_the_reference_semantics_answer` |
-| 33 | A mapper bug exits 14 as a divergence | W1 | open | |
+| 33 | A mapper bug exits 14 as a divergence | W1 | fixed: `mapping_error`, exit 17 | `crates/spock/tests/golden/trace/mapping_error.json` (`trace_golden`) |
 | 34 | RFD0016, RFD0008, RFD0018 disagree with the code | P7 | open | |
