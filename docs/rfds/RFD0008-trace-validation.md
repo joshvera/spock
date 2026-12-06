@@ -363,10 +363,47 @@ pub struct Options {
 - **The trace is accepted** iff some behavior of the model matches it. A behavior may go on
   past the last line.
 
-The model's invariants, constraints, symmetry and view don't apply. A trace's states are
-concrete, so a symmetry's renamings would change what they match. A constraint bounds
-model checking, not the system. A step to a state outside its types, which the engine can't
-hold in a state's slots, is an error at the line where it matches.
+The model's constraints, symmetry and view don't apply. A trace's states are concrete, so a
+symmetry's renamings would change what they match. A constraint bounds model checking, not
+the system. Its invariants and step properties do apply, as the reference semantics below
+says. A step to a state outside its types, which the engine can't hold in a state's slots,
+is an error at the line where it matches.
+
+### Reference semantics
+
+What every way of checking means: one trace in a batch (`validate`), the same events pushed
+to a `Session` and then `Session::finish`, and logs searched breadth first or depth first.
+Each must give this verdict, and `crates/spock_engine/tests/trace_final_closure.rs` checks
+all four against an implementation of it written apart from the engine.
+
+Take pairs of a state and a cut (with one trace, the cut is a position). Layer `m` holds the
+pairs a behavior matching `m` events can be in right after the `m`-th; the first layer is
+the initial states that match every log's first event.
+
+1. **Close** each pair's state under hidden steps: the states the run could be in before
+   the next event. This is the final closure too: the last layer is closed the same way.
+2. **Check** every state the closure adds and every state a step below reaches, against the
+   invariants, and every step against the step properties. A failure is a violation with
+   `m` events matched, whichever pair it came from.
+3. **If every event is matched**, after the closure's checks, the trace matches. A match
+   needs no hidden step after the last event, so closing never turns a match into a
+   divergence, only into a violation.
+4. **Otherwise step**: from each closure state, each ready event's matching steps (and its
+   stutter when it names no action) give the next layer's pairs. An empty next layer is a
+   divergence with `m` events matched.
+
+So every state a behavior matching some prefix can reach is checked, past the last line
+too, and of several violations the one reported has the fewest events matched. A query on
+a session that changes nothing (`Session::enabled`) uses the same closure and the same
+checks, so a prefix whose closure breaks an invariant is an error there too. The engine has
+one closure: `step_many` computes it between two events, and `Check::close`, which a
+query and `finish` call, is `step_many` with no event.
+
+Depth first gives the same verdict: a model with an invariant or a step property is
+searched through, every pair visited, keeping the violation with the fewest events matched.
+Only a model that checks neither lets depth first stop at its first match, which is the
+case it is fast for. An error (a step outside its types, a spec error) on a branch depth
+first did not visit is not reported; it is an error, not a verdict.
 
 ### The search
 
@@ -625,12 +662,9 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
 - **Matching.** A behavior matches the logs when it matches some interleaving of their events
   that keeps each log's order and every edge. Every log's first event is what it saw of the
   initial state, and the initial state matches all of them. Hidden steps come between any two
-  events, as in one trace. Today, as there, a match needs none after the last event, and
-  states that hidden steps reach only after it aren't checked. That sits uneasily with
-  question 2's (b), "every state a matching behavior can reach" is checked, and makes
-  verdicts not prefix-monotone. Whether to close over hidden steps after the last event and
-  check them, for one trace and several alike, is open (RFD0017, fork branch
-  `rfd-footprints`).
+  events, as in one trace. A match needs none after the last event, and the states hidden
+  steps reach after it are checked, for one trace and several alike (the reference
+  semantics above).
 - **The search.** Over pairs of a state and a cut, how many events of each log are matched,
   as linearizability checkers search a state and the operations linearized (Lowe; Porcupine).
   Two orders that reach the same state at the same cut are the same from there on, so each
@@ -639,11 +673,11 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   event before itself are an error. Breadth first goes a layer at a time, every cut with the
   same number of events matched, and with one log is slice 1's search: `step_many` takes the
   events ready at a cut together, and runs `next` once a state for all of them.
-- **Depth first** (`--depth-first`, one trace too) keeps every (state, cut) it has seen and
-  stops at the first behavior that matches every event: CCF's case, where breadth first took
-  an hour and depth first under a second [CCF §6.4]. A rejection still visits every pair, so
-  it gives breadth first's answer. It checks invariants and properties only on the states it
-  visits, so a match under it says nothing of the states it didn't.
+- **Depth first** (`--depth-first`, one trace too) keeps every (state, cut) it has seen.
+  When the model checks no invariant or step property it stops at the first behavior that
+  matches every event: CCF's case, where breadth first took an hour and depth first under a
+  second [CCF §6.4]. Otherwise it visits every pair, as a rejection always does, so it gives
+  breadth first's answer (the reference semantics above). The report says which search ran.
 - **A rejection** names the event the furthest order stops at, why from the states there, as
   for one trace, and every cut that far: each log's position, whether its next event is
   ready, and whether any state takes it. `matched` is the most events any order matched.
@@ -655,7 +689,8 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   taking only a log's next event when it is independent of every other log's, is the next
   step once actions' footprints say which commute.
 - **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
-  what a session's frontier is; coverage gates (`--require-*`) apply to one trace; the JSON
+  what a session's frontier is; coverage gates (`--require-*`, `--max-stutters`) apply to one
+trace searched breadth first, and `--log` or `--depth-first` refuse them; the JSON
   report is the engine's `LogsReport` as is, not an RFD0003 report.
 
 ## Drawbacks
