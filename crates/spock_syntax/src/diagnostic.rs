@@ -20,12 +20,14 @@ impl Span {
     }
 }
 
-/// An error at a place in the source, with notes at other places.
+/// An error, or a warning, at a place in the source, with notes at other places.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub notes: Vec<(Span, String)>,
+    /// A warning doesn't stop the check; it renders as `warning:` rather than `error:`.
+    pub warning: bool,
     /// The path of the file the spans point into, if the error says: a file can use another,
     /// and the error may be in either. Without one, the spans point into the file checked.
     pub file: Option<String>,
@@ -33,7 +35,7 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     pub fn new(span: Span, message: impl Into<String>) -> Diagnostic {
-        Diagnostic { message: message.into(), span, notes: Vec::new(), file: None }
+        Diagnostic { message: message.into(), span, notes: Vec::new(), warning: false, file: None }
     }
 
     /// The error, in the file at `path` unless it says another already.
@@ -41,6 +43,12 @@ impl Diagnostic {
         if self.file.is_none() {
             self.file = Some(path.to_owned());
         }
+        self
+    }
+
+    /// The same diagnostic as a warning.
+    pub fn warning(mut self) -> Diagnostic {
+        self.warning = true;
         self
     }
 
@@ -75,7 +83,8 @@ impl Diagnostic {
             snippet =
                 snippet.annotation(AnnotationKind::Context.span(range(source, *span)).label(note));
         }
-        let report = [Level::ERROR.primary_title(&self.message).element(snippet)];
+        let level = if self.warning { Level::WARNING } else { Level::ERROR };
+        let report = [level.primary_title(&self.message).element(snippet)];
         renderer.render(&report) + "\n"
     }
 }
