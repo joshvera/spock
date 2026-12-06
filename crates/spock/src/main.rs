@@ -23,7 +23,9 @@
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
 //! it from the user's cache directory.
 
+mod cases;
 mod inputs;
+mod lint_cmd;
 mod prove;
 mod reach_cmd;
 mod test_cmd;
@@ -99,12 +101,19 @@ enum Command {
     /// the replay, for a shortest behavior to a state the rest of the inputs replay from. A
     /// shrinker swaps a prefix of a long failing input for it (the model jump).
     Reach(reach_cmd::ReachArgs),
+    /// Work with the case files `spock check --cover F --cases DIR` writes.
+    Cases(cases::CasesArgs),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
     /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
     /// bug models can declare `expect = invariant(State::safe);`, `expect = property;`,
     /// `expect = deadlock;`, and so on. Exits 0 when every model matches and 1 when any fails.
     Test(test_cmd::TestArgs),
+    /// List what in a model may make its answers wrong or its search needlessly large, each
+    /// with a fix, how to verify it, and what it breaks. `--measure N` checks each suggested
+    /// change against the model, both stopped at N distinct states. Exits 0 unless the spec
+    /// doesn't load.
+    Lint(lint_cmd::LintArgs),
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
     /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
@@ -173,14 +182,14 @@ struct CheckArgs {
         conflicts_with_all = ["symbolic", "gpu"]
     )]
     cover: Vec<Cover>,
-    /// With `--cover`, write each behavior's inputs to DIR as a case for implementation
-    /// tests, in spock-pin's format (`[{action, args}]`): `ACTION.json` for each action, and
-    /// `ACTION.guardK.json` (`ACTION.guardK.partP.json`) for the Kth require, ending in the
-    /// input it disables (`.short.json` for a short-circuit goal), `ACTION.writeK.json` for
-    /// a write goal and `ACTION.value.NAME.V.json` for a value goal, each ending in the input
-    /// taken. An existing case is never replaced. A run the budget stopped pins what it reached; a larger budget adds the rest.
+    /// With `--cover`, write each reached goal's case to DIR as `<goal id>.json`: its
+    /// inputs, each expected taken or refused, for implementation tests; and the manifest
+    /// `goals.json`, every goal with its status and case. A case already there is never
+    /// replaced: a run that gives its goal different inputs keeps it and exits 21. A run the
+    /// budget stopped writes what it reached; a larger budget adds the rest. `spock cases
+    /// check DIR` re-checks the cases against the spec.
     #[arg(long, value_name = "DIR", requires = "cover")]
-    pin: Option<std::path::PathBuf>,
+    cases: Option<std::path::PathBuf>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
     #[arg(long)]
     symbolic: bool,
@@ -207,6 +216,8 @@ fn main() -> ExitCode {
         Some(Command::Types(args)) => types_cmd::run(args),
         Some(Command::Walk(args)) => walk_cmd::run(args),
         Some(Command::Reach(args)) => reach_cmd::run(args),
+        Some(Command::Lint(args)) => lint_cmd::run(args),
+        Some(Command::Cases(args)) => cases::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
@@ -249,7 +260,7 @@ fn load_with(
         Ok((program, warnings)) => {
             let color = in_color(&std::io::stderr());
             for warning in &warnings {
-                let one = std::slice::from_ref(warning);
+                let one = std::slice::from_ref(&warning.diagnostic);
                 eprint!("{}", spock_report::diagnostics(one, spec, &source, color));
             }
             return Ok((source, program));
@@ -308,8 +319,8 @@ fn check(args: CheckArgs) -> ExitCode {
         return prove::run_symbolic(spec, &source, &program, options, args.json);
     }
     if !args.cover.is_empty() {
-        let pin = args.pin.as_deref();
-        return check_cover(spec, &source, &program, &options, &args.cover, pin, args.json);
+        let cases = args.cases.as_deref();
+        return check_cover(spec, &source, &program, &options, &args.cover, cases, args.json);
     }
     let cache = cache.as_deref().and_then(Cache::open);
     let report = run_check(&program, &options, cache.as_ref(), args.gpu);
@@ -336,7 +347,7 @@ fn check_cover(
     program: &Program,
     options: &Options,
     cover: &[Cover],
-    pin: Option<&std::path::Path>,
+    cases: Option<&std::path::Path>,
     json_out: bool,
 ) -> ExitCode {
     use spock_engine::cover::Family;
@@ -401,15 +412,32 @@ fn check_cover(
             cov.insert("writes".into(), family(text, "writes"));
         }
         cov.insert("searches".into(), c.searches.into());
+        cov.insert("truncated".into(), truncated_json(program, &c.truncated));
     }
-    let mut pins = None;
-    if let (Some(dir), Some(c)) = (pin, &covered) {
-        match pin_cases(dir, &value.to_string()) {
-            Ok(pinned) => {
+    if let Some(cov) = value.get_mut("coverage").filter(|c| c.is_object())
+        && let Err(message) = cases::add_ids(&program.model.name, cov)
+    {
+        eprintln!("error: {message}");
+        return ExitCode::from(SPEC_ERROR);
+    }
+    let mut written = None;
+    if let (Some(dir), Some(c)) = (cases, &covered) {
+        // Every run covers the actions.
+        let names: Vec<&str> = std::iter::once(&Family::Actions)
+            .chain(&families)
+            .map(|f| match f {
+                Family::Actions => "action",
+                Family::Guards => "guard",
+                Family::Conditions => "condition",
+                Family::Writes => "write",
+            })
+            .collect();
+        match cases::write(dir, spec, &program.model.name, &names, &value["coverage"]) {
+            Ok(w) => {
                 // A goal the budget didn't reach has no case yet; a larger budget adds it.
                 let missed = count_status(&value["coverage"], "budget_exhausted");
-                eprintln!("spock: {}", pinned.summary(dir, missed, c.actions.depth));
-                pins = Some(pinned);
+                eprintln!("spock: {}", w.summary(dir, missed, c.actions.depth));
+                written = Some(w);
             }
             Err(message) => {
                 eprintln!("error: {message}");
@@ -418,10 +446,10 @@ fn check_cover(
         }
     }
     if json_out {
-        if let (Some(pins), Some(cov)) =
-            (&pins, value.get_mut("coverage").and_then(|c| c.as_object_mut()))
+        if let (Some(w), Some(dir), Some(cov)) =
+            (&written, cases, value.get_mut("coverage").and_then(|c| c.as_object_mut()))
         {
-            cov.insert("pins".into(), pins.json());
+            cov.insert("cases".into(), w.json(dir));
         }
         println!("{}", serde_json::to_string(&value).expect("a report is JSON"));
     } else {
@@ -438,16 +466,21 @@ fn check_cover(
             if let Some(writes) = &c.writes {
                 print!("{}", writes_text(&sources, program, writes));
             }
+            for t in &c.truncated {
+                println!("{}", truncated_text(program, t));
+            }
         }
     }
-    if let Some(pins) = pins.as_ref().filter(|p| !p.conflicts.is_empty()) {
+    if let Some(w) = written.as_ref().filter(|w| !w.conflicts.is_empty()) {
         eprintln!(
-            "error: kept {} existing case{} that the model now pins differently: {}",
-            pins.conflicts.len(),
-            if pins.conflicts.len() == 1 { "" } else { "s" },
-            pins.conflicts.join(", ")
+            "error: kept {} existing case{} whose goal{} now give{} different inputs: {}",
+            w.conflicts.len(),
+            if w.conflicts.len() == 1 { "" } else { "s" },
+            if w.conflicts.len() == 1 { "" } else { "s" },
+            if w.conflicts.len() == 1 { "s" } else { "" },
+            w.conflicts.join(", ")
         );
-        return ExitCode::from(SPEC_ERROR);
+        return ExitCode::from(cases::CASE_CONFLICT);
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
 }
@@ -718,126 +751,42 @@ fn conditions_text(
     text
 }
 
-/// What `--pin` did with each case, by file name.
-#[derive(Default)]
-struct Pinned {
-    written: Vec<String>,
-    identical: Vec<String>,
-    /// Cases already there that the model now pins differently: kept, and an error.
-    conflicts: Vec<String>,
-}
-
-impl Pinned {
-    fn summary(&self, dir: &std::path::Path, missed: usize, depth: usize) -> String {
-        let mut text = format!(
-            "pinned {} new case{} in {} ({} already there",
-            self.written.len(),
-            if self.written.len() == 1 { "" } else { "s" },
-            dir.display(),
-            self.identical.len() + self.conflicts.len()
-        );
-        if !self.conflicts.is_empty() {
-            text += &format!(", {} different", self.conflicts.len());
-        }
-        text += ")";
-        if missed > 0 {
-            text += &format!(
-                "; {missed} goal{} not reached within the budget (no witness of {depth} inputs \
-                 or fewer) have no case yet",
-                if missed == 1 { "" } else { "s" }
-            );
-        }
-        text
-    }
-
-    fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "written": self.written,
-            "identical": self.identical,
-            "conflicts": self.conflicts,
+/// The goals a cap kept out, as `coverage.truncated` in `--json`.
+fn truncated_json(
+    program: &Program,
+    truncated: &[spock_engine::cover::Truncated],
+) -> serde_json::Value {
+    use spock_engine::cover::Truncated;
+    let name = |a: spock_ir::ActionId| program.actions[a.index()].name.clone();
+    truncated
+        .iter()
+        .map(|t| match t {
+            Truncated::Writes { action, cap, left_out } => serde_json::json!({
+                "family": "writes", "action": name(*action), "cap": cap, "left_out": left_out,
+            }),
+            Truncated::Rows { action, index, part, conditions, cap } => serde_json::json!({
+                "family": "conditions", "action": name(*action), "require": index,
+                "part": part, "conditions": conditions, "cap": cap,
+            }),
         })
-    }
+        .collect()
 }
 
-/// Writes the cases of a `--cover` report to `dir`: the inputs of each behavior, never the
-/// states it predicts. A case already there is kept: identical, it's skipped; different, it's
-/// reported, as spock-pin never replaces a regression case. A run the budget stopped pins
-/// what it reached, the same cases a full run writes, so a larger budget only adds files.
-fn pin_cases(dir: &std::path::Path, report: &str) -> Result<Pinned, String> {
-    use std::io::Write as _;
-    let report: serde_json::Value =
-        serde_json::from_str(report).map_err(|e| format!("reading the coverage report: {e}"))?;
-    let coverage = &report["coverage"];
-    let inputs = |trace: &serde_json::Value| -> Vec<serde_json::Value> {
-        trace
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|step| step["action"].is_string())
-            .map(|step| serde_json::json!({ "action": step["action"], "args": step["args"] }))
-            .collect()
-    };
-    let short = |action: &serde_json::Value| {
-        let name = action.as_str().unwrap_or("action");
-        name.rsplit("::").next().unwrap_or(name).to_string()
-    };
-    let mut cases: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
-    for entry in coverage["actions"].as_array().into_iter().flatten() {
-        cases.push((format!("{}.json", short(&entry["action"])), inputs(&entry["trace"])));
+/// A line saying what a cap kept out.
+fn truncated_text(program: &Program, t: &spock_engine::cover::Truncated) -> String {
+    use spock_engine::cover::Truncated;
+    let name = |a: spock_ir::ActionId| program.actions[a.index()].name.clone();
+    match t {
+        Truncated::Writes { action, cap, left_out } => format!(
+            "note: {} has more wrong writes than the cap of {cap}: {left_out} more are not goals",
+            name(*action)
+        ),
+        Truncated::Rows { action, index, conditions, cap, .. } => format!(
+            "note: {} require {index} has {conditions} conditions, over the cap of {cap} for \
+             searching every row: only its N+1 rows and MUMCUT's points are goals",
+            name(*action)
+        ),
     }
-    for entry in coverage["guards"].as_array().into_iter().flatten() {
-        if entry["probe"].is_null() {
-            continue;
-        }
-        let mut steps = inputs(&entry["trace"]);
-        steps.push(entry["probe"].clone());
-        let part = entry["part"].as_u64().map(|p| format!(".part{p}")).unwrap_or_default();
-        // A short-circuit goal is a different goal from the unique-cause one, with its own
-        // name: a run the budget stopped can keep unique-cause goals that a full run, finding
-        // a later require undefined, replaces with short-circuit ones.
-        let form = if entry["form"] == "short_circuit" { ".short" } else { "" };
-        let name =
-            format!("{}.guard{}{part}{form}.json", short(&entry["action"]), entry["require"]);
-        cases.push((name, steps));
-    }
-    for entry in coverage["writes"].as_array().into_iter().flatten() {
-        if entry["input"].is_null() {
-            continue;
-        }
-        let mut steps = inputs(&entry["trace"]);
-        steps.push(entry["input"].clone());
-        let name = format!("{}.write{}.json", short(&entry["action"]), entry["mutant"]);
-        cases.push((name, steps));
-    }
-    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let mut pinned = Pinned::default();
-    for (name, steps) in cases {
-        let path = dir.join(&name);
-        let text = serde_json::to_string_pretty(&steps).expect("inputs are JSON") + "\n";
-        // Written whole to a file of its own, then linked to its name, which fails if the name
-        // is taken: a run killed while writing leaves no half a case under a case's name.
-        let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-        let written = std::fs::File::create(&temp)
-            .and_then(|mut file| {
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            })
-            .and_then(|()| std::fs::hard_link(&temp, &path));
-        let _ = std::fs::remove_file(&temp);
-        match written {
-            Ok(()) => pinned.written.push(name),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let old = std::fs::read_to_string(&path).unwrap_or_default();
-                if old == text {
-                    pinned.identical.push(name);
-                } else {
-                    pinned.conflicts.push(name);
-                }
-            }
-            Err(e) => return Err(format!("writing {}: {e}", path.display())),
-        }
-    }
-    Ok(pinned)
 }
 
 /// The source text of `span`.
