@@ -1,0 +1,86 @@
+{
+  "behavior": [
+    {
+      "action": null,
+      "args": [],
+      "line": 1,
+      "state": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "action": "State::jump",
+      "args": [],
+      "line": 2,
+      "state": {
+        "x": 0,
+        "y": 2
+      }
+    }
+  ],
+  "coverage": {
+    "actions": [
+      "State::jump"
+    ],
+    "leaf_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_actions": [
+      "State::incr",
+      "State::drift"
+    ],
+    "missing_fields": [],
+    "observed_fields": [
+      "x",
+      "y"
+    ],
+    "spec_fields": [
+      "x",
+      "y"
+    ],
+    "stutters": 0
+  },
+  "generated": 7,
+  "matched": 2,
+  "mode": "trace",
+  "model": "m",
+  "most": 2,
+  "outcome": {
+    "kind": "diverges",
+    "line": 3,
+    "misses": [],
+    "refused": {
+      "action": "State::incr",
+      "args": [],
+      "candidates": 2,
+      "enabled": 2,
+      "line": 3,
+      "verdict": "failed"
+    }
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 2,
+  "strict": {
+    "failed": 1,
+    "inconclusive": 0,
+    "max_inconclusive": 0,
+    "passed": 0,
+    "probes": [
+      {
+        "action": "State::incr",
+        "args": [],
+        "candidates": 2,
+        "enabled": 2,
+        "line": 3,
+        "verdict": "failed"
+      }
+    ]
+  },
+  "trace": "strict_fails.jsonl",
+  "version": 2
+}

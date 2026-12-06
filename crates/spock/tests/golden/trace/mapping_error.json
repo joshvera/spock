@@ -1,0 +1,61 @@
+{
+  "behavior": [
+    {
+      "action": null,
+      "args": [],
+      "line": 0,
+      "state": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "action": "State::incr",
+      "args": [],
+      "line": 1,
+      "state": {
+        "x": 1,
+        "y": 0
+      }
+    }
+  ],
+  "generated": 7,
+  "log": "State::from_log",
+  "matched": 2,
+  "mode": "trace",
+  "model": "mapped",
+  "most": 1,
+  "outcome": {
+    "kind": "mapping_error",
+    "line": 2,
+    "misses": [
+      {
+        "from": {
+          "action": "State::incr",
+          "args": [],
+          "state": {
+            "x": 1,
+            "y": 0
+          }
+        },
+        "why": {
+          "kind": "not_next",
+          "step": {
+            "action": null,
+            "args": [],
+            "state": {
+              "x": 4,
+              "y": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 3,
+  "trace": "mapping_error.jsonl",
+  "version": 2
+}

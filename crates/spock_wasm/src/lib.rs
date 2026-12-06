@@ -227,7 +227,10 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
     let trace_path = options.trace_path.as_deref().unwrap_or(TRACE);
     let model = options.model.as_deref();
     let cannot = |message: &str, location: Option<json::Location>, printed: Option<String>| {
-        with_text(json::trace_error(path, model, trace_path, message, location), printed)
+        with_text(
+            json::trace_error(path, model, Some(trace_path), false, message, location),
+            printed,
+        )
     };
     let program = match spock_types::load_all(path, source, model) {
         Ok(program) => program,
@@ -249,7 +252,6 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
     let defaults = engine_trace::Options::default();
     let engine = engine_trace::Options {
         max_states: options.max_states.unwrap_or(defaults.max_states),
-        ..defaults
     };
     let started = clock::Started::now();
     let mut report = spock_engine::validate(&program, &trace, &engine);
@@ -273,7 +275,8 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
     let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
     let json = json::trace_report(
         path,
-        trace_path,
+        &json::Checked::Trace { path: trace_path },
+        false,
         &program,
         &lines,
         spock_report::mapped_by(&program, &trace),
@@ -281,6 +284,7 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         location,
         coverage.as_ref(),
         &[],
+        None,
     );
     with_text(json, options.text.then(|| spock_report::trace(&sources, &file, &report)))
 }

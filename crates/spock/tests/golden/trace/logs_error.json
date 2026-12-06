@@ -1,0 +1,19 @@
+{
+  "behavior": [],
+  "generated": 0,
+  "matched": 0,
+  "mode": "logs",
+  "model": "checked",
+  "most": 0,
+  "outcome": {
+    "kind": "error",
+    "line": null,
+    "location": null,
+    "message": "missing.jsonl: No such file or directory (os error 2)"
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 0,
+  "version": 2
+}

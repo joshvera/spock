@@ -1,0 +1,24 @@
+{
+  "behavior": [],
+  "generated": 0,
+  "matched": 0,
+  "mode": "trace",
+  "model": "checked",
+  "most": 0,
+  "outcome": {
+    "kind": "error",
+    "line": null,
+    "location": {
+      "column": 1,
+      "file": "error.jsonl",
+      "line": 2
+    },
+    "message": "the model has no action State::nope; its actions are State::init, State::incr, State::jump, State::drift, State::next and State::from_log"
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 0,
+  "trace": "error.jsonl",
+  "version": 2
+}
