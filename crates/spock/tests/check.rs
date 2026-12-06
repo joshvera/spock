@@ -1345,3 +1345,39 @@ fn case_inputs(
     let case: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(name)).ok()?).ok()?;
     Some(case["inputs"].clone())
 }
+
+#[test]
+fn a_decision_over_the_row_cap_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("wide.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=7, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action turn(self) -> State { State { ..self, x: (self.x + 1) % 8 } }
+            action stop(self) -> State {
+                require self.x == 0 || self.x == 1 || self.x == 2 || self.x == 3
+                    || self.x == 4 || self.x == 5 || self.x == 6;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.turn(), self.stop() } }
+        }
+        model wide { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "conditions"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["coverage"]["truncated"],
+        json!([{"family": "conditions", "action": "State::stop", "require": 1, "part": null,
+                "conditions": 7, "cap": 6}]),
+        "{report}"
+    );
+    let run = spock(&["check", spec.to_str().unwrap(), "--cover", "conditions"]);
+    assert!(run.stdout.contains("over the cap of 6"), "{}", run.stdout);
+    let (_, plain) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
+    assert_eq!(plain["coverage"]["truncated"], json!([]), "{plain}");
+}

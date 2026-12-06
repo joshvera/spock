@@ -48,3 +48,4 @@ phases 0 to 2).
 | 38 | `closed_value` has no budget: a closure can run unbounded | W6 | open: PR 33 caps it at 2^20 iterations (a `limit` error) | |
 | 39 | `--cover writes` hides where its time goes (no per-search seconds) | W6 | open: PR 33 adds `coverage.seconds` | |
 | 40 | Guard probes name the outer action, but a trace step is named by the innermost action it tail-calls, so `spock trace` refuses the probe line | W1 | open | |
+| 41 | `--cover writes` drops wrong versions past `MAX_PER_ACTION = 200`, and `--cover conditions` searches only N+1 rows past 6 conditions, both silently | P2 | fixed: `coverage.truncated` and a text note say what each cap left out | `crates/spock/tests/check.rs::a_decision_over_the_row_cap_says_so` |

@@ -367,6 +367,8 @@ pub(crate) fn write(
         "spec": spec,
         "model": model,
         "complete": coverage["complete"],
+        // Goals a cap kept out of this run's families: they have no case, and no entry.
+        "truncated": coverage.get("truncated").cloned().unwrap_or(json!([])),
         "goals": goals,
     });
     let text = serde_json::to_string_pretty(&manifest).expect("a manifest is JSON") + "\n";

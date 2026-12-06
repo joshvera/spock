@@ -405,6 +405,7 @@ fn check_cover(
             cov.insert("writes".into(), family(text, "writes"));
         }
         cov.insert("searches".into(), c.searches.into());
+        cov.insert("truncated".into(), truncated_json(program, &c.truncated));
     }
     if let Some(cov) = value.get_mut("coverage").filter(|c| c.is_object())
         && let Err(message) = cases::add_ids(&program.model.name, cov)
@@ -457,6 +458,9 @@ fn check_cover(
             }
             if let Some(writes) = &c.writes {
                 print!("{}", writes_text(&sources, program, writes));
+            }
+            for t in &c.truncated {
+                println!("{}", truncated_text(program, t));
             }
         }
     }
@@ -734,6 +738,44 @@ fn conditions_text(
         }
     }
     text
+}
+
+/// The goals a cap kept out, as `coverage.truncated` in `--json`.
+fn truncated_json(
+    program: &Program,
+    truncated: &[spock_engine::cover::Truncated],
+) -> serde_json::Value {
+    use spock_engine::cover::Truncated;
+    let name = |a: spock_ir::ActionId| program.actions[a.index()].name.clone();
+    truncated
+        .iter()
+        .map(|t| match t {
+            Truncated::Writes { action, cap, left_out } => serde_json::json!({
+                "family": "writes", "action": name(*action), "cap": cap, "left_out": left_out,
+            }),
+            Truncated::Rows { action, index, part, conditions, cap } => serde_json::json!({
+                "family": "conditions", "action": name(*action), "require": index,
+                "part": part, "conditions": conditions, "cap": cap,
+            }),
+        })
+        .collect()
+}
+
+/// A line saying what a cap kept out.
+fn truncated_text(program: &Program, t: &spock_engine::cover::Truncated) -> String {
+    use spock_engine::cover::Truncated;
+    let name = |a: spock_ir::ActionId| program.actions[a.index()].name.clone();
+    match t {
+        Truncated::Writes { action, cap, left_out } => format!(
+            "note: {} has more wrong writes than the cap of {cap}: {left_out} more are not goals",
+            name(*action)
+        ),
+        Truncated::Rows { action, index, conditions, cap, .. } => format!(
+            "note: {} require {index} has {conditions} conditions, over the cap of {cap} for \
+             searching every row: only its N+1 rows and MUMCUT's points are goals",
+            name(*action)
+        ),
+    }
 }
 
 /// The source text of `span`.

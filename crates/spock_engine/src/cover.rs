@@ -43,9 +43,22 @@ pub struct Covered {
     pub guards: Option<Vec<RequireGoal>>,
     pub conditions: Option<Vec<Decision>>,
     pub writes: Option<Vec<WriteGoal>>,
+    /// The goals a cap kept out, so none is left out silently.
+    pub truncated: Vec<Truncated>,
     /// How many state-space searches it took: 1 for actions alone, 2 when the goals fit in
     /// one search, more when a family needed its own.
     pub searches: u32,
+}
+
+/// Goals a cap kept out of a family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Truncated {
+    /// An action with more wrong versions of its writes than
+    /// [`crate::writes::MAX_PER_ACTION`]: the first `cap` are goals, `left_out` more aren't.
+    Writes { action: ActionId, cap: usize, left_out: usize },
+    /// A decision with more conditions than [`crate::conditions::MAX_ALL_ROWS`]: only its
+    /// N+1 rows (and MUMCUT's points) are goals, not every row.
+    Rows { action: ActionId, index: u32, part: Option<u32>, conditions: usize, cap: usize },
 }
 
 /// The model's answer, and each family's goals with their witnesses. The report is the
@@ -84,7 +97,10 @@ pub fn cover(
     }
     let mut writes = None;
     if want(Family::Writes) {
-        let (mut p, goals) = writes::augment(&augmented, base);
+        let (mut p, goals, left_out) = writes::augment(&augmented, base);
+        covered.truncated.extend(left_out.into_iter().map(|(action, left_out)| {
+            Truncated::Writes { action, cap: writes::MAX_PER_ACTION, left_out }
+        }));
         let next = p.model.next.index();
         let mut body = p.actions[next].body.clone();
         writes::bind_goals(&mut body, &goals.iter().collect::<Vec<_>>());
@@ -128,6 +144,17 @@ pub fn cover(
             })
             .collect()
     });
+    for d in covered.conditions.iter().flatten() {
+        if d.conditions.len() > conditions::MAX_ALL_ROWS {
+            covered.truncated.push(Truncated::Rows {
+                action: d.action,
+                index: d.index,
+                part: d.part,
+                conditions: d.conditions.len(),
+                cap: conditions::MAX_ALL_ROWS,
+            });
+        }
+    }
     covered.writes = writes.map(|g| writes::finish(g, &mut reached, &found));
     (report, Some(covered))
 }

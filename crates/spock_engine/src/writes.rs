@@ -305,7 +305,12 @@ fn renumber_pattern(p: &mut spock_ir::Pattern, offset: u32) {
 
 /// The program with a goal action per mutant of each action `next` binds. `next` binds none
 /// of them yet: [`bind_goals`] does, for the goals left in.
-pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
+/// Also returns, for each action with more than [`MAX_PER_ACTION`] wrong versions, how many it
+/// left out.
+pub(crate) fn augment(
+    program: &Program,
+    base: usize,
+) -> (Program, Vec<Goal>, Vec<(ActionId, usize)>) {
     let mut out = program.clone();
     let next = program.model.next;
     let mut bound = Vec::new();
@@ -318,6 +323,7 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
 
     let mut fns = FnMutants { memo: HashMap::new(), visiting: HashSet::new() };
     let mut goals = Vec::new();
+    let mut truncated = Vec::new();
     for &action in &bound {
         let mut original = program.actions[action.index()].clone();
         let init = init_fields(program, original.locals.len() as u32);
@@ -327,7 +333,8 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
         let mut sites = Vec::new();
         collect_sites(&original.body, &mut HashMap::new(), &mut sites);
         let mut index = 0u32;
-        'sites: for (site, (expr, env)) in sites.iter().enumerate() {
+        let mut left_out = 0usize;
+        for (site, (expr, env)) in sites.iter().enumerate() {
             let mut seen: HashSet<String> = HashSet::new();
             let ctx = init.as_ref().map(|(fields, _)| Ctx {
                 init: fields.clone(),
@@ -335,9 +342,6 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
                 env: env.clone(),
             });
             for variant in variants(expr, ctx.as_ref(), false, &mut out, &mut fns) {
-                if index as usize >= MAX_PER_ACTION {
-                    break 'sites;
-                }
                 // The same wrong version reached two ways is one goal.
                 if !seen.insert(format!("{:?}", variant.expr.kind)) {
                     continue;
@@ -354,6 +358,12 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
                     &mut out,
                 );
                 if !yields(&body) {
+                    continue;
+                }
+                // Past the cap a wrong version is only counted, so the report says how many
+                // it left out instead of dropping them silently.
+                if index as usize >= MAX_PER_ACTION {
+                    left_out += 1;
                     continue;
                 }
                 index += 1;
@@ -411,8 +421,11 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
                 });
             }
         }
+        if left_out > 0 {
+            truncated.push((action, left_out));
+        }
     }
-    (out, goals)
+    (out, goals, truncated)
 }
 
 /// The expressions a step computes, in the order they're written: each `let`'s value, and

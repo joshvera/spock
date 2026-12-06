@@ -150,6 +150,7 @@
       ],
       "hidden": [],
       "searches": 2,
+      "truncated": [],
       "unreachable": [],
       "unreachable_within_constraints": [],
       "writes": [
