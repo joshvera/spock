@@ -1,0 +1,8 @@
+[generic]
+name = "capture"
+compatibility = "tlc"
+executable = "capture.sh"
+arguments = ["{dir}", "{ir}"]
+apalache = false
+fairness = false
+properties = false
