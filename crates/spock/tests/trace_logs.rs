@@ -173,21 +173,13 @@ fn a_clock_orders_lines_across_logs() {
 }
 
 #[test]
-fn several_logs_or_depth_first_refuse_a_goal() {
-    let orchestrator = r#"{"state": {"taken": [], "handled": []}}
-{"action": "State::take", "args": ["d1"], "receives": "d1"}
-"#;
-    let d = dir(&[
-        ("inbox.spock", INBOX),
-        ("trusted.jsonl", TRUSTED),
-        ("o.jsonl", orchestrator),
-        ("t.jsonl", TRUSTED),
-    ]);
-    let several = [&LOGS[..], &["orchestrator=o.jsonl", "--goal", "no_x"]].concat();
-    let depth = ["trace", "inbox.spock", "t.jsonl", "--depth-first", "--goal", "no_x"];
-    for args in [&several[..], &depth[..]] {
-        let run = spock(d.path(), args);
-        assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
-        assert!(run.stderr.contains("--goal checks one trace"), "{}", run.stderr);
+fn trace_has_no_goal_or_stats_flag() {
+    // --goal and --stats left the CLI (5/5 plan, Phase 4): the parser refuses them.
+    let d = dir(&[("inbox.spock", INBOX), ("t.jsonl", TRUSTED)]);
+    for flag in [&["--goal", "no_x"][..], &["--stats"][..]] {
+        let args = [&["trace", "inbox.spock", "t.jsonl"][..], flag].concat();
+        let run = spock(d.path(), &args);
+        assert_eq!(run.code, 2, "{flag:?}: {}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("unexpected argument"), "{}", run.stderr);
     }
 }
