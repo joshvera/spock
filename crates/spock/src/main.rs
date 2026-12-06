@@ -425,6 +425,12 @@ fn check_cover(
         cov.insert("searches".into(), c.searches.into());
         cov.insert("seconds".into(), cover_seconds.into());
         cov.insert("truncated".into(), truncated_json(program, &c.truncated));
+        let unsupported: Vec<serde_json::Value> = c
+            .unsupported
+            .iter()
+            .map(|(f, why)| serde_json::json!({"family": family_key(*f), "reason": why.as_str()}))
+            .collect();
+        cov.insert("unsupported".into(), unsupported.into());
     }
     if let Some(cov) = value.get_mut("coverage").filter(|c| c.is_object())
         && let Err(message) = cases::add_ids(&program.model.name, cov)
@@ -481,6 +487,13 @@ fn check_cover(
             for t in &c.truncated {
                 println!("{}", truncated_text(program, t));
             }
+            for (f, _) in &c.unsupported {
+                println!(
+                    "coverage: {} unsupported: their goals are stutters, which the model's \
+                     step constraints can't judge",
+                    family_key(*f)
+                );
+            }
         }
     }
     if let Some(w) = written.as_ref().filter(|w| !w.conflicts.is_empty()) {
@@ -495,6 +508,17 @@ fn check_cover(
         return ExitCode::from(cases::CASE_CONFLICT);
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// A family's key in a coverage report.
+fn family_key(f: spock_engine::cover::Family) -> &'static str {
+    use spock_engine::cover::Family;
+    match f {
+        Family::Actions => "actions",
+        Family::Guards => "guards",
+        Family::Conditions => "conditions",
+        Family::Writes => "writes",
+    }
 }
 
 /// How many goals of every family in a coverage report have `status`, with the actions

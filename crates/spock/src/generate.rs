@@ -306,19 +306,14 @@ fn search_inventory(
     if args.search || args.test.is_some() {
         let options =
             Options { workers: 1, progress: false, max_distinct: Some(args.max_distinct) };
-        // Synthetic stuttering probes cannot honor arbitrary step constraints.
-        let probes: Vec<Family> =
-            families.iter().copied().filter(|f| *f != Family::Actions).collect();
-        let unsupported: Vec<Family> =
-            if program.model.step_constraints.is_empty() { Vec::new() } else { probes.clone() };
-        let searched: Vec<Family> =
-            families.iter().copied().filter(|f| !unsupported.contains(f)).collect();
-        let (report, covered) = spock_engine::cover::cover(program, &options, &searched);
+        let (report, covered) = spock_engine::cover::cover(program, &options, families);
         model_check = model_report(&args.spec, program, &report);
         failed = covered.is_none();
         if let Some(covered) = covered {
+            // Synthetic stuttering probes cannot honor arbitrary step constraints.
+            let unsupported: Vec<Family> = covered.unsupported.iter().map(|(f, _)| *f).collect();
             let failed_families: Vec<Family> = if covered.failure.is_some() {
-                searched.iter().copied().filter(|f| *f != Family::Actions).collect()
+                families.iter().copied().filter(|f| *f != Family::Actions).collect()
             } else {
                 Vec::new()
             };

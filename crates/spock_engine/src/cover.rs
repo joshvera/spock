@@ -51,6 +51,26 @@ pub struct Covered {
     /// The goals' search's report when it failed though the model's check passed: the
     /// families other than actions then have no goals.
     pub failure: Option<Report>,
+    /// The families asked for that weren't searched, with why: guard, condition and write
+    /// goals are stutters, which no step constraint can judge, so a model with step
+    /// constraints has none of them (until RFD0016's goals honor step constraints).
+    pub unsupported: Vec<(Family, Unsupported)>,
+}
+
+/// Why a family wasn't searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsupported {
+    /// The model has step constraints; the family's goals are stutters.
+    StepConstraints,
+}
+
+impl Unsupported {
+    /// The name in a JSON report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Unsupported::StepConstraints => "step_constraints",
+        }
+    }
 }
 
 /// Goals a cap kept out of a family.
@@ -198,7 +218,12 @@ pub fn cover(
     let (report, coverage) = crate::cover_actions(program, options);
     let Some(actions) = coverage else { return (report, None) };
     let mut covered = Covered { actions, searches: 1, ..Covered::default() };
-    if !families.iter().any(|f| *f != Family::Actions) {
+    let goals: Vec<Family> = families.iter().copied().filter(|f| *f != Family::Actions).collect();
+    if goals.is_empty() {
+        return (report, Some(covered));
+    }
+    if !program.model.step_constraints.is_empty() {
+        covered.unsupported = goals.iter().map(|f| (*f, Unsupported::StepConstraints)).collect();
         return (report, Some(covered));
     }
     let augmented = augment(program, families);

@@ -154,6 +154,12 @@ step constraints only prune: witnesses stay behaviors of the model, but a goal t
 unreached may be reachable past them, so it is `unreachable_within_constraints`, never
 `unreachable`.
 
+Guard, condition and write goals are stutters, and a step constraint can't judge a stutter,
+so a model with step constraints gets none of them: `coverage.unsupported` lists each family
+asked for, with reason `step_constraints`, and the report has no entry for it (Josh,
+2026-12-06, as upstream's `spock generate` does). Actions coverage still runs, and drops the
+steps the constraints exclude.
+
 Every criterion gives each goal one status: `reached`, `unreachable` (the search explored
 every reachable state), `unreachable_within_constraints` (it explored every state the
 constraints allow), or `budget_exhausted` with `searched_depth: d` when `--max-distinct`
