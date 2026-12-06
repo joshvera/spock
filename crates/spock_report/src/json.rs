@@ -1041,6 +1041,12 @@ struct TraceJson<'a> {
     /// The edges between the logs' lines, in `logs` mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     edges: Option<&'a serde_json::Value>,
+    /// In `logs` mode: `once` or `at_least_once`, how often the run may send one id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sends: Option<&'static str>,
+    /// In `logs` mode: the receives of ids that no log sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmatched_receives: Option<&'a [UnmatchedReceive<'a>]>,
     /// The log action the trace's lines go through, when they are written in the system's
     /// own terms: the match is of what it makes of them (RFD0008 slice 2, #53).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1203,7 +1209,19 @@ pub enum Checked<'a> {
         of: &'a [u32],
         edges: &'a serde_json::Value,
         frontier: &'a [spock_engine::trace::Cut],
+        /// `once` or `at_least_once`: how often the run may send one id.
+        sends: &'static str,
+        /// The receives of ids that no log sends.
+        unmatched: &'a [UnmatchedReceive<'a>],
     },
+}
+
+/// A receive of an id that no log sends: nothing orders it but its own log.
+#[derive(Serialize)]
+pub struct UnmatchedReceive<'a> {
+    pub log: &'a str,
+    pub line: u32,
+    pub id: &'a str,
 }
 
 /// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's
@@ -1263,6 +1281,10 @@ pub fn trace_report(
             (TraceKind::Error { message, location, line, log }, behavior)
         }
     };
+    let (sends, unmatched_receives) = match checked {
+        Checked::Trace { .. } => (None, None),
+        Checked::Logs { sends, unmatched, .. } => (Some(*sends), Some(*unmatched)),
+    };
     let (trace, logs, edges, frontier) = match checked {
         Checked::Trace { path } => (Some(*path), None, None, None),
         Checked::Logs { logs, edges, frontier, .. } => {
@@ -1295,6 +1317,8 @@ pub fn trace_report(
         trace,
         logs,
         edges,
+        sends,
+        unmatched_receives,
         log: log.map(|id| program.actions[id.index()].name.as_str()),
         outcome,
         states: lines.len(),
@@ -1349,6 +1373,8 @@ pub fn trace_error(
         trace,
         logs: None,
         edges: None,
+        sends: None,
+        unmatched_receives: None,
         log: None,
         outcome: TraceKind::Error { message, location, line: None, log: None },
         states: 0,

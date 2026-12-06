@@ -11,8 +11,13 @@
 //!   last line of the other log that its entry covers.
 //! - **`"sends": ["d-17"]`** and **`"receives": ["d-17"]`**, ids that join a line that sent a
 //!   message, a delivery, a request, to the lines that received it: each receive comes after
-//!   the send. An id is sent once. A line logs a send before the id leaves its process, and a
-//!   receive after the id arrives, or the edge says something the run didn't do.
+//!   the send. An id is sent once, unless the run delivers at least once ([`Sends::AtLeastOnce`]):
+//!   then one log may send an id again, a retry, and its receives follow the first send. A line
+//!   logs a send before the id leaves its process, and a receive after the id arrives, or the
+//!   edge says something the run didn't do.
+//!
+//! A log gives its own clock entry on every step or on none: a log that mixes them has no
+//! count for the lines without one that agrees with the lines that have one.
 //!
 //! Nothing else orders the logs. A timestamp doesn't: clocks of different machines disagree,
 //! and a sort by them picks one order where the run may have taken another (RFD0014).
@@ -32,20 +37,47 @@ pub struct LogFile<'a> {
     pub text: &'a str,
 }
 
+/// How often the run sends one id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sends {
+    /// Once: a second send of an id is an error.
+    #[default]
+    Once,
+    /// At least once: one log may send an id again (a retry), and each receive follows the
+    /// first send. Sends of one id from two logs are still an error: a receive would follow
+    /// one of them, and an edge can't say which.
+    AtLeastOnce,
+}
+
+/// A receive of an id that no log sends: nothing orders it but its own log.
+#[derive(Clone, Debug)]
+pub struct Unmatched {
+    /// The log, by its index in the files read, and the event in it.
+    pub log: u32,
+    pub event: u32,
+    /// The line of the log's file.
+    pub line: u32,
+    pub id: String,
+    pub diagnostic: Diagnostic,
+}
+
 /// What a line of a log says of its order.
 #[derive(Default)]
 struct Said {
+    /// The line's span in its file.
+    span: Span,
     clock: Vec<(String, u64, Span)>,
     sends: Vec<(String, Span)>,
     receives: Vec<(String, Span)>,
 }
 
 /// The logs `files`, read against `program`'s model, with the edges their clocks and ids give,
-/// and warnings: ids received that no log sent.
+/// and the receives of ids that no log sent.
 pub fn logs(
     program: &Program,
     files: &[LogFile],
-) -> Result<(Logs, Vec<Diagnostic>), Vec<Diagnostic>> {
+    sends: Sends,
+) -> Result<(Logs, Vec<Unmatched>), Vec<Diagnostic>> {
     let mut errors = Vec::new();
     let mut out = Logs::default();
     let mut said: Vec<Vec<Said>> = Vec::new();
@@ -80,7 +112,7 @@ pub fn logs(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let mut warnings = Vec::new();
+    let mut unmatched = Vec::new();
     let index: BTreeMap<&str, usize> = files.iter().enumerate().map(|(i, f)| (f.name, i)).collect();
     // Each log's own clock at each event: its entry, or its count of steps.
     let own: Vec<Vec<u64>> = said
@@ -99,6 +131,19 @@ pub fn logs(
         .collect();
     for (log, lines) in said.iter().enumerate() {
         let file = &files[log];
+        let own_entry = |s: &Said| s.clock.iter().any(|(k, ..)| k == file.name);
+        let steps = lines.iter().skip(1);
+        if let (true, Some(without)) =
+            (steps.clone().any(own_entry), steps.clone().find(|s| !own_entry(s)))
+        {
+            let message = format!(
+                "{} gives its own clock entry on some steps and not on this one: give it on \
+                 every step or on none",
+                file.name
+            );
+            errors.push(Diagnostic::new(without.span, message).in_file(file.path));
+            continue;
+        }
         let mut last = 0;
         for (e, s) in lines.iter().enumerate() {
             if own[log][e] < last {
@@ -144,14 +189,24 @@ pub fn logs(
         for (e, s) in lines.iter().enumerate() {
             for (id, span) in &s.sends {
                 let place = Place { log: log as u32, event: e as u32 };
-                if let Some((before, ..)) = sent.insert(id, (place, *span, log)) {
-                    let message = format!(
+                let Some(&(before, ..)) = sent.get(id.as_str()) else {
+                    sent.insert(id, (place, *span, log));
+                    continue;
+                };
+                let message = match sends {
+                    Sends::AtLeastOnce if before.log == place.log => continue,
+                    Sends::AtLeastOnce => format!(
+                        "{id} is sent by {} and by {}: a receive follows one of them, and an \
+                         edge can't say which",
+                        files[before.log as usize].name, files[log].name
+                    ),
+                    Sends::Once => format!(
                         "{id} is sent twice, here and at event {} of {}: a receive can't tell \
-                         which send it follows",
+                         which send it follows (a run that retries sends delivers at least once)",
                         before.event, files[before.log as usize].name
-                    );
-                    errors.push(Diagnostic::new(*span, message).in_file(files[log].path));
-                }
+                    ),
+                };
+                errors.push(Diagnostic::new(*span, message).in_file(files[log].path));
             }
         }
     }
@@ -175,7 +230,10 @@ pub fn logs(
                         let message = format!(
                             "no log sends {id}: this receive is ordered by its own log alone"
                         );
-                        warnings.push(Diagnostic::new(*span, message).in_file(files[log].path));
+                        let line = out.logs[log].trace.events[e].line;
+                        let diagnostic = Diagnostic::new(*span, message).in_file(files[log].path);
+                        let (log, event) = (log as u32, e as u32);
+                        unmatched.push(Unmatched { log, event, line, id: id.clone(), diagnostic });
                     }
                 }
             }
@@ -184,7 +242,7 @@ pub fn logs(
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok((out, warnings))
+    Ok((out, unmatched))
 }
 
 /// What each line of a log's file that is an event says of its order: nothing, in a log as
@@ -203,7 +261,7 @@ fn order_of(file: &LogFile) -> Result<Vec<Said>, Vec<Diagnostic>> {
         // The trace reader has read the line already: it is an object.
         let object: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(line.text).unwrap_or_default();
-        let mut said = Said::default();
+        let mut said = Said { span, ..Said::default() };
         for key in ORDER_KEYS {
             let Some(value) = object.get(key) else { continue };
             match (key, value) {

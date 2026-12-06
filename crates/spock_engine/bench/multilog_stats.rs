@@ -39,8 +39,8 @@ fn main() {
         .zip(&texts)
         .map(|(&(name, path), text)| spock_types::LogFile { name, path, text })
         .collect();
-    let (logs, _) =
-        spock_types::logs(&program, &files).unwrap_or_else(|d| panic!("{}", d[0].message));
+    let (logs, _) = spock_types::logs(&program, &files, spock_types::Sends::Once)
+        .unwrap_or_else(|d| panic!("{}", d[0].message));
     let report = spock_engine::validate_logs_stats(&program, &logs, &Options::default(), search);
     let outcome = match &report.report.outcome {
         Outcome::Matches { .. } => "matches",
