@@ -113,6 +113,10 @@ enum Cover {
     /// values (Robin's Rule), each with a state where the conditions take them, so each
     /// condition is shown to decide the require alone (RFD0016).
     Conditions,
+    /// Every action of `next`, and each plausible wrong version of what it writes (a bound
+    /// off by one, max for min, a condition or update left out): a state where the action
+    /// takes an input and the wrong version would write something else (RFD0016).
+    Writes,
 }
 
 #[derive(clap::Args)]
@@ -312,8 +316,11 @@ fn check(args: CheckArgs) -> ExitCode {
         }
         return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
     }
+    if let Some(Cover::Writes) = args.cover {
+        return cover_writes(spec, &source, &program, &options, args.pin.as_deref(), args.json);
+    }
     let (report, coverage, requires) = match args.cover {
-        Some(Cover::Actions) | Some(Cover::Conditions) => {
+        Some(Cover::Actions) | Some(Cover::Conditions) | Some(Cover::Writes) => {
             let (report, coverage) = spock_engine::cover_actions(&program, &options);
             (report, coverage, None)
         }
@@ -384,6 +391,105 @@ fn check(args: CheckArgs) -> ExitCode {
         }
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// `spock check --cover writes`.
+fn cover_writes(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    options: &Options,
+    pin: Option<&std::path::Path>,
+    json_out: bool,
+) -> ExitCode {
+    let (report, covered) = spock_engine::writes::cover_writes(program, options);
+    let color = in_color(&std::io::stdout());
+    let sources = Sources { spec, source, program, files: &spock_report::Disk, color };
+    let (coverage, writes) = match covered {
+        Some((c, w)) => (Some(c), w),
+        None => (None, vec![]),
+    };
+    let entries: Vec<json::WriteEntry<'_>> = writes
+        .iter()
+        .map(|goal| json::WriteEntry {
+            goal,
+            text: require_text(&sources, goal.span),
+            location: span_location(&sources, goal.span),
+        })
+        .collect();
+    let location = match &report.outcome {
+        Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+        _ => None,
+    };
+    let text = json::writes_report(spec, program, &report, coverage.as_ref(), &entries, location);
+    if let (Some(dir), Some(_)) = (pin, &coverage)
+        && let Err(message) = pin_cases(dir, &text)
+    {
+        eprintln!("error: {message}");
+        return ExitCode::from(SPEC_ERROR);
+    }
+    if json_out {
+        println!("{text}");
+    } else {
+        print!("{}", spock_report::check(&sources, &report));
+        if let Some(coverage) = &coverage {
+            print!("{}", coverage_text(program, coverage));
+        }
+        print!("{}", writes_text(&sources, program, &writes));
+    }
+    ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// `--cover writes` for a terminal: each mutant, with the length of the behavior to a state
+/// that tells it from the model and the input taken there.
+fn writes_text(
+    sources: &Sources,
+    program: &Program,
+    writes: &[spock_engine::writes::WriteGoal],
+) -> String {
+    use std::fmt::Write as _;
+    let reached = writes.iter().filter(|g| g.witness.is_some()).count();
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "coverage: {reached} of {} wrong writes have a state that tells them apart",
+        writes.len()
+    );
+    for goal in writes {
+        let name = &program.actions[goal.action.index()].name;
+        let expr = require_text(sources, goal.span).unwrap_or_default();
+        let expr: String = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+        let expr = if expr.chars().count() > 60 {
+            format!("{}...", expr.chars().take(57).collect::<String>())
+        } else {
+            expr
+        };
+        let head =
+            format!("  {name} write {} ({}: {expr} -> {})", goal.index, goal.op.name(), goal.with);
+        match &goal.witness {
+            Some((trace, input)) => {
+                let steps = trace.len().saturating_sub(1);
+                let args: Vec<String> =
+                    input.args.iter().map(|v| spock_report::show::value(program, v)).collect();
+                let _ = writeln!(
+                    text,
+                    "{head}: {steps} step{}, then {name}({})",
+                    if steps == 1 { "" } else { "s" },
+                    args.join(", ")
+                );
+            }
+            None if goal.undefined => {
+                let _ = writeln!(text, "{head}: undefined in some reachable state, left out");
+            }
+            None if goal.complete => {
+                let _ = writeln!(text, "{head}: same as the model at these bounds");
+            }
+            None => {
+                let _ = writeln!(text, "{head}: not reached within the budget");
+            }
+        }
+    }
+    text
 }
 
 /// `--cover actions` for a terminal: each action with the length of its shortest behavior,
@@ -589,6 +695,15 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
         steps.push(entry["probe"].clone());
         let part = entry["part"].as_u64().map(|p| format!(".part{p}")).unwrap_or_default();
         let name = format!("{}.guard{}{part}.json", short(&entry["action"]), entry["require"]);
+        cases.push((name, steps));
+    }
+    for entry in coverage["writes"].as_array().into_iter().flatten() {
+        if entry["input"].is_null() {
+            continue;
+        }
+        let mut steps = inputs(&entry["trace"]);
+        steps.push(entry["input"].clone());
+        let name = format!("{}.write{}.json", short(&entry["action"]), entry["mutant"]);
         cases.push((name, steps));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;

@@ -42,8 +42,9 @@ use serde::Serialize;
 
 mod adapters;
 pub use adapters::{
-    OtelSpan, OtelSpanEvent, default_json_mapper, default_otel_span_mapper, from_json_logs,
-    from_json_logs_default, from_otel_json, from_otel_json_default,
+    Mapped, OtelSpan, OtelSpanEvent, Unmapped, default_json_mapper, default_otel_span_mapper,
+    from_json_logs, from_json_logs_default, from_otel_json, from_otel_json_default,
+    try_from_json_logs,
 };
 mod event;
 pub use event::{CapturedRecord, CapturedSpan, Level, TargetFilter, TraceEvent};
@@ -155,6 +156,12 @@ impl Trace {
     /// state as the code sees it.
     pub fn saw(&self, state: impl Serialize) {
         self.push(TraceEvent::saw(state));
+    }
+
+    /// A line of the system's own log, which the model's `log` action maps to the steps it
+    /// stands for (RFD0008 Slice 2): a value of its line type, as serde writes it.
+    pub fn line(&self, line: impl Serialize) {
+        self.push(TraceEvent::line(line));
     }
 
     /// Appends a [`TraceEvent`] to the trace (and streams it to disk if backed by a file).

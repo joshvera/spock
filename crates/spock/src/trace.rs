@@ -17,8 +17,19 @@ const COVERAGE: u8 = 16;
 pub struct TraceArgs {
     /// The `.spock` file.
     spec: String,
-    /// The trace: JSON lines, a behavior as `spock check` prints one, or `-` for stdin.
-    trace: String,
+    /// The trace: JSON lines, a behavior as `spock check` prints one, or `-` for stdin. Leave
+    /// it out to check `--log`s instead.
+    #[arg(required_unless_present = "log", conflicts_with = "log")]
+    trace: Option<String>,
+    /// A log of the run, as `NAME=PATH`, one of several that each keep their own order: a
+    /// process's, a node's, a service's (RFD0008, slice 3). Every order of their lines that
+    /// keeps each log's and what their `clock`s and `sends`/`receives` ids say is searched.
+    #[arg(long, value_name = "NAME=PATH")]
+    log: Vec<String>,
+    /// Search depth first, keeping every (state, position) seen: finds a matching behavior
+    /// quickly when lines say little, but checks invariants only on the states it visits.
+    #[arg(long)]
+    depth_first: bool,
     /// The model to check the trace against, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
@@ -47,10 +58,14 @@ pub struct TraceArgs {
 }
 
 pub fn run(args: TraceArgs) -> ExitCode {
+    if args.trace.is_none() || args.depth_first {
+        return run_logs(&args);
+    }
     let spec = args.spec.as_str();
     let model = args.model.as_deref();
-    let from_stdin = args.trace == "-";
-    let path = if from_stdin { "<stdin>" } else { args.trace.as_str() };
+    let trace_arg = args.trace.as_deref().unwrap_or("-");
+    let from_stdin = trace_arg == "-";
+    let path = if from_stdin { "<stdin>" } else { trace_arg };
     let cannot = |message: &str, location: Option<json::Location>, text: &str| {
         if args.json {
             println!("{}", json::trace_error(spec, model, path, message, location));
@@ -113,6 +128,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
                 path,
                 &program,
                 &lines,
+                spock_report::mapped_by(&program, &trace),
                 &report,
                 location,
                 coverage.as_ref(),
@@ -211,4 +227,118 @@ fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
         errors.push(format!("stutters {} exceeded --max-stutters {max}", cov.stutters));
     }
     errors
+}
+
+/// `spock trace --log a=a.jsonl --log b=b.jsonl`: several logs of one run, or one trace
+/// searched depth first.
+fn run_logs(args: &TraceArgs) -> ExitCode {
+    use spock_engine::trace::Search;
+
+    let spec = args.spec.as_str();
+    let model = args.model.as_deref();
+    let cannot = |message: &str, text: &str| {
+        if args.json {
+            println!("{}", serde_json::json!({ "spec": spec, "error": message }));
+        }
+        eprint!("{text}");
+        ExitCode::from(SPEC_ERROR)
+    };
+    let (source, program) = match load(spec, model) {
+        Ok(loaded) => loaded,
+        Err(not) => return cannot(&not.message, &not.text),
+    };
+    let mut named: Vec<(String, String)> = Vec::new();
+    match &args.trace {
+        Some(path) => {
+            let name = std::path::Path::new(path)
+                .file_stem()
+                .map_or_else(|| path.clone(), |s| s.to_string_lossy().into_owned());
+            named.push((name, path.clone()));
+        }
+        None => {
+            for log in &args.log {
+                let Some((name, path)) = log.split_once('=') else {
+                    let message = format!("--log {log}: give a log as NAME=PATH");
+                    return cannot(&message, &format!("error: {message}\n"));
+                };
+                named.push((name.to_owned(), path.to_owned()));
+            }
+        }
+    }
+    let mut texts = Vec::new();
+    for (_, path) in &named {
+        match std::fs::read_to_string(path) {
+            Ok(text) => texts.push(text),
+            Err(err) => return cannot(&err.to_string(), &format!("{path}: {err}\n")),
+        }
+    }
+    let files: Vec<spock_types::LogFile> = named
+        .iter()
+        .zip(&texts)
+        .map(|((name, path), text)| spock_types::LogFile { name, path, text })
+        .collect();
+    let color = in_color(&std::io::stderr());
+    let render = |diagnostics: &[spock_syntax::Diagnostic]| {
+        let mut out = String::new();
+        for d in diagnostics {
+            let i = d.file.as_ref().and_then(|f| named.iter().position(|(_, p)| p == f));
+            let (path, text) = i.map_or(("", ""), |i| (named[i].1.as_str(), texts[i].as_str()));
+            out += &spock_report::diagnostics(std::slice::from_ref(d), path, text, color);
+        }
+        out
+    };
+    let (logs, warnings) = match spock_types::logs(&program, &files) {
+        Ok(read) => read,
+        Err(diagnostics) => return cannot(&diagnostics[0].message, &render(&diagnostics)),
+    };
+    eprint!("{}", render(&warnings));
+    let defaults = Options::default();
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let search = if args.depth_first { Search::Depth } else { Search::Breadth };
+    let report = spock_engine::validate_logs(&program, &logs, &options, search);
+    if args.json {
+        let names: Vec<&str> = named.iter().map(|(n, _)| n.as_str()).collect();
+        let lines: Vec<u32> = report
+            .places
+            .iter()
+            .map(|p| logs.logs[p.log as usize].trace.events[p.event as usize].line)
+            .collect();
+        let edges: Vec<_> = logs
+            .edges
+            .iter()
+            .map(|e| serde_json::json!({ "from": e.from, "to": e.to, "why": e.why }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "spec": spec,
+                "logs": names,
+                "edges": edges,
+                "lines": lines,
+                "report": report,
+            })
+        );
+    } else {
+        let color = in_color(&std::io::stdout());
+        let sources =
+            Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+        let report_logs: Vec<spock_report::LogFile> = named
+            .iter()
+            .zip(&texts)
+            .zip(&logs.logs)
+            .map(|(((name, path), text), log)| spock_report::LogFile {
+                name,
+                file: TraceFile { path, text, trace: &log.trace },
+            })
+            .collect();
+        print!("{}", spock_report::logs(&sources, &report_logs, &report));
+    }
+    ExitCode::from(match report.report.outcome {
+        Outcome::Matches { .. } => 0,
+        Outcome::InvariantViolated { .. } => 12,
+        Outcome::PropertyViolated { .. } => 13,
+        Outcome::Diverges { .. } => DIVERGES,
+        Outcome::Error { .. } => SPEC_ERROR,
+    })
 }

@@ -34,7 +34,9 @@ use crate::{
     clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
     compile::compile,
-    hash, live, past,
+    hash, live,
+    pack::Codec,
+    past,
     properties::{self, Live, Lowered},
     report::{
         Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode,
@@ -185,8 +187,6 @@ struct Shared<'a> {
     done: AtomicBool,
     /// Whether to record the steps explored, for the liveness check (RFD0006).
     record: bool,
-    /// Where a seen-set entry's key starts, in `u32`s: 0 when the key is the state.
-    key_at: usize,
     /// With `--cover`, each action's first step, found as the levels are explored.
     firsts: Option<Firsts>,
 }
@@ -588,7 +588,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         .collect();
 
     let vars = compiled.vars;
-    let seen = SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1);
+    let seen = seen_set(program, &compiled, &store, workers);
     let shared = Shared {
         workers,
         program,
@@ -607,7 +607,6 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         },
         done: AtomicBool::new(false),
         record: false,
-        key_at: 0,
         firsts: None,
     };
     std::thread::scope(|s| {
@@ -636,7 +635,8 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             let mut init_states = Vec::with_capacity(init_ids.len());
             for &id in init_ids {
                 // SAFETY: `id` was inserted into `seen` during `search.initial()`.
-                let words = as_words(unsafe { seen.get(id) });
+                let got = unsafe { seen.state(id) };
+                let words = as_words(&got);
                 let slots = if vars == 0 { &[][..] } else { &words[..vars] };
                 init_states.push(decode_fields(program, &compiled.code.layout, &store, slots));
             }
@@ -649,6 +649,21 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             Err(panic) => Seed::Done(report(search.distinct, search.generated, 0, failed(&*panic))),
         }
     })
+}
+
+/// The seen set of a search without a symmetry, by `workers` workers: one that packs its
+/// states when the state's types let it pack them into fewer words (`crate::pack`), unless
+/// `SPOCK_PACK=0`.
+fn seen_set(program: &Program, compiled: &Compiled, store: &Store, workers: usize) -> SeenSet {
+    let width = 2 * compiled.vars.max(1);
+    let off = std::env::var_os("SPOCK_PACK").is_some_and(|v| v == "0");
+    let codec = (!off)
+        .then(|| Codec::new(program, &compiled.code.layout, store, &compiled.consts, workers + 1))
+        .flatten();
+    match codec {
+        Some(codec) => SeenSet::packed(width, codec, FIRST_LOG2, workers + 1),
+        None => SeenSet::new(width, FIRST_LOG2, workers + 1),
+    }
 }
 
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
@@ -756,9 +771,9 @@ fn run(
     }
     let vars = compiled.vars;
     // Under a symmetry, an entry is the state and then its key, of the same width.
-    let (seen, key_at) = match &compiled.symmetry {
-        Some(_) => (SeenSet::keyed(4 * vars, 2 * vars, 20, workers + 1), 2 * vars),
-        None => (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0),
+    let seen = match &compiled.symmetry {
+        Some(_) => SeenSet::keyed(4 * vars, 2 * vars, 20, workers + 1),
+        None => seen_set(program, &compiled, &store, workers),
     };
     let shared = Shared {
         workers,
@@ -778,7 +793,6 @@ fn run(
         },
         done: AtomicBool::new(false),
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
-        key_at,
         firsts: cover.then(|| Firsts::new(program.actions.len())),
     };
     std::thread::scope(|s| {
@@ -1102,7 +1116,7 @@ impl Search<'_, '_> {
             let parent = frontier.map(|frontier| {
                 let id = frontier[(pos >> SUCC_BITS) as usize];
                 // SAFETY: frontier ids came from this set.
-                as_words(unsafe { seen.get(id) })[..vars].to_vec()
+                as_words(&unsafe { seen.state(id) })[..vars].to_vec()
             });
             let changed = changes(shared.compiled, &state, parent.as_deref());
             let checked = violated(
@@ -1212,7 +1226,7 @@ impl Search<'_, '_> {
         let shared = self.shared;
         let vars = shared.compiled.vars;
         // SAFETY: every id here came from this set, and the workers wait.
-        let any = as_words(unsafe { shared.seen.get(ids[0]) })[..vars].to_vec();
+        let any = as_words(&unsafe { shared.seen.state(ids[0]) })[..vars].to_vec();
         let mut env = live::Env {
             params: &shared.compiled.params,
             store: shared.store,
@@ -1436,7 +1450,7 @@ impl Search<'_, '_> {
             let frontier = self.frontiers[level].clone();
             for &parent in frontier.iter() {
                 // SAFETY: every id here came from this set.
-                let cur = as_words(unsafe { shared.seen.get(parent) })[..compiled.vars].to_vec();
+                let cur = as_words(&unsafe { shared.seen.state(parent) })[..compiled.vars].to_vec();
                 let mut hits: Vec<(u32, u64, Vec<Word>)> = Vec::new();
                 let mut i = 0u64;
                 let ran =
@@ -1486,7 +1500,7 @@ impl Search<'_, '_> {
         let shared = self.shared;
         let compiled = shared.compiled;
         // SAFETY: every id here came from this set.
-        let cur = as_words(unsafe { shared.seen.get(parent) })[..compiled.vars].to_vec();
+        let cur = as_words(&unsafe { shared.seen.state(parent) })[..compiled.vars].to_vec();
         let (mut i, mut found) = (0u64, None);
         let ran = self.walk.run(&mut self.heap, &compiled.next, &cur, &mut |_, succ, _| {
             if i == k {
@@ -1505,7 +1519,8 @@ impl Search<'_, '_> {
     fn values(&self, id: StateId) -> State {
         let shared = self.shared;
         // SAFETY: every id here came from this set.
-        let words = &as_words(unsafe { shared.seen.get(id) })[..shared.compiled.vars];
+        let got = unsafe { shared.seen.state(id) };
+        let words = &as_words(&got)[..shared.compiled.vars];
         decode_state(shared.program, &shared.compiled.code.layout, shared.store, words)
     }
 
@@ -1527,7 +1542,7 @@ impl Search<'_, '_> {
     fn step_into(&mut self, parent: StateId, child: StateId) -> State {
         let shared = self.shared;
         // SAFETY: every id here came from this set.
-        let child = as_words(unsafe { shared.seen.get(child) })[..shared.compiled.vars].to_vec();
+        let child = as_words(&unsafe { shared.seen.state(child) })[..shared.compiled.vars].to_vec();
         let fields = self.fields(&child);
         self.step_where(parent, |_, succ| succ == child, fields)
     }
@@ -1543,7 +1558,7 @@ impl Search<'_, '_> {
         let shared = self.shared;
         let (program, store) = (shared.program, shared.store);
         // SAFETY: every id here came from this set.
-        let cur = as_words(unsafe { shared.seen.get(parent) })[..shared.compiled.vars].to_vec();
+        let cur = as_words(&unsafe { shared.seen.state(parent) })[..shared.compiled.vars].to_vec();
         let (mut i, mut site) = (0, None);
         let _ =
             self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, succ, emitted| {
@@ -1587,7 +1602,8 @@ impl Search<'_, '_> {
             let mark = self.shared.seen.mark(id);
             let frontier = self.frontiers[level - 1].clone();
             // SAFETY: every id here came from this set.
-            let words = &as_words(unsafe { self.shared.seen.get(id) })[..self.shared.compiled.vars];
+            let got = unsafe { self.shared.seen.state(id) };
+            let words = &as_words(&got)[..self.shared.compiled.vars];
             let fields = self.fields(words);
             trace.push(self.step_at(&frontier, mark, fields));
             id = frontier[(mark >> SUCC_BITS) as usize];
@@ -1631,7 +1647,8 @@ impl Search<'_, '_> {
             self.generated += before(mark) + (mark & SUCC_MASK) + 1;
             let mut trace = self.trace(depth, parent_of(mark));
             // SAFETY: the id came from this set.
-            let words = &as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars];
+            let got = unsafe { seen.state(id) };
+            let words = &as_words(&got)[..self.shared.compiled.vars];
             let fields = self.fields(words);
             trace.push(self.step_at(&level.frontier, mark, fields));
             let outcome = match result {
@@ -1806,7 +1823,7 @@ fn find_initial<'c, 's>(
             return Ok(true);
         }
         let words = as_u32(keys.entry(compiled, heap, state));
-        match writer.insert(words, hash::words(&words[shared.key_at..]), emit.pos) {
+        match writer.put(words, emit.pos) {
             Inserted::New(id) => {
                 found.new.push(id);
                 let checked = violated(checks, heap, compiled, state, None, Fields::ALL);
@@ -1870,6 +1887,7 @@ fn evaluate_live<'s>(
     let (seen, vars) = (shared.seen, shared.compiled.vars);
     let ids = &task.ids;
     let mut bits = live::LocalBits::new(&task.eval);
+    let mut scratch = [Vec::new(), Vec::new()];
     while let Some(units) = task.job.claim(&task.eval) {
         for i in units {
             if shared.grow.requested.load(Ordering::Acquire) {
@@ -1877,9 +1895,26 @@ fn evaluate_live<'s>(
             }
             // SAFETY: every id here came from this set, and no one grows it until this worker
             // parks, after the unit.
-            let words = |n: u32| &as_words(unsafe { seen.get(ids[n as usize]) })[..vars];
+            let words = |n: u32, out: &mut Vec<Word>| {
+                let id = ids[n as usize];
+                out.clear();
+                if seen.packs() {
+                    out.resize(vars.max(1), Word::FALSE);
+                    // SAFETY: a Word is a u64, two u32s.
+                    unsafe {
+                        let words = std::slice::from_raw_parts_mut(
+                            out.as_mut_ptr().cast::<u32>(),
+                            2 * out.len(),
+                        );
+                        seen.get_into(id, words);
+                    }
+                    out.truncate(vars);
+                } else {
+                    out.extend_from_slice(&as_words(unsafe { seen.get(id) })[..vars]);
+                }
+            };
             let params = &shared.compiled.params;
-            task.job.run(i, &task.eval, params, vm, heap, &words, &mut bits);
+            task.job.run(i, &task.eval, params, vm, heap, &words, &mut scratch, &mut bits);
             if i % 16 == 0 && shared.needs_growth() {
                 shared.grow.requested.store(true, Ordering::Release);
             }
@@ -1899,19 +1934,38 @@ struct Batch {
     /// Words of an entry: the state, and under a symmetry then its key.
     width: usize,
     entries: Vec<Word>,
+    /// When the seen set packs its states, each one's packed entry, of `key_words` words.
+    keys: Vec<u64>,
+    key_words: usize,
     found: Vec<(u32, u64)>,
 }
 
 impl Batch {
-    fn new(width: usize) -> Self {
+    fn new(width: usize, key_words: usize) -> Self {
         let entries = Vec::with_capacity(BATCH * width);
-        Batch { width, entries, found: Vec::with_capacity(BATCH) }
+        let keys = Vec::with_capacity(BATCH * key_words);
+        Batch { width, entries, keys, key_words, found: Vec::with_capacity(BATCH) }
     }
 
-    fn push(&mut self, at: u32, entry: &[Word], hash: u64) {
+    /// Adds the successor `entry`, the `at`th, and returns its hash in `seen`.
+    fn push(&mut self, seen: &SeenSet, at: u32, entry: &[Word]) -> u64 {
         debug_assert_eq!(entry.len(), self.width);
+        let state = as_u32(entry);
+        let key = seen.key(state, &mut self.keys);
+        let hash = seen.hash(key, state);
         self.entries.extend_from_slice(entry);
         self.found.push((at, hash));
+        hash
+    }
+
+    /// The `i`th successor's seen-set entry.
+    fn key(&self, i: usize) -> &[u32] {
+        if self.key_words == 0 {
+            return as_u32(&self.entries[i * self.width..(i + 1) * self.width]);
+        }
+        let key = &self.keys[i * self.key_words..(i + 1) * self.key_words];
+        // SAFETY: a u64 is two u32s.
+        unsafe { std::slice::from_raw_parts(key.as_ptr().cast::<u32>(), 2 * key.len()) }
     }
 
     fn is_full(&self) -> bool {
@@ -1920,6 +1974,7 @@ impl Batch {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.keys.clear();
         self.found.clear();
     }
 }
@@ -1961,7 +2016,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         let mut stop = None;
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
             let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];
-            let event = match self.look(heap, at, entry, hash) {
+            let event = match self.look(heap, at, entry, batch.key(i), hash) {
                 Ok(Flow::Go) => continue,
                 Ok(Flow::Stop) => None,
                 Ok(Flow::Problem(problem)) => Some((at, problem)),
@@ -1976,12 +2031,14 @@ impl<'s> Look<'_, '_, '_, 's> {
     }
 
     /// Checks the successor of seen-set entry `entry`, the `at`th of the state, and adds it
-    /// to the seen set if the constraints let it in. `hash` is its key's hash.
+    /// to the seen set if the constraints let it in. `key` is what the seen set stores of it,
+    /// and `hash` its hash there.
     fn look(
         &mut self,
         heap: &mut Heap<'s>,
         at: u32,
         entry: &[Word],
+        key: &[u32],
         hash: u64,
     ) -> Result<Flow, Error> {
         let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
@@ -1996,7 +2053,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         // Under a symmetry the state stored is a renaming of this one, which may not hold
         // them.
         let known = (compiled.symmetry.is_none() && !compiled.constraints.is_empty())
-            .then(|| seen.find(as_u32(entry), hash))
+            .then(|| seen.find_key(key, as_u32(entry), hash))
             .flatten();
         let in_model = (known.is_some()
             || failing(checks, heap, &compiled.constraints, succ, None, changed())?.is_none())
@@ -2015,7 +2072,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             let found = &mut *self.found;
             let inserted = match known {
                 Some(id) => Inserted::Seen(id),
-                None => self.writer.insert(as_u32(entry), hash, pos),
+                None => self.writer.insert_key(key, as_u32(entry), hash, pos),
             };
             match inserted {
                 Inserted::New(id) => {
@@ -2076,7 +2133,10 @@ fn expand_level<'s>(
     let vars = compiled.vars;
     let n = level.frontier.len();
     // Under a symmetry, an entry is the state and then its key, of the same width.
-    let batch = &mut Batch::new(if compiled.symmetry.is_some() { 2 * vars } else { vars });
+    let width = if compiled.symmetry.is_some() { 2 * vars } else { vars };
+    let batch = &mut Batch::new(width, seen.key_words());
+    // The state being expanded, unpacked, when the seen set packs its states.
+    let mut unpacked = vec![Word::FALSE; vars.max(1)];
     loop {
         let start = level.claim.fetch_add(CLAIM, Ordering::Relaxed);
         if start >= n || start > level.cut.load(Ordering::Relaxed) {
@@ -2090,7 +2150,21 @@ fn expand_level<'s>(
                 shared.park();
             }
             // SAFETY: frontier ids came from this set.
-            let cur = &as_words(unsafe { seen.get(level.frontier[p]) })[..vars];
+            let id = level.frontier[p];
+            let cur: &[Word] = if seen.packs() {
+                // SAFETY: a Word is a u64, two u32s; frontier ids came from this set.
+                unsafe {
+                    let words = std::slice::from_raw_parts_mut(
+                        unpacked.as_mut_ptr().cast::<u32>(),
+                        2 * unpacked.len(),
+                    );
+                    seen.get_into(id, words);
+                }
+                &unpacked[..vars]
+            } else {
+                // SAFETY: frontier ids came from this set.
+                &as_words(unsafe { seen.get(id) })[..vars]
+            };
             let mut look = Look { shared, level, p, cur, writer, checks, keys, found };
             let mut k = 0u64;
             let mut stop = None;
@@ -2140,9 +2214,8 @@ fn expand_level<'s>(
                 // Its slot starts loading now, and the batch looks it up after more
                 // successors are found.
                 let entry = look.keys.entry(compiled, heap, succ);
-                let hash = hash::words(&as_u32(entry)[shared.key_at..]);
+                let hash = batch.push(seen, at, entry);
                 seen.prefetch(hash);
-                batch.push(at, entry, hash);
                 if batch.is_full() {
                     stop = look.flush(heap, batch);
                     if stop.is_none() {

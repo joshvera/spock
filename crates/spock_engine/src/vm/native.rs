@@ -843,6 +843,17 @@ impl Gen<'_, '_> {
             Inst::Unsplit => {
                 self.call(H::Unsplit, &[]);
             }
+            Inst::Note { mask, site } => {
+                let code = self.code;
+                for &v in &code.masks[mask as usize] {
+                    let w = self.load(self.mem.cur, self.cur, v);
+                    self.b.ins().store(self.mem.next, w, self.next, (v * 8) as i32);
+                }
+                self.call(H::Note, &[site.into()]);
+            }
+            Inst::Unnote => {
+                self.call(H::Unnote, &[]);
+            }
             Inst::Fail { message } => {
                 let s = self.call(H::Fail, &[message.into(), at]);
                 self.b.ins().jump(self.exit, &[BlockArg::Value(s)]);
@@ -1451,6 +1462,8 @@ enum H {
     StackMark,
     StackReset,
     BitVec,
+    Note,
+    Unnote,
 }
 
 type Helper = (&'static str, *const u8, usize);
@@ -1481,6 +1494,8 @@ const HELPERS: &[Helper] = &[
     ("spock_stack_mark", h_stack_mark as *const u8, 1),
     ("spock_stack_reset", h_stack_reset as *const u8, 1),
     ("spock_bitvec", h_bitvec as *const u8, 1),
+    ("spock_note", h_note as *const u8, 1),
+    ("spock_unnote", h_unnote as *const u8, 0),
 ];
 
 /// A run's state, as a helper sees it.
@@ -1634,6 +1649,20 @@ extern "C" fn h_split(ctx: *mut Ctx, it: i64, nested: i64) -> i64 {
 extern "C" fn h_unsplit(ctx: *mut Ctx) -> i64 {
     helper(ctx, |r| {
         r.vm.unsplit();
+        0
+    })
+}
+
+extern "C" fn h_note(ctx: *mut Ctx, site: i64) -> i64 {
+    helper(ctx, |r| {
+        r.vm.note(site as u32);
+        0
+    })
+}
+
+extern "C" fn h_unnote(ctx: *mut Ctx) -> i64 {
+    helper(ctx, |r| {
+        r.vm.unnote();
         0
     })
 }
@@ -1825,6 +1854,8 @@ mod tests {
         assert!(OP3S.iter().enumerate().all(|(i, op)| *op as usize == i));
         assert!(BUILDS.iter().enumerate().all(|(i, b)| *b as usize == i));
         assert_eq!(HELPERS[H::BitVec as usize], ("spock_bitvec", h_bitvec as *const u8, 1));
-        assert_eq!(HELPERS.len(), H::BitVec as usize + 1);
+        assert_eq!(HELPERS[H::Note as usize], ("spock_note", h_note as *const u8, 1));
+        assert_eq!(HELPERS[H::Unnote as usize], ("spock_unnote", h_unnote as *const u8, 0));
+        assert_eq!(HELPERS.len(), H::Unnote as usize + 1);
     }
 }

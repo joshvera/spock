@@ -419,12 +419,29 @@ fn cover_actions_gives_a_shortest_behavior_for_each_action() {
         .collect();
     assert_eq!(actions, ["State::phase1a", "State::phase1b", "State::phase2a", "State::phase2b"]);
     assert_eq!(coverage["unreachable"], json!([]));
+    assert_eq!(coverage["hidden"], json!([]));
     // Each behavior is in the trace's format: it starts at init and ends in its action.
     for action in coverage["actions"].as_array().expect("actions") {
         let trace = action["trace"].as_array().expect("a trace");
         assert_eq!(trace[0]["action"], Value::Null);
         assert_eq!(trace.last().expect("a step")["action"], action["action"]);
     }
+}
+
+#[test]
+fn cover_actions_lists_the_models_hidden_actions() {
+    // A strict refusal check (a refused input fails when a trace line naming it still
+    // matches) is exact only without hidden actions, so the report names them.
+    let (code, report) = json(&[
+        "check",
+        "examples/sensor_trace.spock",
+        "--model",
+        "hidden_samples",
+        "--cover",
+        "actions",
+    ]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["hidden"], json!(["State::sample"]));
 }
 
 #[test]
@@ -496,6 +513,80 @@ fn cover_requires_gives_each_conjunct_of_a_require_its_own_goal() {
         .collect();
     // Closed with room to add, at the start; then open and full, after toggle, add, add.
     assert_eq!(goals, [(1, json!(1), "self.open", 0), (1, json!(2), "self.n < 2", 3)]);
+}
+
+#[test]
+fn cover_writes_finds_a_state_that_tells_each_wrong_write_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("best.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { seen: Set<Int>, best: Int }
+        impl State {
+            action init() -> State { State { seen: {}, best: 0 } }
+            action add(self, x: 1..=3) -> State {
+                require !(x in self.seen);
+                State { ..self, seen: self.seen | {x} }
+            }
+            action pick(self) -> State {
+                require self.seen.len() > 0;
+                State { ..self, best: self.seen.max() }
+            }
+            action next(self) -> State { any { any x: 1..=3 { self.add(x) }, self.pick() } }
+        }
+        model best { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let pins = dir.path().join("pins");
+    let (code, report) = json(&[
+        "check",
+        spec.to_str().unwrap(),
+        "--cover",
+        "writes",
+        "--pin",
+        pins.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{report}");
+    let writes: Vec<(&str, &str, &str, Option<usize>)> = report["coverage"]["writes"]
+        .as_array()
+        .expect("writes")
+        .iter()
+        .filter(|w| w["action"] == "State::pick")
+        .map(|w| {
+            (
+                w["op"].as_str().expect("an op"),
+                w["with"].as_str().expect("a replacement"),
+                w["status"].as_str().expect("a status"),
+                w["trace"].as_array().map(|t| t.len() - 1),
+            )
+        })
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            ("keep-old", "old value kept", "reached", Some(1)),
+            // best is set once, then a larger element arrives: add(1), pick, add(2).
+            ("keep-old-when-set", "old value kept once set", "reached", Some(3)),
+            // min differs from max once two elements are seen.
+            ("extremum", "min", "reached", Some(2)),
+            // The max of no elements is undefined, so no state tells it apart.
+            ("read-init", "its initial value", "unreachable", None),
+        ]
+    );
+    // The case ends in the input the action takes there, and holds no state.
+    let case: Value =
+        serde_json::from_str(&std::fs::read_to_string(pins.join("pick.write3.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        case,
+        json!([
+            {"action": "State::add", "args": [1]},
+            {"action": "State::add", "args": [2]},
+            {"action": "State::pick", "args": []},
+        ])
+    );
 }
 
 #[test]

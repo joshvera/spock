@@ -774,6 +774,29 @@ Decided by Leo, 2026-11-30: no fingerprints, since they affect correctness. The 
 compares states word for word. The cost is at most the seen set's share of a check, about
 a tenth in the profiles, and the memory to keep every state found.
 
+### Packed entries (2026-12-06)
+
+A state's slots are 64-bit words, but a slot's type usually allows far fewer values: a
+range, `Bool`, an atom type or a variant without payloads has a small finite domain, and a
+set, a map, a sequence or a struct is a store id, whose bits above the store's writers are
+always zero. The seen set stores each state packed into as few bits as its slots' types
+allow (`crate::pack`): a slot's code is its index in its domain, or its store id, or its
+whole word for an `Int`. Codes sit back to back after one escape bit, and may straddle two
+words. Boulanger's 21 slots fit in 4 words, Slush's 19 in 7, GameOfLife's 16 in 1.
+
+Packing is exact, so it keeps the decision above: two states pack alike exactly when they
+are equal, and the table compares packed entries word for word. A slot may still hold a word
+its type doesn't predict, a range's integer outside the range in a state the search then
+reports as outside its types. Such a state can't be packed: its entry is the escape bit
+alone, its words are kept aside by id, and an escape entry matches only a state with the
+same words. Its hash is its state's, so escapes don't share a probe chain. A check whose
+states pack into no fewer words, and the keyed set under a symmetry, store states whole as
+before. `SPOCK_PACK=0` turns packing off.
+
+Measured against b8f68b3 on the fasttlc comparison's models (4 vCPU, medians of 3), packing
+cut peak RSS by a geometric mean of 27%, by 3.4x on Boulanger (1.55 GB to 456 MB) and 2x on
+Slush medium (1.87 GB to 1.0 GB), for 3 to 4% more time; every count and depth was the same.
+
 ### Other alternatives considered
 
 - **Caching transitions**, as LTSmin's PINS does. It remembers each action's result for
