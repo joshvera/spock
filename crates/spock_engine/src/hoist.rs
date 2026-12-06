@@ -242,6 +242,8 @@ impl<'p> Hoist<'p> {
                     | Builtin::Min
                     | Builtin::Max
                     | Builtin::BitVec(_) => true,
+                    // It catches only what is undefined: a limit inside it is still an error.
+                    Builtin::Defined => true,
                 },
                 ExprKind::Call(f, _) => {
                     calls.push(*f);

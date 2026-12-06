@@ -104,7 +104,7 @@ fn a_false_assumption_stops_the_check_before_the_initial_states() {
 #[test]
 fn an_assumption_that_fails_is_an_error_where_it_fails() {
     let report = check_both(&assuming("two", &["positive", "even", "halves"]));
-    let Outcome::Error { message, span: Some(span), trace } = &report.outcome else {
+    let Outcome::Error { message, span: Some(span), trace, .. } = &report.outcome else {
         panic!("expected an error with a span, got {:?}", report.outcome);
     };
     assert_eq!(message, "evaluating halves: division by zero");

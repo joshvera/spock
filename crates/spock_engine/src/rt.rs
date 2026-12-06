@@ -20,11 +20,53 @@ use crate::{
 pub struct Error {
     pub message: String,
     pub span: Option<Span>,
+    pub kind: ErrorKind,
+}
+
+/// What an error says about the spec: that a value it asked for doesn't exist, that it asked
+/// for more than spock builds, or neither.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum ErrorKind {
+    /// An operation RFD0001 leaves undefined on these values: a missing map key, an index out
+    /// of range, an overflow, a division by zero, an empty `choose`, `min`, `head` or `tail`,
+    /// a match no arm matches, a map literal with a key twice. The same expression on other
+    /// values may be defined, so a goal that is undefined in a state is not met there.
+    Undefined,
+    /// More than spock builds or searches: a recursion past its depth, a set, map or graph
+    /// past its size. A limit says nothing about the spec's values.
+    Limit,
+    /// The search stopped at the budget it was given (`--max-distinct`).
+    Budget,
+    /// Anything else: what the engine doesn't check, or a broken invariant of its own.
+    #[default]
+    Internal,
+}
+
+impl ErrorKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ErrorKind::Undefined => "undefined",
+            ErrorKind::Limit => "limit",
+            ErrorKind::Budget => "budget",
+            ErrorKind::Internal => "internal",
+        }
+    }
 }
 
 impl Error {
+    /// An [`ErrorKind::Internal`] error.
     pub fn new(message: impl Into<String>) -> Error {
-        Error { message: message.into(), span: None }
+        Error { message: message.into(), span: None, kind: ErrorKind::Internal }
+    }
+
+    pub fn undefined(message: impl Into<String>) -> Error {
+        Error { kind: ErrorKind::Undefined, ..Error::new(message) }
+    }
+
+    pub fn limit(message: impl Into<String>) -> Error {
+        Error { kind: ErrorKind::Limit, ..Error::new(message) }
     }
 
     /// The error, located at `span` unless it already has a location.
@@ -35,7 +77,7 @@ impl Error {
 
     /// The error, said to have happened while evaluating `what`.
     pub fn context(self, what: &str) -> Error {
-        Error { message: format!("evaluating {what}: {}", self.message), span: self.span }
+        Error { message: format!("evaluating {what}: {}", self.message), ..self }
     }
 }
 
@@ -47,8 +89,14 @@ impl std::fmt::Display for Error {
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+/// An [`ErrorKind::Undefined`] error.
 fn err<T>(message: impl Into<String>) -> Result<T> {
-    Err(Error::new(message))
+    Err(Error::undefined(message))
+}
+
+/// An [`ErrorKind::Limit`] error.
+fn limit<T>(message: impl Into<String>) -> Result<T> {
+    Err(Error::limit(message))
 }
 
 /// The most elements a set, map or sequence the runtime builds at once may have: a range, the
@@ -400,7 +448,7 @@ impl<'s> Heap<'s> {
         let store = self.store;
         let elements = store.words(s);
         if elements.len() > MAX_SUBSETS_OF {
-            return err(format!(
+            return limit(format!(
                 "the subsets of a set of {} elements are more than spock builds (2^{MAX_SUBSETS_OF})",
                 elements.len()
             ));
@@ -422,7 +470,7 @@ impl<'s> Heap<'s> {
         let n = i128::from(hi) - i128::from(lo) + i128::from(inclusive);
         if n > MAX_ELEMENTS as i128 {
             let to = if inclusive { "..=" } else { ".." };
-            return err(format!("the set {lo}{to}{hi} has more elements than spock builds"));
+            return limit(format!("the set {lo}{to}{hi} has more elements than spock builds"));
         }
         Ok(n.max(0) as usize)
     }
@@ -490,7 +538,7 @@ impl<'s> Heap<'s> {
         let (ks, vs) = (store.words(keys), store.words(values));
         let count = (vs.len() as f64).powi(ks.len() as i32);
         if count > MAX_ELEMENTS as f64 {
-            return err("there are more such maps than spock builds");
+            return limit("there are more such maps than spock builds");
         }
         if !ks.is_empty() && vs.is_empty() {
             return Ok(self.set_sorted(&[]));

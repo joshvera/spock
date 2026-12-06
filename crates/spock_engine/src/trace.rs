@@ -16,9 +16,7 @@ use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use spock_ir::{
-    Action, ActionId, Event, FnId, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind,
-};
+use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
 
 mod logs;
 
@@ -28,7 +26,7 @@ pub use logs::{Cut, LogsReport, Search, Stats};
 use crate::{
     Backend,
     clock::Instant,
-    code::{Arg, Compiled, Fields, Predicate, Site},
+    code::{Arg, Compiled, Fields, Site},
     compile::compile,
     layout::Domain,
     order::cmp,
@@ -49,71 +47,35 @@ pub struct Options {
     /// The most states the run may be in at an event. Past it the check stops with an error:
     /// the trace says too little to tell the states apart.
     pub max_states: usize,
-    /// A goal to evaluate on the states the run could be in at the trace's last event, once
-    /// a behavior matches every event: the name of a `fn(self: State) -> Bool`, `State::f` or
-    /// `f`, whose *negation* is the goal, as with a `seek_*` model's search invariant. The goal
-    /// is reached in a state where the function is false. [`Report::goal`] says in how many.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<String>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_states: 1_000_000, goal: None }
+        Options { max_states: 1_000_000 }
     }
 }
 
-/// In how many of the states the run could be in a goal holds.
+/// In how many of the states the run could be in something holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Holds {
-    /// In every one: the run reached the goal.
+    /// In every one.
     All,
-    /// In some but not all: the trace says too little to tell whether the run reached it.
+    /// In some but not all: the trace says too little to tell.
     Some,
-    /// In none: the run took a branch away from it.
+    /// In none.
     None,
 }
 
-/// Whether a goal holds in the states the run could be in at an event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Goal {
-    /// The function whose negation is the goal, as the program names it.
-    pub name: String,
-    pub holds: Holds,
-    /// The states right after the event the goal holds in.
-    pub holding: usize,
-    /// The states the run could be in right after the event.
-    pub candidates: usize,
-    /// The same over those states closed under hidden steps, which the run could have taken
-    /// since; none when the model has no hidden actions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closed: Option<Closed>,
-}
-
-/// In how many of the states the run could be in an event's step is enabled.
+/// In how many of the states the run could be in an event's step is enabled: the states
+/// right after the last event, closed under the hidden steps the run may have taken since.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Enabled {
     pub holds: Holds,
-    /// The candidates from which a step matches the event directly, no hidden step first.
+    /// The states from which a step matches the event directly, no hidden step first.
     pub enabled: usize,
-    /// The states the run could be in right after the last event.
-    pub candidates: usize,
-    /// The same over those states closed under hidden steps, each still counted only if a step
-    /// matches the event from it directly; none when the model has no hidden actions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closed: Option<Closed>,
-}
-
-/// A count over the states the run could be in after the last event and every hidden step it
-/// may have taken since. Both counts are kept: right after a line the direct one blames no
-/// correct run, and the closed one says what a hidden step could have changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Closed {
-    pub holds: Holds,
-    /// The states counted: the goal holds in them, or the event is enabled from them.
-    pub count: usize,
-    /// The states closed under hidden steps.
+    /// The states the run could be in: those right after the last event and every state
+    /// hidden steps reach from them.
     pub candidates: usize,
 }
 
@@ -124,12 +86,6 @@ impl Holds {
             n if n == candidates => Holds::All,
             _ => Holds::Some,
         }
-    }
-}
-
-impl Closed {
-    fn of(count: usize, candidates: usize) -> Closed {
-        Closed { holds: Holds::of(count, candidates), count, candidates }
     }
 }
 
@@ -145,11 +101,6 @@ pub struct Report {
     pub generated: u64,
     pub elapsed: Duration,
     pub outcome: Outcome,
-    /// With [`Options::goal`], when a behavior matches every event: whether the goal holds in
-    /// the states the run could be in after the last.
-    /// Boxed, to keep a report, which a refused push returns, small.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<Box<Goal>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,56 +320,18 @@ pub(crate) fn validate(
     options: &Options,
     backend: Backend,
 ) -> Report {
-    // As the search does: deep recursion in a spec needs a big stack, and a panic is a bug
-    // in the engine, reported as an error.
-    validate_recording(program, trace, options, backend, Vec::new()).0
-}
-
-/// A goal action that held in a state the run could be in: the goal's number, from the
-/// `goals` [`validate_recording`] took, the line of the trace whose states they are (from 0, the
-/// initial line's), hidden steps after it included, and the goal's arguments.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalHit {
-    pub goal: u32,
-    pub after: usize,
-    pub args: Vec<Value>,
-    /// How many of the states the run could be in there the goal holds in, with those
-    /// arguments.
-    pub states: usize,
-    /// How many states the run could be in there.
-    pub of: usize,
-}
-
-/// No goal: an entry of `goals` for an action that isn't one.
-pub(crate) const NO_GOAL: u32 = u32::MAX;
-
-/// [`validate`], also recording where the goal actions hold. `goals` gives each action, by
-/// index, its goal's number, or [`NO_GOAL`]. A goal action is a stutter `next` binds (as
-/// `--cover guards` adds them): its steps never match an event, so the verdict is the one
-/// [`validate`] gives, and each step the check runs `next` into is a place the goal holds,
-/// in a state the run could be in. After the last event, `next` runs once more from the
-/// states the run could be in, for the goals that hold at the end.
-pub(crate) fn validate_recording(
-    program: &Program,
-    trace: &Trace,
-    options: &Options,
-    backend: Backend,
-    goals: Vec<u32>,
-) -> (Report, Vec<GoalHit>) {
     let started = Instant::now();
     // As the search does: deep recursion in a spec needs a big stack, and a panic is a bug
     // in the engine, reported as an error.
-    let joined =
-        crate::threads::on_big_stack(|| run(program, trace, options, started, backend, goals));
+    let joined = crate::threads::on_big_stack(|| run(program, trace, options, started, backend));
     joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
-        let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
-        (failure(started, outcome), Vec::new())
+        failure(started, Outcome::Error { message, span: None, at: None, behavior: Vec::new() })
     })
 }
 
 fn failure(started: Instant, outcome: Outcome) -> Report {
-    Report { matched: 0, most: 0, generated: 0, elapsed: started.elapsed(), outcome, goal: None }
+    Report { matched: 0, most: 0, generated: 0, elapsed: started.elapsed(), outcome }
 }
 
 fn run(
@@ -427,20 +340,18 @@ fn run(
     options: &Options,
     started: Instant,
     backend: Backend,
-    goals: Vec<u32>,
-) -> (Report, Vec<GoalHit>) {
+) -> Report {
     let error = |message: String, at: Option<usize>| {
         failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
     };
     if trace.events.is_empty() {
-        return (error("the trace has no events".into(), None), Vec::new());
+        return error("the trace has no events".into(), None);
     }
     // `validate` runs this on a big stack already.
     let (model, progress) = &mut match Session::open_here(program, options, backend) {
         Ok(opened) => opened,
-        Err(outcome) => return (failure(started, outcome), Vec::new()),
+        Err(outcome) => return failure(started, outcome),
     };
-    model.goals = goals;
     // One heap and one pair of machines for the whole trace, where a session's `push` makes
     // them for each event.
     let mut machines = Machines::new(model);
@@ -448,27 +359,19 @@ fn run(
     // whatever comes before it.
     for (i, event) in trace.events.iter().enumerate() {
         if let Err(message) = progress.read(model, &mut machines.heap, event) {
-            return (error(message, Some(i)), Vec::new());
+            return error(message, Some(i));
         }
     }
     for _ in 0..trace.events.len() {
         if let Err(outcome) = progress.advance(model, &mut machines) {
-            let hits = progress.hits(model);
-            return (progress.report(started, outcome), hits);
+            return progress.report(started, outcome);
         }
     }
     if let Err(outcome) = progress.close(model, &mut machines) {
-        let hits = progress.hits(model);
-        return (progress.report(started, outcome), hits);
+        return progress.report(started, outcome);
     }
-    let goal = match progress.goal(model, &mut machines) {
-        Ok(goal) => goal,
-        Err(outcome) => return (progress.report(started, outcome), Vec::new()),
-    };
     let outcome = Outcome::Matches { behavior: progress.behavior(model) };
-    progress.finish(model, &mut machines);
-    let hits = progress.hits(model);
-    (Report { goal: goal.map(Box::new), ..progress.report(started, outcome) }, hits)
+    progress.report(started, outcome)
 }
 
 /// A trace checked as it grows (RFD0011). A system pushes each event as it happens, its first
@@ -502,10 +405,6 @@ struct Model {
     /// The model's `log` action, by index: an event naming it is a line of the system's log.
     log: Option<u32>,
     max_states: usize,
-    /// Each action's goal, by index, or [`NO_GOAL`]: empty when the check records none.
-    goals: Vec<u32>,
-    /// [`Options::goal`], compiled.
-    goal: Option<Predicate>,
 }
 
 /// How far a session has got.
@@ -520,23 +419,6 @@ struct Progress {
     states: Vec<u32>,
     generated: u64,
     most: usize,
-    hits: Hits,
-}
-
-/// Where goal actions held: by goal, the line whose states they are, and the arguments' words.
-#[derive(Default)]
-struct Hits {
-    found: rustc_hash::FxHashMap<(u32, u32, Box<[Word]>), Found>,
-    /// The states the run could be in after each line, hidden steps included.
-    of: Vec<usize>,
-}
-
-struct Found {
-    /// The states it holds in.
-    states: usize,
-    /// The last state counted, and the goal's site: a state its arguments decode in.
-    last: u32,
-    site: u32,
 }
 
 /// What events are matched with: a heap on the model's store, and machines for the steps and
@@ -561,13 +443,11 @@ impl<'m> Machines<'m> {
 impl Model {
     /// The check of `lines`, read from the events starting at `events`, from the states in
     /// `nodes`.
-    #[allow(clippy::too_many_arguments)]
     fn check<'a, 's: 'a>(
         &'s self,
         events: &'a [u32],
         lines: &'a [Line],
         nodes: &'a mut Nodes,
-        hits: &'a mut Hits,
         generated: u64,
         most: usize,
     ) -> Check<'a, 's> {
@@ -581,9 +461,8 @@ impl Model {
             any_hidden: self.any_hidden,
             steps: &self.steps,
             max_states: self.max_states,
-            goals: &self.goals,
         };
-        Check { m, nodes, hits, generated, most }
+        Check { m, nodes, generated, most }
     }
 }
 
@@ -644,19 +523,12 @@ impl Session {
                 Some(program.model.span),
             ));
         }
-        let (program, mut initial) = (lowered.program.into_owned(), lowered.initial);
-        let goal = match &options.goal {
-            Some(name) => Some(goal_fn(&program, name).map_err(|message| error(message, None))?),
-            None => None,
-        };
-        // The goal is compiled as one more check of initial states, the last, and taken out.
-        initial.extend(goal);
+        let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
-        let mut compiled = match compile(&program, &initial, &[], &mut heap, backend) {
+        let compiled = match compile(&program, &initial, &[], &mut heap, backend) {
             Ok(compiled) => compiled,
             Err(err) => return Err(error(err.message, err.span)),
         };
-        let goal = goal.and_then(|_| compiled.initial.pop());
         // The actions that name a step: the innermost ones `next` reaches through calls on
         // `self` in tail position. An event, or `hidden`, naming another would match no step.
         let mut steps = vec![false; program.actions.len()];
@@ -700,31 +572,15 @@ impl Session {
             states: Vec::new(),
             generated: 0,
             most: 0,
-            hits: Hits::default(),
         };
         let log = program.model.log.map(|id| id.0);
-        let goals = Vec::new();
-        let model = Model {
-            program,
-            store,
-            compiled,
-            steps,
-            hidden,
-            any_hidden,
-            log,
-            max_states,
-            goals,
-            goal,
-        };
+        let model = Model { program, store, compiled, steps, hidden, any_hidden, log, max_states };
         Ok((model, progress))
     }
 
     /// Takes `event`, the trace's next, if some behavior of the model matches the events so
     /// far and it: then the number of states the run could be in after it. Otherwise the
     /// report of why not, its `at` the event's index, and the session is as it was before.
-    // A refused event's report is as big as a whole trace's, which has room for a goal: a
-    // few bytes past clippy's bound, on a path taken once per refusal.
-    #[allow(clippy::result_large_err)]
     pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
         let Session { model, progress } = self;
         let started = Instant::now();
@@ -734,16 +590,6 @@ impl Session {
             let outcome = no_stack(no, Some(progress.events.len()));
             Err(progress.report(started, outcome))
         })
-    }
-
-    /// Whether [`Options::goal`] holds in the states the run could be in after the events so
-    /// far: None without a goal. It changes nothing. An error where the goal fails to evaluate,
-    /// or there was no stack to evaluate it on.
-    pub fn goal(&mut self) -> Result<Option<Goal>, Outcome> {
-        let Session { model, progress } = self;
-        let evaluated =
-            threads::on_session_stack(|| progress.goal(model, &mut Machines::new(model)));
-        evaluated.unwrap_or_else(|no| Err(no_stack(no, None)))
     }
 
     /// Whether `event` could be the trace's next in each state the run could be in: from how
@@ -848,8 +694,7 @@ impl Progress {
         let Machines { heap, vm, checks } = machines;
         let states = std::mem::take(&mut self.states);
         let (events, lines) = (&self.events[..], &self.lines[..]);
-        let mut check =
-            model.check(events, lines, &mut self.nodes, &mut self.hits, self.generated, self.most);
+        let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
         let stepped = if i == 0 {
             match check.initial(heap, vm, checks) {
                 Ok(states) if states.is_empty() => Err(check.diverges_initially(heap, vm)),
@@ -886,7 +731,7 @@ impl Progress {
     ) -> Result<Enabled, Outcome> {
         let i = self.matched;
         if i == 0 {
-            return Ok(Enabled { holds: Holds::None, enabled: 0, candidates: 0, closed: None });
+            return Ok(Enabled { holds: Holds::None, enabled: 0, candidates: 0 });
         }
         let before = (self.events.len(), self.nodes.len(), self.generated, self.most);
         if let Err(message) = self.read(model, &mut machines.heap, event) {
@@ -896,13 +741,12 @@ impl Progress {
         }
         let Machines { heap, vm, checks } = machines;
         let (events, lines) = (&self.events[..], &self.lines[..]);
-        let (nodes, hits) = (&mut self.nodes, &mut self.hits);
-        let mut check = model.check(events, lines, nodes, hits, self.generated, self.most);
+        let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
         // The input may come after hidden steps the run took since the last event, so it is
         // also judged in the states those reach, as a refusal is judged after internal steps
         // [Tretmans]. In each a state counts only if the event's own step is enabled there: one
         // where a further hidden step must come first is one where refusing is right. The
-        // closure starts with the states right after the last event, counted on their own too.
+        // closure starts with the states right after the last event.
         let mut enabled = Vec::new();
         let mut stopped = None;
         let closure = match check.hidden_closure(heap, vm, &self.states) {
@@ -933,86 +777,8 @@ impl Progress {
         if let Some(outcome) = stopped {
             return Err(outcome);
         }
-        let candidates = self.states.len();
-        let direct = enabled[..candidates].iter().filter(|&&e| e).count();
-        let closed = model
-            .any_hidden
-            .then(|| Closed::of(enabled.iter().filter(|&&e| e).count(), closure.len()));
-        Ok(Enabled { holds: Holds::of(direct, candidates), enabled: direct, candidates, closed })
-    }
-
-    /// [`Session::goal`].
-    ///
-    /// The run reached the goal if it held right after the last event, whatever hidden steps
-    /// came since, so `holds` and its counts are over the states the run could be in then.
-    /// `closed` counts over those closed under hidden steps too: where the goal holds in none
-    /// right after the event but in some of the closure, a hidden step since may have reached it.
-    fn goal<'m>(
-        &mut self,
-        model: &'m Model,
-        machines: &mut Machines<'m>,
-    ) -> Result<Option<Goal>, Outcome> {
-        let Some(goal) = &model.goal else { return Ok(None) };
-        let holding = self.goal_holding(model, machines, &self.states.clone())?;
-        let candidates = self.states.len();
-        let at = |closed| Goal {
-            name: goal.name.clone(),
-            holds: Holds::of(holding, candidates),
-            holding,
-            candidates,
-            closed,
-        };
-        if !model.any_hidden {
-            return Ok(Some(at(None)));
-        }
-        let before = (self.nodes.len(), self.generated, self.most);
-        let Machines { heap, vm, .. } = machines;
-        let (events, lines) = (&self.events[..], &self.lines[..]);
-        let (nodes, hits) = (&mut self.nodes, &mut self.hits);
-        let mut check = model.check(events, lines, nodes, hits, self.generated, self.most);
-        let closure = check.hidden_closure(heap, vm, &self.states);
-        let last = self.matched.saturating_sub(1);
-        let closure = closure.map_err(|stop| check.stopped(last, stop));
-        let counted = closure.and_then(|closure| {
-            let holding = self.goal_holding(model, machines, &closure)?;
-            Ok(Closed::of(holding, closure.len()))
-        });
-        // Leave the session as it was.
-        let (nodes, generated, most) = before;
-        self.nodes.truncate(nodes);
-        (self.generated, self.most) = (generated, most);
-        Ok(Some(at(Some(counted?))))
-    }
-
-    /// In how many of `states` the goal holds.
-    fn goal_holding<'m>(
-        &self,
-        model: &'m Model,
-        machines: &mut Machines<'m>,
-        states: &[u32],
-    ) -> Result<usize, Outcome> {
-        let Some(goal) = &model.goal else { return Ok(0) };
-        let Machines { heap, checks, .. } = machines;
-        grow(&model.store);
-        let mut holding = 0;
-        for &id in states {
-            // The goal is the negation of the function.
-            match checks.holds(heap, &goal.entry, self.nodes.slots(id), None) {
-                Ok(true) => {}
-                Ok(false) => holding += 1,
-                Err(err) => {
-                    let message = format!("evaluating the goal {}: {}", goal.name, err.message);
-                    let at = self.matched.checked_sub(1);
-                    return Err(Outcome::Error {
-                        message,
-                        span: err.span,
-                        at,
-                        behavior: Vec::new(),
-                    });
-                }
-            }
-        }
-        Ok(holding)
+        let (count, candidates) = (enabled.iter().filter(|&&e| e).count(), closure.len());
+        Ok(Enabled { holds: Holds::of(count, candidates), enabled: count, candidates })
     }
 
     /// Checks the states hidden steps reach from those the run could be in after the last
@@ -1022,8 +788,7 @@ impl Progress {
         let Machines { heap, vm, checks } = machines;
         let last = self.matched.saturating_sub(1);
         let (events, lines) = (&self.events[..], &self.lines[..]);
-        let (nodes, hits) = (&mut self.nodes, &mut self.hits);
-        let mut check = model.check(events, lines, nodes, hits, self.generated, self.most);
+        let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
         let closed = check.close(heap, vm, checks, last, &self.states);
         (self.generated, self.most) = (check.generated, check.most);
         closed
@@ -1033,56 +798,7 @@ impl Progress {
     fn behavior(&mut self, model: &Model) -> Vec<Matched> {
         let Some(&last) = self.states.first() else { return Vec::new() };
         let (events, lines) = (&self.events[..], &self.lines[..]);
-        let (nodes, hits) = (&mut self.nodes, &mut self.hits);
-        model.check(events, lines, nodes, hits, self.generated, self.most).behavior(last)
-    }
-
-    /// Runs `next` once more from the states the run could be in after the last event, for
-    /// the goals that hold there: as a step to a line naming no action, which none matches.
-    fn finish<'m>(&mut self, model: &'m Model, machines: &mut Machines<'m>) {
-        if model.goals.is_empty() {
-            return;
-        }
-        let i = self.matched;
-        self.lines.push(Line {
-            action: Some((u32::MAX, Vec::new())),
-            mapped: None,
-            state: StatePat::default(),
-        });
-        self.events.push(0);
-        let Machines { heap, vm, checks } = machines;
-        let (events, lines) = (&self.events[..], &self.lines[..]);
-        let (nodes, hits) = (&mut self.nodes, &mut self.hits);
-        let mut check = model.check(events, lines, nodes, hits, self.generated, self.most);
-        // A stop here (too many states, an error in the spec) leaves the last line's goals
-        // unrecorded; the verdict is already the trace's.
-        let _ = check.step(heap, vm, checks, i, &self.states);
-        self.lines.pop();
-        self.events.pop();
-    }
-
-    /// The goals recorded, decoded, by goal, line and arguments.
-    fn hits(&mut self, model: &Model) -> Vec<GoalHit> {
-        let (events, lines) = (&self.events[..], &self.lines[..]);
-        let found = std::mem::take(&mut self.hits.found);
-        let of = std::mem::take(&mut self.hits.of);
-        let (nodes, hits) = (&mut self.nodes, &mut self.hits);
-        let check = model.check(events, lines, nodes, hits, self.generated, self.most);
-        let mut out: Vec<GoalHit> = found
-            .into_iter()
-            .map(|((goal, after, words), f)| {
-                let slots = check.nodes.slots(f.last);
-                GoalHit {
-                    goal,
-                    after: after as usize,
-                    args: check.m.args(f.site, &words, slots, slots),
-                    states: f.states,
-                    of: of.get(after as usize).copied().unwrap_or(0),
-                }
-            })
-            .collect();
-        out.sort_by_cached_key(|h| (h.goal, h.after, format!("{:?}", h.args)));
-        out
+        model.check(events, lines, &mut self.nodes, self.generated, self.most).behavior(last)
     }
 
     fn report(&self, started: Instant, outcome: Outcome) -> Report {
@@ -1092,34 +808,8 @@ impl Progress {
             generated: self.generated,
             elapsed: started.elapsed(),
             outcome,
-            goal: None,
         }
     }
-}
-
-/// The `fn(self: State) -> Bool` of `program` that `name` names, `State::f` or `f`, for
-/// [`Options::goal`], or why there is none.
-fn goal_fn(program: &Program, name: &str) -> Result<FnId, String> {
-    let state = program.tys.iter().position(|t| *t == Type::Def(program.state));
-    let boolean = program.tys.iter().position(|t| *t == Type::Bool);
-    let suffix = format!("::{name}");
-    let named: Vec<usize> = (0..program.fns.len())
-        .filter(|&i| program.fns[i].name == name || program.fns[i].name.ends_with(&suffix))
-        .collect();
-    let [i] = named[..] else {
-        return Err(if named.is_empty() {
-            format!("the goal {name} names no function")
-        } else {
-            format!("the goal {name} names more than one function: give it as State::{name}")
-        });
-    };
-    let f = &program.fns[i];
-    let shaped =
-        f.params == 1 && Some(f.locals[0].ty.index()) == state && Some(f.ret.index()) == boolean;
-    if !shaped {
-        return Err(format!("the goal {} must be fn(self: State) -> Bool", f.name));
-    }
-    Ok(FnId(i as u32))
 }
 
 /// What an event saw of a value, with the values it saw interned, to compare words with.
@@ -1527,11 +1217,6 @@ fn hops<'s>(
                 let mut succs = Vec::new();
                 grow(m.store);
                 vm.run(heap, &m.compiled.next, before, &mut |_, succ, emitted| {
-                    // A goal's step is a stutter, never a hop.
-                    let action = m.site(emitted.site).action as usize;
-                    if m.goals.get(action).is_some_and(|&g| g != NO_GOAL) {
-                        return Ok(true);
-                    }
                     *generated += 1;
                     if emitted.overflow.is_none() {
                         let mut args = Vec::new();
@@ -1577,8 +1262,6 @@ struct Matcher<'a, 's> {
     /// Whether each action names a step of `next`, by index.
     steps: &'a [bool],
     max_states: usize,
-    /// Each action's goal, by index, or [`NO_GOAL`]: empty when the check records none.
-    goals: &'a [u32],
 }
 
 impl Matcher<'_, '_> {
@@ -1838,7 +1521,6 @@ struct Succ {
 struct Check<'a, 's> {
     m: Matcher<'a, 's>,
     nodes: &'a mut Nodes,
-    hits: &'a mut Hits,
     generated: u64,
     most: usize,
 }
@@ -1944,7 +1626,7 @@ impl<'s> Check<'_, 's> {
 
     /// The states the run could be in once hidden steps are taken from `states`, `states`
     /// first: the run may have taken any number of them since the last event. For queries
-    /// that change nothing ([`Session::goal`], [`Session::enabled`]), so it checks no
+    /// that change nothing ([`Session::enabled`]), so it checks no
     /// invariant: a state outside its types still stops it.
     fn hidden_closure(
         &mut self,
@@ -2050,12 +1732,6 @@ impl<'s> Check<'_, 's> {
         let mut chains: Vec<Vec<Vec<Noted>>> = vec![Vec::new(); heads.len()];
         // The steps of next from the states a chain goes through, as worked out.
         let mut next_of = FxHashMap::<Box<[Word]>, Vec<Succ>>::default();
-        // The line whose states these are, where goals are recorded: with one event next, the
-        // line before it. Merged logs (several events that may come next) record none.
-        let recording = match heads {
-            [i] if !m.goals.is_empty() && *i > 0 => Some(*i as u32 - 1),
-            _ => None,
-        };
         let mut next = 0;
         while next < closure.len() {
             let from = closure[next];
@@ -2108,31 +1784,11 @@ impl<'s> Check<'_, 's> {
                 }
             }
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
-            let hits = &mut *self.hits;
             let mut stop = None;
             grow(m.store);
             let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
-                let site = m.site(emitted.site);
-                // A goal's step is a stutter that matches no event: it only says the goal
-                // holds in `from`, with these arguments.
-                if let Some(&goal) = m.goals.get(site.action as usize)
-                    && goal != NO_GOAL
-                {
-                    let Some(at) = recording else { return Ok(true) };
-                    args_of(site, emitted.regs, &mut args);
-                    let key = (goal, at, Box::from(&args[..]));
-                    let found = hits.found.entry(key).or_insert(Found {
-                        states: 0,
-                        last: u32::MAX,
-                        site: emitted.site,
-                    });
-                    if found.last != from {
-                        found.states += 1;
-                        found.last = from;
-                    }
-                    return Ok(true);
-                }
                 *generated += 1;
+                let site = m.site(emitted.site);
                 let hidden = m.hidden[site.action as usize];
                 if !hidden
                     && !any_action
@@ -2299,13 +1955,6 @@ impl<'s> Check<'_, 's> {
                 }
             }
         }
-        if let Some(at) = recording {
-            let of = &mut self.hits.of;
-            if of.len() <= at as usize {
-                of.resize(at as usize + 1, 0);
-            }
-            of[at as usize] = closure.len();
-        }
         let widest = after.iter().map(Vec::len).max().unwrap_or(0);
         self.most = self.most.max(closure.len()).max(widest);
         Ok((closure, after))
@@ -2382,9 +2031,7 @@ impl<'s> Check<'_, 's> {
         let mut succs = Vec::new();
         grow(m.store);
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
-            let action = m.site(emitted.site).action as usize;
-            let goal = m.goals.get(action).is_some_and(|&g| g != NO_GOAL);
-            if emitted.overflow.is_none() && !goal {
+            if emitted.overflow.is_none() {
                 let mut args = Vec::new();
                 args_of(m.site(emitted.site), emitted.regs, &mut args);
                 succs.push(Succ { site: emitted.site, args, slots: succ.to_vec() });
