@@ -116,6 +116,10 @@ pub fn default_json_mapper(obj: &Map<String, Value>) -> Option<TraceEvent> {
 pub enum Mapped {
     /// A line of the trace: often [`TraceEvent::line`], for the model's `log` action.
     Event(TraceEvent),
+    /// Several lines, in order, for one record that stands for a batch: a record that took
+    /// three messages off a queue is three lines, one per message. The model's `log` action
+    /// maps each on its own, so each is checked as its own step (RFD0008 slice 2).
+    Events(Vec<TraceEvent>),
     /// A record that isn't one of the run's events: another component's, a heartbeat.
     Skip,
     /// A record the mapper is meant to understand and can't: an event kind it doesn't know,
@@ -153,6 +157,7 @@ where
         };
         match mapper(&obj) {
             Mapped::Event(event) => trace.push(event),
+            Mapped::Events(events) => events.into_iter().for_each(|event| trace.push(event)),
             Mapped::Skip => {}
             Mapped::Invalid(message) => return Err(Unmapped { line: i + 1, message }),
         }

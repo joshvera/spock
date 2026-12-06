@@ -43,6 +43,8 @@ type Line =
     | Maybe { who: Proc }
     | Reset
     | Forced
+    | Both { first: Proc, second: Proc, value: Int }
+    | ResetThenBump { who: Proc }
 
 impl State {
     action init() -> State {
@@ -95,6 +97,19 @@ impl State {
                 require self.x == 1;
                 self.reset()
             }
+            // One line, two steps of next (phase B): each is checked, and so is the state
+            // between them.
+            Both { first, second, value } => {
+                let t = self.incr(first);
+                let u = t.incr(second);
+                require u.x == value;
+                u
+            }
+            // Two steps, the first of which next never takes from one bump.
+            ResetThenBump { who } => {
+                let t = self.reset();
+                t.incr(who)
+            }
         }
     }
 }
@@ -139,7 +154,13 @@ fn a_log_in_the_systems_terms_matches_through_the_log_action() {
     );
     let run = spock(dir.path(), &["trace", "counter.spock", "ok.jsonl", "--model", "two"]);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("matches all 5 states"), "{}", run.stdout);
+    // The summary counts the log's lines and names the mapper (#53): this is a match of what
+    // State::from_log makes of the lines, not of lines in the spec's terms.
+    assert!(
+        run.stdout.contains("matches all 4 lines of ok.jsonl through State::from_log"),
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -162,6 +183,11 @@ fn a_line_the_log_action_maps_to_nothing_diverges() {
     assert!(run.stdout.contains("no behavior of two matches line 2"), "{}", run.stdout);
     assert!(run.stdout.contains("State::from_log maps the line to no step here"), "{}", run.stdout);
     assert!(run.stdout.contains("State::init  // start"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("a behavior matches 1 of 2 lines of bad.jsonl through State::from_log"),
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -213,15 +239,69 @@ fn a_model_without_a_log_action_refuses_mapped_lines() {
 }
 
 #[test]
-fn a_log_action_that_chains_two_calls_is_refused() {
+fn a_line_mapped_to_a_chain_of_calls_takes_each_as_a_step() {
+    let both = r#"{"line":{"Both":{"first":"a","second":"b","value":2}}}"#;
+    let dir = setup("both.jsonl", &[both, r#"{"line":"Reset"}"#]);
+    let args = ["trace", "counter.spock", "both.jsonl", "--model", "two"];
+    let run = spock(dir.path(), &args);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let run = spock(dir.path(), &[&args[..], &["--json"]].concat());
+    let report: Value = serde_json::from_str(&run.stdout).expect("a JSON report");
+    let behavior = report["behavior"].as_array().expect("a behavior");
+    let steps: Vec<String> = behavior
+        .iter()
+        .map(|s| format!("{} {} {}", s["line"], s["part"]["k"], s["action"]))
+        .collect();
+    assert_eq!(
+        steps,
+        ["0 null null", r#"1 1 "State::incr""#, r#"1 2 "State::incr""#, r#"2 null "State::reset""#,],
+        "{report}"
+    );
+}
+
+#[test]
+fn an_invariant_is_checked_between_a_lines_steps() {
+    let spec = SPEC.replace("model two {", "model two {\n    invariants = [State::never_one];");
+    let spec = spec
+        .replace("impl State {", "impl State {\n    fn never_one(self) -> Bool { self.x != 1 }");
+    let both = r#"{"line":{"Both":{"first":"a","second":"b","value":2}}}"#;
+    let dir = setup("both.jsonl", &[both]);
+    std::fs::write(dir.path().join("counter.spock"), spec).unwrap();
+    let run = spock(dir.path(), &["trace", "counter.spock", "both.jsonl", "--model", "two"]);
+    assert_ne!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("invariant State::never_one is violated at line 1"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("State::incr(a)  // line 1.1"), "{}", run.stdout);
+}
+
+#[test]
+fn a_step_of_a_chain_next_doesnt_take_is_named() {
+    let dir = setup("rtb.jsonl", &[A1, r#"{"line":{"ResetThenBump":{"who":"b"}}}"#]);
+    let run = spock(dir.path(), &["trace", "counter.spock", "rtb.jsonl", "--model", "two"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "State::from_log maps the line to 2 steps, and step 1, State::reset, is no step of \
+             State::next from the one before"
+        ),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_log_action_that_calls_on_self_after_a_call_is_refused() {
     let spec =
-        SPEC.replace("Reset => self.reset(),", "Reset => { let t = self.reset(); t.lose() },");
+        SPEC.replace("Reset => self.reset(),", "Reset => { let t = self.reset(); self.lose() },");
     let dir = setup("x.jsonl", &[A1]);
     std::fs::write(dir.path().join("counter.spock"), spec).unwrap();
     let run = spock(dir.path(), &["trace", "counter.spock", "x.jsonl", "--model", "two"]);
     let out = format!("{}{}", run.stdout, run.stderr);
     assert_ne!(run.code, 0, "{out}");
-    assert!(out.contains("on a state another call gave"), "{out}");
+    assert!(out.contains("calls State::lose on another state"), "{out}");
 }
 
 #[test]
@@ -232,6 +312,7 @@ fn the_json_report_says_why_a_mapped_line_fails() {
     assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
     let report: Value = serde_json::from_str(&run.stdout).expect("a JSON report");
     assert!(run.stdout.contains("\"not_next\""), "{report}");
+    assert_eq!(report["log"], "State::from_log", "{report}");
 }
 
 #[test]
@@ -256,7 +337,72 @@ fn mapped_logs_merge_by_their_ids_as_slice_3_merges_logs() {
     };
     let run = b(r#"{"line":{"Bumped":{"who":"b","value":2}}}"#);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("of 2 logs through State::from_log"), "{}", run.stdout);
     let run = b(r#"{"line":{"Bumped":{"who":"b","value":1}}}"#);
     assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
     assert!(run.stdout.contains("matches b line 2"), "{}", run.stdout);
+}
+
+/// RFD0008 #45: a public action that reaches an inner one in tail position. A line names the
+/// public request, and the witness shows it, not the inner action.
+const PUBLISH: &str = r#"
+struct State {
+    x: Int,
+}
+
+type Line = | Published { n: Int } | Tail { n: Int }
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action assign(self, v: Int) -> State {
+        Self { x: v }
+    }
+
+    action publish(self, n: Int) -> State {
+        require n >= 0 && n < 3;
+        self.assign(n + 1)
+    }
+
+    action next(self) -> State {
+        any n in 0..3 { self.publish(n) }
+    }
+
+    action from_log(self, line: Line) -> State {
+        match line {
+            Published { n } => {
+                let t = self.publish(n);
+                require t.x == n + 1;
+                t
+            }
+            Tail { n } => self.publish(n),
+        }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    log = State::from_log;
+    deadlock = false;
+}
+"#;
+
+#[test]
+fn a_mapped_step_is_named_by_the_call_the_log_action_made() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pub.spock"), PUBLISH).unwrap();
+    let lines = [
+        r#"{"line":{"Published":{"n":2}}}"#,
+        r#"{"line":{"Tail":{"n":0}}}"#,
+        r#"{"line":{"Published":{"n":7}}}"#,
+    ];
+    std::fs::write(dir.path().join("pub.jsonl"), lines.join("\n") + "\n").unwrap();
+    let run = spock(dir.path(), &["trace", "pub.spock", "pub.jsonl"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("State::publish(2)  // line 1"), "{}", run.stdout);
+    assert!(run.stdout.contains("State::publish(0)  // line 2"), "{}", run.stdout);
+    assert!(!run.stdout.contains("State::assign"), "{}", run.stdout);
 }
