@@ -39,6 +39,23 @@ fn json(args: &[&str]) -> (i32, Value) {
     (run.code, report)
 }
 
+/// The JSON report counts the distinct states of each depth or less, so two runs compare
+/// at equal depth, and says how the seen set stored them; a budget stop still has both.
+#[test]
+fn a_report_counts_the_states_of_each_depth() {
+    let (code, full) = json(&["check", "specs/two_phase.spock"]);
+    assert_eq!(code, 0, "{full}");
+    let by_depth: Vec<u64> = serde_json::from_value(full["distinct_by_depth"].clone()).unwrap();
+    assert_eq!(by_depth.len() as u64, full["depth"].as_u64().unwrap(), "{full}");
+    assert_eq!(by_depth.last().copied(), full["distinct"].as_u64(), "{full}");
+    assert!(by_depth.windows(2).all(|w| w[0] < w[1]), "{by_depth:?}");
+    assert!(["plain", "packed"].contains(&full["seen_set"].as_str().unwrap()), "{full}");
+    let (_, cut) = json(&["check", "specs/two_phase.spock", "--max-distinct", "100"]);
+    let cut_by_depth: Vec<u64> = serde_json::from_value(cut["distinct_by_depth"].clone()).unwrap();
+    assert!(!cut_by_depth.is_empty() && cut_by_depth.len() < by_depth.len(), "{cut}");
+    assert_eq!(cut_by_depth[..], by_depth[..cut_by_depth.len()], "the same levels, cut short");
+}
+
 #[test]
 fn a_complete_run_says_how_much_it_explored() {
     let run = spock(&["check", "specs/two_phase.spock"]);
@@ -832,6 +849,191 @@ fn cases_check_says_which_input_the_spec_now_takes_differently() {
 }
 
 #[test]
+fn cases_check_refuses_a_case_file_it_cannot_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("dial.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=2, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action turn(self) -> State { State { ..self, x: (self.x + 1) % 3 } }
+            action stop(self) -> State {
+                require !self.done;
+                require self.x == 1;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.turn(), self.stop() } }
+        }
+        model dial { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let cases = dir.path().join("cases");
+    let (s, c) = (spec.to_str().unwrap(), cases.to_str().unwrap());
+    let run = spock(&["check", s, "--cover", "guards", "--cases", c]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let manifest_path = cases.join("goals.json");
+    let manifest_text = std::fs::read_to_string(&manifest_path).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+    let id = manifest["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|g| g["case"].as_str().map(str::to_string))
+        .expect("a goal with a case");
+    let path = cases.join(&id);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let case: Value = serde_json::from_str(&original).unwrap();
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let edits: Vec<(&str, Edit)> = vec![
+        ("version 99", Box::new(|c| c["version"] = json!(99))),
+        ("no inputs", Box::new(|c| c["inputs"] = json!([]))),
+        (
+            "inputs missing",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("inputs");
+            }),
+        ),
+        ("unknown key", Box::new(|c| c["extra"] = json!(true))),
+        ("unknown expect", Box::new(|c| c["inputs"][0]["expect"] = json!("maybe"))),
+        (
+            "input missing args",
+            Box::new(|c| {
+                c["inputs"][0].as_object_mut().unwrap().remove("args");
+            }),
+        ),
+        ("other model", Box::new(|c| c["model"] = json!("other"))),
+        ("other spec", Box::new(|c| c["spec"] = json!("other.spock"))),
+    ];
+    for (what, edit) in &edits {
+        let mut bad = case.clone();
+        edit(&mut bad);
+        std::fs::write(&path, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+        let checked = spock(&["cases", "check", c]);
+        assert_eq!(checked.code, 150, "{what}: {}{}", checked.stdout, checked.stderr);
+        assert!(checked.stderr.contains(&id), "{what}: {}", checked.stderr);
+        assert!(!checked.stderr.contains("Some("), "{what}: {}", checked.stderr);
+    }
+    std::fs::write(&path, &original).unwrap();
+    let mut bad = manifest.clone();
+    bad["version"] = json!(99);
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+    let checked = spock(&["cases", "check", c]);
+    assert_eq!(checked.code, 150, "{}", checked.stderr);
+    assert!(checked.stderr.contains("version 99"), "{}", checked.stderr);
+    std::fs::write(&manifest_path, &manifest_text).unwrap();
+    assert_eq!(spock(&["cases", "check", c]).code, 0);
+}
+
+#[test]
+fn cover_guards_gives_goals_to_the_requires_of_actions_reached_by_tail_calls() {
+    // `next` binds only `process`, which calls `step`, which calls `mv`: a trace names the
+    // step `mv`, so `mv`'s require is a guard of an input as much as `step`'s is. Found by
+    // redteam/testgen/graph_fuzz.py: they had no goal, and no word in the report.
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("calls.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=4 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action mv(self, v: 0..=4) -> State {
+                require v != 2;
+                State { x: v }
+            }
+            action step(self) -> State {
+                require self.x < 4;
+                self.mv(self.x + 1)
+            }
+            action process(self) -> State { any { self.step() } }
+            action next(self) -> State { self.process() }
+        }
+        model calls { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
+    assert_eq!(code, 0, "{report}");
+    let goals: Vec<(&str, &str, &str, Value, usize)> = report["coverage"]["guards"]
+        .as_array()
+        .expect("guards")
+        .iter()
+        .map(|g| {
+            (
+                g["action"].as_str().unwrap(),
+                g["condition"].as_str().unwrap(),
+                g["status"].as_str().unwrap(),
+                g["probe"].clone(),
+                g["trace"].as_array().map_or(0, |t| t.len() - 1),
+            )
+        })
+        .collect();
+    // `mv(2)` from x = 1, one step in; `step` refused at x = 4 is unreachable, since `mv`
+    // never takes 2.
+    assert_eq!(
+        goals,
+        [
+            ("State::mv", "v != 2", "reached", json!({"action": "State::mv", "args": [2]}), 1),
+            ("State::step", "self.x < 4", "unreachable", Value::Null, 0),
+        ]
+    );
+    // A PlusCal port: `next` binds `process`, whose labels hold every require.
+    let (code, report) =
+        json(&["check", "specs/dijkstra_mutex.spock", "--model", "three", "--cover", "guards"]);
+    assert_eq!(code, 0, "{report}");
+    let guards = report["coverage"]["guards"].as_array().expect("guards");
+    assert_eq!(guards.len(), 13, "{guards:?}");
+    assert!(guards.iter().all(|g| g["status"] == "reached"), "{guards:?}");
+}
+
+#[test]
+fn inserting_a_require_keeps_every_other_goal_id() {
+    // Review finding 8: guard pins were named by place, so a require inserted first renamed
+    // every later one. Ids digest the goal's own text, so the old goals keep theirs.
+    let dir = tempfile::tempdir().unwrap();
+    let source = |extra: &str| {
+        format!(
+            r#"
+            struct State {{ x: 0..=3, on: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ x: 0, on: false }} }}
+                action up(self) -> State {{
+                    {extra}
+                    require self.on;
+                    require self.x < 3;
+                    State {{ ..self, x: self.x + 1 }}
+                }}
+                action flip(self) -> State {{ State {{ ..self, on: !self.on }} }}
+                action next(self) -> State {{ any {{ self.up(), self.flip() }} }}
+            }}
+            model m {{ init = State::init; next = State::next; deadlock = false; }}
+            "#
+        )
+    };
+    let ids = |text: String| {
+        let spec = dir.path().join("m.spock");
+        std::fs::write(&spec, text).unwrap();
+        let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
+        assert_eq!(code, 0, "{report}");
+        report["coverage"]["guards"]
+            .as_array()
+            .expect("guards")
+            .iter()
+            .map(|g| (g["condition"].as_str().unwrap().to_string(), g["id"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let before = ids(source(""));
+    let after = ids(source("require self.x >= 0;"));
+    assert_eq!(after.len(), before.len() + 1, "{after:?}");
+    for goal in &before {
+        assert!(after.contains(goal), "{goal:?} lost its id: {after:?}");
+    }
+}
+
+#[test]
 fn cover_guards_tells_a_spent_budget_from_an_unreachable_goal() {
     let (code, report) = json(&[
         "check",
@@ -1104,6 +1306,7 @@ fn a_spent_budget_reports_the_same_on_any_number_of_workers() {
             .expect("spock runs");
         let mut report: Value = serde_json::from_slice(&output.stdout).expect("a report");
         report.as_object_mut().expect("an object").remove("seconds");
+        report["coverage"].as_object_mut().expect("coverage").remove("seconds");
         report
     };
     assert_eq!(run("1"), run("4"));
@@ -1241,6 +1444,9 @@ fn a_cover_list_is_each_family_in_one_search() {
     let (code, all) = json(&["check", spec, "--cover", every]);
     assert_eq!(code, 0, "{all}");
     assert_eq!(all["coverage"]["searches"], json!(2), "{all}");
+    // The coverage's time counts both searches; `seconds` only the model's own.
+    let (cover, model) = (&all["coverage"]["seconds"], &all["seconds"]);
+    assert!(cover.as_f64().unwrap() >= model.as_f64().unwrap(), "{cover} vs {model}");
     for family in ["guards", "conditions", "writes"] {
         let (_, one) = json(&["check", spec, "--cover", family]);
         assert_eq!(all["coverage"][family], one["coverage"][family], "{family}");
@@ -1380,4 +1586,96 @@ fn a_decision_over_the_row_cap_says_so() {
     assert!(run.stdout.contains("over the cap of 6"), "{}", run.stdout);
     let (_, plain) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
     assert_eq!(plain["coverage"]["truncated"], json!([]), "{plain}");
+}
+
+#[test]
+fn cases_check_takes_an_input_named_by_the_action_that_tail_calls() {
+    // `add` and `clear` both step through `set`: a trace names the step `set`, but a driver
+    // calls `add`, so a case says `add`, and its guard's probe is `add` too.
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("tail.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=3 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action set(self, v: 0..=3) -> State { State { x: v } }
+            action add(self) -> State {
+                require self.x < 3;
+                self.set(self.x + 1)
+            }
+            action clear(self) -> State {
+                require self.x > 0;
+                self.set(0)
+            }
+            action next(self) -> State { any { self.add(), self.clear() } }
+        }
+        model tail { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let cases = dir.path().join("cases");
+    let (s, c) = (spec.to_str().unwrap(), cases.to_str().unwrap());
+    let run = spock(&["check", s, "--cover", "guards", "--cases", c]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let add = case_inputs(&cases, "guard", "State::add", None).expect("a case for add's guard");
+    assert_eq!(add.as_array().unwrap().last().unwrap()["action"], "State::add", "{add}");
+    let (code, report) = json(&["cases", "check", c]);
+    assert_eq!(code, 0, "{report}");
+    // Every case agrees whether it names `add` or `set`.
+    let path = cases.join(format!(
+        "{}.json",
+        manifest_goal(&cases, "guard", "State::add", None).unwrap()["id"].as_str().unwrap()
+    ));
+    let mut case: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    case["inputs"] = json!([
+        {"action": "State::add", "args": [], "expect": "taken"},
+        {"action": "State::set", "args": [2], "expect": "taken"},
+        {"action": "State::add", "args": [], "expect": "taken"},
+        {"action": "State::add", "args": [], "expect": "refused"},
+    ]);
+    std::fs::write(&path, case.to_string()).unwrap();
+    let (code, report) = json(&["cases", "check", c]);
+    assert_eq!(code, 0, "{report}");
+}
+
+#[test]
+fn cover_marks_goal_families_unsupported_under_step_constraints() {
+    // Guard, condition and write goals are stutters, which a step constraint can't judge:
+    // until they can, a model with step constraints has none, and the report says why.
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("rising.spock");
+    std::fs::write(
+        &path,
+        "
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action inc(self) -> State { require self.x < 2; State { x: self.x + 1 } }
+            fn rising(self, after: State) -> Bool { after.x > self.x }
+            action next(self) -> State { self.inc() }
+        }
+        model m { init = State::init; next = State::next; deadlock = false;
+                  step_constraints = [State::rising]; }
+    ",
+    )
+    .expect("the spec is written");
+    let path = path.to_str().expect("a UTF-8 path");
+    let (code, report) =
+        json(&["check", path, "--model", "m", "--cover", "guards,conditions,writes"]);
+    assert_eq!(code, 0, "{report}");
+    let coverage = &report["coverage"];
+    assert_eq!(coverage["actions"].as_array().expect("actions").len(), 1);
+    for family in ["guards", "conditions", "writes"] {
+        assert!(coverage.get(family).is_none(), "{family}: {coverage}");
+    }
+    assert_eq!(
+        coverage["unsupported"],
+        json!([
+            {"family": "guards", "reason": "step_constraints"},
+            {"family": "conditions", "reason": "step_constraints"},
+            {"family": "writes", "reason": "step_constraints"},
+        ])
+    );
 }

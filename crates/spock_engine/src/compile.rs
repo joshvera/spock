@@ -29,6 +29,11 @@ use crate::{
 
 type R<T> = std::result::Result<T, Error>;
 
+/// The most loop iterations a closed comprehension may take to be worked out while
+/// compiling (`closed_value`): about a tenth of a second on the VM's loop. One that takes
+/// more is computed where it runs, as any other.
+const CLOSED_BUDGET: u64 = 1 << 20;
+
 /// The most instructions a model compiles to.
 const MAX_INSTS: usize = 1 << 23;
 /// The most calls inlined inside one another before emitting a subroutine call (`CallFn`)
@@ -512,6 +517,9 @@ struct Compiler<'p, 'h, 's> {
     /// The goal action of the `Builtin::Defined` being compiled, if any: the owner of the
     /// `Try` regions in it.
     owner: Option<ActionId>,
+    /// Which types can hold an atom the model's symmetry permutes, if it has one
+    /// (`atom_ordered`).
+    permuted: Option<crate::symmetry::Mentions>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -558,6 +566,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             splits: false,
             lenient: false,
             owner: None,
+            permuted: crate::symmetry::Mentions::of_model(p),
         }
     }
 
@@ -681,7 +690,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// times, as a function called for each cell of each state, uses the value instead.
     /// `None` if working it out fails: the code then fails where and if it runs, as before.
     /// It runs on the VM's loop, which is equal to the machine code (RFD0011) and needs none
-    /// compiled for a run this short.
+    /// compiled for a run this short, within [`CLOSED_BUDGET`] loop iterations: past them it
+    /// is `None` too, so a large comprehension costs no more to compile than any other.
     fn closed_value(&mut self, e: &Expr, locals: usize) -> Option<Word> {
         let main = std::mem::take(&mut self.code);
         let fns = std::mem::take(&mut self.fns);
@@ -703,7 +713,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.span = span;
         let result = result?;
         code.resolve();
-        let mut vm = Vm::new(&code, 0);
+        let mut vm = Vm::budgeted(&code, 0, CLOSED_BUDGET);
         vm.run(self.heap, &Entry { at, result }, &[], &mut |_, _, _| Ok(true)).ok()?;
         Some(vm.regs[result as usize])
     }
@@ -1153,8 +1163,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     }
                     None => self.actions.iter().rev().find(|f| f.names).cloned(),
                 };
+                // The frames between the model's entry (`next`, `init`) and the namer that
+                // also name: the actions a line may name the step by.
+                let outer: Vec<Frame> = match self.log_naming {
+                    true => Vec::new(),
+                    false => {
+                        let naming: Vec<&Frame> =
+                            self.actions.iter().skip(1).filter(|f| f.names).collect();
+                        naming[..naming.len().saturating_sub(1)]
+                            .iter()
+                            .map(|&f| f.clone())
+                            .collect()
+                    }
+                };
                 let Frame { action, args: binds, .. } = namer.expect("an action being compiled");
-                let site = self.site(action, &binds);
+                let site = self.site(action, &binds, &outer);
                 self.emit(Inst::Emit { mask, site });
             }
             Yield::Cont { reg, at } => {
@@ -1172,8 +1195,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.expr(e, scope)?;
                 }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
-                self.emit(Inst::StackReset { src: mark });
-                self.emit(Inst::Jump { to: done });
+                // Under a symmetry the action's other choices run too, as `all` and `any`
+                // do (`atom_ordered`): stopping at the first successor, in an order that
+                // compares atoms, would make whether a state errors depend on their names.
+                if self.permuted.is_none() {
+                    self.emit(Inst::StackReset { src: mark });
+                    self.emit(Inst::Jump { to: done });
+                }
             }
         }
         self.span = saved;
@@ -1201,20 +1229,26 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// The site of a step `action` takes with the arguments `binds`.
-    fn site(&mut self, action: ActionId, binds: &[Bind]) -> u32 {
-        let args = binds.iter().map(|bind| match bind {
-            Bind::Reg(reg) => Arg::Reg(*reg),
-            Bind::State(Src::Cur) => Arg::Cur,
-            Bind::State(Src::Next) => Arg::Next,
-        });
-        self.code.sites.push(Site { action: action.0, args: args.collect() });
+    fn site(&mut self, action: ActionId, binds: &[Bind], outer: &[Frame]) -> u32 {
+        let args = |binds: &[Bind]| {
+            binds
+                .iter()
+                .map(|bind| match bind {
+                    Bind::Reg(reg) => Arg::Reg(*reg),
+                    Bind::State(Src::Cur) => Arg::Cur,
+                    Bind::State(Src::Next) => Arg::Next,
+                })
+                .collect::<Vec<_>>()
+        };
+        let outer = outer.iter().map(|f| (f.action.0, args(&f.args))).collect();
+        self.code.sites.push(Site { action: action.0, args: args(binds), outer });
         self.code.sites.len() as u32 - 1
     }
 
     /// Sets the state `e`, a step of a chained line that `frame` made, aside (`Inst::Note`).
     fn note(&mut self, e: &Expr, scope: &mut Scope, frame: &Frame) -> R<()> {
         let mask = self.build_next(e, scope)?;
-        let site = self.site(frame.action, &frame.args);
+        let site = self.site(frame.action, &frame.args, &[]);
         self.emit(Inst::Note { mask, site });
         Ok(())
     }
@@ -1543,17 +1577,46 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let dst = self.fresh(Word::bool(!exists));
                 let out = self.label();
                 let exists = *exists;
+                let every = binders.iter().any(|(_, d)| self.atom_ordered(d));
                 self.nest(binders, scope, &mut |c, scope| {
                     let b = c.expr(body, scope)?;
                     let skip = c.label();
-                    // `all` goes on while its body holds, `any` while it doesn't.
+                    // `all` goes on while its body holds, `any` while it doesn't. Over atoms
+                    // of a permuted type it goes on to the end (`atom_ordered`).
                     c.emit(Inst::Test { cond: b, when: !exists, to: skip });
                     c.emit(Inst::Const { dst, w: Word::bool(exists) });
-                    c.emit(Inst::Jump { to: out });
+                    if !every {
+                        c.emit(Inst::Jump { to: out });
+                    }
                     c.place(skip);
                     Ok(())
                 })?;
                 self.place(out);
+                dst
+            }
+            ExprKind::Choose { local, domain, body } if self.atom_ordered(domain) => {
+                // The least match, with every element's condition evaluated
+                // (`atom_ordered`).
+                let dst = self.reg();
+                let have = self.fresh(Word::bool(false));
+                let found = self.label();
+                self.each(domain, scope, |c, scope, elem| {
+                    scope.set(*local, Bind::Reg(elem));
+                    let b = c.expr(body, scope)?;
+                    let skip = c.label();
+                    c.emit(Inst::Test { cond: b, when: false, to: skip });
+                    c.emit(Inst::Test { cond: have, when: true, to: skip });
+                    c.emit(Inst::Move { dst, src: elem });
+                    c.emit(Inst::Const { dst: have, w: Word::bool(true) });
+                    c.place(skip);
+                    Ok(())
+                })?;
+                self.emit(Inst::Test { cond: have, when: true, to: found });
+                self.fail(
+                    "choose found no element for which its condition holds",
+                    ErrorKind::Undefined,
+                );
+                self.place(found);
                 dst
             }
             ExprKind::Choose { local, domain, body } => {
@@ -2230,6 +2293,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Jump { to: top });
         self.place(done);
         Ok(())
+    }
+
+    /// Whether a loop over `domain` visits atoms of a type the model's symmetry permutes, in
+    /// spock's order, which compares atoms. Then `all`, `any` and `choose` over it evaluate
+    /// every element rather than stopping at the first that decides them: stopping early
+    /// would make whether a state errors depend on the atoms' names, so the state kept for a
+    /// class could hide an error its renamings have (RFD0007, "Evaluation order").
+    fn atom_ordered(&self, domain: &Domain) -> bool {
+        let ty = match domain {
+            Domain::Type(ty) => *ty,
+            Domain::Set(set) => set.ty,
+        };
+        self.permuted.as_ref().is_some_and(|m| m.ty(self.p, ty))
     }
 
     /// Loops over every combination of the binders' domains, a later domain seeing the

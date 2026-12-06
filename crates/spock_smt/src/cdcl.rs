@@ -590,10 +590,10 @@ mod tests {
             cnf.add_clause(row.iter().map(|&v| Lit::pos(v)).collect());
         }
         // No two pigeons share a hole.
-        for h in 0..holes {
-            for p1 in 0..pigeons {
-                for p2 in (p1 + 1)..pigeons {
-                    cnf.add_clause(vec![Lit::neg(x[p1][h]), Lit::neg(x[p2][h])]);
+        for (p1, row1) in x.iter().enumerate() {
+            for row2 in &x[p1 + 1..] {
+                for (&a, &b) in row1.iter().zip(row2) {
+                    cnf.add_clause(vec![Lit::neg(a), Lit::neg(b)]);
                 }
             }
         }
@@ -614,10 +614,10 @@ mod tests {
         for row in &x {
             cnf.add_clause(row.iter().map(|&v| Lit::pos(v)).collect());
         }
-        for h in 0..n {
-            for p1 in 0..n {
-                for p2 in (p1 + 1)..n {
-                    cnf.add_clause(vec![Lit::neg(x[p1][h]), Lit::neg(x[p2][h])]);
+        for (p1, row1) in x.iter().enumerate() {
+            for row2 in &x[p1 + 1..] {
+                for (&a, &b) in row1.iter().zip(row2) {
+                    cnf.add_clause(vec![Lit::neg(a), Lit::neg(b)]);
                 }
             }
         }

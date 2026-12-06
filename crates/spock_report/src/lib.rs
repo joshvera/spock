@@ -8,6 +8,7 @@ pub mod json;
 pub mod quote;
 pub mod show;
 mod smt;
+mod style;
 mod trace;
 
 use spock_engine::{Ending, Outcome, Report};
@@ -27,7 +28,7 @@ pub struct Sources<'a> {
     pub program: &'a Program,
     /// Where used files are read from when rendering an error or span in them.
     pub files: &'a dyn Files,
-    /// Whether errors print in a terminal's colors.
+    /// Whether human reports print in terminal colors. JSON stays unstyled.
     pub color: bool,
 }
 
@@ -50,7 +51,9 @@ impl Sources<'_> {
                 &source,
                 self.color,
             ),
-            None => format!("error: {message}\n"),
+            None => {
+                format!("{} {message}\n", style::Palette(self.color).paint(style::ERROR, "error:"))
+            }
         }
     }
 
@@ -127,9 +130,14 @@ pub fn diagnostics_with(
 /// The report of a check, as `spock check` prints it.
 pub fn check(sources: &Sources, report: &Report) -> String {
     let program = sources.program;
-    let model = &program.model.name;
+    let palette = style::Palette(sources.color);
+    let model = palette.paint(style::HEADING, &program.model.name);
     let behavior = |what: &str, trace: &[spock_engine::State]| {
-        format!("{what}, {}:\n{}", states(trace.len()), show::trace(program, trace))
+        format!(
+            "{}\n{}",
+            palette.paint(style::HEADING, format!("{what}, {}:", states(trace.len()))),
+            show::trace_in_color(program, trace, sources.color)
+        )
     };
     let mut out = match &report.outcome {
         Outcome::Ok => String::new(),
@@ -163,7 +171,7 @@ pub fn check(sources: &Sources, report: &Report) -> String {
                 Ending::Back { to, .. } => format!(", then back to state {} forever", to + 1),
             };
             let back = match ending {
-                Ending::Back { to, step } => show::back(program, *to, step),
+                Ending::Back { to, step } => show::back_in_color(program, *to, step, sources.color),
                 Ending::Probability | Ending::Branch | Ending::Prefix | Ending::Stutters => {
                     String::new()
                 }
@@ -172,7 +180,7 @@ pub fn check(sources: &Sources, report: &Report) -> String {
                 + &format!(
                     "a behavior that violates it, {}{then}:\n{}{back}",
                     states(trace.len()),
-                    show::trace(program, trace)
+                    show::trace_in_color(program, trace, sources.color)
                 )
         }
         Outcome::Deadlock { trace } => {
@@ -188,9 +196,9 @@ pub fn check(sources: &Sources, report: &Report) -> String {
         }
     };
     if report.outcome == Outcome::Ok {
-        out += &format!("{model}: {} 🖖\n", show::summary(report));
+        out += &format!("{model}: {} 🖖\n", show::summary_in_color(report, sources.color));
     } else {
-        out += &format!("{model}: {}\n", show::summary(report));
+        out += &format!("{model}: {}\n", show::summary_in_color(report, sources.color));
     }
     if !report.unchecked.is_empty() {
         let unchecked = report.unchecked.join(", ");
@@ -204,17 +212,17 @@ pub fn check(sources: &Sources, report: &Report) -> String {
                 )
             })
         }) {
-            out += &format!(
+            out += &palette.paint(style::WARNING, format!(
                 "warning: the following temporal properties were not fully checked: {unchecked}\n"
-            );
+            ));
         } else {
-            out += &format!(
+            out += &palette.paint(style::WARNING, format!(
                 "warning: the check stopped before liveness, so it didn't check all of {unchecked}\n"
-            );
+            ));
         }
     }
-    if let Some(q) = quote::for_check(model, &report.outcome) {
-        out += &q;
+    if let Some(q) = quote::for_check(&program.model.name, &report.outcome) {
+        out += &palette.paint(style::MUTED, q);
     }
     out
 }

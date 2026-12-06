@@ -1,0 +1,17 @@
+# The weekly perf job's models: the fasttlc comparison's set (2026-12-05), Spock's ports of
+# tlaplus/Examples. NAME SPEC MODEL [ARGS...]; SPEC relative to the repository.
+# About 90 s per engine per repeat at 1 and 4 workers on a 4-vCPU runner.
+tcommit          specs/tcommit.spock        three_rms
+two_phase        specs/two_phase.spock      three_rms
+paxos_tiny       specs/paxos.spock          three_acceptors
+vote_proof       specs/vote_proof.spock     three_acceptors
+game_of_life     specs/game_of_life.spock   four_by_four
+paxos_small      specs/paxos.spock          three_ballots
+bakery           specs/bakery.spock         two_procs
+lamport_mutex    specs/lamport_mutex.spock  three_procs
+multi_paxos      specs/multi_paxos.spock    small
+sailfish         specs/sailfish.spock       three_nodes
+paxos_commit     specs/paxos_commit.spock   two_rms
+cf1s_folklore    specs/cf1s_folklore.spock  four_procs
+slush            specs/slush.spock          medium
+boulanger        specs/boulanger.spock      three_procs

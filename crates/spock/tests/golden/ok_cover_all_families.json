@@ -231,6 +231,7 @@
       "truncated": [],
       "unreachable": [],
       "unreachable_within_constraints": [],
+      "unsupported": [],
       "writes": [
         {
           "action": "State::read",
@@ -553,11 +554,17 @@
     },
     "depth": 3,
     "distinct": 3,
+    "distinct_by_depth": [
+      1,
+      2,
+      3
+    ],
     "generated": 3,
     "model": "one_proc",
     "outcome": {
       "kind": "ok"
     },
+    "seen_set": "plain",
     "spec": "specs/lost_update.spock",
     "trace": [],
     "unchecked": [],

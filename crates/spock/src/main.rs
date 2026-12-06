@@ -24,7 +24,9 @@
 //! it from the user's cache directory.
 
 mod cases;
+mod generate;
 mod inputs;
+mod lint_cmd;
 mod prove;
 mod reach_cmd;
 mod test_cmd;
@@ -102,12 +104,19 @@ enum Command {
     Reach(reach_cmd::ReachArgs),
     /// Work with the case files `spock check --cover F --cases DIR` writes.
     Cases(cases::CasesArgs),
+    /// Discover model-derived test opportunities; search explicitly or select one ID.
+    Generate(generate::Args),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
     /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
     /// bug models can declare `expect = invariant(State::safe);`, `expect = property;`,
     /// `expect = deadlock;`, and so on. Exits 0 when every model matches and 1 when any fails.
     Test(test_cmd::TestArgs),
+    /// List what in a model may make its answers wrong or its search needlessly large, each
+    /// with a fix, how to verify it, and what it breaks. `--measure N` checks each suggested
+    /// change against the model, both stopped at N distinct states. Exits 0 unless the spec
+    /// doesn't load.
+    Lint(lint_cmd::LintArgs),
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
     /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
@@ -210,7 +219,9 @@ fn main() -> ExitCode {
         Some(Command::Types(args)) => types_cmd::run(args),
         Some(Command::Walk(args)) => walk_cmd::run(args),
         Some(Command::Reach(args)) => reach_cmd::run(args),
+        Some(Command::Lint(args)) => lint_cmd::run(args),
         Some(Command::Cases(args)) => cases::run(args),
+        Some(Command::Generate(args)) => generate::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
@@ -253,7 +264,7 @@ fn load_with(
         Ok((program, warnings)) => {
             let color = in_color(&std::io::stderr());
             for warning in &warnings {
-                let one = std::slice::from_ref(warning);
+                let one = std::slice::from_ref(&warning.diagnostic);
                 eprint!("{}", spock_report::diagnostics(one, spec, &source, color));
             }
             return Ok((source, program));
@@ -355,7 +366,14 @@ fn check_cover(
         .collect();
     families.sort();
     families.dedup();
-    let (report, covered) = spock_engine::cover::cover(program, options, &families);
+    let started = std::time::Instant::now();
+    let (report, covered) = match spock_engine::cover::cover(program, options, &families) {
+        // The goals' search failed: report it, as a failed check, with no coverage.
+        (_, Some(spock_engine::cover::Covered { failure: Some(failed), .. })) => (failed, None),
+        found => found,
+    };
+    // Every search the coverage took, the model's own included: `seconds` is that one's.
+    let cover_seconds = started.elapsed().as_secs_f64();
     let color = in_color(&std::io::stdout());
     let sources = Sources { spec, source, program, files: &spock_report::Disk, color };
     let text_of = |span| require_text(&sources, span);
@@ -405,7 +423,14 @@ fn check_cover(
             cov.insert("writes".into(), family(text, "writes"));
         }
         cov.insert("searches".into(), c.searches.into());
+        cov.insert("seconds".into(), cover_seconds.into());
         cov.insert("truncated".into(), truncated_json(program, &c.truncated));
+        let unsupported: Vec<serde_json::Value> = c
+            .unsupported
+            .iter()
+            .map(|(f, why)| serde_json::json!({"family": family_key(*f), "reason": why.as_str()}))
+            .collect();
+        cov.insert("unsupported".into(), unsupported.into());
     }
     if let Some(cov) = value.get_mut("coverage").filter(|c| c.is_object())
         && let Err(message) = cases::add_ids(&program.model.name, cov)
@@ -462,6 +487,13 @@ fn check_cover(
             for t in &c.truncated {
                 println!("{}", truncated_text(program, t));
             }
+            for (f, _) in &c.unsupported {
+                println!(
+                    "coverage: {} unsupported: their goals are stutters, which the model's \
+                     step constraints can't judge",
+                    family_key(*f)
+                );
+            }
         }
     }
     if let Some(w) = written.as_ref().filter(|w| !w.conflicts.is_empty()) {
@@ -476,6 +508,17 @@ fn check_cover(
         return ExitCode::from(cases::CASE_CONFLICT);
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// A family's key in a coverage report.
+fn family_key(f: spock_engine::cover::Family) -> &'static str {
+    use spock_engine::cover::Family;
+    match f {
+        Family::Actions => "actions",
+        Family::Guards => "guards",
+        Family::Conditions => "conditions",
+        Family::Writes => "writes",
+    }
 }
 
 /// How many goals of every family in a coverage report have `status`, with the actions

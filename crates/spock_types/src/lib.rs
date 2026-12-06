@@ -79,7 +79,20 @@ pub struct Loaded {
     pub expect: Expect,
     /// What the model may get wrong without failing to load: a `symmetry` the code may
     /// break ([`symmetry`]).
-    pub warnings: Vec<Diagnostic>,
+    pub warnings: Vec<Warning>,
+}
+
+/// What a model may get wrong without failing to load, with what to do about it.
+#[derive(Clone, Debug)]
+pub struct Warning {
+    /// A stable name for the kind of warning, as `symmetry-choose`.
+    pub code: &'static str,
+    /// The warning as it renders, with `fix` and `verify` among its notes.
+    pub diagnostic: Diagnostic,
+    /// The edit that removes the cause.
+    pub fix: String,
+    /// How to check that the edit, or leaving the code as it is, gives the right answer.
+    pub verify: String,
 }
 
 /// The names of the file's models, in order.
@@ -141,7 +154,7 @@ pub fn load_warned(
     source: &str,
     model: Option<&str>,
     allow_abstract: bool,
-) -> Result<(spock_ir::Program, Vec<Diagnostic>), Vec<Diagnostic>> {
+) -> Result<(spock_ir::Program, Vec<Warning>), Vec<Diagnostic>> {
     let file = spock_syntax::parse(source).map_err(|d| vec![d])?;
     let loaded = if allow_abstract {
         lower_with_expect_abstract(&file, path, model)?

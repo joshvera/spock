@@ -621,3 +621,103 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
 }
+
+/// A store whose `add` and `remove` each step by calling `write`: a step `next` takes is named
+/// `write`, as TLC names it, and a driver calls `add`.
+const WRAPPED: &str = r#"
+type Key;
+
+struct State {
+    keys: Set<Key>,
+}
+
+impl State {
+    action init() -> State {
+        State { keys: {} }
+    }
+
+    action write(self, k: Key, present: Bool) -> State {
+        Self { keys: if present { self.keys | {k} } else { self.keys - {k} } }
+    }
+
+    action add(self, k: Key) -> State {
+        require !(k in self.keys);
+        self.write(k, true)
+    }
+
+    action remove(self, k: Key) -> State {
+        require k in self.keys;
+        self.write(k, false)
+    }
+
+    action next(self) -> State {
+        any k: Key { any { self.add(k), self.remove(k) } }
+    }
+}
+
+model m {
+    type Key = {a, b};
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+
+#[test]
+fn a_line_may_name_a_step_by_an_action_that_reached_it_through_tail_calls() {
+    // The witness names the step write; a line may name it add, with add's arguments, as a
+    // driver that called add logs it, or write, with write's.
+    let lines = r#"{"state":{"keys":[]}}
+{"action":"State::add","args":["a"]}
+{"action":"State::write","args":["b",true]}
+{"action":"State::remove","args":["a"],"state":{"keys":["b"]}}
+"#;
+    let d = dir(&[("store.spock", WRAPPED), ("t.jsonl", lines)]);
+    let run = spock(d.path(), &["trace", "store.spock", "t.jsonl"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    // add's arguments are add's: a line that gives write's to add names no step.
+    let wrong = r#"{"state":{"keys":[]}}
+{"action":"State::add","args":["a",true]}
+"#;
+    std::fs::write(d.path().join("t.jsonl"), wrong).unwrap();
+    let run = spock(d.path(), &["trace", "store.spock", "t.jsonl"]);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("State::add takes 1 argument after `self`, but the line gives 2"),
+        "{}",
+        run.stderr
+    );
+    // remove's guard is add's opposite: removing a key not there diverges.
+    let refused = r#"{"state":{"keys":[]}}
+{"action":"State::remove","args":["a"]}
+"#;
+    std::fs::write(d.path().join("t.jsonl"), refused).unwrap();
+    let run = spock(d.path(), &["trace", "store.spock", "t.jsonl"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn strict_judges_a_refusal_named_by_an_outer_action() {
+    // The harness's probe names add, which a driver calls, not write, which has no guard.
+    let d = dir(&[("store.spock", WRAPPED)]);
+    let check = |lines: &str| {
+        std::fs::write(d.path().join("t.jsonl"), lines).unwrap();
+        spock(d.path(), &["trace", "store.spock", "t.jsonl", "--strict"])
+    };
+    // add(a) after add(a): every state the run could be in refuses it.
+    let run = check(
+        r#"{"state":{"keys":[]}}
+{"action":"State::add","args":["a"]}
+{"refused":true,"action":"State::add","args":["a"]}
+"#,
+    );
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    // add(b) is enabled in every state: the refusal fails.
+    let run = check(
+        r#"{"state":{"keys":[]}}
+{"action":"State::add","args":["a"]}
+{"refused":true,"action":"State::add","args":["b"]}
+"#,
+    );
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+}

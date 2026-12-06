@@ -32,10 +32,53 @@ impl Solver {
 
     pub fn install_hint(self) -> &'static str {
         match self {
-            Solver::Z3 => "install Z3 (e.g. `brew install z3` or `apt install z3`)",
-            Solver::Cvc5 => "install cvc5 (e.g. `brew install cvc5`)",
+            Solver::Z3 => {
+                "install Z3 (e.g. `pip install z3-solver==5.3.3.0`, `brew install z3` or \
+                 `apt install z3`; 5.4 and later give up on some queries 5.3.3 decides)"
+            }
+            Solver::Cvc5 => {
+                "install cvc5 (e.g. `brew install --cask cvc5/cvc5/cvc5`, or a static build \
+                 from https://github.com/cvc5/cvc5/releases)"
+            }
         }
     }
+}
+
+/// The version of the `z3` on `PATH` as (major, minor, patch), read once from `z3 --version`;
+/// None when there is no `z3` or its answer doesn't parse.
+pub fn z3_version() -> Option<(u32, u32, u32)> {
+    static VERSION: OnceLock<Option<(u32, u32, u32)>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = Command::new(Solver::Z3.binary()).arg("--version").output().ok()?;
+        parse_z3_version(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+fn parse_z3_version(text: &str) -> Option<(u32, u32, u32)> {
+    // "Z3 version 5.3.3 - 64 bit"
+    let word = text.split_whitespace().skip_while(|w| *w != "version").nth(1)?;
+    let mut parts = word.split('.').map(|p| p.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
+}
+
+/// Whether the `z3` on `PATH` is 5.4 or later. Those versions answer `unknown` ("incomplete
+/// (theory array)", "incomplete quantifiers") or time out on some array and quantifier
+/// queries that 5.3.3 and 4.x decide in milliseconds; see Z3Prover/z3#11154. Spock's answers
+/// stay sound, but `prove` and `check --symbolic` say unknown where they used to decide.
+pub fn z3_gives_up_on_arrays() -> bool {
+    z3_version().is_some_and(|v| v >= (5, 4, 0))
+}
+
+/// Adds why to a z3 `unknown` that the 5.4 regression may explain.
+fn explain_z3_unknown(reason: String) -> String {
+    if !reason.contains("incomplete") || !z3_gives_up_on_arrays() {
+        return reason;
+    }
+    let (major, minor, patch) = z3_version().unwrap_or_default();
+    format!(
+        "{reason}; z3 {major}.{minor}.{patch} gives up on some array and quantifier queries \
+         that z3 5.3.3 decides (Z3Prover/z3#11154)"
+    )
 }
 
 /// Result of a `(check-sat)` query.
@@ -549,7 +592,10 @@ impl Session {
             Some("unsat") => Ok(CheckSat::Unsat),
             Some("unknown") => {
                 let reason = self.read_reason_unknown();
-                Ok(CheckSat::Unknown(reason))
+                Ok(CheckSat::Unknown(match self.solver {
+                    Solver::Z3 => explain_z3_unknown(reason),
+                    Solver::Cvc5 => reason,
+                }))
             }
             Some("timeout") => {
                 self.respawn()?;
@@ -725,6 +771,14 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_z3_version_lines() {
+        assert_eq!(parse_z3_version("Z3 version 5.3.3 - 64 bit\n"), Some((5, 3, 3)));
+        assert_eq!(parse_z3_version("Z3 version 4.16.0 - 64 bit"), Some((4, 16, 0)));
+        assert_eq!(parse_z3_version("Z3 version 5.5 - 64 bit"), Some((5, 5, 0)));
+        assert_eq!(parse_z3_version("cvc5 1.4.2"), None);
+    }
 
     #[test]
     fn watchdog_recovers_session_after_hard_timeout() {

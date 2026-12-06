@@ -102,3 +102,18 @@ fn a_closed_comprehension_is_its_value() {
     fails(0, "{ 1 / x for x in -1..=1 }.len() > 0", "division by zero");
     passes(0, "self.n == 0 || { 1 / x for x in -1..=1 }.len() > 0");
 }
+
+/// A closed comprehension too large to work out while compiling (`CLOSED_BUDGET`, 2^20 loop
+/// iterations) is left to run where it runs, so compiling it costs no more than any other.
+/// Here it never runs: a check that worked it out first, 2 * 10^8 iterations on the VM's loop,
+/// took 30 s in a debug build.
+#[test]
+fn a_closed_comprehension_past_the_budget_is_left_to_run() {
+    let big = "{ (x, y, z) for x in 0..1000, y in 0..1000, z in 0..200 if x < 0 } == {}";
+    let started = std::time::Instant::now();
+    passes(1, &format!("self.n == 1 || {big}"));
+    let took = started.elapsed();
+    assert!(took.as_secs() < 10, "compiling took {took:?}");
+    // Run, it still has its value.
+    passes(0, "{ (x, y) for x in 0..1100, y in 0..1000 if x < 0 } == {}");
+}

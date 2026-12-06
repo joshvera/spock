@@ -133,19 +133,60 @@ pub(crate) struct Goal {
     state_ty: spock_ir::Ty,
 }
 
+/// Whether goals can be about `action`, one `next` binds: a method of the state (its first
+/// parameter `self`, as the goals' stutter yields it) of the program as written (below
+/// `base`), not `Init`, and not hidden. A free action, as `reset()`, has action goals only.
+pub(crate) fn probeable(program: &Program, action: ActionId, base: usize) -> bool {
+    let a = &program.actions[action.index()];
+    action != program.model.init
+        && !program.model.hidden.contains(&action)
+        && action.index() < base
+        && a.params > 0
+        && a.locals.first().is_some_and(|l| {
+            l.name == "self" && *program.ty(l.ty) == spock_ir::Type::Def(program.state)
+        })
+}
+
+/// The actions with guard goals: those `next` binds and those they tail-call, transitively,
+/// that are [`probeable`].
+pub(crate) fn guarded(program: &Program, base: usize) -> Vec<ActionId> {
+    let next = program.model.next;
+    let skip = |a: &ActionId| {
+        *a == program.model.init || program.model.hidden.contains(a) || a.index() >= base
+    };
+    // Every action `next` reaches through binds, not only those it binds itself: a trace
+    // names a step by the innermost action it tail-calls, so a PlusCal label that a
+    // `process` action calls is an input, and its requires are guards.
+    let mut bound = Vec::new();
+    binds(&program.actions[next.index()].body, &mut bound);
+    let mut i = 0;
+    while i < bound.len() {
+        let a = bound[i];
+        i += 1;
+        if skip(&a) {
+            continue;
+        }
+        let mut inner = Vec::new();
+        tail_calls(&program.actions[a.index()].body, &mut inner);
+        for b in inner {
+            if !bound.contains(&b) {
+                bound.push(b);
+            }
+        }
+    }
+    bound.retain(|a| probeable(program, *a, base));
+    bound.sort_by_key(|a| a.index());
+    bound.dedup();
+    bound
+}
+
 /// The program with the negated and goal actions added, and `next` binding the goals. Only
 /// actions below `base`, those of the program as written, get goals.
 pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
     let next = program.model.next;
-    let mut bound = Vec::new();
-    binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| {
-        *a != program.model.init && !program.model.hidden.contains(a) && a.index() < base
-    });
-    bound.sort_by_key(|a| a.index());
-    bound.dedup();
+    let bound = guarded(program, base);
 
     let mut goals = Vec::new();
     for &action in &bound {
@@ -228,8 +269,151 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
     }
     let mut body = out.actions[next.index()].body.clone();
     bind_goals(&mut body, &goals);
+    let mut wraps = Wraps { program, base, made: std::collections::HashMap::new() };
+    bind_called_goals(&mut body, &goals, &mut wraps, &mut out);
     out.actions[next.index()].body = body;
     (out, goals)
+}
+
+/// The wrappers that reach a callee's goal action through the actions that call it.
+struct Wraps<'a> {
+    program: &'a Program,
+    base: usize,
+    /// `(caller, goal action)` to the wrapper already made.
+    made: std::collections::HashMap<(ActionId, ActionId), ActionId>,
+}
+
+impl Wraps<'_> {
+    /// Whether `from`'s body binds `to`, directly or through actions it binds.
+    fn reaches(&self, from: ActionId, to: ActionId) -> bool {
+        let mut seen = vec![from];
+        let mut i = 0;
+        while i < seen.len() {
+            let a = seen[i];
+            i += 1;
+            if a.index() >= self.base {
+                continue;
+            }
+            let mut inner = Vec::new();
+            tail_calls(&self.program.actions[a.index()].body, &mut inner);
+            for b in inner {
+                if b == to {
+                    return true;
+                }
+                if !seen.contains(&b) {
+                    seen.push(b);
+                }
+            }
+        }
+        false
+    }
+
+    /// `caller` with each path to `goal.action` ending in `goal.goal` instead, and every
+    /// other path stopped: a stutter, enabled where the caller's path reaches a state and
+    /// arguments where the callee's goal holds. The caller is copied as written, so the goal
+    /// conditions that read `enabled` of it see the model's own action.
+    fn wrap(&mut self, caller: ActionId, goal: &Goal, out: &mut Program) -> ActionId {
+        if let Some(&made) = self.made.get(&(caller, goal.goal)) {
+            return made;
+        }
+        let original = &self.program.actions[caller.index()];
+        let id = ActionId(out.actions.len() as u32);
+        self.made.insert((caller, goal.goal), id);
+        out.actions.push(Action {
+            name: format!("{}>{}", original.name, out.actions[goal.goal.index()].name),
+            params: original.params,
+            locals: original.locals.clone(),
+            body: Step::Stop,
+            span: original.span,
+        });
+        let mut body = original.body.clone();
+        self.retarget(&mut body, goal, out);
+        out.actions[id.index()].body = body;
+        id
+    }
+
+    fn retarget(&mut self, step: &mut Step, goal: &Goal, out: &mut Program) {
+        match step {
+            Step::Yield(_) | Step::Random { .. } => *step = Step::Stop,
+            Step::Bind { local, action, then, args } => {
+                let target = if !on_self(args) {
+                    // A call on a state the caller made is the caller's step, not one the
+                    // callee names: its goal there would yield that state, not a stutter.
+                    None
+                } else if *action == goal.action {
+                    Some(goal.goal)
+                } else if self.reaches(*action, goal.action) {
+                    Some(self.wrap(*action, goal, out))
+                } else {
+                    None
+                };
+                match target {
+                    Some(t) => {
+                        *action = t;
+                        let span = goal.span;
+                        **then = Step::Yield(Expr {
+                            kind: ExprKind::Local(*local),
+                            ty: goal.state_ty,
+                            span,
+                        });
+                    }
+                    None => *step = Step::Stop,
+                }
+            }
+            _ => each_child_mut(step, &mut |s| self.retarget(s, goal, out)),
+        }
+    }
+}
+
+/// Wherever `step` binds an action that reaches, through binds of its own, an action with
+/// goals, it also binds a wrapper of the action it binds whose only paths end in the goal
+/// (see [`Wraps::wrap`]), with the same arguments.
+fn bind_called_goals(step: &mut Step, goals: &[Goal], wraps: &mut Wraps, out: &mut Program) {
+    each_child_mut(step, &mut |s| bind_called_goals(s, goals, wraps, out));
+    let original = step.clone();
+    if let Step::Bind { local, action, args, .. } = &original {
+        if action.index() >= wraps.base {
+            return;
+        }
+        let mine: Vec<&Goal> = goals
+            .iter()
+            .filter(|g| g.action != *action && wraps.reaches(*action, g.action))
+            .collect();
+        if mine.is_empty() {
+            return;
+        }
+        let mut branches = vec![original.clone()];
+        for goal in mine {
+            let wrapper = wraps.wrap(*action, goal, out);
+            branches.push(Step::Bind {
+                local: *local,
+                action: wrapper,
+                args: args.clone(),
+                then: Box::new(Step::Yield(Expr {
+                    kind: ExprKind::Local(*local),
+                    ty: goal.state_ty,
+                    span: goal.span,
+                })),
+            });
+        }
+        *step = Step::Any(branches);
+    }
+}
+
+/// The actions `step` calls on its own `self`, the calls that name a step (as TLC names it
+/// by the innermost disjunct): a call on a state the action made is part of its own step.
+fn tail_calls(step: &Step, out: &mut Vec<ActionId>) {
+    each_child(step, &mut |s| tail_calls(s, out));
+    if let Step::Bind { action, args, .. } = step
+        && on_self(args)
+    {
+        out.push(*action);
+    }
+}
+
+/// Whether a bind's first argument, the callee's `self`, is the caller's own `self`.
+fn on_self(args: &[Expr]) -> bool {
+    matches!(args.first(), Some(Expr { kind: ExprKind::Local(spock_ir::LocalId(0)), .. }))
 }
 
 /// The actions `step` binds.

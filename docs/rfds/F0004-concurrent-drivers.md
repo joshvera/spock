@@ -8,11 +8,11 @@
   Claude)
 - Start Date: 2026-12-06
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`--strict`, several logs),
-  [RFD0016](RFD0016-test-generation.md) (case files, driver contract v2)
+  [F0001](F0001-fork-extensions.md) (case files, driver contract v2; the file is renamed `F0001-...` on trunk)
 
 ## Summary
 
-RFD0016 replays a case's inputs one at a time: a step method returns `Took` once its
+F0001 replays a case's inputs one at a time: a step method returns `Took` once its
 effects show in `observe`, the test reads the state, and the run is one total order. That
 works when the driver holds all of a system's nondeterminism, as a sans-IO Paxos does. It
 stops working when the system has its own threads: one input at a time can't find a bug
@@ -33,7 +33,7 @@ Three pieces, none of which changes what a model means:
    before `b` was issued, counted by the driver instead of read from a clock.
 2. **One barrier, then the last inputs alone.** When every lane has finished, the driver
    reads the whole state once, on a line that matches only a stutter, and gives each case's
-   last input one at a time, as RFD0016 does. `spock trace --strict` judges each refusal
+   last input one at a time, as F0001 does. `spock trace --strict` judges each refusal
    there, over the one set of states every allowed order ends in.
 3. **Aim.** A case's inputs don't make a concurrent system reach the goal: another legal
    order can take the run elsewhere. The harness compares the last input's `expect` with
@@ -59,14 +59,14 @@ That last result sends lane assignment back (open question 2): if guard cases st
 - The *barrier* is the point after every lane has finished, where no input is in flight
   and the driver has read the state.
 - A case's *prefix* is its inputs but the last; its *last input* is the one its goal is
-  about: taken where the model takes it, or refused where the model refuses it (RFD0016,
+  about: taken where the model takes it, or refused where the model refuses it (F0001,
   Case files).
 
-RFD0016's terms carry over: *taken*, *refused*, *probe*, *strict*, *drivable*.
+F0001's terms carry over: *taken*, *refused*, *probe*, *strict*, *drivable*.
 
 ## Motivation
 
-RFD0016's tests pass for the Paxos and Raft testbeds, whose implementations are sans-IO: the
+F0001's tests pass for the Paxos and Raft testbeds, whose implementations are sans-IO: the
 driver delivers every message and calls every timer, so it owns one total order, and
 RFD0008's easy case applies. A store with a lock per key, a replicated log with its own
 threads, or a runtime that interleaves handlers at every `await` is not like that. Driving
@@ -77,7 +77,7 @@ a global lock in the test harness "masked the lack of synchronization in the dat
 Three facts on the trunk make concurrency cheap to add now:
 
 - **The driver contract says when a step happened.** `Took` means the step's effects show
-  in `observe` when the method returns (RFD0016, Drivers), so a step that returned took
+  in `observe` when the method returns (F0001, Drivers), so a step that returned took
   effect before its return. That is the half of an interval a driver can vouch for.
 - **Slice 3 searches several logs.** `spock trace --log name=path ...` matches a behavior
   against every interleaving that keeps each log's order and every edge, where edges come
@@ -103,7 +103,7 @@ driver counts returns itself, in one process, and writes the counts as Slice 3's
   given the driver keeps the rules below.
 - No timestamps, no inferred order, no order a driver claims but didn't wait for.
 - Keep case files, goal ids and the driver contract as they are.
-- Keep RFD0016's sequential replay as it is. In this RFD, `k = 1` *means* that replay: one
+- Keep F0001's sequential replay as it is. In this RFD, `k = 1` *means* that replay: one
   case per fresh instance, one trace, with its gates (`--require-all-fields --max-stutters
   0`), and no lanes or barrier. Lanes start at `k = 2`.
 - Report a case whose last input didn't get its expected outcome, so a suite can't pass on
@@ -113,7 +113,7 @@ driver counts returns itself, in one process, and writes the counts as Slice 3's
 
 - Exploring schedules. Lanes and `k` decide what may overlap; which order the system then
   takes is the system's.
-- Steps the driver doesn't give. Every non-hidden step of a case is driven, as in RFD0016.
+- Steps the driver doesn't give. Every non-hidden step of a case is driven, as in F0001.
   Rigs that only wait for some steps (a real network's deliveries) are future work.
 - Logs in a system's own terms (RFD0008 Slice 2). Lanes write steps in the spec's terms.
 - Live telemetry and monitors (RFD0014, RFD0015). A lane log is a test artifact.
@@ -286,7 +286,7 @@ The generated `Driver` returns `Applied` from a step and gives state only throug
 `spock types --lanes` adds a second trait. A rig implements all of both: `Lanes` for the
 prefix inputs, which lanes give at once, and `Driver` for `init`, the barrier's `observe`,
 `close`, and the last inputs, which run after the barrier through `Driver`'s step methods,
-each followed by `observe`, as in RFD0016:
+each followed by `observe`, as in F0001:
 
 ```rust
 pub enum Stepped { Took(Shown), Refused(String), Unsupported(String) }
@@ -324,7 +324,7 @@ export interface Lanes {
 export function dispatchLanes(lanes: Lanes, step: Action): Promise<Stepped>;
 ```
 
-`DriverError` aborts the run in both, as in RFD0016.
+`DriverError` aborts the run in both, as in F0001.
 
 ### The barrier and the last inputs
 
@@ -341,10 +341,10 @@ The harness writes a log of its own, `last`:
 1. its first line, the full state `Driver::init` started from;
 2. the barrier: the full state from `observe`, on a stutter-only line, with a clock holding
    every lane's final count;
-3. each case's last input, one at a time, as RFD0016's sequential replay writes them: a
+3. each case's last input, one at a time, as F0001's sequential replay writes them: a
    named step with the full observed state after it if taken; if refused, a refused line,
    then a stutter-only line with the state observed after it, so a refusal that changed
-   something fails (RFD0016: a refused input must change nothing).
+   something fails (F0001: a refused input must change nothing).
    Cases whose last input expects `refused` go first, in case-id order, then those that
    expect `taken`, in case-id order: a refusal changes nothing, so a refused probe leaves
    the next one the same F; a taken input moves it.
@@ -425,7 +425,7 @@ what its step returned, and the engine's report:
 | `taken` | `Refused` | in some | inconclusive |
 | `taken` | `Refused` | in all | the run fails |
 | any | a prefix input refused mid-run | | missed (the refusal unjudged) |
-| any | a prefix input unsupported | | skipped and counted, as RFD0016 |
+| any | a prefix input unsupported | | skipped and counted, as F0001 |
 | any | the last input returned `Unsupported` | | skipped and counted |
 | any | after the run failed (a failed refusal, a taken line no behavior matches, or a lane line that diverged) | | unjudged |
 
@@ -452,7 +452,7 @@ Rules for a runner:
 ### Run records
 
 Nothing about a concurrent run goes into a case file: cases are byte-compared regression
-tests and never replaced (RFD0016). A run writes `run.json` beside its logs; `f0004-example/taken/` has one, with the
+tests and never replaced (F0001). A run writes `run.json` beside its logs; `f0004-example/taken/` has one, with the
 `trace.json` it points at:
 
 ```json
@@ -496,7 +496,7 @@ its record's path. Nothing about a run goes into a case file.
   alone; concurrency reaches the prefixes only, and the search stays wide until the
   barrier.
 - **No coverage gates.** `--log` refuses `--require-all-fields` and `--max-stutters`, which
-  RFD0016's replays use, so a run with lanes can't ask that every field be seen. The `k = 1`
+  F0001's replays use, so a run with lanes can't ask that every field be seen. The `k = 1`
   runs keep them.
 - **Breadth first only.** `--strict` refuses depth first, so a concurrent run pays breadth
   first's cost, which on wide cuts is seconds to minutes (Motivation).
@@ -556,7 +556,7 @@ its record's path. Nothing about a run goes into a case file.
    so existing drivers don't change. It returns `Shown`, not `Observation`, so a step can say
    one key of a map (found building the testbed's driver).
 6. **The stutter line:** a `stutter: true` key, not a new line kind.
-7. **`k = 1` first** (RFD0016's per-step replay, Evidence), and missed is never green (the
+7. **`k = 1` first** (F0001's per-step replay, Evidence), and missed is never green (the
    latter only if open question 2 keeps last inputs in lanes).
 8. **The clock rules hold in practice** (was open question 1, in part): on the bank store no
    correct run failed and each broken rule failed its contract test in every run
@@ -568,7 +568,7 @@ its record's path. Nothing about a run goes into a case file.
 1. **What lanes give.** The bank store's generated cases overlapped only deposits: they
    caught lost update and never showed overdraft or torn transfer, which random inputs over
    the same lanes caught. Cases aim at guards, not at overlaps. Proposal: lanes give
-   RFD0016's random walks, specified as lanes (a refusal continues the walk, unjudged), and
+   F0001's random walks, specified as lanes (a refusal continues the walk, unjudged), and
    guard cases stay at `k = 1`.
 2. **Lane assignment.** On one shared store the balance-dependent guard cases fall to 0-4%
    as expected at `k = 4`, and to 0-42% already at `1 shared`: a guard case's aim needs the
@@ -607,7 +607,7 @@ operations hold their locks 0-300 µs and return 0-300 µs after letting go, and
 window is 300 µs. Seeds fix dealing and delays, not the OS schedule. Workloads:
 
 - `cases`: the seven `--cover guards` cases of `specs/bank`'s `two_accounts`, last inputs
-  after the barrier, at `1 replay` (RFD0016's replay: each case alone, one trace, observed
+  after the barrier, at `1 replay` (F0001's replay: each case alone, one trace, observed
   after every input, `--strict --require-all-fields`), `1 fresh` (each case alone through
   the lane code, observed only at the barrier), `1 shared` (one lane, every case, one
   store), `k = 2` and `k = 4`;
@@ -664,7 +664,7 @@ merges only behind the open question it depends on (Rollout).
 **What it found in the design.** A lane that took nothing blocked every refusal after the
 barrier (fixed: first lines count as before); `Observation` couldn't say one map key
 (`Shown`); and a sequential run through lanes, observed only at the barrier, misses an
-ack-before-apply driver that RFD0016's per-step replay catches, so `k = 1` first means that
+ack-before-apply driver that F0001's per-step replay catches, so `k = 1` first means that
 replay.
 
 What it doesn't show: a system with threads of its own beyond locks, hidden steps, wide
@@ -724,7 +724,7 @@ order:
   waits for deliveries. That needs the model to say which actions each rig drives (the
   research proposed `environment` and `driven` model settings, by RFD0008's reason for
   `hidden`) and lanes joined to the system's own logs without counting a step twice. It
-  reopens RFD0016's non-goal of blame between environment and system, so it is its own RFD.
+  reopens F0001's non-goal of blame between environment and system, so it is its own RFD.
 - **Shrinking a concurrent failure** into a sequential case. F0003 reads no logs today.
 - **Choosing orders.** Hold some lanes to make a chosen overlap likely, as PCT's priority
   changes do, with the seed in the run record.

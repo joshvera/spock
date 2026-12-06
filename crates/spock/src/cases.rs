@@ -412,15 +412,104 @@ pub fn run(args: CasesArgs) -> ExitCode {
     }
 }
 
-/// What a case expects of one input, as the engine's replay reads it.
-fn expect(text: &Value) -> Result<spock_engine::walk::Expect, String> {
-    use spock_engine::walk::Expect;
-    match text.as_str() {
-        Some("taken") => Ok(Expect::Taken),
-        Some("refused") => Ok(Expect::Refused),
-        Some("either") => Ok(Expect::Either),
-        other => Err(format!("an input expects {other:?}, not taken, refused or either")),
+/// A case file, as [`write`] writes it. Anything else in the file is an error, so a typo or a
+/// file from another tool is never read as a case that agrees.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseFile {
+    version: u64,
+    spec: String,
+    model: String,
+    goal: String,
+    #[allow(dead_code)]
+    family: String,
+    #[allow(dead_code)]
+    action: Value,
+    #[allow(dead_code)]
+    describes: Value,
+    #[allow(dead_code)]
+    source: String,
+    #[allow(dead_code)]
+    drivable: bool,
+    inputs: Vec<CaseInput>,
+}
+
+/// A case file's model and inputs, for a command that replays them as taken (`spock reach
+/// --inputs`). An input expected `refused` or `either` is an error: such a case isn't a
+/// behavior of the model.
+pub(crate) fn taken_inputs(json: Value) -> Result<(String, Vec<(String, Value)>), String> {
+    let case: CaseFile = serde_json::from_value(json).map_err(|e| format!("a case file: {e}"))?;
+    let inputs = case
+        .inputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, input)| match input.expect {
+            CaseExpect::Taken => Ok((input.action, Value::Array(input.args))),
+            other => {
+                Err(format!("input {i} ({}) is expected {}, not taken", input.action, other.name()))
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((case.model, inputs))
+}
+
+/// One input of a case.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseInput {
+    action: String,
+    args: Vec<Value>,
+    expect: CaseExpect,
+}
+
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum CaseExpect {
+    Taken,
+    Refused,
+    Either,
+}
+
+impl CaseExpect {
+    fn engine(self) -> spock_engine::walk::Expect {
+        use spock_engine::walk::Expect;
+        match self {
+            CaseExpect::Taken => Expect::Taken,
+            CaseExpect::Refused => Expect::Refused,
+            CaseExpect::Either => Expect::Either,
+        }
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            CaseExpect::Taken => "taken",
+            CaseExpect::Refused => "refused",
+            CaseExpect::Either => "either",
+        }
+    }
+}
+
+/// The manifest, as [`write`] writes it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    version: u64,
+    spec: String,
+    model: String,
+    #[allow(dead_code)]
+    complete: Value,
+    #[allow(dead_code)]
+    #[serde(default)]
+    truncated: Value,
+    #[allow(dead_code)]
+    goals: Vec<Value>,
+}
+
+/// Reads a JSON file into `T`, saying which file failed and why.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("reading {}: {e}", path.display()))
 }
 
 fn check(args: &CheckArgs) -> ExitCode {
@@ -429,19 +518,19 @@ fn check(args: &CheckArgs) -> ExitCode {
         ExitCode::from(SPEC_ERROR)
     };
     let manifest_path = args.dir.join(MANIFEST);
-    let manifest: Value = match std::fs::read_to_string(&manifest_path)
-        .map_err(|e| e.to_string())
-        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
-    {
+    let manifest: Manifest = match read_json(&manifest_path) {
         Ok(m) => m,
-        Err(e) => return fail(format!("reading {}: {e}", manifest_path.display())),
+        Err(e) => return fail(e),
     };
-    let model = manifest["model"].as_str().map(str::to_string);
-    let spec = match (&args.spec, manifest["spec"].as_str()) {
-        (Some(spec), _) => spec.clone(),
-        (None, Some(spec)) => spec.to_string(),
-        (None, None) => return fail(format!("{} names no spec", manifest_path.display())),
-    };
+    if manifest.version != VERSION {
+        return fail(format!(
+            "{} is version {}; this spock reads version {VERSION}",
+            manifest_path.display(),
+            manifest.version
+        ));
+    }
+    let model = Some(manifest.model.clone());
+    let spec = args.spec.clone().unwrap_or_else(|| manifest.spec.clone());
     let (_, program) = match load(&spec, model.as_deref()) {
         Ok(loaded) => loaded,
         Err(not) => {
@@ -462,28 +551,38 @@ fn check(args: &CheckArgs) -> ExitCode {
     let mut conflicts = Vec::new();
     for name in &names {
         let path = args.dir.join(name);
-        let case: Value = match std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
-        {
+        let case: CaseFile = match read_json(&path) {
             Ok(c) => c,
-            Err(e) => return fail(format!("reading {}: {e}", path.display())),
+            Err(e) => return fail(e),
         };
-        let inputs = case["inputs"].as_array().cloned().unwrap_or_default();
-        let expects =
-            match inputs.iter().map(|i| expect(&i["expect"])).collect::<Result<Vec<_>, _>>() {
-                Ok(e) => e,
-                Err(e) => return fail(format!("{}: {e}", path.display())),
-            };
+        // A case must be one this run of the manifest wrote: the same format, model and spec
+        // (as the manifest names it, whatever `--spec` reads), and some inputs to check.
+        let problem = if case.version != VERSION {
+            Some(format!("is version {}; this spock reads version {VERSION}", case.version))
+        } else if case.model != manifest.model {
+            Some(format!("is a case of model {}, not {}", case.model, manifest.model))
+        } else if case.spec != manifest.spec {
+            Some(format!("is a case of {}, not {}", case.spec, manifest.spec))
+        } else if case.inputs.is_empty() {
+            Some("has no inputs".into())
+        } else if format!("{}.json", case.goal) != *name {
+            Some(format!("names goal {}, but its file name says otherwise", case.goal))
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            return fail(format!("{} {problem}", path.display()));
+        }
+        let inputs = &case.inputs;
+        let expects: Vec<_> = inputs.iter().map(|i| i.expect.engine()).collect();
         let matches = |i: usize, action: spock_ir::ActionId, values: &[spock_engine::Value]| {
             let input = &inputs[i];
-            if program.actions[action.index()].name != input["action"].as_str().unwrap_or("") {
+            if program.actions[action.index()].name != input.action {
                 return false;
             }
             let got: Vec<Value> =
                 values.iter().map(|v| spock_report::json::value_json(&program, v)).collect();
-            let want = if input["args"].is_null() { json!([]) } else { input["args"].clone() };
-            want == Value::Array(got)
+            input.args == got
         };
         let replay = spock_engine::walk::Replay {
             expect: &expects,
@@ -495,8 +594,19 @@ fn check(args: &CheckArgs) -> ExitCode {
             options.workers = n;
         }
         let report = spock_engine::replay(&program, &options, &replay);
-        if report.outcome != spock_engine::Outcome::Ok {
-            return fail(format!("replaying {}: {:?}", path.display(), report.outcome));
+        match &report.outcome {
+            spock_engine::Outcome::Ok => {}
+            spock_engine::Outcome::Error { message, .. } => {
+                return fail(format!("replaying {}: {message}", path.display()));
+            }
+            // The initial states break an invariant or a property: the spec has a bug to fix
+            // before its cases mean anything.
+            _ => {
+                return fail(format!(
+                    "replaying {}: the model's initial states fail its checks; run spock check",
+                    path.display()
+                ));
+            }
         }
         match *replay.found.lock().expect("the replay") {
             None => agree.push(name.clone()),
@@ -505,9 +615,9 @@ fn check(args: &CheckArgs) -> ExitCode {
                 let why = format!(
                     "input {} ({} {}) expects {}, but the model {} it",
                     d.input + 1,
-                    input["action"].as_str().unwrap_or("?"),
-                    input["args"],
-                    input["expect"].as_str().unwrap_or("?"),
+                    input.action,
+                    Value::Array(input.args.clone()),
+                    input.expect.name(),
                     if d.taken { "takes" } else { "refuses" },
                 );
                 conflicts.push((name.clone(), d.input, why));

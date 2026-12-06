@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use spock_ir::{Action, ActionId, BinOp, Expr, ExprKind, Program, Span, Step, Type, UnOp};
 
 use crate::report::State;
-use crate::requires::{binds, conjunctions, each_child, each_child_mut, split};
+use crate::requires::{binds, conjunctions, each_child, each_child_mut, probeable, split};
 
 /// The most conditions in one require whose every row is searched for; above it, only the
 /// N+1 rows are.
@@ -688,9 +688,7 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| {
-        *a != program.model.init && !program.model.hidden.contains(a) && a.index() < base
-    });
+    bound.retain(|a| probeable(program, *a, base));
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 

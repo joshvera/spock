@@ -5,11 +5,12 @@
 #
 #     ci/gate.sh [--testbed DIR] [--no-testbed]
 #
-# 0. Nothing to do if the branch changes nothing under crates/, specs/, examples/, Cargo.*.
+# 0. Nothing to do if the branch changes nothing under crates/, specs/, examples/, Cargo.*
+#    (local runs only: CI always runs the whole gate).
 # 1. clippy -D warnings, without spock_smt and spock_gpu (the fork doesn't change them).
 #    Clean on Rust 1.97 (CI pins it); a newer clippy may add lints.
 # 2. Workspace tests without spock_smt, spock_gpu and the two `spock test` tests that need
-#    z3: nothing here needs a solver, a GPU or a baseline (ci/known-failures.txt lists what
+#    z3: nothing here needs a solver, a GPU or a baseline (ci/known-failures*.txt list what
 #    those fail on a machine without them; CI's workspace-tests job runs them).
 # 3. An optimized `spock` with the `gate` profile: release's optimizations without LTO and
 #    with incremental builds, seconds to rebuild where release takes about 2 minutes.
@@ -38,7 +39,8 @@ start=$(date +%s)
 
 # A branch that changes no code (docs, CI, redteam scripts) needs no build or tests.
 base=$(git merge-base HEAD origin/test-generation 2>/dev/null || true)
-if [ -n "$base" ] && git diff --quiet "$base" -- crates Cargo.toml Cargo.lock specs examples \
+# Not in CI: a push to the trunk itself has no diff against it, and must still run.
+if [ -z "${CI:-}" ] && [ -n "$base" ] && git diff --quiet "$base" -- crates Cargo.toml Cargo.lock specs examples \
   && git diff --quiet HEAD -- crates Cargo.toml Cargo.lock specs examples; then
   echo "no changes under crates/, specs/, examples/ or Cargo.* since test-generation: nothing to gate"
   exit 0

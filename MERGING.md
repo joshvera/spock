@@ -40,8 +40,9 @@ Run the extra check yourself only for changes it covers:
 
 - Engine search, the seen set, or the IR: `spock_oracle --baseline <trunk build>` (about
   7 min in the cloud, no TLC needed), or wait for the night's run before building on it.
-- `spock_smt` or `spock_gpu`: their tests, on a machine with z3/cvc5 (or CUDA); failures
-  listed in `ci/known-failures.txt` are expected where the solver or GPU is missing.
+- `spock_gpu`: its tests, on a machine with CUDA; failures listed in
+  `ci/known-failures.txt` are expected where the GPU is missing. CI runs `spock_smt`'s
+  tests with z3 and cvc5 on every push.
 - A change to what a testbed mutant tier catches: `cargo xtask mutants <protocol>` in the
   testbed, and update `.github/testbeds/<protocol>.expected` in the same commit.
 
@@ -66,6 +67,12 @@ Future jobs here: the parity matrix (workers, packed/plain, symmetry/plain, budg
 
 ## Updating the known failures
 
-`ci/known-failures.txt` is `binary::test` for every test that fails where z3, cvc5 and
-CUDA are missing. When a nightly run reports a "new" failure that is really missing
-tooling, add it there; when a listed test is fixed, remove it.
+`ci/known-failures.txt` is `binary::test` for every test that fails where CUDA is missing,
+and `ci/known-failures-no-z3.txt` every test that fails where `z3` isn't on PATH; the
+second applies only on such a machine. CI installs z3 5.3.3 and cvc5, so every solver test
+must pass there. When a nightly run reports a "new" failure that is really missing
+tooling, add it to the right list; when a listed test is fixed, remove it.
+
+z3 5.4 and later give up (`unknown`, or a timeout) on some array and quantifier queries that
+5.3.3 decides (Z3Prover/z3#11154). Spock's answers stay sound, and the tests that meet those
+queries accept `unknown` from such a z3; CI pins 5.3.3 so they check the full answer.
