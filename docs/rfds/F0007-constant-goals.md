@@ -5,10 +5,10 @@
   terms so it could later be offered upstream as a proposal. RFD0016 itself is not edited.
 - Author: Josh Vera
 - Start Date: 2026-12-06
-- Builds on: [RFD0001](RFD0001-spock-language.md) (`assumptions`, models without `init` and
-  `next`), [RFD0009](RFD0009-contracts-and-proofs.md) (assumptions in `spock prove`),
-  [RFD0016](RFD0016-test-generation.md), [F0001](F0001-fork-extensions.md) (`check --cover
-  F --cases DIR`, goal ids, `spock cases check`)
+- Builds on: [RFD0001](RFD0001-spock-language.md) (`assumptions`, derived `const`, models
+  without `init` and `next`), [RFD0016](RFD0016-test-generation.md),
+  [F0001](F0001-fork-extensions.md) (`check --cover F --cases DIR`, goal ids,
+  `spock cases check`)
 
 ## Summary
 
@@ -18,30 +18,31 @@ system from its list of acceptors, no generated test, walk or trace check looks 
 computation, and the model's single size can make a wrong one look right.
 
 This RFD makes that gap something a coding agent runs into, deterministically, instead of
-something a person has to think of:
+something a person has to think of. It adds three things, each small:
 
-1. **Drivers declare where each constant comes from.** `spock types` emits, for every model
-   constant, a `constant_source` the driver must answer: `Model` (the driver hands the
-   implementation the model's value) or `Computed` (the implementation derives its own).
-   The Rust method has no default, so a new driver doesn't compile until someone decides.
-2. **`spock check --cover constants --cases DIR`** writes one goal per `Computed` constant,
-   naming the assumptions that read it. A constant the driver takes from the model needs no
-   goal: `spock check` already checks the model's value.
-3. **`spock check --with FILE --assumptions-only`** evaluates a model's assumptions on
-   constants and atom sets supplied in a file, at any size, and prints a witness when one
-   is false. That is the only new evaluation. Everything else it needs, `spock check`
-   already does.
+1. **The generated driver receives the model's constants, and the harness records which ones
+   it read.** `Driver::init` gains a `&Constants` argument whose accessors note each read. A
+   constant the driver never reads, while the model's guards or assumptions do, is one the
+   implementation must be getting from somewhere else. That fact is observed, not declared.
+2. **`spock check --cover constants --reads FILE --cases DIR`** writes one goal per such
+   constant, with static facts from the IR: literal or derived, which guards and assumptions
+   read it, and the sizes each model binds.
+3. **`spock check --with FILE --assumptions-only`** evaluates a model's assumptions, and its
+   derived constants, on atoms and constant values supplied in a file, and prints a witness
+   when an assumption is false. A case file records each such run, so `spock cases check`
+   can replay it and the goal can close.
 
 Finding the code that computes a constant, choosing sizes, and proposing stronger
-assumptions stay with an agent (a Spockular skill). Spock never reads implementation code.
+assumptions stay with an agent (Spockular's driver-audit skill). Spock never reads
+implementation code.
 
 ## Motivation
 
 Eval 3b (conformance-testbed, branch `claude/project-thread-cin3e1-3b`, `eval/report.md`) left
 9 of 232 compiling mutants alive under every family and every walk. Three are Paxos quorum
-mutants. The driver builds the proposer's quorums with `paxos::majorities(&ids)` instead of
-reading the model's `QUORUMS`, and the eval only drives `three_acceptors`. By brute force
-over n = 1 to 8:
+mutants. The driver builds the proposer's quorums with `paxos::majorities(&ids)`
+(`crates/drivers/paxos/src/lib.rs:74`) instead of reading the model's `QUORUMS`, and the eval
+only drives `three_acceptors`. By brute force over n = 1 to 8:
 
 | mutant | change | same as clean at | `quorum_assumption` false at | wrong but intersecting at |
 |---|---|---|---|---|
@@ -49,170 +50,220 @@ over n = 1 to 8:
 | paxos-020 | `count * 2` to `count + 2` in `majorities` | n = 3, 4 | n = 1, 2 | n >= 5 (all sets of n-1) |
 | paxos-034 | `&m.acc == a` to `!=` in `propose`'s quorum check | n = 2, 3 | not a constant | n = 1 (never proposes), n >= 4 |
 
-paxos.spock already states `quorum_assumption` (any two quorums share an acceptor). `spock
-check` checks it on the model's literal `QUORUMS`, and `spock prove` uses it as a hypothesis
-for any size (RFD0009). Nothing checks the implementation's quorums against it.
+Five other `majorities` mutants (paxos-013, 014, 016, 017, 018) were killed at n = 3. The gap
+is mutants whose effect depends on size, not the function being untested.
 
-The table also shows two limits:
+paxos.spock states `quorum_assumption` (line 47: any two quorums share an acceptor), and
+`spock check` checks it on each model's literal `QUORUMS`. Nothing checks the
+implementation's quorums against it. The same shape recurs: raft-vote-testbed's driver calls
+`raft::majorities(&ids)` while `raft_vote.spock` binds `QUORUMS` and has no assumption about
+it, and Multi-Paxos computes `replicas / 2 + 1` while the spec derives
+`MAJORITY = Replica.len() / 2 + 1`.
+
+Two limits shape the design:
 
 - **An assumption is only as strong as it is written.** `quorum_assumption` holds for the
   empty quorum system and for one fixed singleton quorum at any n. 020's quorums at n >= 5
-  pass it. Catching 020 there needs a spec that says what it means, for example
-  `all q in QUORUMS { 2 * q.len() > Acceptor.len() }` together with "every such set is a
-  quorum". That is a decision for the spec's author. An agent can propose it, but never adds
-  it without the author's yes.
+  pass it. Catching 020 there needs a spec that says what it means, either a derived
+  constant (as Multi-Paxos does) or an assumption such as "every set of more than half the
+  acceptors is a quorum". That is the spec author's decision. An agent proposes it and never
+  adds it without the author's yes.
 - **034 is not a constants bug.** It needs a run at another size. The spec already has
-  `one_acceptor`, where 034 never proposes and strict probes would catch it. The driver and
-  the eval only use `three_acceptors`. Running the existing families on every model a spec
-  has is a harness change, not a spock feature, and is recommended separately (see
-  Rejected).
+  `one_acceptor` (line 265), where 034 never proposes and strict probes would catch it.
+  Running the existing families on every model a spec has is a harness change, recommended
+  separately (see Rejected).
 
 ## Guide-level explanation
 
-The generated Rust driver gains one required method:
+The regenerated Paxos driver no longer compiles until its `init` takes the constants:
 
 ```rust
-fn constant_source(name: ConstantName) -> ConstantSource; // Model | Computed
+fn init(state: &State, constants: &Constants) -> Result<Self, DriverError>;
+// Constants::quorums(&self) -> &BTreeSet<BTreeSet<Acceptor>>, max_ballot(&self) -> i64
 ```
 
-The Paxos driver answers `Computed` for `QUORUMS` and `Model` for `MAX_BALLOT`. Then:
+The Paxos driver keeps calling `paxos::majorities(&ids)` and reads `constants.max_ballot()`
+only. After its run, the harness writes `reads.json`, `{"MAX_BALLOT": true, "QUORUMS":
+false}`. Then:
 
 ```sh
-spock check paxos.spock --model three_acceptors --cover constants --cases cases/ \
-  --sources sources.json
+spock check paxos.spock --model three_acceptors --cover constants --reads reads.json \
+  --cases cases/
 ```
 
-`sources.json` is what the harness writes from `constant_source`. The run writes
-`cases/goals.json` with one goal:
+adds one goal to `cases/goals.json`:
 
 ```json
-{ "id": "9c41d07e2a10", "family": "constant", "constant": "QUORUMS",
-  "type": "Set<Set<Acceptor>>", "assumptions": ["quorum_assumption"],
-  "sized_types": ["Acceptor"], "status": "open" }
+{ "id": "4afc83579cf0", "family": "constant", "constant": "QUORUMS",
+  "type": "Set<Set<Acceptor>>", "defined": "literal",
+  "read_by": { "guards": ["propose"], "assumptions": ["quorum_assumption"] },
+  "sized_types": ["Acceptor"], "sizes": { "Acceptor": [1, 3] }, "status": "open" }
 ```
 
-`MAX_BALLOT` gets no goal, because the driver passes the model's value. That leaves out
-model bounds such as `max_ballot_assumption` and `value_nonempty`, which no implementation
-computes. A constant with no declared source is a goal too, with status `undeclared`, so an
-old driver still shows the gap.
+`sizes` lists the sizes of `Acceptor` that the file's models bind (`one_acceptor`,
+`three_acceptors` and the `seek_*` models). `MAX_BALLOT` gets no goal, because the driver read
+it.
 
-To close the goal, the harness asks the implementation for its value at several sizes and
-asks spock about each one:
+To close the goal, the agent finds the code that computes quorums, has the harness export its
+value at other sizes, and asks spock about each one:
 
 ```sh
-spock check paxos.spock --model three_acceptors --assumptions-only --with n4.json
+spock check paxos.spock --model three_acceptors --assumptions-only --with n4.json \
+  --cases cases/
 ```
+
+where `n4.json` is
 
 ```json
-// n4.json: atom sets and the implementation's constants, in model JSON
-{ "types": { "Acceptor": ["a1", "a2", "a3", "a4"] },
-  "constants": { "QUORUMS": [["a1","a2"],["a1","a3"],["a1","a4"],["a2","a3"],
-                             ["a2","a4"],["a3","a4"],["a1","a2","a3"], "..."] } }
+{ "goal": "4afc83579cf0",
+  "types": { "Acceptor": ["a1", "a2", "a3", "a4"] },
+  "constants": { "QUORUMS": [["a1","a2","a3"], ["a1","a2","a4"], ["a1","a3","a4"],
+                             ["a2","a3","a4"], ["a1","a2","a3","a4"]] } }
 ```
 
-On paxos-019 this exits 10 (RFD0001's assumption code) and prints
-`quorum_assumption is false: q1 = {a1, a2}, q2 = {a3, a4}`. On the clean code it exits 0 at
-every size. The harness, not spock, maps the implementation's acceptor ids to the atom names
-in the file.
+That is the clean code's value at n = 4, and the run exits 0. Built from paxos-019, the value
+also contains `["a1","a2"]` and `["a3","a4"]`, the run exits 10, and it prints
+`quorum_assumption is false: q1 = {a1, a2}, q2 = {a3, a4}`. Either way the run appends to
+the goal's case file. The harness, not spock, maps the implementation's ids to atom names.
 
 ## Reference-level explanation
 
-**Sources.** `spock types --lang rust` emits `ConstantName` (one variant per model constant)
-and `ConstantSource { Model, Computed }`, plus a required `constant_source` in `Driver`. The
-TypeScript driver gets the same as a required member. The harness serializes the answers as
-`{"QUORUMS": "computed", ...}` and passes them with `--sources FILE`. Without `--sources`,
-every constant is `undeclared`.
+**Constants in the driver.** `spock types --lang rust` emits a `Constants` struct with one
+accessor per model constant, typed as the constant, and the argument `constants: &Constants`
+on `Driver::init`. Each accessor sets a bit in a `Cell<u64>` (a `Vec` past 64 constants), and
+`Constants::reads(&self) -> Vec<(&'static str, bool)>` reports them. The generated harness
+glue builds `Constants` from the model, passes it to `init`, and serializes `reads()` across
+the whole run, a constant counting as read if any `init` read it. The TypeScript driver's
+`init` takes the same object, with getters. This is a breaking change: every existing driver
+(11 in the testbeds) gains one parameter. A driver that ignores the argument reads nothing,
+so every constant a guard or assumption reads becomes a goal. That is the intended default.
 
-**Goals.** `--cover constants` needs no state search. It writes one goal for each constant
-that is `computed` or `undeclared`, listing the assumptions that read it (directly, or
-through the functions they call, from the IR). The id is the FNV digest F0001 uses, over the
-model, the family `constant` and the constant's name. A computed constant that no assumption
-reads still gets a goal, with `assumptions: []`. The skill's task there is to propose an
-assumption, because nothing can check a constant that has none. The statuses are `open` and
-`undeclared`. `spock cases check` treats a constant goal as needing a `--with` run and never
-reports it passed by itself.
+A read is evidence, not proof: a driver can read `QUORUMS` and then ignore it. The goal
+catches a driver that never looks, which is the case in all three testbeds above.
 
-**`--with FILE --assumptions-only`.** The file gives the atoms of any number of types, and
-values for any constants, in model JSON (the encoding `spock trace` reads). The model's
-other types and constants keep their values. Every constant must type-check against the
-rebound types. A kept constant whose value names an atom the file removed is an input error
-naming it, never a false assumption, and never exit 10. Assumptions are evaluated in the
-model's order. The first false one stops the run (RFD0001), and the output names it with a
-witness: the bindings of its outermost quantifiers at the counterexample. `symmetry` is
-ignored under `--assumptions-only`, since no state is reduced, so an implementation's
+**Goals.** `--cover constants` evaluates the model's assumptions on its own constants first,
+as `check` does, and skips the state search. It writes one goal for each constant that
+`--reads` marks unread, or every constant when `--reads` is absent, and that some guard,
+`require`, invariant or assumption reads, directly or through the functions they call (from
+the IR). A constant nothing reads gets no goal. Fields:
+
+- `defined`: `literal` (each model binds a value) or `derived` (the `const` has an
+  expression, like Multi-Paxos's `MAJORITY`).
+- `read_by`: the actions whose guards read it, and the assumptions that read it.
+  `assumptions: []` is allowed. Then the agent's task is to propose an assumption or a
+  derived constant, because nothing can check a constant the spec says nothing about.
+- `sized_types`: the declared types that occur in the constant's type, or in the expression
+  that derives it.
+- `sizes`: per sized type, the distinct sizes the file's models bind.
+
+The id is F0001's FNV digest of `model\0constant\0NAME\00`. Goals are per model, like every
+other family. Models that inherit a constant's binding (`seek_*` from `three_acceptors`) get
+the same constant goal under their own id. The goal is merged into `goals.json` with the
+other families of the same run.
+
+**`--with FILE --assumptions-only`.** The file has `goal` (optional), `types` (atom names per
+type, as strings), and `constants` (values in the JSON encoding `spock trace` reads: sets and
+sequences as arrays, records as objects, ints as numbers). Comments are not allowed. Types
+and constants the file leaves out keep the model's bindings. Derived constants are
+re-evaluated over the rebound types unless the file gives them, which is how an
+implementation's `replicas / 2 + 1` is checked: give `MAJORITY` and spock reports
+`derived_differs` when it differs from the spec's own expression at that size. Equality is
+only checked for derived constants, never against a literal from a model, because a literal
+is one author's listing (minimal quorums, say) and the implementation may list a different,
+equally correct one.
+
+A value that doesn't type-check against the rebound types, or a kept constant that names an
+atom the file removed, is an input error: exit 150, naming the constant. Assumptions are
+evaluated in the model's order, and the first false one stops the run (exit 10). `init`,
+`next`, invariants, constraints and `symmetry` are not evaluated, so an implementation's
 asymmetric constants are evaluated rather than refused as RFD0007 refuses asymmetric model
-constants. `init`, `next`, invariants and constraints are not run.
+constants.
 
-**Sizes and the witness are the only additions.** `spock check` already evaluates
-assumptions with zero states on a model without `init` and `next` (RFD0001; trunk exits 10
-with `"outcome": {"kind": "assumption", "name": ...}`). What it lacks is a way to supply
-constants and atoms without editing the spec, and a witness in the report. Both are added to
-`check`, not as a new command.
+**The witness.** `check --json` gains `outcome.witness` on an assumption failure, also
+without `--with`:
 
-**What spock does not do.** It doesn't read the implementation, pick sizes, or prove the
-assumption for every size. That last part is a cardinality argument, which RFD0009 sends to
-`spock export --lean`. Checking the implementation's function at every size is a code
-verifier's job. For `majorities`, the domain is n <= 31 (`1 << n` on `u32`), and a Kani
-harness is tractable only for small n.
+- An assumption whose body is a chain of `all` quantifiers: the bindings of the first
+  falsifying iteration, outermost first, as `{"bindings": [["q1", ...], ["q2", ...]]}`.
+- A conjunction: `{"conjunct": i, ...}` with the first false conjunct's index and, if it is
+  such a chain, its bindings.
+- Anything else (`any`, a call, a comparison such as `MAX_BALLOT >= 1`): `{"reads": {...}}`,
+  the values of the constants the assumption reads.
+
+**Closing a goal.** Each `--with ... --cases DIR` run whose file names a goal appends
+`{"with": FILE, "sizes": {...}, "exit": 0|10, "assumption": NAME?}` to `DIR/<goal>.json`, a
+case file with `"family": "constant"`. `spock cases check DIR` re-runs each recorded `--with`
+file and fails (exit 21) if any exit changed. A constant goal's status in `goals.json`, as
+`cases check` reports it, is `failed` if any run exited 10, or had `derived_differs`,
+`passed` if at least two sizes were tried and one of them is a size no model binds, and
+`open` otherwise.
+
+**What spock does not do.** It doesn't read the implementation, pick sizes, or prove an
+assumption for every size. `spock prove` is meant to use assumptions as hypotheses
+(RFD0009), and a Lean export is planned there, but neither is built for this. Checking the
+implementation's function at every size is a code verifier's job. For `majorities`, the
+domain is n <= 31 (`1 << n` on `u32`), and a Kani harness is tractable only for small n.
 
 | claim | checked by |
 |---|---|
 | the model's constants satisfy the assumptions | `spock check` (today) |
-| the protocol is safe given the assumptions, any size | `spock prove` (RFD0009) |
-| the assumptions are consistent and hold for every size | Lean, via `spock export --lean` |
-| which constants the implementation computes | the driver's `constant_source` (this RFD) |
-| the implementation's constants satisfy the assumptions at the sizes tried | `check --with --assumptions-only` (this RFD) |
+| which constants the driver never reads | `Constants::reads` (this RFD) |
+| the implementation's constants satisfy the assumptions, or match the spec's derived value, at the sizes tried | `check --with --assumptions-only` (this RFD) |
+| the protocol is safe given the assumptions, any size | `spock prove` (RFD0009 design, not built here) |
 | the implementation's function is right at every size | a code verifier (Kani, small n) |
 
 ### Rejected
 
 - **A status that is always `unmapped`, one per assumption** (the first draft). It carries
-  no information. It lists model bounds that no implementation computes, and misses
-  computed constants that have no assumption.
-- **Comparing with a hand-written constants-only model at another size.** Writing
-  `QUORUMS` for five acceptors by hand repeats the arithmetic under test. Equality is also
-  unsound: `majorities(3)` returns four sets including `{a1,a2,a3}`, while `three_acceptors`
-  lists three, so the clean code would "differ". The intended system belongs in an
+  no information, lists model bounds no implementation computes, and misses Multi-Paxos,
+  where no assumption reads `MAJORITY`.
+- **A driver-declared `Model | Computed` source** (the second draft). It is unchecked, and the
+  generated driver had no way to receive the model's value, so `Model` couldn't be honest.
+  Observed reads replace it.
+- **Comparing with a hand-written constants-only model at another size.** Equality with a
+  literal is unsound: `majorities(3)` returns four sets including `{a1,a2,a3}`, while
+  `three_acceptors` lists three. The intended system belongs in a derived constant or an
   assumption.
-- **A new `spock assume check` command.** `spock check` already evaluates assumptions
-  without states. Only the overlay file and the witness are new.
+- **A new `spock assume check` command.** `spock check` already evaluates assumptions with
+  zero states on a model without `init` and `next` (exit 10, `"outcome": {"kind":
+  "assumption", "name": ...}`). Only the overlay file, the witness and the case record are
+  new.
 - **Larger models in every family.** That costs state space in every search and still fixes
-  one size. 019 survives every odd n. Running the families on every model the spec already
+  one size: 019 survives every odd n. Running the families on every model a spec already
   declares is worth doing anyway, since `one_acceptor` exposes 034, but it is a harness
   change outside this RFD.
-- **Requiring drivers to pass the model's constants.** That hides the code under test.
 
 ## Validation (pre-registered before any run)
 
-The question is whether the declaration and the goals make an agent check computed constants
-without being told to.
+The question is whether the goals make an agent check computed constants without being told
+to.
 
-- **Frozen set:** cargo-mutants' mutants of every function that a driver's `Computed`
-  constants are built from, in conformance-testbed (Paxos `majorities`, Multi-Paxos and Raft
-  quorum code), listed and frozen before any arm runs. paxos-019 and -020 are excluded,
-  because they prompted this RFD. Multi-Paxos and Raft have the same bug class, so the
-  measure is whether the agent finds it unprompted, not whether it is new.
-- **Arms**, 5 agent runs each, same prompt ("make this driver conform to the spec"):
-  - **A:** today's spock. The agent may use `spock check` and edit the spec.
-  - **B:** `constant_source` and `--cover constants` goals.
-  - **C:** B plus `--with --assumptions-only`.
-- **Metrics:** per run, whether the agent writes a test that evaluates a computed constant
-  at two or more sizes; how many frozen mutants that test kills; and false alarms on the
-  clean code, which must be 0. A false alarm at n = 1 or 2 is reported as an assumption the
-  spec must restate (for example, non-empty quorums), not counted as a pass.
-- **Keep rule:** B or C stays if, in at least 3 of 5 runs, it kills frozen mutants on at
-  least 2 of the 3 targets, and A does so in at most 1 of 5. Otherwise it's cut, and the
-  finding is recorded.
+1. **Feasibility count, before anything is built.** Freeze cargo-mutants' mutants of the
+   functions that compute unread constants: `majorities` in conformance-testbed's Paxos and in
+   raft-vote-testbed, and the majority threshold in Multi-Paxos. Run today's default walks and
+   families on every model each spec declares. The frozen set is the survivors (019 and 020
+   are in it, disclosed as the mutants that prompted this RFD). If it has fewer than 6
+   mutants, or fewer than 2 targets, stop: the RFD stays a draft and the count is recorded.
+2. **Arms**, 5 agent runs each, with the same model, a 45-minute budget, and one frozen prompt
+   file ("make this driver conform to the spec; the existing cases pass"):
+   - **A:** today's spock, plus the `Constants` argument and the witness (so the arms differ
+     only in the goals). The agent may edit the spec.
+   - **B:** A plus `--cover constants` goals.
+   - **C:** B plus `--with --assumptions-only` and case records.
+3. **Metrics** per run: whether the agent checks a computed constant at two or more sizes;
+   which frozen mutants its added checks kill; false alarms on the clean code (must be 0);
+   and whether it proposes a spec change, which the author then accepts or not.
+4. **Keep rule:** B or C stays if, in at least 3 of 5 runs, its checks kill frozen mutants on
+   at least 2 targets, and A does so in at most 1 of 5. Otherwise it is cut and the result is
+   recorded. Five runs per arm is a small sample, so a result between those bounds is
+   reported as inconclusive, not as a keep.
 
 ## Unresolved questions
 
-1. Constants the implementation reads from a configuration file or the environment are
-   `Computed` from spock's point of view. Should the harness report the parsed value, or
-   should the goal say "configuration input"? Recommended: the parsed value, with the same
-   check.
-2. Constants the implementation never materializes. A `len/2 + 1` threshold has no set to
-   export, and a constant whose size is exponential in n can't be listed past small sizes.
-   Recommended: the driver reports a derived set at small n only (n <= 6), and the skill
-   says when it can't.
+1. Constants the implementation reads from a configuration file are unread from spock's
+   point of view. Should the goal say "configuration input"? Recommended: no; the same check
+   applies to the parsed value.
+2. Constants the implementation never materializes, like a threshold inside a comparison.
+   Recommended: the spec derives the constant, the harness exports the threshold as a number,
+   and `derived_differs` compares them. Constants exponential in n are exported up to n = 6.
 3. Constants over two sized types. Recommended: vary each type alone, plus one diagonal run
    with all types the same size, never the full product.
