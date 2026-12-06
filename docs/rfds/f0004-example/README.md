@@ -1,9 +1,9 @@
-# RFD0019 worked example
+# F0004 worked example
 
 `bank.spock` is a store of two account balances, each operation one atomic step. Each
 directory is one run of a two-lane driver: `a.jsonl` and `b.jsonl` are the lanes, `last.jsonl`
 the barrier log. The lane lines carry what each operation's response showed (`bal[A]`), and
-clocks as RFD0019 writes them. The barrier line is an unnamed line here, since the
+clocks as F0004 writes them. The barrier line is an unnamed line here, since the
 stutter-only line is not on trunk (it is on the prototype branch, where
 `crates/spock/tests/rfd0019.rs` runs `absorb` with one and it fails, exit 14).
 

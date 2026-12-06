@@ -1,4 +1,4 @@
-// RFD0019's worked example: a store of account balances. Each operation is one atomic
+// F0004's worked example: a store of account balances. Each operation is one atomic
 // step, as a correct implementation with a lock per account must make it look.
 
 type Account;
