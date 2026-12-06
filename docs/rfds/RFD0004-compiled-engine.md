@@ -342,7 +342,8 @@ says how to read it, not its type.
   element. A word's bits never decide an order, because the table's ids depend on which
   worker interned a value first. This keeps reports independent of scheduling.
 - **The value table** is built like the seen set: per-worker arenas and one lock-free
-  index. Values live for the whole run.
+  index. Values a stored state holds live for the whole run; values made only while
+  finding successors are freed each level (see Scratch values below).
 - **No lazy values.** A domain such as `RangeSet`, `Subsets` or `Maps` is enumerated where
   it is iterated. Membership in one compiles to a test: `x in lo..=hi` is two comparisons,
   and `s in Subsets(t)` is `s <= t`.
@@ -796,6 +797,33 @@ before. `SPOCK_PACK=0` turns packing off.
 Measured against b8f68b3 on the fasttlc comparison's models (4 vCPU, medians of 3), packing
 cut peak RSS by a geometric mean of 27%, by 3.4x on Boulanger (1.55 GB to 456 MB) and 2x on
 Slush medium (1.87 GB to 1.0 GB), for 3 to 4% more time; every count and depth was the same.
+
+### Scratch values (2026-12-06)
+
+The value table interns every compound value a worker makes, and before this kept each one
+for the whole run, though most are made only while finding a state's successors: a set built
+to take its size, a map before one more update. cf1s folklore (4) kept 2.8M of them, about
+290 MB of chunks and 67 MB of index, while its states hold almost none.
+
+Each worker now has a scratch arena of its own beside its shared one, with a private index.
+During the search, a worker interns a value it doesn't find in the shared table into its
+scratch, and copies a value into the shared table (`StoreWriter::promote`, with children
+first) only when a state it stores holds it. Between levels, while workers are parked, the
+search begins a new scratch epoch; a worker that sees the epoch change forgets its scratch,
+and reuses its chunks. So scratch words never leave the worker that made them or the level
+they were made in, and no stored state, report or temporal graph holds one: the seen set
+gets promoted words, a debug assertion checks it, and the search ends scratch before checking
+temporal properties, so everything after it interns into the shared table as before.
+
+Equal values must still have equal words within a worker. A value may be in a worker's
+scratch and later in the shared table, put there by another worker; the worker keeps using
+its scratch word until the level ends. To make that cheap, a lookup tries the shared table
+first, and looks in the scratch only when it misses there or when the entry it found was put
+in this epoch: each writer publishes where its arena stood when it began the epoch, and a
+shared entry above that mark is new. Values larger than a chunk go to the shared table, and
+symmetry's renaming cache is cleared each epoch, because it may hold scratch words.
+
+RESULTS
 
 ### Other alternatives considered
 

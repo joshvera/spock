@@ -120,6 +120,8 @@ struct Found {
 struct Keys {
     renamer: Renamer,
     entry: Vec<Word>,
+    /// An entry in the shared table.
+    stored: Vec<Word>,
 }
 
 impl Keys {
@@ -617,7 +619,9 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             options,
         };
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Some((outcome, depth)) = search.initial() {
+            let initial = search.initial();
+            shared.store.end_epochs();
+            if let Some((outcome, depth)) = initial {
                 return Seed::Done(report(search.distinct, search.generated, depth, outcome));
             }
             let init_ids = search.frontiers.first().map(|f| f.as_ref()).unwrap_or(&[]);
@@ -801,6 +805,8 @@ fn run(lowered: &Lowered<'_>, options: &Options, backend: Backend) -> (Report, b
                 Some(stopped) => stopped,
                 None => search.levels(),
             };
+            // What follows evaluates stored states and keeps what it makes: no scratch.
+            shared.store.end_epochs();
             // No graph check gets a partial graph (e.g. a state-limit stop).
             if outcome == Outcome::Ok {
                 if !probability.is_empty() {
@@ -872,7 +878,11 @@ impl Search<'_, '_> {
     /// alone would find them. Returns the outcome if the check stops there.
     fn initial(&mut self) -> Option<(Outcome, u32)> {
         let shared = self.shared;
+        // Values the workers make finding the states live in their scratch (crate::store).
+        shared.store.begin_epoch();
         shared.run_task(Task::Init, self.crew.as_mut());
+        // A new epoch for what follows: the stored states are shared, the scratch is free.
+        shared.store.begin_epoch();
         if shared.needs_growth() {
             // SAFETY: the workers wait at the start barrier.
             unsafe { shared.grow_tables() };
@@ -1014,6 +1024,10 @@ impl Search<'_, '_> {
                 shared.run_task(Task::Level(level.clone()), self.crew.as_mut());
                 std::mem::take(&mut *shared.found.lock().expect("found"))
             };
+            // The level's states are stored in the shared table, and everything else made
+            // finding them is garbage: a new epoch frees it, before the coordinator checks
+            // anything. Every worker waits, holding no scratch word.
+            shared.store.begin_epoch();
             if shared.needs_growth() {
                 // SAFETY: all workers wait at the start barrier.
                 unsafe { shared.grow_tables() };
@@ -1629,8 +1643,13 @@ fn find_initial<'c, 's>(
             }
             return Ok(true);
         }
-        let words = as_u32(keys.entry(compiled, heap, state));
-        match writer.put(words, emit.pos) {
+        let mut stored = std::mem::take(&mut keys.stored);
+        let entry = keys.entry(compiled, heap, state);
+        heap.promote_all(entry, &mut stored);
+        let inserted = writer.put(as_u32(&stored), emit.pos);
+        let kept = stored[..state.len()].to_vec();
+        keys.stored = stored;
+        match inserted {
             Inserted::New(id) => {
                 found.new.push(id);
                 let checked = violated(checks, heap, compiled, state, None, Fields::ALL);
@@ -1645,7 +1664,7 @@ fn find_initial<'c, 's>(
             }
             Inserted::Seen(id) => {
                 if seen.lower_mark(id, emit.pos) && compiled.symmetry.is_some() {
-                    found.kept.push((id, emit.pos, state.to_vec()));
+                    found.kept.push((id, emit.pos, kept));
                 }
             }
         }
@@ -1740,7 +1759,10 @@ const BATCH: usize = 16;
 struct Batch {
     /// Words of an entry: the state, and under a symmetry then its key.
     width: usize,
+    /// The entries as the worker made them, which it checks: in its scratch world.
     entries: Vec<Word>,
+    /// The same entries in the shared table ([`Heap::promote`]), which the seen set stores.
+    stored: Vec<Word>,
     /// When the seen set packs its states, each one's packed entry, of `key_words` words.
     keys: Vec<u64>,
     key_words: usize,
@@ -1751,13 +1773,20 @@ impl Batch {
     fn new(width: usize, key_words: usize) -> Self {
         let entries = Vec::with_capacity(BATCH * width);
         let keys = Vec::with_capacity(BATCH * key_words);
-        Batch { width, entries, keys, key_words, found: Vec::with_capacity(BATCH) }
+        let stored = Vec::with_capacity(BATCH * width);
+        Batch { width, entries, stored, keys, key_words, found: Vec::with_capacity(BATCH) }
     }
 
     /// Adds the successor `entry`, the `at`th, and returns its hash in `seen`.
-    fn push(&mut self, seen: &SeenSet, at: u32, entry: &[Word]) -> u64 {
+    fn push(&mut self, seen: &SeenSet, heap: &mut Heap, at: u32, entry: &[Word]) -> u64 {
         debug_assert_eq!(entry.len(), self.width);
-        let state = as_u32(entry);
+        let from = self.stored.len();
+        if heap.has_scratch() {
+            self.stored.extend(entry.iter().map(|w| heap.promote(*w)));
+        } else {
+            self.stored.extend_from_slice(entry);
+        }
+        let state = as_u32(&self.stored[from..]);
         let key = seen.key(state, &mut self.keys);
         let hash = seen.hash(key, state);
         self.entries.extend_from_slice(entry);
@@ -1765,10 +1794,15 @@ impl Batch {
         hash
     }
 
+    /// The `i`th successor's entry in the shared table.
+    fn stored(&self, i: usize) -> &[Word] {
+        &self.stored[i * self.width..(i + 1) * self.width]
+    }
+
     /// The `i`th successor's seen-set entry.
     fn key(&self, i: usize) -> &[u32] {
         if self.key_words == 0 {
-            return as_u32(&self.entries[i * self.width..(i + 1) * self.width]);
+            return as_u32(self.stored(i));
         }
         let key = &self.keys[i * self.key_words..(i + 1) * self.key_words];
         // SAFETY: a u64 is two u32s.
@@ -1781,6 +1815,7 @@ impl Batch {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.stored.clear();
         self.keys.clear();
         self.found.clear();
     }
@@ -1823,7 +1858,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         let mut stop = None;
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
             let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];
-            let event = match self.look(heap, at, entry, batch.key(i), hash) {
+            let event = match self.look(heap, at, entry, batch.stored(i), batch.key(i), hash) {
                 Ok(Flow::Go) => continue,
                 Ok(Flow::Stop) => None,
                 Ok(Flow::Problem(problem)) => Some((at, problem)),
@@ -1838,19 +1873,22 @@ impl<'s> Look<'_, '_, '_, 's> {
     }
 
     /// Checks the successor of seen-set entry `entry`, the `at`th of the state, and adds it
-    /// to the seen set if the constraints let it in. `key` is what the seen set stores of it,
-    /// and `hash` its hash there.
+    /// to the seen set if the constraints let it in. `stored` is the entry in the shared
+    /// table, `key` what the seen set stores of it, and `hash` its hash there.
+    #[allow(clippy::too_many_arguments)]
     fn look(
         &mut self,
         heap: &mut Heap<'s>,
         at: u32,
         entry: &[Word],
+        stored: &[Word],
         key: &[u32],
         hash: u64,
     ) -> Result<Flow, Error> {
         let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
         let (compiled, seen) = (shared.compiled, shared.seen);
         let succ = &entry[..compiled.vars];
+        debug_assert!(stored.iter().all(|w| !heap.store.is_scratch(*w)), "a scratch value stored");
         let checks = &mut *self.checks;
         // Worked out only for the checks that need it: most successors are seen.
         let changed = std::cell::OnceCell::new();
@@ -1860,7 +1898,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         // Under a symmetry the state stored is a renaming of this one, which may not hold
         // them.
         let known = (compiled.symmetry.is_none() && !compiled.constraints.is_empty())
-            .then(|| seen.find_key(key, as_u32(entry), hash))
+            .then(|| seen.find_key(key, as_u32(stored), hash))
             .flatten();
         let in_model = (known.is_some()
             || failing(checks, heap, &compiled.constraints, succ, None, changed())?.is_none())
@@ -1879,7 +1917,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             let found = &mut *self.found;
             let inserted = match known {
                 Some(id) => Inserted::Seen(id),
-                None => self.writer.insert_key(key, as_u32(entry), hash, pos),
+                None => self.writer.insert_key(key, as_u32(stored), hash, pos),
             };
             match inserted {
                 Inserted::New(id) => {
@@ -1905,7 +1943,8 @@ impl<'s> Look<'_, '_, '_, 's> {
                         && seen.lower_mark(id, pos)
                         && compiled.symmetry.is_some()
                     {
-                        found.kept.push((id, pos, succ.to_vec()));
+                        // The coordinator checks it after the epoch: in the shared table.
+                        found.kept.push((id, pos, stored[..compiled.vars].to_vec()));
                     }
                     // A stutter isn't a step of the graph.
                     if shared.record && level.frontier[p] != id {
@@ -1921,7 +1960,8 @@ impl<'s> Look<'_, '_, '_, 's> {
             && let Some(name) =
                 failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
         {
-            return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
+            let succ = succ.iter().map(|w| heap.promote(*w)).collect();
+            return Ok(Flow::Problem(Problem::StepProperty(name, succ)));
         }
         Ok(Flow::Go)
     }
@@ -2011,7 +2051,7 @@ fn expand_level<'s>(
                 // Its slot starts loading now, and the batch looks it up after more
                 // successors are found.
                 let entry = look.keys.entry(compiled, heap, succ);
-                let hash = batch.push(seen, at, entry);
+                let hash = batch.push(seen, heap, at, entry);
                 seen.prefetch(hash);
                 if batch.is_full() {
                     stop = look.flush(heap, batch);
