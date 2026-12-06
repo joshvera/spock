@@ -31,7 +31,7 @@ The bound clears 2x everywhere but the inbox, so the rule turns on time: every c
 under 1 s but the two stress runs. Their cost is how many states an args-only line leaves open
 (a cut 465,565 states wide), not interleaving. A reduction that took the stress case's 4.55x
 would still leave it at about 11 s, while depth first answers in 0.06 to 0.13 s. So the measured
-case for POR in RFD0017 is weak: drop it, and make the states per cut narrower (clocks, message
+case for POR in F0002 is weak: drop it, and make the states per cut narrower (clocks, message
 ids, lines that see more of the state) before reaching for it.
 
 The depth-first column predates the reference semantics (RFD0008, Dec 6): a model with

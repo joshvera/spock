@@ -1,4 +1,4 @@
-# RFD0017 - Action footprints: read and write sets for coverage, strict refusals and lints
+# F0002 - Action footprints: read and write sets for coverage, strict refusals and lints
 
 - Feature Name: `action_footprints`
 - Status: Draft, not built (open questions settled 2026-12-06; reviewed against the code at
@@ -6,7 +6,7 @@
 - Author: Josh Vera
 - Start Date: 2026-12-06
 - Builds on: [RFD0004](RFD0004-compiled-engine.md) (`Fields`),
-  [RFD0008](RFD0008-trace-validation.md), [RFD0016](RFD0016-test-generation.md) (fork: [extensions](RFD0016-fork-extensions.md))
+  [RFD0008](RFD0008-trace-validation.md), [RFD0016](RFD0016-test-generation.md) (fork: [extensions](F0001-fork-extensions.md))
 
 ## Summary
 
@@ -337,7 +337,7 @@ trace cleanup, which keeps one count over the closure. The text below is kept as
 ## References
 
 - [R] Research notes "Spock action read and write footprints", incl. `por_alternatives.md`.
-- [OQ] Report "RFD0017 open questions literature", 2026-12-06.
+- [OQ] Report "F0002 open questions literature", 2026-12-06.
 - [CL] E. Clarke. CMU 15-820A, lecture 7, partial order reduction.
 - [KA] G. Kant et al. LTSmin. TACAS 2015.
 - [PA] E. Pater. Partial Order Reduction for PINS. MSc thesis, Twente, 2011.
