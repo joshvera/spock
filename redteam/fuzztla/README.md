@@ -40,10 +40,11 @@ operator, LET and LAMBDA where it is applied and keeps TLC's semantics where Spo
   which TLC reads as a too-big literal).
 - **Laziness:** operator arguments are evaluated where used (call by name), and
   `[x \in S |-> e][a]` evaluates `e` at `a` only, as TLC's lazy functions do.
-- **A constant-level invariant** is checked on the initial states like any other. TLC's
-  command line refuses one that is FALSE (error 2230), but FuzzTLA's TLC worker doesn't, and
-  that is what Spock is compared with (`CONSTANT_INVARIANTS` in `tla2spock.py` turns the
-  refusal back on, as a Spock assumption).
+- **A constant-level invariant** (level as SANY computes it: syntactically, LET definitions
+  and unused arguments included) is evaluated once before any state, as TLC does: FALSE fails
+  the check ("The invariant of Inv is equal to FALSE", exit 75) even with no initial state,
+  and an error there is ignored. It becomes a Spock assumption; `spock_tlc.py` maps a false
+  one to 75 and, on an error in one, checks again without the assumptions.
 - `DOMAIN` of a record or tuple evaluates its operand, and `UNCHANGED e` is `e' = e` for any
   state expression `e`.
 - **CHOOSE** takes Spock's least element; TLC takes the first in its own order. They agree on
@@ -62,6 +63,7 @@ What the translator can't handle exits 1 (a crash in FuzzTLA's terms) with
 | Spock | spock_tlc.py | FuzzTLA reads |
 |---|---|---|
 | 0 | 0, with `N states generated, M distinct states found, 0 states left on queue.` | pass, and the state count |
+| 10 from a constant-level invariant | 75 | evaluation failure, as TLC |
 | 10, 11, 12, 13 | same | counterexample |
 | 150, cause `undefined` | 75 | evaluation failure |
 | a literal outside 32 bits | 75 | evaluation failure |

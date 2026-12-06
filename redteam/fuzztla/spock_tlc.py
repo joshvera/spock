@@ -59,6 +59,25 @@ def limit_memory():
             pass  # macOS ignores or refuses RLIMIT_AS
 
 
+def check(out, text):
+    """spock check of `text`, written to `out`: its JSON report and exit status."""
+    with open(out, "w") as f:
+        f.write(text)
+    keep = os.environ.get("SPOCK_FUZZ_KEEP")
+    if keep:
+        os.makedirs(keep, exist_ok=True)
+        h = hashlib.sha256(text.encode()).hexdigest()[:16]
+        shutil.copy(out, os.path.join(keep, h + ".spock"))
+    proc = subprocess.run([spock_binary(), "check", out, "--json", "--workers", "1"],
+                          capture_output=True, text=True, preexec_fn=limit_memory)
+    try:
+        return json.loads(proc.stdout), proc.returncode
+    except json.JSONDecodeError:
+        print(f"spock exited with status {proc.returncode} without a report")
+        print(proc.stderr[-4000:])
+        sys.exit(1)
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit("usage: spock_tlc.py FuzzInput.json FuzzInput.cfg")
@@ -83,32 +102,26 @@ def main():
         sys.exit(75)
 
     out = os.path.join(os.path.dirname(os.path.abspath(ir_path)), "FuzzInput.spock")
-    with open(out, "w") as f:
-        f.write(text)
-    keep = os.environ.get("SPOCK_FUZZ_KEEP")
-    if keep:
-        os.makedirs(keep, exist_ok=True)
-        h = hashlib.sha256(text.encode()).hexdigest()[:16]
-        shutil.copy(out, os.path.join(keep, h + ".spock"))
-        shutil.copy(ir_path, os.path.join(keep, h + ".json"))
-
-    proc = subprocess.run([spock_binary(), "check", out, "--json", "--workers", "1"],
-                          capture_output=True, text=True, preexec_fn=limit_memory)
-    try:
-        report = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        print(f"spock exited with status {proc.returncode} without a report")
-        print(proc.stderr[-4000:])
-        sys.exit(1)
+    report, code = check(out, text)
+    outcome = report.get("outcome", {})
+    if code == 150 and outcome.get("cause") == "undefined" and \
+            any(f"evaluating {n}:" in outcome.get("message", "") for n in info["constant_invariants"]):
+        # TLC ignores an error in its first evaluation of a constant-level invariant.
+        text = tla2spock.translate(ir, cfg, assume_constants=False)
+        report, code = check(out, text)
     outcome = report.get("outcome", {})
     kind = outcome.get("kind")
     message = outcome.get("message", "")
-    code = proc.returncode
     if code == 0 and kind == "ok":
-        print(f"Model checking completed. No error has been found.")
+        print("Model checking completed. No error has been found.")
         print(f"{report.get('generated', 0)} states generated, {report.get('distinct', 0)} distinct states "
               f"found, 0 states left on queue.")
         sys.exit(0)
+    if code == 10 and info["constant_invariants"]:
+        # TLC fails on a constant-level invariant that is FALSE ("The invariant of Inv is
+        # equal to FALSE") before any state.
+        print("Spock: a constant-level invariant is FALSE (TLC: the invariant is equal to FALSE)")
+        sys.exit(75)
     if code in (10, 11, 12, 13):
         print(f"Spock: {kind} {outcome.get('name', '')} violated ({report.get('distinct', 0)} distinct states)")
         sys.exit(code)
@@ -116,7 +129,6 @@ def main():
         print(f"Spock evaluation error: {message}")
         sys.exit(75)
     print(f"Spock exited with status {code}: {kind} {outcome.get('cause', '')}: {message}")
-    print(proc.stderr[-4000:])
     sys.exit(1)
 
 

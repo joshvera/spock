@@ -28,9 +28,12 @@ sys.setrecursionlimit(100000)
 INT_MIN, INT_MAX = -(2**31), 2**31 - 1  # TLC's range
 
 
-# TLC's command line refuses a constant-level FALSE invariant (error 2230), but FuzzTLA's TLC
-# worker checks it on the initial states like any other: off.
-CONSTANT_INVARIANTS = False
+# TLC evaluates a constant-level invariant once, before any state: FALSE fails the check
+# ("The invariant of Inv is equal to FALSE"), even with no initial state, and an evaluation
+# error there is ignored (the invariant is then checked on states as usual). The translation
+# makes each one an assumption; spock_tlc.py maps a false one to 75, and on an error in one,
+# checks again without them (assume_constants=False). Level is syntactic, as SANY's: LET definitions and unused arguments count.
+CONSTANT_INVARIANTS = True
 
 
 class Unsupported(Exception):
@@ -150,6 +153,7 @@ class Translator:
         self.type_ids = {}
         self.fresh = 0
         self.big_literal = False
+        self.assume_constants = True
 
     # names
     def new_name(self, base):
@@ -766,8 +770,6 @@ class Translator:
             body = self.expr(self.decls[n]["body"], {}, Branch(self, init=False))
             invs.append((f"inv_{i}", body))
             if CONSTANT_INVARIANTS and not self.mentions_variable(self.decls[n]["body"]):
-                # TLC refuses a constant-level invariant that is FALSE before any state
-                # (error 2230, exit 151); a Spock assumption is checked at the same point.
                 consts.append((f"const_inv_{i}", body))
 
         out = []
@@ -786,13 +788,14 @@ class Translator:
         for n, body in invs:
             out.append(f"    fn {n}(self) -> Bool {{ {body} }}")
         out.append("}")
-        for n, body in consts:
-            out.append(f"fn {n}() -> Bool {{ {body} }}")
+        if self.assume_constants:
+            for n, body in consts:
+                out.append(f"fn {n}() -> Bool {{ {body} }}")
         out.append("model fuzz {")
         out.append("    init = State::init;")
         out.append("    next = State::next;")
         out.append("    invariants = [" + ", ".join(f"State::{n}" for n, _ in invs) + "];")
-        if consts:
+        if consts and self.assume_constants:
             out.append("    assumptions = [" + ", ".join(n for n, _ in consts) + "];")
         out.append("    deadlock = false;")
         out.append("}")
@@ -801,7 +804,7 @@ class Translator:
         def resolve(m):
             tname, s = m.group(1), json.loads(m.group(2))
             return names[tname][s]
-        self.constant_invariants = len(consts)
+        self.constant_invariants = [n for n, _ in consts]
         return re.sub(r"\x00ATOM:([^:]+):(\".*?(?<!\\)\")\x00", resolve, text)
 
     def spec_parts(self, spec):
@@ -834,7 +837,6 @@ class Translator:
     def helper_def(self, kind, t):
         name = self.helpers[(kind, t)]
         ty = self.sp(t)
-        I = "Int"
         if kind == "fail":
             es = self.helper("empty_set", ("Set", t))
             return f"fn {name}() -> {ty} {{ choose x in {es}() {{ true }} }}"
@@ -973,13 +975,14 @@ def has_big_literal(node):
     return False
 
 
-def translate(ir, cfg_text, info=None):
+def translate(ir, cfg_text, info=None, assume_constants=True):
     """The Spock text of a module. `info`, a dict if given, receives what TLC would refuse
     before checking: `big_literal` and `constant_invariants`."""
     mods = ir["modules"]
     if len(mods) != 1:
         raise Unsupported("more than one module")
     tr = Translator(mods[0])
+    tr.assume_constants = CONSTANT_INVARIANTS and assume_constants
     text = tr.translate(read_cfg(cfg_text))
     # Expanding operators skips arguments they never use; TLC refuses the literal anyway.
     tr.big_literal = tr.big_literal or has_big_literal(mods[0])
