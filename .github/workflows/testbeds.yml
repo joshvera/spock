@@ -97,7 +97,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: clippy -D warnings on whatever `stable` is that day fails on lints newer
+      # than the code (1.100 added chunks_exact_to_as_chunks). 1.97 is what the cloud
+      # containers and the Mac use; bump it with the fixes for the new lints.
+      - uses: dtolnay/rust-toolchain@1.97
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2

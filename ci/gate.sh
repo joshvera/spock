@@ -5,6 +5,7 @@
 #     ci/gate.sh [--testbed DIR] [--no-testbed]
 #
 # 1. clippy -D warnings, without spock_smt and spock_gpu (the fork doesn't change them).
+#    Clean on Rust 1.97 (CI pins it); a newer clippy may add lints.
 # 2. Workspace tests without spock_smt, spock_gpu and the two `spock test` tests that need
 #    z3: nothing here needs a solver, a GPU or a baseline (ci/known-failures.txt lists what
 #    those fail on a machine without them; ci/nightly.sh runs them).
