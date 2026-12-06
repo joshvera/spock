@@ -458,56 +458,6 @@ pub fn writes_report(
     to_string(&json)
 }
 
-/// A `let` of `spock check --cover values`, located for the report.
-pub struct ValueEntry<'a> {
-    pub goal: &'a spock_engine::values::ValueGoal,
-    /// The `let`'s value, as written.
-    pub text: Option<String>,
-    pub location: Option<Location>,
-}
-
-/// Each value goal of `--cover values`: the action, the `let`, its value, and the behavior
-/// to a state where the action is enabled with the `let` at that value, ending in the input
-/// it then takes (RFD0016).
-pub fn values_entries(program: &Program, values: &[ValueEntry<'_>]) -> serde_json::Value {
-    let entries: Vec<serde_json::Value> = values
-        .iter()
-        .map(|entry| {
-            let goal = entry.goal;
-            let name = &program.actions[goal.action.index()].name;
-            let mut value = serde_json::json!({
-                "action": name,
-                "let": goal.name,
-                "index": goal.index,
-                "expression": entry.text,
-                "value": goal.value.show(program),
-                "at": entry.location,
-            });
-            if let Some((trace, input)) = &goal.witness {
-                let steps: Vec<Step<'_>> =
-                    trace.iter().map(|state| Step { program, state }).collect();
-                let args: Vec<JsonValue> = each(program, &input.args).collect();
-                value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
-                value["input"] = serde_json::json!({
-                    "action": name,
-                    "args": serde_json::to_value(&args).expect("arguments are JSON"),
-                });
-            }
-            set_status(
-                &mut value,
-                spock_engine::Status::of(
-                    goal.witness.is_some(),
-                    goal.complete,
-                    goal.constrained,
-                    goal.depth,
-                ),
-            );
-            value
-        })
-        .collect();
-    serde_json::Value::Array(entries)
-}
-
 /// [`coverage_report`], with each require with `||`: its conditions, its rows of condition
 /// values with a behavior to each and the input then taken or refused, and each condition's
 /// pair of rows (RFD0016).
