@@ -22,16 +22,25 @@
 //! the key, and the entry keeps one state with that key, which the search may replace between
 //! levels ([`SeenSet::replace`]). Without a key, the key is the whole entry.
 //!
+//! Under a [`Codec`], an entry is the state packed into bits ([`crate::pack`]), which the
+//! table compares in place of the state; the hash is still the state's. A state the codec
+//! can't pack is the escape entry, with its words kept aside, and compared with them.
+//!
 //! The table doesn't grow while workers insert. Between levels, or while every worker
 //! waits, the search doubles it ([`SeenSet::grow`]); the arenas don't move.
 
 use std::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    collections::HashMap,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use crate::{
     hash,
+    pack::Codec,
     store::{REHASH_RUN, in_parallel, put_rehashed, zeroed_slots},
 };
 
@@ -68,11 +77,35 @@ pub enum Inserted {
     Seen(StateId),
 }
 
+/// A state read from the set: its entry, or under a codec the state unpacked, in `u64`s so
+/// that it is 8-aligned as an entry is.
+#[derive(Debug)]
+pub enum Got<'a> {
+    Borrowed(&'a [u32]),
+    Owned(Vec<u64>),
+}
+
+impl std::ops::Deref for Got<'_> {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        match self {
+            Got::Borrowed(words) => words,
+            // SAFETY: a u64 is two u32s.
+            Got::Owned(words) => unsafe {
+                std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), 2 * words.len())
+            },
+        }
+    }
+}
+
 /// The one writer of a worker's arena.
 pub struct Writer<'s> {
     set: &'s SeenSet,
     worker: usize,
     len: usize,
+    /// The packed entry being inserted, under a codec.
+    packed: Vec<u64>,
 }
 
 impl Writer<'_> {
@@ -94,10 +127,38 @@ impl Writer<'_> {
     /// # Panics
     ///
     /// If the table is full.
+    ///
+    /// If the set packs its states, `hash` is ignored: [`Writer::put`] works the entry and its
+    /// hash out.
     #[inline]
     pub fn insert(&mut self, state: &[u32], hash: u64, mark: u64) -> Inserted {
+        if self.set.codec.is_some() {
+            return self.put(state, mark);
+        }
+        self.insert_key(state, state, hash, mark)
+    }
+
+    /// Inserts `state`, working out its entry and the entry's hash: [`Writer::insert`] with the
+    /// hash [`SeenSet::hash`] gives.
+    pub fn put(&mut self, state: &[u32], mark: u64) -> Inserted {
         let set = self.set;
         debug_assert_eq!(state.len(), set.width);
+        let mut packed = std::mem::take(&mut self.packed);
+        packed.clear();
+        let key = set.key(state, &mut packed);
+        let hash = set.hash(key, state);
+        let inserted = self.insert_key(key, state, hash, mark);
+        self.packed = packed;
+        inserted
+    }
+
+    /// Inserts `state`, whose entry is `key` ([`SeenSet::key`]) and whose hash is `hash`
+    /// ([`SeenSet::hash`]).
+    #[inline]
+    pub fn insert_key(&mut self, key: &[u32], state: &[u32], hash: u64, mark: u64) -> Inserted {
+        let set = self.set;
+        debug_assert_eq!(state.len(), set.width);
+        debug_assert_eq!(key.len(), set.entry_width);
         let (slots, mask) = set.table();
         let tag = (hash >> TAG_SHIFT) | 1;
         let mut i = hash as usize & mask;
@@ -107,7 +168,7 @@ impl Writer<'_> {
             let mut slot = slots[i].load(Ordering::Acquire);
             if slot == 0 {
                 if !copied {
-                    self.append(state, mark);
+                    self.append(key, state, mark);
                     copied = true;
                 }
                 let id = StateId::new(self.worker, self.len);
@@ -127,7 +188,7 @@ impl Writer<'_> {
             }
             if slot >> TAG_SHIFT == tag {
                 let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
-                if set.published(id)[set.key_at..] == state[set.key_at..] {
+                if set.matches(id, key, state) {
                     return Inserted::Seen(id);
                 }
             }
@@ -137,8 +198,8 @@ impl Writer<'_> {
         }
     }
 
-    /// Writes `state` and its mark where the next state goes, unpublished.
-    fn append(&self, state: &[u32], mark: u64) {
+    /// Writes the entry `key` of `state` and its mark where the next state goes, unpublished.
+    fn append(&self, key: &[u32], state: &[u32], mark: u64) {
         let set = self.set;
         let (chunk, offset) = (self.len / CHUNK, self.len % CHUNK);
         let cell = &set.arenas[self.worker].chunks[chunk];
@@ -153,8 +214,13 @@ impl Writer<'_> {
         // yet, so no one reads it.
         unsafe {
             let entry = base.add(offset * set.stride);
-            std::ptr::copy_nonoverlapping(state.as_ptr(), entry, set.width);
+            std::ptr::copy_nonoverlapping(key.as_ptr(), entry, set.entry_width);
             entry.add(set.mark_at).cast::<u64>().write(mark);
+        }
+        if set.codec.is_some() && Codec::escaped(as_u64(key)) {
+            // Kept aside before the slot publishes the entry, under the lock readers take.
+            let id = StateId::new(self.worker, self.len);
+            set.spill.lock().unwrap_or_else(PoisonError::into_inner).insert(id.0, state.into());
         }
     }
 }
@@ -168,6 +234,11 @@ struct Arena {
 
 pub struct SeenSet {
     width: usize,
+    /// Words of an entry as stored: `width`, or under a codec its packed width.
+    entry_width: usize,
+    codec: Option<Codec>,
+    /// The states of escape entries, by id.
+    spill: Mutex<HashMap<u64, Box<[u32]>>>,
     /// Where an entry's key starts: 0 when the key is the whole entry.
     key_at: usize,
     /// Words from one entry to the next: the state, padded to an even length, and its mark.
@@ -206,6 +277,9 @@ impl SeenSet {
         let mark_at = width.next_multiple_of(2);
         SeenSet {
             width,
+            entry_width: width,
+            codec: None,
+            spill: Mutex::new(HashMap::new()),
             key_at,
             stride: mark_at + 2,
             mark_at,
@@ -213,6 +287,67 @@ impl SeenSet {
             mask: UnsafeCell::new((1 << capacity_log2) - 1),
             arenas,
         }
+    }
+
+    /// A set of states of `width` words, which store as `codec` packs them.
+    pub(crate) fn packed(width: usize, codec: Codec, capacity_log2: u32, workers: usize) -> Self {
+        assert_eq!(width, 2 * codec.slots(), "a state of the codec's slots");
+        let mut set = SeenSet::new(width, capacity_log2, workers);
+        set.entry_width = 2 * codec.words();
+        set.mark_at = set.entry_width;
+        set.stride = set.mark_at + 2;
+        set.codec = Some(codec);
+        set
+    }
+
+    /// The entry of `state`: the state, or under a codec the state packed onto the end of
+    /// `buf`.
+    #[inline]
+    pub fn key<'a>(&self, state: &'a [u32], buf: &'a mut Vec<u64>) -> &'a [u32] {
+        let Some(codec) = &self.codec else { return state };
+        let at = buf.len();
+        buf.resize(at + codec.words(), 0);
+        codec.pack(as_u64(state), &mut buf[at..]);
+        as_u32(&buf[at..])
+    }
+
+    /// Whether the set packs its states, so that an entry isn't the state.
+    #[inline]
+    pub fn packs(&self) -> bool {
+        self.codec.is_some()
+    }
+
+    /// `u64`s in a packed entry, or 0 if the set doesn't pack its states.
+    pub fn key_words(&self) -> usize {
+        self.codec.as_ref().map_or(0, Codec::words)
+    }
+
+    /// The hash the table places the entry `key` of `state` by: its key's, or for an escape
+    /// entry, which all look alike, its state's.
+    #[inline]
+    pub fn hash(&self, key: &[u32], state: &[u32]) -> u64 {
+        if self.codec.is_some() && Codec::escaped(as_u64(key)) {
+            return hash::words(state);
+        }
+        hash::words(&key[self.key_at..])
+    }
+
+    /// Whether the entry `id` is `key`, the entry of `state`.
+    #[inline]
+    fn matches(&self, id: StateId, key: &[u32], state: &[u32]) -> bool {
+        if self.published(id)[self.key_at..] != key[self.key_at..] {
+            return false;
+        }
+        if self.codec.is_none() || !Codec::escaped(as_u64(key)) {
+            return true;
+        }
+        let spill = self.spill.lock().unwrap_or_else(PoisonError::into_inner);
+        spill.get(&id.0).is_some_and(|kept| **kept == *state)
+    }
+
+    /// Bytes an entry takes in the arenas.
+    pub fn entry_bytes(&self) -> usize {
+        4 * self.stride
     }
 
     /// The writer of `worker`'s arena.
@@ -223,7 +358,7 @@ impl SeenSet {
     pub fn writer(&self, worker: usize) -> Writer<'_> {
         let claimed = self.arenas[worker].claimed.swap(true, Ordering::AcqRel);
         assert!(!claimed, "worker {worker}'s arena has a writer already");
-        Writer { set: self, worker, len: 0 }
+        Writer { set: self, worker, len: 0, packed: Vec::new() }
     }
 
     pub fn width(&self) -> usize {
@@ -256,7 +391,18 @@ impl SeenSet {
 
     /// The entry with the key of `entry`, an entry of the set's width whose key's hash is
     /// `hash`, if the set has one. An entry being stored meanwhile may or may not be found.
+    ///
+    /// # Panics
+    ///
+    /// If the set packs its states: [`SeenSet::find_key`] finds those.
     pub fn find(&self, entry: &[u32], hash: u64) -> Option<StateId> {
+        assert!(self.codec.is_none(), "the set packs its states");
+        self.find_key(entry, entry, hash)
+    }
+
+    /// The entry `key` ([`SeenSet::key`]) of `entry`, whose hash is `hash`
+    /// ([`SeenSet::hash`]), if the set has it.
+    pub fn find_key(&self, key: &[u32], entry: &[u32], hash: u64) -> Option<StateId> {
         debug_assert_eq!(entry.len(), self.width);
         let (slots, mask) = self.table();
         let tag = (hash >> TAG_SHIFT) | 1;
@@ -268,7 +414,7 @@ impl SeenSet {
             }
             if slot >> TAG_SHIFT == tag {
                 let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
-                if self.published(id)[self.key_at..] == entry[self.key_at..] {
+                if self.matches(id, key, entry) {
                     return Some(id);
                 }
             }
@@ -297,8 +443,53 @@ impl SeenSet {
     /// `id` must have been returned by this set's `insert`: an id from another set may name
     /// words no one wrote.
     #[inline]
+    pub unsafe fn state(&self, id: StateId) -> Got<'_> {
+        let Some(codec) = &self.codec else { return Got::Borrowed(self.published(id)) };
+        let mut state = vec![0u64; self.width / 2];
+        // SAFETY: a u64 is two u32s.
+        let words =
+            unsafe { std::slice::from_raw_parts_mut(state.as_mut_ptr().cast::<u32>(), self.width) };
+        self.unpack(codec, id, words);
+        Got::Owned(state)
+    }
+
+    /// The state stored under `id`, in a set that doesn't pack its states.
+    ///
+    /// # Safety
+    ///
+    /// `id` must have been returned by this set's `insert`: an id from another set may name
+    /// words no one wrote.
+    ///
+    /// # Panics
+    ///
+    /// If the set packs its states: [`SeenSet::state`] reads those.
+    #[inline]
     pub unsafe fn get(&self, id: StateId) -> &[u32] {
+        assert!(self.codec.is_none(), "the set packs its states");
         self.published(id)
+    }
+
+    /// Writes the state stored under `id` into `state`, of the set's width.
+    ///
+    /// # Safety
+    ///
+    /// As [`SeenSet::state`].
+    #[inline]
+    pub unsafe fn get_into(&self, id: StateId, state: &mut [u32]) {
+        match &self.codec {
+            None => state.copy_from_slice(self.published(id)),
+            Some(codec) => self.unpack(codec, id, state),
+        }
+    }
+
+    fn unpack(&self, codec: &Codec, id: StateId, state: &mut [u32]) {
+        let packed = as_u64(self.published(id));
+        if Codec::escaped(packed) {
+            let spill = self.spill.lock().unwrap_or_else(PoisonError::into_inner);
+            state.copy_from_slice(&spill[&id.0]);
+        } else {
+            codec.unpack(packed, state);
+        }
     }
 
     #[inline]
@@ -313,7 +504,7 @@ impl SeenSet {
     #[inline]
     fn published(&self, id: StateId) -> &[u32] {
         // SAFETY: the id came from a published slot, so its words were written before.
-        unsafe { std::slice::from_raw_parts(self.entry(id), self.width) }
+        unsafe { std::slice::from_raw_parts(self.entry(id), self.entry_width) }
     }
 
     fn mark_cell(&self, id: StateId) -> &AtomicU64 {
@@ -341,6 +532,7 @@ impl SeenSet {
     /// set until it returns.
     pub unsafe fn replace(&self, id: StateId, state: &[u32]) {
         assert_eq!(state.len(), self.key_at, "a state without its key");
+        assert!(self.codec.is_none(), "a keyed set doesn't pack");
         // SAFETY: the entry is published, and the caller guarantees no one reads it now.
         unsafe { std::ptr::copy_nonoverlapping(state.as_ptr(), self.entry(id), state.len()) };
     }
@@ -365,7 +557,13 @@ impl SeenSet {
             let (worker, from, to) = runs[run];
             for index in from..to {
                 let id = StateId::new(worker, index);
-                let hash = hash::words(&self.published(id)[self.key_at..]);
+                let key = self.published(id);
+                let hash = if self.codec.is_some() && Codec::escaped(as_u64(key)) {
+                    let spill = self.spill.lock().unwrap_or_else(PoisonError::into_inner);
+                    hash::words(&spill[&id.0])
+                } else {
+                    hash::words(&key[self.key_at..])
+                };
                 let tag = (hash >> TAG_SHIFT) | 1;
                 put_rehashed(&slots, mask, hash, (tag << TAG_SHIFT) | id.0);
             }
@@ -376,6 +574,17 @@ impl SeenSet {
             *self.mask.get() = mask;
         }
     }
+}
+
+fn as_u32(words: &[u64]) -> &[u32] {
+    // SAFETY: a u64 is two u32s.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), 2 * words.len()) }
+}
+
+fn as_u64(words: &[u32]) -> &[u64] {
+    debug_assert!(words.as_ptr().cast::<u64>().is_aligned() && words.len().is_multiple_of(2));
+    // SAFETY: entries and states are 8-aligned, and whole u64s.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u64>(), words.len() / 2) }
 }
 
 impl Drop for SeenSet {
@@ -557,6 +766,60 @@ mod tests {
         unsafe { set.grow(1) };
         assert_eq!(w.insert(&a, key(&a), 0), Inserted::Seen(id), "growing hashes the key");
         assert_eq!(set.mark(id), 5);
+    }
+
+    #[test]
+    fn a_packed_set_keeps_states_it_cannot_pack_aside_and_tells_them_apart() {
+        use crate::word::Word;
+        let codec = crate::pack::tests::codec();
+        let words = codec.words();
+        let set = SeenSet::packed(14, codec, 4, 1);
+        assert!(set.packs());
+        assert_eq!(set.entry_bytes(), 4 * (2 * words + 2), "a packed entry and its mark");
+        let mut w = set.writer(0);
+        let state = |n: i64, atom: u32| -> Vec<u64> {
+            [
+                Word::small(n).unwrap(),
+                Word::TRUE,
+                Word::atom(4, atom),
+                Word::ABSENT,
+                Word::compound(crate::word::Tag::Set, 9),
+                Word::small(-n).unwrap(),
+                Word::ctor(6, 0),
+            ]
+            .iter()
+            .map(|w| w.raw())
+            .collect()
+        };
+        // In range, then two out of range that pack to the same escape entry.
+        let states = [state(1, 0), state(100, 0), state(200, 0), state(1, 1)];
+        let ids: Vec<StateId> = states
+            .iter()
+            .map(|s| match w.put(as_u32(s), 0) {
+                Inserted::New(id) => id,
+                seen => panic!("{seen:?}"),
+            })
+            .collect();
+        let check = |w: &mut Writer| {
+            for (s, id) in states.iter().zip(&ids) {
+                assert_eq!(w.put(as_u32(s), 0), Inserted::Seen(*id));
+                // SAFETY: `id` came from this set.
+                assert_eq!(&*unsafe { set.state(*id) }, as_u32(s));
+                let mut buf = Vec::new();
+                let key = set.key(as_u32(s), &mut buf);
+                let hash = set.hash(key, as_u32(s));
+                assert_eq!(set.find_key(key, as_u32(s), hash), Some(*id));
+            }
+        };
+        check(&mut w);
+        assert_eq!(set.spill.lock().unwrap().len(), 2, "the two escapes are kept aside");
+        // SAFETY: nothing else uses the set.
+        unsafe { set.grow(1) };
+        check(&mut w);
+        let other = state(300, 0);
+        let mut buf = Vec::new();
+        let key = set.key(as_u32(&other), &mut buf);
+        assert_eq!(set.find_key(key, as_u32(&other), set.hash(key, as_u32(&other))), None);
     }
 
     #[test]

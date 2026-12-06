@@ -18,6 +18,7 @@ pub(crate) mod hoist;
 pub(crate) mod layout;
 pub(crate) mod live;
 pub(crate) mod order;
+pub(crate) mod pack;
 pub(crate) mod past;
 pub(crate) mod properties;
 pub(crate) mod rt;
