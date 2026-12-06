@@ -22,6 +22,8 @@ Campaigns run on a big machine with a persistent corpus: `redteam/fuzztla/run-lo
 `joshvera/model-checker-hardening`, at `FUZZTLA_REV` in the workflow; bump it after pulling
 upstream into the fork. Disagreements land in `CORPUS/differ/` with each entry's TLA+, IR,
 envelope (both verdicts) and the triage CSVs. Grow a corpus with `fuzztla run --continue`.
+`MAX_CPUS=3` caps the cores a run uses, so the machine stays usable; on 4 cores a
+1,000-entry campaign takes about 5 minutes.
 
 Results live on the fork, as upstream keeps its own: a campaign report in
 `docs/reports/corpusNN-spock-pbt.md`, real Spock bugs in `findings/spock/`, and intended
