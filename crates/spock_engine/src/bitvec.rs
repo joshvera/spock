@@ -47,7 +47,12 @@ pub(super) fn eval(heap: &mut Heap, op: BvOp, a: Word, b: Option<Word>) -> Resul
     if op.arity() != 1 + usize::from(b.is_some()) {
         return Err(Error::new("wrong number of fixed-width integer operands"));
     }
-    let error = |e: spock_ir::bitvec::BitVecError| Error::new(e.to_string());
+    // A value outside its width, an overflow, a division by zero or a shift past the width is
+    // undefined on these operands; operands of the wrong type are the engine's own error.
+    let error = |e: spock_ir::bitvec::BitVecError| match e {
+        spock_ir::bitvec::BitVecError::TypeMismatch { .. } => Error::new(e.to_string()),
+        _ => Error::undefined(e.to_string()),
+    };
     if let Cast(ty) = op {
         let n = match a.tag() {
             Tag::BitVec => read(heap.store, a).to_int(),
@@ -83,7 +88,7 @@ pub(super) fn eval(heap: &mut Heap, op: BvOp, a: Word, b: Option<Word>) -> Resul
                 .map_err(|_| spock_ir::bitvec::BitVecError::Overflow),
             ToInt => {
                 let n = i64::try_from(a.to_int())
-                    .map_err(|_| Error::new("fixed-width integer does not fit in Int"))?;
+                    .map_err(|_| Error::undefined("fixed-width integer does not fit in Int"))?;
                 return Ok(heap.int(n));
             }
             _ => unreachable!("arity already checked"),

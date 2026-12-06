@@ -1,0 +1,161 @@
+{
+  "exit": 12,
+  "report": {
+    "depth": 5,
+    "distinct": 12,
+    "generated": 13,
+    "model": "two_procs",
+    "outcome": {
+      "kind": "invariant",
+      "name": "State::no_lost_update"
+    },
+    "spec": "specs/lost_update.spock",
+    "trace": [
+      {
+        "action": null,
+        "args": [],
+        "state": {
+          "pc": [
+            [
+              "a",
+              "Read"
+            ],
+            [
+              "b",
+              "Read"
+            ]
+          ],
+          "reg": [
+            [
+              "a",
+              0
+            ],
+            [
+              "b",
+              0
+            ]
+          ],
+          "x": 0
+        }
+      },
+      {
+        "action": "State::read",
+        "args": [
+          "a"
+        ],
+        "state": {
+          "pc": [
+            [
+              "a",
+              "Write"
+            ],
+            [
+              "b",
+              "Read"
+            ]
+          ],
+          "reg": [
+            [
+              "a",
+              0
+            ],
+            [
+              "b",
+              0
+            ]
+          ],
+          "x": 0
+        }
+      },
+      {
+        "action": "State::read",
+        "args": [
+          "b"
+        ],
+        "state": {
+          "pc": [
+            [
+              "a",
+              "Write"
+            ],
+            [
+              "b",
+              "Write"
+            ]
+          ],
+          "reg": [
+            [
+              "a",
+              0
+            ],
+            [
+              "b",
+              0
+            ]
+          ],
+          "x": 0
+        }
+      },
+      {
+        "action": "State::write",
+        "args": [
+          "a"
+        ],
+        "state": {
+          "pc": [
+            [
+              "a",
+              "Done"
+            ],
+            [
+              "b",
+              "Write"
+            ]
+          ],
+          "reg": [
+            [
+              "a",
+              0
+            ],
+            [
+              "b",
+              0
+            ]
+          ],
+          "x": 1
+        }
+      },
+      {
+        "action": "State::write",
+        "args": [
+          "b"
+        ],
+        "state": {
+          "pc": [
+            [
+              "a",
+              "Done"
+            ],
+            [
+              "b",
+              "Done"
+            ]
+          ],
+          "reg": [
+            [
+              "a",
+              0
+            ],
+            [
+              "b",
+              0
+            ]
+          ],
+          "x": 1
+        }
+      }
+    ],
+    "unchecked": [],
+    "version": 1
+  }
+}

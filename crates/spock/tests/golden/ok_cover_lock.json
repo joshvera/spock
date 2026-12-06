@@ -1,0 +1,937 @@
+{
+  "exit": 0,
+  "report": {
+    "coverage": {
+      "actions": [
+        {
+          "action": "State::step",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "budget_exhausted": [],
+      "complete": true,
+      "conditions": [],
+      "constrained": false,
+      "guards": [
+        {
+          "action": "State::step",
+          "at": {
+            "column": 25,
+            "file": "specs/lock.spock",
+            "line": 23
+          },
+          "condition": "self.lock == 1",
+          "form": "unique_cause",
+          "part": null,
+          "probe": {
+            "action": "State::step",
+            "args": [
+              2
+            ]
+          },
+          "require": 1,
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "Cs"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                2
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "Cs"
+                  ],
+                  [
+                    2,
+                    "L1"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "hidden": [],
+      "searches": 2,
+      "unreachable": [],
+      "unreachable_within_constraints": [],
+      "writes": [
+        {
+          "action": "State::step",
+          "at": {
+            "column": 56,
+            "file": "specs/lock.spock",
+            "line": 21
+          },
+          "expression": "L1",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 1,
+          "op": "keep-old",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 56,
+            "file": "specs/lock.spock",
+            "line": 21
+          },
+          "expression": "L1",
+          "mutant": 2,
+          "op": "keep-old-when-set",
+          "status": "unreachable",
+          "unreachable": true,
+          "with": "old value kept once set"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 38,
+            "file": "specs/lock.spock",
+            "line": 24
+          },
+          "expression": "0",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 3,
+          "op": "keep-old",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 38,
+            "file": "specs/lock.spock",
+            "line": 24
+          },
+          "expression": "0",
+          "mutant": 4,
+          "op": "keep-old-when-set",
+          "status": "unreachable",
+          "unreachable": true,
+          "with": "old value kept once set"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 63,
+            "file": "specs/lock.spock",
+            "line": 24
+          },
+          "expression": "Cs",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 5,
+          "op": "keep-old",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 63,
+            "file": "specs/lock.spock",
+            "line": 24
+          },
+          "expression": "Cs",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 6,
+          "op": "keep-old-when-set",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept once set"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 56,
+            "file": "specs/lock.spock",
+            "line": 26
+          },
+          "expression": "L2",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 7,
+          "op": "keep-old",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "Cs"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 56,
+            "file": "specs/lock.spock",
+            "line": 26
+          },
+          "expression": "L2",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 8,
+          "op": "keep-old-when-set",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "Cs"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept once set"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 40,
+            "file": "specs/lock.spock",
+            "line": 27
+          },
+          "expression": "1",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 9,
+          "op": "keep-old",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "Cs"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "L2"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 40,
+            "file": "specs/lock.spock",
+            "line": 27
+          },
+          "expression": "1",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 10,
+          "op": "keep-old-when-set",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "Cs"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "L2"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept once set"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 65,
+            "file": "specs/lock.spock",
+            "line": 27
+          },
+          "expression": "L0",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 11,
+          "op": "keep-old",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "Cs"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "L2"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept"
+        },
+        {
+          "action": "State::step",
+          "at": {
+            "column": 65,
+            "file": "specs/lock.spock",
+            "line": 27
+          },
+          "expression": "L0",
+          "input": {
+            "action": "State::step",
+            "args": [
+              1
+            ]
+          },
+          "mutant": 12,
+          "op": "keep-old-when-set",
+          "status": "reached",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L0"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 1,
+                "pc": [
+                  [
+                    1,
+                    "L1"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "Cs"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            },
+            {
+              "action": "State::step",
+              "args": [
+                1
+              ],
+              "state": {
+                "lock": 0,
+                "pc": [
+                  [
+                    1,
+                    "L2"
+                  ],
+                  [
+                    2,
+                    "L0"
+                  ]
+                ]
+              }
+            }
+          ],
+          "with": "old value kept once set"
+        }
+      ]
+    },
+    "depth": 5,
+    "distinct": 12,
+    "generated": 21,
+    "model": "two_procs",
+    "outcome": {
+      "kind": "ok"
+    },
+    "spec": "specs/lock.spock",
+    "trace": [],
+    "unchecked": [],
+    "version": 1
+  }
+}
