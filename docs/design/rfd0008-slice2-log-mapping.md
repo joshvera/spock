@@ -114,13 +114,34 @@ that points to phase B.
   match on spec-terms lines) and gives the set's size per line (TV §4.5: a loose mapper
   explains wrong runs away; the size makes that visible).
 
-**Phase B:** chains and batches. A path may call several actions in a row; each is a real
-step of `next` (invariants checked between them, each in the witness), not a fused
-`\cdot` step. A line's sequence field maps with `for item in line.items { .. }` in a mapper
-only (spock actions don't loop or recurse), one step per item in order. This is Star's
-`trusted.inbox.take` and CCF's `UpdateTerm · HandleAppendEntries`. The engine needs the
-states between the calls: either new mark instructions in both backends, or the front end
-lowering each path to a sequence of one-call segments the engine drives. Decide after A.
+**Phase B (designed now, built after A):** chains and batches.
+
+- **Chains.** `let a = self.recv(m); let b = a.update_term(t); b.handle_append(m)`: each
+  call is a real step of `next`, checked by rule 2, with invariants and step properties
+  checked on each state between, and each step in the witness as `// line N.k`. Not a fused
+  `\cdot` step: fusing hides the middle state from invariants, and Phase A's rule (a path
+  yields a state some call bound) already reads chains this way.
+- **Batches.** In a mapper only, `for item in line.items { s = s.take(item) }` folds a
+  sequence field of the line, in order, one step per item: `let s = self; for .. ; s`.
+  Spock has no loops or recursion, so this is mapper-only syntax, bounded by the line.
+  Star's `trusted.inbox.take`. An order-free batch (any interleaving) is not offered: it is
+  k! branches, and a log that can't say the order should say less (a set) and the spec
+  take it as one action.
+- **Hidden steps** come between lines only, not between a line's steps (TLC's composed
+  actions don't allow them either). A mapper that needs one calls it.
+- **Reports.** A divergence inside a line names the line and the step: "line 41, step 3 of
+  5 (take(m7)): not enabled". Coverage counts each step's action and the mapper's arm.
+- **The set between steps** is deduplicated per step, so a batch of k items under an
+  ambiguous mapping costs k times a line, not branches to the k.
+- **Engine mechanism.** The engine needs each intermediate state. Recommended: the front
+  end lowers each mapper path to a list of one-call segments (`seg_i(self, line, bound) ->
+  State`, each an ordinary action with one call, so Phase A's machinery runs each one) and
+  the engine drives the list; `for` becomes a segment run once per item. The alternative,
+  new instructions in both backends that record states at each call, touches the code
+  `tests/backends.rs` keeps equal, and Slice 1's engine owner would have to take it.
+- **What Phase A must keep for this:** one `Event` per line, steps as positions `(line, k)`
+  in the witness, and naming a step by the call that bound it. The draft above does all
+  three.
 
 ## Star
 
@@ -129,11 +150,52 @@ lowering each path to a sequence of one-call segments the engine drives. Decide 
   in phase A; the set keeps both until a later line decides. Cheaper still if Star logs
   whether a run started (Temporal returns the run; worth checking).
 - `trusted.inbox.take`, a batch: phase B's `for`, or in phase A a spec action `take_batch`.
-- Decoding: Star writes `{"event":"trusted.admit",...}` (tag inside, dotted names). Phase A
-  decodes spock's own encoding only, so a host adapter renames (vitest-spock's
-  `RecordMapper`, typed by `spock types --lang ts`): a rename, with no semantics in it. RFD0014
-  already puts decoding and allowlisting on the host. A declarative tag table in the model
-  is an option later.
+- Decoding: Star writes `{"event":"trusted.admit","deliveryId":..}` (tag inside, dotted
+  names), and EWD998 `{"event":"<",.."msg":{"type":"pl"}}`. Spock has no strings and
+  reads serde's outer tag (`{"Recv": {..}}`), so these need a tag table (below).
+
+### Decoding: a tag table in the model
+
+Strings appear only in the table, never as spock values, so the language stays without
+`String`. The table lives in the model next to `log`, as `hidden` does: it says how the
+system writes its log.
+
+```rust
+model star_trace {
+    init = State::init;
+    next = State::next;
+    log = State::from_log;
+    decode Line by "event" {
+        "trusted.admit" => Admit,
+        "trusted.inbox.take" => InboxTake,
+        "orch.inbox.event" => InboxEvent,
+        "orch.heartbeat" => skip,          // known, carries nothing the spec models
+    }
+    decode Line.InboxEvent.delivery_id = "deliveryId";   // a key renamed
+}
+
+model ewd998_trace {
+    // ..
+    decode Line by "event" { "<" => Recv, ">" => Send, "d" => Deactivate }
+    decode LogMsg by "type" { "tok" => Tok, "pl" => Pl, "trm" => Trm }
+    decode Color { "white" => White, "black" => Black }
+}
+```
+
+- `decode T by "k" { "s" => Ctor, .. }`: a variant `T` read from an object whose key `k`
+  names the constructor, its fields beside it (serde's internally tagged). Without `by`,
+  strings name payload-free constructors or atoms.
+- `skip` drops a known line. A tag the table doesn't list is a decode error (exit 150):
+  RFD0014 asks that unrelated input be told apart from an invalid marked event, and never
+  skipped silently.
+- Keys the line type lacks are ignored (logs carry timestamps, ids, hosts); a key it has
+  and the line lacks is an error unless its type is `Option` (then `None`). Renames go
+  field by field, as above.
+- It is front end only (`spock_types::trace` and the model parser); the engine sees
+  values of `L`. `spock types --lang ts` can print the table as the TS union the system
+  already logs, so Star's schema and the spec are checked against each other by `tsc`.
+- Recommended for Phase A: it is small, it is what lets Star run `spock trace` on its logs
+  with no adapter, and EWD998's log needs it too.
 
 ## Slice 3
 
@@ -146,9 +208,9 @@ lowering each path to a sequence of one-call segments the engine drives. Decide 
 
 ## EWD998ChanTrace acceptance test
 
-- Fixture: the tlaplus/Examples `.ndjson` (655 lines, N = 5) with the header dropped,
-  ordered as TLC orders it (`CausalOrder`, vector clocks) and renamed to spock's encoding
-  by a script kept beside it. Slice 3 later reads the per-node order itself.
+- Fixture: the tlaplus/Examples `.ndjson` (655 lines, N = 5) with the header dropped and
+  ordered as TLC orders it (`CausalOrder`, vector clocks) by a script kept beside it; the
+  tag table reads its lines as written. Slice 3 later reads the per-node order itself.
 - Model: `hidden = []` (TLC's trace spec has none), no `state_constraint` (it would cut
   real trace states), `init` all active and white.
 - Pass: spock accepts it as TLC does, and rejects the same mutated copies TLC rejects
@@ -156,9 +218,8 @@ lowering each path to a sequence of one-call segments the engine drives. Decide 
 
 ## Open decisions (recommended default first)
 
-1. Name: `log = State::f;` in the model (or `map`, `from`). Leo's call in the end.
-2. Phase A forbids chains (vs fused `\cdot` steps now): real steps keep invariants and
-   witnesses honest; fusing is easy to add and hard to take back.
-3. Decoding on the host for now (vs a tag table in spock).
+1. Settled (Josh, Dec 5): `log = State::f;` in the model.
+2. Settled (Josh, Dec 5): Phase A forbids chains; Phase B makes them real steps.
+3. A tag table in the model (above), in Phase A, vs a host adapter.
 4. Mapping errors exit 150 with their own message (vs a new exit code).
 5. A mapped log has no init line; the model's `init` starts it.
