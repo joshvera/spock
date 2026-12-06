@@ -1,0 +1,2 @@
+{"state": {"bal": {"A": 0, "B": 0}}}
+{"stutter": true, "action": "State::deposit", "args": ["A", 1]}

@@ -68,7 +68,16 @@ pub fn strict_trace(
     path: &str,
     text: &str,
 ) -> Result<(Trace, Vec<Probe>), Vec<Diagnostic>> {
-    let reader = Reader::new(program, false);
+    strict_read(program, path, text, false)
+}
+
+fn strict_read(
+    program: &Program,
+    path: &str,
+    text: &str,
+    ordered: bool,
+) -> Result<(Trace, Vec<Probe>), Vec<Diagnostic>> {
+    let reader = Reader::new(program, ordered);
     let lines = lines(text);
     let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
     if !json {
@@ -101,6 +110,16 @@ pub fn strict_trace(
         }
     }
     Ok((reader.trace(events), probes))
+}
+
+/// [`strict_trace`] of a log, whose lines may have the keys of its order
+/// ([`ORDER_KEYS`]); a refused input has none (RFD0019).
+pub(crate) fn strict_log(
+    program: &Program,
+    path: &str,
+    text: &str,
+) -> Result<(Trace, Vec<Probe>), Vec<Diagnostic>> {
+    strict_read(program, path, text, true)
 }
 
 /// [`trace`], taking the keys a log's line may have besides its event when `ordered`.
@@ -282,7 +301,7 @@ impl<'p> Reader<'p> {
 
     /// An event that saw nothing yet.
     fn event(&self, action: Option<(ActionId, Vec<Seen>)>, line: u32) -> Event {
-        Event { action, state: self.nothing_of_state(), line }
+        Event { action, state: self.nothing_of_state(), line, stutter: false }
     }
 
     fn nothing_of_state(&self) -> Seen {
@@ -788,7 +807,7 @@ impl<'p> Reader<'p> {
         for key in object.keys() {
             let order = self.ordered && ORDER_KEYS.contains(&key.as_str());
             let allowed: &[&str] =
-                if mapped { &["line", "state"] } else { &["action", "args", "state"] };
+                if mapped { &["line", "state"] } else { &["action", "args", "state", "stutter"] };
             if !order && !allowed.contains(&key.as_str()) {
                 let message = if mapped {
                     format!("a line of the system's log has `line` and `state`, not `{key}`")
@@ -799,6 +818,25 @@ impl<'p> Reader<'p> {
             }
         }
         let mut event = self.event(None, line.number);
+        match object.get("stutter") {
+            None => {}
+            Some(serde_json::Value::Bool(true)) => {
+                if first {
+                    return Err(fail(
+                        "a stutter line can't be the first: the first line is the initial state"
+                            .to_owned(),
+                    ));
+                }
+                if object.contains_key("action") || object.contains_key("args") {
+                    return Err(fail(
+                        "a stutter line matches no step, so it has no `action` or `args`"
+                            .to_owned(),
+                    ));
+                }
+                event.stutter = true;
+            }
+            Some(_) => return Err(fail("`stutter` is `true` on a stutter line".to_owned())),
+        }
         if mapped {
             // A line of the system's own log: a step of the model's `log` action, the line its
             // argument (RFD0008 Slice 2).

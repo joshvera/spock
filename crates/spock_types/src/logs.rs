@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use spock_ir::{Edge, Logs, Order, Place, Program};
 use spock_syntax::{Diagnostic, Span};
 
-use crate::trace::{ORDER_KEYS, lines, read_trace};
+use crate::trace::{ORDER_KEYS, lines, read_trace, strict_log};
 
 /// A log to read: its name, which clocks and the report use, the path of its file, and its
 /// text.
@@ -78,6 +78,25 @@ pub fn logs(
     files: &[LogFile],
     sends: Sends,
 ) -> Result<(Logs, Vec<Unmatched>), Vec<Diagnostic>> {
+    read_logs(program, files, sends, false)
+}
+
+/// [`logs`], with refused inputs (`{"refused": true, ..}`) among their lines, for
+/// `spock trace --strict --log` (RFD0019): each becomes one of [`Logs::probes`].
+pub fn strict_logs(
+    program: &Program,
+    files: &[LogFile],
+    sends: Sends,
+) -> Result<(Logs, Vec<Unmatched>), Vec<Diagnostic>> {
+    read_logs(program, files, sends, true)
+}
+
+fn read_logs(
+    program: &Program,
+    files: &[LogFile],
+    sends: Sends,
+    strict: bool,
+) -> Result<(Logs, Vec<Unmatched>), Vec<Diagnostic>> {
     let mut errors = Vec::new();
     let mut out = Logs::default();
     let mut said: Vec<Vec<Said>> = Vec::new();
@@ -87,8 +106,23 @@ pub fn logs(
             errors.push(Diagnostic::new(Span::new(0, 0), message).in_file(file.path));
             continue;
         }
-        match read_trace(program, file.path, file.text, true) {
-            Ok(trace) => {
+        let read = if strict {
+            strict_log(program, file.path, file.text)
+        } else {
+            read_trace(program, file.path, file.text, true).map(|trace| (trace, Vec::new()))
+        };
+        match read {
+            Ok((trace, probes)) => {
+                if !probes.is_empty() && trace.unnamed_start {
+                    let message = "a log in the system's own terms can't hold refused inputs";
+                    errors.push(Diagnostic::new(Span::new(0, 0), message).in_file(file.path));
+                }
+                let log = out.logs.len() as u32;
+                for probe in probes {
+                    // `after` events come before it: it follows the last of them.
+                    let after = probe.after as u32 - 1;
+                    out.probes.push(spock_ir::LogProbe { log, after, event: probe.event });
+                }
                 match order_of(file) {
                     // A log in the system's own terms starts at an initial state no line
                     // names (line 0): its lines are its events from the second on.
@@ -249,7 +283,12 @@ pub fn logs(
 /// spock writes one.
 fn order_of(file: &LogFile) -> Result<Vec<Said>, Vec<Diagnostic>> {
     let lines = lines(file.text);
-    let events: Vec<_> = lines.iter().filter(|l| !l.ignored()).collect();
+    // A refused input is no event, and says nothing of the order (RFD0019).
+    let refused = |text: &str| {
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text)
+            .is_ok_and(|o| o.contains_key("refused"))
+    };
+    let events: Vec<_> = lines.iter().filter(|l| !l.ignored() && !refused(l.text)).collect();
     if !events.first().is_some_and(|l| l.text.starts_with('{')) {
         return Ok(Vec::new());
     }

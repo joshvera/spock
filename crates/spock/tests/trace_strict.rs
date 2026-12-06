@@ -211,16 +211,12 @@ fn refused_lines_need_strict_and_are_inputs_only() {
 }
 
 #[test]
-fn strict_is_one_trace_searched_breadth_first() {
+fn strict_is_searched_breadth_first() {
     let d = setup(&[INIT, SEND1]);
-    for extra in [&["--depth-first"][..], &[]] {
-        let args = if extra.is_empty() {
-            vec!["trace", "chan.spock", "--log", "a=t.jsonl", "--strict"]
-        } else {
-            [&["trace", "chan.spock", "t.jsonl", "--strict"][..], extra].concat()
-        };
-        let run = spock(d.path(), &args);
-        assert_eq!(run.code, 150, "{args:?}: {}{}", run.stdout, run.stderr);
-        assert!(run.stderr.contains("--strict is checked on one trace"), "{}", run.stderr);
-    }
+    let run = spock(d.path(), &["trace", "chan.spock", "t.jsonl", "--strict", "--depth-first"]);
+    assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+    // Under --log, --strict judges refusals that come after every other log (RFD0019): a
+    // log with none is judged as before.
+    let run = spock(d.path(), &["trace", "chan.spock", "--log", "a=t.jsonl", "--strict"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
 }

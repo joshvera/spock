@@ -59,10 +59,10 @@ type Line = (Option<&'static str>, Option<i64>, Option<i64>);
 
 /// A trace of the initial state, then `lines`.
 fn trace(program: &Program, lines: &[Line]) -> Trace {
-    let mut events = vec![Event { action: None, state: sees(None, None), line: 1 }];
+    let mut events = vec![Event { action: None, state: sees(None, None), line: 1, stutter: false }];
     for (i, &(name, x, y)) in lines.iter().enumerate() {
         let action = name.map(|n| (action(program, &format!("State::{n}")), vec![]));
-        events.push(Event { action, state: sees(x, y), line: i as u32 + 2 });
+        events.push(Event { action, state: sees(x, y), line: i as u32 + 2, stutter: false });
     }
     Trace { events, ..Default::default() }
 }
@@ -129,7 +129,11 @@ fn ordered_logs(p: &Program, edge: bool) -> Logs {
         to: Place { log: 1, event: 1 },
         why: Order::Join("e-f".into()),
     });
-    Logs { logs: vec![one("a", "e"), one("b", "f")], edges: edges.into_iter().collect() }
+    Logs {
+        logs: vec![one("a", "e"), one("b", "f")],
+        edges: edges.into_iter().collect(),
+        probes: vec![],
+    }
 }
 
 #[test]
@@ -199,7 +203,8 @@ fn parity(spec: &str) {
     for lines in traces(3) {
         let t = trace(&p, &lines);
         let alone: Report = validate(&p, &t, &Options::default());
-        let logs = Logs { logs: vec![Log { name: "a".into(), trace: t }], edges: vec![] };
+        let logs =
+            Logs { logs: vec![Log { name: "a".into(), trace: t }], edges: vec![], probes: vec![] };
         for search in [Search::Breadth, Search::Depth] {
             let report = validate_logs(&p, &logs, &Options::default(), search).report;
             let context = format!("{search:?} on {lines:?}");
@@ -346,7 +351,7 @@ fn every_way(p: &Program, logs: &[Vec<Line>]) -> Vec<(String, (&'static str, usi
         .enumerate()
         .map(|(i, l)| Log { name: format!("l{i}"), trace: trace(p, l) })
         .collect();
-    let all = Logs { logs: named, edges: vec![] };
+    let all = Logs { logs: named, edges: vec![], probes: vec![] };
     for search in [Search::Breadth, Search::Depth] {
         let report = validate_logs(p, &all, &Options::default(), search).report;
         out.push((format!("{search:?}"), (short(&report.outcome), report.matched)));

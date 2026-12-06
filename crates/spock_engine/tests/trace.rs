@@ -353,8 +353,9 @@ model m { type Proc = {a, b}; init = State::init; next = State::next; deadlock =
         action: Some((vote, vec![Seen::Is(a.clone())])),
         state: Seen::Fields(vec![Seen::Keys(vec![(key.clone(), Seen::Unknown)])]),
         line,
+        stutter: false,
     };
-    let start = Event { action: None, state: Seen::Unknown, line: 1 };
+    let start = Event { action: None, state: Seen::Unknown, line: 1, stutter: false };
     let trace = Trace { events: vec![start.clone(), event(&a, 2)], ..Default::default() };
     let report = validate(&program, &trace, &Options::default());
     assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
@@ -384,8 +385,9 @@ model m { init = State::init; next = State::next; deadlock = false; }
         action: Some((vote, vec![Seen::Is(int(0))])),
         state: Seen::Fields(vec![Seen::Keys(vec![(int(key), Seen::Unknown)])]),
         line: 2,
+        stutter: false,
     };
-    let start = Event { action: None, state: Seen::Unknown, line: 1 };
+    let start = Event { action: None, state: Seen::Unknown, line: 1, stutter: false };
     let report = validate(
         &program,
         &Trace { events: vec![start.clone(), event(0)], ..Default::default() },
@@ -422,6 +424,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
         action: (i > 0).then(|| (tick, vec![])),
         state: Seen::Unknown,
         line: i + 1,
+        stutter: false,
     });
     let trace = Trace { events: events.collect(), ..Default::default() };
     let report = validate(&program, &trace, &Options::default());
@@ -502,6 +505,7 @@ fn a_map_with_a_slot_per_key_matches_by_key_or_whole() {
         action: action.map(|(a, args)| (ActionId(a), args)),
         state,
         line: i + 1,
+        stutter: false,
     };
     let is = Seen::Is;
     let trace = Trace {
@@ -605,6 +609,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
         action: None,
         state: Seen::Fields(vec![Seen::Unknown, Seen::Is(outside)]),
         line: 1,
+        stutter: false,
     };
     let report = validate(
         &program,
@@ -713,11 +718,11 @@ fn a_value_of_another_kind_than_its_place_is_refused_not_read() {
         ),
     ];
     let fields = wrong.len();
-    let start = Event { action: None, state: Seen::Unknown, line: 1 };
+    let start = Event { action: None, state: Seen::Unknown, line: 1, stutter: false };
     let saw = |field: usize, seen: Seen| {
         let mut parts = vec![Seen::Unknown; fields];
         parts[field] = seen;
-        Event { action: None, state: Seen::Fields(parts), line: 2 }
+        Event { action: None, state: Seen::Fields(parts), line: 2, stutter: false }
     };
     let refusal =
         |ty: &str, found: &str| format!("line 2: expected a value of {ty}, found {found}");
@@ -737,8 +742,12 @@ fn a_value_of_another_kind_than_its_place_is_refused_not_read() {
     events.push((saw(6, Seen::Items(vec![(0, Seen::Is(other.clone()))])), refusal("Int", "true")));
     // An argument of another kind than its parameter.
     let bump = action(&program, "State::bump");
-    let call =
-        Event { action: Some((bump, vec![Seen::Is(int(0))])), state: Seen::Unknown, line: 2 };
+    let call = Event {
+        action: Some((bump, vec![Seen::Is(int(0))])),
+        state: Seen::Unknown,
+        line: 2,
+        stutter: false,
+    };
     events.push((call, refusal("Proc", "0")));
 
     let options = Options::default();
@@ -778,6 +787,7 @@ fn a_value_of_another_kind_than_its_place_is_refused_not_read() {
         action: Some((bump, vec![Seen::Is(a)])),
         state: Seen::Fields(whole.into_iter().map(Seen::Is).collect()),
         line: 2,
+        stutter: false,
     };
     assert_eq!(session.push(&step), Ok(1));
     assert_eq!(session.matched(), 2);
@@ -1036,7 +1046,8 @@ fn random_trace(rng: &mut Rng) -> Vec<Event> {
         Seen::Fields(brute::fields(s).iter().map(|v| seen_of(rng, v)).collect())
     };
     let mut s = brute::INIT;
-    let mut events = vec![Event { action: None, state: fields_seen(rng, s), line: 1 }];
+    let mut events =
+        vec![Event { action: None, state: fields_seen(rng, s), line: 1, stutter: false }];
     for line in 2..2 + rng.below(6) as u32 {
         let steps = brute::steps(s);
         let action = if steps.is_empty() || rng.chance(10) {
@@ -1052,7 +1063,7 @@ fn random_trace(rng: &mut Rng) -> Vec<Event> {
                 None
             }
         };
-        events.push(Event { action, state: fields_seen(rng, s), line });
+        events.push(Event { action, state: fields_seen(rng, s), line, stutter: false });
     }
     if rng.chance(50) {
         let i = rng.below(events.len() as u64) as usize;
@@ -1182,7 +1193,7 @@ fn answer(report: Report) -> (usize, usize, u64, Outcome) {
 
 /// An event that sees nothing: any initial state, or any step or a stutter.
 fn open(line: u32) -> Event {
-    Event { action: None, state: Seen::Unknown, line }
+    Event { action: None, state: Seen::Unknown, line, stutter: false }
 }
 
 #[test]

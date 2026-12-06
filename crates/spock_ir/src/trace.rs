@@ -34,6 +34,10 @@ pub struct Event {
     pub state: Seen,
     /// The 1-based line of the trace the event starts at, for errors.
     pub line: u32,
+    /// The line matches only a stutter (`{"stutter": true, ..}`, RFD0019): the state before
+    /// and after is the same. Never with `action`.
+    #[serde(default)]
+    pub stutter: bool,
 }
 
 /// A trace: the first event is the initial state, and each later one a step.
@@ -61,6 +65,10 @@ pub struct Logs {
     /// Orderings between events of different logs, or within one log beyond its own order.
     /// Each log's own order is implied: an event comes after the one before it in its log.
     pub edges: Vec<Edge>,
+    /// Refused inputs (`spock trace --strict`, RFD0019), each after an event that every
+    /// event of every other log comes before.
+    #[serde(default)]
+    pub probes: Vec<LogProbe>,
 }
 
 /// One log: a process's, a node's, a service's. Its first event is what it saw of the
@@ -97,4 +105,13 @@ pub enum Order {
     Join(String),
     /// Given as is, by whoever wrote the logs.
     Given,
+}
+
+/// A refused input in a log (RFD0019): judged in the states the run could be in after event
+/// `after` of `log`, where every other log is done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogProbe {
+    pub log: u32,
+    pub after: u32,
+    pub event: Event,
 }
