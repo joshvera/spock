@@ -1,0 +1,2 @@
+{"state": {}}
+{"action": "State::deposit", "args": ["A", 2], "state": {"bal[A]": 2}, "clock": {"a": 1}}
