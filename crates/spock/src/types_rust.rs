@@ -181,7 +181,54 @@ pub fn generate(program: &Program) -> Result<String, String> {
             .unwrap();
         }
     }
-    out.push_str("            other => Err(format!(\"no step action is named {other}\")),\n        }\n    }\n}\n\n");
+    out.push_str("            other => Err(format!(\"no step action is named {other}\")),\n        }\n    }\n\n");
+    out.push_str(
+        "    /// Every input of every step action over its arguments' finite domains, for probing\n\
+         \x20   /// each state a run reaches. Actions with no finite list are in `OMITTED`.\n\
+         \x20   pub fn all() -> Vec<Action> {\n\
+         \x20       let inputs: Vec<(String, Vec<Vec<serde_json::Value>>)> =\n\
+         \x20           serde_json::from_str(INPUTS).expect(\"INPUTS is JSON\");\n\
+         \x20       let mut out = Vec::new();\n\
+         \x20       for (action, domains) in inputs {\n\
+         \x20           let mut tuples: Vec<Vec<serde_json::Value>> = vec![Vec::new()];\n\
+         \x20           for values in &domains {\n\
+         \x20               tuples = tuples\n\
+         \x20                   .iter()\n\
+         \x20                   .flat_map(|t| values.iter().map(move |v| t.iter().chain([v]).cloned().collect()))\n\
+         \x20                   .collect();\n\
+         \x20           }\n\
+         \x20           for args in tuples {\n\
+         \x20               out.push(Action::from_step(&action, &serde_json::Value::Array(args)).expect(\"a listed input is an action\"));\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       out\n\
+         \x20   }\n}\n\n",
+    );
+    let mut listed = Vec::new();
+    let mut omitted = Vec::new();
+    for action in &steps {
+        let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
+        let tys: Vec<_> =
+            action.locals[skip..action.params as usize].iter().map(|l| l.ty).collect();
+        match crate::inputs::domains(program, &tys) {
+            Ok(domains) => listed.push(serde_json::json!([action.name, domains])),
+            Err(why) => omitted.push(format!("({}, {})", quote(&action.name), quote(&why))),
+        }
+    }
+    let inputs = serde_json::to_string(&listed).expect("inputs are JSON");
+    let mut hashes = String::from("#");
+    while inputs.contains(&format!("\"{hashes}")) {
+        hashes.push('#');
+    }
+    writeln!(
+        out,
+        "/// Each step action's arguments over their finite domains, the first varying slowest.\n\
+         const INPUTS: &str = r{hashes}\"{inputs}\"{hashes};\n\n\
+         /// Step actions `Action::all()` leaves out, and why.\n\
+         pub const OMITTED: &[(&str, &str)] = &[{}];\n",
+        omitted.join(", ")
+    )
+    .unwrap();
 
     // The driver.
     out.push_str(

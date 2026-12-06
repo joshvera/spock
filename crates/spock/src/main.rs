@@ -23,6 +23,7 @@
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
 //! it from the user's cache directory.
 
+mod inputs;
 mod prove;
 mod test_cmd;
 mod trace;

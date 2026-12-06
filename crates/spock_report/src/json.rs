@@ -709,6 +709,11 @@ impl Serialize for Fields<'_> {
     }
 }
 
+/// `value` as trace JSON: the encoding `spock check --json` writes and `spock trace` reads.
+pub fn value_json(program: &Program, value: &Value) -> serde_json::Value {
+    serde_json::to_value(JsonValue { program, value }).expect("a value is JSON")
+}
+
 /// A value as serde writes the Rust type it would be: a struct is an object, a tuple, a set or
 /// a sequence an array, a map an array of `[key, value]`, an atom or a constructor without
 /// fields its name, and a constructor with fields `{ "Name": payload }`. Fixed-width
