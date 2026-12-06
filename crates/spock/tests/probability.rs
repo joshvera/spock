@@ -39,3 +39,19 @@ fn smt_refuses_random_models_instead_of_proving_a_probability() {
         assert_eq!(report["unchecked"], json!(["State::arrives", "State::has_a_chance"]));
     }
 }
+
+#[test]
+fn a_probability_check_reads_a_seen_set_that_packs_its_states() {
+    let spec = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/packed_probability.spock");
+    for pack in ["1", "0"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .args(["check", spec, "--json", "--no-cache"])
+            .env("SPOCK_PACK", pack)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        assert!(out.status.success(), "SPOCK_PACK={pack}: {report}");
+        assert_eq!(report["outcome"]["kind"], "ok", "SPOCK_PACK={pack}: {report}");
+    }
+}

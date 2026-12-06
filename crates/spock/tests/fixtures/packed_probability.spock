@@ -1,0 +1,25 @@
+// Two Bool fields beside the enum make the seen set pack its states, which the
+// probability check once read through an accessor that panics on packed sets.
+type Status = | Waiting | Delivered
+
+struct State { status: Status, a: Bool, b: Bool }
+
+impl State {
+    action init() -> State { State { status: Waiting, a: false, b: true } }
+    action next(self) -> State {
+        require self.status == Waiting;
+        random ack in {false, true} {
+            if ack { State { status: Delivered, a: true, b: false } } else { self }
+        }
+    }
+
+    fn delivered(self) -> Bool { self.status == Delivered }
+    fn arrives() -> Temporal { almost_surely(eventually(State::delivered)) }
+}
+
+model packed {
+    init = State::init;
+    next = State::next;
+    properties = [State::arrives];
+    deadlock = false;
+}

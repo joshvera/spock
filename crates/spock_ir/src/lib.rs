@@ -451,6 +451,11 @@ pub enum Builtin {
     Max,
     /// Arithmetic, order, bits or an explicit checked conversion on machine integers.
     BitVec(bitvec::BvOp),
+    /// `Bool -> Bool`: the argument, or `false` where evaluating it is undefined (RFD0001's
+    /// errors on values, such as a missing map key or an empty `choose`). A limit, such as a
+    /// recursion too deep, is still an error. No spec writes it: `--cover` wraps each goal in
+    /// it, so a goal undefined in a state is not met there and the search goes on.
+    Defined,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
