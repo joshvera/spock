@@ -1,0 +1,4 @@
+# SPEC_STEM:MODEL pairs the verdict baseline (b8f68b3) can't read because they use newer
+# syntax. verdict_diff.py --newer-than-baseline skips the baseline on these and requires
+# only the candidate to succeed. Every other error, on either side, fails the diff.
+# Empty: all 14 bench models and the testbeds' Paxos and Multi-Paxos models run on b8f68b3.
