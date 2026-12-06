@@ -37,4 +37,22 @@ describe("log lines", () => {
       "unmapped event trusted.inbox.tkae",
     ]);
   });
+
+  test("a mapper splits a batch record into a line per item", () => {
+    const cap = captureConsole({
+      mapper: (record) =>
+        record["event"] === "trusted.inbox.take"
+          ? (record["ids"] as string[]).map((id) => ({ line: { Take: { delivery_id: id } } }))
+          : null,
+    });
+    try {
+      console.log({ event: "trusted.inbox.take", ids: ["d1", "d2"] });
+    } finally {
+      cap.restore();
+    }
+    expect(cap.trace.lines()).toEqual([
+      { line: { Take: { delivery_id: "d1" } } },
+      { line: { Take: { delivery_id: "d2" } } },
+    ]);
+  });
 });

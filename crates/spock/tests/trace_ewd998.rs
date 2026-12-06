@@ -22,7 +22,11 @@ fn check(lines: &[Value]) -> (i32, Option<u32>) {
         .current_dir(dir.path())
         .env("SPOCK_CACHE_DIR", dir.path().join("cache"))
         .env("NO_COLOR", "1")
-        .args(["trace", &format!("{DIR}/ewd998_chan_trace.spock"), "log.jsonl"])
+        .args([
+            "trace",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/ewd998_chan.spock"),
+            "log.jsonl",
+        ])
         .args(["--model", "trace"])
         .output()
         .unwrap();

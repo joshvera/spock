@@ -43,6 +43,9 @@ pub struct RequireGoal {
     /// The levels the search explored in full: a goal it didn't reach has no witness this
     /// many steps long or shorter.
     pub depth: usize,
+    /// Whether the model has state or step constraints: a goal a complete search didn't
+    /// reach is unreachable within them, not in the model's own behaviors.
+    pub constrained: bool,
 }
 
 /// What a goal asks of the action's other requires.
@@ -75,6 +78,9 @@ pub fn cover_requires(
     let mut found = None;
     for form in [Form::UniqueCause, Form::ShortCircuit] {
         let (augmented, goals) = augment(&quiet, form);
+        if goals.is_empty() {
+            return (report, Some((actions, Vec::new())));
+        }
         let (searched, coverage) = crate::cover_actions(&augmented, options);
         match coverage {
             Some(coverage) => {
@@ -88,7 +94,7 @@ pub fn cover_requires(
         }
     }
     let (form, goals, coverage) = found.expect("the short-circuit form returns or is found");
-    let (complete, depth) = (coverage.complete, coverage.depth);
+    let (complete, depth, constrained) = (coverage.complete, coverage.depth, coverage.constrained);
     let mut reached: std::collections::HashMap<ActionId, Vec<State>> =
         coverage.witnesses.into_iter().collect();
     let requires = goals
@@ -111,6 +117,7 @@ pub fn cover_requires(
                 form,
                 complete,
                 depth,
+                constrained,
             }
         })
         .collect();

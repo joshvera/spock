@@ -98,6 +98,35 @@ The pattern syntax above is a sketch; the built port is
 - **Engine:** the mapper is compiled once as an entry with one parameter register
   (`Compiled.log`, `Vm::run_with`); per state, its successors go in a set, and `next`'s
   successors in that set match. Both backends; the CLI tests pass with `SPOCK_VM=1`.
+- **The report names the mapper (#53).** The summary counts a mapped log's lines (not its
+  states, which include the start) and says what they went through: `two: ok, a behavior
+  matches all 4 lines of ok.jsonl through State::from_log`. The JSON report has
+  `"log": "State::from_log"` (absent for a trace in the spec's terms), so a tool reading it
+  can't take a match through a mapper for a match of lines written in the spec's terms.
+  `spock trace --log` (slice 3) names the mapper in its headline too.
+
+### As built (phase B, chains)
+
+- **A path's calls form one chain:** the first on `self`, each after it on the state the
+  one before gave (`let t = self.incr(a); let u = t.incr(b); u`). The front end refuses a
+  call on any other state (it would be a branch, not a later step).
+- **Each call is a step of `next`** from the state before it, or a stutter. The compiler
+  sets each chained state aside (`Inst::Note`, taken back by `Inst::Unnote` when the rest
+  of the line is done; both backends) and the emitted state carries the list. The engine
+  checks each hop against `next`'s successors (cached per state), checks invariants and
+  step properties on every state between, and matches only the last state against what
+  the line saw. A state bound but never stepped from (`let t = self.a(); require ..; t`)
+  is not set aside: that is still one step.
+- **Witness:** each step shows as `// line N.k` and the JSON behavior gives
+  `"part": {"k": k, "of": n}`. A step is named by the call that made it (#45).
+- **Divergence:** `Why::StepNotNext` ("maps the line to 2 steps, and step 1,
+  State::reset, is no step of State::next from the one before"; JSON `step_not_next`).
+- **Batches are split on the host** (Josh, Dec 6): a record that stands for several items
+  maps to one line per item (`Mapped::Events` in `spock_trace`; a `RecordMapper` in
+  vitest-spock may return an array). Each line is then its own step, or chain. No
+  mapper-only `for` in Spock: that would be a language change, and host decoding (RFD0014)
+  already owns splitting records.
+- Not built yet: coverage by mapper arm.
 
 ## Phases
 
@@ -191,4 +220,5 @@ touches only the reader, so it can come later without changing the mapper or the
 3. Settled (Josh, Dec 5): decoding on the host; the tag table is rejected for now.
 4. As built: a step `next` doesn't take matches nothing (TLC's semantics), not an error.
 5. As built: a mapped log has no init line; the model's `init` starts it.
-6. Open: naming steps by the mapper's call (#45), and the mapper in the summary (#53).
+6. Built: the mapper in the summary and the JSON report (#53). Naming steps by the
+   mapper's call (#45) is its own PR.

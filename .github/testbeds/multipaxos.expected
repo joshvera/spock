@@ -1,0 +1,4 @@
+actions: 1 of 12 mutants caught
+generated guards: 7 of 12 mutants caught
++ strict: 7 of 12 mutants caught
++ all probes: 9 of 12 mutants caught
