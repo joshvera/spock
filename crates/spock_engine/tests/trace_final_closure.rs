@@ -191,11 +191,11 @@ fn kind(outcome: &Outcome) -> (&'static str, Option<usize>) {
     }
 }
 
-/// Checks one log against one trace on every short trace: the number of violations depth
-/// first misses.
-fn parity(spec: &str) -> usize {
+/// Checks one log against one trace on every short trace: breadth first and depth first give
+/// one trace's answer, the violations included.
+fn parity(spec: &str) {
     let p = load(spec);
-    let (mut checked, mut depth_missed, mut depth_later) = (0, 0, 0);
+    let mut checked = 0;
     for lines in traces(3) {
         let t = trace(&p, &lines);
         let alone: Report = validate(&p, &t, &Options::default());
@@ -203,51 +203,187 @@ fn parity(spec: &str) -> usize {
         for search in [Search::Breadth, Search::Depth] {
             let report = validate_logs(&p, &logs, &Options::default(), search).report;
             let context = format!("{search:?} on {lines:?}");
+            assert_eq!(kind(&report.outcome), kind(&alone.outcome), "{context}: outcome");
+            assert_eq!(report.matched, alone.matched, "{context}: matched");
             if search == Search::Breadth {
                 assert_eq!(report.outcome, alone.outcome, "{context}: outcome");
-                assert_eq!(report.matched, alone.matched, "{context}: matched");
-                continue;
-            }
-            // Depth first checks invariants only on the states it visits (RFD0008), so where
-            // one trace finds a violation it may find a match by a path that avoids it.
-            // Otherwise it gives the same answer.
-            let violated = matches!(
-                alone.outcome,
-                Outcome::InvariantViolated { .. } | Outcome::PropertyViolated { .. }
-            );
-            if violated && matches!(report.outcome, Outcome::Matches { .. }) {
-                depth_missed += 1;
-                continue;
-            }
-            let ((depth, depth_at), (one, one_at)) = (kind(&report.outcome), kind(&alone.outcome));
-            assert_eq!(depth, one, "{context}");
-            if violated {
-                // The first violation depth first meets, along the path it took, may be after
-                // the earliest one breadth first finds.
-                assert!(depth_at >= one_at, "{context}: {depth_at:?} before {one_at:?}");
-                depth_later += usize::from(depth_at > one_at);
-            } else {
-                assert_eq!(depth_at, one_at, "{context}");
-                assert_eq!(report.matched, alone.matched, "{context}: matched");
             }
         }
         checked += 1;
     }
     assert_eq!(checked, 1 + 7 + 49 + 343);
-    eprintln!("depth first: {depth_missed} violations missed, {depth_later} found later");
-    depth_missed
 }
 
 #[test]
 fn one_log_gives_the_answer_one_trace_does_with_a_hidden_action_and_an_invariant() {
-    // Depth first does miss some: [stutter, e] matches by init, stutter, e, never visiting
-    // the f branch where h breaks the invariant before e.
-    assert!(parity(SPEC) > 0);
+    // Depth first used to miss some: [stutter, e] matched by init, stutter, e, never visiting
+    // the f branch where h breaks the invariant before e. A model with an invariant is now
+    // searched through, as breadth first does.
+    parity(SPEC);
 }
 
 #[test]
 fn one_log_gives_the_answer_one_trace_does_with_a_hidden_action_alone() {
-    assert_eq!(parity(&SPEC.replace("invariants = [State::inv];", "")), 0);
+    parity(&SPEC.replace("invariants = [State::inv];", ""));
+}
+
+/// The reference semantics (RFD0008): what checking logs against SPEC means, worked out
+/// apart from the engine, over SPEC's states by hand. Pairs of a state and a cut go layer by
+/// layer, a layer being the events matched. At each, the states hidden steps reach (h's) are
+/// added, and every state reached is checked: a violation is at the layer it is found in.
+/// The last layer is closed and checked too, and then the logs match. A layer with no pair
+/// after it diverges there. Returns the outcome's kind and the events matched.
+mod reference {
+    use std::collections::BTreeSet;
+
+    use super::Line;
+
+    type S = (i64, i64, i64);
+
+    fn steps(s: S) -> Vec<(&'static str, S)> {
+        let (x, y, z) = s;
+        let mut out = Vec::new();
+        if z == 0 {
+            out.push(("e", (x, y, 1)));
+        }
+        if x == 0 {
+            out.push(("f", (1, y, z)));
+        }
+        if x == 1 && y == 0 {
+            out.push(("h", (x, 1, z)));
+        }
+        out
+    }
+
+    fn sees(line: &Line, s: S) -> bool {
+        line.1.is_none_or(|x| x == s.0) && line.2.is_none_or(|y| y == s.1)
+    }
+
+    pub fn check(init: S, invariant: bool, logs: &[Vec<Line>]) -> (&'static str, usize) {
+        let bad = |s: S| invariant && s.0 == 1 && s.1 == 1;
+        let total: usize = logs.iter().map(|l| l.len() + 1).sum();
+        let mut m = logs.len();
+        if bad(init) {
+            return ("invariant", 0);
+        }
+        let mut layer: BTreeSet<(S, Vec<usize>)> = [(init, vec![0; logs.len()])].into();
+        loop {
+            let mut next = BTreeSet::new();
+            for (s, cut) in &layer {
+                // The closure under h, the hidden action.
+                let mut closure = vec![*s];
+                let mut i = 0;
+                while i < closure.len() {
+                    for (a, t) in steps(closure[i]) {
+                        if a == "h" && !closure.contains(&t) {
+                            if bad(t) {
+                                return ("invariant", m);
+                            }
+                            closure.push(t);
+                        }
+                    }
+                    i += 1;
+                }
+                for &t in &closure {
+                    for (l, log) in logs.iter().enumerate() {
+                        let Some(line) = log.get(cut[l]) else { continue };
+                        let mut to = cut.clone();
+                        to[l] += 1;
+                        if line.0.is_none() && sees(line, t) {
+                            next.insert((t, to.clone()));
+                        }
+                        for (a, u) in steps(t) {
+                            if line.0.is_none_or(|n| n == a) && sees(line, u) {
+                                if bad(u) {
+                                    return ("invariant", m);
+                                }
+                                next.insert((u, to.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            if m == total {
+                return ("matches", m);
+            }
+            if next.is_empty() {
+                return ("diverges", m);
+            }
+            layer = next;
+            m += 1;
+        }
+    }
+}
+
+/// Each way the engine checks `logs`: one trace in a batch and pushed to a session (one log
+/// only), and the logs breadth first and depth first. Each with its outcome's kind and the
+/// events matched.
+fn every_way(p: &Program, logs: &[Vec<Line>]) -> Vec<(String, (&'static str, usize))> {
+    let short = |o: &Outcome| match kind(o).0 {
+        "property" => "step_property",
+        k => k,
+    };
+    let mut out = Vec::new();
+    if let [one] = logs {
+        let t = trace(p, one);
+        let batch = validate(p, &t, &Options::default());
+        out.push(("batch".into(), (short(&batch.outcome), batch.matched)));
+        let mut session = spock_engine::trace::Session::open(p, &Options::default()).unwrap();
+        let mut pushed = None;
+        for event in &t.events {
+            if let Err(report) = session.push(event) {
+                pushed = Some(report);
+                break;
+            }
+        }
+        let report = pushed.unwrap_or_else(|| session.finish());
+        out.push(("session".into(), (short(&report.outcome), report.matched)));
+        // A batch and a session agree on the whole report, behavior included.
+        assert_eq!(report.outcome, batch.outcome, "session vs batch on {one:?}");
+    }
+    let named = logs
+        .iter()
+        .enumerate()
+        .map(|(i, l)| Log { name: format!("l{i}"), trace: trace(p, l) })
+        .collect();
+    let all = Logs { logs: named, edges: vec![] };
+    for search in [Search::Breadth, Search::Depth] {
+        let report = validate_logs(p, &all, &Options::default(), search).report;
+        out.push((format!("{search:?}"), (short(&report.outcome), report.matched)));
+    }
+    out
+}
+
+fn against_the_reference(spec: &str, init: (i64, i64, i64), invariant: bool) -> usize {
+    let p = load(spec);
+    let mut cases = Vec::new();
+    // Every trace of up to 3 lines as one log: 400 traces.
+    cases.extend(traces(3).into_iter().map(|t| vec![t]));
+    // Two logs: one of up to 1 line, one of up to 2.
+    for a in traces(1) {
+        for b in traces(2) {
+            cases.push(vec![a.clone(), b]);
+        }
+    }
+    let mut violations = 0;
+    for logs in &cases {
+        let expected = reference::check(init, invariant, logs);
+        violations += usize::from(expected.0 == "invariant");
+        for (way, got) in every_way(&p, logs) {
+            assert_eq!(got, expected, "{way} on {logs:?}");
+        }
+    }
+    violations
+}
+
+#[test]
+fn every_way_of_checking_gives_the_reference_semantics_answer() {
+    let found = against_the_reference(SPEC, (0, 0, 0), true);
+    assert!(found > 50, "only {found} violations: the cases don't exercise the closure");
+    let x1 = SPEC.replace("State { x: 0, y: 0, z: 0 }", "State { x: 1, y: 0, z: 0 }");
+    assert!(against_the_reference(&x1, (1, 0, 0), true) > 50);
+    let none = SPEC.replace("invariants = [State::inv];", "");
+    assert_eq!(against_the_reference(&none, (0, 0, 0), false), 0);
 }
 
 #[test]

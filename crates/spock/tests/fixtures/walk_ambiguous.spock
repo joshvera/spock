@@ -1,0 +1,39 @@
+// `flip` takes no argument and either adds 1 or 2 to `x`: replaying "flip" can't pin a
+// state, so a walk marks its steps ambiguous and a reach refuses its inputs. `wide` has many
+// arguments and `one` none, so a walk that picked among moves alone would take `wide` far
+// more often than `one`.
+
+struct State {
+    x: 0..20,
+    y: 0..9,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0, y: 0 }
+    }
+
+    action flip(self) -> State {
+        require self.x < 18;
+        any { Self { ..self, x: self.x + 1 }, Self { ..self, x: self.x + 2 } }
+    }
+
+    action wide(self, v: 0..9) -> State {
+        require self.y != v;
+        Self { ..self, y: v }
+    }
+
+    action one(self) -> State {
+        require self.y != 0;
+        Self { ..self, y: 0 }
+    }
+
+    action next(self) -> State {
+        any { self.flip(), any v: 0..9 { self.wide(v) }, self.one() }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+}

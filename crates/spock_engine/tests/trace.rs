@@ -1699,8 +1699,7 @@ fn a_session_says_whether_an_input_is_enabled_in_the_states_the_run_could_be_in(
                 State::recv(1)\nState::recv(2)\nState::send(1)\nState::recv(0)\n";
     let events = read(&program, text).events;
     let probe = |session: &mut Session, i: usize| {
-        let Enabled { holds, enabled, candidates } =
-            session.enabled(&events[i]).expect("no error");
+        let Enabled { holds, enabled, candidates } = session.enabled(&events[i]).expect("no error");
         (holds, enabled, candidates)
     };
     // Before the first event, the run is in no state.
