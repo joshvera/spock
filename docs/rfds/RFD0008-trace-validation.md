@@ -625,8 +625,12 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
 - **Matching.** A behavior matches the logs when it matches some interleaving of their events
   that keeps each log's order and every edge. Every log's first event is what it saw of the
   initial state, and the initial state matches all of them. Hidden steps come between any two
-  events, as in one trace, and as there a match needs none after the last event, and the
-  states they reach after it aren't checked.
+  events, as in one trace. Today, as there, a match needs none after the last event, and
+  states that hidden steps reach only after it aren't checked. That sits uneasily with
+  question 2's (b), "every state a matching behavior can reach" is checked, and makes
+  verdicts not prefix-monotone. Whether to close over hidden steps after the last event and
+  check them, for one trace and several alike, is open (RFD0017, fork branch
+  `rfd-footprints`).
 - **The search.** Over pairs of a state and a cut, how many events of each log are matched,
   as linearizability checkers search a state and the operations linearized (Lowe; Porcupine).
   Two orders that reach the same state at the same cut are the same from there on, so each
