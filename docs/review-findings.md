@@ -41,7 +41,7 @@ phases 0 to 2).
 | 31 | `trace --goal` prints an inverted message; exit 16 has three meanings | W1 | fixed: `--goal` removed, 16 means a coverage gate failed | `crates/spock/tests/trace_logs.rs::trace_has_no_goal_or_stats_flag` |
 | 32 | The closure is implemented three times; batch and session disagree | W1 | fixed: one closure (`Check::close`), `Session::finish` | `crates/spock_engine/tests/trace_final_closure.rs::every_way_of_checking_gives_the_reference_semantics_answer` |
 | 33 | A mapper bug exits 14 as a divergence | W1 | open | |
-| 34 | RFD0016, RFD0008, RFD0018 disagree with the code | P7 | open | |
+| 34 | RFD0016, RFD0008, RFD0018 disagree with the code | P7 | in progress: RFD0016 and RFD0004 rewritten (PR 35); RFD0008 by W1 (PR 32); RFD0017, RFD0018 left | |
 | 35 | The packed seen set had panicking accessors (`SeenSet::get` on a packed set) | W6 | open: PR 33 seals them behind `Seen` | |
 | 36 | The seen set's insert ignored the hash it was given | W6 | open: PR 33 | |
 | 37 | `SPOCK_PACK` isn't echoed in the check JSON, so a run can't say which seen set it used | W6 | open: PR 33 adds `seen_set` | |
