@@ -1380,7 +1380,7 @@ impl Search<'_, '_> {
             let frontier = self.frontiers[level].clone();
             for &parent in frontier.iter() {
                 // SAFETY: every id here came from this set.
-                let cur = as_words(unsafe { shared.seen.get(parent) })[..compiled.vars].to_vec();
+                let cur = as_words(&unsafe { shared.seen.state(parent) })[..compiled.vars].to_vec();
                 let mut hits: Vec<(u32, u64, Vec<Word>)> = Vec::new();
                 let mut i = 0u64;
                 let ran =

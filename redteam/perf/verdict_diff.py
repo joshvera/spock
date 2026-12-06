@@ -6,6 +6,10 @@ them.
 
     redteam/perf/verdict_diff.py BASELINE CANDIDATE [--workers 1,4] [--cover actions,guards]
         [--root SPOCK_CHECKOUT] [--extra SPEC:MODEL ...] [--timeout SECONDS]
+        [--baseline-env KEY=VALUE ...]
+
+The same binary twice with `--baseline-env SPOCK_PACK=0` checks packed seen sets against
+plain ones in every mode, `--cover` included, which an older baseline may not have.
 
 Each check runs with `--json --no-cache`. With `--cover MODE`, it also compares that
 mode's report: the counts, and the coverage section with each witness's length (which
@@ -15,6 +19,7 @@ compared). Exits 1 on any difference and prints a table either way.
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -39,14 +44,20 @@ BENCH = [
 ]
 
 
-def run(binary, spec, model, workers, cover, timeout):
+# Coverage keys that describe the model, not the search, and may be new in a candidate.
+IGNORED = {"hidden"}
+
+
+def run(binary, spec, model, workers, cover, timeout, env=None):
     args = [binary, "check", str(spec), "--model", model, "--json", "--no-cache"]
     args += ["--workers", str(workers)]
     if cover:
         args += ["--cover", cover]
     start = time.monotonic()
     try:
-        out = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout, env={**os.environ, **(env or {})}
+        )
     except subprocess.TimeoutExpired:
         return {"error": f"timeout after {timeout} s"}, timeout
     took = time.monotonic() - start
@@ -72,6 +83,8 @@ def key(report):
     if cov is not None:
         summary = {}
         for name, value in cov.items():
+            if name in IGNORED:
+                continue
             if isinstance(value, list):
                 summary[name] = sorted(
                     json.dumps(_shape(v), sort_keys=True) for v in value
@@ -102,7 +115,15 @@ def main():
     ap.add_argument("--extra", nargs="*", default=[], help="SPEC_PATH:MODEL pairs")
     ap.add_argument("--no-bench", action="store_true")
     ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument(
+        "--baseline-env",
+        nargs="*",
+        default=[],
+        help="KEY=VALUE set only for the baseline, e.g. SPOCK_PACK=0 to diff one build "
+        "with packed seen sets off",
+    )
     a = ap.parse_args()
+    base_env = dict(kv.split("=", 1) for kv in a.baseline_env)
 
     root = Path(a.root)
     cases = [] if a.no_bench else [
@@ -118,7 +139,7 @@ def main():
     for spec, model in cases:
         for mode in modes:
             for w in workers:
-                ra, ta = run(a.baseline, spec, model, w, mode, a.timeout)
+                ra, ta = run(a.baseline, spec, model, w, mode, a.timeout, base_env)
                 rb, tb = run(a.candidate, spec, model, w, mode, a.timeout)
                 ka, kb = key(ra), key(rb)
                 same = ka == kb
@@ -130,8 +151,11 @@ def main():
                     flush=True,
                 )
                 if not same:
-                    print(f"  baseline:  {json.dumps(ka, sort_keys=True)[:2000]}", file=sys.stderr)
-                    print(f"  candidate: {json.dumps(kb, sort_keys=True)[:2000]}", file=sys.stderr)
+                    for field in sorted(set(ka) | set(kb)):
+                        va, vb = ka.get(field), kb.get(field)
+                        if va != vb:
+                            print(f"  {field}: baseline {json.dumps(va)[:300]}", file=sys.stderr)
+                            print(f"  {field}: candidate {json.dumps(vb)[:300]}", file=sys.stderr)
     print(f"\n{differ} differ")
     sys.exit(1 if differ else 0)
 
