@@ -7,10 +7,10 @@ pub mod hash;
 pub mod probability;
 pub mod report;
 pub mod requires;
-pub mod writes;
 pub mod seen;
 pub(crate) mod store;
 pub mod word;
+pub mod writes;
 
 mod bitvec;
 pub(crate) mod branch;
@@ -98,6 +98,14 @@ pub fn walk(
     walk: walk::Walk,
 ) -> (Report, Option<Coverage>) {
     search::walk(program, options, Backend::default(), walk)
+}
+
+/// The shortest behaviors to the states a replay of `reach`'s inputs goes through
+/// ([`walk::Reach`]): the initial states are checked as `check` checks them, the inputs
+/// replayed, then the levels searched until each of those states is found. What it found is
+/// left in `reach.found`; the report says why the search stopped short, if it did.
+pub fn reach(program: &spock_ir::Program, options: &Options, reach: &walk::Reach<'_>) -> Report {
+    search::reach(program, options, Backend::default(), reach)
 }
 
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,
