@@ -564,11 +564,14 @@ impl Session {
             Ok(compiled) => compiled,
             Err(err) => return Err(error(err.message, err.span)),
         };
-        // The actions that name a step: the innermost ones `next` reaches through calls on
-        // `self` in tail position. An event, or `hidden`, naming another would match no step.
+        // The actions that name a step: those `next` reaches through calls on `self` in tail
+        // position, the innermost and each on the way to it. An event, or `hidden`, naming
+        // another would match no step.
         let mut steps = vec![false; program.actions.len()];
         for site in &compiled.code.sites {
-            steps[site.action as usize] = true;
+            for (action, ..) in site.names() {
+                steps[action as usize] = true;
+            }
         }
         let mut hidden = vec![false; program.actions.len()];
         for action in &program.model.hidden {
@@ -1250,13 +1253,16 @@ fn lookup(store: &Store, map: Word, key: Word) -> Option<Word> {
 }
 
 /// The words of the arguments at `site`: a register's, or `Word::ABSENT` for the current or
-/// the next state.
+/// the next state. The innermost action's come first, then those of each action a line may
+/// also name the step by ([`Site::names`]).
 fn args_of(site: &Site, regs: &[Word], out: &mut Vec<Word>) {
     out.clear();
-    out.extend(site.args.iter().map(|arg| match arg {
-        Arg::Reg(reg) => regs[*reg as usize],
-        Arg::Cur | Arg::Next => Word::ABSENT,
-    }));
+    for (_, args, _) in site.names() {
+        out.extend(args.iter().map(|arg| match arg {
+            Arg::Reg(reg) => regs[*reg as usize],
+            Arg::Cur | Arg::Next => Word::ABSENT,
+        }));
+    }
 }
 
 /// The step a state is from the one before: the site that took it, and its arguments' words.
@@ -1376,7 +1382,7 @@ impl Matcher<'_, '_> {
     /// the step from `cur` to `next`.
     fn args_match(
         &self,
-        site: &Site,
+        site: &[Arg],
         args: &[Word],
         cur: &[Word],
         next: &[Word],
@@ -1386,10 +1392,29 @@ impl Matcher<'_, '_> {
         let state = |pat: &ArgPat, slots: &[Word], overflow: Option<&[Option<Word>]>| {
             pat.state.as_ref().is_none_or(|s| self.state_matches(slots, overflow, s))
         };
-        site.args.iter().zip(args).zip(pats).all(|((arg, w), pat)| match arg {
+        site.iter().zip(args).zip(pats).all(|((arg, w), pat)| match arg {
             Arg::Reg(_) => word_matches(self.store, *w, &pat.value),
             Arg::Cur => state(pat, cur, None),
             Arg::Next => state(pat, next, overflow),
+        })
+    }
+
+    /// Whether the step at `site`, `args` as [`args_of`] gives them, is one a line naming
+    /// `action` with `pats` names: by its innermost action or by one that reached it through
+    /// tail calls on `self`.
+    #[allow(clippy::too_many_arguments)]
+    fn named_by(
+        &self,
+        site: &Site,
+        args: &[Word],
+        cur: &[Word],
+        next: &[Word],
+        overflow: Option<&[Option<Word>]>,
+        action: u32,
+        pats: &[ArgPat],
+    ) -> bool {
+        site.names().any(|(a, these, at)| {
+            a == action && self.args_match(these, &args[at..], cur, next, overflow, pats)
         })
     }
 
@@ -1720,12 +1745,12 @@ impl<'s> Check<'_, 's> {
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
             *generated += 1;
             let site = m.site(emitted.site);
-            if site.action != *action {
+            if site.names().all(|(a, ..)| a != *action) {
                 return Ok(true);
             }
             args_of(site, emitted.regs, &mut args);
             let overflow = emitted.overflow;
-            found = m.args_match(site, &args, &cur, succ, overflow, pats)
+            found = m.named_by(site, &args, &cur, succ, overflow, *action, pats)
                 && m.state_matches(succ, overflow, &line.state);
             Ok(!found)
         });
@@ -1849,7 +1874,10 @@ impl<'s> Check<'_, 's> {
                 if !hidden
                     && !any_action
                     && heads.iter().all(|&i| {
-                        m.lines[i].action.as_ref().is_some_and(|(a, _)| *a != site.action)
+                        m.lines[i]
+                            .action
+                            .as_ref()
+                            .is_some_and(|(a, _)| site.names().all(|(n, ..)| n != *a))
                     })
                 {
                     return Ok(true);
@@ -1861,8 +1889,7 @@ impl<'s> Check<'_, 's> {
                     let line = &m.lines[i];
                     let named = line.action.as_ref();
                     matched[h] = named.is_none_or(|(action, pats)| {
-                        *action == site.action
-                            && m.args_match(site, &args, &cur, succ, overflow, pats)
+                        m.named_by(site, &args, &cur, succ, overflow, *action, pats)
                     }) && mapped(h, succ)
                         && m.state_matches(succ, overflow, &line.state);
                     if matched[h] && first.is_none() {
@@ -2120,14 +2147,14 @@ impl<'s> Check<'_, 's> {
             return Ok(Why::Differs { step: candidate.map(step), differences });
         };
         let of_action: Vec<&Succ> =
-            succs.iter().filter(|s| m.site(s.site).action == *action).collect();
+            succs.iter().filter(|s| m.site(s.site).names().any(|(a, ..)| a == *action)).collect();
         if of_action.is_empty() {
             return Ok(Why::NotEnabled);
         }
         let with_args: Vec<&Succ> = of_action
             .iter()
             .copied()
-            .filter(|s| m.args_match(m.site(s.site), &s.args, &cur, &s.slots, None, pats))
+            .filter(|s| m.named_by(m.site(s.site), &s.args, &cur, &s.slots, None, *action, pats))
             .collect();
         if with_args.is_empty() {
             let mut args: Vec<Vec<Value>> = Vec::new();

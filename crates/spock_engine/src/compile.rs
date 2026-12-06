@@ -1065,6 +1065,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             inner.set_at(LocalId(i as u32), bind, scope.depth(arg));
             binds.push(bind);
         }
+        // In the log action a chain of calls is the line's steps, one per call. An action it
+        // calls that chains calls would make them one step of its own: a chain means what it
+        // says only where the log action writes it, so it is refused anywhere else.
+        if self.log_naming
+            && let Some((first, then_action)) = chained(&self.body(action))
+        {
+            let name = |id: ActionId| p.actions[id.index()].name.as_str();
+            let message = format!(
+                "{} steps by {} from the state {} gave, and the log action reaches it: a \
+                 line's chain of steps is written in the log action itself, where each call is \
+                 one of the line's steps",
+                a.name,
+                name(then_action),
+                name(first)
+            );
+            return Err(Error::new(message).at(a.span));
+        }
         let tail =
             matches!(then, Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == local);
         // A frame that names has the current state as `self`, so a call on `self` is one whose
@@ -1142,8 +1159,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     }
                     None => self.actions.iter().rev().find(|f| f.names).cloned(),
                 };
+                // The frames between the model's entry (`next`, `init`) and the namer that
+                // also name: the actions a line may name the step by.
+                let outer: Vec<Frame> = match self.log_naming {
+                    true => Vec::new(),
+                    false => {
+                        let naming: Vec<&Frame> =
+                            self.actions.iter().skip(1).filter(|f| f.names).collect();
+                        naming[..naming.len().saturating_sub(1)]
+                            .iter()
+                            .map(|&f| f.clone())
+                            .collect()
+                    }
+                };
                 let Frame { action, args: binds, .. } = namer.expect("an action being compiled");
-                let site = self.site(action, &binds);
+                let site = self.site(action, &binds, &outer);
                 self.emit(Inst::Emit { mask, site });
             }
             Yield::Cont { reg, at } => {
@@ -1190,20 +1220,26 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// The site of a step `action` takes with the arguments `binds`.
-    fn site(&mut self, action: ActionId, binds: &[Bind]) -> u32 {
-        let args = binds.iter().map(|bind| match bind {
-            Bind::Reg(reg) => Arg::Reg(*reg),
-            Bind::State(Src::Cur) => Arg::Cur,
-            Bind::State(Src::Next) => Arg::Next,
-        });
-        self.code.sites.push(Site { action: action.0, args: args.collect() });
+    fn site(&mut self, action: ActionId, binds: &[Bind], outer: &[Frame]) -> u32 {
+        let args = |binds: &[Bind]| {
+            binds
+                .iter()
+                .map(|bind| match bind {
+                    Bind::Reg(reg) => Arg::Reg(*reg),
+                    Bind::State(Src::Cur) => Arg::Cur,
+                    Bind::State(Src::Next) => Arg::Next,
+                })
+                .collect::<Vec<_>>()
+        };
+        let outer = outer.iter().map(|f| (f.action.0, args(&f.args))).collect();
+        self.code.sites.push(Site { action: action.0, args: args(binds), outer });
         self.code.sites.len() as u32 - 1
     }
 
     /// Sets the state `e`, a step of a chained line that `frame` made, aside (`Inst::Note`).
     fn note(&mut self, e: &Expr, scope: &mut Scope, frame: &Frame) -> R<()> {
         let mask = self.build_next(e, scope)?;
-        let site = self.site(frame.action, &frame.args);
+        let site = self.site(frame.action, &frame.args, &[]);
         self.emit(Inst::Note { mask, site });
         Ok(())
     }
@@ -2486,6 +2522,37 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
         Ok(out)
     }
+}
+
+/// A call in `body` on the state an earlier call in it gave, if there is one: the earlier
+/// call's action and the later's.
+fn chained(body: &Step) -> Option<(ActionId, ActionId)> {
+    let mut todo: Vec<(&Step, Vec<(LocalId, ActionId)>)> = vec![(body, Vec::new())];
+    while let Some((step, bound)) = todo.pop() {
+        match step {
+            Step::Yield(_) | Step::Stop | Step::Random { .. } => {}
+            Step::Let { then, .. } | Step::OneOf { then, .. } => todo.push((then, bound)),
+            Step::Any(branches) => todo.extend(branches.iter().map(|b| (b, bound.clone()))),
+            Step::If { then, otherwise, .. } => {
+                todo.push((then, bound.clone()));
+                todo.push((otherwise, bound));
+            }
+            Step::Match { arms, .. } => todo.extend(arms.iter().map(|(_, a)| (a, bound.clone()))),
+            Step::Bind { local, action, args, then } => {
+                let from = args.first().and_then(|a| match a.kind {
+                    ExprKind::Local(l) => bound.iter().find(|(b, _)| *b == l),
+                    _ => None,
+                });
+                if let Some(&(_, first)) = from {
+                    return Some((first, *action));
+                }
+                let mut bound = bound;
+                bound.push((*local, *action));
+                todo.push((then, bound));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

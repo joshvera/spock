@@ -211,13 +211,20 @@ impl SymmetrySite {
     }
 
     /// A warning for each `choose` the search runs that may break the model's symmetry.
-    fn warnings(&self, program: &ir::Program) -> Vec<Diagnostic> {
+    fn warnings(&self, program: &ir::Program) -> Vec<crate::Warning> {
         let breakers = crate::symmetry::breakers(program, &program.model.symmetry);
         breakers.iter().map(|b| self.warning(program, b)).collect()
     }
 
-    fn warning(&self, program: &ir::Program, b: &crate::symmetry::Breaker) -> Diagnostic {
-        let ty = &program.def(b.ty).name;
+    fn warning(&self, program: &ir::Program, b: &crate::symmetry::Breaker) -> crate::Warning {
+        let mut names: Vec<&str> = b.types.iter().map(|t| program.def(*t).name.as_str()).collect();
+        names.sort();
+        let ty = &match names.as_slice() {
+            [one] => one.to_string(),
+            [init @ .., last] => format!("{} and {last}", init.join(", ")),
+            [] => String::new(),
+        };
+        let any_ty = names.join(" or ");
         let message = format!(
             "symmetry over {ty} may be unsound: `choose` picks the least match in spock's \
              order, which compares {ty}'s atoms, so if several values can match, renaming \
@@ -231,28 +238,27 @@ impl SymmetrySite {
         {
             d = d.note(at, format!("model {} declares the symmetry here", self.model));
         }
-        d = d.note(
-            span,
-            format!(
-                "fix: make the condition pin one value (`x == e`), pick by a value that holds \
-                 no {ty}, or make the pick an input (`any x in S` in an action); else remove \
-                 {ty} from `symmetry`"
-            ),
+        let fix = format!(
+            "make the condition pin one value (`x == e`), pick by a value that holds no {any_ty}, \
+             or make the pick an input (`any x in S` in an action); else remove {ty} from \
+             `symmetry`"
         );
-        let check = match self.plain.as_slice() {
+        let verify = match self.plain.as_slice() {
             [] => format!(
-                "verify: add a sibling model without the symmetry, \
+                "add a sibling model without the symmetry, \
                  `model {0}_plain {{ ..{0}; symmetry = []; }}`, and check that it gives the \
                  same answer",
                 self.model
             ),
             names => format!(
-                "verify: model {} checks this spec without a symmetry; check that it gives \
-                 the same answer",
+                "model {} checks this spec without a symmetry; check that it gives the same \
+                 answer",
                 names.join(", model ")
             ),
         };
-        d.note(span, check)
+        let diagnostic =
+            d.note(span, format!("fix: {fix}")).note(span, format!("verify: {verify}"));
+        crate::Warning { code: "symmetry-choose", diagnostic, fix, verify }
     }
 }
 

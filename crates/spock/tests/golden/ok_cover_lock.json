@@ -5,6 +5,7 @@
       "actions": [
         {
           "action": "State::step",
+          "id": "1829031a8a34",
           "trace": [
             {
               "action": null,
@@ -59,6 +60,7 @@
           },
           "condition": "self.lock == 1",
           "form": "unique_cause",
+          "id": "3b9e99115325",
           "part": null,
           "probe": {
             "action": "State::step",
@@ -148,6 +150,7 @@
       ],
       "hidden": [],
       "searches": 2,
+      "truncated": [],
       "unreachable": [],
       "unreachable_within_constraints": [],
       "writes": [
@@ -159,6 +162,7 @@
             "line": 21
           },
           "expression": "L1",
+          "id": "4224aea528b4",
           "input": {
             "action": "State::step",
             "args": [
@@ -197,6 +201,7 @@
             "line": 21
           },
           "expression": "L1",
+          "id": "b4258c858ca8",
           "mutant": 2,
           "op": "keep-old-when-set",
           "status": "unreachable",
@@ -211,6 +216,7 @@
             "line": 24
           },
           "expression": "0",
+          "id": "924b103cd2ef",
           "input": {
             "action": "State::step",
             "args": [
@@ -268,6 +274,7 @@
             "line": 24
           },
           "expression": "0",
+          "id": "6c9770d93def",
           "mutant": 4,
           "op": "keep-old-when-set",
           "status": "unreachable",
@@ -282,6 +289,7 @@
             "line": 24
           },
           "expression": "Cs",
+          "id": "fa1b4b55c707",
           "input": {
             "action": "State::step",
             "args": [
@@ -339,6 +347,7 @@
             "line": 24
           },
           "expression": "Cs",
+          "id": "8fdb8059fdc8",
           "input": {
             "action": "State::step",
             "args": [
@@ -396,6 +405,7 @@
             "line": 26
           },
           "expression": "L2",
+          "id": "d5bd082279aa",
           "input": {
             "action": "State::step",
             "args": [
@@ -472,6 +482,7 @@
             "line": 26
           },
           "expression": "L2",
+          "id": "821b9df4a626",
           "input": {
             "action": "State::step",
             "args": [
@@ -548,6 +559,7 @@
             "line": 27
           },
           "expression": "1",
+          "id": "0548d625889b",
           "input": {
             "action": "State::step",
             "args": [
@@ -643,6 +655,7 @@
             "line": 27
           },
           "expression": "1",
+          "id": "b8d4c2bbd36f",
           "input": {
             "action": "State::step",
             "args": [
@@ -738,6 +751,7 @@
             "line": 27
           },
           "expression": "L0",
+          "id": "182ce95a0dff",
           "input": {
             "action": "State::step",
             "args": [
@@ -833,6 +847,7 @@
             "line": 27
           },
           "expression": "L0",
+          "id": "b3369e94f6f7",
           "input": {
             "action": "State::step",
             "args": [

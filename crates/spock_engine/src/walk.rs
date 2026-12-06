@@ -129,6 +129,39 @@ pub struct Reach<'a> {
     pub found: Mutex<Reached>,
 }
 
+/// What a case says the model does with one of its inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// The model takes it.
+    Taken,
+    /// The model refuses it: no step of its action with its arguments is enabled.
+    Refused,
+    /// Either: a step the implementation can't be told to take or refuse.
+    Either,
+}
+
+/// A case to replay (`spock cases check`): its inputs, each an action and its arguments, and
+/// what the model must do with each, from some initial state.
+pub struct Replay<'a> {
+    /// What the model must do with each input, in order.
+    pub expect: &'a [Expect],
+    /// Whether the `i`th input is a step of `action` with `args`.
+    pub matches: &'a (dyn Fn(usize, spock_ir::ActionId, &[crate::Value]) -> bool + Sync),
+    /// Where the model first disagrees with the case, once it has run: the first input no
+    /// behavior of the model so far does as the case expects. `None` when one agrees with every
+    /// input.
+    pub found: Mutex<Option<Disagreement>>,
+}
+
+/// The first input of a [`Replay`] the model doesn't take as the case expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disagreement {
+    /// Its place in the case.
+    pub input: usize,
+    /// Whether the model took it (the case expected a refusal) or refused it.
+    pub taken: bool,
+}
+
 /// What a [`Reach`] found.
 #[derive(Debug, Default, Clone)]
 pub struct Reached {

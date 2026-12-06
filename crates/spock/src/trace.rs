@@ -213,7 +213,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
                 false,
                 &program,
                 &lines,
-                spock_report::mapped_by(&program, &trace),
+                trace.mapped,
                 &report,
                 location,
                 coverage.as_ref(),
@@ -564,7 +564,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
                 unmatched: &unmatched,
             },
         };
-        let mapped = logs.logs.iter().find_map(|l| spock_report::mapped_by(&program, &l.trace));
+        let mapped = logs.logs.iter().find_map(|l| l.trace.mapped);
         let text = json::trace_report(
             spec,
             &checked,

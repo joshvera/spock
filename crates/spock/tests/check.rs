@@ -556,14 +556,14 @@ fn cover_writes_finds_a_state_that_tells_each_wrong_write_apart() {
         "#,
     )
     .unwrap();
-    let pins = dir.path().join("pins");
+    let cases = dir.path().join("cases");
     let (code, report) = json(&[
         "check",
         spec.to_str().unwrap(),
         "--cover",
         "writes",
-        "--pin",
-        pins.to_str().unwrap(),
+        "--cases",
+        cases.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "{report}");
     let writes: Vec<(&str, &str, &str, Option<usize>)> = report["coverage"]["writes"]
@@ -593,16 +593,15 @@ fn cover_writes_finds_a_state_that_tells_each_wrong_write_apart() {
         ]
     );
     // The case ends in the input the action takes there, and holds no state.
-    let case: Value =
-        serde_json::from_str(&std::fs::read_to_string(pins.join("pick.write3.json")).unwrap())
-            .unwrap();
+    let min = json!({"expression": "self.seen.max()", "with": "min"});
+    let case = case_inputs(&cases, "write", "State::pick", Some(&min));
     assert_eq!(
         case,
-        json!([
-            {"action": "State::add", "args": [1]},
-            {"action": "State::add", "args": [2]},
-            {"action": "State::pick", "args": []},
-        ])
+        Some(json!([
+            {"action": "State::add", "args": [1], "expect": "taken"},
+            {"action": "State::add", "args": [2], "expect": "taken"},
+            {"action": "State::pick", "args": [], "expect": "taken"},
+        ]))
     );
 }
 
@@ -773,38 +772,80 @@ fn cover_conditions_on_a_cut_paxos_claims_nothing_unreachable() {
 }
 
 #[test]
-fn cover_requires_pins_cases_and_keeps_existing_ones() {
+fn cover_guards_writes_cases_and_keeps_existing_ones() {
     let dir = tempfile::tempdir().expect("a temporary directory").keep().join("cases");
     let out = dir.to_str().expect("a path");
     let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"];
-    let pin = |extra: &[&str]| {
+    let write = |extra: &[&str]| {
         let mut all = args.to_vec();
-        all.extend_from_slice(&["--pin", out]);
+        all.extend_from_slice(&["--cases", out]);
         all.extend_from_slice(extra);
         spock(&all)
     };
-    let first = pin(&[]);
+    let first = write(&[]);
     assert_eq!(first.code, 0, "{}", first.stderr);
-    let case: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("phase1b.guard1.json")).expect("a case"),
-    )
-    .expect("JSON");
-    // Inputs only: a 1a in ballot 0, a1's promise, then the same promise again.
+    // Inputs only: a 1a in ballot 0, a1's promise, then the same promise again, refused.
     assert_eq!(
-        case,
-        json!([
-            { "action": "State::phase1a", "args": [0] },
-            { "action": "State::phase1b", "args": ["a1"] },
-            { "action": "State::phase1b", "args": ["a1"] },
-        ])
+        case_inputs(&dir, "guard", "State::phase1b", None),
+        Some(json!([
+            { "action": "State::phase1a", "args": [0], "expect": "taken" },
+            { "action": "State::phase1b", "args": ["a1"], "expect": "taken" },
+            { "action": "State::phase1b", "args": ["a1"], "expect": "refused" },
+        ]))
     );
-    assert_eq!(pin(&[]).code, 0, "an identical rerun keeps the cases");
-    std::fs::write(dir.join("phase1a.json"), "[]\n").expect("write");
-    let changed = pin(&[]);
-    assert_ne!(changed.code, 0);
-    assert!(changed.stderr.contains("phase1a.json"), "{}", changed.stderr);
-    assert_eq!(std::fs::read_to_string(dir.join("phase1a.json")).expect("kept"), "[]\n");
+    assert_eq!(write(&[]).code, 0, "an identical rerun keeps the cases");
+    let checked = spock(&["cases", "check", out]);
+    assert_eq!(checked.code, 0, "{}{}", checked.stdout, checked.stderr);
+    // A case whose goal now gives other inputs is kept, and the run exits 21.
+    let id = manifest_goal(&dir, "action", "State::phase1a", None).expect("a goal")["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let path = dir.join(format!("{id}.json"));
+    let mut case: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    case["inputs"] = json!([]);
+    let text = serde_json::to_string_pretty(&case).unwrap();
+    std::fs::write(&path, &text).expect("write");
+    let changed = write(&[]);
+    assert_eq!(changed.code, 21);
+    assert!(changed.stderr.contains(&format!("{id}.json")), "{}", changed.stderr);
+    assert_eq!(std::fs::read_to_string(&path).expect("kept"), text);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cases_check_says_which_input_the_spec_now_takes_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("dial.spock");
+    let source = r#"
+        struct State { x: 0..=2, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action turn(self) -> State { State { ..self, x: (self.x + 1) % 3 } }
+            action stop(self) -> State {
+                require !self.done;
+                require self.x == 0 || self.x == 1;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.turn(), self.stop() } }
+        }
+        model dial { init = State::init; next = State::next; deadlock = false; }
+        "#;
+    std::fs::write(&spec, source).unwrap();
+    let cases = dir.path().join("cases");
+    let (s, c) = (spec.to_str().unwrap(), cases.to_str().unwrap());
+    let run = spock(&["check", s, "--cover", "guards,conditions", "--cases", c]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (code, agree) = json(&["cases", "check", c]);
+    assert_eq!(code, 0, "{agree}");
+    assert!(agree["conflicts"].as_array().unwrap().is_empty(), "{agree}");
+    // x == 1 no longer lets stop through: the row where it decided alone now conflicts.
+    std::fs::write(&spec, source.replace("self.x == 0 || self.x == 1", "self.x == 0")).unwrap();
+    let (code, report) = json(&["cases", "check", c]);
+    assert_eq!(code, 21, "{report}");
+    let conflicts = report["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{report}");
+    assert!(conflicts[0]["why"].as_str().unwrap().contains("the model refuses it"), "{report}");
 }
 
 #[test]
@@ -1087,13 +1128,13 @@ fn a_spent_budget_reports_the_same_on_any_number_of_workers() {
 }
 
 #[test]
-fn pinning_after_a_spent_budget_then_topping_up_equals_one_full_pin() {
+fn cases_after_a_spent_budget_then_topping_up_equal_one_full_run() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let (cut, full) = (root.path().join("cut"), root.path().join("full"));
     let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"];
     let pin = |dir: &std::path::Path, extra: &[&str]| {
         let mut all = args.to_vec();
-        all.extend_from_slice(&["--pin", dir.to_str().expect("a path")]);
+        all.extend_from_slice(&["--cases", dir.to_str().expect("a path")]);
         all.extend_from_slice(extra);
         spock(&all)
     };
@@ -1102,14 +1143,15 @@ fn pinning_after_a_spent_budget_then_topping_up_equals_one_full_pin() {
     assert!(first.stderr.contains("not reached within the budget"), "{}", first.stderr);
     let written = std::fs::read_dir(&cut).expect("cases").count();
     assert!(written > 0);
-    // The JSON says what --pin did: here every case is already there.
+    // The JSON says what --cases did: here every case is already there.
     let (code, report) = json(
-        &[&args[..], &["--pin", cut.to_str().expect("a path"), "--max-distinct", "30"]].concat(),
+        &[&args[..], &["--cases", cut.to_str().expect("a path"), "--max-distinct", "30"]].concat(),
     );
     assert_ne!(code, 0, "{report}");
-    let pins = &report["coverage"]["pins"];
+    let pins = &report["coverage"]["cases"];
+    // The files the cut run wrote are its cases and the manifest.
     assert_eq!(pins["written"].as_array().expect("written").len(), 0, "{pins}");
-    assert_eq!(pins["identical"].as_array().expect("identical").len(), written, "{pins}");
+    assert_eq!(pins["identical"].as_array().expect("identical").len(), written - 1, "{pins}");
     assert!(pins["conflicts"].as_array().expect("conflicts").is_empty(), "{pins}");
     // A full run adds the rest and keeps what the cut run wrote.
     assert_eq!(pin(&cut, &[]).code, 0);
@@ -1131,10 +1173,11 @@ fn pinning_after_a_spent_budget_then_topping_up_equals_one_full_pin() {
 }
 
 #[test]
-fn a_budget_that_hides_a_short_circuit_fallback_pins_no_conflicting_case() {
-    // `stop`'s third require divides by zero at x == 4, five steps in. A search the budget
-    // stops before then keeps unique-cause goals; a full one falls back to short-circuit
-    // goals. The two are different goals with different cases, so neither replaces the other.
+fn a_budget_that_hides_a_short_circuit_fallback_writes_no_conflicting_case() {
+    // `stop`'s third require divides by zero at x == 4, five steps in, so require 2 has no
+    // unique-cause witness and a full search falls back to its short-circuit one. A search
+    // the budget stops never falls back, since a larger budget might reach the unique-cause
+    // goal: its cases are ones a full run writes too.
     let dir = tempfile::tempdir().expect("a temporary directory");
     let spec = dir.path().join("deep.spock");
     std::fs::write(
@@ -1162,16 +1205,21 @@ fn a_budget_that_hides_a_short_circuit_fallback_pins_no_conflicting_case() {
     let cases = dir.path().join("cases");
     let pin = |extra: &[&str]| {
         let mut all = vec!["check", spec.to_str().unwrap(), "--cover", "guards"];
-        all.extend_from_slice(&["--pin", cases.to_str().unwrap()]);
+        all.extend_from_slice(&["--cases", cases.to_str().unwrap()]);
         all.extend_from_slice(extra);
         spock(&all)
     };
+    let guard = |describes: &str| {
+        let describes = json!(describes);
+        case_inputs(&cases, "guard", "State::stop", Some(&describes))
+    };
     let cut = pin(&["--max-distinct", "3"]);
     assert_ne!(cut.code, 0, "{}", cut.stderr);
-    assert!(cases.join("stop.guard1.json").exists(), "{}", cut.stderr);
+    assert!(guard("self.x >= 2").is_some(), "{}", cut.stderr);
+    assert!(guard("self.x != 4").is_none(), "{}", cut.stderr);
     let full = pin(&[]);
     assert_eq!(full.code, 0, "{}", full.stderr);
-    assert!(cases.join("stop.guard2.short.json").exists(), "{}", full.stderr);
+    assert!(guard("self.x != 4").is_some(), "{}", full.stderr);
     let names: Vec<String> = std::fs::read_dir(&cases)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1223,16 +1271,22 @@ fn a_cover_list_is_each_family_in_one_search() {
     assert_eq!(listed["coverage"]["guards"], all["coverage"]["guards"]);
     assert!(listed["coverage"].get("writes").is_none(), "{listed}");
 
-    let pins = dir.path().join("pins");
-    let run = spock(&["check", spec, "--cover", every, "--pin", pins.to_str().unwrap()]);
+    let cases = dir.path().join("cases");
+    let run = spock(&["check", spec, "--cover", every, "--cases", cases.to_str().unwrap()]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    let mut names: Vec<String> = std::fs::read_dir(&pins)
+    // The manifest lists every family's goals, each guard with its case.
+    for action in ["State::bump", "State::take"] {
+        assert!(case_inputs(&cases, "guard", action, None).is_some(), "{action}");
+    }
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(cases.join("goals.json")).unwrap()).unwrap();
+    let families: std::collections::BTreeSet<&str> = manifest["goals"]
+        .as_array()
         .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.contains(".guard"))
+        .iter()
+        .map(|g| g["family"].as_str().unwrap())
         .collect();
-    names.sort();
-    assert_eq!(names, ["bump.guard1.json", "take.guard1.json"]);
+    assert_eq!(families.into_iter().collect::<Vec<_>>(), ["action", "guard", "write"]);
 }
 
 /// `--cover values` and `--cover all` left the trunk (on branch `exp/cover-values`).
@@ -1257,7 +1311,10 @@ fn a_cover_list_needs_no_fallback_search() {
         assert_eq!(all["coverage"][family], one["coverage"][family], "{family}");
     }
     let guards = all["coverage"]["guards"].as_array().unwrap();
-    assert!(guards.iter().all(|g| g["form"] == "unique_cause" && g["status"] == "reached"), "{all}");
+    assert!(
+        guards.iter().all(|g| g["form"] == "unique_cause" && g["status"] == "reached"),
+        "{all}"
+    );
 }
 
 #[test]
@@ -1274,4 +1331,126 @@ fn an_error_says_whether_a_value_was_undefined_or_a_limit_was_hit() {
         json(&["check", path, "--model", "budget", "--max-distinct", "5", "--no-cache"]);
     assert_eq!(code, 20, "{report}");
     assert_eq!(report["outcome"]["cause"], "budget", "{report}");
+}
+
+/// The first goal the manifest in `dir` lists with `family` and `action` (and describing
+/// `describes`, if given).
+fn manifest_goal(
+    dir: &std::path::Path,
+    family: &str,
+    action: &str,
+    describes: Option<&Value>,
+) -> Option<Value> {
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("goals.json")).ok()?).ok()?;
+    manifest["goals"]
+        .as_array()?
+        .iter()
+        .find(|g| {
+            g["family"] == family
+                && g["action"] == action
+                && describes.is_none_or(|d| g["describes"] == *d)
+        })
+        .cloned()
+}
+
+/// The inputs of the case `--cases dir` wrote for [`manifest_goal`], if it has one.
+fn case_inputs(
+    dir: &std::path::Path,
+    family: &str,
+    action: &str,
+    describes: Option<&Value>,
+) -> Option<Value> {
+    let goal = manifest_goal(dir, family, action, describes)?;
+    let name = goal["case"].as_str()?;
+    let case: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(name)).ok()?).ok()?;
+    Some(case["inputs"].clone())
+}
+
+#[test]
+fn a_decision_over_the_row_cap_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("wide.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=7, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action turn(self) -> State { State { ..self, x: (self.x + 1) % 8 } }
+            action stop(self) -> State {
+                require self.x == 0 || self.x == 1 || self.x == 2 || self.x == 3
+                    || self.x == 4 || self.x == 5 || self.x == 6;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.turn(), self.stop() } }
+        }
+        model wide { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "conditions"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["coverage"]["truncated"],
+        json!([{"family": "conditions", "action": "State::stop", "require": 1, "part": null,
+                "conditions": 7, "cap": 6}]),
+        "{report}"
+    );
+    let run = spock(&["check", spec.to_str().unwrap(), "--cover", "conditions"]);
+    assert!(run.stdout.contains("over the cap of 6"), "{}", run.stdout);
+    let (_, plain) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
+    assert_eq!(plain["coverage"]["truncated"], json!([]), "{plain}");
+}
+
+#[test]
+fn cases_check_takes_an_input_named_by_the_action_that_tail_calls() {
+    // `add` and `clear` both step through `set`: a trace names the step `set`, but a driver
+    // calls `add`, so a case says `add`, and its guard's probe is `add` too.
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("tail.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=3 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action set(self, v: 0..=3) -> State { State { x: v } }
+            action add(self) -> State {
+                require self.x < 3;
+                self.set(self.x + 1)
+            }
+            action clear(self) -> State {
+                require self.x > 0;
+                self.set(0)
+            }
+            action next(self) -> State { any { self.add(), self.clear() } }
+        }
+        model tail { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let cases = dir.path().join("cases");
+    let (s, c) = (spec.to_str().unwrap(), cases.to_str().unwrap());
+    let run = spock(&["check", s, "--cover", "guards", "--cases", c]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let add = case_inputs(&cases, "guard", "State::add", None).expect("a case for add's guard");
+    assert_eq!(add.as_array().unwrap().last().unwrap()["action"], "State::add", "{add}");
+    let (code, report) = json(&["cases", "check", c]);
+    assert_eq!(code, 0, "{report}");
+    // Every case agrees whether it names `add` or `set`.
+    let path = cases.join(format!(
+        "{}.json",
+        manifest_goal(&cases, "guard", "State::add", None).unwrap()["id"].as_str().unwrap()
+    ));
+    let mut case: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    case["inputs"] = json!([
+        {"action": "State::add", "args": [], "expect": "taken"},
+        {"action": "State::set", "args": [2], "expect": "taken"},
+        {"action": "State::add", "args": [], "expect": "taken"},
+        {"action": "State::add", "args": [], "expect": "refused"},
+    ]);
+    std::fs::write(&path, case.to_string()).unwrap();
+    let (code, report) = json(&["cases", "check", c]);
+    assert_eq!(code, 0, "{report}");
 }

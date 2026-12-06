@@ -105,6 +105,13 @@ pub fn reach(program: &spock_ir::Program, options: &Options, reach: &walk::Reach
     search::reach(program, options, Backend::default(), reach)
 }
 
+/// Replays a case ([`walk::Replay`]): the initial states are checked as `check` checks them,
+/// then the case's inputs are replayed from each until one agrees with what the case expects of
+/// every input. Where the model disagrees is left in `replay.found`.
+pub fn replay(program: &spock_ir::Program, options: &Options, replay: &walk::Replay<'_>) -> Report {
+    search::replay(program, options, Backend::default(), replay)
+}
+
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,
 /// invariants, and state constraints on every initial state with full TLC parity), returning
 /// either a finished [`Report`] or the decoded constants and initial frontier states for an
