@@ -48,6 +48,16 @@ debug = "line-tables-only"
 codegen-units = 1
 lto = "thin"
 
+# ci/gate.sh's build for the testbed and --cover checks: optimized like release, but
+# incremental, parallel codegen and no LTO, so a rebuild after an engine change takes
+# a fraction of release's time. Not for timing or perf comparisons.
+[profile.gate]
+inherits = "release"
+debug = false
+codegen-units = 16
+lto = false
+incremental = true
+
 # The wasm module (RFD0011): no debug info, every crate optimized as one.
 [profile.wasm-release]
 inherits = "release"

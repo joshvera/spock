@@ -10,19 +10,22 @@ checks before a merge unless the change needs them (below).
     ci/gate.sh --testbed PATH        # or point it at a testbed checkout
     ci/gate.sh --no-testbed          # spock only
 
-About 3 minutes warm, 5 to 7 cold in a 4-vCPU cloud container. It runs:
+About 2.5 minutes on 4 cores after an engine change (seconds when only docs or CI
+changed); the first run in a fresh checkout compiles everything, 5 to 7 minutes. It runs:
 
+0. Nothing, if the branch changes nothing under `crates/`, `specs/`, `examples/`, `Cargo.*`.
 1. `cargo clippy -D warnings` on the workspace without `spock_smt` and `spock_gpu`.
 2. `cargo test` on the workspace without `spock_smt`, `spock_gpu` and the two `spock test`
-   tests that need z3. Nothing in it needs a solver, a GPU or a baseline, so every failure
-   is real: no diffing against a baseline run.
-3. `cargo build --release -p spock-cli`.
+   tests that need z3, in the background while 3 to 5 run. Nothing in it needs a solver, a
+   GPU or a baseline, so every failure is real. Most of its time is compiling and linking
+   the test binaries; `check.rs` is the slowest to run (~55 s).
+3. `cargo build --profile gate -p spock-cli`: release's optimizations without LTO and
+   with incremental builds, about 10 s after a small engine change (release takes ~2 min).
 4. `redteam/perf/verdict_diff.py` with `SPOCK_PACK=0`: the same answers and coverage in
-   `--cover actions,guards,conditions,writes` on small models (Paxos, Multi-Paxos `small`,
-   `sensor_trace`), about 30 s.
-5. The conformance testbed's quick tests against that build (its `ci/gate.sh`): every
-   driver's replay tests except Multi-Paxos's probe and write tiers and Lossy's
-   every-refusal test.
+   every `--cover` mode on Paxos and `sensor_trace`, a few seconds.
+5. The conformance testbed's quick tests against that build (its `ci/gate.sh`, ~45 s):
+   every driver's replay tests except Multi-Paxos's probe, write and value tiers and
+   Lossy's every-refusal test.
 
 CI (`.github/workflows/testbeds.yml`) runs on every push and PR: this gate, the whole
 workspace's tests (only `ci/known-failures.txt` may fail, and a listed test that passes
