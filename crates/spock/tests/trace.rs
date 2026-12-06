@@ -705,10 +705,12 @@ fn a_goal_that_holds_in_every_candidate_state_passes() {
         assert_eq!(code, 0, "{v}");
         assert_eq!(v["version"], 1);
         assert_eq!(v["outcome"]["kind"], "matches");
+        // Right after the last line 1 is in flight; a loss since may have taken it.
+        let closed = serde_json::json!({"holds": "some", "count": 1, "candidates": 2});
         assert_eq!(
             v["goal"],
             serde_json::json!({"name": "State::no_one_in_flight", "holds": "all", "holding": 1,
-                               "candidates": 1})
+                               "candidates": 1, "closed": closed})
         );
         assert!(v.get("gates").is_none(), "{v}");
     }
