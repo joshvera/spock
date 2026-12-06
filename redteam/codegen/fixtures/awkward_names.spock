@@ -4,23 +4,31 @@
 // (redteam/codegen/compile_corpus.py).
 type Result = | Ok | Err(Int)
 type Vec;
+// Named like traits the generated code bounds by (`K: Ord`, `Driver: Sized`).
+type Ord = | Less | More
+type Sized = | Small | Big
 struct Box { kind: Bool, crate: 0..=1, self_: Bool }
-struct State { crate: Box, last: Option<Result>, items: Seq<Vec>, driver: Bool }
+struct State { crate: Box, last: Option<Result>, items: Seq<Vec>, driver: Bool, order: Ord, size: Sized }
 impl State {
     action init() -> State {
         State {
             crate: Box { kind: false, crate: 0, self_: false },
-            last: None, items: [], driver: false,
+            last: None, items: [], driver: false, order: Less, size: Small,
         }
     }
     action close(self, driver: Bool, step: Vec) -> State {
         Self { ..self, driver: driver, items: self.items.push(step) }
     }
     action observe(self, args: Result) -> State { Self { ..self, last: Some(args) } }
+    action sort(self, o: Ord, s: Sized) -> State { Self { ..self, order: o, size: s } }
+    // `new()` in a TypeScript interface is a constructor signature.
+    action new(self) -> State { self }
     action next(self) -> State {
         any {
             any d: Bool, a: Vec { self.close(d, a) },
             self.observe(Ok),
+            any o: Ord, s: Sized { self.sort(o, s) },
+            self.new(),
         }
     }
     fn short(self) -> Bool { self.items.len() <= 1 }
