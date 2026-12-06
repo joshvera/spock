@@ -400,7 +400,11 @@ fn coverage_text(program: &Program, coverage: &spock_engine::Coverage) -> String
         let _ =
             writeln!(text, "  {}: {steps} step{}", name(*id), if steps == 1 { "" } else { "s" });
     }
-    let missed = if coverage.complete { "unreachable" } else { "not reached within the budget" };
+    let missed = match (coverage.complete, coverage.constrained) {
+        (true, false) => "unreachable",
+        (true, true) => "unreachable within the model's constraints",
+        (false, _) => "not reached within the budget",
+    };
     for id in &coverage.unreachable {
         let _ = writeln!(text, "  {}: {missed}", name(*id));
     }
@@ -448,10 +452,10 @@ fn requires_text(
                     "  {name} require {}{} ({cond}): {}",
                     goal.index,
                     part(goal.part),
-                    if goal.complete {
-                        "unreachable from next's calls"
-                    } else {
-                        "not reached within the budget"
+                    match (goal.complete, goal.constrained) {
+                        (true, false) => "unreachable from next's calls",
+                        (true, true) => "unreachable within the model's constraints",
+                        (false, _) => "not reached within the budget",
                     }
                 );
             }
@@ -535,7 +539,11 @@ fn conditions_text(
                         if row.outcome { "taken" } else { "refused" }
                     )
                 }
-                None => "unreachable".to_string(),
+                None => match (d.complete, d.constrained) {
+                    (true, false) => "unreachable".to_string(),
+                    (true, true) => "unreachable within the model's constraints".to_string(),
+                    (false, _) => "not reached within the budget".to_string(),
+                },
             };
             let kind = match row.kind {
                 RowKind::Planned => "",

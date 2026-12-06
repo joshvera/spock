@@ -297,15 +297,22 @@ pub fn coverage_report(
             .collect();
         // Actions no state found takes: unreachable after a complete search, or not reached
         // before the budget (`--max-distinct`) stopped it.
+        // Under state or step constraints, an action a complete search didn't reach is
+        // unreachable only within them.
         let missed: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
-        let (unreachable, not_reached) =
-            if coverage.complete { (missed, Vec::new()) } else { (Vec::new(), missed) };
+        let (unreachable, within, not_reached) = match (coverage.complete, coverage.constrained) {
+            (true, false) => (missed, Vec::new(), Vec::new()),
+            (true, true) => (Vec::new(), missed, Vec::new()),
+            (false, _) => (Vec::new(), Vec::new(), missed),
+        };
         map.insert(
             "coverage".into(),
             serde_json::json!({
                 "complete": coverage.complete,
+                "constrained": coverage.constrained,
                 "actions": actions,
                 "unreachable": unreachable,
+                "unreachable_within_constraints": within,
                 "budget_exhausted": not_reached,
             }),
         );
@@ -361,6 +368,8 @@ pub fn requires_report(
                         "action": program.actions[goal.action.index()].name,
                         "args": serde_json::to_value(&args).expect("arguments are JSON"),
                     });
+                } else if goal.complete && goal.constrained {
+                    value["status"] = "unreachable_within_constraints".into();
                 } else if goal.complete {
                     value["status"] = "unreachable".into();
                     value["unreachable"] = serde_json::Value::Bool(true);
@@ -421,6 +430,8 @@ pub fn conditions_report(
                                 "args": serde_json::to_value(&args).expect("arguments are JSON"),
                             });
                             value["status"] = "reached".into();
+                        } else if d.complete && d.constrained {
+                            value["status"] = "unreachable_within_constraints".into();
                         } else if d.complete {
                             value["status"] = "unreachable".into();
                             value["unreachable"] = serde_json::Value::Bool(true);

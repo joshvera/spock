@@ -70,6 +70,9 @@ pub struct Decision {
     /// without a witness has none `depth` steps long or shorter, and no row replaces it.
     pub complete: bool,
     pub depth: usize,
+    /// Whether the model has state or step constraints: a row a complete search didn't
+    /// reach is unreachable within them.
+    pub constrained: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,10 +275,12 @@ pub fn cover_conditions(
         }
     }
     let (form, planned, coverage) = found.expect("the masking form returns or is found");
-    let (complete, depth) = (coverage.complete, coverage.depth);
+    let (complete, depth, constrained) = (coverage.complete, coverage.depth, coverage.constrained);
     let reached: HashMap<ActionId, Vec<State>> = coverage.witnesses.into_iter().collect();
-    let decisions =
-        planned.into_iter().map(|p| decide(p, form, &reached, complete, depth)).collect();
+    let decisions = planned
+        .into_iter()
+        .map(|p| decide(p, form, &reached, complete, depth, constrained))
+        .collect();
     (report, Some((actions, decisions)))
 }
 
@@ -291,6 +296,7 @@ fn decide(
     reached: &HashMap<ActionId, Vec<State>>,
     complete: bool,
     depth: usize,
+    constrained: bool,
 ) -> Decision {
     let witness = |goal: ActionId| {
         reached.get(&goal).cloned().map(|mut trace| {
@@ -443,6 +449,7 @@ fn decide(
         form,
         complete,
         depth,
+        constrained,
     }
 }
 

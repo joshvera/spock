@@ -719,3 +719,83 @@ fn cover_guards_under_a_symmetry_reaches_what_the_plain_model_does_with_real_wit
         assert_eq!(run.code, 0, "{goal}\n{}{}", run.stdout, run.stderr);
     }
 }
+
+#[test]
+fn cover_under_a_constraint_reports_unreachable_within_it() {
+    // `bounded` keeps counter <= 2: jump's step and tick's refusal at 10 lie past it, so a
+    // complete search doesn't reach them, but they aren't unreachable in the model (`free`).
+    let dir = tempfile::tempdir().expect("a temporary directory").keep();
+    let spec = dir.join("counter.spock");
+    std::fs::write(&spec, SPEC).expect("write the spec");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    let (code, report) = json(&["check", spec, "--model", "bounded", "--cover", "guards"]);
+    assert_eq!(code, 0, "{report}");
+    let coverage = &report["coverage"];
+    assert_eq!(coverage["complete"], true, "{report}");
+    assert_eq!(coverage["constrained"], true, "{report}");
+    assert_eq!(coverage["unreachable"], json!([]), "{report}");
+    assert_eq!(coverage["unreachable_within_constraints"], json!(["State::jump"]), "{report}");
+    let status = |action: &str| {
+        coverage["guards"]
+            .as_array()
+            .expect("guards")
+            .iter()
+            .find(|g| g["action"] == action)
+            .map(|g| g["status"].clone())
+    };
+    assert_eq!(status("State::tick"), Some(json!("unreachable_within_constraints")));
+    assert_eq!(status("State::jump"), Some(json!("reached")));
+    let (code, report) = json(&["check", spec, "--model", "free", "--cover", "guards"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["constrained"], false, "{report}");
+    assert!(
+        report["coverage"]["guards"]
+            .as_array()
+            .expect("guards")
+            .iter()
+            .all(|g| g["status"] == "reached")
+    );
+    const SPEC: &str = r#"// A counter that steps by one, and an action enabled only past 3. The constraint keeps the
+// search at counter <= 2, so the jump's guard holds of no state it explores.
+struct State {
+    counter: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { counter: 0 }
+    }
+
+    action tick(self) -> State {
+        require self.counter < 10;
+        Self { counter: self.counter + 1 }
+    }
+
+    action jump(self) -> State {
+        require self.counter > 3;
+        Self { counter: 0 }
+    }
+
+    action next(self) -> State {
+        any { self.tick(), self.jump() }
+    }
+
+    fn small(self) -> Bool {
+        self.counter <= 2
+    }
+}
+
+model bounded {
+    init = State::init;
+    next = State::next;
+    constraints = [State::small];
+    deadlock = false;
+}
+
+model free {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+}

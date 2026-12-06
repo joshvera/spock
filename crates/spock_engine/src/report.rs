@@ -63,6 +63,11 @@ pub struct Coverage {
     /// `depth` steps long or shorter.
     #[serde(default)]
     pub depth: usize,
+    /// Whether the model has state or step constraints. The search explores only the states
+    /// they allow, so an action it never reaches is unreachable within them, not in the
+    /// model's own behaviors; every witness is still a behavior of the model.
+    #[serde(default)]
+    pub constrained: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

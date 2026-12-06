@@ -772,6 +772,8 @@ fn run(
                     Ok(mut found) => {
                         found.complete = !search.budget_spent;
                         found.depth = depth as usize;
+                        found.constrained = !shared.compiled.constraints.is_empty()
+                            || !shared.compiled.step_constraints.is_empty();
                         coverage = Some(found);
                     }
                     Err(message) => {
@@ -1338,9 +1340,8 @@ impl Search<'_, '_> {
         // behavior, with the atoms its states had. A goal holds of a state iff it holds of each
         // renaming of it, since the spec can't name an atom of a symmetric type, so a goal no
         // kept state reaches is reached by no state.
-        if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
-            return Err("--cover actions doesn't support state or step constraints yet".into());
-        }
+        // State and step constraints only prune: every witness is a behavior of the model,
+        // and a goal not reached is reported as unreachable within them (`constrained`).
         // The actions a step can be named by: those whose emits yield the state, except init.
         let state = spock_ir::Type::Def(program.state);
         let mut wanted: Vec<u32> = compiled
