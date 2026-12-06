@@ -1,4 +1,5 @@
-//! `spock reach X.spock --inputs FILE [--model NAME] [--max-distinct N] [--json]`: replays a
+//! `spock reach X.spock --inputs FILE [--goal rest|state] [--model NAME] [--max-distinct N]
+//! [--json]`: replays a
 //! behavior's inputs (a pinned case: a JSON array of `{action, args}`) in a model from an
 //! initial state, then searches the model breadth-first for a shortest behavior to each state
 //! the replay went through ([`spock_engine::walk::Reach`]). The search stops once it has found
@@ -30,10 +31,12 @@ pub struct ReachArgs {
     /// The inputs: a JSON array of `{"action": NAME, "args": [..]}`.
     #[arg(long, value_name = "FILE")]
     inputs: String,
-    /// What to search for at each place `i`: `state`, the state the replay is in after `i`
-    /// inputs; or `rest`, any state the inputs from `i` on replay from (each place's shortest
-    /// behavior, then the rest of the inputs, is a behavior of the model either way).
-    #[arg(long, value_name = "GOAL", default_value = "state")]
+    /// What to search for at each place `i`: `rest` (the default), any state the inputs from
+    /// `i` on replay from; or `state`, the state the replay is in after `i` inputs. Each
+    /// place's shortest behavior, then the rest of the inputs, is a behavior of the model
+    /// either way. `rest` is what shortens a shrinker's cases: on models that keep history,
+    /// every state a walk reaches is already at its shortest depth.
+    #[arg(long, value_name = "GOAL", default_value = "rest")]
     goal: String,
     /// Stop the search after this many distinct states.
     #[arg(long, value_name = "N")]
