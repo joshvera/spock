@@ -135,7 +135,7 @@ fn a_constant_outside_its_range_type_is_an_error_at_its_declaration() {
         }
         model m { const N = 5; init = State::init; next = State::next; }";
     let report = check_capped(&load(source, "m"), 1_000);
-    let Outcome::Error { message, span: Some(span), trace } = &report.outcome else {
+    let Outcome::Error { message, span: Some(span), trace, .. } = &report.outcome else {
         panic!("not an error with a location: {:?}", report.outcome);
     };
     assert_eq!(message, "the constant N is outside its type 1..=3");

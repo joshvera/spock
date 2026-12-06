@@ -187,7 +187,7 @@ pub(crate) fn finish(
 /// The goal whose step the error was in: the action named by the step the error's trace
 /// ends in or was about to take. Without one, nothing is left out.
 pub(crate) fn blame(program: &Program, report: &Report, goals: &[&Goal]) -> Option<ActionId> {
-    let Outcome::Error { message, span, trace } = &report.outcome else { return None };
+    let Outcome::Error { message, span, trace, .. } = &report.outcome else { return None };
     if let Some(last) = trace.last().and_then(|s| s.action)
         && goals.iter().any(|g| g.goal == last)
     {
