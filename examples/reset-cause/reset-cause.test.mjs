@@ -26,7 +26,7 @@ function replay(file, options) {
   const spec = local("../reset_cause.spock");
   const run = spawnSync(process.execPath, [local("./node_modules/spock-cli/bin/spock"),
     "trace", spec, "-", "--model", "one_reader", "--json", "--max-states", "8",
-    "--require-all-actions", "--require-all-fields", "--max-stutters", "0"], {
+    "--require-all-fields", "--max-stutters", "0"], {
     env, encoding: "utf8", timeout: 5000, maxBuffer: 256 * 1024,
     input: rows.map(r => JSON.stringify(r)).join("\n") + "\n",
   });

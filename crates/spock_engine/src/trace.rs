@@ -32,7 +32,7 @@ use crate::{
     order::cmp,
     properties,
     report::{State, Value, decode, decode_fields},
-    rt::{Error, Heap},
+    rt::{Error, ErrorKind, Heap},
     search::{failing, panic_message},
     store::{FIRST_LOG2, Store},
     threads::{self, NoStack},
@@ -118,9 +118,27 @@ pub enum Outcome {
     /// No behavior matches the events up to `at`, an index into the trace's events, while
     /// `behavior` matches those before it. `misses` says why the event's step fails from a
     /// few of the states the run could be in before it.
-    Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss> },
+    Diverges {
+        at: usize,
+        behavior: Vec<Matched>,
+        /// Why the event fails from some of the states the run could be in before it: the
+        /// first few, a sample, and one where the step is not a mapping error if any is.
+        misses: Vec<Miss>,
+        /// How many states the run could be in before the event: `misses` is a sample of
+        /// them when it has fewer.
+        states: usize,
+    },
     /// The check couldn't finish: at the event `at`, if it got to one, after `behavior`.
-    Error { message: String, span: Option<Span>, at: Option<usize>, behavior: Vec<Matched> },
+    Error {
+        message: String,
+        span: Option<Span>,
+        at: Option<usize>,
+        behavior: Vec<Matched>,
+        /// Why it is an error: `Budget` when the run could be in more states than
+        /// `max_states` allows (exit 20, as `check` at its budget), else what the spec or the
+        /// engine said.
+        cause: ErrorKind,
+    },
 }
 
 /// What kind of answer an [`Outcome`] is: one name each, which `spock trace` reports as its
@@ -365,7 +383,16 @@ pub(crate) fn validate(
     let joined = crate::threads::on_big_stack(|| run(program, trace, options, started, backend));
     joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
-        failure(started, Outcome::Error { message, span: None, at: None, behavior: Vec::new() })
+        failure(
+            started,
+            Outcome::Error {
+                cause: crate::ErrorKind::Internal,
+                message,
+                span: None,
+                at: None,
+                behavior: Vec::new(),
+            },
+        )
     })
 }
 
@@ -381,7 +408,16 @@ fn run(
     backend: Backend,
 ) -> Report {
     let error = |message: String, at: Option<usize>| {
-        failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
+        failure(
+            started,
+            Outcome::Error {
+                cause: crate::ErrorKind::Internal,
+                message,
+                span: None,
+                at,
+                behavior: Vec::new(),
+            },
+        )
     };
     if trace.events.is_empty() {
         return error("the trace has no events".into(), None);
@@ -527,6 +563,7 @@ impl Session {
         backend: Backend,
     ) -> Result<(Model, Progress), Outcome> {
         let error = |message: String, span: Option<Span>| Outcome::Error {
+            cause: crate::ErrorKind::Internal,
             message,
             span,
             at: None,
@@ -619,14 +656,14 @@ impl Session {
     /// Takes `event`, the trace's next, if some behavior of the model matches the events so
     /// far and it: then the number of states the run could be in after it. Otherwise the
     /// report of why not, its `at` the event's index, and the session is as it was before.
-    pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
+    pub fn push(&mut self, event: &Event) -> Result<usize, Box<Report>> {
         let Session { model, progress } = self;
         let started = Instant::now();
         let pushed =
             threads::on_session_stack(|| progress.push(model, &mut Machines::new(model), event));
         pushed.unwrap_or_else(|no| {
             let outcome = no_stack(no, Some(progress.events.len()));
-            Err(progress.report(started, outcome))
+            Err(Box::new(progress.report(started, outcome)))
         })
     }
 
@@ -680,7 +717,13 @@ impl Session {
 
 /// The error of a session's call that found no stack to run on, at the event `at` for a push.
 fn no_stack(no: NoStack, at: Option<usize>) -> Outcome {
-    Outcome::Error { message: no.to_string(), span: None, at, behavior: Vec::new() }
+    Outcome::Error {
+        cause: crate::ErrorKind::Internal,
+        message: no.to_string(),
+        span: None,
+        at,
+        behavior: Vec::new(),
+    }
 }
 
 impl Progress {
@@ -691,13 +734,18 @@ impl Progress {
         model: &'m Model,
         machines: &mut Machines<'m>,
         event: &Event,
-    ) -> Result<usize, Report> {
+    ) -> Result<usize, Box<Report>> {
         let before = (self.events.len(), self.nodes.len(), self.generated, self.most);
         let at = before.0;
         if let Err(message) = self.read(model, &mut machines.heap, event) {
-            let outcome =
-                Outcome::Error { message, span: None, at: Some(at), behavior: Vec::new() };
-            return Err(self.report(Instant::now(), outcome));
+            let outcome = Outcome::Error {
+                cause: crate::ErrorKind::Internal,
+                message,
+                span: None,
+                at: Some(at),
+                behavior: Vec::new(),
+            };
+            return Err(Box::new(self.report(Instant::now(), outcome)));
         }
         match self.advance(model, machines) {
             Ok(()) => Ok(self.states.len()),
@@ -708,7 +756,7 @@ impl Progress {
                 self.lines.truncate(events);
                 self.nodes.truncate(nodes);
                 (self.generated, self.most) = (generated, most);
-                Err(report)
+                Err(Box::new(report))
             }
         }
     }
@@ -794,13 +842,25 @@ impl Progress {
         if let Err(message) = self.read(model, &mut machines.heap, event) {
             self.events.truncate(before.0);
             self.lines.truncate(before.0);
-            return Err(Outcome::Error { message, span: None, at: Some(i), behavior: Vec::new() });
+            return Err(Outcome::Error {
+                cause: crate::ErrorKind::Internal,
+                message,
+                span: None,
+                at: Some(i),
+                behavior: Vec::new(),
+            });
         }
         if self.lines[i].action.is_none() {
             self.events.truncate(before.0);
             self.lines.truncate(before.0);
             let message = format!("line {}: a refused input names an action", event.line);
-            return Err(Outcome::Error { message, span: None, at: Some(i), behavior: Vec::new() });
+            return Err(Outcome::Error {
+                cause: crate::ErrorKind::Internal,
+                message,
+                span: None,
+                at: Some(i),
+                behavior: Vec::new(),
+            });
         }
         let Machines { heap, vm, checks } = machines;
         let (events, lines) = (&self.events[..], &self.lines[..]);
@@ -854,7 +914,13 @@ impl Progress {
     ) -> Report {
         if self.matched == 0 {
             let message = "the trace has no events".to_owned();
-            let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
+            let outcome = Outcome::Error {
+                cause: crate::ErrorKind::Internal,
+                message,
+                span: None,
+                at: None,
+                behavior: Vec::new(),
+            };
             return self.report(started, outcome);
         }
         let before = (self.nodes.len(), self.generated, self.most);
@@ -2079,7 +2145,9 @@ impl<'s> Check<'_, 's> {
                 Why::Differs { step: Some(step), differences }
             }
         };
-        Outcome::Diverges { at: 0, behavior: Vec::new(), misses: vec![Miss { from: None, why }] }
+        // Before the first event the run is at the start: one place, so no sample.
+        let misses = vec![Miss { from: None, why }];
+        Outcome::Diverges { at: 0, behavior: Vec::new(), misses, states: 1 }
     }
 
     /// The divergence at event `i`, with the states `before` the run could be in before it.
@@ -2092,13 +2160,22 @@ impl<'s> Check<'_, 's> {
     ) -> Outcome {
         let behavior = self.behavior(before[0]);
         let mut misses = Vec::new();
-        for &from in before.iter().take(MISSES) {
+        let mapping = |why: &Why| matches!(why, Why::NotNext { .. } | Why::StepNotNext { .. });
+        for (k, &from) in before.iter().enumerate() {
+            // A mapping error is a claim about every state: past the sample, look on only
+            // while every miss so far is one, and keep the first that isn't.
+            if k >= MISSES && !misses.iter().all(|m: &Miss| mapping(&m.why)) {
+                break;
+            }
             match self.why(heap, vm, i, from) {
-                Ok(why) => misses.push(Miss { from: Some(self.matched_at(from).state), why }),
+                Ok(why) if k < MISSES || !mapping(&why) => {
+                    misses.push(Miss { from: Some(self.matched_at(from).state), why })
+                }
+                Ok(_) => {}
                 Err(stop) => return self.stopped(i, stop),
             }
         }
-        Outcome::Diverges { at: i, behavior, misses }
+        Outcome::Diverges { at: i, behavior, misses, states: before.len() }
     }
 
     /// Why event `i`'s step fails from the state `from`.
@@ -2281,7 +2358,7 @@ impl<'s> Check<'_, 's> {
 
     fn stopped(&self, i: usize, stop: Stop) -> Outcome {
         let line = self.m.events[i];
-        let (message, span, from) = match stop {
+        let (message, span, from, cause) = match stop {
             Stop::Invariant { name, at } => {
                 return Outcome::InvariantViolated { name, at: i, behavior: self.behavior(at) };
             }
@@ -2292,7 +2369,7 @@ impl<'s> Check<'_, 's> {
                 let message = format!(
                     "a state the run could be in at line {line} is outside its type {name}"
                 );
-                (message, None, from)
+                (message, None, from, ErrorKind::Undefined)
             }
             Stop::TooMany { from } => {
                 let message = format!(
@@ -2300,12 +2377,12 @@ impl<'s> Check<'_, 's> {
                      state, or the step's action and its arguments",
                     self.m.max_states
                 );
-                (message, None, from)
+                (message, None, from, ErrorKind::Budget)
             }
-            Stop::Spec { error, from } => (error.message, error.span, from),
+            Stop::Spec { error, from } => (error.message, error.span, from, error.kind),
         };
         let behavior = from.map(|id| self.behavior(id)).unwrap_or_default();
-        Outcome::Error { message, span, at: Some(i), behavior }
+        Outcome::Error { message, span, at: Some(i), behavior, cause }
     }
 
     /// The behavior that reaches the state `id`, from an initial state.

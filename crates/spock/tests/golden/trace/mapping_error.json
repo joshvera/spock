@@ -50,7 +50,8 @@
           }
         }
       }
-    ]
+    ],
+    "states": 1
   },
   "search": "breadth_first",
   "seconds": 0.0,

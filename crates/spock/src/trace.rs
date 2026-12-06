@@ -31,7 +31,10 @@ pub(crate) enum Exit {
     /// `--strict`: more refusals than `--max-inconclusive` are enabled in some but not all of
     /// the states the run could be in.
     Inconclusive = 18,
-    /// The spec, the trace or a flag has an error, or the check stopped.
+    /// The run could be in more states than `--max-states` allows: not an answer, as
+    /// `check` at its budget (docs/exit-codes.md).
+    Budget = 20,
+    /// The spec, the trace or a flag has an error.
     Error = 150,
 }
 
@@ -45,7 +48,10 @@ impl Exit {
             Kind::StepProperty => Exit::StepProperty,
             Kind::Diverges => Exit::Diverges,
             Kind::MappingError => Exit::MappingError,
-            Kind::Error => Exit::Error,
+            Kind::Error => match outcome {
+                Outcome::Error { cause: spock_engine::ErrorKind::Budget, .. } => Exit::Budget,
+                _ => Exit::Error,
+            },
         }
     }
 }
@@ -95,12 +101,6 @@ pub struct TraceArgs {
     /// [default: 1000000].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     max_states: Option<u64>,
-    /// Fail unless every leaf action reachable from `next` is exercised by the trace.
-    #[arg(long)]
-    require_all_actions: bool,
-    /// Require specific action names (`State::foo` or `foo`, comma-separated or repeatable).
-    #[arg(long, value_name = "ACTION", value_delimiter = ',')]
-    require_actions: Vec<String>,
     /// Fail unless every `State` field is observed at least once in the trace.
     #[arg(long)]
     require_all_fields: bool,
@@ -314,7 +314,7 @@ fn strict_check(
         }
         let Some(event) = trace.events.get(i) else { break };
         if let Err(report) = session.push(event) {
-            return (report, strict);
+            return (*report, strict);
         }
     }
     (session.finish(), strict)
@@ -364,38 +364,10 @@ fn field_is_observed(cov: &TraceCoverage, wanted: &str) -> bool {
         && matching.iter().all(|leaf| cov.observed_fields.iter().any(|obs| obs == *leaf))
 }
 
-fn action_matches(observed: &[String], req: &str) -> bool {
-    if observed.iter().any(|name| name == req) {
-        return true;
-    }
-    let suffix = format!("::{req}");
-    observed.iter().any(|name| name.ends_with(&suffix))
-}
-
 fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
+    // Which actions a trace exercises is reported, not gated: action coverage is
+    // `spock check --cover actions`' and the case files' (5/5 plan, Phase 4).
     let mut errors = Vec::new();
-    let mut missing_actions = Vec::new();
-    if args.require_all_actions {
-        for a in &cov.missing_actions {
-            if !missing_actions.contains(a) {
-                missing_actions.push(a.clone());
-            }
-        }
-    }
-    for wanted in &args.require_actions {
-        if !action_matches(&cov.actions, wanted) && !missing_actions.contains(wanted) {
-            missing_actions.push(wanted.clone());
-        }
-    }
-    if !missing_actions.is_empty() {
-        let covered = cov.leaf_actions.len().saturating_sub(cov.missing_actions.len());
-        errors.push(format!(
-            "actions covered {covered}/{}: missing {}",
-            cov.leaf_actions.len(),
-            missing_actions.join(", ")
-        ));
-    }
-
     let mut missing_fields = Vec::new();
     if args.require_all_fields {
         for f in &cov.missing_fields {
@@ -429,8 +401,6 @@ fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
 /// The coverage gates `args` asks for, by flag.
 fn gates(args: &TraceArgs) -> Vec<&'static str> {
     [
-        (args.require_all_actions, "--require-all-actions"),
-        (!args.require_actions.is_empty(), "--require-actions"),
         (args.require_all_fields, "--require-all-fields"),
         (!args.require_fields.is_empty(), "--require-fields"),
         (args.max_stutters.is_some(), "--max-stutters"),

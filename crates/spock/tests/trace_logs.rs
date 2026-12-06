@@ -199,13 +199,8 @@ fn several_logs_or_depth_first_refuse_the_coverage_gates() {
     ]);
     let several = [&LOGS[..], &["orchestrator=o.jsonl"]].concat();
     let depth = ["trace", "inbox.spock", "t.jsonl", "--depth-first"].to_vec();
-    let gates: [&[&str]; 5] = [
-        &["--require-all-actions"],
-        &["--require-actions", "State::handle"],
-        &["--require-all-fields"],
-        &["--require-fields", "handled"],
-        &["--max-stutters", "0"],
-    ];
+    let gates: [&[&str]; 3] =
+        [&["--require-all-fields"], &["--require-fields", "handled"], &["--max-stutters", "0"]];
     for (base, mode) in [(&several, "--log"), (&depth, "--depth-first")] {
         for gate in gates {
             let args = [&base[..], gate].concat();

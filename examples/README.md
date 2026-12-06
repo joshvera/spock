@@ -49,7 +49,7 @@ To see the discrepancy yourself, end the reader's transaction too soon. Save the
 python3 examples/snapshot-order/observe.py examples/snapshot-order/capture_first.json \
   --release-early > observed.jsonl &&
   ./node_modules/.bin/spock trace examples/snapshot_order.spock observed.jsonl \
-    --model two_views --require-all-actions --require-all-fields --max-stutters 0
+    --model two_views --require-all-fields --max-stutters 0
 ```
 
 The held read on line 3 returns 2 instead of 1 (exit 14). Remove `--release-early` and the same case matches. The opposite-order control passes either way. The mistake is in the example client, not SQLite.
@@ -85,7 +85,7 @@ To see the raw failure, stay in that directory:
 ```sh
 node observe.mjs source_end.json > observed.jsonl &&
   ./node_modules/.bin/spock trace ../reset_cause.spock observed.jsonl \
-    --model one_reader --max-states 8 --max-stutters 0 --require-all-actions --require-all-fields
+    --model one_reader --max-states 8 --max-stutters 0 --require-all-fields
 ```
 
 The trace exits **14 on line 3**: `leave_calls` is 1 instead of 0, and `gate_observed` is true instead of false. The test passes only if it reproduces that discrepancy **and** the neighboring cases still match. It also checks the callback directly with RxJS’s built-in `EMPTY` source, without Spock or the trace adapter. Both observations are made before cleanup; neither asserts a permanent leak.

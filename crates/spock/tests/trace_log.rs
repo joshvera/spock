@@ -464,3 +464,64 @@ fn a_chain_written_in_a_helper_is_refused() {
     );
     assert!(text.contains("written in the log action itself"), "{text}");
 }
+
+#[test]
+fn a_mapping_error_holds_in_every_state_not_only_the_sample() {
+    // A hidden tick takes h from 0 to 3, so before the line the run could be in four states.
+    // From h < 3 the mapper makes a state next never reaches (a mapping error there); from
+    // h = 3 it makes none. The report samples three states, all mapping errors: the verdict
+    // must still look at the fourth, and it is a divergence, not a mapping error.
+    let spec = r#"
+struct State { x: Int, h: 0..=3 }
+type Line = | Bad
+impl State {
+    action init() -> State { State { x: 0, h: 0 } }
+    action tick(self) -> State { require self.h < 3; Self { ..self, h: self.h + 1 } }
+    action next(self) -> State { self.tick() }
+    action from_log(self, line: Line) -> State {
+        match line {
+            Bad => {
+                require self.h < 3;
+                Self { ..self, x: 9 }
+            }
+        }
+    }
+}
+model m { init = State::init; next = State::next; hidden = [State::tick]; log = State::from_log; deadlock = false; }
+"#;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(dir.path().join("h.spock"), spec).unwrap();
+    std::fs::write(dir.path().join("bad.jsonl"), "{\"line\":\"Bad\"}\n").unwrap();
+    let run = spock(dir.path(), &["trace", "h.spock", "bad.jsonl", "--json"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    let report: Value = serde_json::from_str(&run.stdout).expect("JSON");
+    assert_eq!(report["outcome"]["kind"], "diverges", "{report}");
+    assert_eq!(report["outcome"]["states"], 4, "{report}");
+    assert_eq!(report["outcome"]["misses"].as_array().map(Vec::len), Some(4), "{report}");
+    let run = spock(dir.path(), &["trace", "h.spock", "bad.jsonl"]);
+    assert!(
+        run.stdout.contains("why, from 4 of the 4 states")
+            || run.stdout.contains("why, from each of the 4 states"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_divergence_says_its_misses_are_a_sample() {
+    let dir = setup(
+        "f.jsonl",
+        &[
+            r#"{"line":{"Maybe":{"who":"a"}}}"#,
+            r#"{"line":{"Maybe":{"who":"b"}}}"#,
+            r#"{"line":"Forced"}"#,
+        ],
+    );
+    let run = spock(dir.path(), &["trace", "counter.spock", "f.jsonl", "--model", "lossy"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("why, from 3 of the 8 states the run could be in before it (a sample)"),
+        "{}",
+        run.stdout
+    );
+}

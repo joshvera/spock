@@ -47,7 +47,8 @@
           }
         }
       }
-    ]
+    ],
+    "states": 1
   },
   "search": "depth_first",
   "seconds": 0.0,
