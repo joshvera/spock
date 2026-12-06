@@ -261,6 +261,9 @@ fn generates_a_typescript_driver_on_request() {
         "{ts}"
     );
     assert!(ts.contains("  \"move\": [\"State::move\", 2],"), "{ts}");
+    // With --driver an observation may say one key of a map at a time, as `"at[alice]"`.
+    assert!(ts.contains("  readonly [key: `at[${string}]`]: number;"), "{ts}");
+    assert!(ts.contains("  close?(): Promise<void>;"), "{ts}");
 }
 
 #[test]

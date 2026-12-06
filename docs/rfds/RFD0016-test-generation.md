@@ -290,8 +290,10 @@ usually is (a Durable Object, a queue, a database); a step that rejects is one t
 refused, as an `Err` is in Rust. `init` resets the driver rather than constructing one, as
 an interface can't require a constructor; a system with one fixed initial state (a
 Temporal dev server, an empty inbox) implements `init()` and ignores the model's state,
-which TypeScript allows. `observe` may leave fields out, and for a system that applies
-steps asynchronously it is where the driver waits for the last step to show. Without `--driver` the output stays declarations
+which TypeScript allows. `observe` may leave fields out, and say one key of a map field at a time
+with the trace reader's path keys (`"runs[t1]"`, typed for atom and integer keys); for a
+system that applies steps asynchronously it is where the driver waits for the last step to
+show. An optional `close()` tears the system down after a run. Without `--driver` the output stays declarations
 only, as before.
 
 `Action::all()` and `Action.all()` (built) list every input over the arguments' finite
