@@ -1,11 +1,13 @@
 # Schedules only fire from the default branch, and the CI lives on `test-generation`:
 # this dispatches test-generation's testbeds.yml every night with long=true, so the long
-# jobs (Multi-Paxos mutant table, every slow testbed tier) run there.
+# jobs (Multi-Paxos mutant table, every slow testbed tier) run there. On Sundays it also
+# dispatches test-generation's perf.yml (bench/perf: median of 3 against a pinned reference).
 name: Nightly test-generation
 
 on:
   schedule:
     - cron: "23 7 * * *"   # 07:23 UTC, about 23:23 Pacific
+    - cron: "41 6 * * 0"   # Sundays 06:41 UTC: perf
   workflow_dispatch:
 
 permissions:
@@ -13,8 +15,17 @@ permissions:
 
 jobs:
   dispatch:
+    if: github.event_name != 'schedule' || github.event.schedule == '23 7 * * *'
     runs-on: ubuntu-24.04
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run testbeds.yml --repo "${{ github.repository }}" --ref test-generation -f long=true
+
+  perf:
+    if: github.event_name != 'schedule' || github.event.schedule == '41 6 * * 0'
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run perf.yml --repo "${{ github.repository }}" --ref test-generation
