@@ -1,0 +1,20 @@
+# Schedules only fire from the default branch, and the CI lives on `test-generation`:
+# this dispatches test-generation's testbeds.yml every night with long=true, so the long
+# jobs (Multi-Paxos mutant table, every slow testbed tier) run there.
+name: Nightly test-generation
+
+on:
+  schedule:
+    - cron: "23 7 * * *"   # 07:23 UTC, about 23:23 Pacific
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run testbeds.yml --repo "${{ github.repository }}" --ref test-generation -f long=true
