@@ -119,7 +119,14 @@ jobs:
           key: ${{ matrix.name }}
       - name: Test
         working-directory: testbed
-        run: ${{ matrix.run }}
+        run: |
+          set -o pipefail
+          { ${{ matrix.run }} } 2>&1 | tee test.log
+      - name: Report the failure as an annotation
+        if: failure() && hashFiles('testbed/test.log') != ''
+        run: |
+          grep -E "panicked|FAILED|failed|error" -A6 testbed/test.log | tail -60 \
+            | python3 -c "import sys; print('::error title=testbed::' + sys.stdin.read().replace('%','%25').replace('\\r','%0D').replace('\\n','%0A'))"
       - name: Compare the mutant table
         if: hashFiles('testbed/mutants.txt') != ''
         run: diff -u spock/.github/testbeds/${{ matrix.name }}.expected <(grep ' mutants caught$' testbed/mutants.txt)
@@ -169,8 +176,13 @@ jobs:
         name: Test
         working-directory: testbed
         run: |
-          cargo test --locked
-          cargo xtask mutants | tee mutants.txt
+          set -o pipefail
+          { cargo test --locked; cargo xtask mutants | tee mutants.txt; } 2>&1 | tee test.log
+      - if: failure() && steps.token.outputs.skip != 'true' && hashFiles('testbed/test.log') != ''
+        name: Report the failure as an annotation
+        run: |
+          grep -E "panicked|FAILED|failed|error" -A6 testbed/test.log | tail -60 \
+            | python3 -c "import sys; print('::error title=testbed::' + sys.stdin.read().replace('%','%25').replace('\\r','%0D').replace('\\n','%0A'))"
       - if: steps.token.outputs.skip != 'true'
         name: Compare the mutant table
         run: diff -u spock/.github/testbeds/raft.expected <(grep ' mutants caught$' testbed/mutants.txt)
