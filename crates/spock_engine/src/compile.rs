@@ -1144,8 +1144,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     }
                     None => self.actions.iter().rev().find(|f| f.names).cloned(),
                 };
+                // The frames between the model's entry (`next`, `init`) and the namer that
+                // also name: the actions a line may name the step by.
+                let outer: Vec<Frame> = match self.log_naming {
+                    true => Vec::new(),
+                    false => {
+                        let naming: Vec<&Frame> =
+                            self.actions.iter().skip(1).filter(|f| f.names).collect();
+                        naming[..naming.len().saturating_sub(1)]
+                            .iter()
+                            .map(|&f| f.clone())
+                            .collect()
+                    }
+                };
                 let Frame { action, args: binds, .. } = namer.expect("an action being compiled");
-                let site = self.site(action, &binds);
+                let site = self.site(action, &binds, &outer);
                 self.emit(Inst::Emit { mask, site });
             }
             Yield::Cont { reg, at } => {
@@ -1192,20 +1205,26 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// The site of a step `action` takes with the arguments `binds`.
-    fn site(&mut self, action: ActionId, binds: &[Bind]) -> u32 {
-        let args = binds.iter().map(|bind| match bind {
-            Bind::Reg(reg) => Arg::Reg(*reg),
-            Bind::State(Src::Cur) => Arg::Cur,
-            Bind::State(Src::Next) => Arg::Next,
-        });
-        self.code.sites.push(Site { action: action.0, args: args.collect() });
+    fn site(&mut self, action: ActionId, binds: &[Bind], outer: &[Frame]) -> u32 {
+        let args = |binds: &[Bind]| {
+            binds
+                .iter()
+                .map(|bind| match bind {
+                    Bind::Reg(reg) => Arg::Reg(*reg),
+                    Bind::State(Src::Cur) => Arg::Cur,
+                    Bind::State(Src::Next) => Arg::Next,
+                })
+                .collect::<Vec<_>>()
+        };
+        let outer = outer.iter().map(|f| (f.action.0, args(&f.args))).collect();
+        self.code.sites.push(Site { action: action.0, args: args(binds), outer });
         self.code.sites.len() as u32 - 1
     }
 
     /// Sets the state `e`, a step of a chained line that `frame` made, aside (`Inst::Note`).
     fn note(&mut self, e: &Expr, scope: &mut Scope, frame: &Frame) -> R<()> {
         let mask = self.build_next(e, scope)?;
-        let site = self.site(frame.action, &frame.args);
+        let site = self.site(frame.action, &frame.args, &[]);
         self.emit(Inst::Note { mask, site });
         Ok(())
     }
