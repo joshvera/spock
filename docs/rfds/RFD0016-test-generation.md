@@ -249,6 +249,27 @@ as such): wider bounds may separate them, as Multi-Paxos's lowest-ballot vote ne
 ballots. A wrong write to a field the driver doesn't observe is only caught if it reaches
 one that is.
 
+`--cover values` (built on branch `cover-values`): a goal for each value of each `let` an
+action binds, when its type is finite: `Bool`, atoms and variants without payloads, a
+range, or an `Int` whose bounds follow from ranges, constants and literals under `+ - *`
+(at most 16 values; a wider `let` gets none). The goal is a state and arguments where the
+action takes the input with the `let` at that value, as a stutter goal action `a$x=v`
+that runs the body, keeps only the paths where `x == v`, and yields `self`. Its case is
+`ACTION.value.NAME.V.json`. A value only a refused input computes is unreachable: on
+Multi-Paxos `small`, `s == 3` needs a third slot. This is #39's projection with the `let`
+as the projection, picked by the spec, not by the user.
+
+The families combine: `--cover guards,writes,values`, or `--cover all`. Each family is a
+transform that adds stutter goal actions, so they stack into one copy of the model whose
+states are the model's own, and one breadth-first search after the model's finds every
+family's shortest witnesses; `coverage.searches` is 2. A family whose goals are undefined
+somewhere (a guard goal that runs past its failing require, a wrong write with no value)
+stops the search with an error; it runs again with that family's own fallback
+(short-circuit guards, masking rows, the wrong write left out), so each family's goals are
+the ones its own `--cover` gives, and the cases one `--pin DIR` writes are the same files.
+On every spec in `specs/` that finishes in 15 seconds, `--cover all` gives each family
+exactly what its own run gives.
+
 Each goal is a reachability question over states and arguments, so it is checked like an
 invariant: the engine looks for a state where `any args { goal }` holds and reports the
 shortest behavior to it, plus the arguments. The JSON adds, per goal, the action, the
@@ -469,9 +490,10 @@ seeded faults (Rollout).
    Recommendation (a). Why does spock-pin refuse the crossing level?
 9. **More than one input per goal.** One shortest witness per goal can miss a bug that
    needs a value the shortest route never gives. On the testbed's Multi-Paxos, a follower
-   that refuses every commit notice after slot 1 survives actions, guards, strict replay and
-   writes: each witness of `handle_commit_notice` commits slot 1 only, since
-   `let s = n.commit_up_to + 1` is 1 on the shortest route. Two seeded random walks of 8
+   that refuses every commit notice after slot 1 survives actions, guards and strict
+   replay: each of their witnesses of `handle_commit_notice` commits slot 1 only, since
+   `let s = n.commit_up_to + 1` is 1 on the shortest route. (Three of `--cover writes`'
+   goals for `handle_commit_notice` happen to need slot 2, and catch it too.) Two seeded random walks of 8
    steps before a shortest suffix caught it (14 steps); a third caught nothing new, and
    one other bug was caught only by the shortest witness. A goal for each reachable value of
    `s`, written by hand as a `seek_*` model, reaches `s == 2` in 10 steps and the notice,
@@ -486,7 +508,9 @@ seeded faults (Rollout).
    Recommendation (c): it needs no randomness, gives the shortest witness for the value, and
    names why each case exists. (b) grows with every interleaving of independent steps, and
    shortest witnesses of one goal differ mostly in arguments, not route. The fork dropped
-   its random-prefix prototype as fragile.
+   its random-prefix prototype as fragile. Built as `--cover values` on the fork's branch
+   `cover-values`: on Multi-Paxos `small` it gives 4 witnesses, and the one for `s == 2` in
+   `handle_commit_notice` catches the bug on its own.
 
 ## Rollout
 
