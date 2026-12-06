@@ -350,7 +350,7 @@ fn dispatched(code: &Code, entries: &[usize]) -> Vec<u32> {
             add(pc + 1, &mut ids);
         }
         // A `Try`'s handler, where an undefined error in its region goes on.
-        if let Inst::Try { handler } = inst {
+        if let Inst::Try { handler, .. } = inst {
             add(handler.0 as usize, &mut ids);
         }
     }
@@ -1107,9 +1107,9 @@ impl Gen<'_, '_> {
             Inst::StackReset { src } => {
                 self.call(H::StackReset, &[r(src)]);
             }
-            Inst::Try { handler } => {
+            Inst::Try { handler, site } => {
                 let id = self.code_id(handler.0 as usize);
-                self.call(H::Try, &[id]);
+                self.call(H::Try, &[id, site.into()]);
             }
             Inst::EndTry => {
                 self.call(H::EndTry, &[]);
@@ -1532,7 +1532,7 @@ const HELPERS: &[Helper] = &[
     ("spock_bitvec", h_bitvec as *const u8, 1),
     ("spock_note", h_note as *const u8, 1),
     ("spock_unnote", h_unnote as *const u8, 0),
-    ("spock_try", h_try as *const u8, 1),
+    ("spock_try", h_try as *const u8, 2),
     ("spock_end_try", h_end_try as *const u8, 0),
     ("spock_catch", h_catch as *const u8, 0),
 ];
@@ -1883,9 +1883,9 @@ extern "C" fn h_stack_reset(ctx: *mut Ctx, src: i64) -> i64 {
 }
 
 /// Begins a `Try` region whose handler is the dispatch number `handler`.
-extern "C" fn h_try(ctx: *mut Ctx, handler: i64) -> i64 {
+extern "C" fn h_try(ctx: *mut Ctx, handler: i64, site: i64) -> i64 {
     helper(ctx, |r| {
-        r.vm.try_start(handler as usize);
+        r.vm.try_start(handler as usize, site as u32);
         0
     })
 }
@@ -1925,7 +1925,7 @@ mod tests {
         assert_eq!(HELPERS[H::BitVec as usize], ("spock_bitvec", h_bitvec as *const u8, 1));
         assert_eq!(HELPERS[H::Note as usize], ("spock_note", h_note as *const u8, 1));
         assert_eq!(HELPERS[H::Unnote as usize], ("spock_unnote", h_unnote as *const u8, 0));
-        assert_eq!(HELPERS[H::Try as usize], ("spock_try", h_try as *const u8, 1));
+        assert_eq!(HELPERS[H::Try as usize], ("spock_try", h_try as *const u8, 2));
         assert_eq!(HELPERS[H::EndTry as usize], ("spock_end_try", h_end_try as *const u8, 0));
         assert_eq!(HELPERS[H::Catch as usize], ("spock_catch", h_catch as *const u8, 0));
         assert_eq!(HELPERS.len(), H::Catch as usize + 1);
