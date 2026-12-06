@@ -77,7 +77,7 @@ impl Search<'_, '_> {
             self.walk
                 .run(&mut self.heap, &compiled.next, cur, &mut |_, successor, emitted| {
                     budget = budget.checked_sub(1).ok_or_else(|| {
-                        Error::new(format!("probability graph exceeds {MAX_OUTCOMES} outcomes"))
+                        Error::limit(format!("probability graph exceeds {MAX_OUTCOMES} outcomes"))
                     })?;
                     if emitted.overflow.is_some() {
                         return Err(Error::new("a probability outcome has out-of-layout fields"));

@@ -3,7 +3,7 @@
 
 use std::{io::Read as _, process::ExitCode};
 
-use spock_engine::trace::{Goal, Holds, Options, Outcome};
+use spock_engine::trace::{Options, Outcome};
 use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
 
 use crate::{SPEC_ERROR, in_color, load, location};
@@ -27,14 +27,10 @@ pub struct TraceArgs {
     #[arg(long, value_name = "NAME=PATH")]
     log: Vec<String>,
     /// Search depth first, keeping every (state, position) seen: finds a matching behavior
-    /// quickly when lines say little, but checks invariants only on the states it visits.
+    /// quickly when lines say little and the model checks no invariant or step property;
+    /// otherwise it visits every state, as breadth first does, for the same verdict.
     #[arg(long)]
     depth_first: bool,
-    /// Measure the search of the logs (or one trace, as one log): the cuts and (state, cut)
-    /// pairs it expanded, the cuts where two or more events are ready, and, breadth first, how
-    /// much an ideal partial-order reduction could save (RFD0017).
-    #[arg(long)]
-    stats: bool,
     /// The model to check the trace against, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
@@ -57,34 +53,25 @@ pub struct TraceArgs {
     /// Fail if pure-stutter observations exceed N.
     #[arg(long, value_name = "N")]
     max_stutters: Option<usize>,
-    /// Also report which of `spock check --cover guards`' goals held in a state the run could
-    /// be in, and after which line: whether a replayed case got where it was pinned to go.
-    /// Report only; the verdict and exit code are the trace's.
-    #[arg(long, value_name = "GOALS", value_parser = ["guards"])]
-    cover: Option<String>,
-    /// The form of the guard goals, as `spock check --cover guards` reports each goal's: a goal
-    /// held in the other form is another goal. Without it, unique-cause, or short-circuit
-    /// where evaluating unique-cause goals stops the check.
-    #[arg(long, value_name = "FORM", value_parser = ["unique_cause", "short_circuit"], requires = "cover")]
-    guard_form: Option<String>,
-    /// After a match, say whether a goal holds in all, some or none of the states the run
-    /// could be in at the last line, and exit 16 unless all (RFD0016). NAME is a `seek_*`
-    /// model of the spec, whose goal is reaching a violation of the invariant it expects, or
-    /// such a search invariant itself (`State::no_x` or `no_x`): the goal is its negation.
-    #[arg(long, value_name = "NAME")]
-    goal: Option<String>,
     /// Print the report as JSON (RFD0003).
     #[arg(long)]
     json: bool,
 }
 
 pub fn run(args: TraceArgs) -> ExitCode {
-    if args.trace.is_none() || args.depth_first || args.stats {
-        // Several logs, a depth-first search, or --stats check no goals yet: say so,
-        // rather than pass a run whose goal nobody checked.
-        if args.goal.is_some() || args.cover.is_some() {
-            let what = if args.goal.is_some() { "--goal checks" } else { "--cover checks" };
-            eprintln!("error: {what} one trace, searched breadth first, for now");
+    if args.trace.is_none() || args.depth_first {
+        // The coverage gates are checked on one trace searched breadth first. Refuse them
+        // here rather than pass a run whose gate nobody checked.
+        if let Some(gate) = gates(&args).first() {
+            let mode = if args.trace.is_none() { "--log" } else { "--depth-first" };
+            let message = format!(
+                "{gate} is checked on one trace searched breadth first; {mode} can't check it"
+            );
+            if args.json {
+                let spec = args.spec.as_str();
+                println!("{}", serde_json::json!({ "spec": spec, "error": message }));
+            }
+            eprintln!("error: {message}");
             return ExitCode::from(SPEC_ERROR);
         }
         return run_logs(&args);
@@ -126,37 +113,16 @@ pub fn run(args: TraceArgs) -> ExitCode {
             return cannot(&first.message, Some(location(path, &text, first.span)), &out);
         }
     };
-    let goal = match args.goal.as_deref().map(|name| search_invariant(spec, &source, name)) {
-        Some(Ok(invariant)) => Some(invariant),
-        Some(Err(message)) => return cannot(&message, None, &format!("error: {message}\n")),
-        None => None,
-    };
     let defaults = Options::default();
     let options =
-        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize), goal };
-    let (report, guards) = if args.cover.is_some() {
-        let backend = spock_engine::Backend::default();
-        let form = args.guard_form.as_deref().map(|f| match f {
-            "short_circuit" => spock_engine::requires::Form::ShortCircuit,
-            _ => spock_engine::requires::Form::UniqueCause,
-        });
-        spock_engine::trace_goals::validate_guards(&program, &trace, &options, backend, form)
-    } else {
-        (spock_engine::validate(&program, &trace, &options), None)
-    };
-    let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
-    let guards = guards.map(|covered| guards_json(&program, &lines, &covered));
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let report = spock_engine::validate(&program, &trace, &options);
     let coverage = match &report.outcome {
         Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
         _ => None,
     };
     let coverage_errors =
         coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, &args));
-    let goal_line = report.goal.as_deref().map(|goal| goal_line(args.goal.as_deref(), goal));
-    let goal_missed = report.goal.as_ref().is_some_and(|goal| goal.holds != Holds::All);
-    // The errors of the gates failed, the goal's last.
-    let gate_errors: Vec<String> =
-        coverage_errors.iter().cloned().chain(goal_line.clone().filter(|_| goal_missed)).collect();
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
@@ -169,90 +135,38 @@ pub fn run(args: TraceArgs) -> ExitCode {
             }
             _ => None,
         };
-        let text = json::trace_report(
-            spec,
-            path,
-            &program,
-            &lines,
-            spock_report::mapped_by(&program, &trace),
-            &report,
-            location,
-            coverage.as_ref(),
-            &gate_errors,
+        let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
+        println!(
+            "{}",
+            json::trace_report(
+                spec,
+                path,
+                &program,
+                &lines,
+                spock_report::mapped_by(&program, &trace),
+                &report,
+                location,
+                coverage.as_ref(),
+                &coverage_errors,
+            )
         );
-        match &guards {
-            Some(guards) => {
-                let mut value: serde_json::Value =
-                    serde_json::from_str(&text).expect("the report is JSON");
-                value["guards"] = guards.clone();
-                println!("{value}");
-            }
-            None => println!("{text}"),
-        }
     } else {
         print!("{}", spock_report::trace(&sources, &file, &report));
-        if let Some(guards) = &guards {
-            print!("{}", guards_text(guards));
-        }
         if !coverage_errors.is_empty() {
             println!("error: trace coverage failed:");
             for err in &coverage_errors {
                 println!("  {err}");
             }
         }
-        if let Some(line) = &goal_line {
-            println!("{line}");
-        }
     }
     ExitCode::from(match report.outcome {
-        Outcome::Matches { .. } if !gate_errors.is_empty() => COVERAGE,
+        Outcome::Matches { .. } if !coverage_errors.is_empty() => COVERAGE,
         Outcome::Matches { .. } => 0,
         Outcome::InvariantViolated { .. } => 12,
         Outcome::PropertyViolated { .. } => 13,
         Outcome::Diverges { .. } => DIVERGES,
         Outcome::Error { .. } => SPEC_ERROR,
     })
-}
-
-/// The search invariant `--goal NAME` names: the invariant a `seek_*` model of the spec named
-/// NAME expects violated, or NAME itself, for the engine to resolve.
-fn search_invariant(spec: &str, source: &str, name: &str) -> Result<String, String> {
-    let is_model = spock_syntax::parse(source)
-        .is_ok_and(|file| spock_types::models(&file).iter().any(|model| model == name));
-    if !is_model {
-        return Ok(name.to_string());
-    }
-    let loaded = spock_types::load_with_expect(spec, source, Some(name))
-        .map_err(|diagnostics| format!("--goal {name}: {}", diagnostics[0].message))?;
-    match loaded.expect {
-        spock_types::Expect::Invariant(Some(invariant)) => Ok(invariant),
-        _ => match &loaded.program.model.invariants[..] {
-            [only] => Ok(loaded.program.fns[only.index()].name.clone()),
-            _ => Err(format!(
-                "--goal {name}: a seek model names its search invariant in \
-                 `expect = invariant(State::no_x)`, or has only one invariant"
-            )),
-        },
-    }
-}
-
-/// What a goal's fact says, for people: `goal NAME: holds in some of 3 candidate states (..)`.
-fn goal_line(name: Option<&str>, goal: &Goal) -> String {
-    let name = name.unwrap_or(&goal.name);
-    let n = goal.candidates;
-    let states = if n == 1 { "state" } else { "states" };
-    match goal.holds {
-        Holds::All => format!("goal {name}: holds in all {n} candidate {states}"),
-        Holds::Some => format!(
-            "goal {name}: holds in {} of {n} candidate {states} (inconclusive: observe more \
-             fields or stop hiding actions)",
-            goal.holding
-        ),
-        Holds::None => format!(
-            "goal {name}: holds in none of {n} candidate {states} (the run took a branch away \
-             from the goal; retry with another seed)"
-        ),
-    }
 }
 
 fn field_is_observed(cov: &TraceCoverage, wanted: &str) -> bool {
@@ -330,6 +244,20 @@ fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
     errors
 }
 
+/// The coverage gates `args` asks for, by flag.
+fn gates(args: &TraceArgs) -> Vec<&'static str> {
+    [
+        (args.require_all_actions, "--require-all-actions"),
+        (!args.require_actions.is_empty(), "--require-actions"),
+        (args.require_all_fields, "--require-all-fields"),
+        (!args.require_fields.is_empty(), "--require-fields"),
+        (args.max_stutters.is_some(), "--max-stutters"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .collect()
+}
+
 /// `spock trace --log a=a.jsonl --log b=b.jsonl`: several logs of one run, or one trace
 /// searched depth first.
 fn run_logs(args: &TraceArgs) -> ExitCode {
@@ -394,16 +322,10 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     };
     eprint!("{}", render(&warnings));
     let defaults = Options::default();
-    let options = Options {
-        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
-        goal: None,
-    };
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let search = if args.depth_first { Search::Depth } else { Search::Breadth };
-    let report = if args.stats {
-        spock_engine::validate_logs_stats(&program, &logs, &options, search)
-    } else {
-        spock_engine::validate_logs(&program, &logs, &options, search)
-    };
+    let report = spock_engine::validate_logs(&program, &logs, &options, search);
     if args.json {
         let names: Vec<&str> = named.iter().map(|(n, _)| n.as_str()).collect();
         let lines: Vec<u32> = report
@@ -420,6 +342,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
             "{}",
             serde_json::json!({
                 "spec": spec,
+                "search": search_name(search),
                 "logs": names,
                 "edges": edges,
                 "lines": lines,
@@ -439,10 +362,8 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
                 file: TraceFile { path, text, trace: &log.trace },
             })
             .collect();
+        println!("search: {}", search_name(search).replace('_', " "));
         print!("{}", spock_report::logs(&sources, &report_logs, &report));
-        if let Some(stats) = &report.stats {
-            println!("{}", stats_line(stats, search));
-        }
     }
     ExitCode::from(match report.report.outcome {
         Outcome::Matches { .. } => 0,
@@ -453,110 +374,10 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     })
 }
 
-/// `--cover guards` for JSON: each goal, and where it held, by the trace's line. A hit's
-/// `states` of `of` says in how many of the states the run could be in after that line it
-/// held: in all of them, the run certainly got there.
-fn guards_json(
-    program: &spock_ir::Program,
-    lines: &[u32],
-    covered: &spock_engine::trace_goals::Covered,
-) -> serde_json::Value {
-    use spock_engine::requires::Form;
-    let goals: Vec<serde_json::Value> = covered
-        .goals
-        .iter()
-        .enumerate()
-        .map(|(i, goal)| {
-            let hits: Vec<serde_json::Value> = covered
-                .hits
-                .iter()
-                .filter(|h| h.goal == i as u32)
-                .map(|h| {
-                    let args: Vec<_> =
-                        h.args.iter().map(|v| json::value_json(program, v)).collect();
-                    serde_json::json!({
-                        "line": lines.get(h.after).copied(),
-                        "after": h.after,
-                        "args": args,
-                        "states": h.states,
-                        "of": h.of,
-                    })
-                })
-                .collect();
-            let every = hits.iter().any(|h| h["states"] == h["of"]);
-            let status = match (hits.is_empty(), every) {
-                (true, _) => "not_held",
-                (false, true) => "held",
-                (false, false) => "possibly_held",
-            };
-            serde_json::json!({
-                "action": program.actions[goal.action.index()].name,
-                "require": goal.index,
-                "part": goal.part,
-                "hidden": goal.hidden,
-                "status": status,
-                "hits": hits,
-            })
-        })
-        .collect();
-    let form = match covered.form {
-        Form::UniqueCause => "unique_cause",
-        Form::ShortCircuit => "short_circuit",
-    };
-    let held = goals.iter().filter(|g| g["status"] == "held").count();
-    serde_json::json!({ "form": form, "held": held, "total": goals.len(), "goals": goals })
-}
-
-/// `--cover guards` for a terminal: how many goals the run held, and where.
-fn guards_text(guards: &serde_json::Value) -> String {
-    let mut out = format!("guards held: {} of {}\n", guards["held"], guards["total"]);
-    for goal in guards["goals"].as_array().into_iter().flatten() {
-        if goal["status"] == "not_held" {
-            continue;
-        }
-        let part = goal["part"].as_u64().map(|p| format!(".{p}")).unwrap_or_default();
-        let name = goal["action"].as_str().unwrap_or_default();
-        let at: Vec<String> = goal["hits"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|h| format!("line {} {} ({}/{})", h["line"], h["args"], h["states"], h["of"]))
-            .collect();
-        let more = at.len().saturating_sub(3);
-        let mut at: Vec<String> = at.into_iter().take(3).collect();
-        if more > 0 {
-            at.push(format!("and {more} more"));
-        }
-        out += &format!(
-            "  {name}#{}{part} {}: {}\n",
-            goal["require"],
-            goal["status"].as_str().unwrap_or_default(),
-            at.join(", ")
-        );
+/// The search mode, as JSON names it.
+fn search_name(search: spock_engine::trace::Search) -> &'static str {
+    match search {
+        spock_engine::trace::Search::Breadth => "breadth_first",
+        spock_engine::trace::Search::Depth => "depth_first",
     }
-    out
-}
-
-/// `--stats`, in words.
-fn stats_line(stats: &spock_engine::trace::Stats, search: spock_engine::trace::Search) -> String {
-    use spock_engine::trace::Search;
-    let n = |v: usize| spock_report::show::count(v as u64);
-    let base = format!(
-        "search: {} cuts, {} (state, cut) pairs; {} cuts with 2 or more events ready",
-        n(stats.cuts),
-        n(stats.pairs),
-        n(stats.branching)
-    );
-    if search == Search::Depth {
-        return format!("{base} (depth first)");
-    }
-    let ratio = stats.pairs as f64 / stats.reduced_pairs.max(1) as f64;
-    format!(
-        "{base}, {} where one commutes with every other; widest layer {}; an ideal reduction: \
-         {} cuts, {} pairs ({ratio:.2}x fewer)",
-        n(stats.commuting),
-        n(stats.widest),
-        n(stats.reduced_cuts),
-        n(stats.reduced_pairs)
-    )
 }

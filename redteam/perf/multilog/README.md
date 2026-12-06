@@ -1,10 +1,13 @@
 # Several logs: what a partial-order reduction could save
 
-`spock trace --stats` counts the search over (state, cut) pairs for several logs (RFD0008
+The `multilog_stats` bench (crates/spock_engine/bench/multilog_stats.rs) counts the search over (state, cut) pairs for several logs (RFD0008
 slice 3) and bounds what an ideal partial-order reduction could save: at each cut, if some ready
 head commutes with every other ready head (checked by stepping both orders), a second breadth
 first pass takes only that head. `bound` is pairs over the reduced pass's pairs. No real
 reduction does better than that pass, and most do worse.
+
+It used to be `spock trace --stats`; it moved to a bench so a one-off measurement isn't
+interface (5/5 plan, Phase 4).
 
 Decision rule: if the bound is under 2x, or breadth first already runs in under 1 s, drop POR.
 
@@ -31,10 +34,17 @@ would still leave it at about 11 s, while depth first answers in 0.06 to 0.13 s.
 case for POR in RFD0017 is weak: drop it, and make the states per cut narrower (clocks, message
 ids, lines that see more of the state) before reaching for it.
 
+The depth-first column predates the reference semantics (RFD0008, Dec 6): a model with
+invariants, as the Paxos ones are, is now searched through depth first too, for breadth
+first's verdict. Paxos with 5 acceptors then takes 1.24 s depth first (1.13 s breadth first;
+it was 0.01 s), with the same 1,009,905 successors generated. EWD998's `trace` model checks
+no invariant, so it still stops at the first match (0.06 s).
+
 ## Reproducing
 
 ```bash
 cargo build --release -p spock-cli
+cargo build --release -p spock_engine --example multilog_stats
 M=redteam/perf/multilog
 python3 $M/ewd_logs.py /tmp/ewd5            # add noclock for the second row
 $M/run.sh specs/ewd998_chan.spock trace /tmp/ewd5

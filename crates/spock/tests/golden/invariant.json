@@ -1,0 +1,83 @@
+{
+  "exit": 12,
+  "report": {
+    "depth": 7,
+    "distinct": 14,
+    "distinct_by_depth": [
+      1,
+      3,
+      6,
+      8,
+      10,
+      12
+    ],
+    "generated": 73,
+    "model": "die_hard",
+    "outcome": {
+      "kind": "invariant",
+      "name": "State::not_solved"
+    },
+    "seen_set": "packed",
+    "spec": "specs/die_hard.spock",
+    "trace": [
+      {
+        "action": null,
+        "args": [],
+        "state": {
+          "big": 0,
+          "small": 0
+        }
+      },
+      {
+        "action": "State::next",
+        "args": [],
+        "state": {
+          "big": 5,
+          "small": 0
+        }
+      },
+      {
+        "action": "State::next",
+        "args": [],
+        "state": {
+          "big": 2,
+          "small": 3
+        }
+      },
+      {
+        "action": "State::next",
+        "args": [],
+        "state": {
+          "big": 2,
+          "small": 0
+        }
+      },
+      {
+        "action": "State::next",
+        "args": [],
+        "state": {
+          "big": 0,
+          "small": 2
+        }
+      },
+      {
+        "action": "State::next",
+        "args": [],
+        "state": {
+          "big": 5,
+          "small": 2
+        }
+      },
+      {
+        "action": "State::next",
+        "args": [],
+        "state": {
+          "big": 4,
+          "small": 3
+        }
+      }
+    ],
+    "unchecked": [],
+    "version": 1
+  }
+}

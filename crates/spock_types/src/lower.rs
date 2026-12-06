@@ -125,6 +125,7 @@ fn lower_files(
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
     let one = |d: Diagnostic| vec![d];
     let model = resolve_model(file, model).map_err(one)?;
+    let symmetry_site = SymmetrySite::of(file, &model);
     let sources = crate::files::read_used(file, path, reader).map_err(one)?;
     let units = units(file, path, &sources).map_err(one)?;
     let mut files: Vec<String> = Vec::new();
@@ -178,7 +179,92 @@ fn lower_files(
             .in_file(&program.files[invalid.span.file as usize]);
         return Err(vec![d]);
     }
-    Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect })
+    let warnings = symmetry_site.warnings(&lowerer.program);
+    Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect, warnings })
+}
+
+/// Where a model sets `symmetry`, and the file's other models that check without one, for
+/// the errors of [`crate::symmetry::breakers`].
+struct SymmetrySite {
+    model: String,
+    span: Option<Span>,
+    plain: Vec<String>,
+}
+
+impl SymmetrySite {
+    fn of(file: &ast::File, model: &ResolvedModel) -> SymmetrySite {
+        let span = symmetry_entry(&model.entries);
+        let plain = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Model(m) if m.name.text != model.name.text => Some(m.name.text.as_str()),
+                _ => None,
+            })
+            .filter(|name| {
+                resolve_model(file, Some(name))
+                    .is_ok_and(|other| symmetry_entry(&other.entries).is_none())
+            })
+            .map(str::to_string)
+            .collect();
+        SymmetrySite { model: model.name.text.clone(), span, plain }
+    }
+
+    /// A warning for each `choose` the search runs that may break the model's symmetry.
+    fn warnings(&self, program: &ir::Program) -> Vec<Diagnostic> {
+        let breakers = crate::symmetry::breakers(program, &program.model.symmetry);
+        breakers.iter().map(|b| self.warning(program, b)).collect()
+    }
+
+    fn warning(&self, program: &ir::Program, b: &crate::symmetry::Breaker) -> Diagnostic {
+        let ty = &program.def(b.ty).name;
+        let message = format!(
+            "symmetry over {ty} may be unsound: `choose` picks the least match in spock's \
+             order, which compares {ty}'s atoms, so if several values can match, renaming \
+             the atoms changes which one it picks and the reduced search can miss states"
+        );
+        let span = Span { lo: b.span.lo, hi: b.span.hi };
+        let mut d =
+            Diagnostic::new(span, message).warning().in_file(&program.files[b.span.file as usize]);
+        if let Some(at) = self.span
+            && program.files.first().is_some_and(|main| d.file.as_deref() == Some(main))
+        {
+            d = d.note(at, format!("model {} declares the symmetry here", self.model));
+        }
+        d = d.note(
+            span,
+            format!(
+                "fix: make the condition pin one value (`x == e`), pick by a value that holds \
+                 no {ty}, or make the pick an input (`any x in S` in an action); else remove \
+                 {ty} from `symmetry`"
+            ),
+        );
+        let check = match self.plain.as_slice() {
+            [] => format!(
+                "verify: add a sibling model without the symmetry, \
+                 `model {0}_plain {{ ..{0}; symmetry = []; }}`, and check that it gives the \
+                 same answer",
+                self.model
+            ),
+            names => format!(
+                "verify: model {} checks this spec without a symmetry; check that it gives \
+                 the same answer",
+                names.join(", model ")
+            ),
+        };
+        d.note(span, check)
+    }
+}
+
+/// The span of a non-empty `symmetry = [..];` among a model's entries.
+fn symmetry_entry(entries: &[&ast::ModelEntry]) -> Option<Span> {
+    entries.iter().find_map(|entry| match entry {
+        ast::ModelEntry::Set { key, value, span } if key.text == "symmetry" => match &value.kind {
+            ExprKind::Seq(items) if items.is_empty() => None,
+            _ => Some(*span),
+        },
+        _ => None,
+    })
 }
 
 /// A file the check reads, once for each `use` of it, with the names it's used under.

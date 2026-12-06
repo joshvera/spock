@@ -151,12 +151,23 @@ pub enum Outcome {
     /// The trace's last state has no successor.
     Deadlock { trace: Vec<State> },
     /// Evaluation failed, at `span` if the engine knows where. `trace` leads to the state
-    /// being explored, if any.
-    Error { message: String, span: Option<Span>, trace: Vec<State> },
+    /// being explored, if any. `kind` says whether a value was undefined, a limit was hit, or
+    /// neither.
+    Error {
+        message: String,
+        span: Option<Span>,
+        trace: Vec<State>,
+        #[serde(default)]
+        kind: crate::rt::ErrorKind,
+    },
 }
 
+/// The exit code of a search that stopped at its budget (`--max-distinct`) before it found
+/// anything: not an answer, and not an error in the spec.
+pub const BUDGET_STOP: i32 = 20;
+
 impl Outcome {
-    /// TLC's exit code for the outcome.
+    /// TLC's exit code for the outcome, and [`BUDGET_STOP`] for a search cut short.
     pub fn exit_code(&self) -> i32 {
         match self {
             Outcome::Ok => 0,
@@ -164,6 +175,7 @@ impl Outcome {
             Outcome::Deadlock { .. } => 11,
             Outcome::InvariantViolated { .. } => 12,
             Outcome::PropertyViolated { .. } | Outcome::TemporalViolated { .. } => 13,
+            Outcome::Error { kind: crate::rt::ErrorKind::Budget, .. } => BUDGET_STOP,
             Outcome::Error { .. } => 150,
         }
     }

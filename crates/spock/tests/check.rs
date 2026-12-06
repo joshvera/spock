@@ -1196,114 +1196,57 @@ const VALUES: &str = r#"
     model m { init = State::init; next = State::next; deadlock = false; }
 "#;
 
-/// Each value of a `let` gets the shortest behavior to a state where the action computes
-/// it and is taken; a value only a refused input computes has none.
+/// A list of families finds every family's goals in one more search, and each family's
+/// goals are the ones its own `--cover` gives; the cases pin under one folder.
 #[test]
-fn cover_values_finds_a_state_for_each_value_of_a_let() {
-    let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("values.spock");
-    std::fs::write(&spec, VALUES).unwrap();
-    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "values"]);
-    assert_eq!(code, 0, "{report}");
-    let values: Vec<(&str, &str, &str, usize)> = report["coverage"]["values"]
-        .as_array()
-        .expect("values")
-        .iter()
-        .map(|v| {
-            (
-                v["let"].as_str().unwrap(),
-                v["value"].as_str().unwrap(),
-                v["status"].as_str().unwrap(),
-                v["trace"].as_array().map_or(0, |t| t.len()),
-            )
-        })
-        .collect();
-    assert_eq!(
-        values,
-        [
-            ("s", "0", "reached", 1),
-            ("s", "1", "reached", 1),
-            ("s", "2", "reached", 2),
-            ("s", "3", "reached", 3),
-            // Only x == 3, n == 1 computes 4, and `require s <= 3` refuses it.
-            ("s", "4", "unreachable", 0),
-            ("busy", "false", "reached", 1),
-            ("busy", "true", "reached", 3),
-        ],
-        "{report}"
-    );
-    assert_eq!(
-        report["coverage"]["values"][3]["input"],
-        json!({"action": "State::take", "args": [1]})
-    );
-    assert_eq!(report["coverage"]["searches"], json!(2));
-    // The coverage's time counts both searches; `seconds` only the model's own.
-    let (cover, model) = (&report["coverage"]["seconds"], &report["seconds"]);
-    assert!(cover.as_f64().unwrap() >= model.as_f64().unwrap(), "{cover} vs {model}");
-}
-
-/// `--cover all` finds every family's goals in one more search, and each family's goals are
-/// the ones its own `--cover` gives; the cases pin under one folder.
-#[test]
-fn cover_all_is_each_family_in_one_search() {
+fn a_cover_list_is_each_family_in_one_search() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("values.spock");
     std::fs::write(&spec, VALUES).unwrap();
     let spec = spec.to_str().unwrap();
-    let (code, all) = json(&["check", spec, "--cover", "all"]);
+    let every = "guards,conditions,writes";
+    let (code, all) = json(&["check", spec, "--cover", every]);
     assert_eq!(code, 0, "{all}");
     assert_eq!(all["coverage"]["searches"], json!(2), "{all}");
-    for family in ["guards", "conditions", "writes", "values"] {
+    // The coverage's time counts both searches; `seconds` only the model's own.
+    let (cover, model) = (&all["coverage"]["seconds"], &all["seconds"]);
+    assert!(cover.as_f64().unwrap() >= model.as_f64().unwrap(), "{cover} vs {model}");
+    for family in ["guards", "conditions", "writes"] {
         let (_, one) = json(&["check", spec, "--cover", family]);
         assert_eq!(all["coverage"][family], one["coverage"][family], "{family}");
         assert_eq!(all["coverage"]["actions"], one["coverage"]["actions"], "{family}");
     }
-    let (_, listed) = json(&["check", spec, "--cover", "guards,values"]);
+    let (_, listed) = json(&["check", spec, "--cover", "guards,conditions"]);
     assert_eq!(listed["coverage"]["guards"], all["coverage"]["guards"]);
-    assert_eq!(listed["coverage"]["values"], all["coverage"]["values"]);
     assert!(listed["coverage"].get("writes").is_none(), "{listed}");
 
     let pins = dir.path().join("pins");
-    let run = spock(&["check", spec, "--cover", "all", "--pin", pins.to_str().unwrap()]);
+    let run = spock(&["check", spec, "--cover", every, "--pin", pins.to_str().unwrap()]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     let mut names: Vec<String> = std::fs::read_dir(&pins)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.contains(".value.") || n.contains(".guard"))
+        .filter(|n| n.contains(".guard"))
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        [
-            "bump.guard1.json",
-            "take.guard1.json",
-            "take.value.busy.false.json",
-            "take.value.busy.true.json",
-            "take.value.s.0.json",
-            "take.value.s.1.json",
-            "take.value.s.2.json",
-            "take.value.s.3.json",
-        ]
-    );
-    let case: Value =
-        serde_json::from_str(&std::fs::read_to_string(pins.join("take.value.s.3.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        case,
-        json!([
-            {"action": "State::bump", "args": []},
-            {"action": "State::bump", "args": []},
-            {"action": "State::take", "args": [1]},
-        ])
-    );
+    assert_eq!(names, ["bump.guard1.json", "take.guard1.json"]);
+}
+
+/// `--cover values` and `--cover all` left the trunk (on branch `exp/cover-values`).
+#[test]
+fn cover_values_and_all_are_not_families() {
+    for gone in ["values", "all", "guards,values"] {
+        let run = spock(&["check", "specs/fifo.spock", "--cover", gone]);
+        assert_eq!(run.code, 2, "--cover {gone}: {}", run.stderr);
+    }
 }
 
 /// A guard goal undefined past its failing require (`head` of an empty queue) stops the
 /// combined search; it searches again with the short-circuit guards, the goals that
 /// `--cover guards` alone gives, not once per family.
 #[test]
-fn cover_all_takes_each_familys_fallback_in_the_one_search() {
-    let (code, all) = json(&["check", "specs/fifo.spock", "--cover", "all"]);
+fn a_cover_list_takes_each_familys_fallback_in_the_one_search() {
+    let (code, all) = json(&["check", "specs/fifo.spock", "--cover", "guards,conditions,writes"]);
     assert_eq!(code, 0, "{all}");
     let searches = all["coverage"]["searches"].as_u64().unwrap();
     assert!((3..=4).contains(&searches), "{searches}");
@@ -1315,4 +1258,20 @@ fn cover_all_takes_each_familys_fallback_in_the_one_search() {
         all["coverage"]["guards"].as_array().unwrap().iter().any(|g| g["form"] == "short_circuit"),
         "{all}"
     );
+}
+
+#[test]
+fn an_error_says_whether_a_value_was_undefined_or_a_limit_was_hit() {
+    let path = "crates/spock/tests/fixtures/causes.spock";
+    for (model, cause) in [("undefined", "undefined"), ("limit", "limit")] {
+        let (code, report) = json(&["check", path, "--model", model, "--no-cache"]);
+        assert_eq!(code, 150, "{model}: {report}");
+        assert_eq!(report["outcome"]["kind"], "error", "{model}: {report}");
+        assert_eq!(report["outcome"]["cause"], cause, "{model}: {report}");
+    }
+    // A search cut short by its budget is neither an answer nor an error in the spec.
+    let (code, report) =
+        json(&["check", path, "--model", "budget", "--max-distinct", "5", "--no-cache"]);
+    assert_eq!(code, 20, "{report}");
+    assert_eq!(report["outcome"]["cause"], "budget", "{report}");
 }

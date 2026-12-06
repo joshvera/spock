@@ -15,9 +15,12 @@
 //!
 //! Breadth first goes cut layer by cut layer, a layer being every cut with the same number of
 //! events matched. With one log it is slice 1's search. Depth first keeps one set of the pairs
-//! it has seen and stops at the first behavior that matches every event: it finds one
-//! quickly when the events say little, as CCF's trace checking did (RFD0008, Drawbacks), but
-//! it checks invariants and properties only on the states it visits.
+//! it has seen. Both give the reference semantics' verdict (RFD0008): every state a behavior
+//! matching some prefix can reach is checked, and the violation reported is one with the
+//! fewest events matched. So depth first stops at the first behavior that matches every event
+//! only when the model checks no invariant or step property, the case it is fast for, as in
+//! CCF's trace checking (RFD0008, Drawbacks); otherwise it visits every pair as breadth first
+//! does, in another order.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -429,14 +432,13 @@ fn breadth<'m>(
     stats: &mut Stats,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
-    let mut check = model.check(events, lines, &mut progress.nodes, &mut progress.hits, 0, 0);
+    let mut check = model.check(events, lines, &mut progress.nodes, 0, 0);
     let report = |check: &Check, matched: usize, outcome| Report {
         matched,
         most: check.most,
         generated: check.generated,
         elapsed: started.elapsed(),
         outcome,
-        goal: None,
     };
     let initial = match initial(&mut check, machines, shape) {
         Ok(states) => states,
@@ -547,14 +549,13 @@ fn depth<'m>(
     stats: &mut Stats,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
-    let mut check = model.check(events, lines, &mut progress.nodes, &mut progress.hits, 0, 0);
+    let mut check = model.check(events, lines, &mut progress.nodes, 0, 0);
     let report = |check: &Check, matched: usize, most: usize, outcome| Report {
         matched,
         most,
         generated: check.generated,
         elapsed: started.elapsed(),
         outcome,
-        goal: None,
     };
     let initial = match initial(&mut check, machines, shape) {
         Ok(states) => states,
@@ -572,18 +573,42 @@ fn depth<'m>(
     let mut frontier: FxHashMap<Box<[u32]>, Cut> = FxHashMap::default();
     let mut order: Vec<Box<[u32]>> = Vec::new();
     let mut cuts_seen = rustc_hash::FxHashSet::<Box<[u32]>>::default();
+    // A model that checks invariants or step properties must have every state a behavior
+    // matching some prefix can reach checked, as breadth first does (RFD0008, reference
+    // semantics): then the search visits every (state, cut) and keeps the violation with the
+    // fewest events matched. A model that checks neither stops at the first match.
+    let exhaustive =
+        !check.m.compiled.invariants.is_empty() || !check.m.compiled.step_properties.is_empty();
+    let mut violated: Option<(usize, Outcome)> = None;
+    let mut matching: Option<(usize, Vec<crate::trace::Matched>)> = None;
+    let violation = |outcome: &Outcome| {
+        matches!(outcome, Outcome::InvariantViolated { .. } | Outcome::PropertyViolated { .. })
+    };
     while let Some((id, cut)) = stack.pop() {
         let matched: usize = cut.iter().map(|&c| c as usize).sum();
+        if violated.as_ref().is_some_and(|(m, _)| matched >= *m) {
+            // No violation from here has fewer events matched than the one found.
+            continue;
+        }
         if shape.done(&cut) {
             let Machines { heap, vm, checks } = machines;
-            if let Err(outcome) = check.close(heap, vm, checks, last_event(&check, id), &[id]) {
-                return (report(&check, matched, seen.len(), outcome), Vec::new());
+            match check.close(heap, vm, checks, last_event(&check, id), &[id]) {
+                Err(outcome) if exhaustive && violation(&outcome) => {
+                    violated = Some((matched, outcome));
+                }
+                Err(outcome) => return (report(&check, matched, seen.len(), outcome), Vec::new()),
+                Ok(_) if exhaustive => {
+                    if matching.is_none() {
+                        matching = Some((matched, check.behavior(id)));
+                    }
+                }
+                Ok(_) => {
+                    let behavior = check.behavior(id);
+                    let outcome = Outcome::Matches { behavior };
+                    return (report(&check, matched, seen.len(), outcome), Vec::new());
+                }
             }
-            let behavior = check.behavior(id);
-            return (
-                report(&check, matched, seen.len(), Outcome::Matches { behavior }),
-                Vec::new(),
-            );
+            continue;
         }
         let (ready, waiting) = shape.heads(&cut);
         let heads: Vec<usize> = ready.iter().map(|&(_, e)| e).collect();
@@ -598,6 +623,10 @@ fn depth<'m>(
             Err(stop) => {
                 let i = heads.first().copied().unwrap_or(0);
                 let outcome = check.stopped(i, stop);
+                if exhaustive && violation(&outcome) {
+                    violated = Some((matched, outcome));
+                    continue;
+                }
                 return (report(&check, matched, seen.len(), outcome), Vec::new());
             }
         };
@@ -639,6 +668,13 @@ fn depth<'m>(
                 }
             }
         }
+    }
+    if let Some((matched, outcome)) = violated {
+        return (report(&check, matched, seen.len(), outcome), Vec::new());
+    }
+    if let Some((matched, behavior)) = matching {
+        let outcome = Outcome::Matches { behavior };
+        return (report(&check, matched, seen.len(), outcome), Vec::new());
     }
     let (matched, id, cut) = deepest.expect("an initial state");
     let cuts: Vec<Cut> = order.into_iter().filter_map(|c| frontier.remove(&c)).collect();

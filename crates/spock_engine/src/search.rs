@@ -42,7 +42,7 @@ use crate::{
         Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode,
         decode_fields, decode_overflowing, decode_state,
     },
-    rt::{Error, Heap},
+    rt::{Error, ErrorKind, Heap},
     seen::{EntryHash, Inserted, PackedSeen, PlainSeen, Seen, SeenSet, StateId},
     split::Splitter,
     store::{FIRST_LOG2, Store},
@@ -612,8 +612,12 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
     let compiled = match compile(program, initial, &[], &mut heap, backend) {
         Ok(compiled) => compiled,
         Err(err) => {
-            let outcome =
-                Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
+            let outcome = Outcome::Error {
+                message: err.message,
+                span: err.span,
+                trace: Vec::new(),
+                kind: err.kind,
+            };
             return Seed::Done(report(0, 0, 0, outcome));
         }
     };
@@ -709,7 +713,12 @@ fn seen_set(program: &Program, compiled: &Compiled, store: &Store, workers: usiz
 
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
 fn failed(panic: &(dyn std::any::Any + Send)) -> Outcome {
-    Outcome::Error { message: panic_message(panic), span: None, trace: Vec::new() }
+    Outcome::Error {
+        message: panic_message(panic),
+        span: None,
+        trace: Vec::new(),
+        kind: ErrorKind::Internal,
+    }
 }
 
 /// What to report of a panic in the engine.
@@ -723,7 +732,7 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 fn temporal_error(err: Error) -> Outcome {
-    Outcome::Error { message: err.message, span: err.span, trace: Vec::new() }
+    Outcome::Error { message: err.message, span: err.span, trace: Vec::new(), kind: err.kind }
 }
 
 /// The report, whether the post-search properties were reached, and, if `cover` and nothing
@@ -761,8 +770,12 @@ fn run(
     let mut compiled = match compile(program, initial, &fns, &mut heap, backend) {
         Ok(compiled) => compiled,
         Err(err) => {
-            let outcome =
-                Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
+            let outcome = Outcome::Error {
+                message: err.message,
+                span: err.span,
+                trace: Vec::new(),
+                kind: err.kind,
+            };
             return (report(0, 0, 0, outcome), false, None);
         }
     };
@@ -777,8 +790,12 @@ fn run(
         match Symmetry::new(program, &compiled.code.layout, &mut heap, &compiled.consts) {
             Ok(symmetry) => symmetry,
             Err(err) => {
-                let outcome =
-                    Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
+                let outcome = Outcome::Error {
+                    message: err.message,
+                    span: err.span,
+                    trace: Vec::new(),
+                    kind: err.kind,
+                };
                 return (report(0, 0, 0, outcome), false, None);
             }
         };
@@ -789,6 +806,7 @@ fn run(
             message: message.into(),
             span: Some(program.model.span),
             trace: Vec::new(),
+            kind: ErrorKind::Internal,
         };
         return (report(0, 0, 0, outcome), false, None);
     }
@@ -865,11 +883,27 @@ fn run(
                         coverage = Some(walked);
                         (Outcome::Ok, depth)
                     }
-                    Err(message) => (Outcome::Error { message, span: None, trace: Vec::new() }, 0),
+                    Err(message) => (
+                        Outcome::Error {
+                            message,
+                            span: None,
+                            trace: Vec::new(),
+                            kind: ErrorKind::Internal,
+                        },
+                        0,
+                    ),
                 },
                 (None, Mode::Reach(reach)) => match search.reached(reach) {
                     Ok(stopped) => stopped,
-                    Err(message) => (Outcome::Error { message, span: None, trace: Vec::new() }, 0),
+                    Err(message) => (
+                        Outcome::Error {
+                            message,
+                            span: None,
+                            trace: Vec::new(),
+                            kind: ErrorKind::Internal,
+                        },
+                        0,
+                    ),
                 },
                 (None, _) => search.levels(),
             };
@@ -892,7 +926,12 @@ fn run(
                         coverage = Some(found);
                     }
                     Err(message) => {
-                        outcome = Outcome::Error { message, span: None, trace: Vec::new() }
+                        outcome = Outcome::Error {
+                            message,
+                            span: None,
+                            trace: Vec::new(),
+                            kind: ErrorKind::Internal,
+                        }
                     }
                 }
             }
@@ -941,7 +980,12 @@ fn assumptions<'s>(compiled: &Compiled, heap: &mut Heap<'s>) -> Option<Outcome> 
             }
             Err(err) => {
                 let message = format!("evaluating {}: {}", assumption.name, err.message);
-                return Some(Outcome::Error { message, span: err.span, trace: Vec::new() });
+                return Some(Outcome::Error {
+                    message,
+                    span: err.span,
+                    trace: Vec::new(),
+                    kind: err.kind,
+                });
             }
         }
     }
@@ -1015,7 +1059,8 @@ impl<'a> Search<'a, '_> {
         {
             let message = format!("stopped after {} distinct states (limit {max})", self.distinct);
             self.budget_spent = true;
-            return Some((Outcome::Error { message, span: None, trace: Vec::new() }, 1));
+            let kind = ErrorKind::Budget;
+            return Some((Outcome::Error { message, span: None, trace: Vec::new(), kind }, 1));
         }
         None
     }
@@ -1047,6 +1092,7 @@ impl<'a> Search<'a, '_> {
         let error = |err: &Error, trace| Outcome::Error {
             message: format!("computing the initial states: {}", err.message),
             span: err.span,
+            kind: err.kind,
             trace,
         };
         if let Some((mark, id, result)) = violation
@@ -1186,7 +1232,15 @@ impl<'a> Search<'a, '_> {
                     Ok(true) => return (Outcome::Ok, depth),
                     Ok(false) => {}
                     Err(message) => {
-                        return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
+                        return (
+                            Outcome::Error {
+                                message,
+                                span: None,
+                                trace: Vec::new(),
+                                kind: ErrorKind::Internal,
+                            },
+                            depth,
+                        );
                     }
                 }
             }
@@ -1196,7 +1250,8 @@ impl<'a> Search<'a, '_> {
                 let message =
                     format!("stopped after {} distinct states (limit {max})", self.distinct);
                 self.budget_spent = true;
-                return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
+                let kind = ErrorKind::Budget;
+                return (Outcome::Error { message, span: None, trace: Vec::new(), kind }, depth);
             }
             self.progress(depth);
         }
@@ -1297,7 +1352,7 @@ impl<'a> Search<'a, '_> {
 
     fn graph(&mut self, ids: &[StateId]) -> Result<live::Graph, Error> {
         if ids.len() >= u32::MAX as usize || self.steps.len() >= u32::MAX as usize {
-            return Err(Error::new("too many states or steps for the temporal graph"));
+            return Err(Error::limit("too many states or steps for the temporal graph"));
         }
         let graph = {
             // Each state's number, by the worker that stored it and its place in that worker's
@@ -1798,7 +1853,15 @@ impl<'a> Search<'a, '_> {
         let (outcome, depth) = match self.look(0, &inits) {
             Ok(true) => (Outcome::Ok, 1),
             Ok(false) => self.levels(),
-            Err(message) => (Outcome::Error { message, span: None, trace: Vec::new() }, 0),
+            Err(message) => (
+                Outcome::Error {
+                    message,
+                    span: None,
+                    trace: Vec::new(),
+                    kind: ErrorKind::Internal,
+                },
+                0,
+            ),
         };
         let targets = self.targets.take().expect("the targets");
         let paths: Vec<Option<Vec<State>>> = targets
@@ -2061,7 +2124,12 @@ impl<'a> Search<'a, '_> {
             trace.push(self.step_at(&level.frontier, mark, fields));
             let outcome = match result {
                 Ok(violation) => violation.outcome(trace),
-                Err(err) => Outcome::Error { message: err.message.clone(), span: err.span, trace },
+                Err(err) => Outcome::Error {
+                    message: err.message.clone(),
+                    span: err.span,
+                    trace,
+                    kind: err.kind,
+                },
             };
             return Some((outcome, true));
         }
@@ -2097,9 +2165,12 @@ impl<'a> Search<'a, '_> {
                 Outcome::PropertyViolated { name: name.clone(), trace }
             }
             Problem::Deadlock => Outcome::Deadlock { trace },
-            Problem::Error(err) => {
-                Outcome::Error { message: err.message.clone(), span: err.span, trace }
-            }
+            Problem::Error(err) => Outcome::Error {
+                message: err.message.clone(),
+                span: err.span,
+                trace,
+                kind: err.kind,
+            },
         };
         Some((outcome, found_before > 0))
     }
@@ -2399,7 +2470,7 @@ enum Flow {
 /// The problem of an error while finding or checking a state's successors.
 fn successor_error(err: Error) -> Problem {
     let message = format!("computing the successors of a state: {}", err.message);
-    Problem::Error(Error { message, span: err.span })
+    Problem::Error(Error { message, ..err })
 }
 
 /// What a worker looks at the successors of frontier state `p`, `cur`, with.

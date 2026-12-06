@@ -1646,8 +1646,7 @@ fn a_runtime_error_in_an_invariant_is_an_error_with_its_state() {
     assert!(message.contains("State::bad"), "{message}");
 }
 
-/// A channel whose system doesn't log losses, with a search invariant whose negation is a
-/// goal: message 1 is in flight.
+/// A channel whose system doesn't log losses.
 const SEEK: &str = r#"
 struct State {
     inbox: Set<Int>,
@@ -1691,114 +1690,6 @@ model checked {
 }
 "#;
 
-fn goal(program: &Program, text: &str, name: &str) -> Report {
-    let options = Options { goal: Some(name.into()), ..Options::default() };
-    validate(program, &read(program, text), &options)
-}
-
-#[test]
-fn a_goal_holds_in_all_some_or_none_of_the_states_at_the_last_event() {
-    use spock_engine::trace::{Closed, Goal, Holds};
-    let program = load(SEEK, "checked");
-    // The counts right after the last event, then over those states and the losses since.
-    let at = |(holds, holding, candidates), (closed, count, all)| {
-        let closed = Some(Closed { holds: closed, count, candidates: all });
-        let name = "State::no_one_in_flight".into();
-        Some(Box::new(Goal { name, holds, holding, candidates, closed }))
-    };
-    // 1 was sent, and nothing since: it is in flight in the one state the run can be in.
-    let sent = "{\"state\":{\"inbox\":[],\"got\":[]}}\n{\"action\":\"send\",\"args\":[1]}\n";
-    let report = goal(&program, sent, "State::no_one_in_flight");
-    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
-    // Since then it may have been lost.
-    let sent_at = at((Holds::All, 1, 1), (Holds::Some, 1, 2));
-    assert_eq!(report.goal, sent_at);
-    // A short name names it too.
-    assert_eq!(goal(&program, sent, "no_one_in_flight").goal, sent_at);
-    // Then 2 is sent: 1 may have been lost before, a hidden step the trace doesn't show.
-    let unsure = format!("{sent}{{\"action\":\"send\",\"args\":[2]}}\n");
-    let report = goal(&program, &unsure, "State::no_one_in_flight");
-    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
-    // Losses since take {1, 2} and {2} to {1} and {} too.
-    assert_eq!(report.goal, at((Holds::Some, 1, 2), (Holds::Some, 2, 4)));
-    // Seeing the inbox tells the states apart.
-    let seen =
-        format!("{sent}{{\"action\":\"send\",\"args\":[2],\"state\":{{\"inbox\":[1,2]}}}}\n");
-    let seen_at = at((Holds::All, 1, 1), (Holds::Some, 2, 4));
-    assert_eq!(goal(&program, &seen, "no_one_in_flight").goal, seen_at);
-    // 1 is received: the run went past the goal.
-    let received = format!("{sent}{{\"action\":\"recv\",\"args\":[1]}}\n");
-    let received_at = at((Holds::None, 0, 1), (Holds::None, 0, 1));
-    assert_eq!(goal(&program, &received, "no_one_in_flight").goal, received_at);
-    // Without a goal, a report has none, and a trace no behavior matches has none either.
-    assert_eq!(check(&program, sent).goal, None);
-    let diverges = format!("{sent}{{\"action\":\"recv\",\"args\":[2]}}\n");
-    let report = goal(&program, &diverges, "no_one_in_flight");
-    assert!(matches!(report.outcome, Outcome::Diverges { at: 2, .. }), "{report:?}");
-    assert_eq!(report.goal, None);
-}
-
-#[test]
-fn a_goal_only_a_hidden_step_after_the_last_event_reaches_may_hold() {
-    use spock_engine::trace::{Closed, Holds};
-    let program = load(SEEK, "checked");
-    // The goal is an empty inbox. Right after 1 is sent it isn't, but a loss since empties it:
-    // the run hadn't reached it at the last event, and may have since.
-    let sent = "{\"state\":{\"inbox\":[],\"got\":[]}}\n{\"action\":\"send\",\"args\":[1]}\n";
-    let report = goal(&program, sent, "some_in_flight");
-    assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
-    let counts = |report: &Report| {
-        let goal = report.goal.as_deref().expect("a goal");
-        ((goal.holds, goal.holding, goal.candidates), goal.closed)
-    };
-    let some = Closed { holds: Holds::Some, count: 1, candidates: 2 };
-    assert_eq!(counts(&report), ((Holds::None, 0, 1), Some(some)));
-    // Once 1 is received no loss is enabled, and the goal holds outright.
-    let received = format!("{sent}{{\"action\":\"recv\",\"args\":[1]}}\n");
-    let all = Closed { holds: Holds::All, count: 1, candidates: 1 };
-    let report = goal(&program, &received, "some_in_flight");
-    assert_eq!(counts(&report), ((Holds::All, 1, 1), Some(all)));
-}
-
-#[test]
-fn a_goal_that_names_no_state_predicate_is_an_error() {
-    let program = load(SEEK, "checked");
-    let sent = "{\"state\":{\"inbox\":[],\"got\":[]}}\n";
-    for (name, says) in [
-        ("missing", "the goal missing names no function"),
-        ("State::first", "the goal State::first must be fn(self: State) -> Bool"),
-    ] {
-        let report = goal(&program, sent, name);
-        let Outcome::Error { message, .. } = &report.outcome else { panic!("{report:?}") };
-        assert_eq!(message, says);
-    }
-}
-
-#[test]
-fn a_session_says_whether_its_goal_holds_after_each_event() {
-    use spock_engine::trace::Holds;
-    let program = load(SEEK, "checked");
-    let options = Options { goal: Some("no_one_in_flight".into()), ..Options::default() };
-    let mut session = Session::open(&program, &options).expect("it compiles");
-    let holds = |session: &mut Session| {
-        let goal = session.goal().expect("a stack").expect("a goal");
-        (goal.holds, goal.holding, goal.candidates)
-    };
-    // Before the first event the run is in no state.
-    assert_eq!(holds(&mut session), (Holds::None, 0, 0));
-    let trace =
-        read(&program, "State::init\n  inbox = {}\n  got = {}\nState::send(1)\nState::send(2)\n");
-    let mut seen = Vec::new();
-    for event in &trace.events {
-        session.push(event).expect("it matches");
-        seen.push(holds(&mut session));
-    }
-    assert_eq!(seen, [(Holds::None, 0, 1), (Holds::All, 1, 1), (Holds::Some, 1, 2)]);
-    // Without a goal, there is none to say.
-    let mut session = Session::open(&program, &Options::default()).expect("it compiles");
-    assert_eq!(session.goal().expect("a stack"), None);
-}
-
 #[test]
 fn a_session_says_whether_an_input_is_enabled_in_the_states_the_run_could_be_in() {
     use spock_engine::trace::{Enabled, Holds};
@@ -1808,23 +1699,22 @@ fn a_session_says_whether_an_input_is_enabled_in_the_states_the_run_could_be_in(
                 State::recv(1)\nState::recv(2)\nState::send(1)\nState::recv(0)\n";
     let events = read(&program, text).events;
     let probe = |session: &mut Session, i: usize| {
-        let Enabled { holds, enabled, candidates, closed } =
-            session.enabled(&events[i]).expect("no error");
-        ((holds, enabled, candidates), closed.map(|c| (c.holds, c.count, c.candidates)))
+        let Enabled { holds, enabled, candidates } = session.enabled(&events[i]).expect("no error");
+        (holds, enabled, candidates)
     };
     // Before the first event, the run is in no state.
-    assert_eq!(probe(&mut session, 1), ((Holds::None, 0, 0), None));
+    assert_eq!(probe(&mut session, 1), (Holds::None, 0, 0));
     for event in &events[..3] {
         session.push(event).expect("it matches");
     }
-    // 1 may have been lost before 2 was sent: the run is in {1, 2} or {2}. Losses since take
-    // them to {1} and {} too, and each input is counted in those four as well.
-    assert_eq!(probe(&mut session, 3), ((Holds::Some, 1, 2), Some((Holds::Some, 2, 4))));
-    // Receiving 2 is enabled in both right after the line, but 2 may have been lost since.
-    assert_eq!(probe(&mut session, 4), ((Holds::All, 2, 2), Some((Holds::Some, 2, 4))));
-    // Sending 1 again is enabled, with no loss first, only where 1 was lost.
-    assert_eq!(probe(&mut session, 5), ((Holds::Some, 1, 2), Some((Holds::Some, 2, 4))));
-    assert_eq!(probe(&mut session, 6), ((Holds::None, 0, 2), Some((Holds::None, 0, 4))));
+    // 1 may have been lost before 2 was sent: the run is in {1, 2} or {2}, and losses since
+    // take them to {1} and {} too. Receiving 1 is enabled in {1, 2} and {1}.
+    assert_eq!(probe(&mut session, 3), (Holds::Some, 2, 4));
+    // Receiving 2 is enabled in {1, 2} and {2}, but 2 may have been lost since.
+    assert_eq!(probe(&mut session, 4), (Holds::Some, 2, 4));
+    // Sending 1 again is enabled, with no loss first, only where 1 was lost: {2} and {}.
+    assert_eq!(probe(&mut session, 5), (Holds::Some, 2, 4));
+    assert_eq!(probe(&mut session, 6), (Holds::None, 0, 4));
     // An event the check can't read is an error at its index: next names no step.
     let next = Event { action: Some((action(&program, "State::next"), vec![])), ..open(9) };
     let Err(Outcome::Error { message, at, .. }) = session.enabled(&next) else { panic!() };

@@ -227,6 +227,10 @@ enum Kind<'a> {
     Error {
         message: &'a str,
         location: Option<Location>,
+        /// Why: `undefined` (a value the spec asked for doesn't exist), `limit` (more than
+        /// spock builds or searches) or `internal`. None for an error before any check ran.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<&'static str>,
     },
 }
 
@@ -244,7 +248,9 @@ pub fn report(
         Outcome::PropertyViolated { name, .. } => Kind::StepProperty { name },
         Outcome::TemporalViolated { name, .. } => Kind::Property { name },
         Outcome::Deadlock { .. } => Kind::Deadlock,
-        Outcome::Error { message, .. } => Kind::Error { message, location },
+        Outcome::Error { message, kind, .. } => {
+            Kind::Error { message, location, cause: Some(kind.name()) }
+        }
     };
     let (back_to, back_step) = match &report.outcome {
         Outcome::TemporalViolated { trace, ending, .. } => {
@@ -468,56 +474,6 @@ pub fn writes_report(
     to_string(&json)
 }
 
-/// A `let` of `spock check --cover values`, located for the report.
-pub struct ValueEntry<'a> {
-    pub goal: &'a spock_engine::values::ValueGoal,
-    /// The `let`'s value, as written.
-    pub text: Option<String>,
-    pub location: Option<Location>,
-}
-
-/// Each value goal of `--cover values`: the action, the `let`, its value, and the behavior
-/// to a state where the action is enabled with the `let` at that value, ending in the input
-/// it then takes (RFD0016).
-pub fn values_entries(program: &Program, values: &[ValueEntry<'_>]) -> serde_json::Value {
-    let entries: Vec<serde_json::Value> = values
-        .iter()
-        .map(|entry| {
-            let goal = entry.goal;
-            let name = &program.actions[goal.action.index()].name;
-            let mut value = serde_json::json!({
-                "action": name,
-                "let": goal.name,
-                "index": goal.index,
-                "expression": entry.text,
-                "value": goal.value.show(program),
-                "at": entry.location,
-            });
-            if let Some((trace, input)) = &goal.witness {
-                let steps: Vec<Step<'_>> =
-                    trace.iter().map(|state| Step { program, state }).collect();
-                let args: Vec<JsonValue> = each(program, &input.args).collect();
-                value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
-                value["input"] = serde_json::json!({
-                    "action": name,
-                    "args": serde_json::to_value(&args).expect("arguments are JSON"),
-                });
-            }
-            set_status(
-                &mut value,
-                spock_engine::Status::of(
-                    goal.witness.is_some(),
-                    goal.complete,
-                    goal.constrained,
-                    goal.depth,
-                ),
-            );
-            value
-        })
-        .collect();
-    serde_json::Value::Array(entries)
-}
-
 /// [`coverage_report`], with each require with `||`: its conditions, its rows of condition
 /// values with a behavior to each and the input then taken or refused, and each condition's
 /// pair of rows (RFD0016).
@@ -641,7 +597,7 @@ pub fn spec_error(
         version: 1,
         spec,
         model,
-        outcome: Kind::Error { message, location },
+        outcome: Kind::Error { message, location, cause: None },
         distinct: 0,
         generated: 0,
         depth: 0,
@@ -1073,22 +1029,6 @@ struct TraceJson<'a> {
     behavior: Vec<MatchedStep<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<&'a TraceCoverage>,
-    /// With `--goal`, on a match: whether the goal holds in all, some or none of the states
-    /// the run could be in at the last line.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    goal: Option<&'a trace::Goal>,
-    /// The gates a matching trace failed, structured, beside the outcome's `errors`: so far
-    /// only `{"kind": "goal", "name", "holds", "candidates"}`, when the goal holds in fewer
-    /// than all candidate states. Absent when none failed.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    gates: Vec<Gate<'a>>,
-}
-
-/// A gate a matching trace failed.
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum Gate<'a> {
-    Goal { name: &'a str, holds: trace::Holds, holding: usize, candidates: usize },
 }
 
 #[derive(Serialize)]
@@ -1173,18 +1113,6 @@ pub fn trace_report(
             })
             .collect(),
         coverage,
-        goal: report.goal.as_deref(),
-        gates: report
-            .goal
-            .iter()
-            .filter(|goal| goal.holds != trace::Holds::All)
-            .map(|goal| Gate::Goal {
-                name: &goal.name,
-                holds: goal.holds,
-                holding: goal.holding,
-                candidates: goal.candidates,
-            })
-            .collect(),
     };
     to_string(&json)
 }
@@ -1211,8 +1139,6 @@ pub fn trace_error(
         seconds: 0.0,
         behavior: Vec::new(),
         coverage: None,
-        goal: None,
-        gates: Vec::new(),
     };
     to_string(&json)
 }

@@ -1116,6 +1116,7 @@ dependencies = [
  "quickcheck",
  "rustc-hash",
  "serde",
+ "serde_json",
  "spock_ir",
  "spock_types",
 ]
