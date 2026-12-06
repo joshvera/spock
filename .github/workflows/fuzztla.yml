@@ -1,0 +1,62 @@
+# FuzzTLA (tlaplus/model-checker-hardening) campaigns with Spock as its generic checker
+# (redteam/fuzztla/README.md). Dispatch only, or a push that touches redteam/fuzztla.
+name: FuzzTLA
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "capture (dump generated inputs) or campaign"
+        default: campaign
+      entries:
+        description: max_entries of the campaign
+        default: "200"
+  push:
+    branches-ignore: [test-generation, main]
+    paths: [redteam/fuzztla/**, .github/workflows/fuzztla.yml]
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FUZZTLA_REPO: tlaplus/model-checker-hardening
+  FUZZTLA_REV: fba710857834a9edade03bfcbb5a37ab117d78fe
+  MODE: ${{ inputs.mode || 'capture' }}
+  ENTRIES: ${{ inputs.entries || '200' }}
+
+jobs:
+  fuzztla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FUZZTLA_REPO }}
+          ref: ${{ env.FUZZTLA_REV }}
+          path: mch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      - name: Build FuzzTLA
+        run: cd mch && make package && ./bin/fuzztla --version
+      - name: Build spock
+        if: env.MODE != 'capture'
+        run: cargo build --release -p spock-cli
+      - name: Campaign
+        run: redteam/fuzztla/campaign.sh "$PWD/mch" "$PWD/corpus" "$MODE" "$ENTRIES"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzztla-${{ env.MODE }}
+          path: |
+            corpus/summary.txt
+            corpus/report.md
+            corpus/*triage.csv
+            corpus/config.toml
+            corpus/differ/
+            capture/
+          if-no-files-found: warn
