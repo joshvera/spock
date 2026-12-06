@@ -35,7 +35,7 @@ mod value;
 pub use branching::{BranchFormula, BranchOp};
 pub use past::PastFormula;
 pub use probability::ProbabilityOp;
-pub use trace::{Event, Seen, Trace};
+pub use trace::{Edge, Event, Log, Logs, Order, Place, Seen, Trace};
 pub use validate::Invalid;
 pub use value::{Value, abstract_atom, positional};
 
@@ -478,6 +478,7 @@ pub enum Pattern {
 /// - `view`: `fn(self: State) -> T`.
 /// - `terminal`: `fn(self: State) -> Bool`, only when `deadlock` is true.
 /// - `hidden`: actions with `self: State`, but `init` and `next`.
+/// - `log`: an action with `self: State` and one more parameter, the line.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     pub name: String,
@@ -488,6 +489,12 @@ pub struct Model {
     /// model ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden: Vec<ActionId>,
+    /// The action that maps a line of the system's own log to the steps it stands for
+    /// (RFD0008 Slice 2): `fn(self: State, line: L) -> State`. A trace event that names it,
+    /// with the line as its one argument, is matched by its successors that are steps of
+    /// `next` from the same state, or the state itself (a stutter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<ActionId>,
     /// TLA+'s `ASSUME`: functions of the constants alone, each true, checked in this order
     /// before the initial states. A model whose `init` yields nothing checks only these.
     pub assumptions: Vec<FnId>,

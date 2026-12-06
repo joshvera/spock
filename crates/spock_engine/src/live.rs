@@ -956,8 +956,8 @@ impl Job {
         self.cut.store(0, Ordering::Relaxed);
     }
 
-    /// Evaluates unit `i`: `words` gives a state's words. The bits it sets are in `bits`
-    /// until it is flushed.
+    /// Evaluates unit `i`: `words` writes a state's words into a buffer of `scratch`. The bits
+    /// it sets are in `bits` until it is flushed.
     #[allow(clippy::too_many_arguments)]
     pub fn run<'s>(
         &self,
@@ -966,13 +966,14 @@ impl Job {
         params: &HashMap<FnId, Param>,
         vm: &mut Vm<'_, 's>,
         heap: &mut Heap<'s>,
-        words: &dyn Fn(u32) -> &'s [Word],
+        words: &dyn Fn(u32, &mut Vec<Word>),
+        scratch: &mut [Vec<Word>; 2],
         bits: &mut LocalBits,
     ) {
         if i > self.cut.load(Ordering::Relaxed) {
             return;
         }
-        let mut run = Run { eval, params, vm, heap, words, bits };
+        let mut run = Run { eval, params, vm, heap, words, scratch, bits };
         let done = match &self.work {
             Work::Formulas { states, steps } => run.formulas(i as u32, states, steps),
             Work::Fairness { states: at, steps, enabled, taken } => match at.get(i) {
@@ -1005,15 +1006,22 @@ struct Run<'r, 'c, 's> {
     params: &'r HashMap<FnId, Param>,
     vm: &'r mut Vm<'c, 's>,
     heap: &'r mut Heap<'s>,
-    words: &'r dyn Fn(u32) -> &'s [Word],
+    words: &'r dyn Fn(u32, &mut Vec<Word>),
+    /// The current state's words and the next's.
+    scratch: &'r mut [Vec<Word>; 2],
     bits: &'r mut LocalBits,
 }
 
 impl Run<'_, '_, '_> {
     fn value(&mut self, p: &Pred, cur: u32, next: Option<u32>) -> Result<bool, Error> {
         let param = self.params.get(&p.f).expect("every liveness function is compiled");
-        let (cur, next) = ((self.words)(cur), next.map(|t| (self.words)(t)));
-        let value = self.vm.value_with(self.heap, param, &p.args, cur, next)?;
+        let [cur_words, next_words] = &mut *self.scratch;
+        (self.words)(cur, cur_words);
+        if let Some(t) = next {
+            (self.words)(t, next_words);
+        }
+        let next = next.map(|_| &next_words[..]);
+        let value = self.vm.value_with(self.heap, param, &p.args, cur_words, next)?;
         Ok(self.heap.as_bool(value))
     }
 

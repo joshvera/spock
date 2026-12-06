@@ -110,6 +110,56 @@ pub fn default_json_mapper(obj: &Map<String, Value>) -> Option<TraceEvent> {
     None
 }
 
+/// What a mapper makes of one record of a system's log, for [`try_from_json_logs`]. RFD0014
+/// asks a mapper to tell unrelated input apart from a record it should understand and can't.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mapped {
+    /// A line of the trace: often [`TraceEvent::line`], for the model's `log` action.
+    Event(TraceEvent),
+    /// A record that isn't one of the run's events: another component's, a heartbeat.
+    Skip,
+    /// A record the mapper is meant to understand and can't: an event kind it doesn't know,
+    /// a field missing. Never a silent skip.
+    Invalid(String),
+}
+
+/// A record [`try_from_json_logs`] couldn't map: its 1-based line, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmapped {
+    pub line: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for Unmapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for Unmapped {}
+
+/// Parses newline-delimited JSON logs into a [`Trace`] with `mapper`, which says of each
+/// record whether it is an event, unrelated, or one it can't map: the first of those is an
+/// error, not a skip. A line that isn't a JSON object is unrelated output, as plain text in
+/// the same stream is.
+pub fn try_from_json_logs<F>(ndjson: &str, mut mapper: F) -> Result<Trace, Unmapped>
+where
+    F: FnMut(&Map<String, Value>) -> Mapped,
+{
+    let trace = Trace::new();
+    for (i, line) in ndjson.lines().enumerate() {
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        match mapper(&obj) {
+            Mapped::Event(event) => trace.push(event),
+            Mapped::Skip => {}
+            Mapped::Invalid(message) => return Err(Unmapped { line: i + 1, message }),
+        }
+    }
+    Ok(trace)
+}
+
 /// Parses newline-delimited structured JSON logs (e.g. `tracing_subscriber::fmt().json()`,
 /// `slog-json`, or Pino) into a [`Trace`] using a custom `mapper`. Unparseable or unmapped
 /// lines are ignored so normal application logs pass through cleanly.

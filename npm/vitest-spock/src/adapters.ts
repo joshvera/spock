@@ -145,6 +145,12 @@ export type ConsoleCaptureOptions = Readonly<{
 /** Active console capture handle. Call `restore()` (or use `using`) when the test finishes. */
 export interface ConsoleCapture {
   readonly trace: Trace;
+  /**
+   * Records the mapper threw on: ones it is meant to understand and can't (RFD0014: never a
+   * silent skip). A mapper returns `null` for unrelated records, and throws for these; a test
+   * should expect this to be empty.
+   */
+  readonly unmapped: ReadonlyArray<Readonly<{ record: LogRecord; error: unknown }>>;
   restore(): void;
   [Symbol.dispose](): void;
 }
@@ -182,6 +188,7 @@ export function captureConsole(options?: ConsoleCaptureOptions | undefined): Con
   const passthrough = options?.passthrough ?? false;
   const trace = createTrace();
   const target = options?.target;
+  const unmapped: { record: LogRecord; error: unknown }[] = [];
 
   const originals = new Map<string, (...args: unknown[]) => void>();
   const c = console as unknown as Record<string, (...args: unknown[]) => void>;
@@ -193,7 +200,13 @@ export function captureConsole(options?: ConsoleCaptureOptions | undefined): Con
     c[method] = (...args: unknown[]): void => {
       const record = tryExtractLogObject(args);
       if (record !== null) {
-        const mapped = mapper(record);
+        let mapped: TraceLine | null | undefined;
+        try {
+          mapped = mapper(record);
+        } catch (error) {
+          unmapped.push({ record, error });
+          mapped = null;
+        }
         if (mapped !== null && mapped !== undefined) {
           trace.push(mapped);
           if (target !== undefined) emitToTarget(target, mapped);
@@ -216,6 +229,7 @@ export function captureConsole(options?: ConsoleCaptureOptions | undefined): Con
 
   return {
     trace,
+    unmapped,
     restore,
     [Symbol.dispose]: restore,
   };

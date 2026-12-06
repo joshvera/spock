@@ -274,7 +274,8 @@ pub fn report(
 
 /// The report of `spock check --cover actions --json`: [`report`]'s, with a `coverage` object
 /// when the check passed: for each action of `next`, a shortest behavior whose last step takes
-/// it, in the trace's format, and the actions no reachable state takes (RFD0008, slice 4).
+/// it, in the trace's format, the actions no reachable state takes (RFD0008, slice 4), and the
+/// model's hidden actions.
 pub fn coverage_report(
     spec: &str,
     program: &Program,
@@ -300,10 +301,14 @@ pub fn coverage_report(
         let missed: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
         let (unreachable, not_reached) =
             if coverage.complete { (missed, Vec::new()) } else { (Vec::new(), missed) };
+        // The model's hidden actions (RFD0008): steps a trace never names. A tool that reads
+        // a match as "the model enables this here" is exact only when this is empty.
+        let hidden: Vec<String> = program.model.hidden.iter().map(|id| name(*id)).collect();
         map.insert(
             "coverage".into(),
             serde_json::json!({
                 "complete": coverage.complete,
+                "hidden": hidden,
                 "actions": actions,
                 "unreachable": unreachable,
                 "budget_exhausted": not_reached,
@@ -1064,6 +1069,10 @@ impl Serialize for WhyJson<'_> {
                 let lists: Vec<Vec<JsonValue>> =
                     lists.iter().map(|args| each(program, args).collect()).collect();
                 map.serialize_entry("arguments", &lists)?;
+            }
+            Why::NotNext { step } => {
+                map.serialize_entry("kind", "not_next")?;
+                map.serialize_entry("step", &Step { program, state: step })?;
             }
             Why::Differs { step, differences } => {
                 map.serialize_entry("kind", "differs")?;

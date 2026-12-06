@@ -55,7 +55,8 @@ impl Search<'_, '_> {
         ids.iter()
             .map(|&source| {
                 // SAFETY: the completed search's frontiers name published entries.
-                let cur = &as_words(unsafe { shared.seen.get(source) })[..shared.compiled.vars];
+                let got = unsafe { shared.seen.state(source) };
+                let cur = &as_words(&got)[..shared.compiled.vars];
                 self.walk.holds(&mut self.heap, &entry, cur, None)
             })
             .collect()
@@ -69,7 +70,8 @@ impl Search<'_, '_> {
         let mut budget = MAX_OUTCOMES;
         for &source in ids {
             // SAFETY: the completed search's frontiers name published entries.
-            let cur = &as_words(unsafe { shared.seen.get(source) })[..compiled.vars];
+            let got = unsafe { shared.seen.state(source) };
+            let cur = &as_words(&got)[..compiled.vars];
             let mut row = Row::default();
             self.walk
                 .run(&mut self.heap, &compiled.next, cur, &mut |_, successor, emitted| {
