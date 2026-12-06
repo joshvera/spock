@@ -625,7 +625,8 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
 - **Matching.** A behavior matches the logs when it matches some interleaving of their events
   that keeps each log's order and every edge. Every log's first event is what it saw of the
   initial state, and the initial state matches all of them. Hidden steps come between any two
-  events, as in one trace.
+  events, as in one trace, and as there a match needs none after the last event, and the
+  states they reach after it aren't checked.
 - **The search.** Over pairs of a state and a cut, how many events of each log are matched,
   as linearizability checkers search a state and the operations linearized (Lowe; Porcupine).
   Two orders that reach the same state at the same cut are the same from there on, so each
@@ -644,7 +645,9 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   ready, and whether any state takes it. `matched` is the most events any order matched.
 - **Cost.** The cuts are at most the product of the logs' lengths, and with few logs that
   are mostly ordered, far fewer: deciding a match is NP-complete in general, and tractable for
-  a fixed number of logs (Gibbons and Korach; Lee and Mathur 2026). A partial-order reduction,
+  a fixed number of logs (Gibbons and Korach; Lee Zheng Han and Umang Mathur, "Fixed Parameter Tractable
+  Linearizability Monitoring", DOI 10.1145/3808315, arXiv 2509.05586: O(c^k·poly(n)), with at
+  most 1 + n·2^(k−1) cuts for k logs). A partial-order reduction,
   taking only a log's next event when it is independent of every other log's, is the next
   step once actions' footprints say which commute.
 - **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
