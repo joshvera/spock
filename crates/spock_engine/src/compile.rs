@@ -1148,7 +1148,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Yield::Flag { reg, mark, done } => {
                 // The successor must exist, so it is computed: an error in it is an error. It
                 // is built as a value, since `enabled` can run while a state is being built.
-                self.expr(e, scope)?;
+                // The current state exists already: an action that yields its `self`
+                // unchanged, as `--cover guards`' goal steps do, would otherwise store a copy
+                // of every state it's enabled in.
+                if self.state_of(e, scope) != Some(Src::Cur) {
+                    self.expr(e, scope)?;
+                }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
                 self.emit(Inst::StackReset { src: mark });
                 self.emit(Inst::Jump { to: done });

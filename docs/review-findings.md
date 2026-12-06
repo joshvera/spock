@@ -11,7 +11,7 @@ phases 0 to 2).
 | 1 | A packed seen set panics in the probability check (`SeenSet::find`) | P0 | fixed | `crates/spock/tests/probability.rs::a_probability_check_reads_a_seen_set_that_packs_its_states` |
 | 2 | `--cover values` calls reachable values unreachable under a symmetry | P0 | removed from trunk (`exp/cover-values`) | `crates/spock/tests/check.rs::cover_values_and_all_are_not_families` |
 | 3 | The CI verdict step can't fail (no `pipefail`) | W5 | open | |
-| 4 | `trace --log` and `--depth-first` ignore `--require-*` and `--max-stutters` | W1 | open | |
+| 4 | `trace --log` and `--depth-first` ignore `--require-*` and `--max-stutters` | W1 | fixed: they refuse them, exit 150 | `crates/spock/tests/trace_logs.rs::several_logs_or_depth_first_refuse_the_coverage_gates` |
 | 5 | The same trace gets opposite verdicts in breadth-first and depth-first | W1 | open | |
 | 6 | `Session::enabled` is wrong for chained lines | W1 | open | |
 | 7 | Value pin names collide | P0 | removed with `--cover values` | |
@@ -38,7 +38,7 @@ phases 0 to 2).
 | 28 | `--cover writes` takes 84 s vs 1.2 s plain on Multi-Paxos `small` | W6 | open | |
 | 29 | Mutant edits stay in the tree when a run is killed | W4 | open | |
 | 30 | Evidence fitted to features (co-designed mutants, no random-walk baseline) | W4 | open | |
-| 31 | `trace --goal` prints an inverted message; exit 16 has three meanings | W1 | open | |
+| 31 | `trace --goal` prints an inverted message; exit 16 has three meanings | W1 | fixed: `--goal` removed, 16 means a coverage gate failed | `crates/spock/tests/trace_logs.rs::trace_has_no_goal_or_stats_flag` |
 | 32 | The closure is implemented three times; batch and session disagree | W1 | open | |
 | 33 | A mapper bug exits 14 as a divergence | W1 | open | |
 | 34 | RFD0016, RFD0008, RFD0018 disagree with the code | P7 | open | |
