@@ -1,7 +1,7 @@
 # RFD0018 - Shrinking a failing input to the smallest one that shows the same bug
 
 - Feature Name: `shrinking`
-- Status: Draft
+- Status: Draft (open questions settled 2026-12-06)
 - Author: Josh Vera
 - Start Date: 2026-12-06
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`spock trace`, its Slice 4),
@@ -86,7 +86,7 @@ shrink.
 ## Non-goals
 
 - A `spock shrink` command. The driver is the user's code; the shrinker lives beside it,
-  as spock-pin does, and calls `spock walk` and `spock trace` (see Q1).
+  as spock-pin does, and calls `spock walk` and `spock trace` (Settled 4).
 - Shrinking traces of systems Spock does not drive (RFD0008 logs, RFD0015 monitors).
   Deleting a line of a log does not give a log the system could have written.
 - Shrinking models with `hidden` actions, or under partial observation. Strict mode refuses
@@ -126,9 +126,9 @@ Deleting the `admit` that put a row in the batch would disable `poll_fails`; tha
 is repaired by dropping `poll_fails` too, or rejected, without running the inbox.
 
 A shrunk case shows the same bug as the walk did. If deleting an input makes the
-implementation fail somewhere else, or on another field, the shrinker does not keep that
-candidate and counts it (`other_bug`). Hypothesis keeps such a failure as its own case
-[HM]; Q3 asks whether this should.
+implementation fail somewhere else, or on another field, the shrinker does not take that
+candidate as the case; it keeps the failure as a slipped case of its own, as Hypothesis
+does [HM] (Passes, Slippage).
 
 ## Reference-level explanation
 
@@ -225,7 +225,7 @@ What is *not* in the signature, and why:
 
 Because the miss sets are unions over the misses `trace` shows, and those are capped, a
 shrink that changes arguments can move the trigger between `not_enabled` and `arguments`,
-which both say the model doesn't take that input there. Q3 asks whether to merge them.
+which both say the model doesn't take that input there. Settled 6 merges them.
 
 `RefusedEnabled` is its own kind on purpose. If a guard is looser than the
 implementation's real precondition, deleting inputs can reach a state where the
@@ -410,8 +410,9 @@ seed of two bugs (inbox `ring-wraps-to-one` 11 to 55, Paxos `vote-keeps-old-valu
 so golden settings name their seeds.
 
 RFD0016's `--pin DIR` has been replaced by `--cases DIR` (spock PR 35: case files with an
-expectation per input, and a manifest). Shrunk pins are still bare arrays; moving them to
-case files, and letting `reach --inputs` read one, is the next step.
+expectation per input, and a manifest). `reach --inputs` reads a case file as well as a bare
+array (spock PR 48). Shrunk pins are still bare arrays; writing them as case files is the
+next step.
 
 ### Model-guided jump
 
@@ -533,7 +534,7 @@ as each `spock reach` on `small` takes about a second.
    spock reach X.spock --inputs PIN [--model NAME] [--max-distinct N] --json
    ```
 
-   - It reads a pin, a bare `[{action, args}]` array (a case file is the next step), and
+   - It reads a pin, a bare `[{action, args}]` array or a case file (spock PR 48), and
      prints, for each place in it, a shortest behavior as `spock check --json` writes a
      trace, so a jump's prefix is a pin too.
    - Each place's target is any state the rest of the inputs replays from. The exact state
@@ -556,43 +557,39 @@ as each `spock reach` on `small` takes about a second.
    that action's moves, so an action with many arguments isn't picked more often for it.
    (a), uniformly among the successors, was the first version.
 
-### Before acceptance (for Josh)
-1. **Where shrinking lives.**
-   - (a) beside the driver, as spock-pin lives beside `spock check`: a harness calls
-     `spock walk` and `spock trace`;
-   - (b) a `spock shrink` command, with the driver as a subprocess.
+4. **Where shrinking lives.** Settled, (a): beside the driver, as spock-pin lives beside
+   `spock check`. A harness drives the implementation in process and calls `spock walk`,
+   `spock trace` and `spock reach`. The alternative, a `spock shrink` command running the
+   driver as a subprocess, needs an inputs-in, observations-out driver protocol that RFD0013
+   doesn't have (it specifies a subprocess contract for `spock trace` only). The shrinker
+   moves to a crate when a second driver, a non-Rust one or a process, needs it.
+5. **How walks are exposed.** Settled, (a): `spock walk`, a command of its own, as `reach`
+   is. A walk has no goal, runs one worker over one path, and has its own refusals and seed
+   contract, none of which fit `--cover`'s goal, witness and case-file output. RFD0008 is to
+   state, for a model without `hidden` actions, two things the shrinker relies on: a line
+   naming only an action and its arguments asks whether the model takes that input there,
+   and the report's `most`, the largest number of states any line of the run could be in, is
+   a stable field. With hidden actions, unlogged steps may sit between lines, and neither
+   holds as a check of one input.
+6. **What "the same bug" is.** Settled, (a): the kind, the trigger's action, the kinds of
+   misses with `not_enabled` and `arguments` merged, and the top-level fields that differ.
+   Under `--require-all-fields`, `spock trace` reports a difference at the whole top-level
+   field, so full `differences[].path`s, the alternative, equal (a) on every testbed case;
+   finer paths appear only under partial observation, which is out of scope, and would tie
+   the signature to how a driver encodes observations. Values are recorded in the read, not
+   matched, and a shorter input showing another signature is kept as its own case (Passes,
+   Slippage). The merge of `not_enabled` and `arguments` is still to be built: it re-hashes
+   the 9 golden pin directories whose kind is `took_disabled`, a rewrite reviewed as any
+   pin change is.
+7. **Pins a shorter shrink supersedes.** Settled, (a): every pin is kept, and a person
+   deletes the longer one when reviewing the shorter. Pins are created new and never
+   overwritten, as RFD0016's settled Q5 keeps cases, and a run pins each signature once, so
+   a directory grows slowly. The shrinker doesn't delete (the alternative) because a
+   signature is a symptom class: one directory can hold different faults (four inbox bugs
+   share one), and a shorter case under the same signature may be another bug's only pin.
 
-   Recommendation (a). The driver is the user's code either way, both checks exist, and the
-   testbed built it with no engine change but `walk` and `reach`. (b) needs a driver
-   protocol (inputs in, observations out) that RFD0013 doesn't have yet.
-2. **How walks are exposed.** `walk` and `reach` are the only engine changes, and `reach`'s
-   form is settled.
-   - (a) a `spock walk` command, as on the fork;
-   - (b) a strategy of `spock check --cover`, beside `shortest`.
-
-   Recommendation (a): a walk has no goal and needs none of `check`'s search, as `reach`
-   (Settled 2). Either way,
-   the shrinker relies on two things `trace` does today and no RFD promises: an
-   inputs-only line asks whether the model takes that input, and the report says how many
-   states a line could be in. Should RFD0008 state both?
-3. **What "the same bug" is.**
-   - (a) kind, the trigger's action, the kinds of misses, and the top-level fields that
-     differ, with `not_enabled` and `arguments` merged;
-   - (b) the same, with full `differences[].path`s, indices and map keys removed.
-
-   Recommendation (a); the two-bugs run (During implementation, Slippage) found no pair a
-   finer signature would separate that (a) does not. Either way the
-   values are recorded in the read, not matched. A shorter input that shows another
-   signature is kept as its own case, as Hypothesis does [HM] (Passes, Slippage).
-4. **Pins that a shorter shrink supersedes.** Under a signature directory, pins are
-   content-addressed and created new, so a directory only grows. RFD0016 Q5 makes a
-   changed goal pin an error.
-   - (a) keep every pin; a person deletes the longer one when reviewing the shorter;
-   - (b) the shrinker deletes pins it has a shorter case for, under the same signature.
-
-   Recommendation (a), as spock-pin never removes a case. The signature hash is of a fixed
-   serialization, so only a change to the signature's parts moves a directory, and that is
-   a rewrite a person should see.
+Questions 4 to 7 were settled by Josh Vera on 2026-12-06, on the recommendations above,
+after an independent review approved each.
 
 ### During implementation
 
@@ -609,8 +606,9 @@ as each `spock reach` on `small` takes about a second.
   show the same values (`items` seen `[]`, spec `[0]`). These are different faults with one
   symptom, and no signature built from what `spock trace` observes can separate them; a
   shrink between them keeps the symptom, which is what the pin is for. The signature is a
-  symptom class, not a fault identity, and Q3 stays (a): a finer one (values, paths with
-  indices) wouldn't separate these pairs either.
+  symptom class, not a fault identity (Settled 6): finer paths wouldn't separate these
+  pairs either, since under full observation `trace` reports differences at top-level
+  fields.
 - **Several model states.** The model check needs each input to pin one state; a model
   where it doesn't is refused, naming the input. None of the seven testbed models needs
   more.
