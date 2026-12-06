@@ -91,7 +91,7 @@ behavior of the model; the harness makes one copy per permutation onto unused ke
 checks each with `spock cases check` before use. A model that isn't symmetric in its keys
 doesn't qualify.
 
-## Stage 1: does F0004, or a race detector, already catch the class?
+## Stage 1: does F0004, or a stress test, already catch the class?
 
 On a model and implementation meeting the conditions below, with the class bugs seeded,
 run F0004 as specified (walks plus probes, cases at `k = 1`) and the baseline, at `k` = 2
