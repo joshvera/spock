@@ -445,11 +445,9 @@ pub(crate) fn taken_inputs(json: Value) -> Result<(String, Vec<(String, Value)>)
         .enumerate()
         .map(|(i, input)| match input.expect {
             CaseExpect::Taken => Ok((input.action, Value::Array(input.args))),
-            other => Err(format!(
-                "input {i} ({}) is expected {}, not taken",
-                input.action,
-                other.name()
-            )),
+            other => {
+                Err(format!("input {i} ({}) is expected {}, not taken", input.action, other.name()))
+            }
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok((case.model, inputs))

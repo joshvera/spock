@@ -1,8 +1,8 @@
 //! `spock reach X.spock --inputs FILE [--model NAME] [--max-distinct N] [--json]`: replays a
 //! behavior's inputs (a JSON array of `{action, args}`, or a case file whose inputs are all
 //! expected `taken`) in a model from an initial state, then searches the model breadth-first,
-//! for each place `i` of the replay, for a shortest behavior to a state the inputs from `i` on replay from
-//! ([`spock_engine::walk::Reach`]). The search stops once it has found them all, so it costs
+//! for each place `i` of the replay, for a shortest behavior to a state the inputs from `i` on
+//! replay from ([`spock_engine::walk::Reach`]). The search stops once it has found them all, so it costs
 //! the states up to the deepest one's shortest depth, not the model's.
 //!
 //! A shrinker uses it to jump: a failing input's prefix up to its `i`th input can be swapped
