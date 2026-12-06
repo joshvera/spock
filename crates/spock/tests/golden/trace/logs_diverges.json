@@ -1,0 +1,114 @@
+{
+  "behavior": [
+    {
+      "action": null,
+      "args": [],
+      "line": 1,
+      "log": "a",
+      "state": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "action": "State::incr",
+      "args": [],
+      "line": 2,
+      "log": "a",
+      "state": {
+        "x": 1,
+        "y": 0
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": {
+        "event": 1,
+        "log": "a"
+      },
+      "to": {
+        "event": 1,
+        "log": "b"
+      },
+      "why": {
+        "id": "a",
+        "kind": "join"
+      }
+    }
+  ],
+  "frontier": [
+    {
+      "blocked": [
+        "b"
+      ],
+      "matched": [
+        {
+          "events": 2,
+          "log": "a"
+        },
+        {
+          "events": 1,
+          "log": "b"
+        }
+      ],
+      "states": 1,
+      "waiting": []
+    }
+  ],
+  "generated": 5,
+  "logs": [
+    {
+      "name": "a",
+      "path": "a.jsonl"
+    },
+    {
+      "name": "b",
+      "path": "b_diverges.jsonl"
+    }
+  ],
+  "matched": 3,
+  "mode": "logs",
+  "model": "checked",
+  "most": 1,
+  "outcome": {
+    "kind": "diverges",
+    "line": 2,
+    "log": "b",
+    "misses": [
+      {
+        "from": {
+          "action": "State::incr",
+          "args": [],
+          "state": {
+            "x": 1,
+            "y": 0
+          }
+        },
+        "why": {
+          "differences": [
+            {
+              "path": "x",
+              "seen": 5,
+              "spec": 2
+            }
+          ],
+          "kind": "differs",
+          "step": {
+            "action": "State::incr",
+            "args": [],
+            "state": {
+              "x": 2,
+              "y": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 4,
+  "version": 2
+}

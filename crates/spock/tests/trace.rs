@@ -168,7 +168,7 @@ two: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, "
 
     let (code, report) = json(dir.path(), &["trace", "counter.spock", "run.jsonl"]);
     assert_eq!(code, 14);
-    assert_eq!(report["version"], 1);
+    assert_eq!(report["version"], 2);
     assert_eq!(report["model"], "two");
     assert_eq!(report["trace"], "run.jsonl");
     assert_eq!((report["states"].as_u64(), report["matched"].as_u64()), (Some(3), Some(2)));
@@ -442,7 +442,7 @@ fn trace_coverage_gates_and_json_report() {
         &["trace", "channel.spock", "partial.jsonl", "--model", "lossy", "--require-all-actions"],
     );
     assert_eq!(code, 16, "{v}");
-    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(v["outcome"]["kind"], "gate_failed");
 
     // `--require-actions send,recv` and `--require-fields got` pass cleanly.
     let run = spock(
@@ -546,7 +546,7 @@ model nontail { init = State::init; next = State::next_nontail; deadlock = false
         ],
     );
     assert_eq!(code, 16, "{v}");
-    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(v["outcome"]["kind"], "gate_failed");
     assert_eq!(
         v["coverage"]["leaf_actions"],
         serde_json::json!(["State::incr", "State::bump", "State::direct", "State::next_inline"])
@@ -595,7 +595,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
     let (code, v) =
         json(d.path(), &["trace", "p2ac.spock", "partial_struct.jsonl", "--require-all-fields"]);
     assert_eq!(code, 16, "{v}");
-    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(v["outcome"]["kind"], "gate_failed");
     assert_eq!(v["coverage"]["spec_fields"], serde_json::json!(["x", "p.a", "p.b"]));
     assert_eq!(v["coverage"]["observed_fields"], serde_json::json!(["p.a", "x"]));
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!(["p.b"]));
