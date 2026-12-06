@@ -137,12 +137,12 @@ pub(crate) fn finish(
 }
 
 pub(crate) struct Goal {
-    pub(crate) action: ActionId,
-    pub(crate) index: u32,
-    pub(crate) part: Option<u32>,
-    pub(crate) span: Span,
+    action: ActionId,
+    index: u32,
+    part: Option<u32>,
+    span: Span,
     /// The goal action, `a@k`.
-    pub(crate) goal: ActionId,
+    goal: ActionId,
     /// The type of the states it yields.
     state_ty: spock_ir::Ty,
 }
@@ -162,26 +162,13 @@ impl Goal {
 /// The program with the negated and goal actions added, and `next` binding the goals. Only
 /// actions below `base`, those of the program as written, get goals.
 pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, Vec<Goal>) {
-    augment_with(program, form, base, false)
-}
-
-/// [`augment`], with goals for the model's `hidden` actions too when `hidden` is set: a trace
-/// check can say a hidden action's guard held, though no test can drive its input.
-pub(crate) fn augment_with(
-    program: &Program,
-    form: Form,
-    base: usize,
-    hidden: bool,
-) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
     bound.retain(|a| {
-        *a != program.model.init
-            && (hidden || !program.model.hidden.contains(a))
-            && a.index() < base
+        *a != program.model.init && !program.model.hidden.contains(a) && a.index() < base
     });
     bound.sort_by_key(|a| a.index());
     bound.dedup();

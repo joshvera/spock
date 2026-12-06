@@ -288,6 +288,10 @@ observations is what judges it, with `--goal` (below).
 
 ### Goal check on replay
 
+> **Removed (Dec 2026, 5/5 plan Phase 4).** `spock trace --goal` left the CLI: no consumer
+> used it, and the one goal model of Phase 2 replaces its vocabulary. `Session::enabled`
+> stays as the engine API behind `spock trace --strict`. The text below records the design.
+
 Replaying a pin against the checked model and reading the seek model's exit 12 as "goal
 reached" is a false pass. RFD0008 checks invariants on every state *some* matching
 behavior can reach, so under `hidden` steps or a partial observation exit 12 says only

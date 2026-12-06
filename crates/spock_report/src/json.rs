@@ -1017,22 +1017,6 @@ struct TraceJson<'a> {
     behavior: Vec<MatchedStep<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<&'a TraceCoverage>,
-    /// With `--goal`, on a match: whether the goal holds in all, some or none of the states
-    /// the run could be in at the last line.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    goal: Option<&'a trace::Goal>,
-    /// The gates a matching trace failed, structured, beside the outcome's `errors`: so far
-    /// only `{"kind": "goal", "name", "holds", "candidates"}`, when the goal holds in fewer
-    /// than all candidate states. Absent when none failed.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    gates: Vec<Gate<'a>>,
-}
-
-/// A gate a matching trace failed.
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum Gate<'a> {
-    Goal { name: &'a str, holds: trace::Holds, holding: usize, candidates: usize },
 }
 
 #[derive(Serialize)]
@@ -1117,18 +1101,6 @@ pub fn trace_report(
             })
             .collect(),
         coverage,
-        goal: report.goal.as_deref(),
-        gates: report
-            .goal
-            .iter()
-            .filter(|goal| goal.holds != trace::Holds::All)
-            .map(|goal| Gate::Goal {
-                name: &goal.name,
-                holds: goal.holds,
-                holding: goal.holding,
-                candidates: goal.candidates,
-            })
-            .collect(),
     };
     to_string(&json)
 }
@@ -1155,8 +1127,6 @@ pub fn trace_error(
         seconds: 0.0,
         behavior: Vec::new(),
         coverage: None,
-        goal: None,
-        gates: Vec::new(),
     };
     to_string(&json)
 }
