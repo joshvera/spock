@@ -1,7 +1,8 @@
-# RFD0019 - Driving concurrent systems from case files
+# F0004 - Driving concurrent systems from case files
 
 - Feature Name: `concurrent_drivers`
 - Status: Draft
+- Number: F0004 (fork-only; drafted as RFD0019)
 - Author: Josh Vera (drafted with Claude; the soundness arguments below are reasoning, not
   published results, except where cited; the experiment in Evidence was built and run by
   Claude)
@@ -42,10 +43,12 @@ Three pieces, none of which changes what a model means:
 Case files, goal ids, verdicts and exit codes stay as they are. The RFD adds two things to
 `spock trace` (a stutter-only line, and `--strict` under `--log` after a barrier), a
 generated `Lanes` trait, and a run record the harness writes. The worked example's runs
-(`rfd0019-example/`) use today's `spock trace --log`, unchanged. All three are prototyped on
+(`f0004-example/`) use today's `spock trace --log`, unchanged. All three are prototyped on
 branch `claude/rfd0019-prototype`. On a threaded store no correct run failed, lanes caught a
 lost update that one input at a time can't, held contract tests caught each broken driver
 rule in every run, and the balance-dependent guard cases mostly missed their aim (Evidence).
+That last result sends lane assignment back (open question 2): if guard cases stay at
+`k = 1`, pieces 2 and 3 above are dropped and lanes carry random walks instead.
 
 ### Terms
 
@@ -94,7 +97,8 @@ driver counts returns itself, in one process, and writes the counts as Slice 3's
 
 ## Goals
 
-- Run several cases with up to `k` inputs in flight, and check the run with `spock trace`:
+- Run several cases (or, depending on open question 2, random walks) with up to `k` inputs
+  in flight, and check the run with `spock trace`:
   accepted iff some behavior of the model matches some order the driver's records allow,
   given the driver keeps the rules below.
 - No timestamps, no inferred order, no order a driver claims but didn't wait for.
@@ -117,7 +121,7 @@ driver counts returns itself, in one process, and writes the counts as Slice 3's
 
 ## Guide-level explanation
 
-`rfd0019-example/bank.spock` is a store of two balances, each operation one atomic step:
+`f0004-example/bank.spock` is a store of two balances, each operation one atomic step:
 
 ```rust
 action deposit(self, a: Account, n: Int) -> State {
@@ -238,21 +242,25 @@ schedules where the two inputs overlapped, so the contract tests that check it h
 input at a point inside the system until the other returns.
 
 **Contract tests.** Spock can't see a broken rule: on the bank store a driver that read its
-clock late or counted early failed under 3% of unforced case runs (Evidence). So each rig
-ships two hand-written held tests per kind of step, beside the generated `Lanes` trait,
-which generates none: lane 1 gives an input and lane 2 a step that reads what it wrote.
+clock late or counted early failed only 4-9% of unforced case runs at `k > 1` (Evidence).
+So each rig ships two hand-written held tests for each kind of step that writes, beside
+the generated `Lanes` trait, which generates none: lane 1 gives that step and lane 2 a
+step that reads what it wrote.
 
 - *Return before effect* (counts early, acks before applying): lane 2 starts once lane 1's
-  count says it returned, and lane 1's input reaches the system only after lane 2 returns.
-- *Clock read late:* lane 2 starts once lane 1's input took effect, and lane 1's step
+  count says it returned, and lane 1's input reaches the system only after lane 2's step
+  took effect.
+- *Clock read late:* lane 2 starts once lane 1's step took effect, and lane 1's step
   returns only after lane 2 returns.
 
-Each needs a hook the rig owns: a point to hold an input before the system gets it, a
-point to hold a return, and a way to see that an input took effect (the bank store's
-operation count). A hold waits with a time limit, since a driver that keeps the rules can
-never satisfy some of them. A rig that can't offer the hooks can't show it keeps the rules,
-and runs at `k = 1` only. Both tests pass for a driver that keeps the rules and fail every
-run for one that breaks them (Evidence: 100/100 each, controls 400/400).
+Each needs hooks the rig owns: a point to hold an input before the system gets it, a point
+to hold a return, and a way to see that a step took effect (the bank store's operation
+count). A hold waits with a time limit, since a driver that keeps the rules can never
+satisfy some of them, and the test records which holds were met. A test passes only if
+the run passes and every hold a correct driver can meet was met: all of them in *clock read
+late*, all but lane 2's wait in *return before effect*. Otherwise it is an error, not a
+pass, since a loaded machine can time a hold out. A rig that can't offer the hooks can't
+show it keeps the rules, and runs at `k = 1` only.
 
 **What a pass means.** With `k = 1` the lane's order is the run's, and a pass says the run
 that happened is a behavior of the model. With `k > 1` a pass says some order the driver's
@@ -444,7 +452,7 @@ Rules for a runner:
 ### Run records
 
 Nothing about a concurrent run goes into a case file: cases are byte-compared regression
-tests and never replaced (RFD0016). A run writes `run.json` beside its logs; `rfd0019-example/taken/` has one, with the
+tests and never replaced (RFD0016). A run writes `run.json` beside its logs; `f0004-example/taken/` has one, with the
 `trace.json` it points at:
 
 ```json
@@ -479,10 +487,11 @@ its record's path. Nothing about a run goes into a case file.
 
 - **A concurrent pass is weaker than a sequential one.** It says some allowed order is a
   behavior, not that the order that happened is. Hence `k = 1` first, and kept.
-- **The rules are a driver's to keep.** A `Took` returned early, or a clock read late, makes
-  a wrong edge that nothing in Spock can see. Usually the run still passes, since the wrong
-  edge joins steps that commute or didn't overlap; sometimes a correct run fails. Only the
-  contract tests catch it reliably.
+- **The rules are a driver's to keep.** A count raised early, or a clock read late, makes a
+  wrong edge that nothing in Spock can see. Usually the run still passes, since the wrong
+  edge joins steps that commute or didn't overlap; sometimes a correct run fails. A `Took`
+  before the effect usually fails, without a wrong edge, when a later step sees the effect
+  missing. Only the contract tests catch all three reliably.
 - **The barrier serializes.** The last inputs, where guard cases test what they test, run
   alone; concurrency reaches the prefixes only, and the search stays wide until the
   barrier.
@@ -540,13 +549,15 @@ its record's path. Nothing about a run goes into a case file.
 2. **Case files:** unchanged. Run records hold lanes, seeds and outcomes; cases keep their
    own ids (plan owner, Dec 6).
 3. **Ownership** (`environment`, `driven`): out of this RFD; see Future possibilities.
-4. **Barriers:** one, after every lane, as a stutter-only line; last inputs after it, refused
+4. **Barriers** (if open question 2 picks (b); under (a) only the barrier line remains):
+   one, after every lane, as a stutter-only line; last inputs after it, refused
    ones first.
 5. **The step's result:** a second generated trait, `Lanes`, not a field on `Applied::Took`,
    so existing drivers don't change. It returns `Shown`, not `Observation`, so a step can say
    one key of a map (found building the testbed's driver).
 6. **The stutter line:** a `stutter: true` key, not a new line kind.
-7. **`k = 1` first,** and missed is never green.
+7. **`k = 1` first** (RFD0016's per-step replay, Evidence), and missed is never green (the
+   latter only if open question 2 keeps last inputs in lanes).
 8. **The clock rules hold in practice** (was open question 1, in part): on the bank store no
    correct run failed and each broken rule failed its contract test in every run
    (Evidence). That a driver keeps the contract stays its own claim, which only its
@@ -559,23 +570,28 @@ its record's path. Nothing about a run goes into a case file.
    the same lanes caught. Cases aim at guards, not at overlaps. Proposal: lanes give
    RFD0016's random walks, specified as lanes (a refusal continues the walk, unjudged), and
    guard cases stay at `k = 1`.
-2. **Lane assignment.** On one shared store the balance-dependent guard cases fall to 0-10%
+2. **Lane assignment.** On one shared store the balance-dependent guard cases fall to 0-5%
    as expected at `k = 4`, and to 0-42% already at `1 shared`: a guard case's aim needs the
    state its prefix built, which other cases' inputs change. Options: (a) guard cases at
-   `k = 1` only, with walks in lanes; (b) cases whose prefixes touch disjoint keys, by
-   RFD0017's footprints, so each keeps its state; (c) a store per case, which leaves
-   nothing to overlap and is rejected.
+   `k = 1` only, with walks in lanes; (b) cases whose footprints (F0002's read and write
+   sets) are disjoint run together, so each keeps its state; (c) a store per case, which
+   leaves nothing to overlap and is rejected.
 
    What survives each: lanes, clocks, the stutter-only barrier, `Shown`, the run record
-   and the contract tests survive both (a) and (b). `--strict` under `--log` and the Aim
-   table judge last inputs after a barrier, and walks have none, so they survive only
-   (b); under (a) they are dropped, as `--goal` was for want of a consumer.
+   and the contract tests survive (a) and (b). `--strict` under `--log`, the last inputs
+   after the barrier and the Aim table judge last inputs, and walks have none, so they
+   survive only (b); under (a) they are dropped, as `--goal` was for want of a consumer.
 
-   **The next stop rule,** set before the redesign's run and raft-rs: per case, against
-   `1 shared` on the same build. Under (b), every balance-dependent guard case must be as
-   expected in at least 80% of runs at `k = 2`, or (b) is dropped for (a). Under (a), walks
-   in lanes must find at least one seeded bug that walks at `k = 1` and the cases at `k = 1`
-   don't, on raft-rs as well as the bank store, or lanes stop at the bank store.
+   **The next stop rule,** set before the redesign's run and raft-rs. (b) needs a suite
+   with at least two balance-dependent guard cases whose footprints are disjoint; the bank
+   store's seven all touch A, so it is `three_accounts` with cases generated per account,
+   or raft-rs. Cases with an empty prefix aim at the initial state, which only `k = 1`
+   keeps, and are left out. Each remaining guard case must be as expected in at least 80%
+   of runs at `k = 2` and no more than 5 points below its own `1 shared` rate, or (b) is
+   dropped for (a). (a) is already met on the bank store (random inputs at `k = 2` caught
+   lost update, which no `k = 1` run did), so its test is raft-rs: walks in lanes must find
+   at least one of three seeded concurrency bugs, chosen and written down before the run,
+   that walks and cases at `k = 1` don't, or lanes stop at the bank store.
 3. **The goal's predicate over F,** for "as expected" to mean "reached", and for write cases
    at `k > 1`. Waits for a measured case that a `k > 1` run misses only for want of it.
 4. **Reruns of missed cases:** whether, and how many, from the measured miss rates.
@@ -597,8 +613,9 @@ window is 300 µs. Seeds fix dealing and delays, not the OS schedule. Workloads:
   store), `k = 2` and `k = 4`;
 - `random`: 12 random inputs split over the lanes. It goes on after a refusal and has no
   barrier probes, so it is not this RFD's design; it stands in for random walks;
-- `held_return` and `held_apply`: the two contract tests of "Contract tests", on a deposit
-  and an audit.
+- `held_return` and `held_apply`: the two contract tests of "Contract tests" (*return
+  before effect*, *clock read late*), on a deposit and an audit. Transfer, the other
+  writing step, is not held.
 
 Driver bugs: `late_clock` (clock read after the return), `early_count` (own count raised
 before the return), and `ack_before_apply` (deposits handed to an applier thread that
@@ -607,14 +624,15 @@ applier with the step waiting, as its control.
 
 | Claim | Result |
 |---|---|
-| A driver that keeps the contract makes no wrong edge | 7,060 edges, 0 wrong. True by construction here: every ticket is taken before its step returns. It checks the lane code, not the contract |
+| A driver that keeps the contract makes no wrong edge | 7,108 edges, 0 wrong. True by construction here: every ticket is taken before its step returns. It checks the lane code, not the contract |
 | A correct run passes | 0 of 1,200 runs at `k > 1` with a correct store and a contract-keeping driver failed; no buggy-store run failed unless its bug showed |
 | Seeded bugs need `k > 1` | none showed at `k = 1` |
 | Cases catch them | lost update in every run it showed in (97/100 at `k = 2`, 100/100 at `k = 4`); overdraft and torn transfer never showed: the cases' one taken transfer never overlaps another transfer or an audit |
-| Random inputs catch them | lost update (57 and 72 runs at `k = 2`, `4`) and overdraft (11, 25) in every run each showed in; torn transfer 20 of 60 and 25 of 65, where "showed" also counts steps an order may explain (not classified) |
-| The contract tests catch a broken rule | `early_count` and `ack_before_apply` fail `held_return` 100/100, `late_clock` fails `held_apply` 100/100, each with a wrong edge; the controls pass 400/400 |
-| Without them, a broken rule mostly passes | `early_count` failed 8 of 1,000 case runs and 27 of 300 random runs, `late_clock` 17 and 26, every failure with a wrong edge. `ack_before_apply` failed 300 and 208 (262 with no wrong edge: a later step sees the deposit missing) |
-| `k = 1` first catches what it can | `ack_before_apply` passed all 700 `1 fresh` runs and failed 500 of 700 `1 replay` runs, every case with a deposit |
+| Random inputs catch them | lost update (57 and 68 runs at `k = 2`, `4`) and overdraft (10, 30) in every run each showed in; torn transfer 21 of 62 and 29 of 70, where "showed" also counts steps an order may explain (not classified) |
+| The contract tests catch a broken rule | `early_count` and `ack_before_apply` fail *return before effect* 100/100, `late_clock` fails *clock read late* 100/100, every hold met and each with a wrong edge; the controls pass 400/400 |
+| Without them, a broken count or clock mostly passes | at `k > 1`, `early_count` failed 12 of 200 case runs and 25 of 200 random runs, `late_clock` 13 and 24, every failure with a wrong edge; 40 random runs with a wrong edge only between commuting steps passed |
+| A `Took` before the effect mostly fails anyway | `ack_before_apply` failed 200 of 200 case runs and 137 of 200 random runs at `k > 1` (93 with no wrong edge: a later step sees the deposit missing), and 100 of 100 at `1 shared` |
+| `k = 1` first catches what it can | `ack_before_apply` passed all 700 `1 fresh` runs and failed 500 of 700 `1 replay` runs, every case with a deposit; the applier was held until the step's state was read, so the catch doesn't rest on timing |
 | Cost | about 6 ms per `spock trace`; at most 7 candidate (state, cut) pairs |
 
 Aim, correct store and driver, as expected out of 100 runs:
@@ -623,25 +641,25 @@ Aim, correct store and driver, as expected out of 100 runs:
 |---|---|---|---|---|---|
 | `3a66fffcb7ad` | `audit()` taken | 100 | 100 | 100 | 100 |
 | `3d7a9302dffb` | `deposit(A, 1)` taken | 100 | 100 | 100 | 100 |
-| `5692ef8c2d28` | `transfer(A, B, 1)` taken | 100 | 54 | 65 | 93 |
-| `7561ccb56ef4` | `transfer(A, A, 1)` refused | 100 | 48 | 65 | 91 |
-| `6003b282d603` | `transfer(B, A, 2)` refused | 100 | 42 | 31 | 2 |
-| `fb8282bbdd51` | `deposit(A, 2)` refused | 100 | 40 | 25 | 10 |
+| `5692ef8c2d28` | `transfer(A, B, 1)` taken | 100 | 54 | 67 | 92 |
+| `7561ccb56ef4` | `transfer(A, A, 1)` refused | 100 | 48 | 66 | 93 |
+| `6003b282d603` | `transfer(B, A, 2)` refused | 100 | 42 | 31 | 4 |
+| `fb8282bbdd51` | `deposit(A, 2)` refused | 100 | 40 | 22 | 5 |
 | `d569ec77c43a` | `transfer(A, B, 1)` refused | 100 | 0 | 0 | 0 |
 
-Over all cases that is 55% at `1 shared` and at `k = 2`, 57% at `k = 4`; 0 inconclusive
+Over all cases that is 55% at `1 shared` and at `k = 2`, 56% at `k = 4`; 0 inconclusive
 (every field observed, no hidden actions). The aggregate hides the split. `audit()` and
 `deposit(A, 1)` are as expected at every `k`, and `transfer(A, A, 1)` is refused in every
 state, so none of the three tests anything balance-dependent once reached. The three
-balance-dependent guard cases fall to 0-10% at `k = 4`; `d569ec77c43a` has an empty prefix
+balance-dependent guard cases fall to 0-5% at `k = 4`; `d569ec77c43a` has an empty prefix
 and needs A = 0, so no shared store can aim it.
 
 **The stop rule.** It passed on its letter: 55% is at least half, and lost update, the one
 seeded bug the cases showed, was caught only at `k > 1`. On its intent it fails. Two
 cases are as expected at any `k`, so the 50% bar had a floor near 2/7, and the guard cases
 a suite runs lanes for are the ones that miss. The rule says lane assignment is redesigned
-before anything is built; three pieces were prototyped to run this experiment, and none
-merges until open questions 1 and 2 are answered (Rollout).
+before anything is built; three pieces were prototyped to run this experiment, and each
+merges only behind the open question it depends on (Rollout).
 
 **What it found in the design.** A lane that took nothing blocked every refusal after the
 barrier (fixed: first lines count as before); `Observation` couldn't say one map key
@@ -657,12 +675,12 @@ cuts, or lanes in more than one process. raft-rs is the next target for those.
 Prototyped on spock branch `claude/rfd0019-prototype`: the stutter-only line (a `stutter`
 flag on `Event` with the parse-time checks; the `Step | Any | Stutter` enum is for the
 merge), `--strict` under `--log` after every other log, and `spock types --lanes`. The
-worked example (`rfd0019-example/`) runs on today's `spock trace --log`, and the prototype's
+worked example (`f0004-example/`) runs on today's `spock trace --log`, and the prototype's
 tests (`crates/spock/tests/rfd0019.rs`) turn its `absorb` run into one that must fail. The
 order:
 
 1. **The edge-soundness experiment** (done, Evidence; its stop rule sends open questions 1
-   and 2 back before anything merges), on a new conformance-testbed crate: the bank store of
+   and 2 back, and gates 2 and 3 below), on a new conformance-testbed crate: the bank store of
    the example, in Rust, with a lock per account and threads, at `k ∈ {1, 2, 4}`.
    - Ground truth: a debug-only global sequence number taken while an operation holds its
      locks, when it takes effect (the torn transfer has no linearization point; its ticket
@@ -694,7 +712,8 @@ order:
    once open question 1 is answered, with the `Event` enum. `--strict` after the barrier
    merges only if open question 2 picks (b), with the RFD0008 and `docs/exit-codes.md`
    text.
-3. **`spock types --lanes`** (prototyped): Rust and TypeScript, with `Shown`; the
+3. **`spock types --lanes`** (prototyped; merges once open question 1 is answered, since
+   walks in lanes need it too): Rust and TypeScript, with `Shown`; the
    `redteam/codegen` corpus compiles it for every model (205 Rust modules, 410 TypeScript
    files).
 4. **raft-rs with lanes,** for open question 1, once its contract-v2 driver exists.
@@ -706,7 +725,7 @@ order:
   research proposed `environment` and `driven` model settings, by RFD0008's reason for
   `hidden`) and lanes joined to the system's own logs without counting a step twice. It
   reopens RFD0016's non-goal of blame between environment and system, so it is its own RFD.
-- **Shrinking a concurrent failure** into a sequential case. RFD0018 reads no logs today.
+- **Shrinking a concurrent failure** into a sequential case. F0003 reads no logs today.
 - **Choosing orders.** Hold some lanes to make a chosen overlap likely, as PCT's priority
   changes do, with the seed in the run record.
 
