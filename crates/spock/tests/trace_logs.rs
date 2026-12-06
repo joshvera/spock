@@ -217,7 +217,9 @@ fn several_logs_or_depth_first_refuse_the_coverage_gates() {
             let json = spock(d.path(), &[&args[..], &["--json"]].concat());
             assert_eq!(json.code, 150);
             let v: serde_json::Value = serde_json::from_str(json.stdout.trim()).expect("JSON");
-            assert!(v["error"].as_str().unwrap().starts_with(gate[0]), "{v}");
+            assert_eq!(v["outcome"]["kind"], "error", "{v}");
+            let message = v["outcome"]["message"].as_str().unwrap();
+            assert!(message.starts_with(gate[0]), "{v}");
         }
     }
 }
