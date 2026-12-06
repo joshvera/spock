@@ -836,8 +836,8 @@ one worker and 516 instead of 697 at four, and runs 2 to 4% faster. The other ei
 (TwoPhase, Paxos, Lamport's mutex, MultiPaxos, PaxosCommit, Slush, Boulanger, GameOfLife)
 keep their peak memory within 3%. Time costs 4% by geometric mean at either worker count;
 on the models that run longer than 0.8 s it ranges from 2% faster to 9% slower (Slush, one
-worker). The work added is promoting each successor's values before the seen-set lookup, and the
-look in the scratch for shared entries made this epoch.
+worker). The work added is promoting each successor's values before the seen-set lookup,
+and the look in the scratch for shared entries made this epoch.
 
 ### Other alternatives considered
 
