@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
 
@@ -407,6 +407,7 @@ impl Model {
             lines,
             hidden: &self.hidden,
             any_hidden: self.any_hidden,
+            steps: &self.steps,
             max_states: self.max_states,
         };
         Check { m, nodes, generated, most }
@@ -1061,6 +1062,8 @@ struct Matcher<'a, 's> {
     /// Whether the system logs each action, by index: a hidden one it doesn't.
     hidden: &'a [bool],
     any_hidden: bool,
+    /// Whether each action names a step of `next`, by index.
+    steps: &'a [bool],
     max_states: usize,
 }
 
@@ -1440,7 +1443,11 @@ impl<'s> Check<'_, 's> {
         // For each event that is a line of the system's log: the states the model's `log`
         // action maps it to from the state the run is in. Of them, the event's steps are those
         // `next` takes too, and the state itself, a stutter.
-        let mut mapped_to: Vec<FxHashSet<Box<[Word]>>> = vec![FxHashSet::default(); heads.len()];
+        // Each with the step the log action named it by, where that names a step of `next`
+        // (#45): the call it made, and the call's arguments.
+        type Named = Option<(u32, Vec<Word>)>;
+        let mut mapped_to: Vec<FxHashMap<Box<[Word]>, Named>> =
+            vec![FxHashMap::default(); heads.len()];
         let mut next = 0;
         while next < closure.len() {
             let from = closure[next];
@@ -1453,10 +1460,16 @@ impl<'s> Check<'_, 's> {
                 let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
                 grow(m.store);
                 let generated = &mut self.generated;
-                let run = vm.run_with(heap, log, &[word], &cur, &mut |_, succ, _| {
+                let run = vm.run_with(heap, log, &[word], &cur, &mut |_, succ, emitted| {
                     *generated += 1;
-                    if !to.contains(succ) {
-                        to.insert(Box::from(succ));
+                    if !to.contains_key(succ) {
+                        let site = m.site(emitted.site);
+                        let named = m.steps[site.action as usize].then(|| {
+                            let mut args = Vec::new();
+                            args_of(site, emitted.regs, &mut args);
+                            (emitted.site, args)
+                        });
+                        to.insert(Box::from(succ), named);
                     }
                     Ok(true)
                 });
@@ -1465,7 +1478,7 @@ impl<'s> Check<'_, 's> {
                 }
             }
             let mapped = |h: usize, slots: &[Word]| {
-                m.lines[heads[h]].mapped.is_none() || mapped_to[h].contains(slots)
+                m.lines[heads[h]].mapped.is_none() || mapped_to[h].contains_key(slots)
             };
             for (h, &i) in heads.iter().enumerate() {
                 let line = &m.lines[i];
@@ -1576,8 +1589,12 @@ impl<'s> Check<'_, 's> {
                 for (h, &i) in heads.iter().enumerate() {
                     if matched[h] && !in_after[h].contains(succ) {
                         in_after[h].insert(Box::from(succ));
-                        let step = Step::Event { event: i as u32, site: emitted.site };
-                        after[h].push(nodes.push(succ, from, step, &args));
+                        // A line of the system's log: the step the log action named.
+                        let named = mapped_to[h].get(succ).and_then(Option::as_ref);
+                        let (site, args) =
+                            named.map_or((emitted.site, &args[..]), |(s, a)| (*s, a));
+                        let step = Step::Event { event: i as u32, site };
+                        after[h].push(nodes.push(succ, from, step, args));
                     }
                 }
                 if closure.len() > m.max_states || after.iter().any(|a| a.len() > m.max_states) {

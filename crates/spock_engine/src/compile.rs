@@ -42,6 +42,7 @@ const MAX_INLINED: usize = 16;
 const MAX_SET_ELEMENTS: usize = 20;
 
 /// An action being compiled.
+#[derive(Clone)]
 struct Frame {
     action: ActionId,
     /// Its arguments after `self`.
@@ -384,6 +385,12 @@ struct Compiler<'p, 'h, 's> {
     /// to name the action that emits each state.
     actions: Vec<Frame>,
     inlined: usize,
+    /// Whether the code being compiled is the model's `log` action's (RFD0008 Slice 2): a step
+    /// it emits is named by the call the log action made, not the innermost one (#45).
+    log_naming: bool,
+    /// In the log action: the calls on `self` it binds to a local, by the local, to name a
+    /// step that yields that local.
+    bound_calls: HashMap<LocalId, Frame>,
     /// Whether the code being compiled is `init`'s, whose choices are split among workers.
     splits: bool,
     /// What runs the code, its constants' too.
@@ -428,6 +435,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             span: p.model.span,
             actions: Vec::new(),
             inlined: 0,
+            log_naming: false,
+            bound_calls: HashMap::new(),
             splits: false,
         }
     }
@@ -580,7 +589,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         scope.set(LocalId(1), Bind::Reg(line));
         self.actions.push(Frame { action: id, args: Vec::new(), names: true });
         let body = self.body(id);
-        self.step(&body, &mut scope, Yield::Emit)?;
+        self.log_naming = true;
+        let stepped = self.step(&body, &mut scope, Yield::Emit);
+        self.log_naming = false;
+        self.bound_calls.clear();
+        stepped?;
         self.actions.pop();
         self.emit(Inst::Ret);
         self.check_size()?;
@@ -884,6 +897,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             false => true,
         };
         let names = on_self && self.actions.last().is_some_and(|f| f.names);
+        // The log action's own calls on `self` name the steps they make, even when it binds
+        // their successor and yields it after a `require` (#45).
+        if self.log_naming && on_self && self.actions.len() == 1 {
+            self.bound_calls.insert(local, Frame { action, args: binds.clone(), names: true });
+        }
         let frame = Frame { action, args: binds, names };
         if tail {
             self.actions.push(frame);
@@ -928,7 +946,20 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     }
                 }
                 let mask = self.mask(copied);
-                let namer = self.actions.iter().rev().find(|f| f.names);
+                let bound = match &e.kind {
+                    ExprKind::Local(l) if self.log_naming => self.bound_calls.get(l).cloned(),
+                    _ => None,
+                };
+                let namer = match bound {
+                    Some(frame) => Some(frame),
+                    // In the log action, the outermost call that names: the one it made.
+                    None if self.log_naming => {
+                        let mut naming = self.actions.iter().filter(|f| f.names);
+                        let log = naming.next();
+                        naming.next().or(log).cloned()
+                    }
+                    None => self.actions.iter().rev().find(|f| f.names).cloned(),
+                };
                 let Frame { action, args: binds, .. } = namer.expect("an action being compiled");
                 let args = binds.iter().map(|bind| match bind {
                     Bind::Reg(reg) => Arg::Reg(*reg),

@@ -260,3 +260,67 @@ fn mapped_logs_merge_by_their_ids_as_slice_3_merges_logs() {
     assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
     assert!(run.stdout.contains("matches b line 2"), "{}", run.stdout);
 }
+
+/// RFD0008 #45: a public action that reaches an inner one in tail position. A line names the
+/// public request, and the witness shows it, not the inner action.
+const PUBLISH: &str = r#"
+struct State {
+    x: Int,
+}
+
+type Line = | Published { n: Int } | Tail { n: Int }
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action assign(self, v: Int) -> State {
+        Self { x: v }
+    }
+
+    action publish(self, n: Int) -> State {
+        require n >= 0 && n < 3;
+        self.assign(n + 1)
+    }
+
+    action next(self) -> State {
+        any n in 0..3 { self.publish(n) }
+    }
+
+    action from_log(self, line: Line) -> State {
+        match line {
+            Published { n } => {
+                let t = self.publish(n);
+                require t.x == n + 1;
+                t
+            }
+            Tail { n } => self.publish(n),
+        }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    log = State::from_log;
+    deadlock = false;
+}
+"#;
+
+#[test]
+fn a_mapped_step_is_named_by_the_call_the_log_action_made() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pub.spock"), PUBLISH).unwrap();
+    let lines = [
+        r#"{"line":{"Published":{"n":2}}}"#,
+        r#"{"line":{"Tail":{"n":0}}}"#,
+        r#"{"line":{"Published":{"n":7}}}"#,
+    ];
+    std::fs::write(dir.path().join("pub.jsonl"), lines.join("\n") + "\n").unwrap();
+    let run = spock(dir.path(), &["trace", "pub.spock", "pub.jsonl"]);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("State::publish(2)  // line 1"), "{}", run.stdout);
+    assert!(run.stdout.contains("State::publish(0)  // line 2"), "{}", run.stdout);
+    assert!(!run.stdout.contains("State::assign"), "{}", run.stdout);
+}
