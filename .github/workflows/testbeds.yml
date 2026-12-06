@@ -294,8 +294,11 @@ jobs:
           key: long-${{ matrix.name }}
       - name: Run
         working-directory: testbed
+        # The newlines matter: a one-line matrix.run inside `{ ... }` would lack its `;`.
         run: |
-          { ${{ matrix.run }} } 2>&1 | tee test.log
+          {
+          ${{ matrix.run }}
+          } 2>&1 | tee test.log
       - name: Compare the mutant table
         if: hashFiles('testbed/mutants.txt') != ''
         run: diff -u spock/.github/testbeds/${{ matrix.name }}.expected <(grep ' mutants caught$' testbed/mutants.txt)
