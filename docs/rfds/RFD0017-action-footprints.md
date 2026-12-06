@@ -1,7 +1,8 @@
 # RFD0017 - Action footprints: read and write sets for coverage, strict refusals and lints
 
 - Feature Name: `action_footprints`
-- Status: Draft (open questions settled 2026-12-06)
+- Status: Draft, not built (open questions settled 2026-12-06; reviewed against the code at
+  test-generation 7d601a1 on 2026-12-06, see "State of the code")
 - Author: Josh Vera
 - Start Date: 2026-12-06
 - Builds on: [RFD0004](RFD0004-compiled-engine.md) (`Fields`),
@@ -31,6 +32,24 @@ Partial-order reduction (POR) in multi-log search is out of scope; Future possib
 when it could return, and the earlier sketch is an unreviewed
 [note](../notes/footprint-por-sketch.md).
 
+## State of the code
+
+Reviewed against test-generation 7d601a1 (2026-12-06):
+
+- No slice is built. There is no `footprint.rs`; `Compiler::read` still records reads only
+  for current-state predicates and gives step predicates `Fields::ALL` (slice a).
+- Question 1 is built and merged: the final states and cuts are closed under hidden steps
+  (RFD0008, "one closure"; `crates/spock_engine/tests/trace_final_closure.rs`). The two
+  counts it also asked for were removed by the trace cleanup (Phase 4): `--goal` is gone, and
+  `Session::enabled`, behind `spock trace --strict`, counts over the closure only.
+- Slice d is built, as the `multilog_stats` bench in `spock_engine`, not a `trace` flag.
+- Generated cases (RFD0016) don't drive hidden steps: a goal whose witness takes one marks it
+  `either` and the case is not drivable. Strict refusals under hidden actions are
+  `spock trace --strict`'s job, so that consumer below is a pre-check at most.
+- Guard and write coverage are on trial: eval run 3b decides whether each family stays on the
+  trunk (Josh, 2026-12-06, by the pre-registered rule). If a family moves to `exp/`, its
+  consumer row and slice c go with it, and guard lints remain the shipped consumer.
+
 ## Motivation
 
 The engine has no footprints. Its only read analysis is `Compiler::read`, which ORs field
@@ -38,8 +57,8 @@ bits into `Predicate::reads` while an invariant compiles; step predicates get `F
 and actions get nothing. Work in flight needs the sets and derives them ad hoc or not at all:
 
 - **Strict refusals.** RFD0016's strict mode is exact only without hidden actions.
-  `Session::enabled` (branch `goal-check`) answers whether an input is enabled in all, some
-  or none of the states the run could be in; a static fact is cheaper and known before the
+  `Session::enabled`, behind `spock trace --strict`, answers whether an input is enabled in
+  all, some or none of the states the run could be in, closed under hidden steps; a static fact is cheaper and known before the
   run: if no hidden action's W meets an action's G, hidden steps cannot change whether that
   action is enabled, and a refusal of it is the implementation's.
 - **Guard lints.** A guard whose G no action writes is constant. A goal reachable only
@@ -190,6 +209,8 @@ The pass is the link no proof covers, so a debug-mode check runs it against the 
 ### Related issues found
 
 The earlier draft found two issues that exist without footprints, tracked apart from this RFD.
+Both are closed on the trunk: the first by the final closure (question 1), the second by the
+trace cleanup, which keeps one count over the closure. The text below is kept as it was found.
 
 1. **Hidden steps after the last event.** `breadth` in `trace/logs.rs` (RFD0008 Slice 3,
    branch `rfd0008-slice3-merge`) returns `Matches` as soon as a layer holds the full cut,
@@ -254,11 +275,11 @@ The earlier draft found two issues that exist without footprints, tracked apart 
    set and the final cut under hidden steps and check invariants there, for one trace and for
    several logs alike. This keeps RFD0008's settled Q2(b), "every state a matching behavior can
    reach", and makes verdicts prefix-monotone; some traces that pass today will fail. Whether a
-   trace matches is unchanged. Goal and `enabled` report two counts: at the last line, before
-   the closure (for `enabled`, no hidden step before the event), and over the closure. The
-   refusals testbed [RT] showed why both are needed: the closure count alone kept only 2 of the
-   4 refusal bugs catchable right after a logged line. Built on branches `final-closure-fix`
-   (fbea56f) and `goal-closure`. RFD0008's wording is Leo's to confirm.
+   trace matches is unchanged. The closure is built and on the trunk, and RFD0008 states it. The two counts this
+   answer also asked for (at the last line and over the closure) were built, then removed by
+   the trace cleanup: `--goal` is gone and `Session::enabled` counts over the closure only.
+   The refusals testbed [RT] showed the closure count alone kept only 2 of the 4 refusal bugs
+   catchable right after a logged line; that loss was accepted for one semantics.
 2. **One engine pass at path grain for every consumer?** Settled, (a): one pass, per action,
    branch and site, with function summaries, not cloning, keeping paths for G as well as W.
    `writes.rs` stays a mutant generator and takes the pass's site walk, its update paths and a
@@ -272,8 +293,9 @@ The earlier draft found two issues that exist without footprints, tracked apart 
    of refused probes under `lossy`, below the 25% bar; under `lossy_retransmit` it decided 78%
    but missed a bug the closure caught. Today's strict trick blamed correct implementations
    (13 at the line, 43 after hidden steps), so the harness is right to refuse it under
-   `hidden`. Strict refusals under hidden actions go through `Session::enabled`'s two counts
-   instead; the static rule stays a cheap pre-check to revisit when a model has few hidden
+   `hidden`. Strict refusals under hidden actions go through `spock trace --strict`
+   (`Session::enabled` over the closure) instead, and generated cases don't drive hidden
+   steps (RFD0016); the static rule stays a cheap pre-check to revisit when a model has few hidden
    writes.
 
 ## Rollout
@@ -285,14 +307,14 @@ The earlier draft found two issues that exist without footprints, tracked apart 
    and `enabled`; the write check and perturbation over `specs/` and the examples;
    `spock_oracle --baseline` shows no answer changes; and one shipped consumer, guard lints
    as warnings (question 3).
-3. **Slice c:** write and guard coverage on the pass; `writes.rs` skips mutants at sites
+3. **Slice c, only for the families eval 3b keeps:** write and guard coverage on the pass; `writes.rs` skips mutants at sites
    that reach no successor, tested against what `specs/` killed before.
-4. **Slice d:** cut and width counters in multi-log reports, already on branch
-   `multilog-counters`.
+4. **Slice d:** cut and width counters for multi-log search. Built, as the
+   `multilog_stats` bench in `spock_engine` (not a report field or a `trace` flag).
 
 ## Future possibilities
 
-- **POR in multi-log search, only if the `multilog-counters` measurement shows real cost that
+- **POR in multi-log search, only if the `multilog_stats` measurement shows real cost that
   barriers, bounded in-flight work, more edges and partitioning by correlation id cannot fix;
   try partitioning first.** Slice 3 already keeps each (state, cut) once, so the interleaving
   blow-up is gone and what remains is the cut count, which is FPT in the number of logs:
