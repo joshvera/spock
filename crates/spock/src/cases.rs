@@ -434,6 +434,27 @@ struct CaseFile {
     inputs: Vec<CaseInput>,
 }
 
+/// A case file's model and inputs, for a command that replays them as taken (`spock reach
+/// --inputs`). An input expected `refused` or `either` is an error: such a case isn't a
+/// behavior of the model.
+pub(crate) fn taken_inputs(json: Value) -> Result<(String, Vec<(String, Value)>), String> {
+    let case: CaseFile = serde_json::from_value(json).map_err(|e| format!("a case file: {e}"))?;
+    let inputs = case
+        .inputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, input)| match input.expect {
+            CaseExpect::Taken => Ok((input.action, Value::Array(input.args))),
+            other => Err(format!(
+                "input {i} ({}) is expected {}, not taken",
+                input.action,
+                other.name()
+            )),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((case.model, inputs))
+}
+
 /// One input of a case.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
