@@ -298,9 +298,14 @@ pub fn coverage_report(
             .collect();
         // Actions no state found takes: unreachable after a complete search, or not reached
         // before the budget (`--max-distinct`) stopped it.
+        // Under state or step constraints, an action a complete search didn't reach is
+        // unreachable only within them.
         let missed: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
-        let (unreachable, not_reached) =
-            if coverage.complete { (missed, Vec::new()) } else { (Vec::new(), missed) };
+        let (unreachable, within, not_reached) = match (coverage.complete, coverage.constrained) {
+            (true, false) => (missed, Vec::new(), Vec::new()),
+            (true, true) => (Vec::new(), missed, Vec::new()),
+            (false, _) => (Vec::new(), Vec::new(), missed),
+        };
         // The model's hidden actions (RFD0008): steps a trace never names. A tool that reads
         // a match as "the model enables this here" is exact only when this is empty.
         let hidden: Vec<String> = program.model.hidden.iter().map(|id| name(*id)).collect();
@@ -308,9 +313,11 @@ pub fn coverage_report(
             "coverage".into(),
             serde_json::json!({
                 "complete": coverage.complete,
+                "constrained": coverage.constrained,
                 "hidden": hidden,
                 "actions": actions,
                 "unreachable": unreachable,
+                "unreachable_within_constraints": within,
                 "budget_exhausted": not_reached,
             }),
         );
@@ -361,18 +368,20 @@ pub fn requires_report(
                         trace.iter().map(|state| Step { program, state }).collect();
                     let args: Vec<JsonValue> = each(program, &probe.args).collect();
                     value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
-                    value["status"] = "reached".into();
                     value["probe"] = serde_json::json!({
                         "action": program.actions[goal.action.index()].name,
                         "args": serde_json::to_value(&args).expect("arguments are JSON"),
                     });
-                } else if goal.complete {
-                    value["status"] = "unreachable".into();
-                    value["unreachable"] = serde_json::Value::Bool(true);
-                } else {
-                    value["status"] = "budget_exhausted".into();
-                    value["searched_depth"] = goal.depth.into();
                 }
+                set_status(
+                    &mut value,
+                    spock_engine::Status::of(
+                        goal.witness.is_some(),
+                        goal.complete,
+                        goal.constrained,
+                        goal.depth,
+                    ),
+                );
                 value
             })
             .collect();
@@ -488,15 +497,16 @@ pub fn conditions_report(
                                 "action": name,
                                 "args": serde_json::to_value(&args).expect("arguments are JSON"),
                             });
-                            value["status"] = "reached".into();
-                        } else if d.complete {
-                            value["status"] = "unreachable".into();
-                            value["unreachable"] = serde_json::Value::Bool(true);
-                        } else {
-                            // No witness this many steps long or shorter.
-                            value["status"] = "budget_exhausted".into();
-                            value["searched_depth"] = d.depth.into();
                         }
+                        set_status(
+                            &mut value,
+                            spock_engine::Status::of(
+                                row.witness.is_some(),
+                                d.complete,
+                                d.constrained,
+                                d.depth,
+                            ),
+                        );
                         value
                     })
                     .collect();
@@ -520,6 +530,7 @@ pub fn conditions_report(
                         })
                         .collect::<Vec<_>>(),
                     "unmet": d.unmet,
+                    "not_reached_within_budget": d.not_reached,
                     "complete": d.complete,
                     "pairs": d.pairs,
                     "rows": rows,
@@ -529,6 +540,18 @@ pub fn conditions_report(
         cov.insert("conditions".into(), serde_json::Value::Array(entries));
     }
     to_string(&json)
+}
+
+/// A goal's `status`, with `unreachable: true` when it is, and `searched_depth` when the
+/// budget stopped the search before it: no witness is that many steps long or shorter.
+fn set_status(value: &mut serde_json::Value, status: spock_engine::Status) {
+    value["status"] = status.as_str().into();
+    match status {
+        spock_engine::Status::Reached => {}
+        spock_engine::Status::Unreachable => value["unreachable"] = true.into(),
+        spock_engine::Status::UnreachableWithinConstraints => {}
+        spock_engine::Status::BudgetExhausted { depth } => value["searched_depth"] = depth.into(),
+    }
 }
 
 /// One line, or indented for a terminal.

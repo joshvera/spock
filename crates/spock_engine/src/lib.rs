@@ -33,7 +33,7 @@ pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
 
-pub use report::{Coverage, Ending, Options, Outcome, Report, State, Value};
+pub use report::{Coverage, Ending, Options, Outcome, Report, State, Status, Value};
 pub use rt::MAX_ELEMENTS;
 pub use search::Seed;
 
@@ -82,7 +82,8 @@ pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend
 /// [`check`], and then, if nothing was violated, the actions of `next` with a shortest
 /// behavior ending in a step of each, and those no reachable state takes (RFD0008, slice 4).
 /// The coverage is `None` when the check found a problem; a model it can't cover yet (one with
-/// a symmetry or constraints) is an [`Outcome::Error`].
+/// constraints) is an [`Outcome::Error`]. Under a symmetry each witness is a real behavior,
+/// with the atoms the search found it with, and an action is reached up to a renaming.
 pub fn cover_actions(program: &spock_ir::Program, options: &Options) -> (Report, Option<Coverage>) {
     search::cover_actions(program, options, Backend::default())
 }

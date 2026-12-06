@@ -677,6 +677,46 @@ fn cover_conditions_tells_a_spent_budget_from_an_unreachable_row() {
     let short: Vec<&Value> = rows.iter().filter(|r| r["status"] == "budget_exhausted").collect();
     assert!(!short.is_empty(), "{report}");
     assert!(short.iter().all(|r| r["searched_depth"].is_u64()), "{report}");
+    assert!(d["unmet"].as_array().expect("unmet").is_empty(), "{report}");
+    // The text says the same: nothing is unreachable, nothing lacks a pair for good.
+    let run = spock(&["check", path, "--cover", "conditions", "--max-distinct", "2"]);
+    for claim in ["unreachable", "no reachable pair", "unreached:"] {
+        assert!(!run.stdout.contains(claim), "{claim}: {}", run.stdout);
+    }
+    assert!(run.stdout.contains("not reached within the budget"), "{}", run.stdout);
+}
+
+#[test]
+fn cover_conditions_on_a_cut_paxos_claims_nothing_unreachable() {
+    let args =
+        ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "conditions"];
+    let (code, cut) = json(&[&args[..], &["--max-distinct", "200"]].concat());
+    assert_ne!(code, 0, "{cut}");
+    let (code, full) = json(&args);
+    assert_eq!(code, 0, "{full}");
+    let decisions = |r: &Value| r["coverage"]["conditions"].as_array().expect("decisions").clone();
+    let (cut, full) = (decisions(&cut), decisions(&full));
+    assert_eq!(cut.len(), full.len());
+    let mut not_reached = 0;
+    for (c, f) in cut.iter().zip(&full) {
+        assert_eq!(c["complete"], false, "{c}");
+        assert!(c["unmet"].as_array().expect("unmet").is_empty(), "{c}");
+        not_reached += c["not_reached_within_budget"].as_array().expect("points").len();
+        for row in c["rows"].as_array().expect("rows") {
+            assert_ne!(row["status"], "unreachable", "{row}");
+            assert_ne!(row["kind"], "replacement", "{row}");
+            // A row the cut search reached is one the full search reaches the same way.
+            if row["status"] == "reached" {
+                let same = f["rows"].as_array().expect("rows").iter().any(|r| {
+                    r["values"] == row["values"]
+                        && r["outcome"] == row["outcome"]
+                        && r["trace"] == row["trace"]
+                });
+                assert!(same, "{row}");
+            }
+        }
+    }
+    assert!(not_reached > 0, "the cut search should leave MUMCUT points open");
 }
 
 #[test]
@@ -752,4 +792,332 @@ fn cover_requires_falls_back_to_short_circuit_goals_when_a_negated_require_is_un
         assert_eq!(r["form"], "short_circuit");
         assert!(r["probe"].is_object(), "{r}");
     }
+}
+
+#[test]
+fn cover_guards_under_a_symmetry_reaches_what_the_plain_model_does_with_real_witnesses() {
+    // simplified_paxos's four_replicas has `symmetry = [Replica, Value]`; `plain` is the same
+    // model without it. Each goal has the same status in both, and each witness found under the
+    // symmetry is a behavior of the plain model, atoms and all.
+    let dir = tempfile::tempdir().expect("a temporary directory").keep();
+    let spec = dir.join("simplified_paxos.spock");
+    let source = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/simplified_paxos.spock"),
+    )
+    .expect("the spec");
+    std::fs::write(
+        &spec,
+        source + "\nmodel plain {\n    ..four_replicas;\n    symmetry = [];\n}\n",
+    )
+    .expect("write the spec");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    let goals = |model: &str| {
+        let (code, report) = json(&["check", spec, "--model", model, "--cover", "guards"]);
+        assert_eq!(code, 0, "{report}");
+        report["coverage"]["guards"].as_array().expect("guards").clone()
+    };
+    let (symmetric, plain) = (goals("four_replicas"), goals("plain"));
+    let key =
+        |g: &Value| (g["action"].to_string(), g["require"].to_string(), g["status"].to_string());
+    let mut a: Vec<_> = symmetric.iter().map(key).collect();
+    let mut b: Vec<_> = plain.iter().map(key).collect();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    assert!(a.iter().any(|(.., s)| s == "\"reached\""), "{a:?}");
+    for goal in symmetric.iter().filter(|g| g["status"] == "reached") {
+        let lines: String = goal["trace"]
+            .as_array()
+            .expect("a witness")
+            .iter()
+            .map(|s| {
+                json!({"action": s["action"], "args": s["args"], "state": s["state"]}).to_string()
+                    + "\n"
+            })
+            .collect();
+        let trace = dir.join("witness.jsonl");
+        std::fs::write(&trace, lines).expect("write the witness");
+        let run = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .args(["trace", "--require-all-fields", "--model", "plain", spec])
+            .arg(&trace)
+            .output()
+            .expect("spock trace runs");
+        let run = Run {
+            code: run.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+        };
+        assert_eq!(run.code, 0, "{goal}\n{}{}", run.stdout, run.stderr);
+    }
+}
+
+#[test]
+fn cover_under_a_constraint_reports_unreachable_within_it() {
+    // `bounded` keeps counter <= 2: jump's step and tick's refusal at 10 lie past it, so a
+    // complete search doesn't reach them, but they aren't unreachable in the model (`free`).
+    let dir = tempfile::tempdir().expect("a temporary directory").keep();
+    let spec = dir.join("counter.spock");
+    std::fs::write(&spec, SPEC).expect("write the spec");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    let (code, report) = json(&["check", spec, "--model", "bounded", "--cover", "guards"]);
+    assert_eq!(code, 0, "{report}");
+    let coverage = &report["coverage"];
+    assert_eq!(coverage["complete"], true, "{report}");
+    assert_eq!(coverage["constrained"], true, "{report}");
+    assert_eq!(coverage["unreachable"], json!([]), "{report}");
+    assert_eq!(coverage["unreachable_within_constraints"], json!(["State::jump"]), "{report}");
+    let status = |action: &str| {
+        coverage["guards"]
+            .as_array()
+            .expect("guards")
+            .iter()
+            .find(|g| g["action"] == action)
+            .map(|g| g["status"].clone())
+    };
+    assert_eq!(status("State::tick"), Some(json!("unreachable_within_constraints")));
+    assert_eq!(status("State::jump"), Some(json!("reached")));
+    let (code, report) = json(&["check", spec, "--model", "free", "--cover", "guards"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["constrained"], false, "{report}");
+    assert!(
+        report["coverage"]["guards"]
+            .as_array()
+            .expect("guards")
+            .iter()
+            .all(|g| g["status"] == "reached")
+    );
+    const SPEC: &str = r#"// A counter that steps by one, and an action enabled only past 3. The constraint keeps the
+// search at counter <= 2, so the jump's guard holds of no state it explores.
+struct State {
+    counter: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { counter: 0 }
+    }
+
+    action tick(self) -> State {
+        require self.counter < 10;
+        Self { counter: self.counter + 1 }
+    }
+
+    action jump(self) -> State {
+        require self.counter > 3;
+        Self { counter: 0 }
+    }
+
+    action next(self) -> State {
+        any { self.tick(), self.jump() }
+    }
+
+    fn small(self) -> Bool {
+        self.counter <= 2
+    }
+}
+
+model bounded {
+    init = State::init;
+    next = State::next;
+    constraints = [State::small];
+    deadlock = false;
+}
+
+model free {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+}
+
+#[test]
+fn every_cover_criterion_runs_under_a_symmetry_and_constraints() {
+    // A symmetry and constraints used to be refused, since they can hide a witness. A
+    // symmetry hides none (each kept state is a real successor, and goals don't name atoms);
+    // constraints can, so what they leave unreached is unreachable within them.
+    let models =
+        [("specs/paxos.spock", "one_acceptor", false), ("specs/inner_serial.spock", "mc", true)];
+    for (spec, model, constrained) in models {
+        for criterion in ["actions", "guards", "conditions"] {
+            let (code, report) = json(&["check", spec, "--model", model, "--cover", criterion]);
+            assert_eq!(code, 0, "{criterion} on {spec}: {report}");
+            let coverage = &report["coverage"];
+            assert!(coverage.is_object(), "{report}");
+            assert_eq!(coverage["constrained"], constrained, "{criterion} on {spec}: {report}");
+            if constrained {
+                assert_eq!(coverage["unreachable"], json!([]), "{report}");
+            }
+        }
+    }
+}
+
+/// The inputs a goal's witness replays: the trace's steps, and a guard's probe.
+fn inputs(goal: &Value) -> Vec<Value> {
+    let mut steps: Vec<Value> = goal["trace"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["action"].is_string())
+        .map(|s| json!({ "action": s["action"], "args": s["args"] }))
+        .collect();
+    if goal["probe"].is_object() {
+        steps.push(goal["probe"].clone());
+    }
+    steps
+}
+
+#[test]
+fn a_spent_budget_bounds_every_missing_witness_by_the_depth_searched() {
+    // `--max-distinct` stops only between BFS levels, so a goal the budget didn't reach has
+    // no witness of `searched_depth` inputs or fewer, and one it did reach has the witness a
+    // full search finds.
+    let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"];
+    let (code, full) = json(&args);
+    assert_eq!(code, 0, "{full}");
+    let goals = |r: &Value| -> Vec<Value> {
+        let c = &r["coverage"];
+        let mut all: Vec<Value> = c["actions"].as_array().expect("actions").clone();
+        all.extend(c["guards"].as_array().expect("guards").iter().cloned());
+        all
+    };
+    let key = |g: &Value| format!("{}/{}/{}", g["action"], g["require"], g["part"]);
+    let full: Vec<Value> = goals(&full);
+    for cap in ["3", "30", "300"] {
+        let (code, cut) = json(&[&args[..], &["--max-distinct", cap]].concat());
+        assert_ne!(code, 0, "{cut}");
+        let depth = cut["depth"].as_u64().expect("a depth") as usize;
+        let mut missed = 0;
+        for g in cut["coverage"]["guards"].as_array().expect("guards") {
+            let whole = full.iter().find(|f| key(f) == key(g)).expect("the same goal");
+            match g["status"].as_str() {
+                Some("reached") => assert_eq!(inputs(g), inputs(whole), "cap {cap}: {g}"),
+                Some("budget_exhausted") => {
+                    missed += 1;
+                    assert_eq!(g["searched_depth"].as_u64(), Some(depth as u64), "{g}");
+                    assert!(inputs(whole).len() > depth, "cap {cap}: {whole}");
+                }
+                other => panic!("cap {cap}: {other:?} in {g}"),
+            }
+        }
+        for a in cut["coverage"]["actions"].as_array().expect("actions") {
+            let whole = full.iter().find(|f| key(f) == key(a)).expect("the same action");
+            assert_eq!(inputs(a), inputs(whole), "cap {cap}: {a}");
+        }
+        assert!(missed > 0, "cap {cap} should leave a guard unreached");
+        // The text says the same bound.
+        let run = spock(&[&args[..], &["--max-distinct", cap]].concat());
+        let bound = format!("no witness of {depth} inputs or fewer");
+        assert!(run.stdout.contains(&bound), "{}", run.stdout);
+    }
+}
+
+#[test]
+fn a_spent_budget_reports_the_same_on_any_number_of_workers() {
+    let run = |workers: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args(["check", "specs/paxos.spock", "--model", "three_acceptors"])
+            .args(["--cover", "guards", "--max-distinct", "30", "--json", "--no-cache"])
+            .args(["--workers", workers])
+            .output()
+            .expect("spock runs");
+        let mut report: Value = serde_json::from_slice(&output.stdout).expect("a report");
+        report.as_object_mut().expect("an object").remove("seconds");
+        report
+    };
+    assert_eq!(run("1"), run("4"));
+}
+
+#[test]
+fn pinning_after_a_spent_budget_then_topping_up_equals_one_full_pin() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let (cut, full) = (root.path().join("cut"), root.path().join("full"));
+    let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"];
+    let pin = |dir: &std::path::Path, extra: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend_from_slice(&["--pin", dir.to_str().expect("a path")]);
+        all.extend_from_slice(extra);
+        spock(&all)
+    };
+    let first = pin(&cut, &["--max-distinct", "30"]);
+    assert_ne!(first.code, 0, "{}", first.stderr);
+    assert!(first.stderr.contains("not reached within the budget"), "{}", first.stderr);
+    let written = std::fs::read_dir(&cut).expect("cases").count();
+    assert!(written > 0);
+    // The JSON says what --pin did: here every case is already there.
+    let (code, report) = json(
+        &[&args[..], &["--pin", cut.to_str().expect("a path"), "--max-distinct", "30"]].concat(),
+    );
+    assert_ne!(code, 0, "{report}");
+    let pins = &report["coverage"]["pins"];
+    assert_eq!(pins["written"].as_array().expect("written").len(), 0, "{pins}");
+    assert_eq!(pins["identical"].as_array().expect("identical").len(), written, "{pins}");
+    assert!(pins["conflicts"].as_array().expect("conflicts").is_empty(), "{pins}");
+    // A full run adds the rest and keeps what the cut run wrote.
+    assert_eq!(pin(&cut, &[]).code, 0);
+    assert_eq!(pin(&full, &[]).code, 0);
+    let files = |dir: &std::path::Path| {
+        let mut all: Vec<(String, String)> = std::fs::read_dir(dir)
+            .expect("cases")
+            .map(|e| {
+                let e = e.expect("an entry");
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(e.path()).expect("a case"))
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    assert!(files(&cut).len() > written);
+    assert_eq!(files(&cut), files(&full));
+}
+
+#[test]
+fn a_budget_that_hides_a_short_circuit_fallback_pins_no_conflicting_case() {
+    // `stop`'s third require divides by zero at x == 4, five steps in. A search the budget
+    // stops before then keeps unique-cause goals; a full one falls back to short-circuit
+    // goals. The two are different goals with different cases, so neither replaces the other.
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let spec = dir.path().join("deep.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=6, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action inc(self) -> State {
+                require self.x < 6;
+                State { ..self, x: self.x + 1 }
+            }
+            action stop(self) -> State {
+                require self.x >= 2;
+                require self.x != 4;
+                require 10 / (4 - self.x) > 2;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.inc(), self.stop() } }
+        }
+        model deep { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let cases = dir.path().join("cases");
+    let pin = |extra: &[&str]| {
+        let mut all = vec!["check", spec.to_str().unwrap(), "--cover", "guards"];
+        all.extend_from_slice(&["--pin", cases.to_str().unwrap()]);
+        all.extend_from_slice(extra);
+        spock(&all)
+    };
+    let cut = pin(&["--max-distinct", "3"]);
+    assert_ne!(cut.code, 0, "{}", cut.stderr);
+    assert!(cases.join("stop.guard1.json").exists(), "{}", cut.stderr);
+    let full = pin(&[]);
+    assert_eq!(full.code, 0, "{}", full.stderr);
+    assert!(cases.join("stop.guard1.short.json").exists(), "{}", full.stderr);
+    let names: Vec<String> = std::fs::read_dir(&cases)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
 }

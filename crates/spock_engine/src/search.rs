@@ -827,6 +827,8 @@ fn run(
                     Ok(mut found) => {
                         found.complete = !search.budget_spent;
                         found.depth = depth as usize;
+                        found.constrained = !shared.compiled.constraints.is_empty()
+                            || !shared.compiled.step_constraints.is_empty();
                         coverage = Some(found);
                     }
                     Err(message) => {
@@ -1389,12 +1391,13 @@ impl Search<'_, '_> {
     fn cover(&mut self) -> Result<Coverage, String> {
         let shared = self.shared;
         let (program, compiled) = (shared.program, shared.compiled);
-        if compiled.symmetry.is_some() {
-            return Err("--cover actions doesn't support a model with a symmetry yet".into());
-        }
-        if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
-            return Err("--cover actions doesn't support state or step constraints yet".into());
-        }
+        // Under a symmetry each level holds one state of each key: the state found at its least
+        // position, a real successor of its parent (`keep`), so every witness here is a real
+        // behavior, with the atoms its states had. A goal holds of a state iff it holds of each
+        // renaming of it, since the spec can't name an atom of a symmetric type, so a goal no
+        // kept state reaches is reached by no state.
+        // State and step constraints only prune: every witness is a behavior of the model,
+        // and a goal not reached is reported as unreachable within them (`constrained`).
         // The actions a step can be named by: those whose emits yield the state, except init.
         let state = spock_ir::Type::Def(program.state);
         let mut wanted: Vec<u32> = compiled
