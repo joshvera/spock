@@ -1,0 +1,50 @@
+{
+  "exit": 150,
+  "report": {
+    "depth": 2,
+    "distinct": 2,
+    "generated": 2,
+    "model": "undefined",
+    "outcome": {
+      "cause": "undefined",
+      "kind": "error",
+      "location": {
+        "column": 30,
+        "file": "crates/spock/tests/fixtures/causes.spock",
+        "line": 9
+      },
+      "message": "evaluating State::keyed: the key isn't in the map"
+    },
+    "spec": "crates/spock/tests/fixtures/causes.spock",
+    "trace": [
+      {
+        "action": null,
+        "args": [],
+        "state": {
+          "m": [
+            [
+              0,
+              1
+            ]
+          ],
+          "n": 0
+        }
+      },
+      {
+        "action": "State::next",
+        "args": [],
+        "state": {
+          "m": [
+            [
+              0,
+              1
+            ]
+          ],
+          "n": 1
+        }
+      }
+    ],
+    "unchecked": [],
+    "version": 1
+  }
+}

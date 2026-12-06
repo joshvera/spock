@@ -329,6 +329,14 @@ pub(crate) enum Inst {
     StackReset {
         src: Reg,
     },
+    /// Begins a region that ends at the next `EndTry` of the same nesting: an error in it
+    /// that is undefined (`ErrorKind::Undefined`) goes on at `handler`, with the calls and
+    /// subroutines begun in the region ended, instead of ending the run. `Builtin::Defined`.
+    Try {
+        handler: Label,
+    },
+    /// Ends the last `Try`'s region.
+    EndTry,
 }
 
 impl Inst {
@@ -383,6 +391,8 @@ impl Inst {
             | Inst::BuildPush { .. }
             | Inst::RetFn { .. }
             | Inst::StackReset { .. }
+            | Inst::Try { .. }
+            | Inst::EndTry
             | Inst::Cached { .. } => None,
             Inst::Cache { .. } => unreachable!("Inst::writes takes Cache's two registers"),
         }
@@ -394,6 +404,7 @@ impl Inst {
             Inst::IterNext { done, .. } => Some(done),
             Inst::Cached { to, .. } => Some(to),
             Inst::Split { skip, .. } => Some(skip),
+            Inst::Try { handler } => Some(handler),
             _ => None,
         }
     }
@@ -453,7 +464,7 @@ pub(crate) struct Code {
     pub labels: Vec<u32>,
     pub masks: Vec<Vec<u32>>,
     pub sites: Vec<Site>,
-    pub messages: Vec<String>,
+    pub messages: Vec<(String, crate::rt::ErrorKind)>,
     pub args: Vec<Reg>,
     pub functions: Vec<FnCode>,
     /// Where each field of the state lives.
