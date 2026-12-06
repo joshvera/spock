@@ -9,8 +9,19 @@ else toml=$here/spock.toml; fi
 "$mch/bin/fuzztla" init --how=pbt --corpus "$corpus" --generic "$toml"
 python3 "$here/configure.py" "$corpus/config.toml" "$entries"
 "$mch/bin/fuzztla" run --corpus "$corpus" 2>&1 | tail -80 | tee "$corpus/summary.txt"
-mkdir -p "$corpus/differ"
-for f in "$corpus"/03aggregator-fail/*.cbor; do
-  [ -e "$f" ] || continue
-  "$mch/bin/fuzztla" print --corpus "$corpus" "$f" > "$corpus/differ/$(basename "$f" .cbor).tla" || true
+# The modules behind each disagreement, and in capture mode TLC's verdict of every entry.
+dirs="03aggregator-fail"
+[ "$mode" = capture ] && dirs="02tlc-pass 02tlc-counterexample 02tlc-fail 02tlc-crash"
+for d in $dirs; do
+  mkdir -p "$corpus/differ/$d"
+  for f in "$corpus/$d"/*.cbor; do
+    [ -e "$f" ] || continue
+    "$mch/bin/fuzztla" print --corpus "$corpus" "$f" > "$corpus/differ/$d/$(basename "$f" .cbor).tla" || true
+  done
 done
+# Artifacts don't reach every reader, so the log carries them too, as a base64 tarball.
+if [ "$mode" = capture ]; then
+  echo "BEGIN-TARBALL"; tar czf - -C "$corpus" differ -C "$PWD" capture | base64 -w 0; echo; echo "END-TARBALL"
+else
+  echo "BEGIN-TARBALL"; tar czf - -C "$corpus" differ summary.txt | base64 -w 0; echo; echo "END-TARBALL"
+fi
