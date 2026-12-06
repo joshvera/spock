@@ -280,6 +280,7 @@ class Oracle:
         self.m, self.n = m, m["n"]
         movers = {mv["name"]: mv for mv in m.get("movers", [])}
         self.paths = []  # (inner name, outer name, [(owner name, key, pred)], write)
+        self.writes = []  # each path's write of b, as Spock text, in the order of paths
         for a in m["actions"]:
             conds = [(f"State::{a['name']}", k, c) for k, c in conds_of(a)]
             if a.get("calls") and a.get("flip"):
@@ -290,12 +291,15 @@ class Oracle:
                 conds += [(None, k, flipped(c)) for k, c in conds_of(mv)]
                 w = lambda at, b, d, f=mv["b"]: f(at, not b, d)
                 self.paths.append((f"State::{a['name']}", f"State::{a['name']}", conds, w))
+                self.writes.append(flipped(mv["b"]).text)
             elif a.get("calls"):
                 mv = movers[a["calls"]]
                 conds += [(f"State::{mv['name']}", k, c) for k, c in conds_of(mv)]
                 self.paths.append((f"State::{mv['name']}", f"State::{a['name']}", conds, mv["b"]))
+                self.writes.append(mv["b"].text)
             else:
                 self.paths.append((f"State::{a['name']}", f"State::{a['name']}", conds, a["b"]))
+                self.writes.append(a["b"].text)
         init = (0, False)
         self.dist = {init: 0}
         frontier = [init]
@@ -369,7 +373,17 @@ class Oracle:
         none = "unreachable_within_constraints" if self.m.get("constraint") else "unreachable"
         named, owners = self.owners()
         for name in named:
-            en = lambda s, d, name=name: self.enabled(name, s, d)
+            # A step of the action is a witness only if its successor is in the constraints
+            # (a stutter always is): coverage drops the steps they exclude, as upstream's
+            # RFD0016 asks ("State and step constraints filter coverage just as they filter
+            # search") and docs/rfds/RFD0016-fork-extensions.md states.
+            def en(s, d, name=name):
+                if not self.enabled(name, s, d):
+                    return False
+                if not self.m.get("constraint"):
+                    return True
+                t = self.step(name, s, d)
+                return t == s or bool(self.m["constraint"](t[0], t[1], 0))
             ds = self.shortest(en)
             out[("action", name, None, None)] = (
                 ("reached", None, ds + 1, en, ds + 1) if ds is not None
@@ -662,10 +676,20 @@ def goal_text(o, key):
     """The goal as a Spock Bool over self and d (unique cause), for a trap invariant: over
     every path the goal can be met on, one for each caller of a mover."""
     alts = []
-    for inner, outer, conds, _ in o.paths:
+    for (inner, outer, conds, _), b in zip(o.paths, o.writes):
         if key[0] == "action":
             if inner == key[1]:
-                alts.append(" && ".join(c.pos for _, _, c in conds))
+                en = " && ".join(c.pos for _, _, c in conds)
+                con = o.m.get("constraint")
+                if con:
+                    # A step is a witness only if its successor is in the constraints: the
+                    # constraint read on `State { ..self, at: d, b: <the write> }`. A stutter
+                    # (same at and b) always is.
+                    after = con.text.replace("self.b", "(__B__)").replace("self.at", "d")
+                    after = after.replace("__B__", b)
+                    stutter = f"(d == self.at && ({b}) == self.b)"
+                    en = f"({en}) && ({stutter} || ({after}))"
+                alts.append(en)
         elif any((own, k) == (key[1], (key[2], key[3])) for own, k, _ in conds):
             alts.append(" && ".join(c.neg if (own, k) == (key[1], (key[2], key[3])) else c.pos
                                     for own, k, c in conds))
