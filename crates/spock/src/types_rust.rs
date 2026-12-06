@@ -125,6 +125,9 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         writeln!(out, "    pub {}: Option<{ty}>,", ident(&snake(&field.name))).unwrap();
     }
     out.push_str("}\n\n");
+    if lanes {
+        shown_section(&mut out, &mut g, fields)?;
+    }
 
     // The actions, with typed arguments, and how a pinned or generated step names them. An
     // action is named by its short name where that is unique, else by its full name.
@@ -379,18 +382,89 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
 }
 
 /// Names `--lanes` declares, which a model's type can't take.
-const LANES_TYPES: &[&str] = &["Stepped", "Lanes"];
+const LANES_TYPES: &[&str] = &["Stepped", "Lanes", "Shown"];
+
+/// `--lanes`: `Shown`, what a lane's step result shows. A step under lanes may say only what
+/// it produced, which is often one key of a map field (`bal[A]`, RFD0019): `Observation`
+/// holds whole fields only, so `Shown` adds a setter per key for each map field whose keys
+/// the trace reader takes in a path, as `--lang ts --driver` types them.
+fn shown_section(out: &mut String, g: &mut Gen, fields: &[spock_ir::Field]) -> Result<(), String> {
+    let program = g.program;
+    out.push_str(
+        "/// What a lane's step result shows: whole fields, or one key of a map field at a time,\n\
+         /// written as the trace reads a path (`\"bal[A]\"`). Anything left out is unknown.\n\
+         #[derive(Clone, Debug, Default, PartialEq, Serialize)]\n\
+         pub struct Shown(pub serde_json::Map<String, serde_json::Value>);\n\n\
+         impl Shown {\n\
+         \x20   fn set<T: Serialize>(mut self, key: String, value: &T) -> Self {\n\
+         \x20       self.0.insert(key, serde_json::to_value(value).expect(\"a value is JSON\"));\n\
+         \x20       self\n\
+         \x20   }\n\n\
+         \x20   fn path<K: Serialize>(field: &str, key: &K) -> String {\n\
+         \x20       match serde_json::to_value(key).expect(\"a key is JSON\") {\n\
+         \x20           serde_json::Value::String(atom) => format!(\"{field}[{atom}]\"),\n\
+         \x20           other => format!(\"{field}[{other}]\"),\n\
+         \x20       }\n\
+         \x20   }\n",
+    );
+    let mut names = Vec::new();
+    for field in fields {
+        let name = snake(&field.name);
+        let ty = g.ty(field.ty)?;
+        writeln!(
+            out,
+            "\n    /// All of `{}`.\n    pub fn {}(self, value: &{ty}) -> Self {{\n        self.set({}.to_string(), value)\n    }}",
+            field.name,
+            ident(&name),
+            quote(&field.name)
+        )
+        .unwrap();
+        names.push((field.name.as_str(), ident(&name)));
+        let Type::Map(key, value) = program.ty(field.ty) else { continue };
+        let pathable = match program.ty(*key) {
+            Type::Int | Type::Range { .. } => true,
+            Type::Def(id) => matches!(program.def(*id).kind, TypeDefKind::Atoms(_)),
+            _ => false,
+        };
+        if !pathable {
+            continue;
+        }
+        let (key, value) = (g.ty(*key)?, g.ty(*value)?);
+        let at = ident(&format!("{name}_at"));
+        writeln!(
+            out,
+            "\n    /// One key of `{}`.\n    pub fn {at}(self, key: &{key}, value: &{value}) -> Self {{\n        let path = Self::path({}, key);\n        self.set(path, value)\n    }}",
+            field.name,
+            quote(&field.name)
+        )
+        .unwrap();
+        names.push((field.name.as_str(), at));
+    }
+    distinct("Shown's setters", names.iter().map(|(f, m)| (*f, m.clone())))?;
+    out.push_str(
+        "}\n\n\
+         impl From<Observation> for Shown {\n\
+         \x20   fn from(observation: Observation) -> Self {\n\
+         \x20       match serde_json::to_value(observation).expect(\"an observation is JSON\") {\n\
+         \x20           serde_json::Value::Object(fields) => Shown(fields),\n\
+         \x20           _ => unreachable!(\"an observation is an object\"),\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n\n",
+    );
+    Ok(())
+}
 
 /// `--lanes`: what a rig implements to give inputs from many lanes at once (RFD0019). Each
 /// step method takes `&self` and returns the step's own result, never a later read.
 fn lanes_section(out: &mut String, methods: &[Method]) {
     out.push_str(
         "/// What a lane's step did, with what the step's own result shows (RFD0019).\n\
-         #[derive(Clone, Debug, PartialEq, Eq)]\n\
+         #[derive(Clone, Debug, PartialEq)]\n\
          pub enum Stepped {\n\
-         \x20   /// The system took the step and its effects show to every later step. The observation\n\
-         \x20   /// holds only what the step's own result shows: a field left `None` is unknown.\n\
-         \x20   Took(Observation),\n\
+         \x20   /// The system took the step and its effects show to every later step. `Shown` holds\n\
+         \x20   /// only what the step's own result shows: what it leaves out is unknown.\n\
+         \x20   Took(Shown),\n\
          \x20   /// The system refused the step and changed nothing.\n\
          \x20   Refused(String),\n\
          \x20   /// The driver can't give this step to the system.\n\

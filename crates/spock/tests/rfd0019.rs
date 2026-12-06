@@ -125,7 +125,8 @@ fn types_lanes_adds_a_shared_step_trait_beside_the_driver() {
     assert_eq!(code, 0, "{rust}");
     for want in [
         "pub enum Stepped {",
-        "Took(Observation),",
+        "Took(Shown),",
+        "pub fn bal_at(self, key: &Account, value: &i64) -> Self {",
         "pub trait Lanes: Sync {",
         "fn deposit(&self, a: Account, n: i64) -> Result<Stepped, DriverError>;",
         "fn deposit(&mut self, a: Account, n: i64) -> Result<Applied, DriverError>;",
