@@ -2,9 +2,9 @@
 
 use spock_engine::{
     State, Value,
-    trace::{Difference, Matched, Miss, Outcome, Report, Why},
+    trace::{Cut, Difference, LogsReport, Matched, Miss, Outcome, Report, Why},
 };
-use spock_ir::{Program, Seen, Trace};
+use spock_ir::{Place, Program, Seen, Trace};
 use spock_syntax::{Diagnostic, Span};
 
 use crate::{Sources, quote, render, show};
@@ -358,5 +358,186 @@ fn or_list(items: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [init @ .., last] => format!("{} or {last}", init.join(", ")),
+    }
+}
+
+/// A log read with others (RFD0008, slice 3): its name, and its file.
+pub struct LogFile<'a> {
+    pub name: &'a str,
+    pub file: TraceFile<'a>,
+}
+
+/// The report of checking several logs of one run against `sources`' model, for people: the
+/// order a matching behavior takes them in, or where every order stops and why.
+pub fn logs(sources: &Sources, logs: &[LogFile], report: &LogsReport) -> String {
+    Logs { sources, logs, places: &report.places }.report(report)
+}
+
+struct Logs<'a> {
+    sources: &'a Sources<'a>,
+    logs: &'a [LogFile<'a>],
+    places: &'a [Place],
+}
+
+impl Logs<'_> {
+    fn program(&self) -> &Program {
+        self.sources.program
+    }
+
+    /// The log of the event `at`, and its index there.
+    fn run(&self, at: usize) -> (Run<'_>, usize, &LogFile<'_>) {
+        let place = self.places[at];
+        let log = &self.logs[place.log as usize];
+        (Run { sources: self.sources, file: &log.file }, place.event as usize, log)
+    }
+
+    /// `a line 3`: where the event `at` is.
+    fn place(&self, at: usize) -> String {
+        let (run, event, log) = self.run(at);
+        format!("{} line {}", log.name, run.line(event))
+    }
+
+    fn report(&self, report: &LogsReport) -> String {
+        let model = &self.program().model.name;
+        let r = &report.report;
+        let mut out = match &r.outcome {
+            Outcome::Matches { behavior } => {
+                let order: Vec<String> = behavior[1..]
+                    .iter()
+                    .filter_map(|m| m.event)
+                    .map(|e| {
+                        let (run, event, log) = self.run(e);
+                        format!("{}:{}", log.name, run.line(event))
+                    })
+                    .collect();
+                format!("in the order {}\n", order.join(" "))
+            }
+            Outcome::InvariantViolated { name, at, behavior }
+            | Outcome::PropertyViolated { name, at, behavior } => {
+                let kind = if matches!(r.outcome, Outcome::InvariantViolated { .. }) {
+                    "invariant"
+                } else {
+                    "step property"
+                };
+                let (run, event, log) = self.run(*at);
+                let message = format!(
+                    "{kind} {name} is violated by a behavior that matches the logs up to {} line {}",
+                    log.name,
+                    run.line(event)
+                );
+                run.error_at(event, message) + &self.behavior(behavior)
+            }
+            Outcome::Diverges { at, behavior, misses } => {
+                let (run, event, log) = self.run(*at);
+                let message = format!(
+                    "no order of the logs has a behavior of {model} that matches {} line {}",
+                    log.name,
+                    run.line(event)
+                );
+                let mut out = run.error_at(event, message);
+                if !misses.is_empty() {
+                    out += &run.misses(event, behavior, misses);
+                }
+                out + &self.frontier(&report.frontier) + &self.behavior(behavior)
+            }
+            Outcome::Error { message, span, at, behavior } => {
+                let error = match at {
+                    Some(at) if span.is_none() => {
+                        let (run, event, _) = self.run(*at);
+                        run.error_at(event, message.clone())
+                    }
+                    Some(at) => {
+                        self.sources.error(message.clone(), *span)
+                            + &format!("while matching {}\n", self.place(*at))
+                    }
+                    None => self.sources.error(message.clone(), *span),
+                };
+                error + &self.behavior(behavior)
+            }
+        };
+        let total = self.places.len();
+        let n = self.logs.len();
+        let headline = match &r.outcome {
+            Outcome::Matches { .. } => {
+                format!("ok, a behavior matches all {total} states of {n} logs")
+            }
+            Outcome::Diverges { .. } => {
+                format!(
+                    "no order of {n} logs matches: the furthest matches {} of {total} states",
+                    r.matched
+                )
+            }
+            Outcome::InvariantViolated { name, .. } => format!("invariant {name} is violated"),
+            Outcome::PropertyViolated { name, .. } => format!("step property {name} is violated"),
+            Outcome::Error { .. } => format!("error checking {n} logs"),
+        };
+        let most = match r.most {
+            1 => "1 candidate".to_owned(),
+            k => format!("{} candidates", show::count(k as u64)),
+        };
+        out += &format!(
+            "{model}: {headline} (at most {most}, {} generated in {})\n",
+            show::count(r.generated),
+            show::seconds(r.elapsed)
+        );
+        out
+    }
+
+    /// Where every order stops: each cut, with what each log has left.
+    fn frontier(&self, cuts: &[Cut]) -> String {
+        if cuts.is_empty() {
+            return String::new();
+        }
+        let mut out = format!(
+            "where every order stops, {}:\n",
+            if cuts.len() == 1 { "1 cut".to_owned() } else { format!("{} cuts", cuts.len()) }
+        );
+        for cut in cuts {
+            let states = if cut.states == 1 {
+                "1 state".to_owned()
+            } else {
+                format!("{} states", cut.states)
+            };
+            out += &format!("- {states}:\n");
+            for (log, &matched) in cut.matched.iter().enumerate() {
+                let l = &self.logs[log];
+                let len = l.file.trace.events.len() as u32;
+                let next = if matched == len {
+                    "all matched".to_owned()
+                } else {
+                    let line = l.file.line(matched as usize);
+                    if cut.blocked.contains(&(log as u32)) {
+                        format!("line {line} next, which no state takes")
+                    } else if cut.waiting.contains(&(log as u32)) {
+                        format!("line {line} next, after another log's events")
+                    } else {
+                        format!("line {line} next")
+                    }
+                };
+                out += &format!("    {}: {matched} of {len} matched, {next}\n", l.name);
+            }
+        }
+        out
+    }
+
+    fn behavior(&self, behavior: &[Matched]) -> String {
+        if behavior.is_empty() {
+            return String::new();
+        }
+        let states = if behavior.len() == 1 {
+            "1 state".to_owned()
+        } else {
+            format!("{} states", behavior.len())
+        };
+        let trace: Vec<State> = behavior.iter().map(|m| m.state.clone()).collect();
+        let note = |i: usize| match behavior[i].event {
+            Some(_) if i == 0 => Some("every log's first line".to_owned()),
+            Some(event) => Some(self.place(event)),
+            None => Some("hidden".to_owned()),
+        };
+        format!(
+            "a behavior that matches the logs to there, {states}:\n{}",
+            show::noted(self.program(), &trace, note)
+        )
     }
 }

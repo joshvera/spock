@@ -16,7 +16,7 @@ use spock_syntax::{Diagnostic, Span};
 
 pub use smt::{prove, prove_with_triage, smt_unchecked, symbolic};
 pub use spock_syntax::{Disk, Files};
-pub use trace::{TraceFile, trace};
+pub use trace::{LogFile, TraceFile, logs, trace};
 
 /// The spec a report is about, and how to print it.
 pub struct Sources<'a> {

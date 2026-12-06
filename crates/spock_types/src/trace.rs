@@ -40,9 +40,23 @@ use spock_syntax::{
     parse_changes, parse_expr, parse_path,
 };
 
+/// The keys a line of a log may have, besides its event, to say how it is ordered with the
+/// lines of other logs (RFD0008, slice 3). See [`crate::logs`].
+pub(crate) const ORDER_KEYS: [&str; 3] = ["clock", "sends", "receives"];
+
 /// The trace `text`, of the file at `path`, read against `program`'s model.
 pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Diagnostic>> {
-    let reader = Reader { program };
+    read_trace(program, path, text, false)
+}
+
+/// [`trace`], taking the keys a log's line may have besides its event when `ordered`.
+pub(crate) fn read_trace(
+    program: &Program,
+    path: &str,
+    text: &str,
+    ordered: bool,
+) -> Result<Trace, Vec<Diagnostic>> {
+    let reader = Reader { program, ordered };
     let lines = lines(text);
     let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
     let read = if json { reader.json(&lines) } else { reader.spock(&lines) };
@@ -57,25 +71,25 @@ pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Dia
 }
 
 /// A line of a trace, trimmed, and where it is.
-struct Line<'t> {
-    text: &'t str,
+pub(crate) struct Line<'t> {
+    pub(crate) text: &'t str,
     /// The byte offset of `text` in the trace.
     at: usize,
     /// 1-based.
-    number: u32,
+    pub(crate) number: u32,
 }
 
 impl Line<'_> {
-    fn ignored(&self) -> bool {
+    pub(crate) fn ignored(&self) -> bool {
         self.text.is_empty() || self.text.starts_with("//")
     }
 
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         Span::new(self.at, self.at + self.text.len())
     }
 }
 
-fn lines(text: &str) -> Vec<Line<'_>> {
+pub(crate) fn lines(text: &str) -> Vec<Line<'_>> {
     let mut at = 0;
     let mut out = Vec::new();
     for (i, raw) in text.split_inclusive('\n').enumerate() {
@@ -129,6 +143,8 @@ enum Given<'g> {
 
 struct Reader<'p> {
     program: &'p Program,
+    /// Whether a JSON line may have [`ORDER_KEYS`]: a log's, read with others.
+    ordered: bool,
 }
 
 impl Reader<'_> {
@@ -654,7 +670,8 @@ impl Reader<'_> {
             .map_err(|e| fail(format!("expected a JSON object on each line: {e}")))?;
         check_no_duplicate_json_keys(line.text).map_err(fail)?;
         for key in object.keys() {
-            if !["action", "args", "state"].contains(&key.as_str()) {
+            let order = self.ordered && ORDER_KEYS.contains(&key.as_str());
+            if !order && !["action", "args", "state"].contains(&key.as_str()) {
                 let message = format!("a line has `action`, `args` and `state`, not `{key}`");
                 return Err(fail(message));
             }
