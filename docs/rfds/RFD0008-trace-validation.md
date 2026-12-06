@@ -742,9 +742,13 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   are mostly ordered, far fewer: deciding a match is NP-complete in general, and tractable for
   a fixed number of logs (Gibbons and Korach; Lee Zheng Han and Umang Mathur, "Fixed Parameter Tractable
   Linearizability Monitoring", DOI 10.1145/3808315, arXiv 2509.05586: O(c^k·poly(n)), with at
-  most 1 + n·2^(k−1) cuts for k logs). A partial-order reduction,
-  taking only a log's next event when it is independent of every other log's, is the next
-  step once actions' footprints say which commute.
+  most 1 + n·2^(k−1) cuts for k logs). A partial-order reduction, taking only a log's next
+  event when it is independent of every other log's, is not planned: measured on matching
+  and on rejecting logs (redteam/perf/multilog/README.md), an ideal one saves under 3x on
+  the one case that takes over a second (Paxos, 5 acceptors, ballots to 6: 14 s rejecting),
+  whose cost is the width of a cut, not the interleavings: the same log with each
+  acceptor's line showing the ballot it moved to takes 0.04 s. On a rejecting log depth
+  first visits every pair breadth first does, so it is no faster there.
 - **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
   what a session's frontier is; coverage gates (`--require-*`, `--max-stutters`) apply to one
   trace searched breadth first, and `--log` or `--depth-first` refuse them.
