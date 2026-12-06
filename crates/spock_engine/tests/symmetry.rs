@@ -413,3 +413,52 @@ fn a_renaming_of_a_seen_state_that_the_constraints_exclude_is_checked() {
     };
     assert_eq!((name.as_str(), trace.len()), ("State::held_by_first", 2));
 }
+
+/// One process gets a slot in `m`; `holds` is the invariant. Only the slot that is there can
+/// be read, so a quantifier or a choice that reads every slot errors in each state with a
+/// slot, but one that stops at the first element that decides it errors only when the slot
+/// isn't the least atom's: `{b -> 1}` and not `{a -> 1}`.
+fn one_slot(holds: &str) -> String {
+    format!(
+        "type P;
+        struct State {{ m: Map<P, Int> }}
+        impl State {{
+            action init() -> State {{ State {{ m: {{}} }} }}
+            action put(self, p: P) -> State {{
+                require self.m.len() == 0;
+                Self {{ m: self.m.update(p, 1) }}
+            }}
+            action next(self) -> State {{ any p: P {{ self.put(p) }} }}
+            action probe(self) -> State {{ any p: P {{ self.hit(p) }} }}
+            action hit(self, p: P) -> State {{
+                require self.m[p] == 1;
+                self
+            }}
+            fn holds(self) -> Bool {{ self.m.len() == 0 || {holds} }}
+        }}"
+    )
+}
+
+#[test]
+fn whether_a_state_errors_doesnt_depend_on_the_names_of_its_atoms() {
+    // The plain model reaches `{b -> 1}`, where each of these errors as it reads `m[a]`. The
+    // kept state of its class under the symmetry is `{a -> 1}`, whose `m[a]` is there: the
+    // loop, run to its end, still errors at `m[b]`, as it must for the check to find the
+    // error the plain model does (RFD0007, "Evaluation order").
+    for holds in [
+        "!(all p: P { self.m[p] == 0 })",
+        "any p: P { self.m[p] == 1 }",
+        "(choose p: P { self.m[p] == 1 }) in self.m.keys()",
+        "enabled(self.probe())",
+    ] {
+        let model = "type P = {a, b}; init = State::init; next = State::next;
+            invariants = [State::holds]; deadlock = false;";
+        for model in [model.to_string(), format!("{model} symmetry = [P];")] {
+            let report = check_both(&spec(&one_slot(holds), &model));
+            let Outcome::Error { message, .. } = &report.outcome else {
+                panic!("{holds} with {model}: not an error: {:?}", report.outcome)
+            };
+            assert!(message.contains("the key isn't in the map"), "{holds}: {message}");
+        }
+    }
+}

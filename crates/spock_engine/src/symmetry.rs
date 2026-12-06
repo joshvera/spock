@@ -132,12 +132,28 @@ impl Symmetry {
 }
 
 /// Which types can hold an atom of a permuted type.
-struct Mentions {
+pub(crate) struct Mentions {
     /// By type id.
     defs: Vec<bool>,
 }
 
 impl Mentions {
+    /// Which types can hold an atom of a type the model's symmetry permutes; `None` without
+    /// a symmetry.
+    pub(crate) fn of_model(program: &Program) -> Option<Mentions> {
+        let model = &program.model;
+        if model.symmetry.is_empty() {
+            return None;
+        }
+        let mut sizes = vec![None; program.types.len()];
+        for id in &model.symmetry {
+            if let TypeDefKind::Atoms(atoms) = &program.def(*id).kind {
+                sizes[id.index()] = Some(atoms.len());
+            }
+        }
+        Some(Mentions::new(program, &sizes))
+    }
+
     fn new(program: &Program, sizes: &[Option<usize>]) -> Mentions {
         let mut m = Mentions { defs: sizes.iter().map(Option::is_some).collect() };
         // Types refer to each other and to themselves, so this grows until nothing changes.
@@ -162,7 +178,7 @@ impl Mentions {
         }
     }
 
-    fn ty(&self, program: &Program, ty: Ty) -> bool {
+    pub(crate) fn ty(&self, program: &Program, ty: Ty) -> bool {
         match program.ty(ty) {
             Type::Bool | Type::Int | Type::Range { .. } | Type::BitVec(_) => false,
             Type::Def(id) => self.defs[id.index()],

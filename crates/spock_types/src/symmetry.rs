@@ -11,7 +11,11 @@
 //! (`x == e`, `Some(x) == e`), which is never reported.
 //!
 //! The arithmetic and order operators take integers only, and `min` and `max` take
-//! `Set<Int>`, so there is no other way for code to see an atom's identity. Only the code the
+//! `Set<Int>`, so no other operator sees an atom's identity. Loops over a domain of such
+//! values run in spock's order too, but under a symmetry the engine runs `all`, `any`,
+//! `choose` and `enabled` to the end of the loop rather than stopping at the first element
+//! that decides them, so whether a state errors doesn't depend on its atoms' names
+//! (RFD0007, "Evaluation order"); only which value a `choose` picks still can. Only the code the
 //! search runs is read: the actions reachable from `init`, `next`, `hidden` and `log`, and the
 //! functions the model's predicates, view, fairness and properties call, with everything they
 //! call.

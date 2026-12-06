@@ -517,6 +517,9 @@ struct Compiler<'p, 'h, 's> {
     /// The goal action of the `Builtin::Defined` being compiled, if any: the owner of the
     /// `Try` regions in it.
     owner: Option<ActionId>,
+    /// Which types can hold an atom the model's symmetry permutes, if it has one
+    /// (`atom_ordered`).
+    permuted: Option<crate::symmetry::Mentions>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -563,6 +566,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             splits: false,
             lenient: false,
             owner: None,
+            permuted: crate::symmetry::Mentions::of_model(p),
         }
     }
 
@@ -1191,8 +1195,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.expr(e, scope)?;
                 }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
-                self.emit(Inst::StackReset { src: mark });
-                self.emit(Inst::Jump { to: done });
+                // Under a symmetry the action's other choices run too, as `all` and `any`
+                // do (`atom_ordered`): stopping at the first successor, in an order that
+                // compares atoms, would make whether a state errors depend on their names.
+                if self.permuted.is_none() {
+                    self.emit(Inst::StackReset { src: mark });
+                    self.emit(Inst::Jump { to: done });
+                }
             }
         }
         self.span = saved;
@@ -1568,17 +1577,46 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let dst = self.fresh(Word::bool(!exists));
                 let out = self.label();
                 let exists = *exists;
+                let every = binders.iter().any(|(_, d)| self.atom_ordered(d));
                 self.nest(binders, scope, &mut |c, scope| {
                     let b = c.expr(body, scope)?;
                     let skip = c.label();
-                    // `all` goes on while its body holds, `any` while it doesn't.
+                    // `all` goes on while its body holds, `any` while it doesn't. Over atoms
+                    // of a permuted type it goes on to the end (`atom_ordered`).
                     c.emit(Inst::Test { cond: b, when: !exists, to: skip });
                     c.emit(Inst::Const { dst, w: Word::bool(exists) });
-                    c.emit(Inst::Jump { to: out });
+                    if !every {
+                        c.emit(Inst::Jump { to: out });
+                    }
                     c.place(skip);
                     Ok(())
                 })?;
                 self.place(out);
+                dst
+            }
+            ExprKind::Choose { local, domain, body } if self.atom_ordered(domain) => {
+                // The least match, with every element's condition evaluated
+                // (`atom_ordered`).
+                let dst = self.reg();
+                let have = self.fresh(Word::bool(false));
+                let found = self.label();
+                self.each(domain, scope, |c, scope, elem| {
+                    scope.set(*local, Bind::Reg(elem));
+                    let b = c.expr(body, scope)?;
+                    let skip = c.label();
+                    c.emit(Inst::Test { cond: b, when: false, to: skip });
+                    c.emit(Inst::Test { cond: have, when: true, to: skip });
+                    c.emit(Inst::Move { dst, src: elem });
+                    c.emit(Inst::Const { dst: have, w: Word::bool(true) });
+                    c.place(skip);
+                    Ok(())
+                })?;
+                self.emit(Inst::Test { cond: have, when: true, to: found });
+                self.fail(
+                    "choose found no element for which its condition holds",
+                    ErrorKind::Undefined,
+                );
+                self.place(found);
                 dst
             }
             ExprKind::Choose { local, domain, body } => {
@@ -2255,6 +2293,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Jump { to: top });
         self.place(done);
         Ok(())
+    }
+
+    /// Whether a loop over `domain` visits atoms of a type the model's symmetry permutes, in
+    /// spock's order, which compares atoms. Then `all`, `any` and `choose` over it evaluate
+    /// every element rather than stopping at the first that decides them: stopping early
+    /// would make whether a state errors depend on the atoms' names, so the state kept for a
+    /// class could hide an error its renamings have (RFD0007, "Evaluation order").
+    fn atom_ordered(&self, domain: &Domain) -> bool {
+        let ty = match domain {
+            Domain::Type(ty) => *ty,
+            Domain::Set(set) => set.ty,
+        };
+        self.permuted.as_ref().is_some_and(|m| m.ty(self.p, ty))
     }
 
     /// Loops over every combination of the binders' domains, a later domain seeing the
