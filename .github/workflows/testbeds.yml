@@ -3,8 +3,7 @@
 # seen sets and compiled set folds, must change no answer).
 #
 # Testbeds: joshvera/conformance-testbed (Paxos, Multi-Paxos on main; QuePaxa on branch
-# `quepaxa`) and joshvera/raft-vote-testbed, which is private: its job runs only when the
-# repository secret TESTBED_TOKEN (a fine-grained token with read access to it) is set.
+# `quepaxa`) and joshvera/raft-vote-testbed.
 #
 # The Multi-Paxos mutant table takes about an hour, so it runs weekly and on manual
 # dispatch; Paxos and Raft run theirs on every push.
@@ -119,7 +118,14 @@ jobs:
           key: ${{ matrix.name }}
       - name: Test
         working-directory: testbed
-        run: ${{ matrix.run }}
+        run: |
+          set -o pipefail
+          { ${{ matrix.run }} } 2>&1 | tee test.log
+      - name: Report the failure as an annotation
+        if: failure() && hashFiles('testbed/test.log') != ''
+        run: |
+          grep -E "panicked|FAILED|failed|error" -A6 testbed/test.log | tail -60 \
+            | python3 -c "import sys; print('::error title=testbed::' + sys.stdin.read().replace('%','%25').replace('\\r','%0D').replace('\\n','%0A'))"
       - name: Compare the mutant table
         if: hashFiles('testbed/mutants.txt') != ''
         run: diff -u spock/.github/testbeds/${{ matrix.name }}.expected <(grep ' mutants caught$' testbed/mutants.txt)
@@ -131,51 +137,38 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - name: Need TESTBED_TOKEN
-        id: token
-        env:
-          TOKEN: ${{ secrets.TESTBED_TOKEN }}
-        run: |
-          if [ -z "$TOKEN" ]; then
-            echo "::warning::raft-vote-testbed is private; set the TESTBED_TOKEN secret to run it"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
-      - if: steps.token.outputs.skip != 'true'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           path: spock
           sparse-checkout: .github/testbeds
-      - if: steps.token.outputs.skip != 'true'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: joshvera/raft-vote-testbed
           ref: ${{ env.TESTBED_REF }}
-          token: ${{ secrets.TESTBED_TOKEN }}
           path: testbed
-      - if: steps.token.outputs.skip != 'true'
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: spock
           path: bin
-      - if: steps.token.outputs.skip != 'true'
-        run: chmod +x bin/spock && echo "SPOCK_BIN=$PWD/bin/spock" >> "$GITHUB_ENV"
-      - if: steps.token.outputs.skip != 'true'
-        uses: dtolnay/rust-toolchain@stable
-      - if: steps.token.outputs.skip != 'true'
-        uses: Swatinem/rust-cache@v2
+      - run: chmod +x bin/spock && echo "SPOCK_BIN=$PWD/bin/spock" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: testbed
-      - if: steps.token.outputs.skip != 'true'
-        name: Test
+      - name: Test
         working-directory: testbed
         run: |
-          cargo test --locked
-          cargo xtask mutants | tee mutants.txt
-      - if: steps.token.outputs.skip != 'true'
-        name: Compare the mutant table
+          set -o pipefail
+          { cargo test --locked; cargo xtask mutants | tee mutants.txt; } 2>&1 | tee test.log
+      - if: failure() && hashFiles('testbed/test.log') != ''
+        name: Report the failure as an annotation
+        run: |
+          grep -E "panicked|FAILED|failed|error" -A6 testbed/test.log | tail -60 \
+            | python3 -c "import sys; print('::error title=testbed::' + sys.stdin.read().replace('%','%25').replace('\\r','%0D').replace('\\n','%0A'))"
+      - name: Compare the mutant table
         run: diff -u spock/.github/testbeds/raft.expected <(grep ' mutants caught$' testbed/mutants.txt)
-      - if: always() && steps.token.outputs.skip != 'true'
-        run: cat testbed/mutants.txt >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always() && hashFiles('testbed/mutants.txt') != ''
+        run: cat testbed/mutants.txt >> "$GITHUB_STEP_SUMMARY"
 
   verdicts:
     # Same verdicts, distinct and generated counts and depth as main, on the fasttlc
