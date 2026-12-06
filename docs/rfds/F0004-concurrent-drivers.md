@@ -242,7 +242,7 @@ schedules where the two inputs overlapped, so the contract tests that check it h
 input at a point inside the system until the other returns.
 
 **Contract tests.** Spock can't see a broken rule: on the bank store a driver that read its
-clock late or counted early failed only 4-9% of unforced case runs at `k > 1` (Evidence).
+clock late or counted early failed only 7-10% of unforced case runs at `k > 1`, and 12-17% of random ones (Evidence).
 So each rig ships two hand-written held tests for each kind of step that writes, beside
 the generated `Lanes` trait, which generates none: lane 1 gives that step and lane 2 a
 step that reads what it wrote.
@@ -256,7 +256,7 @@ step that reads what it wrote.
 Each needs hooks the rig owns: a point to hold an input before the system gets it, a point
 to hold a return, and a way to see that a step took effect (the bank store's operation
 count). A hold waits with a time limit, since a driver that keeps the rules can never
-satisfy some of them, and the test records which holds were met. A test passes only if
+satisfy some of them; a hold it can always meet waits several times longer than one it can't, so it never times out behind one, and the test records which holds were met. A test passes only if
 the run passes and every hold a correct driver can meet was met: all of them in *clock read
 late*, all but lane 2's wait in *return before effect*. Otherwise it is an error, not a
 pass, since a loaded machine can time a hold out. A rig that can't offer the hooks can't
@@ -570,7 +570,7 @@ its record's path. Nothing about a run goes into a case file.
    the same lanes caught. Cases aim at guards, not at overlaps. Proposal: lanes give
    RFD0016's random walks, specified as lanes (a refusal continues the walk, unjudged), and
    guard cases stay at `k = 1`.
-2. **Lane assignment.** On one shared store the balance-dependent guard cases fall to 0-5%
+2. **Lane assignment.** On one shared store the balance-dependent guard cases fall to 0-4%
    as expected at `k = 4`, and to 0-42% already at `1 shared`: a guard case's aim needs the
    state its prefix built, which other cases' inputs change. Options: (a) guard cases at
    `k = 1` only, with walks in lanes; (b) cases whose footprints (F0002's read and write
@@ -624,16 +624,16 @@ applier with the step waiting, as its control.
 
 | Claim | Result |
 |---|---|
-| A driver that keeps the contract makes no wrong edge | 7,108 edges, 0 wrong. True by construction here: every ticket is taken before its step returns. It checks the lane code, not the contract |
+| A driver that keeps the contract makes no wrong edge | 7,058 edges, 0 wrong. True by construction here: every ticket is taken before its step returns. It checks the lane code, not the contract |
 | A correct run passes | 0 of 1,200 runs at `k > 1` with a correct store and a contract-keeping driver failed; no buggy-store run failed unless its bug showed |
 | Seeded bugs need `k > 1` | none showed at `k = 1` |
 | Cases catch them | lost update in every run it showed in (97/100 at `k = 2`, 100/100 at `k = 4`); overdraft and torn transfer never showed: the cases' one taken transfer never overlaps another transfer or an audit |
-| Random inputs catch them | lost update (57 and 68 runs at `k = 2`, `4`) and overdraft (10, 30) in every run each showed in; torn transfer 21 of 62 and 29 of 70, where "showed" also counts steps an order may explain (not classified) |
-| The contract tests catch a broken rule | `early_count` and `ack_before_apply` fail *return before effect* 100/100, `late_clock` fails *clock read late* 100/100, every hold met and each with a wrong edge; the controls pass 400/400 |
-| Without them, a broken count or clock mostly passes | at `k > 1`, `early_count` failed 12 of 200 case runs and 25 of 200 random runs, `late_clock` 13 and 24, every failure with a wrong edge; 40 random runs with a wrong edge only between commuting steps passed |
-| A `Took` before the effect mostly fails anyway | `ack_before_apply` failed 200 of 200 case runs and 137 of 200 random runs at `k > 1` (93 with no wrong edge: a later step sees the deposit missing), and 100 of 100 at `1 shared` |
+| Random inputs catch them | lost update (57 and 74 runs at `k = 2`, `4`) and overdraft (9, 29) in every run each showed in; torn transfer 19 of 60 and 22 of 65, where "showed" also counts steps an order may explain (not classified) |
+| The contract tests catch a broken rule | `early_count` and `ack_before_apply` fail *return before effect* 100/100, `late_clock` fails *clock read late* 100/100, every hold met and each with a wrong edge; the controls pass 400/400 with every hold they can meet met (0 errors). A hold a correct driver can always meet waits five times as long as one it can't, so the first never times out behind the second |
+| Without them, a broken count or clock mostly passes | at `k > 1`, `early_count` failed 14 of 200 case runs and 33 of 200 random runs, `late_clock` 20 and 24, every failure with a wrong edge; 33 random runs with a wrong edge only between commuting steps passed |
+| A `Took` before the effect mostly fails anyway | `ack_before_apply` failed 200 of 200 case runs and 138 of 200 random runs at `k > 1`; 92 of those 338 failures (58 case, 34 random) had no wrong edge: a later step saw the deposit missing, and 100 of 100 at `1 shared` |
 | `k = 1` first catches what it can | `ack_before_apply` passed all 700 `1 fresh` runs and failed 500 of 700 `1 replay` runs, every case with a deposit; the applier was held until the step's state was read, so the catch doesn't rest on timing |
-| Cost | about 6 ms per `spock trace`; at most 7 candidate (state, cut) pairs |
+| Cost | about 6 ms per `spock trace`; at most 6 candidate (state, cut) pairs |
 
 Aim, correct store and driver, as expected out of 100 runs:
 
@@ -641,17 +641,17 @@ Aim, correct store and driver, as expected out of 100 runs:
 |---|---|---|---|---|---|
 | `3a66fffcb7ad` | `audit()` taken | 100 | 100 | 100 | 100 |
 | `3d7a9302dffb` | `deposit(A, 1)` taken | 100 | 100 | 100 | 100 |
-| `5692ef8c2d28` | `transfer(A, B, 1)` taken | 100 | 54 | 67 | 92 |
-| `7561ccb56ef4` | `transfer(A, A, 1)` refused | 100 | 48 | 66 | 93 |
-| `6003b282d603` | `transfer(B, A, 2)` refused | 100 | 42 | 31 | 4 |
-| `fb8282bbdd51` | `deposit(A, 2)` refused | 100 | 40 | 22 | 5 |
+| `5692ef8c2d28` | `transfer(A, B, 1)` taken | 100 | 54 | 67 | 96 |
+| `7561ccb56ef4` | `transfer(A, A, 1)` refused | 100 | 48 | 67 | 95 |
+| `6003b282d603` | `transfer(B, A, 2)` refused | 100 | 42 | 29 | 3 |
+| `fb8282bbdd51` | `deposit(A, 2)` refused | 100 | 40 | 23 | 4 |
 | `d569ec77c43a` | `transfer(A, B, 1)` refused | 100 | 0 | 0 | 0 |
 
-Over all cases that is 55% at `1 shared` and at `k = 2`, 56% at `k = 4`; 0 inconclusive
+Over all cases that is 55% at `1 shared` and at `k = 2`, 57% at `k = 4`; 0 inconclusive
 (every field observed, no hidden actions). The aggregate hides the split. `audit()` and
 `deposit(A, 1)` are as expected at every `k`, and `transfer(A, A, 1)` is refused in every
 state, so none of the three tests anything balance-dependent once reached. The three
-balance-dependent guard cases fall to 0-5% at `k = 4`; `d569ec77c43a` has an empty prefix
+balance-dependent guard cases fall to 0-4% at `k = 4`; `d569ec77c43a` has an empty prefix
 and needs A = 0, so no shared store can aim it.
 
 **The stop rule.** It passed on its letter: 55% is at least half, and lost update, the one
