@@ -249,7 +249,7 @@ as such): wider bounds may separate them, as Multi-Paxos's lowest-ballot vote ne
 ballots. A wrong write to a field the driver doesn't observe is only caught if it reaches
 one that is.
 
-`--cover values` (built on branch `cover-values`): a goal for each value of each `let` an
+`--cover values` (built on branch `cover-values`; removed from `test-generation` on Dec 6 and kept on branch `exp/cover-values`, because on Multi-Paxos `small` its four reached cases repeated write cases, and under a symmetry it called reachable values of a symmetric type unreachable; it returns if a mutant exists that writes miss and values catch): a goal for each value of each `let` an
 action binds, when its type is finite: `Bool`, atoms and variants without payloads, a
 range, or an `Int` whose bounds follow from ranges, constants and literals under `+ - *`
 (at most 16 values; a wider `let` gets none). The goal is a state and arguments where the
@@ -259,7 +259,7 @@ that runs the body, keeps only the paths where `x == v`, and yields `self`. Its 
 Multi-Paxos `small`, `s == 3` needs a third slot. This is #39's projection with the `let`
 as the projection, picked by the spec, not by the user.
 
-The families combine: `--cover guards,writes,values`, or `--cover all`. Each family is a
+The families combine: `--cover guards,conditions,writes`. Each family is a
 transform that adds stutter goal actions, so they stack into one copy of the model whose
 states are the model's own, and one breadth-first search after the model's finds every
 family's shortest witnesses; `coverage.searches` is 2. A family whose goals are undefined
@@ -267,8 +267,8 @@ somewhere (a guard goal that runs past its failing require, a wrong write with n
 stops the search with an error; it runs again with that family's own fallback
 (short-circuit guards, masking rows, the wrong write left out), so each family's goals are
 the ones its own `--cover` gives, and the cases one `--pin DIR` writes are the same files.
-On every spec in `specs/` that finishes in 15 seconds, `--cover all` gives each family
-exactly what its own run gives.
+On every spec in `specs/` that finishes in 15 seconds, the list of every family gives
+each family exactly what its own run gives.
 
 Each goal is a reachability question over states and arguments, so it is checked like an
 invariant: the engine looks for a state where `any args { goal }` holds and reports the
@@ -287,6 +287,10 @@ pinning inputs doesn't guarantee the implementation reaches the goal; `spock tra
 observations is what judges it, with `--goal` (below).
 
 ### Goal check on replay
+
+> **Removed (Dec 2026, 5/5 plan Phase 4).** `spock trace --goal` left the CLI: no consumer
+> used it, and the one goal model of Phase 2 replaces its vocabulary. `Session::enabled`
+> stays as the engine API behind `spock trace --strict`. The text below records the design.
 
 Replaying a pin against the checked model and reading the seek model's exit 12 as "goal
 reached" is a false pass. RFD0008 checks invariants on every state *some* matching

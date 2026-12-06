@@ -429,14 +429,13 @@ fn breadth<'m>(
     stats: &mut Stats,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
-    let mut check = model.check(events, lines, &mut progress.nodes, &mut progress.hits, 0, 0);
+    let mut check = model.check(events, lines, &mut progress.nodes, 0, 0);
     let report = |check: &Check, matched: usize, outcome| Report {
         matched,
         most: check.most,
         generated: check.generated,
         elapsed: started.elapsed(),
         outcome,
-        goal: None,
     };
     let initial = match initial(&mut check, machines, shape) {
         Ok(states) => states,
@@ -547,14 +546,13 @@ fn depth<'m>(
     stats: &mut Stats,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
-    let mut check = model.check(events, lines, &mut progress.nodes, &mut progress.hits, 0, 0);
+    let mut check = model.check(events, lines, &mut progress.nodes, 0, 0);
     let report = |check: &Check, matched: usize, most: usize, outcome| Report {
         matched,
         most,
         generated: check.generated,
         elapsed: started.elapsed(),
         outcome,
-        goal: None,
     };
     let initial = match initial(&mut check, machines, shape) {
         Ok(states) => states,

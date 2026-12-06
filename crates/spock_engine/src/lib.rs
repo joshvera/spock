@@ -10,7 +10,6 @@ pub mod report;
 pub mod requires;
 pub mod seen;
 pub(crate) mod store;
-pub mod values;
 pub mod word;
 pub mod writes;
 
@@ -32,7 +31,6 @@ pub(crate) mod split;
 pub(crate) mod symmetry;
 pub(crate) mod threads;
 pub mod trace;
-pub mod trace_goals;
 pub(crate) mod types;
 pub(crate) mod vm;
 pub mod walk;

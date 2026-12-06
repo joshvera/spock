@@ -1115,6 +1115,7 @@ dependencies = [
  "cranelift-native",
  "rustc-hash",
  "serde",
+ "serde_json",
  "spock_ir",
  "spock_types",
 ]

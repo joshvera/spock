@@ -29,6 +29,8 @@ corosensei = { workspace = true }
 [dev-dependencies]
 # The tests check the ports in specs/, lowered by the front end.
 spock_types = { workspace = true }
+# The multilog_stats bench prints JSON.
+serde_json = { workspace = true }
 
 # Ceilings: how fast the seen set and hand-compiled code are (RFD0004). The data is next to them.
 [[example]]
@@ -48,3 +50,8 @@ path = "bench/trace_speed.rs"
 [[example]]
 name = "session_push"
 path = "bench/session_push.rs"
+
+# How big a search of several logs is, and what a partial-order reduction could save (RFD0008).
+[[example]]
+name = "multilog_stats"
+path = "bench/multilog_stats.rs"
