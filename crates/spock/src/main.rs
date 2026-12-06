@@ -91,13 +91,13 @@ enum Command {
     /// Emit TypeScript types for the JSON trace of a model of a `.spock` file.
     Types(types_cmd::TypesArgs),
     /// Walk a model of a `.spock` file at random: from an initial state, at most `--steps`
-    /// steps, each chosen by `--seed` among the steps that change the state. Prints the walk
+    /// steps, each chosen by `--seed`: an action with a move, then one of its moves. Prints the walk
     /// as `spock check --json` prints a behavior, so its actions and arguments are a test's
     /// inputs. The same binary, spec, model and seed give the same walk.
     Walk(walk_cmd::WalkArgs),
-    /// Replay a behavior's inputs in a model of a `.spock` file, then search for a shortest
-    /// behavior to each state the replay goes through. A shrinker swaps a prefix of a long
-    /// failing input for the shortest behavior to the same state (the model jump).
+    /// Replay a behavior's inputs in a model of a `.spock` file, then search, for each place of
+    /// the replay, for a shortest behavior to a state the rest of the inputs replay from. A
+    /// shrinker swaps a prefix of a long failing input for it (the model jump).
     Reach(reach_cmd::ReachArgs),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
