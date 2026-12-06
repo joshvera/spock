@@ -72,7 +72,7 @@ fn log(program: &Program, p: usize, steps: &[(bool, Option<i64>)]) -> Log {
         let id = action(program, &name);
         events.push(Event { action: Some((id, vec![])), state: sees_x(x), line: i as u32 + 2 });
     }
-    Log { name: names[p].to_owned(), trace: Trace { events } }
+    Log { name: names[p].to_owned(), trace: Trace { events, ..Default::default() } }
 }
 
 fn edge(from: (u32, u32), to: (u32, u32)) -> Edge {
@@ -351,7 +351,10 @@ fn the_answer_is_the_brute_force_one_on_random_logs() {
                 events.push(Event { action, state: sees_x(x), line: i as u32 + 2 });
                 these.push(Ev { p, read: named.then_some(read), x });
             }
-            logs.push(Log { name: names[p].to_owned(), trace: Trace { events } });
+            logs.push(Log {
+                name: names[p].to_owned(),
+                trace: Trace { events, ..Default::default() },
+            });
             evs.push(these);
         }
         let mut edges = Vec::new();

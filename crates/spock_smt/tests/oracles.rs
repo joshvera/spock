@@ -61,7 +61,8 @@ fn replay_and_assert_violation(
             line: (i + 1) as u32,
         })
         .collect();
-    let report = engine_validate(program, &Trace { events }, &TraceOptions::default());
+    let report =
+        engine_validate(program, &Trace { events, ..Default::default() }, &TraceOptions::default());
     match report.outcome {
         TraceOutcome::InvariantViolated { at, name, .. }
         | TraceOutcome::PropertyViolated { at, name, .. } => {

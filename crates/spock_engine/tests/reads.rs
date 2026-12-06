@@ -154,6 +154,7 @@ fn a_constant_predicate_is_still_checked_on_initial_states() {
         &load(inv_source, "m"),
         &spock_ir::Trace {
             events: vec![spock_ir::Event { line: 1, action: None, state: spock_ir::Seen::Unknown }],
+            ..Default::default()
         },
         &spock_engine::trace::Options::default(),
     );
