@@ -528,7 +528,7 @@ A run has no id beyond its record's path.
   the state its prefix built. It removes exactly the conflicts the seeded bugs need, so it
   can catch only bugs where operations the model calls independent interfere in the
   implementation (a shared lock, a global counter). Whether that class is worth the
-  machinery, or walks already catch it, is F0006's staged question.
+  machinery, or walks already catch it, was F0006's staged question; it closed at stage 1.
 - **Walks without probes.** Cheaper, and they caught every state bug as well (Evidence). But
   no refusal is ever judged in a lane run, and the guard-only bug was caught in 1 of 122
   runs where it showed, against 14 of 123 with probes.
@@ -572,7 +572,7 @@ A run has no id beyond its record's path.
 
 1. **What lanes give, and where guard cases run** (was open questions 1 and 2; Josh,
    2026-12-06): random walks in lanes, probes of every input after one barrier, guard cases
-   at `k = 1` only. Cases in lanes on separate keys moves to F0006.
+   at `k = 1` only. Cases in lanes on separate keys went to F0006, closed at stage 1.
 2. **Acknowledgements:** no per-action declaration; `Took` means applied (driver contract
    v2), and a system that can't show its effect isn't driven concurrently.
 3. **Case files:** unchanged. Run records hold walks, seeds and probe verdicts.
