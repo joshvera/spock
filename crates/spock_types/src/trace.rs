@@ -49,6 +49,60 @@ pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Dia
     read_trace(program, path, text, false)
 }
 
+/// An input the system refused, as a driver's strict probe records it (`spock trace
+/// --strict`, RFD0016): a JSON line `{"refused": true, "action": .., "args": ..}`, which is no
+/// step of the run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Probe {
+    /// How many of the trace's events come before it: it is judged in the states the run
+    /// could be in after them.
+    pub after: usize,
+    /// The input, an event that names an action and its arguments and saw no state.
+    pub event: Event,
+}
+
+/// [`trace`], with the refused inputs among its lines, for `spock trace --strict`. Only a
+/// trace of JSON lines has them.
+pub fn strict_trace(
+    program: &Program,
+    path: &str,
+    text: &str,
+) -> Result<(Trace, Vec<Probe>), Vec<Diagnostic>> {
+    let reader = Reader { program, ordered: false };
+    let lines = lines(text);
+    let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
+    if !json {
+        let message = "--strict reads a trace of JSON lines, whose refused inputs say so";
+        return Err(vec![Diagnostic::new(Span::new(0, 0), message).in_file(path)]);
+    }
+    let (mut events, mut probes, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    for line in lines.iter().filter(|l| !l.ignored()) {
+        let first = events.is_empty();
+        match reader.probe_line(line, first) {
+            Ok(Some(event)) => probes.push(Probe { after: events.len(), event }),
+            Ok(None) => match reader.json_line(line, first) {
+                Ok(event) => events.push(event),
+                Err(e) => errors.push(e),
+            },
+            Err(e) => errors.push(e),
+        }
+    }
+    if events.is_empty() && errors.is_empty() {
+        errors.push(Diagnostic::new(Span::new(0, text.len()), "the trace has no states"));
+    }
+    if !errors.is_empty() {
+        return Err(errors.into_iter().map(|d| d.in_file(path)).collect());
+    }
+    let before = events.len();
+    reader.start_mapped(&mut events);
+    if events.len() > before {
+        for probe in &mut probes {
+            probe.after += 1;
+        }
+    }
+    Ok((Trace { events }, probes))
+}
+
 /// [`trace`], taking the keys a log's line may have besides its event when `ordered`.
 pub(crate) fn read_trace(
     program: &Program,
@@ -685,6 +739,35 @@ impl Reader<'_> {
         }
         self.start_mapped(&mut events);
         Ok(events)
+    }
+
+    /// The refused input on `line`, if it is one: `{"refused": true, "action": .., "args": ..}`.
+    fn probe_line(&self, line: &Line, first: bool) -> R<Option<Event>> {
+        let span = line.span();
+        let fail = |m: String| Diagnostic::new(span, m);
+        let Ok(mut object) =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line.text)
+        else {
+            return Ok(None);
+        };
+        match object.remove("refused") {
+            None => return Ok(None),
+            Some(serde_json::Value::Bool(true)) => {}
+            Some(_) => return Err(fail("`refused` is `true` on a refused input".to_owned())),
+        }
+        if first {
+            return Err(fail("a refused input comes after the initial state".to_owned()));
+        }
+        if let Some(key) = object.keys().find(|k| !["action", "args"].contains(&k.as_str())) {
+            return Err(fail(format!("a refused input has `action` and `args`, not `{key}`")));
+        }
+        if !object.contains_key("action") {
+            return Err(fail("a refused input names its `action`".to_owned()));
+        }
+        let text = serde_json::Value::Object(object).to_string();
+        let rest = Line { text: &text, at: line.at, number: line.number };
+        let event = self.json_line(&rest, false).map_err(|d| Diagnostic::new(span, d.message))?;
+        Ok(Some(event))
     }
 
     fn json_line(&self, line: &Line, first: bool) -> R<Event> {

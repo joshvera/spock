@@ -8,8 +8,8 @@ impl State {
     action init() -> State { State { x: 0, y: 0 } }
 
     action incr(self) -> State { require self.x < 4; Self { ..self, x: self.x + 1 } }
-    action jump(self) -> State { require self.y < 4; Self { ..self, y: self.y + 2 } }
-    action drift(self) -> State { require self.y == 1; Self { ..self, y: 0 } }
+    action jump(self) -> State { require self.y < 4 && self.y != 1; Self { ..self, y: self.y + 2 } }
+    action drift(self) -> State { require self.y == 2; Self { ..self, y: 1 } }
 
     action next(self) -> State { any { self.incr(), self.jump(), self.drift() } }
 

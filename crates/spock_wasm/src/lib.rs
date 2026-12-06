@@ -284,6 +284,7 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         location,
         coverage.as_ref(),
         &[],
+        None,
     );
     with_text(json, options.text.then(|| spock_report::trace(&sources, &file, &report)))
 }

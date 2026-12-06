@@ -4,7 +4,10 @@
 use std::{io::Read as _, process::ExitCode};
 
 use spock_engine::trace::{Kind, Options, Outcome};
-use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
+use spock_report::{
+    Sources, TraceFile, json,
+    json::{ProbeJudged, Strict, TraceCoverage},
+};
 
 use crate::{SPEC_ERROR, in_color, load, location};
 
@@ -25,7 +28,9 @@ pub(crate) enum Exit {
     /// The model's log action maps a line only to states `next` doesn't reach (RFD0008
     /// slice 2): the mapper or the log is wrong, not the run.
     MappingError = 17,
-    // 18 (inconclusive) is reserved for `--strict`.
+    /// `--strict`: more refusals than `--max-inconclusive` are enabled in some but not all of
+    /// the states the run could be in.
+    Inconclusive = 18,
     /// The spec, the trace or a flag has an error, or the check stopped.
     Error = 150,
 }
@@ -64,11 +69,25 @@ pub struct TraceArgs {
     /// keeps each log's and what their `clock`s and `sends`/`receives` ids say is searched.
     #[arg(long, value_name = "NAME=PATH")]
     log: Vec<String>,
+    /// The run delivers at least once: a log may send an id again (a retry), and each
+    /// receive follows its first send. Without it, an id sent twice is an error.
+    #[arg(long, conflicts_with = "trace")]
+    at_least_once: bool,
     /// Search depth first, keeping every (state, position) seen: finds a matching behavior
     /// quickly when lines say little and the model checks no invariant or step property;
     /// otherwise it visits every state, as breadth first does, for the same verdict.
     #[arg(long)]
     depth_first: bool,
+    /// Also judge the inputs the system refused, the trace's `{"refused": true, "action": ..,
+    /// "args": ..}` lines (RFD0016): in F, the states the run could be in after the lines
+    /// before it closed under hidden steps, a refusal fails if the input is enabled in all of
+    /// F (exit 14), passes if in none, and is inconclusive if in some (exit 18 past
+    /// --max-inconclusive).
+    #[arg(long)]
+    strict: bool,
+    /// With --strict, how many refusals may be inconclusive before the check fails.
+    #[arg(long, value_name = "N", default_value_t = 0, requires = "strict")]
+    max_inconclusive: usize,
     /// The model to check the trace against, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
@@ -144,8 +163,13 @@ pub fn run(args: TraceArgs) -> ExitCode {
             Err(err) => return cannot(&err.to_string(), None, &format!("{path}: {err}\n")),
         }
     };
-    let trace = match spock_types::trace(&program, path, &text) {
-        Ok(trace) => trace,
+    let read = if args.strict {
+        spock_types::strict_trace(&program, path, &text)
+    } else {
+        spock_types::trace(&program, path, &text).map(|trace| (trace, Vec::new()))
+    };
+    let (trace, probes) = match read {
+        Ok(read) => read,
         Err(diagnostics) => {
             let out =
                 spock_report::diagnostics(&diagnostics, path, &text, in_color(&std::io::stderr()));
@@ -156,7 +180,12 @@ pub fn run(args: TraceArgs) -> ExitCode {
     let defaults = Options::default();
     let options =
         Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
-    let report = spock_engine::validate(&program, &trace, &options);
+    let (report, strict) = if args.strict {
+        let (report, strict) = strict_check(&program, &trace, &probes, &options);
+        (report, Some(Strict { max_inconclusive: args.max_inconclusive, ..strict }))
+    } else {
+        (spock_engine::validate(&program, &trace, &options), None)
+    };
     let coverage = match &report.outcome {
         Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
         _ => None,
@@ -189,10 +218,22 @@ pub fn run(args: TraceArgs) -> ExitCode {
                 location,
                 coverage.as_ref(),
                 &coverage_errors,
+                strict.as_ref(),
             )
         );
     } else {
-        print!("{}", spock_report::trace(&sources, &file, &report));
+        let refused = strict.as_ref().and_then(|st| st.failed.map(|i| &st.probes[i]));
+        match (refused, &report.outcome) {
+            // The lines match, but a refusal doesn't: no "ok" for that.
+            (Some(probe), Outcome::Matches { .. }) => println!(
+                "{}: no behavior of the model refuses the input the system refused at line {}",
+                program.model.name, probe.line
+            ),
+            _ => print!("{}", spock_report::trace(&sources, &file, &report)),
+        }
+        if let Some(strict) = &strict {
+            print!("{}", strict_text(strict));
+        }
         if !coverage_errors.is_empty() {
             println!("error: trace coverage failed:");
             for err in &coverage_errors {
@@ -200,7 +241,114 @@ pub fn run(args: TraceArgs) -> ExitCode {
             }
         }
     }
-    Exit::of(&report.outcome, !coverage_errors.is_empty()).into()
+    let exit = match (&report.outcome, &strict) {
+        (Outcome::Matches { .. }, Some(st)) if st.failed.is_some() => Exit::Diverges,
+        (Outcome::Matches { .. }, Some(st)) if st.inconclusive() > st.max_inconclusive => {
+            Exit::Inconclusive
+        }
+        (outcome, _) => Exit::of(outcome, !coverage_errors.is_empty()),
+    };
+    exit.into()
+}
+
+/// `--strict`: the trace pushed to a session event by event, each refused input judged in the
+/// states the run could be in where it comes, closed under hidden steps. The first refusal
+/// that fails stops the check there, as a line no behavior matches does; a line that fails
+/// first stops it before any refusal after it. The report is then the session's verdict at
+/// that point (`Session::finish`).
+fn strict_check(
+    program: &spock_ir::Program,
+    trace: &spock_ir::Trace,
+    probes: &[spock_types::Probe],
+    options: &Options,
+) -> (spock_engine::trace::Report, Strict) {
+    use spock_engine::trace::{Holds, Report, Session};
+    let mut strict = Strict { probes: Vec::new(), failed: None, max_inconclusive: 0 };
+    let failure = |outcome| Report {
+        matched: 0,
+        most: 0,
+        generated: 0,
+        elapsed: std::time::Duration::ZERO,
+        outcome,
+    };
+    let mut session = match Session::open(program, options) {
+        Ok(session) => session,
+        Err(outcome) => return (failure(outcome), strict),
+    };
+    let mut next = 0;
+    for i in 0..=trace.events.len() {
+        while let Some(probe) = probes.get(next).filter(|p| p.after == i) {
+            next += 1;
+            let enabled = match session.enabled(&probe.event) {
+                Ok(enabled) => enabled,
+                Err(outcome) => {
+                    let mut report = session.finish();
+                    if matches!(report.outcome, Outcome::Matches { .. }) {
+                        report.outcome = outcome;
+                    }
+                    return (report, strict);
+                }
+            };
+            let (name, args) = match &probe.event.action {
+                Some((id, args)) => (program.actions[id.index()].name.clone(), args),
+                None => unreachable!("a probe names an action"),
+            };
+            let args = args.iter().map(|seen| json::seen_json(program, seen)).collect();
+            let verdict = match enabled.holds {
+                Holds::All => "failed",
+                Holds::None => "passed",
+                Holds::Some => "inconclusive",
+            };
+            strict.probes.push(ProbeJudged {
+                line: probe.event.line,
+                action: name,
+                args,
+                enabled: enabled.enabled,
+                candidates: enabled.candidates,
+                verdict,
+            });
+            if enabled.holds == Holds::All {
+                strict.failed = Some(strict.probes.len() - 1);
+                return (session.finish(), strict);
+            }
+        }
+        let Some(event) = trace.events.get(i) else { break };
+        if let Err(report) = session.push(event) {
+            return (report, strict);
+        }
+    }
+    (session.finish(), strict)
+}
+
+/// `--strict`, for people: each refusal that didn't pass, and the count.
+fn strict_text(strict: &Strict) -> String {
+    let mut out = String::new();
+    for probe in strict.probes.iter().filter(|p| p.verdict != "passed") {
+        let args: Vec<String> = probe.args.iter().map(|a| a.to_string()).collect();
+        let n = probe.candidates;
+        let states = if n == 1 { "state" } else { "states" };
+        let what = match probe.verdict {
+            "failed" => "no behavior refuses it",
+            _ => "inconclusive: observe more, or stop hiding actions",
+        };
+        out += &format!(
+            "strict: line {} refuses {}({}), enabled in {} of {n} {states} the run could be \
+             in: {what}\n",
+            probe.line,
+            probe.action,
+            args.join(", "),
+            probe.enabled
+        );
+    }
+    let count = |v: &str| strict.probes.iter().filter(|p| p.verdict == v).count();
+    out += &format!(
+        "strict: {} refused inputs: {} passed, {} inconclusive, {} failed\n",
+        strict.probes.len(),
+        count("passed"),
+        count("inconclusive"),
+        count("failed")
+    );
+    out
 }
 
 fn field_is_observed(cov: &TraceCoverage, wanted: &str) -> bool {
@@ -286,6 +434,7 @@ fn gates(args: &TraceArgs) -> Vec<&'static str> {
         (args.require_all_fields, "--require-all-fields"),
         (!args.require_fields.is_empty(), "--require-fields"),
         (args.max_stutters.is_some(), "--max-stutters"),
+        (args.strict, "--strict"),
     ]
     .into_iter()
     .filter_map(|(set, flag)| set.then_some(flag))
@@ -352,10 +501,13 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
         }
         out
     };
-    let (logs, warnings) = match spock_types::logs(&program, &files) {
+    let sends =
+        if args.at_least_once { spock_types::Sends::AtLeastOnce } else { spock_types::Sends::Once };
+    let (logs, unmatched) = match spock_types::logs(&program, &files, sends) {
         Ok(read) => read,
         Err(diagnostics) => return cannot(&diagnostics[0].message, &render(&diagnostics)),
     };
+    let warnings: Vec<_> = unmatched.iter().map(|u| u.diagnostic.clone()).collect();
     eprint!("{}", render(&warnings));
     let defaults = Options::default();
     let options =
@@ -390,6 +542,14 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
         );
         let named: Vec<(&str, &str)> =
             named.iter().map(|(n, p)| (n.as_str(), p.as_str())).collect();
+        let unmatched: Vec<json::UnmatchedReceive> = unmatched
+            .iter()
+            .map(|u| json::UnmatchedReceive {
+                log: named[u.log as usize].0,
+                line: u.line,
+                id: &u.id,
+            })
+            .collect();
         let checked = match &args.trace {
             Some(path) => json::Checked::Trace { path },
             None => json::Checked::Logs {
@@ -397,6 +557,11 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
                 of: &of,
                 edges: &edges,
                 frontier: &report.frontier,
+                sends: match sends {
+                    spock_types::Sends::Once => "once",
+                    spock_types::Sends::AtLeastOnce => "at_least_once",
+                },
+                unmatched: &unmatched,
             },
         };
         let mapped = logs.logs.iter().find_map(|l| spock_report::mapped_by(&program, &l.trace));
@@ -411,6 +576,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
             None,
             None,
             &[],
+            None,
         );
         println!("{text}");
     } else {

@@ -924,6 +924,26 @@ pub fn trace_json(program: &Program, trace: &[State]) -> serde_json::Value {
 }
 
 /// `value` as trace JSON: the encoding `spock check --json` writes and `spock trace` reads.
+/// What a line saw of a value, as JSON: the value when it saw it whole, null where it saw
+/// nothing, and the parts it saw of a struct, a tuple, a map or a sequence.
+pub fn seen_json(program: &Program, seen: &Seen) -> serde_json::Value {
+    match seen {
+        Seen::Is(value) => value_json(program, value),
+        Seen::Unknown => serde_json::Value::Null,
+        Seen::Fields(parts) => {
+            serde_json::Value::Array(parts.iter().map(|p| seen_json(program, p)).collect())
+        }
+        Seen::Items(items) => serde_json::Value::Array(
+            items.iter().map(|(i, v)| serde_json::json!([i, seen_json(program, v)])).collect(),
+        ),
+        Seen::Keys(keys) => serde_json::Value::Array(
+            keys.iter()
+                .map(|(k, v)| serde_json::json!([value_json(program, k), seen_json(program, v)]))
+                .collect(),
+        ),
+    }
+}
+
 pub fn value_json(program: &Program, value: &Value) -> serde_json::Value {
     serde_json::to_value(JsonValue { program, value }).expect("a value is JSON")
 }
@@ -1021,6 +1041,12 @@ struct TraceJson<'a> {
     /// The edges between the logs' lines, in `logs` mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     edges: Option<&'a serde_json::Value>,
+    /// In `logs` mode: `once` or `at_least_once`, how often the run may send one id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sends: Option<&'static str>,
+    /// In `logs` mode: the receives of ids that no log sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmatched_receives: Option<&'a [UnmatchedReceive<'a>]>,
     /// The log action the trace's lines go through, when they are written in the system's
     /// own terms: the match is of what it makes of them (RFD0008 slice 2, #53).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1041,6 +1067,9 @@ struct TraceJson<'a> {
     /// In `logs` mode, when no order matches: the furthest cuts, each log's position there.
     #[serde(skip_serializing_if = "Option::is_none")]
     frontier: Option<Vec<CutJson<'a>>>,
+    /// With `--strict`: the refused inputs, judged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<StrictJson<'a>>,
 }
 
 #[derive(Serialize)]
@@ -1097,6 +1126,20 @@ enum TraceKind<'a> {
         at: At<'a>,
         misses: Vec<MissJson<'a>>,
     },
+    /// `--strict`: the system refused the input at `line`, but it is enabled in every state
+    /// the run could be in there, so no behavior of the model refuses it.
+    #[serde(rename = "diverges")]
+    RefusalDiverges {
+        line: u32,
+        refused: &'a ProbeJudged,
+        misses: [(); 0],
+    },
+    /// `--strict`: more refused inputs than `--max-inconclusive` are enabled in some but not
+    /// all of the states the run could be in.
+    Inconclusive {
+        count: usize,
+        max: usize,
+    },
     /// The model's log action maps the line at `line` only to states `next` doesn't reach.
     MappingError {
         #[serde(flatten)]
@@ -1113,6 +1156,47 @@ enum TraceKind<'a> {
     },
 }
 
+/// `spock trace --strict`: each refused input and how it was judged, and which, if any, failed.
+pub struct Strict {
+    pub probes: Vec<ProbeJudged>,
+    /// The probe that failed, an index into `probes`: the trace's outcome is then that the
+    /// refusal diverges.
+    pub failed: Option<usize>,
+    /// The inconclusive probes allowed (`--max-inconclusive`); past it the outcome is
+    /// `inconclusive`.
+    pub max_inconclusive: usize,
+}
+
+/// A refused input, judged in F, the states the run could be in after the events before it
+/// closed under hidden steps.
+#[derive(Serialize)]
+pub struct ProbeJudged {
+    pub line: u32,
+    pub action: String,
+    pub args: Vec<serde_json::Value>,
+    /// The states of F from which the input is enabled.
+    pub enabled: usize,
+    /// The states of F.
+    pub candidates: usize,
+    /// `passed` (enabled in none), `failed` (in all), or `inconclusive` (in some).
+    pub verdict: &'static str,
+}
+
+impl Strict {
+    pub fn inconclusive(&self) -> usize {
+        self.probes.iter().filter(|p| p.verdict == "inconclusive").count()
+    }
+}
+
+#[derive(Serialize)]
+struct StrictJson<'a> {
+    probes: &'a [ProbeJudged],
+    passed: usize,
+    failed: usize,
+    inconclusive: usize,
+    max_inconclusive: usize,
+}
+
 /// What was checked: one trace, or several logs.
 pub enum Checked<'a> {
     Trace {
@@ -1125,7 +1209,19 @@ pub enum Checked<'a> {
         of: &'a [u32],
         edges: &'a serde_json::Value,
         frontier: &'a [spock_engine::trace::Cut],
+        /// `once` or `at_least_once`: how often the run may send one id.
+        sends: &'static str,
+        /// The receives of ids that no log sends.
+        unmatched: &'a [UnmatchedReceive<'a>],
     },
+}
+
+/// A receive of an id that no log sends: nothing orders it but its own log.
+#[derive(Serialize)]
+pub struct UnmatchedReceive<'a> {
+    pub log: &'a str,
+    pub line: u32,
+    pub id: &'a str,
 }
 
 /// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's
@@ -1143,13 +1239,25 @@ pub fn trace_report(
     location: Option<Location>,
     coverage: Option<&TraceCoverage>,
     coverage_errors: &[String],
+    strict: Option<&Strict>,
 ) -> String {
     let name_of = |event: usize| match checked {
         Checked::Trace { .. } => None,
         Checked::Logs { logs, of, .. } => Some(logs[of[event] as usize].0),
     };
     let at = |event: usize| At { line: lines[event], log: name_of(event) };
+    let failed = strict.and_then(|st| st.failed.map(|i| &st.probes[i]));
+    let inconclusive = strict.filter(|st| st.inconclusive() > st.max_inconclusive);
     let (outcome, behavior) = match &report.outcome {
+        trace::Outcome::Matches { behavior } if failed.is_some() => {
+            let refused = failed.expect("a failed probe");
+            (TraceKind::RefusalDiverges { line: refused.line, refused, misses: [] }, behavior)
+        }
+        trace::Outcome::Matches { behavior } if inconclusive.is_some() => {
+            let st = inconclusive.expect("too many inconclusive");
+            let (count, max) = (st.inconclusive(), st.max_inconclusive);
+            (TraceKind::Inconclusive { count, max }, behavior)
+        }
         trace::Outcome::Matches { behavior } if !coverage_errors.is_empty() => {
             (TraceKind::GateFailed { errors: coverage_errors }, behavior)
         }
@@ -1172,6 +1280,10 @@ pub fn trace_report(
             let (line, log) = (i.map(|i| lines[i]), i.and_then(name_of));
             (TraceKind::Error { message, location, line, log }, behavior)
         }
+    };
+    let (sends, unmatched_receives) = match checked {
+        Checked::Trace { .. } => (None, None),
+        Checked::Logs { sends, unmatched, .. } => (Some(*sends), Some(*unmatched)),
     };
     let (trace, logs, edges, frontier) = match checked {
         Checked::Trace { path } => (Some(*path), None, None, None),
@@ -1205,6 +1317,8 @@ pub fn trace_report(
         trace,
         logs,
         edges,
+        sends,
+        unmatched_receives,
         log: log.map(|id| program.actions[id.index()].name.as_str()),
         outcome,
         states: lines.len(),
@@ -1226,6 +1340,16 @@ pub fn trace_report(
             .collect(),
         coverage,
         frontier,
+        strict: strict.map(|st| {
+            let count = |v: &str| st.probes.iter().filter(|p| p.verdict == v).count();
+            StrictJson {
+                probes: &st.probes,
+                passed: count("passed"),
+                failed: count("failed"),
+                inconclusive: count("inconclusive"),
+                max_inconclusive: st.max_inconclusive,
+            }
+        }),
     };
     to_string(&json)
 }
@@ -1249,6 +1373,8 @@ pub fn trace_error(
         trace,
         logs: None,
         edges: None,
+        sends: None,
+        unmatched_receives: None,
         log: None,
         outcome: TraceKind::Error { message, location, line: None, log: None },
         states: 0,
@@ -1259,6 +1385,7 @@ pub fn trace_error(
         behavior: Vec::new(),
         coverage: None,
         frontier: None,
+        strict: None,
     };
     to_string(&json)
 }
