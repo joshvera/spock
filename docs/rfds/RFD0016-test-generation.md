@@ -387,7 +387,34 @@ argument to the model breaks the test's build until the driver handles it.
 
 `spock types --lang rust` (built in 97a8cdc) emits `State`, an `Observation` with every
 field optional, the model's types, `enum Action` with `name`, `args` and `from_step`, a
-`Driver` trait with `init`, a method per step action and `observe`, and `dispatch`.
+`Driver` trait with `init`, a method per step action, `observe` and `close`, and `dispatch`.
+
+A step method says what happened to the step, and only a failure of the driver itself is
+an error:
+
+```rust
+pub enum Applied { Took, Refused(String), Unsupported(String) }
+pub struct DriverError(pub String);
+
+pub trait Driver: Sized {
+    fn init(state: &State) -> Result<Self, DriverError>;
+    fn phase2b(&mut self, a: Acceptor, m: Phase2a) -> Result<Applied, DriverError>;
+    ...
+    fn observe(&self) -> Result<Observation, DriverError>;
+    fn close(self) -> Result<(), DriverError> { Ok(()) }
+}
+```
+
+- `Took`: the system took the step, and its effects show in `observe` when the method
+  returns. A driver for an asynchronous system waits inside the method.
+- `Refused(reason)`: the system refused the step and changed nothing. The reason is text for
+  people; no verdict reads it. A refusal is a verdict on the system: a refused witness step
+  fails, and a refused probe must change nothing (and, in strict mode, be one the model
+  refuses).
+- `Unsupported(reason)`: the driver can't give this step to the system. The harness skips the
+  witness (or the probe) and counts it; nothing is judged.
+- `Err(DriverError)`: the driver failed (a server down, an id the model names that the
+  driver doesn't know). It aborts the run; it is never read as a refusal.
 
 `spock types --driver` (TypeScript, the default language) adds the same to the trace
 declarations, as a module beside `vitest-spock`:
@@ -398,30 +425,46 @@ export type Action =
   | { readonly action: "State::phase2b"; readonly args: readonly [Spock_Acceptor, Spock_Phase2a] }
   | ...;
 
+export type Applied =
+  | { readonly kind: "took" }
+  | { readonly kind: "refused"; readonly reason: string }
+  | { readonly kind: "unsupported"; readonly reason: string };
+export class DriverError extends Error {}
+
 export interface Driver {
   init(state: State): Promise<void>;
-  phase1a(b: number): Promise<void>;
-  phase2b(a: Spock_Acceptor, m: Spock_Phase2a): Promise<void>;
+  phase1a(b: number): Promise<Applied>;
+  phase2b(a: Spock_Acceptor, m: Spock_Phase2a): Promise<Applied>;
   ...
   observe(): Promise<StateObservation>;
+  close?(): Promise<void>;
 }
 
-export function dispatch(driver: Driver, step: Action): Promise<void>;
+export function dispatch(driver: Driver, step: Action): Promise<Applied>;
 export const Action: { all(): Action[]; fromStep(action, args): Action; omitted: ... };
 ```
 
 An `Action` is a trace line's `action` and `args`, so a test records a step with
 `trace.step(step.action, step.args, await driver.observe())` and checks it with
 `toConformTo` or `checkTrace`. Methods are async, since a system under test in TypeScript
-usually is (a Durable Object, a queue, a database); a step that rejects is one the system
-refused, as an `Err` is in Rust. `init` resets the driver rather than constructing one, as
+usually is (a Durable Object, a queue, a database). The contract is Rust's: a step resolves
+`Applied.took` once its effects show in `observe()`, a refusal resolves
+`Applied.refused(reason)`, and a rejection (a `DriverError` or any other) is the driver's
+failure and aborts the run. `init` resets the driver rather than constructing one, as
 an interface can't require a constructor; a system with one fixed initial state (a
 Temporal dev server, an empty inbox) implements `init()` and ignores the model's state,
 which TypeScript allows. `observe` may leave fields out, and say one key of a map field at a time
-with the trace reader's path keys (`"runs[t1]"`, typed for atom and integer keys); for a
-system that applies steps asynchronously it is where the driver waits for the last step to
-show. An optional `close()` tears the system down after a run. Without `--driver` the output stays declarations
-only, as before.
+with the trace reader's path keys (`"runs[t1]"`, typed for atom and integer keys). An
+optional `close()` tears the system down after a run, as Rust's `close` does. Without
+`--driver` the output stays declarations only, as before.
+
+Both languages refuse a model `spock trace` can't check (no `init` and `next`, a random
+model, a branching or past property), and refuse two model names that become one name in
+the generated code (`foo_bar` and `fooBar` in Rust) instead of emitting code that doesn't
+compile. Names the generated code uses itself are avoided: a parameter named `driver`, an
+action named `close`, a type named `Result`, a field named `crate`.
+`redteam/codegen/compile_corpus.py` compiles the Rust and TypeScript for every model in
+`specs/` and `examples/`, and CI runs it.
 
 `Action::all()` and `Action.all()` (built) list every input over the arguments' finite
 domains: booleans, ranges (with bounds the engine evaluates, as `spock check` does), atoms, and structs,
