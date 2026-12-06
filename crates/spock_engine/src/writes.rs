@@ -121,7 +121,9 @@ pub(crate) fn finish(
         .into_iter()
         .map(|goal| {
             let witness = reached.remove(&goal.goal).map(|mut trace| {
-                let last = trace.pop().expect("a witness has its step");
+                let mut last = trace.pop().expect("a witness has its step");
+                // A shared entry's goal also takes the yielded state and the `let`s.
+                last.args.truncate(goal.arity);
                 let input =
                     State { action: Some(goal.action), args: last.args, fields: last.fields };
                 (trace, input)
@@ -149,6 +151,10 @@ pub(crate) struct Goal {
     span: Span,
     with: String,
     goal: ActionId,
+    /// What `next` binds to reach the goal: the goal, or its action's shared entry.
+    entry: ActionId,
+    /// The arguments the action takes after `self`: the goal's first ones.
+    arity: usize,
     state_ty: spock_ir::Ty,
 }
 
@@ -273,7 +279,12 @@ fn inline(e: &Expr, env: &HashMap<LocalId, Expr>) -> Expr {
 
 /// `e` with every local, bound or read, moved up by `offset`.
 fn renumber(e: &mut Expr, offset: u32) {
-    let bump = |l: &mut LocalId| l.0 += offset;
+    relabel(e, &|l| LocalId(l.0 + offset));
+}
+
+/// `e` with every local, bound or read, `l` as `to(l)`.
+fn relabel(e: &mut Expr, to: &impl Fn(LocalId) -> LocalId) {
+    let bump = |l: &mut LocalId| *l = to(*l);
     match &mut e.kind {
         ExprKind::Local(l) => bump(l),
         ExprKind::Let { local, .. }
@@ -283,21 +294,21 @@ fn renumber(e: &mut Expr, offset: u32) {
             binders.iter_mut().for_each(|(l, _)| bump(l))
         }
         ExprKind::Match { arms, .. } => {
-            arms.iter_mut().for_each(|(p, _)| renumber_pattern(p, offset))
+            arms.iter_mut().for_each(|(p, _)| relabel_pattern(p, to))
         }
         _ => {}
     }
     for c in children_mut(e) {
-        renumber(c, offset);
+        relabel(c, to);
     }
 }
 
-fn renumber_pattern(p: &mut spock_ir::Pattern, offset: u32) {
+fn relabel_pattern(p: &mut spock_ir::Pattern, to: &impl Fn(LocalId) -> LocalId) {
     use spock_ir::Pattern;
     match p {
-        Pattern::Bind(l) => l.0 += offset,
+        Pattern::Bind(l) => *l = to(*l),
         Pattern::Ctor(_, _, ps) | Pattern::Tuple(ps) | Pattern::Or(ps) => {
-            ps.iter_mut().for_each(|p| renumber_pattern(p, offset))
+            ps.iter_mut().for_each(|p| relabel_pattern(p, to))
         }
         _ => {}
     }
@@ -307,6 +318,12 @@ fn renumber_pattern(p: &mut spock_ir::Pattern, offset: u32) {
 /// of them yet: [`bind_goals`] does, for the goals left in.
 /// Also returns, for each action with more than [`MAX_PER_ACTION`] wrong versions, how many it
 /// left out.
+///
+/// Where an action yields in one place, reached through `let`s and `require`s only, its goals
+/// share one entry action `a!?`: it runs `a`'s body once, and where `a` yields `s` it calls
+/// each goal `a!k?` with `s` and `a`'s `let`s, which computes only what its mutant changes,
+/// and stutters if that differs from `s` ([`Shared`]). Any other action's goal runs its
+/// mutant `a!k`, a copy of `a`'s body, on its own.
 pub(crate) fn augment(
     program: &Program,
     base: usize,
@@ -330,10 +347,12 @@ pub(crate) fn augment(
         if let Some((_, init_locals)) = &init {
             original.locals.extend(init_locals.iter().cloned());
         }
+        let shared = Shared::of(&original);
         let mut sites = Vec::new();
         collect_sites(&original.body, &mut HashMap::new(), &mut sites);
         let mut index = 0u32;
         let mut left_out = 0usize;
+        let first = goals.len();
         for (site, (expr, env)) in sites.iter().enumerate() {
             let mut seen: HashSet<String> = HashSet::new();
             let ctx = init.as_ref().map(|(fields, _)| Ctx {
@@ -367,49 +386,54 @@ pub(crate) fn augment(
                     continue;
                 }
                 index += 1;
-                let mutant = ActionId(out.actions.len() as u32);
-                out.actions.push(Action {
-                    name: format!("{}!{}", original.name, index),
-                    params: original.params,
-                    locals,
-                    body,
-                    span: original.span,
-                });
-                // The goal: the mutant writes something else, where it is defined. In
-                // `Builtin::Defined`, a mutant undefined in a state (a `choose` with no
-                // element once a conjunct is dropped) only doesn't tell the states apart
-                // there; each branch of the action is tried on its own.
-                let goal = ActionId(out.actions.len() as u32);
-                let params = &original.locals[..original.params as usize];
-                let args: Vec<Expr> = params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| Expr {
-                        kind: ExprKind::Local(LocalId(i as u32)),
-                        ty: l.ty,
-                        span: l.span,
-                    })
-                    .collect();
                 let bool_ty = out.intern(spock_ir::Type::Bool);
                 let span = variant.span;
-                let enabled =
-                    Expr { kind: ExprKind::Enabled(mutant, args.clone()), ty: bool_ty, span };
-                let cond = Expr {
-                    kind: ExprKind::Builtin(Builtin::Defined, vec![enabled]),
-                    ty: bool_ty,
-                    span,
+                let goal = if let Some(shared) = &shared {
+                    out.actions.push(shared.goal(
+                        &original,
+                        site,
+                        &variant.expr,
+                        format!("{}!{}?", original.name, index),
+                        bool_ty,
+                        span,
+                    ));
+                    ActionId(out.actions.len() as u32 - 1)
+                } else {
+                    let mutant = ActionId(out.actions.len() as u32);
+                    out.actions.push(Action {
+                        name: format!("{}!{}", original.name, index),
+                        params: original.params,
+                        locals,
+                        body,
+                        span: original.span,
+                    });
+                    // The goal: the mutant writes something else, where it is defined. In
+                    // `Builtin::Defined`, a mutant undefined in a state (a `choose` with no
+                    // element once a conjunct is dropped) only doesn't tell the states apart
+                    // there; each branch of the action is tried on its own.
+                    let goal = ActionId(out.actions.len() as u32);
+                    let params = &original.locals[..original.params as usize];
+                    let args = params_as_args(params);
+                    let enabled =
+                        Expr { kind: ExprKind::Enabled(mutant, args.clone()), ty: bool_ty, span };
+                    let cond = Expr {
+                        kind: ExprKind::Builtin(Builtin::Defined, vec![enabled]),
+                        ty: bool_ty,
+                        span,
+                    };
+                    out.actions.push(Action {
+                        name: format!("{}!{}?", original.name, index),
+                        params: original.params,
+                        locals: params.to_vec(),
+                        body: Step::If {
+                            cond,
+                            then: Box::new(Step::Yield(args[0].clone())),
+                            otherwise: Box::new(Step::Stop),
+                        },
+                        span: original.span,
+                    });
+                    goal
                 };
-                out.actions.push(Action {
-                    name: format!("{}!{}?", original.name, index),
-                    params: original.params,
-                    locals: params.to_vec(),
-                    body: Step::If {
-                        cond,
-                        then: Box::new(Step::Yield(args[0].clone())),
-                        otherwise: Box::new(Step::Stop),
-                    },
-                    span: original.span,
-                });
                 goals.push(Goal {
                     action,
                     index,
@@ -417,15 +441,229 @@ pub(crate) fn augment(
                     span: variant.span,
                     with: variant.with,
                     goal,
+                    entry: goal,
+                    arity: arity(&original),
                     state_ty: original.locals[0].ty,
                 });
             }
+        }
+        if let Some(shared) = shared
+            && goals.len() > first
+        {
+            let entry = ActionId(out.actions.len() as u32);
+            let mine: Vec<ActionId> = goals[first..].iter().map(|g| g.goal).collect();
+            out.actions.push(shared.entry(&original, &mine));
+            goals[first..].iter_mut().for_each(|g| g.entry = entry);
         }
         if left_out > 0 {
             truncated.push((action, left_out));
         }
     }
     (out, goals, truncated)
+}
+
+/// The arguments an action takes after `self`.
+fn arity(action: &Action) -> usize {
+    let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
+    action.params as usize - skip
+}
+
+/// Each of `params` read, as the arguments of a call.
+fn params_as_args(params: &[Local]) -> Vec<Expr> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, l)| Expr { kind: ExprKind::Local(LocalId(i as u32)), ty: l.ty, span: l.span })
+        .collect()
+}
+
+/// An action whose goals share one entry: its single yield, the `let`s on the way to it, and
+/// each one's site number (as [`collect_sites`] numbers them).
+struct Shared {
+    lets: Vec<(LocalId, Expr, usize)>,
+    yielded: Expr,
+    at: usize,
+}
+
+impl Shared {
+    /// `action`'s single yield and the `let`s on the way, if its body is only `let`s,
+    /// `if`s (`require`s) and one yield.
+    fn of(action: &Action) -> Option<Shared> {
+        fn walk(
+            step: &Step,
+            n: &mut usize,
+            lets: &mut Vec<(LocalId, Expr, usize)>,
+        ) -> Result<Option<(Expr, usize)>, ()> {
+            match step {
+                Step::Let { local, value, then } => {
+                    lets.push((*local, value.clone(), *n));
+                    *n += 1;
+                    let found = walk(then, n, lets)?;
+                    if found.is_none() {
+                        lets.pop();
+                    }
+                    Ok(found)
+                }
+                Step::Yield(e) => {
+                    *n += 1;
+                    Ok(Some((e.clone(), *n - 1)))
+                }
+                Step::Stop => Ok(None),
+                Step::If { then, otherwise, .. } => {
+                    let a = walk(then, n, lets)?;
+                    // The yield's `let`s are in `lets` while `otherwise` is walked; its own
+                    // come off again.
+                    let b = walk(otherwise, n, lets)?;
+                    match (a, b) {
+                        (Some(_), Some(_)) => Err(()),
+                        (a, b) => Ok(a.or(b)),
+                    }
+                }
+                _ => Err(()),
+            }
+        }
+        let mut lets = Vec::new();
+        let (yielded, at) = walk(&action.body, &mut 0, &mut lets).ok()??;
+        Some(Shared { lets, yielded, at })
+    }
+
+    /// The goal for the mutant `variant` of site `site`: an action taking `action`'s
+    /// parameters, the state `action` yields, and its `let`s on the way, which stutters
+    /// where the mutant is defined and yields another state. It computes the mutated site
+    /// and each later `let` that reads what it changes, from the values it's given.
+    fn goal(
+        &self,
+        action: &Action,
+        site: usize,
+        variant: &Expr,
+        name: String,
+        bool_ty: spock_ir::Ty,
+        span: Span,
+    ) -> Action {
+        // Locals as `action` numbers them, then the state it yields, then the shadows.
+        let mut locals = action.locals.clone();
+        let yielded = LocalId(locals.len() as u32);
+        locals.push(Local { name: "yielded".into(), ty: self.yielded.ty, span });
+        let mut shadow: HashMap<LocalId, LocalId> = HashMap::new();
+        let mut chain = Vec::new();
+        for (local, value, at) in &self.lets {
+            let other = if *at == site {
+                variant.clone()
+            } else if reads(value, &shadow) {
+                substitute(value, &shadow)
+            } else {
+                continue;
+            };
+            let id = LocalId(locals.len() as u32);
+            let mut l = locals[local.index()].clone();
+            l.name = format!("{}'", l.name);
+            locals.push(l);
+            shadow.insert(*local, id);
+            chain.push((id, other));
+        }
+        let other =
+            if self.at == site { variant.clone() } else { substitute(&self.yielded, &shadow) };
+        let read = |l: LocalId, ty| Expr { kind: ExprKind::Local(l), ty, span };
+        let mut cond = Expr {
+            kind: ExprKind::Binary(
+                BinOp::Ne,
+                Box::new(read(yielded, self.yielded.ty)),
+                Box::new(other),
+            ),
+            ty: bool_ty,
+            span,
+        };
+        for (id, value) in chain.into_iter().rev() {
+            cond = Expr {
+                kind: ExprKind::Let { local: id, value: Box::new(value), body: Box::new(cond) },
+                ty: bool_ty,
+                span,
+            };
+        }
+        // Renumbered so the parameters come first: `action`'s, the yielded state, the `let`s.
+        let params = action.params as usize;
+        let mut order: Vec<LocalId> = (0..params as u32).map(LocalId).collect();
+        order.push(yielded);
+        order.extend(self.lets.iter().map(|(l, ..)| *l));
+        let taken: HashSet<LocalId> = order.iter().copied().collect();
+        order.extend((0..locals.len() as u32).map(LocalId).filter(|l| !taken.contains(l)));
+        let mut to = vec![LocalId(0); locals.len()];
+        for (new, old) in order.iter().enumerate() {
+            to[old.index()] = LocalId(new as u32);
+        }
+        relabel(&mut cond, &|l| to[l.index()]);
+        let cond = Expr {
+            kind: ExprKind::Builtin(Builtin::Defined, vec![cond]),
+            ty: bool_ty,
+            span,
+        };
+        Action {
+            name,
+            params: (params + 1 + self.lets.len()) as u32,
+            locals: order.iter().map(|l| locals[l.index()].clone()).collect(),
+            body: Step::If {
+                cond,
+                then: Box::new(Step::Yield(read(LocalId(0), action.locals[0].ty))),
+                otherwise: Box::new(Step::Stop),
+            },
+            span: action.span,
+        }
+    }
+
+    /// The entry of `action`'s goals `goals`: `action`'s body, where its yield of `s` calls
+    /// each goal with `s` and the `let`s, any of them.
+    fn entry(&self, action: &Action, goals: &[ActionId]) -> Action {
+        let mut locals = action.locals.clone();
+        let span = self.yielded.span;
+        let ty = self.yielded.ty;
+        let yielded = LocalId(locals.len() as u32);
+        locals.push(Local { name: "yielded".into(), ty, span });
+        let next = LocalId(locals.len() as u32);
+        locals.push(Local { name: "next".into(), ty, span });
+        let read = |l: LocalId, ty| Expr { kind: ExprKind::Local(l), ty, span };
+        let mut args = params_as_args(&action.locals[..action.params as usize]);
+        args.push(read(yielded, ty));
+        args.extend(self.lets.iter().map(|(l, ..)| read(*l, locals[l.index()].ty)));
+        let calls = goals
+            .iter()
+            .map(|g| Step::Bind {
+                local: next,
+                action: *g,
+                args: args.clone(),
+                then: Box::new(Step::Yield(read(next, ty))),
+            })
+            .collect();
+        let at_yield = Step::Let {
+            local: yielded,
+            value: self.yielded.clone(),
+            then: Box::new(Step::Any(calls)),
+        };
+        Action {
+            name: format!("{}!?", action.name),
+            params: action.params,
+            locals,
+            body: replace_yield(&action.body, &at_yield),
+            span: action.span,
+        }
+    }
+}
+
+/// `step` with its yield replaced by `with`.
+fn replace_yield(step: &Step, with: &Step) -> Step {
+    match step {
+        Step::Yield(_) => with.clone(),
+        Step::Let { local, value, then } => Step::Let {
+            local: *local,
+            value: value.clone(),
+            then: Box::new(replace_yield(then, with)),
+        },
+        Step::If { cond, then, otherwise } => Step::If {
+            cond: cond.clone(),
+            then: Box::new(replace_yield(then, with)),
+            otherwise: Box::new(replace_yield(otherwise, with)),
+        },
+        other => other.clone(),
+    }
 }
 
 /// The expressions a step computes, in the order they're written: each `let`'s value, and
@@ -912,15 +1150,20 @@ pub(crate) fn bind_goals(step: &mut Step, goals: &[&Goal]) {
     crate::requires::each_child_mut(step, &mut |s| bind_goals(s, goals));
     let original = step.clone();
     if let Step::Bind { local, action, args, .. } = &original {
-        let mine: Vec<&&Goal> = goals.iter().filter(|g| g.action == *action).collect();
-        if mine.is_empty() {
+        let mut entries: Vec<&Goal> = Vec::new();
+        for goal in goals.iter().filter(|g| g.action == *action) {
+            if entries.iter().all(|e| e.entry != goal.entry) {
+                entries.push(goal);
+            }
+        }
+        if entries.is_empty() {
             return;
         }
         let mut branches = vec![original.clone()];
-        for goal in mine {
+        for goal in entries {
             branches.push(Step::Bind {
                 local: *local,
-                action: goal.goal,
+                action: goal.entry,
                 args: args.clone(),
                 then: Box::new(Step::Yield(Expr {
                     kind: ExprKind::Local(*local),
@@ -930,5 +1173,66 @@ pub(crate) fn bind_goals(step: &mut Step, goals: &[&Goal]) {
             });
         }
         *step = Step::Any(branches);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The actions `next` binds once the goals are bound.
+    fn bound(source: &str) -> (Vec<String>, usize) {
+        let program = spock_types::load("test.spock", source, Some("m"))
+            .unwrap_or_else(|d| panic!("{}", d.render("test.spock", source)));
+        let base = program.actions.len();
+        let (mut out, goals, _) = augment(&program, base);
+        let next = out.model.next.index();
+        let mut body = out.actions[next].body.clone();
+        bind_goals(&mut body, &goals.iter().collect::<Vec<_>>());
+        out.actions[next].body = body;
+        let mut ids = Vec::new();
+        binds(&out.actions[next].body, &mut ids);
+        (ids.iter().map(|a| out.actions[a.index()].name.clone()).collect(), goals.len())
+    }
+
+    #[test]
+    fn an_action_that_yields_once_has_one_entry_for_all_its_goals() {
+        let (names, goals) = bound(
+            r#"
+            struct State { n: Int, m: Int }
+            impl State {
+                action init() -> State { State { n: 0, m: 0 } }
+                action step(self, k: 1..=2) -> State {
+                    let a = self.n + k;
+                    require a < 4;
+                    let b = if a > 1 { a } else { 0 };
+                    State { n: a, m: if b > self.m { b } else { self.m } }
+                }
+                action next(self) -> State { any k: 1..=2 { self.step(k) } }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        assert!(goals > 3, "{goals} goals");
+        assert_eq!(names, ["State::step", "State::step!?"]);
+    }
+
+    #[test]
+    fn an_action_that_yields_in_two_places_has_an_entry_per_goal() {
+        let (names, goals) = bound(
+            r#"
+            struct State { n: Int }
+            impl State {
+                action init() -> State { State { n: 0 } }
+                action step(self) -> State {
+                    require self.n < 3;
+                    if self.n > 1 { State { n: self.n + 1 } } else { State { n: self.n + 2 } }
+                }
+                action next(self) -> State { any { self.step() } }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        assert_eq!(names.len(), goals + 1, "{names:?}");
     }
 }
