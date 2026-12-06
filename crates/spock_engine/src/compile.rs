@@ -210,6 +210,29 @@ fn reads_back(p: &Program, value: &Expr, binders: &[(LocalId, Domain)]) -> bool 
     })
 }
 
+/// Whether `step` calls an action on `local`'s state: steps from it.
+fn steps_from(step: &Step, local: LocalId) -> bool {
+    let mut todo = vec![step];
+    while let Some(step) = todo.pop() {
+        match step {
+            Step::Yield(_) | Step::Stop => {}
+            Step::Let { then, .. } | Step::OneOf { then, .. } => todo.push(then),
+            Step::Random { .. } => {}
+            Step::Any(branches) => todo.extend(branches),
+            Step::If { then, otherwise, .. } => todo.extend([&**then, &**otherwise]),
+            Step::Match { arms, .. } => todo.extend(arms.iter().map(|(_, arm)| arm)),
+            Step::Bind { args, then, .. } => {
+                if args.first().is_some_and(|a| matches!(a.kind, ExprKind::Local(l) if l == local))
+                {
+                    return true;
+                }
+                todo.push(then);
+            }
+        }
+    }
+    false
+}
+
 fn only_element(e: &Expr) -> Option<&Expr> {
     match &e.kind {
         ExprKind::Set(elements) if elements.len() == 1 => Some(&elements[0]),
@@ -1036,12 +1059,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             true => matches!(binds.remove(0), Bind::State(Src::Cur)),
             false => true,
         };
-        let names = on_self && self.actions.last().is_some_and(|f| f.names);
-        // The log action's own calls on `self` name the steps they make, even when it binds
-        // their successor and yields it after a `require` (#45).
-        if self.log_naming && on_self && self.actions.len() == 1 {
+        // In the log action, its own calls are the line's steps: the first on `self`, each
+        // after it on the state the one before gave (RFD0008 slice 2, phase B).
+        let line_step = self.log_naming
+            && self.actions.len() == 1
+            && (on_self
+                || args.first().is_some_and(
+                    |a| matches!(a.kind, ExprKind::Local(l) if self.bound_calls.contains_key(&l)),
+                ));
+        let names = line_step || (on_self && self.actions.last().is_some_and(|f| f.names));
+        // Each names the step it makes, even when the log action binds its successor and
+        // yields it after a `require` (#45).
+        if line_step {
             self.bound_calls.insert(local, Frame { action, args: binds.clone(), names: true });
         }
+        // A bound step that another call steps from is set aside as one of the line's steps
+        // before the rest runs: the engine checks each one, and the witness shows it.
+        let noted =
+            line_step.then(|| self.bound_calls[&local].clone()).filter(|_| steps_from(then, local));
         let frame = Frame { action, args: binds, names };
         if tail {
             self.actions.push(frame);
@@ -1055,7 +1090,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Jump { to: over });
         self.place(rest);
         scope.set(local, Bind::Reg(reg));
+        if let Some(frame) = &noted {
+            let ty = p.actions[self.actions[0].action.index()].locals[0].ty;
+            let state = Expr { kind: ExprKind::Local(local), ty, span: self.span };
+            self.note(&state, scope, frame)?;
+        }
         self.step(then, scope, y)?;
+        if noted.is_some() {
+            self.emit(Inst::Unnote);
+        }
         self.emit(Inst::Ret);
         self.place(over);
         self.actions.push(frame);
@@ -1069,23 +1112,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let saved = std::mem::replace(&mut self.span, e.span);
         match y {
             Yield::Emit => {
-                self.emit(Inst::Fresh);
-                let fields = self.next_fields(e, scope)?;
-                let mut copied = Vec::new();
-                for (i, write) in fields.into_iter().enumerate() {
-                    let layout = &self.code.layout;
-                    let (f, width) = (layout.fields[i], layout.width(i) as u32);
-                    let field = i as u32;
-                    match write {
-                        Write::Copy => copied.extend(f.slot..f.slot + width),
-                        Write::Reg(src) if f.keys.is_some() => {
-                            self.emit(Inst::StoreField { field, src })
-                        }
-                        Write::Reg(src) => self.emit(Inst::StoreNext { var: f.slot, src }),
-                        Write::Done => {}
-                    }
-                }
-                let mask = self.mask(copied);
+                let mask = self.build_next(e, scope)?;
                 let bound = match &e.kind {
                     ExprKind::Local(l) if self.log_naming => self.bound_calls.get(l).cloned(),
                     _ => None,
@@ -1101,14 +1128,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     None => self.actions.iter().rev().find(|f| f.names).cloned(),
                 };
                 let Frame { action, args: binds, .. } = namer.expect("an action being compiled");
-                let args = binds.iter().map(|bind| match bind {
-                    Bind::Reg(reg) => Arg::Reg(*reg),
-                    Bind::State(Src::Cur) => Arg::Cur,
-                    Bind::State(Src::Next) => Arg::Next,
-                });
-                let site = Site { action: action.0, args: args.collect() };
-                self.code.sites.push(site);
-                let site = self.code.sites.len() as u32 - 1;
+                let site = self.site(action, &binds);
                 self.emit(Inst::Emit { mask, site });
             }
             Yield::Cont { reg, at } => {
@@ -1126,6 +1146,45 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
         }
         self.span = saved;
+        Ok(())
+    }
+
+    /// Builds the state `e` as the next state, and returns the mask of the slots it leaves
+    /// to be copied from the current state.
+    fn build_next(&mut self, e: &Expr, scope: &mut Scope) -> R<u32> {
+        self.emit(Inst::Fresh);
+        let fields = self.next_fields(e, scope)?;
+        let mut copied = Vec::new();
+        for (i, write) in fields.into_iter().enumerate() {
+            let layout = &self.code.layout;
+            let (f, width) = (layout.fields[i], layout.width(i) as u32);
+            let field = i as u32;
+            match write {
+                Write::Copy => copied.extend(f.slot..f.slot + width),
+                Write::Reg(src) if f.keys.is_some() => self.emit(Inst::StoreField { field, src }),
+                Write::Reg(src) => self.emit(Inst::StoreNext { var: f.slot, src }),
+                Write::Done => {}
+            }
+        }
+        Ok(self.mask(copied))
+    }
+
+    /// The site of a step `action` takes with the arguments `binds`.
+    fn site(&mut self, action: ActionId, binds: &[Bind]) -> u32 {
+        let args = binds.iter().map(|bind| match bind {
+            Bind::Reg(reg) => Arg::Reg(*reg),
+            Bind::State(Src::Cur) => Arg::Cur,
+            Bind::State(Src::Next) => Arg::Next,
+        });
+        self.code.sites.push(Site { action: action.0, args: args.collect() });
+        self.code.sites.len() as u32 - 1
+    }
+
+    /// Sets the state `e`, a step of a chained line that `frame` made, aside (`Inst::Note`).
+    fn note(&mut self, e: &Expr, scope: &mut Scope, frame: &Frame) -> R<()> {
+        let mask = self.build_next(e, scope)?;
+        let site = self.site(frame.action, &frame.args);
+        self.emit(Inst::Note { mask, site });
         Ok(())
     }
 
