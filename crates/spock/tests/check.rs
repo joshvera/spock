@@ -419,12 +419,29 @@ fn cover_actions_gives_a_shortest_behavior_for_each_action() {
         .collect();
     assert_eq!(actions, ["State::phase1a", "State::phase1b", "State::phase2a", "State::phase2b"]);
     assert_eq!(coverage["unreachable"], json!([]));
+    assert_eq!(coverage["hidden"], json!([]));
     // Each behavior is in the trace's format: it starts at init and ends in its action.
     for action in coverage["actions"].as_array().expect("actions") {
         let trace = action["trace"].as_array().expect("a trace");
         assert_eq!(trace[0]["action"], Value::Null);
         assert_eq!(trace.last().expect("a step")["action"], action["action"]);
     }
+}
+
+#[test]
+fn cover_actions_lists_the_models_hidden_actions() {
+    // A strict refusal check (a refused input fails when a trace line naming it still
+    // matches) is exact only without hidden actions, so the report names them.
+    let (code, report) = json(&[
+        "check",
+        "examples/sensor_trace.spock",
+        "--model",
+        "hidden_samples",
+        "--cover",
+        "actions",
+    ]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["hidden"], json!(["State::sample"]));
 }
 
 #[test]
