@@ -114,3 +114,15 @@ fn a_search_the_budget_stops_reports_no_dead_action() {
         report["lints"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
     assert_eq!(codes, ["coverage-incomplete"], "{report}");
 }
+
+#[test]
+fn a_measure_the_budget_stops_compares_at_equal_depth() {
+    let (_, report) =
+        lint(&["specs/two_phase.spock", "--model", "three_rms", "--measure", "200", "--no-search"]);
+    let m = &report["lints"][0]["measured"];
+    assert_eq!(m["complete"], false, "{m}");
+    assert!(m.get("factor").is_none(), "no whole-search factor from stopped runs: {m}");
+    let d = &m["at_depth"];
+    assert!(d["depth"].as_u64().unwrap() >= 1, "{m}");
+    assert!(d["with"].as_u64().unwrap() <= d["without"].as_u64().unwrap(), "{m}");
+}
