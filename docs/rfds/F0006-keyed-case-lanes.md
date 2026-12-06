@@ -54,8 +54,11 @@ where one require decides, and its last input tests that decision after other ke
 prefixes ran beside it. A walk reaches those boundary states only by chance, and its
 barrier probes run from wherever the walk ended.
 
-These are ordinary data races, so implementation-level tools (ThreadSanitizer, `loom`, a
-stress test with assertions) are the baseline any arm must beat, not just F0004.
+In a store written in safe Rust these are atomicity violations, not data races: every
+access is synchronised (a `Mutex`, an atomic), and the bug is a check and an update in
+separate critical sections. Race detectors such as ThreadSanitizer report none of them. The
+baseline any arm must beat is therefore a stress test with invariant assertions, not a race
+detector (Stage 1).
 
 **The non-interference oracle.** With keys truly separate, a case that is as expected alone
 (`1 fresh`) and missed in a group shows the implementation coupling keys the model keeps
@@ -103,9 +106,13 @@ and 4, 100 seeds each, two reruns.
   guard-only leak), each written by someone other than the author of the grouping (another
   thread, given only the store and the class description), or taken from a real report of a
   striped or sharded store. F0004's four seeded bugs on the same keys are controls.
-- **Baseline:** the same walks, the same driver-call budget, as `k` threads on the store
-  built with ThreadSanitizer, plus the store's own debug assertions. A catch is a race report
-  in the store's code or a failed assertion.
+- **Baseline:** the same walks, the same driver-call budget, as `k` threads on the store,
+  with invariant assertions in the store (conservation of the total, no negative balance or
+  hold, each stripe's counts equal to the sum over its keys, checked after every operation
+  under a global lock the assertions alone take). The store's author writes them with the
+  store, before and blind to the bugs. A catch is a failed assertion. Class bugs must stay
+  in safe Rust (no unsynchronised memory), so the baseline and the arms see the same bug;
+  a data race would be ThreadSanitizer's to find, not this document's.
 
 **Rule, set before the run.** The document closes if, for every class bug, F0004 or the
 baseline catches it in at least 50 of 100 seeds at `k = 4`, in both reruns: the class is
@@ -114,14 +121,17 @@ stage 2, for the bugs neither catches that often.
 
 ## Stage 2: arms against F0004
 
-Each arm runs at `k` = 2 and 4, 100 seeds, two reruns, with the same budget of driver calls
-in lanes per run as arm A (its walk inputs plus probes), cutting groups or walks to fit; the
-`k = 1` cases run in every arm and are not counted.
+Each arm runs at `k` = 2 and 4, 100 seeds, two reruns. Each seed gets the same budget of
+driver calls as one arm-A run (its walk inputs in lanes plus its probes). An arm whose one
+run uses less fills the budget with further runs, each on a fresh store, and the last is
+cut to fit. The `k = 1` cases run in every arm and are not counted.
 
 - **A:** F0004 as specified.
-- **B:** cases grouped by key, as above, then probes.
+- **B:** cases grouped by key, as above, then probes. Each run takes the next group in a
+  seeded order, so every qualifying case runs about equally often over the seeds.
 - **C:** one guard case in lane 1, and in the other lanes walks restricted to inputs whose
-  declared keys are not the case's. Needs no grouping, only the key declaration.
+  declared keys are not the case's, then probes. Each run takes the next qualifying case in
+  a seeded order. Needs no grouping, only the key declaration.
 
 A catch is a failed run (a line no behavior matches, or a failed refusal), attributed to a
 case's last input, a probe, or a lane line. For B and C a *miss* of a case that is as
@@ -130,11 +140,12 @@ apart, and only if the arm's runs on the correct store had no miss at all (the m
 a miss there means the grouping, not the store, is wrong, and the arm's misses are void).
 
 **Rule, set before the run.** An arm passes if, for at least one class bug left by stage 1,
-it catches it in at least 10 more of 100 seeds at `k = 4` than A does, in each rerun, with
+it catches it in at least 10 more of 100 seeds at `k = 4` than the better of A and the
+baseline does, in each rerun, with
 misses counted only under the gate, and without any control bug or correct run failing more
 often than under A. Of the arms that pass, the cheaper (C, then B) is specified in a feature
-RFD that replaces this document, which reports the baseline beside it and says what Spock
-adds over it for that bug (the model's verdict, a case a person can replay). If no arm
+RFD that replaces this document, which reports the baseline beside it and says what else
+Spock adds for that bug (the model's verdict, a case a person can replay). If no arm
 passes, this document closes and F0004's choice stands.
 
 A positive result shows the arm catches bugs of a class chosen to suit it, on one store;

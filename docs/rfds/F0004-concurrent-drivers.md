@@ -47,8 +47,8 @@ Three pieces, none of which changes what a model means:
 Case files, goal ids, verdicts and exit codes stay as they are. The RFD adds two things to
 `spock trace` (a stutter-only line, and `--strict` under `--log` after the barrier), a
 generated `Lanes` trait, and a run record the harness writes. The worked example's runs
-(`f0004-example/`) use today's `spock trace --log`, unchanged. All three are prototyped on
-branch `claude/rfd0019-prototype`. On a threaded bank store no correct run failed in 1,600;
+(`f0004-example/`) use today's `spock trace --log`, unchanged. The first three are prototyped on
+branch `claude/rfd0019-prototype`; the run record's schema is not. On a threaded bank store no correct run failed in 1,600;
 walks in lanes caught each of the three seeded state bugs, none of which showed in any
 one-lane run (torn transfer in 35-49% of the runs where it showed, by `k`); barrier probes
 caught a bug that mostly shows as wrong refusals (14 runs of 123 where it showed, 12 of
@@ -605,19 +605,21 @@ A run has no id beyond its record's path.
    open; measure on raft-rs before adding either.
 3. **The stop rule for raft-rs,** set before the run. Three seeded concurrency bugs,
    chosen and written down before the run, one of them guard-only. Lanes stay if walks at
-   `k > 1` catch at least one that walks and cases at `k = 1` don't. Probes stay if, for at
+   `k > 1` catch at least one in at least 10 of 200 seeds (100 at `k = 2` plus 100 at
+   `k = 4`) that walks and cases at `k = 1` catch in none. Probes stay if, for at
    least one, walks with probes catch it in at least 10 more of 200 seeds (100 at `k = 2`
    plus 100 at `k = 4`) than the same walks without, in each of two reruns. The bar is set
    above the noise seen on the bank store, where the same walks with and without probes
-   differed by up to 4 runs on bugs probes can't see; the bank store's `leaked_hold` gives
+   differed by up to 6 runs in 200 on bugs probes can't see (`late_clock`, 33 against 27); the bank store's `leaked_hold` gives
    +13. Otherwise that piece stops at the bank store.
 
 ## Evidence
 
 The bank-store experiment is conformance-testbed's `crates/drivers/bank` (`README.md`,
 `results/`), run on the prototype branch at 100 seeds. `results.md` holds the aggregates;
-`runs.csv.gz` has one row per lane run (exit, edges, wrong edges, whether the bug showed,
-unmet holds), from which the per-run claims below are counted. The store has a lock per account and
+`runs.csv.gz` has one row per lane run (exit, failure kind, edges, wrong edges, whether the
+bug showed, unmet holds), written by the crate's `scripts/runs_csv.py`, from which the
+per-run claims below are counted. The store has a lock per account and
 takes a ticket from one global counter when each operation takes effect (the torn transfer
 has no linearization point; its ticket is at the credit). The tickets are the true order,
 which no log or verdict reads. Lanes follow "Lanes and their clocks"; operations hold their
@@ -667,7 +669,7 @@ another lost, or a nonzero counter at the end.
 | A correct run passes | 0 of 1,600 runs at `k > 1` with a correct store and a contract-keeping driver failed: 400 walks with probes (this design), 400 walks, 400 cases, 400 held. No buggy-store run failed unless its bug showed |
 | Walks in lanes catch state bugs one lane can't | every lost update and overdraft that showed, in every workload; torn transfer in 35-49% of the runs it showed in, by `k` (22/61, 33/67; with probes 21/60, 31/67) |
 | Cases in lanes don't | lost update only: the cases' one taken transfer never overlaps another transfer or an audit |
-| Probes catch a guard-only bug | 14 of 123 runs where `leaked_hold` showed, against 1 of 122 for the same walks without probes; they change nothing for the state bugs (within a few runs, the rerun noise). Of the 14, 12 are a refused probe the model enables (`failure` in `runs.csv.gz`), 1 a taken probe and 1 a lane line no order matches; the one no-probe catch is a lane line, an overdraw after a lost release. So the catch rests on `--strict` under `--log` |
+| Probes catch a guard-only bug | 14 of 123 runs where `leaked_hold` showed, against 1 of 122 for the same walks without probes; they change nothing for the state bugs (within a few runs, the rerun noise). Of the 14, 12 are a refused probe the model enables (`failure` in `runs.csv.gz`), 1 a taken probe's line (`mismatch_probe`) and 1 a lane line no order matches; the one no-probe catch is a lane line, an overdraw after a lost release. So the catch rests on `--strict` under `--log` |
 | Probe order matters | a fixed order (deposits first) caught `leaked_hold` in 0 of 20 trial runs, before the seeded order (not kept in `results/`): the deposits filled both accounts and every later guard passed |
 | The contract tests catch a broken rule | `early_count` and `ack_before_apply` fail *return before effect* 100/100, `late_clock` fails *clock read late* 100/100, every hold met and each with a wrong edge; the controls pass 400/400 with every hold they can meet met (0 errors). A hold a correct driver can always meet waits five times as long as one it can't |
 | Without them, a broken count or clock mostly passes | out of 200 runs at `k > 1`: `early_count` failed 12 case runs, 26 walk runs and 26 walk-and-probe runs (0 of each 100 walks at `k = 2`, 26 at `k = 4`); `late_clock` 19, 33 and 27 (13 and 20, 12 and 15 by `k`); every failure with a wrong edge. 40 walk runs and 42 walk-and-probe runs with a wrong edge passed |
