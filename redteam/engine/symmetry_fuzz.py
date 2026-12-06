@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 """Symmetry metamorphic fuzz: a symmetric spec checked with and without symmetry must agree
-on the verdict and on the length of the shortest counterexample."""
+on the verdict, on the length of the shortest counterexample and, with --cover guards, on each
+guard goal's status.
+
+Beyond total reads, the generated specs use the shapes where evaluation order can leak a
+symmetry (#55, #56): partial map reads under `all`/`any`, `choose` with a unique match,
+`enabled` over `any p: Proc`, state constraints and step properties. `choose` with ties is a
+known, warned break (#56): seeds that use one are tagged `tie` and don't count as failures.
+
+    symmetry_fuzz.py FROM TO          generated seeds FROM..TO
+    symmetry_fuzz.py --corpus         the checked-in cases in symmetry_corpus/
+
+Each corpus file starts with `// expect: agree` or `// expect: break #N` (a known break).
+A disagreement on an `agree` case, or an unexpected one on a seed, exits 1."""
 import random, sys, subprocess, json, os
 import argparse, concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -24,6 +36,30 @@ ACTIONS = [
     ("ack", "p: Proc", "Req { from: p, to: None } in self.msgs", "Self { ..self, msgs: self.msgs - {Req { from: p, to: None }}, cnt: self.cnt.update(p, self.cnt[p] + 1) }"),
     ("cntup", "p: Proc", "self.cnt[p] < 2", "Self { ..self, cnt: self.cnt.update(p, self.cnt[p] + 1) }"),
     ("kv", "p: Proc, q: Proc", "!((p, q) in self.kv.keys())", "Self { ..self, kv: self.kv.update((p, q), self.cnt[p]) }"),
+]
+
+# Expressions that read the partial map `pm` (keys may be missing), use `choose`, or ask
+# `enabled` over `any p: Proc`. Each is guarded so the initial state doesn't error.
+PARTIAL = [
+    "self.pm.len() == 0 || !(all p: Proc { self.pm[p] == 0 })",
+    "self.pm.len() == 0 || any p: Proc { self.pm[p] == 1 }",
+    "self.pm.len() == 0 || (choose p: Proc { self.pm[p] == 1 }) in self.x",
+    "self.pm.len() == 0 || enabled(self.probe())",
+    "!enabled(self.probe()) || self.x.len() < 2",
+    "self.x.len() != 1 || (choose p: Proc { p in self.x }) in self.pm.keys()",
+    "all p: Proc { !(p in self.pm.keys()) || self.pm[p] < 2 }",
+]
+# A `choose` whose condition several atoms can meet: a known break (#56).
+TIES = [
+    "self.x.len() == 0 || (choose p: Proc { true }) in self.x",
+    "self.pm.len() < 2 || self.pm[choose p: Proc { p in self.pm.keys() }] == 0",
+]
+# Step properties: (self, next).
+STEP = [
+    "next.pm.len() >= self.pm.len() || self.x.len() == 2",
+    "self.pm.len() == 0 || !(any p: Proc { self.pm[p] == 1 }) || next.x.len() >= self.x.len()",
+    "!enabled(self.probe()) || next.pm.len() <= 2",
+    "self.x.len() != 1 || next.x.len() != 1 || (choose p: Proc { p in self.x }) in next.x",
 ]
 
 INVS = [
@@ -51,17 +87,37 @@ struct State {
     msgs: Set<Msg>,
     cnt: Map<Proc, 0..=3>,
     kv: Map<(Proc, Proc), Int>,
+    pm: Map<Proc, Int>,
+    x: Set<Proc>,
 }
 impl State {
     action init() -> State {
-        State { owner: None, votes: { p -> {} for p: Proc }, log: [], pairs: {}, msgs: {}, cnt: { p -> 0 for p: Proc }, kv: {} }
+        State { owner: None, votes: { p -> {} for p: Proc }, log: [], pairs: {}, msgs: {}, cnt: { p -> 0 for p: Proc }, kv: {}, pm: {}, x: {} }
     }
+    action probe(self) -> State { any p: Proc { self.hit(p) } }
+    action hit(self, p: Proc) -> State { require self.pm[p] == 1; self }
 """
+
+PARTIAL_ACTIONS = [
+    ("put", "p: Proc", "self.pm.len() < 2", "Self { ..self, pm: self.pm.update(p, 1) }"),
+    ("bump", "p: Proc", "p in self.pm.keys() && self.pm[p] < 2", "Self { ..self, pm: self.pm.update(p, self.pm[p] + 1) }"),
+    ("add", "p: Proc", "!(p in self.x) && self.x.len() < 2", "Self { ..self, x: self.x | {p} }"),
+]
 
 
 def gen(seed):
+    """The spec for `seed`, and whether it uses a `choose` with ties (#56)."""
     r = random.Random(seed)
-    acts = r.sample(ACTIONS, r.randint(2, 6))
+    acts = r.sample(ACTIONS, r.randint(2, 5)) + r.sample(PARTIAL_ACTIONS, r.randint(1, 3))
+    pool = PARTIAL + (TIES if r.random() < 0.2 else [])
+    used = []
+    def pick():
+        e = r.choice(pool)
+        used.append(e)
+        return e
+    # A guard that reads the partial map, a choose or `enabled`.
+    if r.random() < 0.6:
+        acts.append(("gate", "p: Proc", f"!(p in self.x) && ({pick()})", "Self { ..self, x: self.x | {p} }"))
     src = [HEAD]
     calls = []
     for name, params, guard, body in acts:
@@ -73,51 +129,123 @@ def gen(seed):
         else:
             calls.append(f"self.{name}()")
     src.append("    action next(self) -> State { any { " + ", ".join(calls) + " } }")
-    invs = r.sample(INVS, r.randint(1, 3))
+    invs = r.sample(INVS, r.randint(0, 2)) + [pick() for _ in range(r.randint(0, 2))]
+    if not invs:
+        invs = [r.choice(INVS)]
     for i, e in enumerate(invs):
         src.append(f"    fn inv{i}(self) -> Bool {{ {e} }}")
     src.append("    fn bound(self) -> Bool { self.log.len() <= 3 && self.msgs.len() <= 3 && self.kv.len() <= 4 }")
+    constraints = ["State::bound"]
+    if r.random() < 0.4:
+        src.append(f"    fn keep(self) -> Bool {{ {pick()} }}")
+        constraints.append("State::keep")
+    steps = []
+    if r.random() < 0.4:
+        e = r.choice(STEP)
+        used.append(e)
+        src.append(f"    fn sp(self, next: State) -> Bool {{ {e} }}")
+        steps.append("State::sp")
     src.append("}")
     n = r.randint(2, 4)
     atoms = ", ".join(f"p{i}" for i in range(n))
     inv = ", ".join(f"State::inv{i}" for i in range(len(invs)))
     dl = r.choice(["deadlock = false;", ""])
-    src.append(f"model plain {{ type Proc = {{{atoms}}}; init = State::init; next = State::next; {dl} invariants = [{inv}]; constraints = [State::bound]; }}")
+    sp = f" step_properties = [{', '.join(steps)}];" if steps else ""
+    src.append(f"model plain {{ type Proc = {{{atoms}}}; init = State::init; next = State::next; {dl} invariants = [{inv}]; constraints = [{', '.join(constraints)}];{sp} }}")
     src.append("model sym { ..plain; symmetry = [Proc]; }")
-    return "\n".join(src) + "\n"
+    tie = any(e in TIES or "choose p: Proc { true }" in e for e in used)
+    return "\n".join(src) + "\n", tie
 
 
-def run(path, model, w):
-    p = subprocess.run([S, "check", path, "--model", model, "--no-cache", "--json", "--workers", str(w), "--max-distinct", "300000"], capture_output=True, text=True, timeout=120)
+def run(path, model, w, cover=False):
+    args = [S, "check", path, "--model", model, "--no-cache", "--json", "--workers", str(w), "--max-distinct", "300000"]
+    if cover:
+        args += ["--cover", "guards"]
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return ("TIMEOUT",)
     try:
         d = json.loads(p.stdout)
     except Exception:
         return ("CRASH", p.stderr[:300])
     o = d["outcome"]
+    if o.get("cause") == "budget":
+        return ("BUDGET",)
+    if cover:
+        # Each guard goal's status, by where it is (ids differ: they hash the model's name).
+        goals = (d.get("coverage") or {}).get("guards") or []
+        return (o["kind"], tuple(sorted(
+            (g["action"], g["require"], g.get("part"), g.get("form"), g["status"]) for g in goals)))
     return (o["kind"], o.get("name"), len(o.get("trace") or d.get("trace") or []), d["distinct"])
 
 
+def compare(path):
+    """Why `plain` and `sym` disagree on `path`, or None. A symmetric error the plain run hides
+    behind an earlier false element is allowed (RFD0007, "Evaluation order"): returns "safe"."""
+    a = run(path, "plain", 4)
+    b = run(path, "sym", 4)
+    c = run(path, "sym", 1)
+    # A run the state budget stopped decides nothing to compare.
+    if "BUDGET" in (a[0], b[0], c[0]):
+        return "budget"
+    if a[0] in ("CRASH", "TIMEOUT") or b[0] in ("CRASH", "TIMEOUT"):
+        return f"{a} {b}"
+    if b != c:
+        return f"workers differ: {b} {c}"
+    if a[:3] != b[:3]:
+        if a[0] != "error" and b[0] == "error":
+            return "safe"
+        return f"verdict: plain {a} sym {b}"
+    if a[0] == "ok" and b[3] > a[3]:
+        return f"more states: plain {a} sym {b}"
+    if a[0] == "ok":
+        ga, gb = run(path, "plain", 4, cover=True), run(path, "sym", 4, cover=True)
+        if "BUDGET" not in (ga[0], gb[0]) and ga != gb:
+            return f"guards: plain {ga} sym {gb}"
+    return None
+
+
 def main(lo, hi):
+    failed = 0
     for seed in range(lo, hi):
         path = f"{OUT}/s_{seed}.spock"
-        open(path, "w").write(gen(seed))
-        a = run(path, "plain", 4)
-        b = run(path, "sym", 4)
-        c = run(path, "sym", 1)
-        bad = a[:3] != b[:3] or b != c or (a[0] == "ok" and b[3] > a[3])
-        if a[0] == "error" or b[0] == "error":
-            bad = True
-        if bad:
-            print(seed, a, b, c, flush=True)
-        else:
+        text, tie = gen(seed)
+        open(path, "w").write(text)
+        why = compare(path)
+        if why is None or why == "budget":
             os.remove(path)
+        elif why == "safe" or tie:
+            print(seed, "tie (#56)" if tie and why != "safe" else "safe", why, flush=True)
+        else:
+            failed += 1
+            print(seed, "FAIL", why, flush=True)
+    return failed
+
+
+def corpus():
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "symmetry_corpus")
+    failed = 0
+    for name in sorted(os.listdir(d)):
+        path = os.path.join(d, name)
+        expect = open(path).readline().strip().removeprefix("// expect:").strip()
+        why = compare(path)
+        ok = why is None or why == "safe" if expect == "agree" else True
+        print(f"{name}: expect {expect}: {'agrees' if why is None else why}", flush=True)
+        failed += not ok
+    return failed
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="usage: symmetry_fuzz.py FROM TO")
-    ap.add_argument("lo", type=int); ap.add_argument("hi", type=int)
+    ap = argparse.ArgumentParser(description="usage: symmetry_fuzz.py FROM TO | --corpus")
+    ap.add_argument("lo", type=int, nargs="?"); ap.add_argument("hi", type=int, nargs="?")
+    ap.add_argument("--corpus", action="store_true", help="run symmetry_corpus/ instead")
     add_common_args(ap, "symmetry_fuzz")
     a = ap.parse_args()
     isolate_cache()
     S, OUT = a.spock, out_dir("symmetry_fuzz", a.out)
-    main(a.lo, a.hi)
+    if a.corpus:
+        sys.exit(1 if corpus() else 0)
+    if a.lo is None or a.hi is None:
+        ap.error("give FROM TO, or --corpus")
+    sys.exit(1 if main(a.lo, a.hi) else 0)
