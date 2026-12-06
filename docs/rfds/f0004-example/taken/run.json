@@ -6,4 +6,6 @@
  "probes": [
    {"action": "transfer", "args": ["B", "A", 1], "returned": "took", "line": 3},
    {"action": "deposit", "args": ["B", 1], "returned": "took", "line": 4}],
+ "counts": {"unjudged": 0, "unsupported": 0, "probes": 2, "probe_budget": null,
+            "passed": 0, "inconclusive": 0},
  "trace": {"exit": 0, "report": "trace.json"}}

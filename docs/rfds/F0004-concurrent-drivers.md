@@ -10,8 +10,8 @@
 - Start Date: 2026-12-06
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`--strict`, several logs),
   [F0001](F0001-fork-extensions.md) (case files, probes, driver contract v2)
-- Followed by: [F0006](F0006-footprint-lanes.md), an exploration of guard cases in lanes
-  grouped by footprint, after [F0002](F0002-action-footprints.md)
+- Followed by: [F0006](F0006-keyed-case-lanes.md), a staged exploration of guard cases in
+  lanes on separate keys
 
 ## Summary
 
@@ -49,9 +49,11 @@ Case files, goal ids, verdicts and exit codes stay as they are. The RFD adds two
 generated `Lanes` trait, and a run record the harness writes. The worked example's runs
 (`f0004-example/`) use today's `spock trace --log`, unchanged. All three are prototyped on
 branch `claude/rfd0019-prototype`. On a threaded bank store no correct run failed in 1,600;
-walks in lanes caught every seeded state bug, which no `k = 1` run showed; barrier probes
-caught a bug that only refusals show (14 runs of 123 where it showed, against 1 of 122
-without them); and held contract tests caught each broken driver rule in every run.
+walks in lanes caught each of the three seeded state bugs, none of which showed in any
+one-lane run (torn transfer in about a third of the runs where it showed); barrier probes
+caught a bug that mostly shows as wrong refusals (14 runs of 123 where it showed, against 1
+of 122 without them); and held contract tests on a deposit caught each broken driver rule
+in every run.
 
 ### Terms
 
@@ -114,7 +116,7 @@ driver counts returns itself, in one process, and writes the counts as Slice 3's
 ## Non-goals
 
 - Generated cases in lanes. Their aim doesn't survive a shared store (Evidence); F0006
-  explores whether footprints can bring it back.
+  explores whether running them on separate keys brings it back.
 - Exploring schedules. Lanes and `k` decide what may overlap; which order the system then
   takes is the system's.
 - Steps the driver doesn't give. Every non-hidden step is driven, as in F0001. Rigs that
@@ -195,7 +197,8 @@ trace` found, written as one trace, which trunk's `--strict` takes today: refusi
 Why probe at all: a walk's refusals in flight can't be judged (below), so without probes a
 concurrent run never judges a refusal, and a bug that only refuses what it should take, or
 takes what it should refuse without a visible state change, goes unseen. The bank store's
-`leaked_hold` is one: its reservations race and corrupt only which transfers are refused.
+`leaked_hold` is one: its reservations race and mostly change only which transfers are
+refused.
 
 ## Reference-level explanation
 
@@ -240,6 +243,14 @@ RFD:
 - **No reused input.** A driver that retries inside a step method retries the same step; if
   the system applied it twice, the second is a step no line names, and the run diverges.
 
+The edges also need the lines to be right, which is a fourth rule, for the verdicts rather
+than the order:
+
+- **`Shown` from inside the step.** What a lane line says is produced inside the step's
+  atomic section ("What a lane line says"). A value read after the return may include
+  another lane's step, and fails a correct run or passes a wrong one. No contract test
+  checks this rule; a rig's review does.
+
 **Which errors are safe.** A clock read *earlier* than step 1, or a counter incremented
 *later* than step 3, counts fewer returns and drops edges: the check gets weaker, never
 wrong. A clock read *after* the issue, or a counter incremented *before* the return, can
@@ -249,7 +260,7 @@ schedules where the two inputs overlapped, so the contract tests that check it h
 input at a point inside the system until the other returns.
 
 **Contract tests.** Spock can't see a broken rule: on the bank store a driver that read its
-clock late or counted early failed only 13-17% of unforced walk runs at `k > 1` (Evidence).
+clock late or counted early failed 0-26% of unforced walk runs, by `k` (Evidence).
 So each rig ships two hand-written held tests for each kind of step that writes, beside
 the generated `Lanes` trait, which generates none: lane 1 gives that step and lane 2 a
 step that reads what it wrote.
@@ -379,6 +390,13 @@ driver to get back there. A concurrent run can't be replayed to the barrier, sin
 was the system's, so the probes run in sequence from the barrier. Probing every input at
 the barrier's own state needs a rig that can snapshot and restore; Future possibilities.
 
+**Hidden steps.** As before any line, hidden steps may come before the barrier line and
+before each line after it: F at each line is closed under hidden steps (RFD0008), and the
+stutter itself changes nothing. So under hidden actions a refused probe's stutter line may
+follow hidden steps, and "changed nothing" means only that the observed state is one hidden
+steps reach. The bank store has no hidden actions, so this path is specified but untested,
+and no probe in Evidence was inconclusive.
+
 **A stutter-only line.** RFD0008 lets an unnamed line match a stutter or any step of `next`
 (its question 3, option (a)), and the example's `absorb` run shows the cost under lanes. The
 change, in any trace or log:
@@ -455,6 +473,8 @@ probes; a full run probes every input):
  "probes": [
    {"action": "transfer", "args": ["B", "A", 1], "returned": "took", "line": 3},
    {"action": "deposit", "args": ["B", 1], "returned": "took", "line": 4}],
+ "counts": {"unjudged": 0, "unsupported": 0, "probes": 2, "probe_budget": null,
+            "passed": 0, "inconclusive": 0},
  "trace": {"exit": 0, "report": "trace.json"}}
 ```
 
@@ -465,6 +485,7 @@ probes; a full run probes every input):
 | `k`, `seed` | lanes, and the seed that drew the walks and the probe order: a diagnostic, never an oracle |
 | `inputs[]` | each walk input, in its lane's order: `lane`, `index` in the walk, `action`, `args`, `returned` (`took`, `refused`, `unsupported`), `line` in the lane's log when it wrote one, `unjudged: true` for a refusal |
 | `probes[]` | each probe, in the order given: `action`, `args`, `returned`, `line` in `last` (for a refused probe, its refused line), and its `verdict` (`passed`, `inconclusive`, `failed`, or `unjudged` after a failure) from the report's `strict` entries |
+| `counts` | walk inputs refused in flight (`unjudged`) and unsupported; probes given, and the budget if `Action::all()` was sampled (Open question 1, else `null`); refused probes passed and inconclusive |
 | `trace` | `spock trace`'s exit code, and its `--json` report's path |
 
 A run has no id beyond its record's path.
@@ -492,6 +513,8 @@ A run has no id beyond its record's path.
   first's cost, which on wide cuts is seconds to minutes (Motivation).
 - **Probes cost one input each.** `Action::all()` is finite but can be large (Open question 1).
 - **Every step is driven.** A rig over a real network can't run this yet.
+- **`Shown` is unchecked.** A step result read outside the step's atomic section makes lines
+  that no contract test catches.
 
 ## Rationale and alternatives
 
@@ -501,11 +524,11 @@ A run has no id beyond its record's path.
   balance-dependent guard cases were as expected in 0-6% of runs at `k = 4`, and the cases
   overlapped only deposits, so they never showed two of the three seeded state bugs that
   walks caught (Evidence). Cases aim at guards, not at overlaps.
-- **Cases grouped by disjoint footprints** (F0002's read and write sets), so each keeps the
-  state its prefix built. It removes exactly the conflicts the seeded bugs need, so it can
-  catch only bugs where operations the model calls independent interfere in the
-  implementation (a shared lock, a global counter). Whether such a model and bug class is
-  worth the machinery is F0006's question, after F0002.
+- **Cases grouped on separate keys** (first framed as F0002's footprints), so each keeps
+  the state its prefix built. It removes exactly the conflicts the seeded bugs need, so it
+  can catch only bugs where operations the model calls independent interfere in the
+  implementation (a shared lock, a global counter). Whether that class is worth the
+  machinery, or walks already catch it, is F0006's staged question.
 - **Walks without probes.** Cheaper, and they caught every state bug as well (Evidence). But
   no refusal is ever judged in a lane run, and the guard-only bug was caught in 1 of 122
   runs where it showed, against 14 of 123 with probes.
@@ -549,7 +572,7 @@ A run has no id beyond its record's path.
 
 1. **What lanes give, and where guard cases run** (was open questions 1 and 2; Josh,
    2026-12-06): random walks in lanes, probes of every input after one barrier, guard cases
-   at `k = 1` only. Cases in lanes by disjoint footprints moves to F0006.
+   at `k = 1` only. Cases in lanes on separate keys moves to F0006.
 2. **Acknowledgements:** no per-action declaration; `Took` means applied (driver contract
    v2), and a system that can't show its effect isn't driven concurrently.
 3. **Case files:** unchanged. Run records hold walks, seeds and probe verdicts.
@@ -563,8 +586,10 @@ A run has no id beyond its record's path.
 8. **`k = 1` first** means F0001's per-step replay, not one lane observed at the barrier: the
    latter missed an ack-before-apply driver the replay caught (Evidence).
 9. **The clock rules hold in practice** (in part): on the bank store no correct run failed
-   and each broken rule failed its contract test in every run (Evidence). That a driver
-   keeps the contract stays its own claim, which only its contract tests check.
+   and each broken rule failed its contract test in every run, on the one writing step held,
+   deposit (Evidence). That a driver keeps the contract stays its own claim, which only its
+   contract tests check. The rule stands as written, every writing step held: the lane
+   runner (Rollout 4) holds transfer too before it is a template.
 10. **Dropped with cases in lanes:** the aim table, *missed* as an outcome, last inputs
    ordered refused-first, and the goal's predicate over F. None has a consumer under walks.
 
@@ -580,14 +605,17 @@ A run has no id beyond its record's path.
    open; measure on raft-rs before adding either.
 3. **The stop rule for raft-rs,** set before the run. Three seeded concurrency bugs,
    chosen and written down before the run, one of them guard-only. Lanes stay if walks at
-   `k > 1` catch at least one that walks and cases at `k = 1` don't; probes stay if they
-   catch at least one walks without probes don't, at least twice in 100 seeds. Otherwise
-   that piece stops at the bank store.
+   `k > 1` catch at least one that walks and cases at `k = 1` don't; probes stay if, for at
+   least one, walks with probes catch it in at least 5 more of 100 seeds than the same walks
+   without, in each of two reruns (the bank store's reruns move counts by a few runs).
+   Otherwise that piece stops at the bank store.
 
 ## Evidence
 
 The bank-store experiment is conformance-testbed's `crates/drivers/bank` (`README.md`,
-`results/`), run on the prototype branch at 100 seeds. The store has a lock per account and
+`results/`), run on the prototype branch at 100 seeds. `results.md` holds the aggregates;
+`runs.csv.gz` has one row per lane run (exit, edges, wrong edges, whether the bug showed,
+unmet holds), from which the per-run claims below are counted. The store has a lock per account and
 takes a ticket from one global counter when each operation takes effect (the torn transfer
 has no linearization point; its ticket is at the credit). The tickets are the true order,
 which no log or verdict reads. Lanes follow "Lanes and their clocks"; operations hold their
@@ -596,7 +624,8 @@ the walks, delays and probe order, not the OS schedule, so a rerun's counts diff
 runs. Workloads:
 
 - `walks`: 12 inputs drawn uniformly from the model's 13, split evenly over the lanes, at
-  `k` = 1, 2, 4. A refusal in flight is unjudged and the walk goes on.
+  `k` = 2, 4, and as *one lane* (every input through the lane code, observed only at the
+  barrier; not F0001's replay). A refusal in flight is unjudged and the walk goes on.
 - `walks + probes`: the same walks, then every input once after the barrier in a seeded
   order: this RFD's design.
 - `cases`: the seven `--cover guards` cases of `specs/bank`'s `two_accounts`, dealt to
@@ -610,7 +639,8 @@ Store bugs: `lost_update` (a deposit reads and writes without the lock), `overdr
 transfer checks the balance before taking the lock), `torn_transfer` (one account's lock at
 a time, with a read between), and `leaked_hold` (a transfer reserves and releases its amount
 in an unlocked `pending` counter that the guard reads: a lost update there changes only
-which inputs are refused, never a balance). Driver bugs: `late_clock` (clock read after the
+which inputs are refused; a lost release can drive the counter negative and let a transfer
+overdraw, which a lane line shows). Driver bugs: `late_clock` (clock read after the
 return), `early_count` (own count raised before the return), and `ack_before_apply`
 (deposits handed to an applier thread that applies later, `Took` returned at once and
 showing nothing), with `applier_waits`, the same applier with the step waiting, as its
@@ -625,21 +655,21 @@ Caught, out of runs where the bug showed:
 | torn_transfer | never showed | never showed | 22/61 | 33/67 | 21/60 | 31/67 |
 | leaked_hold | never showed | never showed | 0/44 | 1/78 | 5/43 | 9/80 |
 
-No seeded store bug showed in any `k = 1` run. "Showed" for `torn_transfer` also counts
+No seeded store bug showed in any one-lane or `k = 1` run. "Showed" for `torn_transfer` also counts
 steps an order may explain (not classified); for `leaked_hold` it counts a reservation write
-another lost.
+another lost, or a nonzero counter at the end.
 
 | Claim | Result |
 |---|---|
-| A driver that keeps the contract makes no wrong edge | 14,996 edges, 0 wrong. True by construction here: every ticket is taken before its step returns. It checks the lane code, not the contract |
-| A correct run passes | 0 of 1,600 runs at `k > 1` with a correct store and a contract-keeping driver failed; no buggy-store run failed unless its bug showed |
-| Walks in lanes catch state bugs `k = 1` can't | every lost update and overdraft that showed, in every workload; torn transfer in about a third of the runs it showed in |
+| A driver that keeps the contract makes no wrong edge | 14,996 edges, 0 wrong, from the two contract-keeping drivers over every store (10,250 of them in buggy-store runs). True by construction here: every ticket is taken before its step returns. It checks the lane code, not the contract |
+| A correct run passes | 0 of 1,600 runs at `k > 1` with a correct store and a contract-keeping driver failed: 400 walks with probes (this design), 400 walks, 400 cases, 400 held. No buggy-store run failed unless its bug showed |
+| Walks in lanes catch state bugs one lane can't | every lost update and overdraft that showed, in every workload; torn transfer in about a third of the runs it showed in |
 | Cases in lanes don't | lost update only: the cases' one taken transfer never overlaps another transfer or an audit |
-| Probes catch a guard-only bug | 14 of 123 runs where `leaked_hold` showed, against 1 of 122 for the same walks without probes; they change nothing for the state bugs (within a few runs, the rerun noise) |
-| Probe order matters | a fixed order (deposits first) caught `leaked_hold` in 0 of 20 trial runs: the deposits filled both accounts and every later guard passed |
+| Probes catch a guard-only bug | 14 of 123 runs where `leaked_hold` showed, against 1 of 122 for the same walks without probes; they change nothing for the state bugs (within a few runs, the rerun noise). The one no-probe catch, and some probe catches, are an overdraw after a lost release, not a refusal |
+| Probe order matters | a fixed order (deposits first) caught `leaked_hold` in 0 of 20 trial runs, before the seeded order (not kept in `results/`): the deposits filled both accounts and every later guard passed |
 | The contract tests catch a broken rule | `early_count` and `ack_before_apply` fail *return before effect* 100/100, `late_clock` fails *clock read late* 100/100, every hold met and each with a wrong edge; the controls pass 400/400 with every hold they can meet met (0 errors). A hold a correct driver can always meet waits five times as long as one it can't |
-| Without them, a broken count or clock mostly passes | out of 200 runs at `k > 1`: `early_count` failed 12 case runs, 26 walk runs and 26 walk-and-probe runs; `late_clock` 19, 33 and 27; every failure with a wrong edge. 40 walk runs with a wrong edge passed |
-| A `Took` before the effect mostly fails anyway | `ack_before_apply` failed 200 of 200 case runs (60 with no wrong edge) and 138 of 200 walk runs (33) at `k > 1`, and 69 of 100 walks at `k = 1`: a later step saw the deposit missing |
+| Without them, a broken count or clock mostly passes | out of 200 runs at `k > 1`: `early_count` failed 12 case runs, 26 walk runs and 26 walk-and-probe runs (0 of each 100 walks at `k = 2`, 26 at `k = 4`); `late_clock` 19, 33 and 27 (13 and 20, 12 and 15 by `k`); every failure with a wrong edge. 40 walk runs and 42 walk-and-probe runs with a wrong edge passed |
+| A `Took` before the effect mostly fails anyway | `ack_before_apply` failed 200 of 200 case runs (60 with no wrong edge) and 138 of 200 walk runs (33) at `k > 1`, and 69 of 100 one-lane walks: a later step saw the deposit missing |
 | `k = 1` first means F0001's replay | `ack_before_apply` passed all 700 `1 fresh` runs and failed 500 of 700 `1 replay` runs, every case with a deposit; the applier was held until the step's state was read, so the catch doesn't rest on timing |
 | Cost | about 6 ms per `spock trace`; at most 6 candidate (state, cut) pairs |
 
@@ -699,7 +729,9 @@ order:
 
 ## Future possibilities
 
-- **Guard cases in lanes by footprint** (F0006), after F0002.
+- **Guard cases in lanes on separate keys** (F0006), staged: first whether walks already
+  catch the bugs it targets, and its non-interference oracle (a case as expected alone and
+  missed beside cases on other keys).
 - **Probing from the barrier's state.** A rig that can snapshot and restore its system
   could probe every input from the barrier's own state, as F0001 does per state, instead of
   in sequence.
