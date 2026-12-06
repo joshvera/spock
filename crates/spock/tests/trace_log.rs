@@ -233,3 +233,30 @@ fn the_json_report_says_why_a_mapped_line_fails() {
     let report: Value = serde_json::from_str(&run.stdout).expect("a JSON report");
     assert!(run.stdout.contains("\"not_next\""), "{report}");
 }
+
+#[test]
+fn mapped_logs_merge_by_their_ids_as_slice_3_merges_logs() {
+    let dir = setup("a.jsonl", &[r#"{"line":{"Bumped":{"who":"a","value":1}},"sends":"m1"}"#]);
+    let b = |second: &str| {
+        let lines = [r#"{"line":{"Saw":{"value":1}},"receives":"m1"}"#, second];
+        std::fs::write(dir.path().join("b.jsonl"), lines.join("\n") + "\n").unwrap();
+        spock(
+            dir.path(),
+            &[
+                "trace",
+                "counter.spock",
+                "--log",
+                "a=a.jsonl",
+                "--log",
+                "b=b.jsonl",
+                "--model",
+                "two",
+            ],
+        )
+    };
+    let run = b(r#"{"line":{"Bumped":{"who":"b","value":2}}}"#);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let run = b(r#"{"line":{"Bumped":{"who":"b","value":1}}}"#);
+    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("matches b line 2"), "{}", run.stdout);
+}

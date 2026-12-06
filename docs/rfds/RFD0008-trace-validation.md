@@ -588,10 +588,68 @@ pub struct Rejected { pub line: Option<u32>, /* the reason */ }
    - `spock_trace` with `check` (9b1b3da).
 2. **Slice 2:** logs in a system's own terms, mapped to steps by a spock action, checked
    against TLC on EWD998ChanTrace.
-3. **Slice 3:** several logs merged in their causal order by vector clocks, and a depth-first
-   mode for traces that say little.
+3. **Slice 3, on the fork branch `rfd0008-slice3-merge` (not upstream):** several logs of one
+   run, searched in every order their clocks and ids allow, and a depth-first mode. See
+   "Several logs" below.
 4. **Slice 4:** test generation from the spec: behaviors written out to drive an
    implementation, and the actions a set of traces covers.
+
+### Several logs (slice 3)
+
+A run of a distributed system writes several logs, each in its own order: a process's, a
+node's, a service's. No sort of them is exact. TLA+ trace validation merges logs into one
+order before TLC checks it, by a scalar clock [TV], by one file on one machine [ETCD], or by
+one topological sort of vector clocks that breaks ties as a hash map iterates
+(EWD998ChanTrace's `CausalOrder`). Each is right only when the actions it puts in an order
+they didn't take commute in the spec. spock searches every order instead.
+
+```console
+$ spock trace inbox.spock --log trusted=trusted.jsonl --log orchestrator=orchestrator.jsonl
+in the order trusted:2 trusted:3 orchestrator:2 orchestrator:3 orchestrator:4 orchestrator:5
+two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 generated in 0.00 s)
+```
+
+- **What orders the logs.** Each log's own order, and edges between them, from keys a JSON
+  line may have besides its event:
+  - `"clock": {"a": 3, "b": 1}`, a vector clock: the line follows every line of `b` whose own
+    entry is at most 1. A log whose lines carry no entry of their own counts its steps from 1.
+    A clock that counts events the log doesn't write down still works, since a line follows
+    the last line the entry covers.
+  - `"sends": "d-17"` and `"receives": "d-17"`: each receive follows the id's send. An id is
+    sent once. A receive no log sends is a warning, and orders nothing.
+
+  Nothing else orders them. Timestamps don't, as RFD0014 says of telemetry: different
+  machines' clocks disagree. The front end makes the edges, `spock_ir::Logs { logs, edges }`,
+  each with what it rests on (`Order::Clock`, `Order::Join(id)`, `Order::Given`), and the
+  engine reads no clock. `Event` and `Trace` are unchanged.
+- **Matching.** A behavior matches the logs when it matches some interleaving of their events
+  that keeps each log's order and every edge. Every log's first event is what it saw of the
+  initial state, and the initial state matches all of them. Hidden steps come between any two
+  events, as in one trace.
+- **The search.** Over pairs of a state and a cut, how many events of each log are matched,
+  as linearizability checkers search a state and the operations linearized (Lowe; Porcupine).
+  Two orders that reach the same state at the same cut are the same from there on, so each
+  pair is kept once, and the answer stays exact. An event is ready when the cut covers its
+  required cut: every event before it by the edges, closed transitively. Edges that order an
+  event before itself are an error. Breadth first goes a layer at a time, every cut with the
+  same number of events matched, and with one log is slice 1's search: `step_many` takes the
+  events ready at a cut together, and runs `next` once a state for all of them.
+- **Depth first** (`--depth-first`, one trace too) keeps every (state, cut) it has seen and
+  stops at the first behavior that matches every event: CCF's case, where breadth first took
+  an hour and depth first under a second [CCF §6.4]. A rejection still visits every pair, so
+  it gives breadth first's answer. It checks invariants and properties only on the states it
+  visits, so a match under it says nothing of the states it didn't.
+- **A rejection** names the event the furthest order stops at, why from the states there, as
+  for one trace, and every cut that far: each log's position, whether its next event is
+  ready, and whether any state takes it. `matched` is the most events any order matched.
+- **Cost.** The cuts are at most the product of the logs' lengths, and with few logs that
+  are mostly ordered, far fewer: deciding a match is NP-complete in general, and tractable for
+  a fixed number of logs (Gibbons and Korach; Lee and Mathur 2026). A partial-order reduction,
+  taking only a log's next event when it is independent of every other log's, is the next
+  step once actions' footprints say which commute.
+- **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
+  what a session's frontier is; coverage gates (`--require-*`) apply to one trace; the JSON
+  report is the engine's `LogsReport` as is, not an RFD0003 report.
 
 ## Drawbacks
 
