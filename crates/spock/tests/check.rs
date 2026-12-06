@@ -39,6 +39,23 @@ fn json(args: &[&str]) -> (i32, Value) {
     (run.code, report)
 }
 
+/// The JSON report counts the distinct states of each depth or less, so two runs compare
+/// at equal depth, and says how the seen set stored them; a budget stop still has both.
+#[test]
+fn a_report_counts_the_states_of_each_depth() {
+    let (code, full) = json(&["check", "specs/two_phase.spock"]);
+    assert_eq!(code, 0, "{full}");
+    let by_depth: Vec<u64> = serde_json::from_value(full["distinct_by_depth"].clone()).unwrap();
+    assert_eq!(by_depth.len() as u64, full["depth"].as_u64().unwrap(), "{full}");
+    assert_eq!(by_depth.last().copied(), full["distinct"].as_u64(), "{full}");
+    assert!(by_depth.windows(2).all(|w| w[0] < w[1]), "{by_depth:?}");
+    assert!(["plain", "packed"].contains(&full["seen_set"].as_str().unwrap()), "{full}");
+    let (_, cut) = json(&["check", "specs/two_phase.spock", "--max-distinct", "100"]);
+    let cut_by_depth: Vec<u64> = serde_json::from_value(cut["distinct_by_depth"].clone()).unwrap();
+    assert!(!cut_by_depth.is_empty() && cut_by_depth.len() < by_depth.len(), "{cut}");
+    assert_eq!(cut_by_depth[..], by_depth[..cut_by_depth.len()], "the same levels, cut short");
+}
+
 #[test]
 fn a_complete_run_says_how_much_it_explored() {
     let run = spock(&["check", "specs/two_phase.spock"]);
@@ -1060,6 +1077,7 @@ fn a_spent_budget_reports_the_same_on_any_number_of_workers() {
             .expect("spock runs");
         let mut report: Value = serde_json::from_slice(&output.stdout).expect("a report");
         report.as_object_mut().expect("an object").remove("seconds");
+        report["coverage"].as_object_mut().expect("coverage").remove("seconds");
         report
     };
     assert_eq!(run("1"), run("4"));
@@ -1219,6 +1237,9 @@ fn cover_values_finds_a_state_for_each_value_of_a_let() {
         json!({"action": "State::take", "args": [1]})
     );
     assert_eq!(report["coverage"]["searches"], json!(2));
+    // The coverage's time counts both searches; `seconds` only the model's own.
+    let (cover, model) = (&report["coverage"]["seconds"], &report["seconds"]);
+    assert!(cover.as_f64().unwrap() >= model.as_f64().unwrap(), "{cover} vs {model}");
 }
 
 /// `--cover all` finds every family's goals in one more search, and each family's goals are

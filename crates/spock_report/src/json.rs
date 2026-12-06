@@ -184,6 +184,14 @@ struct Json<'a> {
     depth: u32,
     seconds: f64,
     unchecked: &'a [String],
+    /// How the search stored the states it saw: `plain`, `keyed` (under a symmetry) or
+    /// `packed` (RFD0004). Absent when no search ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seen_set: Option<&'static str>,
+    /// Distinct states of each depth or less, from depth 1 (the initial states), as far as
+    /// the search got. Absent when no search ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distinct_by_depth: Option<&'a [u64]>,
     trace: Vec<Step<'a>>,
     /// A branching prefix or an initial state outside a probability region is not a violating run.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -258,6 +266,8 @@ pub fn report(
         depth: report.depth,
         seconds: report.elapsed.as_secs_f64(),
         unchecked: &report.unchecked,
+        seen_set: report.search.as_ref().map(|s| s.seen.as_str()),
+        distinct_by_depth: report.search.as_ref().map(|s| &s.distinct_by_depth[..]),
         trace: report.outcome.trace().iter().map(|state| Step { program, state }).collect(),
         trace_kind: match report.outcome {
             Outcome::TemporalViolated { ending: Ending::Branch, .. } => Some("branching_prefix"),
@@ -637,6 +647,8 @@ pub fn spec_error(
         depth: 0,
         seconds: 0.0,
         unchecked: &[],
+        seen_set: None,
+        distinct_by_depth: None,
         trace: Vec::new(),
         trace_kind: None,
         back_to: None,

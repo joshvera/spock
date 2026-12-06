@@ -29,6 +29,11 @@ use crate::{
 
 type R<T> = std::result::Result<T, Error>;
 
+/// The most loop iterations a closed comprehension may take to be worked out while
+/// compiling (`closed_value`): about a tenth of a second on the VM's loop. One that takes
+/// more is computed where it runs, as any other.
+const CLOSED_BUDGET: u64 = 1 << 20;
+
 /// The most instructions a model compiles to.
 const MAX_INSTS: usize = 1 << 23;
 /// The most calls inlined inside one another before emitting a subroutine call (`CallFn`)
@@ -672,7 +677,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// times, as a function called for each cell of each state, uses the value instead.
     /// `None` if working it out fails: the code then fails where and if it runs, as before.
     /// It runs on the VM's loop, which is equal to the machine code (RFD0011) and needs none
-    /// compiled for a run this short.
+    /// compiled for a run this short, within [`CLOSED_BUDGET`] loop iterations: past them it
+    /// is `None` too, so a large comprehension costs no more to compile than any other.
     fn closed_value(&mut self, e: &Expr, locals: usize) -> Option<Word> {
         let main = std::mem::take(&mut self.code);
         let fns = std::mem::take(&mut self.fns);
@@ -694,7 +700,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.span = span;
         let result = result?;
         code.resolve();
-        let mut vm = Vm::new(&code, 0);
+        let mut vm = Vm::budgeted(&code, 0, CLOSED_BUDGET);
         vm.run(self.heap, &Entry { at, result }, &[], &mut |_, _, _| Ok(true)).ok()?;
         Some(vm.regs[result as usize])
     }

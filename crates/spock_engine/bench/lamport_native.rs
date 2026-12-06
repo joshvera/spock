@@ -12,10 +12,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
-use spock_engine::{
-    hash,
-    seen::{Inserted, SeenSet, StateId},
-};
+use spock_engine::seen::{Inserted, PlainSeen, Seen, StateId};
 
 const N: usize = 3;
 const MAX_CLOCK: u8 = 6;
@@ -185,7 +182,7 @@ impl St {
 }
 
 struct Shared {
-    set: SeenSet,
+    set: PlainSeen,
     frontier: RwLock<Vec<StateId>>,
     found: Vec<Mutex<Vec<StateId>>>,
     cursor: AtomicUsize,
@@ -217,7 +214,7 @@ fn worker(shared: &Shared, barrier: &Barrier, id: usize) {
             }
             for &sid in &frontier[from..(from + CLAIM).min(frontier.len())] {
                 // SAFETY: the frontier holds ids this set returned.
-                let cur = St::unpack(unsafe { shared.set.get(sid) });
+                let cur = St::unpack(&unsafe { shared.set.state(sid) });
                 let mut any = false;
                 cur.successors(|succ| {
                     any = true;
@@ -229,7 +226,7 @@ fn worker(shared: &Shared, barrier: &Barrier, id: usize) {
                         return;
                     }
                     let words = succ.pack();
-                    if let Inserted::New(new) = writer.insert(&words, hash::words(&words), 0) {
+                    if let Inserted::New(new) = writer.put(&words, 0) {
                         if !succ.invariants_hold() {
                             shared.failed.store(true, Ordering::Relaxed);
                         }
@@ -268,7 +265,7 @@ fn main() {
         let init = St { clock: [1; N], ..St::default() };
         assert!(init.in_model() && init.invariants_hold());
         let shared = Shared {
-            set: SeenSet::new(WORDS, 21, t + 1),
+            set: PlainSeen::new(WORDS, 21, t + 1),
             frontier: RwLock::new(Vec::new()),
             found: (0..t).map(|_| Mutex::new(Vec::new())).collect(),
             cursor: AtomicUsize::new(0),
@@ -279,9 +276,7 @@ fn main() {
         };
         let mut boot = shared.set.writer(t);
         let words = init.pack();
-        let Inserted::New(first) = boot.insert(&words, hash::words(&words), 0) else {
-            unreachable!()
-        };
+        let Inserted::New(first) = boot.put(&words, 0) else { unreachable!() };
         shared.frontier.write().unwrap().push(first);
         let barrier = Barrier::new(t);
         std::thread::scope(|s| {
