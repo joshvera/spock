@@ -257,13 +257,14 @@ impl Shape {
                 if other == log {
                     continue;
                 }
-                let before = self.required[event][other];
+                // Every log's first event, the initial state, is matched before any step.
+                let before = self.required[event][other].max(1);
                 if before < self.len(other) {
                     return Err(format!(
                         "a refused input after event {} of {} must come after every event of every other log, and event {} of {} isn't before it",
                         probe.after,
                         name(logs, log),
-                        before.max(1),
+                        before + 1,
                         name(logs, other)
                     ));
                 }

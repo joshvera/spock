@@ -146,3 +146,10 @@ fn types_lanes_adds_a_shared_step_trait_beside_the_driver() {
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("needs --driver"), "{text}");
 }
+
+#[test]
+fn a_lane_with_only_its_initial_line_precedes_every_refusal() {
+    let args = ["--log", "a=empty_lane.jsonl", "--log", "last=empty_last.jsonl", "--strict"];
+    let (code, text) = trace(&args);
+    assert_eq!(code, 0, "{text}");
+}

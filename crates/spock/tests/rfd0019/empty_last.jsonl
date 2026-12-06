@@ -1,0 +1,4 @@
+{"state": {"bal": {"A": 0, "B": 0}}}
+{"stutter": true, "state": {"bal": {"A": 0, "B": 0}}}
+{"refused": true, "action": "State::transfer", "args": ["A", "B", 1]}
+{"stutter": true, "state": {"bal": {"A": 0, "B": 0}}}
