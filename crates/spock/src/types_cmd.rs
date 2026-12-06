@@ -10,6 +10,9 @@ use spock_ir::{Action, Program, Temporal, Ty, Type, TypeDefKind, TypeId, positio
 
 use crate::{SPEC_ERROR, load};
 
+/// Clap's exit code for a misused flag.
+const USAGE: u8 = 2;
+
 #[derive(clap::Args)]
 pub struct TypesArgs {
     /// The `.spock` file.
@@ -35,6 +38,10 @@ enum Lang {
 }
 
 pub fn run(args: TypesArgs) -> ExitCode {
+    if args.driver && matches!(args.lang, Lang::Rust) {
+        eprintln!("--driver is for --lang ts: --lang rust always emits the driver");
+        return ExitCode::from(USAGE);
+    }
     let (_, program) = match load(&args.spec, args.model.as_deref()) {
         Ok(loaded) => loaded,
         Err(not) => {
@@ -58,7 +65,9 @@ pub fn run(args: TypesArgs) -> ExitCode {
     }
 }
 
-fn generate(program: &Program, driver: bool) -> Result<String, String> {
+/// Refuses a model `spock trace` can't check, which no generated driver or trace type can
+/// serve: one with no `init` and `next`, a random model, or a branching or past property.
+pub fn traceable(program: &Program) -> Result<(), String> {
     let init = &program.actions[program.model.init.index()];
     if init.name == "init (no states)" {
         return Err("a trace needs a model with `init` and `next`".into());
@@ -79,7 +88,12 @@ fn generate(program: &Program, driver: bool) -> Result<String, String> {
             }
         }
     }
+    Ok(())
+}
 
+fn generate(program: &Program, driver: bool) -> Result<String, String> {
+    traceable(program)?;
+    let init = &program.actions[program.model.init.index()];
     let step_names = spock_engine::trace::step_actions(program);
     let state_actions: Vec<_> = program
         .actions
@@ -384,7 +398,7 @@ impl Generator<'_> {
             inputs: crate::inputs::Domains,
         }
         let consts = crate::inputs::constants(program);
-        let mut methods = Vec::new();
+        let mut methods: Vec<Step> = Vec::new();
         for action in steps {
             let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
             let locals = &action.locals[skip..action.params as usize];
@@ -392,12 +406,16 @@ impl Generator<'_> {
                 .iter()
                 .map(|p| Ok((ts_ident(&p.name), self.ty(p.ty, Shape::Whole)?)))
                 .collect::<Result<Vec<_>, String>>()?;
+            distinct(
+                &format!("parameters of {}", action.name),
+                locals.iter().zip(&params).map(|(l, (p, _))| (l.name.as_str(), p.clone())),
+            )?;
             let short = action.name.rsplit("::").next().unwrap_or(&action.name);
             let unique =
                 steps.iter().filter(|a| a.name.rsplit("::").next() == Some(short)).count() == 1;
             let method = if !unique || !is_ts_ident(short) {
                 quote(&action.name)
-            } else if ["init", "observe"].contains(&short) {
+            } else if ["init", "observe", "close"].contains(&short) {
                 format!("{short}_action")
             } else {
                 short.to_string()
@@ -412,6 +430,10 @@ impl Generator<'_> {
             });
         }
 
+        distinct(
+            "driver methods",
+            methods.iter().map(|m| (m.name.as_str(), m.method.trim_matches('"').to_string())),
+        )?;
         out.push_str(
             "// Driver (`--driver`): what a test implements to drive the system under test from\n\
              // the model's behaviors. Arguments are written as the trace writes them.\n\n\
@@ -437,10 +459,30 @@ impl Generator<'_> {
         }
 
         out.push_str(
-            "/**\n * Build a fresh system in an initial state, take each step of `next`, and read the\n\
-             \x20* state back through the implementation's own API, never from the model. A step that\n\
-             \x20* rejects is one the system refused. Adding an action to the model breaks the build\n\
-             \x20* until it's here.\n */\n\
+            "/** What a driver did with a step. */\n\
+             export type Applied =\n\
+             \x20 /** The system took the step, and its effects show in `observe()` now. */\n\
+             \x20 | { readonly kind: \"took\" }\n\
+             \x20 /** The system refused the step and changed nothing. The reason is for people only. */\n\
+             \x20 | { readonly kind: \"refused\"; readonly reason: string }\n\
+             \x20 /** The driver can't give this step to the system: the run is skipped and counted. */\n\
+             \x20 | { readonly kind: \"unsupported\"; readonly reason: string };\n\n\
+             export const Applied = {\n\
+             \x20 took: { kind: \"took\" } as Applied,\n\
+             \x20 refused: (reason: string): Applied => ({ kind: \"refused\", reason }),\n\
+             \x20 unsupported: (reason: string): Applied => ({ kind: \"unsupported\", reason }),\n\
+             } as const;\n\n\
+             /**\n * The driver itself failed: a bug in the test or its setup, never a verdict on the system.\n\
+             \x20* Any rejection of a driver's promise aborts the run; this class names the usual one.\n */\n\
+             export class DriverError extends Error {\n\
+             \x20 override name = \"DriverError\";\n\
+             }\n\n\
+             /**\n * Build a fresh system in an initial state, take each step of `next`, and read the\n\
+             \x20* state back through the implementation's own API, never from the model. A step resolves\n\
+             \x20* once it is done: `took` means its effects show in `observe()` already, so a driver for an\n\
+             \x20* asynchronous system waits before resolving. A refusal by the system resolves\n\
+             \x20* `Applied.refused(reason)`; a rejection is the driver's failure and aborts the run.\n\
+             \x20* Adding an action to the model breaks the build until it's here.\n */\n\
              export interface Driver {\n\
              \x20 /**\n\
              \x20  * A fresh system in `state`, an initial state of the model. A system with one fixed\n\
@@ -452,7 +494,7 @@ impl Generator<'_> {
             let params: Vec<String> = m.params.iter().map(|(p, t)| format!("{p}: {t}")).collect();
             writeln!(
                 out,
-                "  /** Take a step of `{}`. */\n  {}({}): Promise<void>;",
+                "  /** Take a step of `{}`. */\n  {}({}): Promise<Applied>;",
                 m.name.replace("*/", "* /"),
                 m.method,
                 params.join(", ")
@@ -460,15 +502,12 @@ impl Generator<'_> {
             .unwrap();
         }
         out.push_str(
-            "  /**\n\
-             \x20  * The implementation's state now. A field left out is unknown to the trace checker. If\n\
-             \x20  * the system applies steps asynchronously, wait here until the last step shows.\n\
-             \x20  */\n\
+            "  /** The implementation's state now. A field left out is unknown to the trace checker. */\n\
              \x20 observe(): Promise<StateObservation>;\n\
              \x20 /** Tear the system down after a run (servers, timers), if it holds any. */\n\
              \x20 close?(): Promise<void>;\n}\n\n\
              /** Take `step`'s step on `driver`. */\n\
-             export function dispatch(driver: Driver, step: Action): Promise<void> {\n\
+             export function dispatch(driver: Driver, step: Action): Promise<Applied> {\n\
              \x20 switch (step.action) {\n",
         );
         for m in &methods {
@@ -481,10 +520,11 @@ impl Generator<'_> {
                 .unwrap();
         }
         out.push_str(
-            "    default: {\n\
-             \x20     const other: never = step;\n\
-             \x20     return Promise.reject(new Error(`no step action is named ${(other as { action: string }).action}`));\n\
-             \x20   }\n  }\n}\n\n",
+            "    default:\n\
+             \x20     // Only a value cast to Action gets here: the generator emits a case per action.\n\
+             \x20     return Promise.reject(\n\
+             \x20       new DriverError(`no step action is named ${(step as { action: string }).action}`),\n\
+             \x20     );\n  }\n}\n\n",
         );
 
         // Inputs: each action's argument domains, multiplied out by `Action.all()`.
@@ -531,10 +571,10 @@ impl Generator<'_> {
              \x20 /** The action a trace line or a pinned step names, by its full or short name. */\n\
              \x20 fromStep(action: string, args: readonly unknown[] | null = []): Action {\n\
              \x20   const step = Object.prototype.hasOwnProperty.call(STEPS, action) ? STEPS[action] : undefined;\n\
-             \x20   if (step === undefined) throw new Error(`no step action is named ${action}`);\n\
+             \x20   if (step === undefined) throw new DriverError(`no step action is named ${action}`);\n\
              \x20   const given = args ?? [];\n\
              \x20   if (given.length !== step[1]) {\n\
-             \x20     throw new Error(`${action} takes ${step[1]} arguments, not ${given.length}`);\n\
+             \x20     throw new DriverError(`${action} takes ${step[1]} arguments, not ${given.length}`);\n\
              \x20   }\n\
              \x20   return { action: step[0], args: given } as unknown as Action;\n\
              \x20 },\n",
@@ -651,6 +691,24 @@ fn type_names(program: &Program) -> Vec<String> {
             },
         )
         .collect()
+}
+
+/// Refuses two of the model's names that become one TypeScript name.
+fn distinct<'a>(
+    what: &str,
+    names: impl IntoIterator<Item = (&'a str, String)>,
+) -> Result<(), String> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for (model, ts) in names {
+        if let Some(other) = seen.insert(ts.clone(), model) {
+            return Err(format!(
+                "{what}: {} and {} are both `{ts}` in TypeScript; rename one",
+                quote(other),
+                quote(model)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn tuple(items: &[String]) -> String {

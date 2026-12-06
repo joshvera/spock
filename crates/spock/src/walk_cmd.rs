@@ -1,8 +1,13 @@
 //! `spock walk X.spock --seed N [--steps K] [--model NAME] [--json]`: a random walk through a
 //! model, from an initial state, of at most K steps, each chosen at random among the steps
-//! that change the state ([`spock_engine::walk`]). The walk is printed as `spock check --json`
-//! prints a behavior, so its steps' actions and arguments are a test's inputs. It ends sooner
-//! at a state with no step but stutters, and says so.
+//! that change the state, an action first and then one of its moves
+//! ([`spock_engine::walk`]). The walk is printed as `spock check --json` prints a behavior,
+//! so its steps' actions and arguments are a test's inputs. It ends sooner at a state with no
+//! step but stutters, and says so: `stopped` is `limit` or `no_moves`. `ambiguous` lists the
+//! steps whose input the model also takes to another state, which a replay can't pin.
+//!
+//! Exit codes: 0 for a walk, `spock check`'s for a problem in the initial states, and 150
+//! for a model it refuses (a symmetry, constraints, no initial state) or a spec error.
 //!
 //! The same binary, spec, model, seed and step count give the same walk; editing the spec may
 //! change it. Keep a walk's inputs, not its seed.
@@ -48,8 +53,23 @@ pub fn run(args: WalkArgs) -> ExitCode {
     };
     // One worker: a walk explores one behavior, and only the initial states are searched.
     let options = Options { workers: 1, progress: false, ..Options::default() };
-    let walk = spock_engine::walk::Walk { seed: args.seed, steps: args.steps };
-    let (report, coverage) = spock_engine::walk(&program, &options, walk);
+    let walk =
+        spock_engine::walk::Walk { seed: args.seed, steps: args.steps, ..Default::default() };
+    let report = spock_engine::walk(&program, &options, &walk);
+    let walked = walk.found.into_inner().expect("the walk");
+    if let Some(why) = walked.refused {
+        if args.json {
+            let out = serde_json::json!({
+                "version": 1,
+                "spec": spec,
+                "model": program.model.name,
+                "refused": {"kind": why.kind(), "message": why.message("walk")},
+            });
+            println!("{out}");
+        }
+        eprintln!("spock walk: {}", why.message("walk"));
+        return ExitCode::from(SPEC_ERROR);
+    }
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
@@ -57,41 +77,41 @@ pub fn run(args: WalkArgs) -> ExitCode {
         Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
         _ => None,
     };
-    let code = ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
-    let Some(coverage) = coverage.filter(|_| report.outcome == Outcome::Ok) else {
+    if report.outcome != Outcome::Ok {
         if args.json {
             println!("{}", json::report(spec, &program, &report, location));
         } else {
             print!("{}", spock_report::check(&sources, &report));
         }
-        return code;
-    };
-    let taken = coverage.depth;
-    let stopped = if taken < args.steps as usize { "no_moves" } else { "limit" };
+        return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
+    }
+    let taken = walked.trace.len().saturating_sub(1);
     if args.json {
-        let text = json::coverage_report(spec, &program, &report, Some(&coverage), location);
-        let full: serde_json::Value = serde_json::from_str(&text).expect("a report is JSON");
         let out = serde_json::json!({
-            "version": full["version"],
-            "spec": full["spec"],
-            "model": full["model"],
+            "version": 1,
+            "spec": spec,
+            "model": program.model.name,
             "seed": args.seed,
             "steps": args.steps,
             "taken": taken,
-            "stopped": stopped,
-            "trace": full["coverage"]["actions"][0]["trace"],
+            "stopped": walked.stopped.name(),
+            "ambiguous": walked.ambiguous,
+            "trace": json::trace_json(&program, &walked.trace),
         });
         println!("{out}");
     } else {
-        let (_, trace) = &coverage.witnesses[0];
-        for (i, state) in trace.iter().enumerate().skip(1) {
+        for (i, state) in walked.trace.iter().enumerate().skip(1) {
             let name = state.action.map_or("?", |id| program.actions[id.index()].name.as_str());
             let args: Vec<String> =
                 state.args.iter().map(|a| json::value_json(&program, a).to_string()).collect();
-            println!("{i:>4} {name}({})", args.join(", "));
+            let mark = if walked.ambiguous.contains(&i) { "  (ambiguous)" } else { "" };
+            println!("{i:>4} {name}({}){mark}", args.join(", "));
         }
-        let why = if stopped == "limit" { "the step limit" } else { "a state with no move" };
+        let why = match walked.stopped {
+            spock_engine::walk::Stopped::Limit => "the step limit",
+            spock_engine::walk::Stopped::NoMoves => "a state with no move",
+        };
         println!("walk seed {}: {taken} steps, stopped at {why}", args.seed);
     }
-    code
+    ExitCode::SUCCESS
 }

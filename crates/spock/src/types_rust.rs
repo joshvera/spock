@@ -12,21 +12,44 @@ use spock_ir::{Action, Program, Ty, Type, TypeDefKind, TypeId, positional};
 
 /// Rust's strict and reserved keywords, which need `r#` as identifiers.
 const KEYWORDS: &[&str] = &[
-    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
-    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
-    "static", "struct", "trait", "true", "type", "unsafe", "use", "where", "while", "async",
-    "await", "dyn", "abstract", "become", "box", "do", "final", "macro", "override", "priv",
-    "typeof", "unsized", "virtual", "yield", "try", "gen",
+    "as", "break", "const", "continue", "else", "enum", "extern", "false", "fn", "for", "if",
+    "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static",
+    "struct", "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn",
+    "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof", "unsized",
+    "virtual", "yield", "try", "gen",
 ];
 
 /// The driver's own methods, which an action's method can't be named.
-const RESERVED_METHODS: &[&str] = &["init", "observe"];
+const RESERVED_METHODS: &[&str] = &["init", "observe", "close"];
+
+/// Names the generated module declares or uses unqualified in the type namespace, which a
+/// model's type can't take.
+const RESERVED_TYPES: &[&str] = &[
+    "State",
+    "Observation",
+    "Action",
+    "Applied",
+    "DriverError",
+    "Driver",
+    "Map",
+    "BitVec",
+    "SpockOption",
+    "Serialize",
+    "Deserialize",
+    "Box",
+    "Vec",
+    "Option",
+    "Result",
+    "String",
+    "Some",
+    "None",
+    "Ok",
+    "Err",
+    "Self",
+];
 
 pub fn generate(program: &Program) -> Result<String, String> {
-    let init = &program.actions[program.model.init.index()];
-    if init.name == "init (no states)" {
-        return Err("a driver needs a model with `init` and `next`".into());
-    }
+    crate::types_cmd::traceable(program)?;
     let step_names = spock_engine::trace::step_actions(program);
     let steps: Vec<&Action> = program
         .actions
@@ -41,9 +64,19 @@ pub fn generate(program: &Program) -> Result<String, String> {
         })
         .map(|(_, action)| action)
         .collect();
+    let names = type_names(program);
+    distinct(
+        "types",
+        program
+            .types
+            .iter()
+            .zip(&names)
+            .map(|(def, name)| (def.name.as_str(), name.clone()))
+            .chain(RESERVED_TYPES.iter().map(|n| ("(generated)", n.to_string()))),
+    )?;
     let mut g = Gen {
         program,
-        names: type_names(program),
+        names,
         pending: BTreeSet::new(),
         emitted: BTreeSet::new(),
         uses_map: false,
@@ -69,6 +102,10 @@ pub fn generate(program: &Program) -> Result<String, String> {
     let TypeDefKind::Struct(fields) = &program.def(program.state).kind else {
         return Err("the state isn't a struct".into());
     };
+    distinct(
+        &format!("fields of {}", program.def(program.state).name),
+        fields.iter().map(|f| (f.name.as_str(), ident(&snake(&f.name)))),
+    )?;
     out.push_str(
         "/// What a test read of the implementation's state. A field left `None` is unknown to\n\
          /// the trace checker; with `--require-all-fields` every field must be observed.\n\
@@ -87,32 +124,44 @@ pub fn generate(program: &Program) -> Result<String, String> {
     }
     out.push_str("}\n\n");
 
-    // The actions, with typed arguments, and how a pinned or generated step names them.
+    // The actions, with typed arguments, and how a pinned or generated step names them. An
+    // action is named by its short name where that is unique, else by its full name.
     let mut methods = Vec::new();
     for action in &steps {
         let short = action.name.rsplit("::").next().unwrap_or(&action.name);
-        let mut method = snake(short);
+        let unique =
+            steps.iter().filter(|a| a.name.rsplit("::").next() == Some(short)).count() == 1;
+        let base = if unique { short } else { action.name.as_str() };
+        let mut method = snake(base);
         if RESERVED_METHODS.contains(&method.as_str()) {
             method.push_str("_action");
         }
         let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
-        let params = action.locals[skip..action.params as usize]
+        let locals = &action.locals[skip..action.params as usize];
+        distinct(
+            &format!("parameters of {}", action.name),
+            locals.iter().map(|p| (p.name.as_str(), ident(&snake(&p.name)))),
+        )?;
+        let params = locals
             .iter()
             .map(|p| Ok((ident(&snake(&p.name)), g.ty(p.ty)?)))
             .collect::<Result<Vec<_>, String>>()?;
-        methods.push((
-            action.name.clone(),
-            short.to_string(),
-            pascal(short),
-            ident(&method),
+        methods.push(Method {
+            name: action.name.clone(),
+            short: short.to_string(),
+            unique,
+            variant: ident(&pascal(base)),
+            method: ident(&method),
             params,
-        ));
+        });
     }
+    distinct("actions", methods.iter().map(|m| (m.name.as_str(), m.variant.clone())))?;
+    distinct("driver methods", methods.iter().map(|m| (m.name.as_str(), m.method.clone())))?;
     out.push_str(
         "/// A step of `next`, as a test drives it: the action and its arguments after `self`.\n\
          #[derive(Clone, Debug, PartialEq, Eq)]\npub enum Action {\n",
     );
-    for (name, _, variant, _, params) in &methods {
+    for Method { name, variant, params, .. } in &methods {
         writeln!(out, "    /// `{name}`").unwrap();
         if params.is_empty() {
             writeln!(out, "    {variant},").unwrap();
@@ -123,7 +172,7 @@ pub fn generate(program: &Program) -> Result<String, String> {
     }
     out.push_str("}\n\nimpl Action {\n");
     out.push_str("    /// The action's name, as the trace names it.\n    pub fn name(&self) -> &'static str {\n        match self {\n");
-    for (name, _, variant, _, params) in &methods {
+    for Method { name, variant, params, .. } in &methods {
         let pat = if params.is_empty() { String::new() } else { " { .. }".into() };
         writeln!(out, "            Action::{variant}{pat} => {},", quote(name)).unwrap();
     }
@@ -131,13 +180,10 @@ pub fn generate(program: &Program) -> Result<String, String> {
     out.push_str(
         "    /// The arguments as a trace line's `args`.\n    pub fn args(&self) -> serde_json::Value {\n        match self {\n",
     );
-    for (_, _, variant, _, params) in &methods {
-        let names: Vec<_> = params.iter().map(|(p, _)| p.clone()).collect();
-        let pat =
-            if params.is_empty() { String::new() } else { format!(" {{ {} }}", names.join(", ")) };
-        let values: Vec<_> = names
-            .iter()
-            .map(|n| format!("serde_json::to_value({n}).expect(\"an argument is JSON\")"))
+    for Method { variant, params, .. } in &methods {
+        let pat = bindings(params);
+        let values: Vec<_> = (0..params.len())
+            .map(|i| format!("serde_json::to_value(a{i}).expect(\"an argument is JSON\")"))
             .collect();
         writeln!(
             out,
@@ -156,13 +202,12 @@ pub fn generate(program: &Program) -> Result<String, String> {
          \x20       let _ = &arg;\n\
          \x20       match action {\n",
     );
-    for (name, short, variant, _, params) in &methods {
-        let pats =
-            if steps.iter().filter(|a| a.name.rsplit("::").next() == Some(short)).count() == 1 {
-                format!("{} | {}", quote(name), quote(short))
-            } else {
-                quote(name)
-            };
+    for Method { name, short, unique, variant, params, .. } in &methods {
+        let pats = if *unique && short != name {
+            format!("{} | {}", quote(name), quote(short))
+        } else {
+            quote(name)
+        };
         if params.is_empty() {
             writeln!(out, "            {pats} => Ok(Action::{variant}),").unwrap();
         } else {
@@ -233,33 +278,79 @@ pub fn generate(program: &Program) -> Result<String, String> {
 
     // The driver.
     out.push_str(
-        "/// What a test implements to drive the system under test from a model's behaviors: build\n\
+        "/// What a driver did with a step.\n\
+         #[derive(Clone, Debug, PartialEq, Eq)]\n\
+         pub enum Applied {\n\
+         \x20   /// The system took the step, and its effects show in `observe` now.\n\
+         \x20   Took,\n\
+         \x20   /// The system refused the step and changed nothing. The reason is for people only:\n\
+         \x20   /// nothing reads it to decide a verdict.\n\
+         \x20   Refused(String),\n\
+         \x20   /// The driver can't give this step to the system. The run is skipped and counted,\n\
+         \x20   /// not judged.\n\
+         \x20   Unsupported(String),\n\
+         }\n\n\
+         /// The driver itself failed: a bug in the test or its setup, never a verdict on the\n\
+         /// system. It aborts the run.\n\
+         #[derive(Clone, Debug, PartialEq, Eq)]\n\
+         pub struct DriverError(pub String);\n\n\
+         impl std::fmt::Display for DriverError {\n\
+         \x20   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n\
+         \x20       f.write_str(&self.0)\n\
+         \x20   }\n\
+         }\n\n\
+         impl std::error::Error for DriverError {}\n\n\
+         impl From<String> for DriverError {\n\
+         \x20   fn from(why: String) -> Self {\n\
+         \x20       DriverError(why)\n\
+         \x20   }\n\
+         }\n\n\
+         impl From<&str> for DriverError {\n\
+         \x20   fn from(why: &str) -> Self {\n\
+         \x20       DriverError(why.to_string())\n\
+         \x20   }\n\
+         }\n\n\
+         /// What a test implements to drive the system under test from a model's behaviors: build\n\
          /// it in an initial state, take each step of `next`, and read its state back through the\n\
          /// implementation's own API. Adding an action to the model breaks the build until it's here.\n\
+         ///\n\
+         /// A step method returns once the step is done: `Took` means its effects show in `observe`\n\
+         /// already, so a driver for an asynchronous system waits inside the method. An `Err` is the\n\
+         /// driver's failure and aborts the run; a refusal by the system is `Ok(Applied::Refused)`.\n\
          pub trait Driver: Sized {\n\
-         \x20   type Error: std::fmt::Display;\n\
          \x20   /// A fresh system in `state`, an initial state of the model.\n\
-         \x20   fn init(state: &State) -> Result<Self, Self::Error>;\n",
+         \x20   fn init(state: &State) -> Result<Self, DriverError>;\n",
     );
-    for (name, _, _, method, params) in &methods {
+    for Method { name, method, params, .. } in &methods {
         let args: Vec<_> = params.iter().map(|(p, t)| format!(", {p}: {t}")).collect();
-        writeln!(out, "    /// Take a step of `{name}`.\n    fn {method}(&mut self{}) -> Result<(), Self::Error>;", args.concat())
-            .unwrap();
+        writeln!(
+            out,
+            "    /// Take a step of `{name}`.\n    fn {method}(&mut self{}) -> Result<Applied, DriverError>;",
+            args.concat()
+        )
+        .unwrap();
     }
     out.push_str(
         "    /// The implementation's state now, read through its own API, never computed from the\n\
          \x20   /// model.\n\
-         \x20   fn observe(&self) -> Observation;\n}\n\n\
+         \x20   fn observe(&self) -> Result<Observation, DriverError>;\n\
+         \x20   /// Tear the system down after a run (servers, timers), if it holds any.\n\
+         \x20   fn close(self) -> Result<(), DriverError> {\n\
+         \x20       Ok(())\n\
+         \x20   }\n}\n\n\
          /// Take `action`'s step on `driver`.\n\
-         pub fn dispatch<D: Driver>(driver: &mut D, action: &Action) -> Result<(), D::Error> {\n\
+         pub fn dispatch<D: Driver>(driver: &mut D, action: &Action) -> Result<Applied, DriverError> {\n\
          \x20   match action.clone() {\n",
     );
-    for (_, _, variant, method, params) in &methods {
-        let names: Vec<_> = params.iter().map(|(p, _)| p.clone()).collect();
-        let pat =
-            if params.is_empty() { String::new() } else { format!(" {{ {} }}", names.join(", ")) };
-        writeln!(out, "        Action::{variant}{pat} => driver.{method}({}),", names.join(", "))
-            .unwrap();
+    for Method { variant, method, params, .. } in &methods {
+        let names: Vec<_> = (0..params.len()).map(|i| format!("a{i}")).collect();
+        writeln!(
+            out,
+            "        Action::{variant}{} => driver.{method}({}),",
+            bindings(params),
+            names.join(", ")
+        )
+        .unwrap();
     }
     out.push_str("    }\n}\n\n");
 
@@ -280,6 +371,49 @@ pub fn generate(program: &Program) -> Result<String, String> {
     }
     out.push_str(OPTION_HELPER);
     Ok(out)
+}
+
+/// A step action as the generated code names it.
+struct Method {
+    /// The model's name, `State::record`.
+    name: String,
+    short: String,
+    /// Whether no other step action has the same short name.
+    unique: bool,
+    variant: String,
+    method: String,
+    /// Each parameter's Rust name and type.
+    params: Vec<(String, String)>,
+}
+
+/// A pattern for a variant's fields that binds them to `a0`, `a1`, ..., so no parameter's
+/// name can shadow the code around it (a parameter named `driver`, say).
+fn bindings(params: &[(String, String)]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let fields: Vec<_> =
+        params.iter().enumerate().map(|(i, (p, _))| format!("{p}: a{i}")).collect();
+    format!(" {{ {} }}", fields.join(", "))
+}
+
+/// Refuses two of the model's names that become one Rust name, as `foo_bar` and `fooBar` do:
+/// the generated code wouldn't compile.
+fn distinct<'a>(
+    what: &str,
+    names: impl IntoIterator<Item = (&'a str, String)>,
+) -> Result<(), String> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for (model, rust) in names {
+        if let Some(other) = seen.insert(rust.clone(), model) {
+            return Err(format!(
+                "{what}: {} and {} are both `{rust}` in Rust; rename one",
+                quote(other),
+                quote(model)
+            ));
+        }
+    }
+    Ok(())
 }
 
 const OPTION_HELPER: &str = "/// A model's `Option`, as the trace writes one: `\"None\"` or `{\"Some\": v}`.\n\
@@ -382,6 +516,10 @@ impl Gen<'_> {
         writeln!(out, "/// `{}`", def.name).unwrap();
         match &def.kind {
             TypeDefKind::Struct(fields) => {
+                distinct(
+                    &format!("fields of {}", def.name),
+                    fields.iter().map(|f| (f.name.as_str(), ident(&snake(&f.name)))),
+                )?;
                 writeln!(out, "{derive}\npub struct {name} {{").unwrap();
                 for field in fields {
                     let ty = self.ty(field.ty)?;
@@ -396,6 +534,10 @@ impl Gen<'_> {
                 out.push_str("}\n\n");
             }
             TypeDefKind::Atoms(atoms) => {
+                distinct(
+                    &format!("atoms of {}", def.name),
+                    atoms.iter().map(|a| (a.as_str(), ident(&pascal(a)))),
+                )?;
                 writeln!(out, "{derive}\npub enum {name} {{").unwrap();
                 for atom in atoms {
                     writeln!(
@@ -409,8 +551,18 @@ impl Gen<'_> {
                 out.push_str("}\n\n");
             }
             TypeDefKind::Variant(ctors) => {
+                distinct(
+                    &format!("constructors of {}", def.name),
+                    ctors.iter().map(|c| (c.name.as_str(), ident(&pascal(&c.name)))),
+                )?;
                 writeln!(out, "{derive}\npub enum {name} {{").unwrap();
                 for ctor in ctors {
+                    if !positional(&ctor.fields) {
+                        distinct(
+                            &format!("fields of {}::{}", def.name, ctor.name),
+                            ctor.fields.iter().map(|f| (f.name.as_str(), ident(&snake(&f.name)))),
+                        )?;
+                    }
                     let rename = format!("    #[serde(rename = {})]\n", quote(&ctor.name));
                     let variant = ident(&pascal(&ctor.name));
                     if ctor.fields.is_empty() {
@@ -476,7 +628,7 @@ fn type_names(program: &Program) -> Vec<String> {
     for base in &bases {
         *counts.entry(base.as_str()).or_insert(0) += 1;
     }
-    let reserved = ["State", "Observation", "Action", "Driver", "Map", "BitVec", "SpockOption"];
+    let reserved = RESERVED_TYPES;
     bases
         .iter()
         .enumerate()
@@ -494,8 +646,14 @@ fn type_names(program: &Program) -> Vec<String> {
         .collect()
 }
 
+/// A name as a Rust identifier: a keyword raw, as `r#type`, and the keywords that can't be
+/// raw (`self`, `Self`, `super`, `crate`) and `_` with a trailing underscore.
 fn ident(name: &str) -> String {
-    if KEYWORDS.contains(&name) { format!("r#{name}") } else { name.to_string() }
+    match name {
+        "self" | "Self" | "super" | "crate" | "_" => format!("{name}_"),
+        _ if KEYWORDS.contains(&name) => format!("r#{name}"),
+        _ => name.to_string(),
+    }
 }
 
 fn snake(name: &str) -> String {
@@ -528,7 +686,11 @@ fn pascal(name: &str) -> String {
             out.push(c);
         }
     }
-    if out.starts_with(|c: char| c.is_ascii_digit()) { format!("V{out}") } else { out }
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("V{out}")
+    } else {
+        out
+    }
 }
 
 fn quote(s: &str) -> String {

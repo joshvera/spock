@@ -283,6 +283,7 @@ pub(crate) struct Vm<'c, 's> {
 /// subroutine stack and the calls were when it began.
 struct Try {
     handler: usize,
+    site: u32,
     stack: usize,
     frames: usize,
 }
@@ -548,15 +549,20 @@ impl<'c, 's> Vm<'c, 's> {
         build(heap, kind, &mut self.builders[b as usize], limited)
     }
 
-    /// `StackMark`: the subroutine stack's depth, as a word.
+    /// `StackMark`: the subroutine stack's depth and how many `Try` regions are open, as a
+    /// word.
     fn stack_mark(&self) -> Word {
-        Word::int(self.stack.len() as i32)
+        debug_assert!(self.stack.len() < 1 << 28 && self.tries.len() < 1 << 27);
+        Word::small((self.tries.len() << 28 | self.stack.len()) as i64).expect("a small mark")
     }
 
-    /// `StackReset`: the subroutine stack back at the depth `StackMark` gave.
-    fn stack_reset(&mut self, depth: Word) {
-        let depth = depth.as_small().expect("a stack depth");
-        self.stack.truncate(depth as usize);
+    /// `StackReset`: the subroutine stack back at the depth `StackMark` gave, and the `Try`
+    /// regions opened since then ended: a jump out of them, as `enabled` takes once it finds
+    /// a successor.
+    fn stack_reset(&mut self, mark: Word) {
+        let mark = mark.as_small().expect("a stack mark") as usize;
+        self.stack.truncate(mark & ((1 << 28) - 1));
+        self.tries.truncate(mark >> 28);
     }
 
     /// Returns from the last call with the result in `src`, and returns where to go on.
@@ -588,9 +594,9 @@ impl<'c, 's> Vm<'c, 's> {
 
     /// `Try`: an error that is undefined from here to the next `EndTry` goes on at `handler`
     /// (an instruction for the loop, a dispatch number for machine code).
-    pub(crate) fn try_start(&mut self, handler: usize) {
+    pub(crate) fn try_start(&mut self, handler: usize, site: u32) {
         let (stack, frames) = (self.stack.len(), self.frames.len());
-        self.tries.push(Try { handler, stack, frames });
+        self.tries.push(Try { handler, site, stack, frames });
     }
 
     /// `EndTry`: the last `Try`'s region is done.
@@ -606,6 +612,7 @@ impl<'c, 's> Vm<'c, 's> {
             return None;
         }
         let t = self.tries.pop().expect("a try");
+        self.code.caught[t.site as usize].store(true, std::sync::atomic::Ordering::Relaxed);
         while self.frames.len() > t.frames {
             self.pop_frame();
         }
@@ -861,7 +868,7 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::Fail { message } => {
                     tri!(Err::<(), Error>(self.fail(message)));
                 }
-                Inst::Try { handler } => self.try_start(handler.0 as usize),
+                Inst::Try { handler, site } => self.try_start(handler.0 as usize, site),
                 Inst::EndTry => self.try_end(),
                 Inst::IterStart { it, src } => {
                     self.epochs[it as usize] += 1;
