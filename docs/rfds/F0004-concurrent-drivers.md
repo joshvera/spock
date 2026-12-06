@@ -619,7 +619,8 @@ The bank-store experiment is conformance-testbed's `crates/drivers/bank` (`READM
 `results/`), run on the prototype branch at 100 seeds. `results.md` holds the aggregates;
 `runs.csv.gz` has one row per lane run (exit, failure kind, edges, wrong edges, whether the
 bug showed, unmet holds), written by the crate's `scripts/runs_csv.py`, from which the
-per-run claims below are counted. The store has a lock per account and
+per-run claims below are counted (replays write no row: the `1 replay` counts are in
+`results.md`; the fixed-order probe trial was not kept). The store has a lock per account and
 takes a ticket from one global counter when each operation takes effect (the torn transfer
 has no linearization point; its ticket is at the credit). The tickets are the true order,
 which no log or verdict reads. Lanes follow "Lanes and their clocks"; operations hold their
