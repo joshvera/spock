@@ -1890,7 +1890,10 @@ impl<'s> Look<'_, '_, '_, 's> {
         let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
         let (compiled, seen) = (shared.compiled, shared.seen);
         let succ = &entry[..compiled.vars];
-        debug_assert!(stored.iter().all(|w| !heap.store.is_scratch(*w)), "a scratch value stored");
+        debug_assert!(
+            stored.iter().all(|w| !heap.store.holds_scratch(*w)),
+            "a scratch value stored"
+        );
         let checks = &mut *self.checks;
         // Worked out only for the checks that need it: most successors are seen.
         let changed = std::cell::OnceCell::new();
