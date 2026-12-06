@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compile `spock types` output for every model of every spec in a corpus.
 
-For each model it runs `spock types --lang rust`, `spock types` (TypeScript declarations) and
-`spock types --driver` (TypeScript with the driver). All three must refuse the same models,
+For each model it runs `spock types --lang rust --lanes`, `spock types` (TypeScript
+declarations) and `spock types --driver --lanes` (TypeScript with the driver and RFD0019's
+lanes, a superset of `--driver` alone). All three must refuse the same models,
 with the spec-error exit code (150) and a message, never a crash. What they generate must
 compile: the Rust as modules of one scratch crate (`cargo check`), the TypeScript with
 `tsc --strict --noEmit`.
@@ -42,7 +43,7 @@ def models(spec):
 
 def generate(spock, spec, model, lang):
     args = [spock, "types", "--model", model]
-    args += {"rust": ["--lang", "rust"], "ts": [], "ts-driver": ["--driver"]}[lang]
+    args += {"rust": ["--lang", "rust", "--lanes"], "ts": [], "ts-driver": ["--driver", "--lanes"]}[lang]
     return subprocess.run(args + [str(spec)], capture_output=True, text=True)
 
 

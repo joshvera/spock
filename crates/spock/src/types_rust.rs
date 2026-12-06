@@ -48,7 +48,8 @@ const RESERVED_TYPES: &[&str] = &[
     "Self",
 ];
 
-pub fn generate(program: &Program) -> Result<String, String> {
+/// With `lanes`, also a `Lanes` trait for giving inputs from many threads at once (RFD0019).
+pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
     crate::types_cmd::traceable(program)?;
     let step_names = spock_engine::trace::step_actions(program);
     let steps: Vec<&Action> = program
@@ -72,7 +73,8 @@ pub fn generate(program: &Program) -> Result<String, String> {
             .iter()
             .zip(&names)
             .map(|(def, name)| (def.name.as_str(), name.clone()))
-            .chain(RESERVED_TYPES.iter().map(|n| ("(generated)", n.to_string()))),
+            .chain(RESERVED_TYPES.iter().map(|n| ("(generated)", n.to_string())))
+            .chain(LANES_TYPES.iter().filter(|_| lanes).map(|n| ("(generated)", n.to_string()))),
     )?;
     let mut g = Gen {
         program,
@@ -353,6 +355,9 @@ pub fn generate(program: &Program) -> Result<String, String> {
         .unwrap();
     }
     out.push_str("    }\n}\n\n");
+    if lanes {
+        lanes_section(&mut out, &methods);
+    }
 
     while let Some(id) = g.pending.pop_first() {
         if g.emitted.insert(id) {
@@ -371,6 +376,60 @@ pub fn generate(program: &Program) -> Result<String, String> {
     }
     out.push_str(OPTION_HELPER);
     Ok(out)
+}
+
+/// Names `--lanes` declares, which a model's type can't take.
+const LANES_TYPES: &[&str] = &["Stepped", "Lanes"];
+
+/// `--lanes`: what a rig implements to give inputs from many lanes at once (RFD0019). Each
+/// step method takes `&self` and returns the step's own result, never a later read.
+fn lanes_section(out: &mut String, methods: &[Method]) {
+    out.push_str(
+        "/// What a lane's step did, with what the step's own result shows (RFD0019).\n\
+         #[derive(Clone, Debug, PartialEq, Eq)]\n\
+         pub enum Stepped {\n\
+         \x20   /// The system took the step and its effects show to every later step. The observation\n\
+         \x20   /// holds only what the step's own result shows: a field left `None` is unknown.\n\
+         \x20   Took(Observation),\n\
+         \x20   /// The system refused the step and changed nothing.\n\
+         \x20   Refused(String),\n\
+         \x20   /// The driver can't give this step to the system.\n\
+         \x20   Unsupported(String),\n\
+         }\n\n\
+         /// What a rig implements to give inputs from many lanes at once. Steps run on many\n\
+         /// threads together, so each takes `&self`. A step returns once its effect is visible\n\
+         /// to any step issued after the return (driver contract v2), and its observation says\n\
+         /// only what the step itself produced: never a state read after it, which another lane\n\
+         /// may already have changed. The rig's `Driver` serves `init`, the barrier's `observe`,\n\
+         /// `close`, and the last inputs.\n\
+         pub trait Lanes: Sync {\n",
+    );
+    for Method { name, method, params, .. } in methods {
+        let args: Vec<_> = params.iter().map(|(p, t)| format!(", {p}: {t}")).collect();
+        writeln!(
+            out,
+            "    /// Take a step of `{name}` from one lane.\n    fn {method}(&self{}) -> Result<Stepped, DriverError>;",
+            args.concat()
+        )
+        .unwrap();
+    }
+    out.push_str(
+        "}\n\n\
+         /// Take `action`'s step on `lanes`, from the calling lane.\n\
+         pub fn dispatch_lanes<L: Lanes>(lanes: &L, action: &Action) -> Result<Stepped, DriverError> {\n\
+         \x20   match action.clone() {\n",
+    );
+    for Method { variant, method, params, .. } in methods {
+        let names: Vec<_> = (0..params.len()).map(|i| format!("a{i}")).collect();
+        writeln!(
+            out,
+            "        Action::{variant}{} => lanes.{method}({}),",
+            bindings(params),
+            names.join(", ")
+        )
+        .unwrap();
+    }
+    out.push_str("    }\n}\n\n");
 }
 
 /// A step action as the generated code names it.

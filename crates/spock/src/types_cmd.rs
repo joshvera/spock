@@ -29,6 +29,10 @@ pub struct TypesArgs {
     /// code, not declarations only.
     #[arg(long)]
     driver: bool,
+    /// Also emit a `Lanes` trait (`--lang rust`) or interface (`--lang ts --driver`), with
+    /// `Stepped` and `dispatch_lanes`, for giving inputs from many lanes at once (RFD0019).
+    #[arg(long)]
+    lanes: bool,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy)]
@@ -42,6 +46,12 @@ pub fn run(args: TypesArgs) -> ExitCode {
         eprintln!("--driver is for --lang ts: --lang rust always emits the driver");
         return ExitCode::from(USAGE);
     }
+    if args.lanes && matches!(args.lang, Lang::Ts) && !args.driver {
+        eprintln!(
+            "--lanes with --lang ts needs --driver: the lanes use its Action and DriverError"
+        );
+        return ExitCode::from(USAGE);
+    }
     let (_, program) = match load(&args.spec, args.model.as_deref()) {
         Ok(loaded) => loaded,
         Err(not) => {
@@ -50,8 +60,8 @@ pub fn run(args: TypesArgs) -> ExitCode {
         }
     };
     let generated = match args.lang {
-        Lang::Ts => generate(&program, args.driver),
-        Lang::Rust => crate::types_rust::generate(&program),
+        Lang::Ts => generate(&program, args.driver, args.lanes),
+        Lang::Rust => crate::types_rust::generate(&program, args.lanes),
     };
     match generated {
         Ok(source) => {
@@ -91,7 +101,7 @@ pub fn traceable(program: &Program) -> Result<(), String> {
     Ok(())
 }
 
-fn generate(program: &Program, driver: bool) -> Result<String, String> {
+fn generate(program: &Program, driver: bool, lanes: bool) -> Result<String, String> {
     traceable(program)?;
     let init = &program.actions[program.model.init.index()];
     let step_names = spock_engine::trace::step_actions(program);
@@ -172,7 +182,7 @@ fn generate(program: &Program, driver: bool) -> Result<String, String> {
          export type TraceEvent = InitEvent | StepEvent;\n\n",
     );
     if driver {
-        g.driver(&mut out, &driven, &state_actions)?;
+        g.driver(&mut out, &driven, &state_actions, lanes)?;
     }
     while let Some((id, shape)) = g.pending.pop_first() {
         if g.emitted.insert((id, shape)) {
@@ -388,6 +398,7 @@ impl Generator<'_> {
         out: &mut String,
         steps: &[&Action],
         state_actions: &[&Action],
+        lanes: bool,
     ) -> Result<(), String> {
         let program = self.program;
         struct Step {
@@ -526,6 +537,54 @@ impl Generator<'_> {
              \x20       new DriverError(`no step action is named ${(step as { action: string }).action}`),\n\
              \x20     );\n  }\n}\n\n",
         );
+
+        if lanes {
+            out.push_str(
+                "/** What a lane's step did, with what the step's own result shows (RFD0019). */\n\
+                 export type Stepped =\n\
+                 \x20 /** Took, with only what the step's own result shows: a field left out is unknown. */\n\
+                 \x20 | { readonly kind: \"took\"; readonly observation: StateObservation }\n\
+                 \x20 | { readonly kind: \"refused\"; readonly reason: string }\n\
+                 \x20 | { readonly kind: \"unsupported\"; readonly reason: string };\n\n\
+                 /**\n * What a rig implements to give inputs from many lanes at once. A step resolves once its\n\
+                 \x20* effect is visible to any step issued after it resolves, and says only what the step\n\
+                 \x20* itself produced, never a later read. The rig's `Driver` serves init, the barrier's\n\
+                 \x20* observe, close and the last inputs.\n */\n\
+                 export interface Lanes {\n",
+            );
+            for m in &methods {
+                let params: Vec<String> =
+                    m.params.iter().map(|(p, t)| format!("{p}: {t}")).collect();
+                writeln!(
+                    out,
+                    "  /** Take a step of `{}` from one lane. */\n  {}({}): Promise<Stepped>;",
+                    m.name.replace("*/", "* /"),
+                    m.method,
+                    params.join(", ")
+                )
+                .unwrap();
+            }
+            out.push_str(
+                "}\n\n/** Take `step`'s step on `lanes`, from the calling lane. */\n\
+                 export function dispatchLanes(lanes: Lanes, step: Action): Promise<Stepped> {\n\
+                 \x20 switch (step.action) {\n",
+            );
+            for m in &methods {
+                let call = if m.method.starts_with('"') {
+                    format!("lanes[{}]", m.method)
+                } else {
+                    format!("lanes.{}", m.method)
+                };
+                writeln!(out, "    case {}:\n      return {call}(...step.args);", quote(&m.name))
+                    .unwrap();
+            }
+            out.push_str(
+                "    default:\n\
+                 \x20     return Promise.reject(\n\
+                 \x20       new DriverError(`no step action is named ${(step as { action: string }).action}`),\n\
+                 \x20     );\n  }\n}\n\n",
+            );
+        }
 
         // Inputs: each action's argument domains, multiplied out by `Action.all()`.
         out.push_str(

@@ -105,3 +105,43 @@ fn strict_under_log_stays_breadth_first() {
     ];
     assert_eq!(trace(&args).0, 150);
 }
+
+/// `spock types --lanes` on the example's model.
+fn types(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(dir())
+        .args(["types", "bank.spock", "--model", "two_accounts"])
+        .args(args)
+        .output()
+        .expect("spock runs");
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.code().expect("an exit code"), text)
+}
+
+#[test]
+fn types_lanes_adds_a_shared_step_trait_beside_the_driver() {
+    let (code, rust) = types(&["--lang", "rust", "--lanes"]);
+    assert_eq!(code, 0, "{rust}");
+    for want in [
+        "pub enum Stepped {",
+        "Took(Observation),",
+        "pub trait Lanes: Sync {",
+        "fn deposit(&self, a: Account, n: i64) -> Result<Stepped, DriverError>;",
+        "fn deposit(&mut self, a: Account, n: i64) -> Result<Applied, DriverError>;",
+        "pub fn dispatch_lanes<L: Lanes>(lanes: &L, action: &Action)",
+    ] {
+        assert!(rust.contains(want), "no {want:?} in\n{rust}");
+    }
+    assert!(!types(&["--lang", "rust"]).1.contains("trait Lanes"));
+    let (code, ts) = types(&["--driver", "--lanes"]);
+    assert_eq!(code, 0, "{ts}");
+    for want in
+        ["export type Stepped =", "export interface Lanes {", "export function dispatchLanes("]
+    {
+        assert!(ts.contains(want), "no {want:?} in\n{ts}");
+    }
+    let (code, text) = types(&["--lanes"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("needs --driver"), "{text}");
+}
