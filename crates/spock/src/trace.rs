@@ -3,7 +3,7 @@
 
 use std::{io::Read as _, process::ExitCode};
 
-use spock_engine::trace::{Options, Outcome};
+use spock_engine::trace::{Kind, Options, Outcome};
 use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
 
 use crate::{SPEC_ERROR, in_color, load, location};
@@ -22,7 +22,10 @@ pub(crate) enum Exit {
     Diverges = 14,
     /// The trace matches, but a gate the caller asked for failed.
     GateFailed = 16,
-    // 17 (mapping_error) and 18 (inconclusive) are reserved for the outcomes that come next.
+    /// The model's log action maps a line only to states `next` doesn't reach (RFD0008
+    /// slice 2): the mapper or the log is wrong, not the run.
+    MappingError = 17,
+    // 18 (inconclusive) is reserved for `--strict`.
     /// The spec, the trace or a flag has an error, or the check stopped.
     Error = 150,
 }
@@ -30,13 +33,14 @@ pub(crate) enum Exit {
 impl Exit {
     /// What the engine's outcome exits with, given whether a gate failed.
     pub(crate) fn of(outcome: &Outcome, gate_failed: bool) -> Exit {
-        match outcome {
-            Outcome::Matches { .. } if gate_failed => Exit::GateFailed,
-            Outcome::Matches { .. } => Exit::Matches,
-            Outcome::InvariantViolated { .. } => Exit::Invariant,
-            Outcome::PropertyViolated { .. } => Exit::StepProperty,
-            Outcome::Diverges { .. } => Exit::Diverges,
-            Outcome::Error { .. } => Exit::Error,
+        match outcome.kind() {
+            Kind::Matches if gate_failed => Exit::GateFailed,
+            Kind::Matches => Exit::Matches,
+            Kind::Invariant => Exit::Invariant,
+            Kind::StepProperty => Exit::StepProperty,
+            Kind::Diverges => Exit::Diverges,
+            Kind::MappingError => Exit::MappingError,
+            Kind::Error => Exit::Error,
         }
     }
 }
