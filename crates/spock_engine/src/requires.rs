@@ -75,6 +75,9 @@ pub fn cover_requires(
     let mut found = None;
     for form in [Form::UniqueCause, Form::ShortCircuit] {
         let (augmented, goals) = augment(&quiet, form);
+        if goals.is_empty() {
+            return (report, Some((actions, Vec::new())));
+        }
         let (searched, coverage) = crate::cover_actions(&augmented, options);
         match coverage {
             Some(coverage) => {

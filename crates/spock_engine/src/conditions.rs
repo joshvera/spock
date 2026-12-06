@@ -261,6 +261,10 @@ pub fn cover_conditions(
     let mut found = None;
     for form in [Form::UniqueCause, Form::Masking] {
         let (augmented, planned) = augment(&quiet, form);
+        // No require has a condition to cover: nothing for a second search to find.
+        if planned.is_empty() {
+            return (report, Some((actions, Vec::new())));
+        }
         let (searched, coverage) = crate::cover_actions(&augmented, options);
         match coverage {
             Some(coverage) => {
