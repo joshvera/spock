@@ -1,0 +1,15 @@
+// An undefined value, a limit and a budget stop: each error's `cause`, and the budget's exit code.
+fn deep(n: Int) -> Int { if n == 0 { 0 } else { 1 + deep(n - 1) } }
+
+struct State { m: Map<Int, Int>, n: Int }
+
+impl State {
+    action init() -> State { State { m: { 0 -> 1 }, n: 0 } }
+    action next(self) -> State { Self { ..self, n: self.n + 1 } }
+    fn keyed(self) -> Bool { self.m[self.n] == 1 }
+    fn shallow(self) -> Bool { deep(200000) > 0 }
+}
+
+model undefined { init = State::init; next = State::next; invariants = [State::keyed]; }
+model limit { init = State::init; next = State::next; invariants = [State::shallow]; }
+model budget { init = State::init; next = State::next; }

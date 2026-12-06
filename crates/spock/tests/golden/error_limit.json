@@ -1,0 +1,37 @@
+{
+  "exit": 150,
+  "report": {
+    "depth": 1,
+    "distinct": 1,
+    "generated": 1,
+    "model": "limit",
+    "outcome": {
+      "cause": "limit",
+      "kind": "error",
+      "location": {
+        "column": 53,
+        "file": "crates/spock/tests/fixtures/causes.spock",
+        "line": 2
+      },
+      "message": "computing the initial states: evaluating State::shallow: a recursion deeper than 100000 calls"
+    },
+    "spec": "crates/spock/tests/fixtures/causes.spock",
+    "trace": [
+      {
+        "action": null,
+        "args": [],
+        "state": {
+          "m": [
+            [
+              0,
+              1
+            ]
+          ],
+          "n": 0
+        }
+      }
+    ],
+    "unchecked": [],
+    "version": 1
+  }
+}

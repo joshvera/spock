@@ -20,7 +20,7 @@ use crate::{
     hoist::Hoist,
     layout::Layout,
     order::int_of,
-    rt::{Error, Heap, MAX_ELEMENTS},
+    rt::{Error, ErrorKind, Heap, MAX_ELEMENTS},
     types::TypeChecks,
     vm::Native,
     vm::Vm,
@@ -606,8 +606,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         dst
     }
 
-    fn fail(&mut self, message: &str) {
-        self.code.messages.push(message.to_string());
+    fn fail(&mut self, message: &str, kind: ErrorKind) {
+        self.code.messages.push((message.to_string(), kind));
         let message = self.code.messages.len() as u32 - 1;
         self.emit(Inst::Fail { message });
     }
@@ -964,7 +964,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.place(next);
                 }
                 let saved = std::mem::replace(&mut self.span, scrutinee.span);
-                self.fail("no arm of the match matched");
+                self.fail("no arm of the match matched", ErrorKind::Undefined);
                 self.span = saved;
                 self.place(end);
                 Ok(())
@@ -1156,7 +1156,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Yield::Flag { reg, mark, done } => {
                 // The successor must exist, so it is computed: an error in it is an error. It
                 // is built as a value, since `enabled` can run while a state is being built.
-                self.expr(e, scope)?;
+                // The current state exists already: an action that yields its `self`
+                // unchanged, as `--cover guards`' goal steps do, would otherwise store a copy
+                // of every state it's enabled in.
+                if self.state_of(e, scope) != Some(Src::Cur) {
+                    self.expr(e, scope)?;
+                }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
                 self.emit(Inst::StackReset { src: mark });
                 self.emit(Inst::Jump { to: done });
@@ -1492,7 +1497,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.emit(Inst::Jump { to: end });
                     self.place(next);
                 }
-                self.fail("no arm of the match matched");
+                self.fail("no arm of the match matched", ErrorKind::Undefined);
                 self.place(end);
                 dst
             }
@@ -1555,7 +1560,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     c.place(skip);
                     Ok(())
                 })?;
-                self.fail("choose found no element for which its condition holds");
+                self.fail(
+                    "choose found no element for which its condition holds",
+                    ErrorKind::Undefined,
+                );
                 self.place(found);
                 dst
             }
@@ -1854,9 +1862,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 return self.extreme_of(b == Builtin::Min, set.span, binders, filter, value, scope);
             }
         }
+        if b == Builtin::Defined {
+            return self.defined(&args[0], scope);
+        }
         let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
         let arg = |i: usize| regs[i];
         Ok(match b {
+            Builtin::Defined => unreachable!("compiled above"),
             Builtin::Len => self.op1(Op1::Len, arg(0)),
             Builtin::Keys => self.op1(Op1::Keys, arg(0)),
             Builtin::HasKey => self.op2(Op2::HasKey, arg(0), arg(1)),
@@ -1916,7 +1928,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let room = c.label();
                 let full = c.op2(Op2::Ge, n, words);
                 c.emit(Inst::Test { cond: full, when: false, to: room });
-                c.fail(TOO_MANY);
+                c.fail(TOO_MANY, ErrorKind::Limit);
                 c.place(room);
             }
             let more = c.op2(Op2::Add, n, one);
@@ -1930,7 +1942,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let fits = self.label();
             let over = self.op2(Op2::Gt, n, most);
             self.emit(Inst::Test { cond: over, when: false, to: fits });
-            self.fail(TOO_MANY);
+            self.fail(TOO_MANY, ErrorKind::Limit);
             self.place(fits);
         }
         self.span = outer;
@@ -1971,7 +1983,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         })?;
         let some = self.label();
         self.emit(Inst::Test { cond: found, when: true, to: some });
-        self.fail(if min { "min of an empty set" } else { "max of an empty set" });
+        self.fail(
+            if min { "min of an empty set" } else { "max of an empty set" },
+            ErrorKind::Undefined,
+        );
         self.place(some);
         self.span = outer;
         Ok(best)
@@ -2020,6 +2035,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// Whether `action(args)` has a successor: the action's code, stopping at its first yield.
+    /// `Builtin::Defined`: `e`, or false if evaluating it is undefined. `e` runs in a `Try`
+    /// region whose handler sets the result to false.
+    fn defined(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
+        let dst = self.reg();
+        let (handler, end) = (self.label(), self.label());
+        self.emit(Inst::Try { handler });
+        let v = self.expr(e, scope)?;
+        self.emit(Inst::EndTry);
+        self.emit(Inst::Move { dst, src: v });
+        self.emit(Inst::Jump { to: end });
+        self.place(handler);
+        self.emit(Inst::Const { dst, w: Word::FALSE });
+        self.place(end);
+        Ok(dst)
+    }
+
     fn enabled(&mut self, action: ActionId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let a = &p.actions[action.index()];
