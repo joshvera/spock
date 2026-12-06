@@ -3,7 +3,7 @@
 
 use std::{io::Read as _, process::ExitCode};
 
-use spock_engine::trace::{Goal, Holds, Options, Outcome};
+use spock_engine::trace::{Options, Outcome};
 use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
 
 use crate::{SPEC_ERROR, in_color, load, location};
@@ -52,12 +52,6 @@ pub struct TraceArgs {
     /// Fail if pure-stutter observations exceed N.
     #[arg(long, value_name = "N")]
     max_stutters: Option<usize>,
-    /// After a match, say whether a goal holds in all, some or none of the states the run
-    /// could be in at the last line, and exit 16 unless all (RFD0016). NAME is a `seek_*`
-    /// model of the spec, whose goal is reaching a violation of the invariant it expects, or
-    /// such a search invariant itself (`State::no_x` or `no_x`): the goal is its negation.
-    #[arg(long, value_name = "NAME")]
-    goal: Option<String>,
     /// Print the report as JSON (RFD0003).
     #[arg(long)]
     json: bool,
@@ -65,12 +59,6 @@ pub struct TraceArgs {
 
 pub fn run(args: TraceArgs) -> ExitCode {
     if args.trace.is_none() || args.depth_first {
-        // Several logs, or a depth-first search, check no goal yet: say so, rather than
-        // pass a run whose goal nobody checked.
-        if args.goal.is_some() {
-            eprintln!("error: --goal checks one trace, searched breadth first, for now");
-            return ExitCode::from(SPEC_ERROR);
-        }
         return run_logs(&args);
     }
     let spec = args.spec.as_str();
@@ -110,14 +98,9 @@ pub fn run(args: TraceArgs) -> ExitCode {
             return cannot(&first.message, Some(location(path, &text, first.span)), &out);
         }
     };
-    let goal = match args.goal.as_deref().map(|name| search_invariant(spec, &source, name)) {
-        Some(Ok(invariant)) => Some(invariant),
-        Some(Err(message)) => return cannot(&message, None, &format!("error: {message}\n")),
-        None => None,
-    };
     let defaults = Options::default();
     let options =
-        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize), goal };
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let report = spock_engine::validate(&program, &trace, &options);
     let coverage = match &report.outcome {
         Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
@@ -125,11 +108,6 @@ pub fn run(args: TraceArgs) -> ExitCode {
     };
     let coverage_errors =
         coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, &args));
-    let goal_line = report.goal.as_deref().map(|goal| goal_line(args.goal.as_deref(), goal));
-    let goal_missed = report.goal.as_ref().is_some_and(|goal| goal.holds != Holds::All);
-    // The errors of the gates failed, the goal's last.
-    let gate_errors: Vec<String> =
-        coverage_errors.iter().cloned().chain(goal_line.clone().filter(|_| goal_missed)).collect();
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
@@ -154,7 +132,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
                 &report,
                 location,
                 coverage.as_ref(),
-                &gate_errors,
+                &coverage_errors,
             )
         );
     } else {
@@ -165,59 +143,15 @@ pub fn run(args: TraceArgs) -> ExitCode {
                 println!("  {err}");
             }
         }
-        if let Some(line) = &goal_line {
-            println!("{line}");
-        }
     }
     ExitCode::from(match report.outcome {
-        Outcome::Matches { .. } if !gate_errors.is_empty() => COVERAGE,
+        Outcome::Matches { .. } if !coverage_errors.is_empty() => COVERAGE,
         Outcome::Matches { .. } => 0,
         Outcome::InvariantViolated { .. } => 12,
         Outcome::PropertyViolated { .. } => 13,
         Outcome::Diverges { .. } => DIVERGES,
         Outcome::Error { .. } => SPEC_ERROR,
     })
-}
-
-/// The search invariant `--goal NAME` names: the invariant a `seek_*` model of the spec named
-/// NAME expects violated, or NAME itself, for the engine to resolve.
-fn search_invariant(spec: &str, source: &str, name: &str) -> Result<String, String> {
-    let is_model = spock_syntax::parse(source)
-        .is_ok_and(|file| spock_types::models(&file).iter().any(|model| model == name));
-    if !is_model {
-        return Ok(name.to_string());
-    }
-    let loaded = spock_types::load_with_expect(spec, source, Some(name))
-        .map_err(|diagnostics| format!("--goal {name}: {}", diagnostics[0].message))?;
-    match loaded.expect {
-        spock_types::Expect::Invariant(Some(invariant)) => Ok(invariant),
-        _ => match &loaded.program.model.invariants[..] {
-            [only] => Ok(loaded.program.fns[only.index()].name.clone()),
-            _ => Err(format!(
-                "--goal {name}: a seek model names its search invariant in \
-                 `expect = invariant(State::no_x)`, or has only one invariant"
-            )),
-        },
-    }
-}
-
-/// What a goal's fact says, for people: `goal NAME: holds in some of 3 candidate states (..)`.
-fn goal_line(name: Option<&str>, goal: &Goal) -> String {
-    let name = name.unwrap_or(&goal.name);
-    let n = goal.candidates;
-    let states = if n == 1 { "state" } else { "states" };
-    match goal.holds {
-        Holds::All => format!("goal {name}: holds in all {n} candidate {states}"),
-        Holds::Some => format!(
-            "goal {name}: holds in {} of {n} candidate {states} (inconclusive: observe more \
-             fields or stop hiding actions)",
-            goal.holding
-        ),
-        Holds::None => format!(
-            "goal {name}: holds in none of {n} candidate {states} (the run took a branch away \
-             from the goal; retry with another seed)"
-        ),
-    }
 }
 
 fn field_is_observed(cov: &TraceCoverage, wanted: &str) -> bool {
@@ -359,10 +293,8 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     };
     eprint!("{}", render(&warnings));
     let defaults = Options::default();
-    let options = Options {
-        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
-        goal: None,
-    };
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let search = if args.depth_first { Search::Depth } else { Search::Breadth };
     let report = spock_engine::validate_logs(&program, &logs, &options, search);
     if args.json {
