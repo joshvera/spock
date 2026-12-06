@@ -440,6 +440,19 @@ enum Mode<'r> {
     /// Replay the inputs, then search the levels until each state the replay went through
     /// is found ([`crate::walk::Reach`]).
     Reach(&'r crate::walk::Reach<'r>),
+    /// Explore nothing: replay a case's inputs from the initial states, checking whether the
+    /// model takes each one as the case expects ([`crate::walk::Replay`]).
+    Replay(&'r crate::walk::Replay<'r>),
+}
+
+/// Whether the model takes each of `replay`'s inputs as the case expects.
+pub(crate) fn replay(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    replay: &crate::walk::Replay<'_>,
+) -> Report {
+    checked(program, options, backend, Mode::Replay(replay)).0
 }
 
 /// The shortest behaviors to the states a replay of `reach`'s inputs goes through.
@@ -895,6 +908,18 @@ fn run(
                         0,
                     ),
                 },
+                (None, Mode::Replay(replay)) => match search.replayed(replay) {
+                    Ok(()) => (Outcome::Ok, 1),
+                    Err(message) => (
+                        Outcome::Error {
+                            message,
+                            span: None,
+                            trace: Vec::new(),
+                            kind: ErrorKind::Internal,
+                        },
+                        0,
+                    ),
+                },
                 (None, _) => search.levels(),
             };
             if let Mode::Reach(reach) = mode
@@ -903,7 +928,7 @@ fn run(
                 // The budget may stop the search at the initial states, before the replay.
                 reach.found.lock().expect("the reach").budget_spent = true;
             }
-            if let Mode::Walk(_) | Mode::Reach(_) = mode {
+            if let Mode::Walk(_) | Mode::Reach(_) | Mode::Replay(_) = mode {
                 // A walk explores one behavior, so no graph check has a graph to check.
                 return (outcome, depth, false, Vec::new());
             }
@@ -1777,6 +1802,55 @@ impl<'a> Search<'a, '_> {
         let done = t.left == 0;
         self.targets = Some(t);
         result.map(|()| done)
+    }
+
+    /// [`Mode::Replay`]: replays the case from every initial state at once, keeping each
+    /// state a behavior that agrees with the case so far can be in. A refused input leaves a
+    /// state as it was; an input the case takes either way steps where the model takes it.
+    fn replayed(&mut self, replay: &'a crate::walk::Replay<'a>) -> Result<(), String> {
+        use crate::walk::{Disagreement, Expect};
+        let shared = self.shared;
+        let vars = shared.compiled.vars;
+        // Every state the model can be in after the inputs so far, as a trace check keeps
+        // them: a case agrees with the model if some behavior does what it expects.
+        let mut cur: Vec<Vec<Word>> = Vec::new();
+        for &init in self.frontiers[0].clone().iter() {
+            // SAFETY: every id here came from this set. A packed set unpacks it.
+            let got = unsafe { shared.seen.state(init) };
+            cur.push(as_words(&got)[..vars].to_vec());
+        }
+        let mut found = None;
+        for (i, expect) in replay.expect.iter().enumerate() {
+            let (mut took, mut refused) = (Vec::new(), Vec::new());
+            for state in &cur {
+                let mut to: Vec<Vec<Word>> = Vec::new();
+                for (action, args, slots) in self.successors(state)? {
+                    if (replay.matches)(i, action, &args) && !to.contains(&slots) {
+                        to.push(slots);
+                    }
+                }
+                if to.is_empty() {
+                    refused.push(state.clone());
+                }
+                for slots in to {
+                    if !took.contains(&slots) {
+                        took.push(slots);
+                    }
+                }
+            }
+            let next = match expect {
+                Expect::Taken => took,
+                Expect::Refused => refused,
+                Expect::Either => took.into_iter().chain(refused).collect(),
+            };
+            if next.is_empty() {
+                found = Some(Disagreement { input: i, taken: *expect == Expect::Refused });
+                break;
+            }
+            cur = next;
+        }
+        *replay.found.lock().expect("the replay") = found;
+        Ok(())
     }
 
     /// [`Mode::Reach`]: replays `reach`'s inputs from the initial state that takes the most,
