@@ -429,7 +429,7 @@ fn breadth<'m>(
     stats: &mut Stats,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
-    let mut check = model.check(events, lines, &mut progress.nodes, &mut progress.hits, 0, 0);
+    let mut check = model.check(events, lines, &mut progress.nodes, 0, 0);
     let report = |check: &Check, matched: usize, outcome| Report {
         matched,
         most: check.most,
@@ -547,7 +547,7 @@ fn depth<'m>(
     stats: &mut Stats,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
-    let mut check = model.check(events, lines, &mut progress.nodes, &mut progress.hits, 0, 0);
+    let mut check = model.check(events, lines, &mut progress.nodes, 0, 0);
     let report = |check: &Check, matched: usize, most: usize, outcome| Report {
         matched,
         most,
