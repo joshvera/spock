@@ -3,7 +3,8 @@
 //!
 //! A report's key is the spock build, the lowered program with its spans, and the options that
 //! change the answer. The program is what the engine reads, so the key covers every file the
-//! model was lowered from and nothing else. The worker count isn't in it: the engine reports the
+//! model was lowered from and nothing else. `SPOCK_PACK=0` is in it too, since the report names
+//! the seen set the search used. The worker count isn't in it: the engine reports the
 //! same with any number of workers, violations included (RFD0004).
 //!
 //! The cache never changes an answer: anything missing, corrupt or unreadable is a miss, and
@@ -118,6 +119,9 @@ struct Key<'a> {
     build: BuildId,
     program: &'a Program,
     max_distinct: Option<u64>,
+    /// Whether the search may pack its states (`SPOCK_PACK=0` says no): the report names the
+    /// seen set it used, so a run without packing mustn't print a packed run's report.
+    packing: bool,
 }
 
 /// Checks `program` as `spock_engine::check` does, answered from `cache` when it has the report
@@ -131,6 +135,7 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
         build: cache.build,
         program,
         max_distinct: options.max_distinct,
+        packing: spock_engine::seen::packing_allowed(),
     });
     // A program that doesn't serialize can't be keyed: it is checked without the cache.
     let Some(key) = key else {

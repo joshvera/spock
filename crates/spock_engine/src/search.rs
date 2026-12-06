@@ -714,8 +714,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
 /// `SPOCK_PACK=0`.
 fn seen_set(program: &Program, compiled: &Compiled, store: &Store, workers: usize) -> SeenSet {
     let width = 2 * compiled.vars.max(1);
-    let off = std::env::var_os("SPOCK_PACK").is_some_and(|v| v == "0");
-    let codec = (!off)
+    let codec = crate::seen::packing_allowed()
         .then(|| Codec::new(program, &compiled.code.layout, store, &compiled.consts, workers + 1))
         .flatten();
     match codec {

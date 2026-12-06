@@ -109,6 +109,7 @@ oxc_cache.
 | The lowered program, with spans: every file the model was lowered from, through `use` too | yes | no |
 | The state graph: the state type, constants' values, `init`, `next`, constraints, symmetry and view, and the definitions they use, without spans | (covered by the program) | yes |
 | Parameters that change the answer: `--max-distinct` | yes | no |
+| `SPOCK_PACK=0` (the report names the seen set the search used) | yes | no |
 | Workers, output format, cache location | no | no |
 
 The **result key** is `Digest::of` a versioned struct of the build, the
@@ -214,6 +215,9 @@ writing at once each merge into the store as it is on disk when they save.
   with a constant, an invariant, `next`, a used file, a span and
   `--max-distinct`, and not with the worker count or another model's edit;
   a report of the engine failing isn't stored.
+- `redteam/engine/cache_fuzz.py`: across edits of a spec and the files it uses, flags,
+  worktrees sharing the cache and a corrupted cache, every cached run prints and exits as
+  the same run with `--no-cache`.
 - End-to-end: each run's stdout and exit code equal a `--no-cache` run's, and
   stderr names the path the cache took (result hit, re-check, or
   exploration). The oracle's `--baseline` sweep, run once with the cache and

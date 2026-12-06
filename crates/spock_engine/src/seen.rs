@@ -71,6 +71,12 @@ pub enum Inserted {
     Seen(StateId),
 }
 
+/// Whether a search may pack its states: yes, unless `SPOCK_PACK=0` (tests and benchmarks
+/// only). The report's [`SeenMode`] follows it, so a cache of reports keys on it (RFD0002).
+pub fn packing_allowed() -> bool {
+    !std::env::var_os("SPOCK_PACK").is_some_and(|v| v == "0")
+}
+
 /// How a seen set stores its states. The report echoes it, since the switch that turns
 /// packing off (`SPOCK_PACK=0`, for tests and benchmarks only) changes nothing else a reader
 /// sees.
