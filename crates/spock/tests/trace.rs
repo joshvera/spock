@@ -621,4 +621,3 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
 }
-

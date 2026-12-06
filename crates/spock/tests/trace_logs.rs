@@ -183,3 +183,62 @@ fn trace_has_no_goal_or_stats_flag() {
         assert!(run.stderr.contains("unexpected argument"), "{}", run.stderr);
     }
 }
+
+#[test]
+fn several_logs_or_depth_first_refuse_the_coverage_gates() {
+    // The gates are checked on one trace searched breadth first. Under --log or
+    // --depth-first they used to pass silently (review finding); now they are refused.
+    let orchestrator = r#"{"state": {"taken": [], "handled": []}}
+{"action": "State::take", "args": ["d1"], "receives": "d1"}
+"#;
+    let d = dir(&[
+        ("inbox.spock", INBOX),
+        ("trusted.jsonl", TRUSTED),
+        ("o.jsonl", orchestrator),
+        ("t.jsonl", TRUSTED),
+    ]);
+    let several = [&LOGS[..], &["orchestrator=o.jsonl"]].concat();
+    let depth = ["trace", "inbox.spock", "t.jsonl", "--depth-first"].to_vec();
+    let gates: [&[&str]; 5] = [
+        &["--require-all-actions"],
+        &["--require-actions", "State::handle"],
+        &["--require-all-fields"],
+        &["--require-fields", "handled"],
+        &["--max-stutters", "0"],
+    ];
+    for (base, mode) in [(&several, "--log"), (&depth, "--depth-first")] {
+        for gate in gates {
+            let args = [&base[..], gate].concat();
+            let run = spock(d.path(), &args);
+            assert_eq!(run.code, 150, "{args:?}: {}{}", run.stdout, run.stderr);
+            let says = format!("{} is checked on one trace searched breadth first", gate[0]);
+            assert!(run.stderr.contains(&says), "{}", run.stderr);
+            assert!(run.stderr.contains(&format!("{mode} can't check it")), "{}", run.stderr);
+            let json = spock(d.path(), &[&args[..], &["--json"]].concat());
+            assert_eq!(json.code, 150);
+            let v: serde_json::Value = serde_json::from_str(json.stdout.trim()).expect("JSON");
+            assert!(v["error"].as_str().unwrap().starts_with(gate[0]), "{v}");
+        }
+    }
+}
+
+#[test]
+fn several_logs_or_depth_first_say_how_they_searched() {
+    let orchestrator = r#"{"state": {"taken": [], "handled": []}}
+{"action": "State::take", "args": ["d1"], "receives": "d1"}
+"#;
+    let d = dir(&[("inbox.spock", INBOX), ("trusted.jsonl", TRUSTED), ("o.jsonl", orchestrator)]);
+    for (depth, name) in [(false, "breadth_first"), (true, "depth_first")] {
+        let mut args = [&LOGS[..], &["orchestrator=o.jsonl"]].concat();
+        if depth {
+            args.push("--depth-first");
+        }
+        let run = spock(d.path(), &args);
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+        let line = format!("search: {}\n", name.replace('_', " "));
+        assert!(run.stdout.starts_with(&line), "{}", run.stdout);
+        let json = spock(d.path(), &[&args[..], &["--json"]].concat());
+        let v: serde_json::Value = serde_json::from_str(json.stdout.trim()).expect("JSON");
+        assert_eq!(v["search"], name, "{v}");
+    }
+}

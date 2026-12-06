@@ -59,6 +59,20 @@ pub struct TraceArgs {
 
 pub fn run(args: TraceArgs) -> ExitCode {
     if args.trace.is_none() || args.depth_first {
+        // The coverage gates are checked on one trace searched breadth first. Refuse them
+        // here rather than pass a run whose gate nobody checked.
+        if let Some(gate) = gates(&args).first() {
+            let mode = if args.trace.is_none() { "--log" } else { "--depth-first" };
+            let message = format!(
+                "{gate} is checked on one trace searched breadth first; {mode} can't check it"
+            );
+            if args.json {
+                let spec = args.spec.as_str();
+                println!("{}", serde_json::json!({ "spec": spec, "error": message }));
+            }
+            eprintln!("error: {message}");
+            return ExitCode::from(SPEC_ERROR);
+        }
         return run_logs(&args);
     }
     let spec = args.spec.as_str();
@@ -229,6 +243,20 @@ fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
     errors
 }
 
+/// The coverage gates `args` asks for, by flag.
+fn gates(args: &TraceArgs) -> Vec<&'static str> {
+    [
+        (args.require_all_actions, "--require-all-actions"),
+        (!args.require_actions.is_empty(), "--require-actions"),
+        (args.require_all_fields, "--require-all-fields"),
+        (!args.require_fields.is_empty(), "--require-fields"),
+        (args.max_stutters.is_some(), "--max-stutters"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .collect()
+}
+
 /// `spock trace --log a=a.jsonl --log b=b.jsonl`: several logs of one run, or one trace
 /// searched depth first.
 fn run_logs(args: &TraceArgs) -> ExitCode {
@@ -313,6 +341,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
             "{}",
             serde_json::json!({
                 "spec": spec,
+                "search": search_name(search),
                 "logs": names,
                 "edges": edges,
                 "lines": lines,
@@ -332,6 +361,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
                 file: TraceFile { path, text, trace: &log.trace },
             })
             .collect();
+        println!("search: {}", search_name(search).replace('_', " "));
         print!("{}", spock_report::logs(&sources, &report_logs, &report));
     }
     ExitCode::from(match report.report.outcome {
@@ -341,4 +371,12 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
         Outcome::Diverges { .. } => DIVERGES,
         Outcome::Error { .. } => SPEC_ERROR,
     })
+}
+
+/// The search mode, as JSON names it.
+fn search_name(search: spock_engine::trace::Search) -> &'static str {
+    match search {
+        spock_engine::trace::Search::Breadth => "breadth_first",
+        spock_engine::trace::Search::Depth => "depth_first",
+    }
 }
