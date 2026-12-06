@@ -46,6 +46,49 @@ pub struct Report {
     pub unchecked: Vec<String>,
 }
 
+/// What a `--cover` search found for one goal: an action, a guard, a row of conditions or a
+/// MUMCUT point (RFD0016). One type, so no criterion can call a goal unreachable after a
+/// search the budget stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// A shortest behavior to it.
+    Reached,
+    /// No reachable state has it: the search explored every one.
+    Unreachable,
+    /// `--max-distinct` stopped the search first: no behavior to it is `depth` steps long or
+    /// shorter, but a longer one may be.
+    BudgetExhausted { depth: usize },
+}
+
+impl Status {
+    pub fn of(reached: bool, complete: bool, depth: usize) -> Status {
+        match (reached, complete) {
+            (true, _) => Status::Reached,
+            (false, true) => Status::Unreachable,
+            (false, false) => Status::BudgetExhausted { depth },
+        }
+    }
+
+    /// The name in a JSON report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Reached => "reached",
+            Status::Unreachable => "unreachable",
+            Status::BudgetExhausted { .. } => "budget_exhausted",
+        }
+    }
+
+    /// For a terminal, a goal without a behavior; `unreachable` says why it has none.
+    pub fn missed(self, unreachable: &str) -> String {
+        match self {
+            Status::BudgetExhausted { depth } => {
+                format!("not reached within the budget (no witness of {depth} steps or fewer)")
+            }
+            _ => unreachable.to_string(),
+        }
+    }
+}
+
 /// What `spock check --cover actions` found (RFD0008, slice 4): for each action a step of
 /// `next` can be named by, a shortest behavior whose last step it takes, and the actions no
 /// reachable state takes a step of. Behaviors are in TLC's order: the first such step of the

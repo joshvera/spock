@@ -1348,10 +1348,15 @@ impl Search<'_, '_> {
         let shared = self.shared;
         let (program, compiled) = (shared.program, shared.compiled);
         if compiled.symmetry.is_some() {
-            return Err("--cover actions doesn't support a model with a symmetry yet".into());
+            return Err(
+                "--cover doesn't support a model with a symmetry yet: it can hide a witness".into(),
+            );
         }
         if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
-            return Err("--cover actions doesn't support state or step constraints yet".into());
+            return Err(
+                "--cover doesn't support state or step constraints yet: they can hide a witness"
+                    .into(),
+            );
         }
         // The actions a step can be named by: those whose emits yield the state, except init.
         let state = spock_ir::Type::Def(program.state);

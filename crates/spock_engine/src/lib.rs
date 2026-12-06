@@ -32,7 +32,7 @@ pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
 
-pub use report::{Coverage, Ending, Options, Outcome, Report, State, Value};
+pub use report::{Coverage, Ending, Options, Outcome, Report, State, Status, Value};
 pub use rt::MAX_ELEMENTS;
 pub use search::Seed;
 

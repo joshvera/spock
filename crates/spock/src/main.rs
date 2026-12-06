@@ -305,10 +305,11 @@ fn check(args: CheckArgs) -> ExitCode {
             println!("{text}");
         } else {
             print!("{}", spock_report::check(&sources, &report));
+            // A search that refused the model has nothing to say about conditions.
             if let Some(coverage) = &coverage {
                 print!("{}", coverage_text(&program, coverage));
+                print!("{}", conditions_text(&program, &decisions, &text_of));
             }
-            print!("{}", conditions_text(&program, &decisions, &text_of));
         }
         return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
     }
@@ -400,7 +401,8 @@ fn coverage_text(program: &Program, coverage: &spock_engine::Coverage) -> String
         let _ =
             writeln!(text, "  {}: {steps} step{}", name(*id), if steps == 1 { "" } else { "s" });
     }
-    let missed = if coverage.complete { "unreachable" } else { "not reached within the budget" };
+    let missed =
+        spock_engine::Status::of(false, coverage.complete, coverage.depth).missed("unreachable");
     for id in &coverage.unreachable {
         let _ = writeln!(text, "  {}: {missed}", name(*id));
     }
@@ -448,11 +450,8 @@ fn requires_text(
                     "  {name} require {}{} ({cond}): {}",
                     goal.index,
                     part(goal.part),
-                    if goal.complete {
-                        "unreachable from next's calls"
-                    } else {
-                        "not reached within the budget"
-                    }
+                    spock_engine::Status::of(false, goal.complete, goal.depth)
+                        .missed("unreachable from next's calls")
                 );
             }
         }
@@ -545,11 +544,7 @@ fn conditions_text(
                         if row.outcome { "taken" } else { "refused" }
                     )
                 }
-                None if d.complete => "unreachable".to_string(),
-                None => format!(
-                    "not reached within the budget (no witness of {} steps or fewer)",
-                    d.depth
-                ),
+                None => spock_engine::Status::of(false, d.complete, d.depth).missed("unreachable"),
             };
             let kind = match row.kind {
                 RowKind::Planned => "",

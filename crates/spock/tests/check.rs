@@ -719,3 +719,22 @@ fn cover_requires_falls_back_to_short_circuit_goals_when_a_negated_require_is_un
         assert!(r["probe"].is_object(), "{r}");
     }
 }
+
+#[test]
+fn every_cover_criterion_refuses_what_can_hide_a_witness() {
+    let models = [
+        ("specs/paxos.spock", "one_acceptor", "a model with a symmetry"),
+        ("specs/inner_serial.spock", "mc", "state or step constraints"),
+    ];
+    for (spec, model, what) in models {
+        for criterion in ["actions", "guards", "conditions"] {
+            let run = spock(&["check", spec, "--model", model, "--cover", criterion]);
+            assert_eq!(run.code, 150, "{criterion} on {spec}: {}", run.stderr);
+            let both = format!("{}{}", run.stdout, run.stderr);
+            assert!(both.contains(&format!("--cover doesn't support {what}")), "{both}");
+            assert!(!both.contains("conditions:"), "{criterion} on {spec}: {both}");
+            let (_, report) = json(&["check", spec, "--model", model, "--cover", criterion]);
+            assert!(report["coverage"].is_null(), "{report}");
+        }
+    }
+}
