@@ -260,7 +260,8 @@ Each goal is reached by a shortest behavior, from the engine's breadth-first sea
 gives short repros and is stable as the spec changes. Shortest behaviors also take the
 shortest way around the logic under test: model-checker traps averaged about one step and
 found fewer seeded faults than random tests in Heimdahl et al. [HGW]. Random prefixes are
-future work.
+future work (question 9). Enumerating every distinct bounded input to a goal, as #37 and #39
+ask, is a separate mode, not part of this RFD.
 
 ### Drivers
 
@@ -390,11 +391,53 @@ seeded faults (Rollout).
    - (b) it is only reported.
 
    Recommendation (b) until a goal can be told apart from a guard `next` already implies.
+   A gate on every goal being reached would fail every model we have tried: on the
+   testbed's Paxos (`three_acceptors`, `three_ballots`) 2 of 7 guards are unreachable, and
+   on its Multi-Paxos (`small`) 2 of 24, each a `require x in S` on an action `next` only
+   calls under `any x in S`. One Paxos condition row is unreachable only because
+   `MAX_BALLOT` is 1, so an exemption would be per model, not per guard.
 5. **Pinned cases** are never overwritten: identical is skipped, different is an error.
    - (a) keep that, as spock-pin keeps regression cases;
    - (b) rewrite them when the model changes.
 
+   Recommendation (a). A short-circuit goal is a different goal from the unique-cause one
+   and is pinned as `ACTION.guardK.short.json`, so the two never collide.
+6. **A budget stop in `spock check`'s outcome.** `--max-distinct` reached is `error`,
+   exit 150, today, told apart from a spec error only by its message, which RFD0013 says
+   not to parse. #37 asks for an exit status that tells exhaustion from truncation, and
+   `--symbolic` already reports an undecided run as `unknown`, exit 15.
+   - (a) `outcome.kind: "unknown"`, exit 15, with a field naming the budget
+     (`"budget": "max_distinct"`, not `reason`, which `--symbolic` fills with English),
+     its `limit` and `depth`, at `version: 1`;
+   - (b) keep `error` and 150, and add that field to the error.
+
+   Recommendation (a), for `--cover` first; but RFD0003 lists `check`'s kinds as a closed
+   set and RFD0012 and RFD0013 call reaching the limit an error, so this is Leo's call. The
+   fork keeps (b) meanwhile; `coverage.complete: false` marks a budget stop.
+7. **The level boundary as a contract.** `budget_exhausted`'s depth, and pinning what a cut
+   search reached, rest on the engine checking `--max-distinct` only after a whole BFS
+   level.
+   - (a) state it in RFD0004, with the test this fork adds;
+   - (b) leave it an implementation detail, and have `--cover` report no depth.
+
    Recommendation (a).
+8. **Pinning from a run the budget stopped.** spock-pin refuses any run whose `distinct`
+   is over its limit, even a witness on the level where the limit was crossed.
+   - (a) `--pin` writes the cases a cut search reached, which are the ones a full search
+     writes (tested on Paxos at three budgets and on 1 and 4 workers), and a larger budget
+     only adds files;
+   - (b) `--pin` writes nothing from such a run, as spock-pin.
+
+   Recommendation (a). Why does spock-pin refuse the crossing level?
+9. **More than one input per goal.** One shortest witness per goal misses bugs on a longer
+   route: on Multi-Paxos, two extra witnesses from a seeded random prefix caught one more
+   of 12 seeded bugs, and a third caught nothing. A seed would be a parameter like
+   `--max-distinct`, in RFD0002's cache key.
+   - (a) seeded random prefixes, seed 0 always the shortest witness;
+   - (b) only deterministic enumeration of distinct witnesses, as #37 and #39 ask.
+
+   No recommendation: the fork dropped its random-prefix prototype as fragile, and one
+   bug on one protocol is not enough to choose.
 
 ## Rollout
 
