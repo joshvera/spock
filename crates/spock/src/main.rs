@@ -513,8 +513,12 @@ fn writes_text(
                     args.join(", ")
                 );
             }
-            None if goal.undefined => {
-                let _ = writeln!(text, "{head}: undefined in some reachable state, left out");
+            None if goal.complete && goal.undefined => {
+                let _ = writeln!(
+                    text,
+                    "{head}: same as the model at these bounds where it is defined (undefined in \
+                     some state)"
+                );
             }
             None if goal.complete => {
                 let _ = writeln!(text, "{head}: same as the model at these bounds");
@@ -561,12 +565,6 @@ fn requires_text(
     let reached = requires.iter().filter(|g| g.witness.is_some()).count();
     let mut text = String::new();
     let _ = writeln!(text, "coverage: {reached} of {} guards have a goal", requires.len());
-    if requires.first().is_some_and(|g| g.form == spock_engine::requires::Form::ShortCircuit) {
-        let _ = writeln!(
-            text,
-            "  (short-circuit goals: only the earlier requires hold, as a later one is undefined)"
-        );
-    }
     let part = |p: Option<u32>| p.map(|p| format!(", part {p}")).unwrap_or_default();
     for goal in requires {
         let name = &program.actions[goal.action.index()].name;
@@ -576,9 +574,14 @@ fn requires_text(
                 let steps = trace.len().saturating_sub(1);
                 let args: Vec<String> =
                     probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
+                // A short-circuit witness: only the requires before this one hold there.
+                let short = match goal.form {
+                    spock_engine::requires::Form::ShortCircuit => " (short circuit)",
+                    spock_engine::requires::Form::UniqueCause => "",
+                };
                 let _ = writeln!(
                     text,
-                    "  {name} require {}{} ({cond}): {steps} step{}, then {name}({})",
+                    "  {name} require {}{} ({cond}): {steps} step{}, then {name}({}){short}",
                     goal.index,
                     part(goal.part),
                     if steps == 1 { "" } else { "s" },
@@ -588,11 +591,12 @@ fn requires_text(
             None => {
                 let _ = writeln!(
                     text,
-                    "  {name} require {}{} ({cond}): {}",
+                    "  {name} require {}{} ({cond}): {}{}",
                     goal.index,
                     part(goal.part),
                     spock_engine::Status::of(false, goal.complete, goal.constrained, goal.depth)
-                        .missed("unreachable from next's calls")
+                        .missed("unreachable from next's calls"),
+                    if goal.undefined { " (undefined in some state)" } else { "" }
                 );
             }
         }

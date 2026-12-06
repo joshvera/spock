@@ -388,6 +388,9 @@ pub fn requires_report(
                         goal.depth,
                     ),
                 );
+                if goal.undefined {
+                    value["undefined"] = true.into();
+                }
                 value
             })
             .collect();
@@ -443,18 +446,19 @@ pub fn writes_report(
                         "args": serde_json::to_value(&args).expect("arguments are JSON"),
                     });
                 }
+                set_status(
+                    &mut value,
+                    spock_engine::Status::of(
+                        goal.witness.is_some(),
+                        goal.complete,
+                        goal.constrained,
+                        goal.depth,
+                    ),
+                );
+                // Without a witness: the mutant was undefined in some state it was evaluated
+                // in, so it may write something else there but for a value it fails on.
                 if goal.undefined {
-                    value["status"] = "undefined".into();
-                } else {
-                    set_status(
-                        &mut value,
-                        spock_engine::Status::of(
-                            goal.witness.is_some(),
-                            goal.complete,
-                            goal.constrained,
-                            goal.depth,
-                        ),
-                    );
+                    value["undefined"] = true.into();
                 }
                 value
             })

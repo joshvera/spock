@@ -15,18 +15,20 @@
 //! function with that change, called in place of the original at that one site.
 //!
 //! Like `--cover guards`, it is a transform of the program, and the search is `--cover
-//! actions`' own. For an action `a` and its `k`th mutant, the goal action `a!k` takes `a`'s
+//! actions`' own. For an action `a` and its `k`th mutant, the action `a!k` takes `a`'s
 //! parameters and runs `a`'s body, with the mutated `let` (or yield) computed beside the
 //! original under a second name, and each later `let` that reads it computed again from the
 //! second name. Where `a` yields a state `s`, `a!k` yields `self`, a stutter, if the mutant's
-//! state differs from `s`, and nothing otherwise. Guards read the original values, so the
-//! goal is a state where `a` takes the input and the mutant would write something else. The
+//! state differs from `s`, and nothing otherwise; the goal action `a!k?` yields `self` where
+//! `a!k` is enabled. Guards read the original values, so the goal is a state where `a` takes
+//! the input and the mutant would write something else. The
 //! model's states and answers don't change; only the input is pinned, never the state.
 //!
 //! A goal no reachable state has is a mutant the model can't tell from the original at these
-//! bounds: widening them (more ballots, more replicas) may separate them. A mutant whose
-//! evaluation is undefined (a `choose` with no element once a conjunct is dropped) is left
-//! out, and reported as such.
+//! bounds: widening them (more ballots, more replicas) may separate them. The goal is in
+//! `Builtin::Defined`: a mutant undefined in a state (a `choose` with no element once a
+//! conjunct is dropped) only isn't met there, and one undefined somewhere without a witness
+//! is reported as such.
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,7 +37,7 @@ use spock_ir::{
     PathStep, Program, Span, Step,
 };
 
-use crate::report::{Coverage, Options, Outcome, Report, State};
+use crate::report::{Coverage, State};
 use crate::requires::{binds, each_child};
 
 /// A kind of wrong version of an expression.
@@ -96,8 +98,8 @@ pub struct WriteGoal {
     pub with: String,
     /// The behavior to the state, and the action and arguments taken there.
     pub witness: Option<(Vec<State>, State)>,
-    /// Whether the mutant's evaluation is undefined in some reachable state, so it was left
-    /// out of the search.
+    /// Whether, without a witness, the mutant was undefined in some state it was evaluated
+    /// in: it may write something else there but for a value it would fail on.
     pub undefined: bool,
     pub complete: bool,
     /// Whether the model has state or step constraints: a goal they keep out of reach is
@@ -109,53 +111,9 @@ pub struct WriteGoal {
 /// The most mutants of one action; the rest are dropped, in the order they're found.
 pub const MAX_PER_ACTION: usize = 200;
 
-/// `--cover actions`, and the mutants of what each action of `next` writes.
-pub fn cover_writes(
-    program: &Program,
-    options: &Options,
-) -> (Report, Option<(Coverage, Vec<WriteGoal>)>) {
-    let (report, coverage) = crate::cover_actions(program, options);
-    let Some(actions) = coverage else { return (report, None) };
-    let mut quiet = program.clone();
-    let model = &mut quiet.model;
-    model.invariants.clear();
-    model.step_properties.clear();
-    model.properties.clear();
-    model.fairness.clear();
-
-    let (augmented, goals) = augment(&quiet, quiet.actions.len());
-    // A mutant can be undefined where the original isn't: leave out each goal whose step the
-    // search reports an error in, and search again.
-    let mut dropped: HashSet<ActionId> = HashSet::new();
-    let mut coverage = loop {
-        let mut program = augmented.clone();
-        let keep: Vec<&Goal> = goals.iter().filter(|g| !dropped.contains(&g.goal)).collect();
-        let mut body = program.actions[program.model.next.index()].body.clone();
-        bind_goals(&mut body, &keep);
-        program.actions[program.model.next.index()].body = body;
-        let (searched, coverage) = crate::cover_actions(&program, options);
-        match (&searched.outcome, coverage) {
-            (_, Some(coverage)) => break coverage,
-            (Outcome::Error { .. }, None) => match blame(&program, &searched, &keep) {
-                Some(goal) => {
-                    dropped.insert(goal);
-                }
-                None => return (searched, None),
-            },
-            (_, None) => return (searched, None),
-        }
-    };
-    let mut reached: HashMap<ActionId, Vec<State>> =
-        std::mem::take(&mut coverage.witnesses).into_iter().collect();
-    let writes = finish(goals, &dropped, &mut reached, &coverage);
-    (report, Some((actions, writes)))
-}
-
-/// The goals' witnesses, from those a search of the augmented program reached; `dropped`
-/// are the goal actions left out as undefined.
+/// The goals' witnesses, from those a search of the augmented program reached.
 pub(crate) fn finish(
     goals: Vec<Goal>,
-    dropped: &HashSet<ActionId>,
     reached: &mut HashMap<ActionId, Vec<State>>,
     coverage: &Coverage,
 ) -> Vec<WriteGoal> {
@@ -174,41 +132,14 @@ pub(crate) fn finish(
                 op: goal.op,
                 span: goal.span,
                 with: goal.with,
+                undefined: witness.is_none() && coverage.undefined.contains(&goal.goal),
                 witness,
-                undefined: dropped.contains(&goal.goal),
                 complete: coverage.complete,
                 constrained: coverage.constrained,
                 depth: coverage.depth,
             }
         })
         .collect()
-}
-
-/// The goal whose step the error was in: the action named by the step the error's trace
-/// ends in or was about to take. Without one, nothing is left out.
-pub(crate) fn blame(program: &Program, report: &Report, goals: &[&Goal]) -> Option<ActionId> {
-    let Outcome::Error { message, span, trace, .. } = &report.outcome else { return None };
-    if let Some(last) = trace.last().and_then(|s| s.action)
-        && goals.iter().any(|g| g.goal == last)
-    {
-        return Some(last);
-    }
-    // The error is in evaluating a step from the trace's last state: name the goal by the
-    // message, then by the mutated expression's span.
-    for goal in goals {
-        let name = &program.actions[goal.goal.index()].name;
-        if message.contains(name.as_str()) {
-            return Some(goal.goal);
-        }
-    }
-    let span = (*span)?;
-    let mut inside: Vec<&&Goal> = goals
-        .iter()
-        .filter(|g| g.span.file == span.file && g.span.lo <= span.lo && span.hi <= g.span.hi)
-        .collect();
-    // The innermost mutated expression around the error; its first goal.
-    inside.sort_by_key(|g| g.span.hi - g.span.lo);
-    inside.first().map(|g| g.goal)
 }
 
 pub(crate) struct Goal {
@@ -219,13 +150,6 @@ pub(crate) struct Goal {
     with: String,
     goal: ActionId,
     state_ty: spock_ir::Ty,
-}
-
-impl Goal {
-    /// The goal action.
-    pub(crate) fn goal(&self) -> ActionId {
-        self.goal
-    }
 }
 
 /// A wrong version of an expression.
@@ -393,7 +317,6 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
     bound.dedup();
 
     let mut fns = FnMutants { memo: HashMap::new(), visiting: HashSet::new() };
-    let mut defs = DefMemo::new();
     let mut goals = Vec::new();
     for &action in &bound {
         let mut original = program.actions[action.index()].clone();
@@ -429,18 +352,49 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
                     &mut shadow,
                     &mut locals,
                     &mut out,
-                    &mut defs,
                 );
                 if !yields(&body) {
                     continue;
                 }
                 index += 1;
-                let goal = ActionId(out.actions.len() as u32);
+                let mutant = ActionId(out.actions.len() as u32);
                 out.actions.push(Action {
                     name: format!("{}!{}", original.name, index),
                     params: original.params,
                     locals,
                     body,
+                    span: original.span,
+                });
+                // The goal: the mutant writes something else, where it is defined. In
+                // `Builtin::Defined`, a mutant undefined in a state (a `choose` with no
+                // element once a conjunct is dropped) only doesn't tell the states apart
+                // there; each branch of the action is tried on its own.
+                let goal = ActionId(out.actions.len() as u32);
+                let params = &original.locals[..original.params as usize];
+                let args: Vec<Expr> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| Expr {
+                        kind: ExprKind::Local(LocalId(i as u32)),
+                        ty: l.ty,
+                        span: l.span,
+                    })
+                    .collect();
+                let bool_ty = out.intern(spock_ir::Type::Bool);
+                let span = variant.span;
+                let enabled =
+                    Expr { kind: ExprKind::Enabled(mutant, args.clone()), ty: bool_ty, span };
+                let cond =
+                    Expr { kind: ExprKind::Builtin(Builtin::Defined, vec![enabled]), ty: bool_ty, span };
+                out.actions.push(Action {
+                    name: format!("{}!{}?", original.name, index),
+                    params: original.params,
+                    locals: params.to_vec(),
+                    body: Step::If {
+                        cond,
+                        then: Box::new(Step::Yield(args[0].clone())),
+                        otherwise: Box::new(Step::Stop),
+                    },
                     span: original.span,
                 });
                 goals.push(Goal {
@@ -500,7 +454,6 @@ fn shadowed(
     shadow: &mut HashMap<LocalId, LocalId>,
     locals: &mut Vec<Local>,
     program: &mut Program,
-    memo: &mut DefMemo,
 ) -> Step {
     match step {
         Step::Let { local, value, then } => {
@@ -525,7 +478,7 @@ fn shadowed(
             } else {
                 shadow.remove(local);
             }
-            let inner = shadowed(then, site, seen, variant, shadow, locals, program, memo);
+            let inner = shadowed(then, site, seen, variant, shadow, locals, program);
             match saved {
                 Some(s) => {
                     shadow.insert(*local, s);
@@ -535,18 +488,7 @@ fn shadowed(
                 }
             }
             let inner = match wrap {
-                Some((id, other)) => {
-                    let def = defined_in(program, memo, &other);
-                    let inner = Step::Let { local: id, value: other, then: Box::new(inner) };
-                    match def {
-                        None => inner,
-                        Some(cond) => Step::If {
-                            cond,
-                            then: Box::new(inner),
-                            otherwise: Box::new(Step::Stop),
-                        },
-                    }
-                }
+                Some((id, other)) => Step::Let { local: id, value: other, then: Box::new(inner) },
                 None => inner,
             };
             Step::Let { local: *local, value: value.clone(), then: Box::new(inner) }
@@ -561,8 +503,7 @@ fn shadowed(
             let bool_ty = program.intern(spock_ir::Type::Bool);
             let span = e.span;
             let this = Expr { kind: ExprKind::Local(LocalId(0)), ty: e.ty, span };
-            let def = defined_in(program, memo, &other);
-            let differs = Step::If {
+            Step::If {
                 cond: Expr {
                     kind: ExprKind::Binary(BinOp::Ne, Box::new(e.clone()), Box::new(other)),
                     ty: bool_ty,
@@ -570,12 +511,6 @@ fn shadowed(
                 },
                 then: Box::new(Step::Yield(this)),
                 otherwise: Box::new(Step::Stop),
-            };
-            match def {
-                None => differs,
-                Some(cond) => {
-                    Step::If { cond, then: Box::new(differs), otherwise: Box::new(Step::Stop) }
-                }
             }
         }
         Step::Stop | Step::Random { .. } => {
@@ -586,23 +521,23 @@ fn shadowed(
         Step::OneOf { local, domain, then } => Step::OneOf {
             local: *local,
             domain: domain.clone(),
-            then: Box::new(shadowed(then, site, seen, variant, shadow, locals, program, memo)),
+            then: Box::new(shadowed(then, site, seen, variant, shadow, locals, program)),
         },
         Step::Bind { local, action, args, then } => Step::Bind {
             local: *local,
             action: *action,
             args: args.clone(),
-            then: Box::new(shadowed(then, site, seen, variant, shadow, locals, program, memo)),
+            then: Box::new(shadowed(then, site, seen, variant, shadow, locals, program)),
         },
         Step::Any(steps) => Step::Any(
             steps
                 .iter()
-                .map(|s| shadowed(s, site, seen, variant, shadow, locals, program, memo))
+                .map(|s| shadowed(s, site, seen, variant, shadow, locals, program))
                 .collect(),
         ),
         Step::If { cond, then, otherwise } => {
-            let then = shadowed(then, site, seen, variant, shadow, locals, program, memo);
-            let otherwise = shadowed(otherwise, site, seen, variant, shadow, locals, program, memo);
+            let then = shadowed(then, site, seen, variant, shadow, locals, program);
+            let otherwise = shadowed(otherwise, site, seen, variant, shadow, locals, program);
             Step::If { cond: cond.clone(), then: Box::new(then), otherwise: Box::new(otherwise) }
         }
         Step::Match { scrutinee, arms } => Step::Match {
@@ -610,7 +545,7 @@ fn shadowed(
             arms: arms
                 .iter()
                 .map(|(p, s)| {
-                    (p.clone(), shadowed(s, site, seen, variant, shadow, locals, program, memo))
+                    (p.clone(), shadowed(s, site, seen, variant, shadow, locals, program))
                 })
                 .collect(),
         },
@@ -979,302 +914,5 @@ pub(crate) fn bind_goals(step: &mut Step, goals: &[&Goal]) {
             });
         }
         *step = Step::Any(branches);
-    }
-}
-
-/// Builds, for an expression, a Bool expression that holds where evaluating it is defined:
-/// no `choose` without an element, `min`/`max`/`head`/`tail` of an empty collection, missing
-/// map key, sequence index out of range or division by zero. A mutant is only compared where
-/// it's defined; a wrong version that's undefined is a spec artifact, not a write.
-type DefMemo = HashMap<FnId, Option<FnId>>;
-
-/// Where `e` is defined, with the definedness functions made so far kept in `memo`.
-fn defined_in(program: &mut Program, memo: &mut DefMemo, e: &Expr) -> Option<Expr> {
-    let mut d = Definer { program, memo: std::mem::take(memo), visiting: HashSet::new() };
-    let out = d.defined(e);
-    *memo = d.memo;
-    out
-}
-
-struct Definer<'p> {
-    program: &'p mut Program,
-    /// Each function's definedness function, `f?`, or `None` where it's always defined.
-    memo: HashMap<FnId, Option<FnId>>,
-    visiting: HashSet<FnId>,
-}
-
-impl Definer<'_> {
-    fn bool_ty(&mut self) -> spock_ir::Ty {
-        self.program.intern(spock_ir::Type::Bool)
-    }
-
-    fn int_ty(&mut self) -> spock_ir::Ty {
-        self.program.intern(spock_ir::Type::Int)
-    }
-
-    fn mk(&mut self, kind: ExprKind, span: Span) -> Expr {
-        let ty = self.bool_ty();
-        Expr { kind, ty, span }
-    }
-
-    fn and(&mut self, a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
-        match (a, b) {
-            (None, b) => b,
-            (a, None) => a,
-            (Some(a), Some(b)) => {
-                let span = a.span;
-                Some(self.mk(ExprKind::Binary(BinOp::And, Box::new(a), Box::new(b)), span))
-            }
-        }
-    }
-
-    fn all(
-        &mut self,
-        binders: &[(LocalId, Domain)],
-        body: Option<Expr>,
-        span: Span,
-    ) -> Option<Expr> {
-        let body = body?;
-        Some(self.mk(
-            ExprKind::Quant { exists: false, binders: binders.to_vec(), body: Box::new(body) },
-            span,
-        ))
-    }
-
-    /// Where each binder's domain is defined. A later domain may use earlier binders, so each
-    /// one is checked under `all` of the binders before it.
-    fn domains(&mut self, binders: &[(LocalId, Domain)], span: Span) -> Option<Expr> {
-        let mut out = None;
-        for (k, (_, d)) in binders.iter().enumerate() {
-            let dd = self.domain(d);
-            let dd = if k == 0 { dd } else { self.all(&binders[..k], dd, span) };
-            out = self.and(out, dd);
-        }
-        out
-    }
-
-    fn domain(&mut self, d: &Domain) -> Option<Expr> {
-        match d {
-            Domain::Set(e) => self.defined(e),
-            Domain::Type(_) => None,
-        }
-    }
-
-    fn nonempty(&mut self, e: &Expr) -> Expr {
-        let int = self.int_ty();
-        let span = e.span;
-        let len = Expr { kind: ExprKind::Builtin(Builtin::Len, vec![e.clone()]), ty: int, span };
-        let zero = Expr { kind: ExprKind::Int(0), ty: int, span };
-        self.mk(ExprKind::Binary(BinOp::Gt, Box::new(len), Box::new(zero)), span)
-    }
-
-    /// Where `e` is defined, or `None` where it always is.
-    fn defined(&mut self, e: &Expr) -> Option<Expr> {
-        let span = e.span;
-        match &e.kind {
-            ExprKind::Choose { local, domain, body } => {
-                let d = self.domain(domain);
-                let binders = vec![(*local, (**domain).clone())];
-                let inner = self.defined(body);
-                let each = self.all(&binders, inner, span);
-                let some =
-                    self.mk(ExprKind::Quant { exists: true, binders, body: body.clone() }, span);
-                let rest = self.and(each, Some(some));
-                self.and(d, rest)
-            }
-            ExprKind::Builtin(
-                b @ (Builtin::Min | Builtin::Max | Builtin::Head | Builtin::Tail),
-                args,
-            ) => {
-                let mut out = None;
-                for a in args {
-                    let d = self.defined(a);
-                    out = self.and(out, d);
-                }
-                let _ = b;
-                let ne = self.nonempty(&args[0]);
-                self.and(out, Some(ne))
-            }
-            ExprKind::Index(m, k) => {
-                let dm = self.defined(m);
-                let dk = self.defined(k);
-                let out = self.and(dm, dk);
-                let here = match self.program.tys[m.ty.index()].clone() {
-                    spock_ir::Type::Map(..) => self.mk(
-                        ExprKind::Builtin(Builtin::HasKey, vec![(**m).clone(), (**k).clone()]),
-                        span,
-                    ),
-                    spock_ir::Type::Seq(_) => {
-                        let int = self.int_ty();
-                        let len = Expr {
-                            kind: ExprKind::Builtin(Builtin::Len, vec![(**m).clone()]),
-                            ty: int,
-                            span,
-                        };
-                        let zero = Expr { kind: ExprKind::Int(0), ty: int, span };
-                        let lo = self.mk(
-                            ExprKind::Binary(BinOp::Ge, Box::new((**k).clone()), Box::new(zero)),
-                            span,
-                        );
-                        let hi = self.mk(
-                            ExprKind::Binary(BinOp::Lt, Box::new((**k).clone()), Box::new(len)),
-                            span,
-                        );
-                        return {
-                            let both = self.and(Some(lo), Some(hi));
-                            self.and(out, both)
-                        };
-                    }
-                    _ => return out,
-                };
-                self.and(out, Some(here))
-            }
-            ExprKind::Binary(op @ (BinOp::And | BinOp::Or | BinOp::Implies), a, b) => {
-                let da = self.defined(a);
-                let Some(db) = self.defined(b) else { return da };
-                // `b` is evaluated only where `a` doesn't decide.
-                let skip = match op {
-                    BinOp::Or => (**a).clone(),
-                    _ => {
-                        self.mk(ExprKind::Unary(spock_ir::UnOp::Not, Box::new((**a).clone())), span)
-                    }
-                };
-                let guarded =
-                    self.mk(ExprKind::Binary(BinOp::Or, Box::new(skip), Box::new(db)), span);
-                self.and(da, Some(guarded))
-            }
-            ExprKind::Binary(op @ (BinOp::Div | BinOp::Rem), a, b) => {
-                let da = self.defined(a);
-                let db = self.defined(b);
-                let out = self.and(da, db);
-                let _ = op;
-                let zero = Expr { kind: ExprKind::Int(0), ty: b.ty, span };
-                let nz = self
-                    .mk(ExprKind::Binary(BinOp::Ne, Box::new((**b).clone()), Box::new(zero)), span);
-                self.and(out, Some(nz))
-            }
-            ExprKind::If { cond, then, otherwise } => {
-                let dc = self.defined(cond);
-                let dt = self.defined(then);
-                let de = self.defined(otherwise);
-                if dt.is_none() && de.is_none() {
-                    return dc;
-                }
-                let t = self.mk(ExprKind::Bool(true), span);
-                let branch = self.mk(
-                    ExprKind::If {
-                        cond: cond.clone(),
-                        then: Box::new(dt.unwrap_or_else(|| t.clone())),
-                        otherwise: Box::new(de.unwrap_or(t)),
-                    },
-                    span,
-                );
-                self.and(dc, Some(branch))
-            }
-            ExprKind::Match { scrutinee, arms } => {
-                let ds = self.defined(scrutinee);
-                let defs: Vec<Option<Expr>> = arms.iter().map(|(_, a)| self.defined(a)).collect();
-                if defs.iter().all(Option::is_none) {
-                    return ds;
-                }
-                let t = self.mk(ExprKind::Bool(true), span);
-                let arms = arms
-                    .iter()
-                    .zip(defs)
-                    .map(|((p, _), d)| (p.clone(), d.unwrap_or_else(|| t.clone())))
-                    .collect();
-                let m = self.mk(ExprKind::Match { scrutinee: scrutinee.clone(), arms }, span);
-                self.and(ds, Some(m))
-            }
-            ExprKind::Let { local, value, body } => {
-                let dv = self.defined(value);
-                let Some(db) = self.defined(body) else { return dv };
-                let l = self.mk(
-                    ExprKind::Let { local: *local, value: value.clone(), body: Box::new(db) },
-                    span,
-                );
-                self.and(dv, Some(l))
-            }
-            ExprKind::Quant { binders, body, .. } => {
-                let out = self.domains(binders, span);
-                let db = self.defined(body);
-                let each = self.all(binders, db, span);
-                self.and(out, each)
-            }
-            ExprKind::SetOf { binders, filter, value } => {
-                let out = self.domains(binders, span);
-                let dv = self.defined(value);
-                let inner = match filter {
-                    None => dv,
-                    Some(f) => {
-                        let df = self.defined(f);
-                        let dv = dv.map(|dv| {
-                            let nf = self.mk(ExprKind::Unary(spock_ir::UnOp::Not, f.clone()), span);
-                            self.mk(ExprKind::Binary(BinOp::Or, Box::new(nf), Box::new(dv)), span)
-                        });
-                        self.and(df, dv)
-                    }
-                };
-                let each = self.all(binders, inner, span);
-                self.and(out, each)
-            }
-            ExprKind::MapOf { local, domain, value } => {
-                let dd = self.domain(domain);
-                let dv = self.defined(value);
-                let binders = vec![(*local, (**domain).clone())];
-                let each = self.all(&binders, dv, span);
-                self.and(dd, each)
-            }
-            ExprKind::Call(f, args) => {
-                let mut out = None;
-                for a in args {
-                    let d = self.defined(a);
-                    out = self.and(out, d);
-                }
-                match self.fn_defined(*f) {
-                    None => out,
-                    Some(g) => {
-                        let call = self.mk(ExprKind::Call(g, args.clone()), span);
-                        self.and(out, Some(call))
-                    }
-                }
-            }
-            _ => {
-                let mut e = e.clone();
-                let mut out = None;
-                for c in children_mut(&mut e) {
-                    let c = c.clone();
-                    let d = self.defined(&c);
-                    out = self.and(out, d);
-                }
-                out
-            }
-        }
-    }
-
-    fn fn_defined(&mut self, f: FnId) -> Option<FnId> {
-        if let Some(found) = self.memo.get(&f) {
-            return *found;
-        }
-        let original = self.program.fns[f.index()].clone();
-        if original.recursive || !self.visiting.insert(f) {
-            return None;
-        }
-        let body = self.defined(&original.body);
-        self.visiting.remove(&f);
-        let found = body.map(|body| {
-            let id = FnId(self.program.fns.len() as u32);
-            let ret = self.bool_ty();
-            self.program.fns.push(Function {
-                name: format!("{}?", original.name),
-                ret,
-                body,
-                recursive: false,
-                ..original
-            });
-            id
-        });
-        self.memo.insert(f, found);
-        found
     }
 }
