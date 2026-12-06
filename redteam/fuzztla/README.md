@@ -40,8 +40,12 @@ operator, LET and LAMBDA where it is applied and keeps TLC's semantics where Spo
   which TLC reads as a too-big literal).
 - **Laziness:** operator arguments are evaluated where used (call by name), and
   `[x \in S |-> e][a]` evaluates `e` at `a` only, as TLC's lazy functions do.
-- **A constant-level invariant** that is FALSE is TLC's error 2230 (exit 151). It becomes a
-  Spock assumption, and `spock_tlc.py` maps a false one to 151.
+- **A constant-level invariant** is checked on the initial states like any other. TLC's
+  command line refuses one that is FALSE (error 2230), but FuzzTLA's TLC worker doesn't, and
+  that is what Spock is compared with (`CONSTANT_INVARIANTS` in `tla2spock.py` turns the
+  refusal back on, as a Spock assumption).
+- `DOMAIN` of a record or tuple evaluates its operand, and `UNCHANGED e` is `e' = e` for any
+  state expression `e`.
 - **CHOOSE** takes Spock's least element; TLC takes the first in its own order. They agree on
   integers and Booleans; strings and model values are variant constructors in Java's string
   order. **CASE** takes the first true guard; no true guard and no OTHER is an error.
@@ -58,8 +62,7 @@ What the translator can't handle exits 1 (a crash in FuzzTLA's terms) with
 | Spock | spock_tlc.py | FuzzTLA reads |
 |---|---|---|
 | 0 | 0, with `N states generated, M distinct states found, 0 states left on queue.` | pass, and the state count |
-| 11, 12, 13 | same | counterexample |
-| 10 from a constant-level invariant | 151 | parse failure, as TLC |
+| 10, 11, 12, 13 | same | counterexample |
 | 150, cause `undefined` | 75 | evaluation failure |
 | a literal outside 32 bits | 75 | evaluation failure |
 | anything else, or no translation | 1 | crash |

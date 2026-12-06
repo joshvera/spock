@@ -28,6 +28,11 @@ sys.setrecursionlimit(100000)
 INT_MIN, INT_MAX = -(2**31), 2**31 - 1  # TLC's range
 
 
+# TLC's command line refuses a constant-level FALSE invariant (error 2230), but FuzzTLA's TLC
+# worker checks it on the initial states like any other: off.
+CONSTANT_INVARIANTS = False
+
+
 class Unsupported(Exception):
     pass
 
@@ -144,7 +149,6 @@ class Translator:
         self.helper_order = []
         self.type_ids = {}
         self.fresh = 0
-        self.state_reads = 0
         self.big_literal = False
 
     # names
@@ -445,12 +449,16 @@ class Translator:
                 return f"{P(0)}.keys()"
             if ft[0] == "Seq":
                 return f"(1..={P(0)}.len())"
+            # The operand is evaluated, though its domain is known from its type: TLC
+            # evaluates it, and it can fail.
+            d = self.new_name("d")
             if ft[0] == "Tuple":
-                if not ft[1]:
-                    return self.helper("empty_set", ("Set", ints)) + "()"
-                return "{" + ", ".join(str(i + 1) for i in range(len(ft[1]))) + "}"
+                dom = "{" + ", ".join(str(i + 1) for i in range(len(ft[1]))) + "}" if ft[1] else \
+                    self.helper("empty_set", ("Set", ints)) + "()"
+                return f"{{ let {d} = {X(0)}; if {d} == {d} {{ {dom} }} else {{ {dom} }} }}"
             if ft[0] == "Rec":
-                return "{" + ", ".join(self.atom(("Str",), f) for f, _ in ft[1]) + "}"
+                dom = "{" + ", ".join(self.atom(("Str",), f) for f, _ in ft[1]) + "}"
+                return f"{{ let {d} = {X(0)}; if {d} == {d} {{ {dom} }} else {{ {dom} }} }}"
             raise Unsupported("DOMAIN of " + str(ft))
         if o == "EXCEPT":
             return self.except_(a, env, ctx)
@@ -489,11 +497,40 @@ class Translator:
             # (e)': e with every variable read in the next state
             return self.expr(a[0], env, Primed(ctx))
         if o == "UNCHANGED":
-            return "(" + " && ".join(f"({ctx.read_primed(v)} == {ctx.read(v)})" for v in self.unchanged_vars(a[0])) + ")"
+            # UNCHANGED e is e' = e, for any state expression e
+            return f"({self.paren(self.expr(a[0], env, Primed(ctx)))} == {self.paren(X(0))})"
         raise Unsupported(f"operator {o}")
+
+    def mentions_variable(self, e, seen=None):
+        """TLC's level, syntactically: whether `e` names a variable anywhere, LET definitions
+        and unused operator arguments included, or through the definitions it applies."""
+        seen = set() if seen is None else seen
+        stack = [e]
+        names = set(self.var_names())
+        while stack:
+            x = stack.pop()
+            if isinstance(x, dict):
+                if x.get("kind") == "NameEx":
+                    n = x["name"]
+                    if n in names:
+                        return True
+                    d = self.decls.get(n)
+                    if d is not None and d["kind"] == "TlaOperDecl" and n not in seen:
+                        seen.add(n)
+                        stack.append(d["body"])
+                stack.extend(v for k, v in x.items() if k != "type")
+            elif isinstance(x, list):
+                stack.extend(x)
+        return False
 
     def var_names(self):
         return [v["name"] for v in self.vars]
+
+    def only_variables(self, e):
+        try:
+            return all(v in self.var_names() for v in self.unchanged_vars(e))
+        except Unsupported:
+            return False
 
     def unchanged_vars(self, e):
         if e["kind"] == "NameEx":
@@ -514,8 +551,8 @@ class Translator:
             names.append(n)
         return ", ".join(f"{n} in {d}" for n, d in zip(names, doms)), env2
 
-    def membership(self, x, s, env, ctx):
-        xs = self.paren(self.expr(x, env, ctx))
+    def membership(self, x, s, env, ctx, xs=None):
+        xs = self.paren(self.expr(x, env, ctx)) if xs is None else xs
         if s["kind"] == "ValEx":
             k = s["value"]["kind"]
             if k == "TlaIntSet" or k == "TlaStrSet" or k == "TlaBoolSet":
@@ -565,12 +602,12 @@ class Translator:
             # TLC's [x \in S |-> e] is lazy: applying it evaluates e at one point only.
             if f["kind"] == "OperEx" and f["oper"] == "FUN_CTOR" and len(f["args"]) == 3 \
                     and f["args"][1]["kind"] == "NameEx":
-                dom = self.paren(self.expr(f["args"][2], env, ctx))
                 v = self.new_name("a")
+                inside = self.membership(None, f["args"][2], env, ctx, xs=v)
                 env2 = dict(env)
                 env2[f["args"][1]["name"]] = ("val", v)
                 body = self.expr(f["args"][0], env2, ctx)
-                return f"{{ let {v} = {xs}; if {v} in {dom} {{ {body} }} else {{ {self.fail(ft[2])} }} }}"
+                return f"{{ let {v} = {xs}; if {inside} {{ {body} }} else {{ {self.fail(ft[2])} }} }}"
             return f"{self.paren(self.expr(f, env, ctx))}[{xs}]"
         raise Unsupported(f"application of {ft}")
 
@@ -656,7 +693,7 @@ class Translator:
                     body, inner = self.apply(op, a[1:], env_c, st, as_action=lambda b, i: (b, i))
                     conjuncts = [(body, inner)] + rest
                     continue
-                if o == "UNCHANGED":
+                if o == "UNCHANGED" and self.only_variables(a[0]):
                     for v in self.unchanged_vars(a[0]):
                         st.assign(v, st.read(v)) if v not in st.assigned else \
                             st.stmts.append(f"require {st.assigned[v]} == {st.read(v)};")
@@ -726,10 +763,9 @@ class Translator:
         invs = []
         consts = []
         for i, n in enumerate(inv_names):
-            before = self.state_reads
             body = self.expr(self.decls[n]["body"], {}, Branch(self, init=False))
             invs.append((f"inv_{i}", body))
-            if self.state_reads == before:
+            if CONSTANT_INVARIANTS and not self.mentions_variable(self.decls[n]["body"]):
                 # TLC refuses a constant-level invariant that is FALSE before any state
                 # (error 2230, exit 151); a Spock assumption is checked at the same point.
                 consts.append((f"const_inv_{i}", body))
@@ -828,7 +864,10 @@ class Translator:
         if kind == "pow":
             # TLC: the exponent must be natural, 0^0 is undefined, and overflow is an error.
             return (f"fn {name}(a: Int, b: Int) -> Int {{ if b < 0 || (a == 0 && b == 0) {{ {fi} }} "
-                    f"else {{ if b == 0 {{ 1 }} else {{ {self.helper('mult', t)}(a, {name}(a, b - 1)) }} }} }}")
+                    f"else {{ {self.helper('powr', t)}(a, b) }} }}")
+        if kind == "powr":
+            return (f"fn {name}(a: Int, b: Int) -> Int {{ if b == 0 {{ 1 }} "
+                    f"else {{ {self.helper('mult', t)}(a, {name}(a, b - 1)) }} }}")
         if kind == "union":
             # UNION of a set of sets, by removing the least element until none is left.
             et = self.sp(t[1])
@@ -856,7 +895,6 @@ class Branch:
         return b
 
     def read(self, v):
-        self.tr.state_reads += 1
         if self.init:
             if v in self.assigned:
                 return self.assigned[v]

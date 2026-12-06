@@ -109,10 +109,6 @@ def main():
         print(f"{report.get('generated', 0)} states generated, {report.get('distinct', 0)} distinct states "
               f"found, 0 states left on queue.")
         sys.exit(0)
-    if code == 10 and info["constant_invariants"]:
-        # TLC error 2230: a constant-level invariant that is FALSE; exit status 151.
-        print("Spock: a constant-level invariant is FALSE (TLC refuses it: use ASSUME)")
-        sys.exit(151)
     if code in (10, 11, 12, 13):
         print(f"Spock: {kind} {outcome.get('name', '')} violated ({report.get('distinct', 0)} distinct states)")
         sys.exit(code)
