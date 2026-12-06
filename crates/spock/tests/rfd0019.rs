@@ -1,6 +1,6 @@
 //! F0004's two changes to `spock trace`: a line that matches only a stutter, and refused
 //! inputs judged under `--log` after every other log (`--strict`). The files are the RFD's
-//! worked example (`docs/rfds/rfd0019-example/`): two lanes of a bank store and a `last` log.
+//! worked example (`docs/rfds/f0004-example/`): two lanes of a bank store and a `last` log.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
