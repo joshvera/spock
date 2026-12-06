@@ -35,7 +35,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   # The testbeds' branch to test.
-  TESTBED_REF: main
+  TESTBED_REF: claude/project-thread-iuw4w9  # W3: back to main once the testbeds merge the driver contract
 
 jobs:
   build:
