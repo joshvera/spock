@@ -746,8 +746,9 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   event when it is independent of every other log's, is not planned: measured on matching
   and on rejecting logs (redteam/perf/multilog/README.md), an ideal one saves under 3x on
   the one case that takes over a second (Paxos, 5 acceptors, ballots to 6: 14 s rejecting),
-  whose cost is the width of a cut, not the interleavings. On a rejecting log depth first
-  visits every pair breadth first does, so it is no faster there.
+  whose cost is the width of a cut, not the interleavings: the same log with each
+  acceptor's line showing the ballot it moved to takes 0.04 s. On a rejecting log depth
+  first visits every pair breadth first does, so it is no faster there.
 - **Not yet:** `Session` takes one order, so several logs are batch only, until #28 decides
   what a session's frontier is; coverage gates (`--require-*`, `--max-stutters`) apply to one
   trace searched breadth first, and `--log` or `--depth-first` refuse them.

@@ -53,6 +53,7 @@ Paxos with the leader's last `phase2a` logged twice. Times are `spock trace`'s.
 | EWD998 without clocks | 1.15 s | 1.25 s | 54,998 / 57,504 | 12.99x |
 | Paxos, 5 acceptors | 1.01 s | 1.15 s | 1,743 / 78,171 (widest 9,380) | 5.55x |
 | Paxos, 5 acceptors, ballots to 6, ids | 14.3 s | 14.5 s | 1,588 / 540,902 (widest 72,046) | 2.80x |
+| Same run, lines that show the ballot (`seen`) | 0.04 s | 0.04 s | 593 / 593 (widest 52) | 19.13x |
 
 What changes: depth first is no faster than breadth first on a rejecting log (the matching
 stress case took it 0.06 s; rejecting, 14.5 s). By the decision rule above, only the last row
@@ -60,6 +61,12 @@ is a case for a reduction: over 1 s, with a 2.80x bound, an ideal reduction woul
 about 5 s. Its cost is still the width of a cut (72,046 states), as in the matching rows. So
 POR stays out of RFD0008 as a plan: the measured gain is under 3x on the one slow case, and
 narrower cuts (lines that see more of the state) attack the width it comes from.
+
+The last row checks that: the same run, with each acceptor's line also showing the ballot it
+moved to (`max_bal[a]` for `phase1b`, `max_vbal[a]` for `phase2b`; `paxos_logs.py ... ids
+seen`). The widest cut goes from 72,046 states to 52 and the rejecting check from 14.3 s to
+0.04 s, about 350x, where an ideal reduction bounds at 2.8x. A log line that says a little
+more of the state is the fix for width, and it costs no new engine code.
 
 Reproduce: build as below, write the logs, then append the duplicate line to the log named and
 run `run.sh` on the directory.

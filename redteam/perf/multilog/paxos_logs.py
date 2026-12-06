@@ -1,8 +1,10 @@
 """Random walk of specs/paxos.spock's State::next; writes one log per acceptor and one for the
-leader (phase1a, phase2a). Usage: paxos_logs.py N_ACCEPTORS MAX_BALLOT SEED OUTDIR [ids]"""
+leader (phase1a, phase2a). Usage: paxos_logs.py N_ACCEPTORS MAX_BALLOT SEED OUTDIR [ids] [seen]
+With seen, each acceptor line also shows the ballot it moved to: max_bal[a] or max_vbal[a]."""
 import itertools, json, os, random, sys
 n, maxb, seed, out = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
-ids = len(sys.argv) > 5 and sys.argv[5] == "ids"
+ids = "ids" in sys.argv[5:]
+seen = "seen" in sys.argv[5:]
 rng = random.Random(seed)
 A = [f"a{i+1}" for i in range(n)]; V = ["v1", "v2"]
 Q = [set(c) for c in itertools.combinations(A, n // 2 + 1)]
@@ -41,11 +43,11 @@ while steps < 400:
     elif s[0] == "phase1b":
         _, a, b = s
         p1b.add((a, b, max_vbal[a], max_val[a])); max_bal[a] = b
-        logs[a].append({"action": "State::phase1b", "args": [a], **({"receives": f"1a-{b}"} if ids else {})})
+        logs[a].append({"action": "State::phase1b", "args": [a], **({"state": {f"max_bal[{a}]": b}} if seen else {}), **({"receives": f"1a-{b}"} if ids else {})})
     else:
         _, a, (b, v) = s
         max_bal[a] = b; max_vbal[a] = b; max_val[a] = v; p2b.add((a, b, v))
-        logs[a].append({"action": "State::phase2b", "args": [a], **({"receives": f"2a-{b}"} if ids else {})})
+        logs[a].append({"action": "State::phase2b", "args": [a], **({"state": {f"max_vbal[{a}]": b}} if seen else {}), **({"receives": f"2a-{b}"} if ids else {})})
 os.makedirs(out, exist_ok=True)
 for name, ls in logs.items():
     with open(f"{out}/{name}.jsonl", "w") as f:
