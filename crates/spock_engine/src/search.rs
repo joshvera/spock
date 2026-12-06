@@ -88,6 +88,8 @@ enum Problem {
 }
 
 struct Level {
+    /// The frontier's place in [`Search::frontiers`].
+    index: usize,
     frontier: Arc<[StateId]>,
     /// Each arena's length when the level began: states past it are new in this level.
     watermarks: Vec<usize>,
@@ -185,6 +187,43 @@ struct Shared<'a> {
     done: AtomicBool,
     /// Whether to record the steps explored, for the liveness check (RFD0006).
     record: bool,
+    /// With `--cover`, each action's first step, found as the levels are explored.
+    firsts: Option<Firsts>,
+}
+
+/// For each action, by id, the first step that takes it: its level, and its position in
+/// that level (the parent's place in the frontier, then the successor's among the
+/// parent's), the least, as the coverage walk of the levels in order would meet it. A level
+/// sets an action's entries only while no earlier level has, so they stay the earliest.
+struct Firsts {
+    level: Vec<AtomicUsize>,
+    pos: Vec<AtomicU64>,
+}
+
+impl Firsts {
+    fn new(actions: usize) -> Firsts {
+        Firsts {
+            level: (0..actions).map(|_| AtomicUsize::new(usize::MAX)).collect(),
+            pos: (0..actions).map(|_| AtomicU64::new(u64::MAX)).collect(),
+        }
+    }
+
+    fn saw(&self, action: usize, level: usize, pos: u64) {
+        let at = self.level[action].load(Ordering::Relaxed);
+        if at < level {
+            return;
+        }
+        if at != level {
+            self.level[action].store(level, Ordering::Relaxed);
+        }
+        self.pos[action].fetch_min(pos, Ordering::Relaxed);
+    }
+
+    /// The level and position of `action`'s first step, if a step took it.
+    fn get(&self, action: usize) -> Option<(usize, u64)> {
+        let level = self.level[action].load(Ordering::Relaxed);
+        (level != usize::MAX).then(|| (level, self.pos[action].load(Ordering::Relaxed)))
+    }
 }
 
 impl<'s> Shared<'s> {
@@ -568,6 +607,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         },
         done: AtomicBool::new(false),
         record: false,
+        firsts: None,
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -753,6 +793,7 @@ fn run(
         },
         done: AtomicBool::new(false),
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
+        firsts: cover.then(|| Firsts::new(program.actions.len())),
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -979,6 +1020,7 @@ impl Search<'_, '_> {
             }
             let arenas = shared.workers + 1;
             let level = Arc::new(Level {
+                index: self.frontiers.len() - 1,
                 watermarks: (0..arenas).map(|w| shared.seen.arena_len(w)).collect(),
                 claim: AtomicUsize::new(0),
                 cut: AtomicUsize::new(usize::MAX),
@@ -1372,11 +1414,39 @@ impl Search<'_, '_> {
         wanted.sort_unstable();
         wanted.dedup();
         // For each action, its first step: the parent's level, the parent, the successor's
-        // index among the parent's, and the successor's slots.
+        // index among the parent's, and the successor's slots. The search found them as it
+        // explored each level, on every core.
         let mut first: std::collections::BTreeMap<u32, (usize, StateId, u64, Vec<Word>)> =
             Default::default();
+        let firsts = shared.firsts.as_ref().expect("a search for coverage tracks first steps");
+        let mut found: Vec<(u32, usize, u64)> = (0..program.actions.len())
+            .filter_map(|a| firsts.get(a).map(|(level, pos)| (a as u32, level, pos)))
+            .collect();
+        // As the walk of the levels in order would: it stops after the parent of the last
+        // wanted action's first step, so an action outside `wanted` counts only by then.
+        let parent_of = |&(_, level, pos): &(u32, usize, u64)| (level, pos >> SUCC_BITS);
+        let last = wanted
+            .iter()
+            .map(|a| found.iter().find(|f| f.0 == *a).map(parent_of))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|places| places.into_iter().max());
+        if let Some(last) = last {
+            found.retain(|f| wanted.contains(&f.0) || parent_of(f) <= last);
+        }
+        for (action, level, pos) in found {
+            let parent = self.frontiers[level][(pos >> SUCC_BITS) as usize];
+            let k = pos & SUCC_MASK;
+            let succ = self.successor(parent, k)?;
+            first.insert(action, (level, parent, k, succ));
+        }
+        // A search the budget stopped kept a last level it didn't explore: its steps are
+        // walked here, as before.
         let levels = self.frontiers.len();
-        'levels: for level in 0..levels {
+        let from = if self.budget_spent { levels.saturating_sub(1) } else { levels };
+        'levels: for level in from..levels {
+            if wanted.iter().all(|a| first.contains_key(a)) {
+                break;
+            }
             let frontier = self.frontiers[level].clone();
             for &parent in frontier.iter() {
                 // SAFETY: every id here came from this set.
@@ -1423,6 +1493,27 @@ impl Search<'_, '_> {
             coverage.witnesses.push((ActionId(action), trace));
         }
         Ok(coverage)
+    }
+
+    /// The slots of `parent`'s `k`th successor.
+    fn successor(&mut self, parent: StateId, k: u64) -> Result<Vec<Word>, String> {
+        let shared = self.shared;
+        let compiled = shared.compiled;
+        // SAFETY: every id here came from this set.
+        let cur = as_words(&unsafe { shared.seen.state(parent) })[..compiled.vars].to_vec();
+        let (mut i, mut found) = (0u64, None);
+        let ran = self.walk.run(&mut self.heap, &compiled.next, &cur, &mut |_, succ, _| {
+            if i == k {
+                found = Some(succ.to_vec());
+                return Ok(false);
+            }
+            i += 1;
+            Ok(true)
+        });
+        if let Err(err) = ran {
+            return Err(format!("running next again for coverage: {}", err.message));
+        }
+        found.ok_or_else(|| "running next again for coverage: a step went missing".into())
     }
 
     fn values(&self, id: StateId) -> State {
@@ -2085,6 +2176,10 @@ fn expand_level<'s>(
                     )));
                 };
                 k += 1;
+                if let Some(firsts) = &shared.firsts {
+                    let action = compiled.code.sites[emitted.site as usize].action as usize;
+                    firsts.saw(action, level.index, ((p as u64) << SUCC_BITS) | u64::from(at));
+                }
                 if let Some(overflow) = emitted.overflow {
                     // The successors before it come first.
                     stop = look.flush(heap, batch);
@@ -2107,6 +2202,14 @@ fn expand_level<'s>(
                     let problem = overflowing(shared, heap, succ, overflow, in_model);
                     stop = Some(Stop { event: Some((at, problem)) });
                     return Ok(false);
+                }
+                // A stutter is its parent, which is seen, held the constraints and the
+                // invariants when it was stored, and satisfies every step property, so only
+                // its count is kept. A step constraint that excludes it only re-checks the
+                // parent (RFD0001). Without this, `--cover guards`' goal steps, which are all
+                // stutters, would each hash and probe the seen set.
+                if !shared.record && succ == cur {
+                    return Ok(true);
                 }
                 // Its slot starts loading now, and the batch looks it up after more
                 // successors are found.
