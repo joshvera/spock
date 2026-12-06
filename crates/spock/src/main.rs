@@ -641,7 +641,11 @@ fn conditions_text(
             Some(q) => {
                 let q = one_line(text_of(q));
                 let q = if q.len() > 60 {
-                    format!("{}...", &q[..q.floor_char_boundary(57)])
+                    let mut end = 57;
+                    while !q.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...", &q[..end])
                 } else {
                     q
                 };

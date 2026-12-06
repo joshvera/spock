@@ -1,5 +1,6 @@
 # spock
 
+- This fork (joshvera/spock): merging into the trunk `test-generation` takes the quick gate in `MERGING.md` (`ci/gate.sh`), not the full checks below; those run in CI and its nightly jobs.
 - Spock is a model-checking language: TLA's logic of actions in a small Rust. It reads only `.spock` files and checks them with one engine, the compiled one. It reads no TLA+; TLC appears only in the oracle.
 - Integration: direct to main, both sessions in `main/`, with no feature branches (Leo, 2026-11-30). Commit small and soon, each commit passing the checks, and push it: `git push origin main`. Sharing one checkout:
   - Stage only your own paths, with `git add <paths>`, never `-A` or `commit -a`, and read `git diff --cached --stat` before each commit.
