@@ -956,6 +956,13 @@ impl Serialize for Fields<'_> {
     }
 }
 
+/// A behavior as `spock check --json` writes a trace: each state with the action and
+/// arguments that reached it.
+pub fn trace_json(program: &Program, trace: &[State]) -> serde_json::Value {
+    let steps: Vec<Step<'_>> = trace.iter().map(|state| Step { program, state }).collect();
+    serde_json::to_value(steps).expect("a trace is JSON")
+}
+
 /// `value` as trace JSON: the encoding `spock check --json` writes and `spock trace` reads.
 pub fn value_json(program: &Program, value: &Value) -> serde_json::Value {
     serde_json::to_value(JsonValue { program, value }).expect("a value is JSON")

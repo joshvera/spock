@@ -25,10 +25,12 @@
 
 mod inputs;
 mod prove;
+mod reach_cmd;
 mod test_cmd;
 mod trace;
 mod types_cmd;
 mod types_rust;
+mod walk_cmd;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -88,6 +90,15 @@ enum Command {
     Trace(trace::TraceArgs),
     /// Emit TypeScript types for the JSON trace of a model of a `.spock` file.
     Types(types_cmd::TypesArgs),
+    /// Walk a model of a `.spock` file at random: from an initial state, at most `--steps`
+    /// steps, each chosen by `--seed` among the steps that change the state. Prints the walk
+    /// as `spock check --json` prints a behavior, so its actions and arguments are a test's
+    /// inputs. The same binary, spec, model and seed give the same walk.
+    Walk(walk_cmd::WalkArgs),
+    /// Replay a behavior's inputs in a model of a `.spock` file, then search for a shortest
+    /// behavior to each state the replay goes through. A shrinker swaps a prefix of a long
+    /// failing input for the shortest behavior to the same state (the model jump).
+    Reach(reach_cmd::ReachArgs),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
     /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
@@ -200,6 +211,8 @@ fn main() -> ExitCode {
         Some(Command::Prove(args)) => prove::run(args),
         Some(Command::Trace(args)) => trace::run(args),
         Some(Command::Types(args)) => types_cmd::run(args),
+        Some(Command::Walk(args)) => walk_cmd::run(args),
+        Some(Command::Reach(args)) => reach_cmd::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
