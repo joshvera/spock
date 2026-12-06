@@ -171,3 +171,23 @@ fn a_clock_orders_lines_across_logs() {
     assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
     assert!(run.stderr.contains("the clock names x, which is no log's name"), "{}", run.stderr);
 }
+
+#[test]
+fn several_logs_or_depth_first_refuse_a_goal() {
+    let orchestrator = r#"{"state": {"taken": [], "handled": []}}
+{"action": "State::take", "args": ["d1"], "receives": "d1"}
+"#;
+    let d = dir(&[
+        ("inbox.spock", INBOX),
+        ("trusted.jsonl", TRUSTED),
+        ("o.jsonl", orchestrator),
+        ("t.jsonl", TRUSTED),
+    ]);
+    let several = [&LOGS[..], &["orchestrator=o.jsonl", "--goal", "no_x"]].concat();
+    let depth = ["trace", "inbox.spock", "t.jsonl", "--depth-first", "--goal", "no_x"];
+    for args in [&several[..], &depth[..]] {
+        let run = spock(d.path(), args);
+        assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("--goal checks one trace"), "{}", run.stderr);
+    }
+}

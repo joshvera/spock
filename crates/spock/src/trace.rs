@@ -78,7 +78,8 @@ pub fn run(args: TraceArgs) -> ExitCode {
         // Several logs, or a depth-first search, check no goals yet: say so, rather than
         // pass a run whose goal nobody checked.
         if args.goal.is_some() || args.cover.is_some() {
-            eprintln!("error: --goal and --cover check one trace, searched breadth first, for now");
+            let what = if args.goal.is_some() { "--goal checks" } else { "--cover checks" };
+            eprintln!("error: {what} one trace, searched breadth first, for now");
             return ExitCode::from(SPEC_ERROR);
         }
         return run_logs(&args);

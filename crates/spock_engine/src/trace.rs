@@ -81,19 +81,39 @@ pub struct Goal {
     /// The function whose negation is the goal, as the program names it.
     pub name: String,
     pub holds: Holds,
-    /// The states the goal holds in.
+    /// The states right after the event the goal holds in.
     pub holding: usize,
-    /// The states the run could be in.
+    /// The states the run could be in right after the event.
     pub candidates: usize,
+    /// The same over those states closed under hidden steps, which the run could have taken
+    /// since; none when the model has no hidden actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
 }
 
 /// In how many of the states the run could be in an event's step is enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Enabled {
     pub holds: Holds,
-    /// The states from which a step matches the event, hidden steps before it included.
+    /// The candidates from which a step matches the event directly, no hidden step first.
     pub enabled: usize,
-    /// The states the run could be in.
+    /// The states the run could be in right after the last event.
+    pub candidates: usize,
+    /// The same over those states closed under hidden steps, each still counted only if a step
+    /// matches the event from it directly; none when the model has no hidden actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
+}
+
+/// A count over the states the run could be in after the last event and every hidden step it
+/// may have taken since. Both counts are kept: right after a line the direct one blames no
+/// correct run, and the closed one says what a hidden step could have changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closed {
+    pub holds: Holds,
+    /// The states counted: the goal holds in them, or the event is enabled from them.
+    pub count: usize,
+    /// The states closed under hidden steps.
     pub candidates: usize,
 }
 
@@ -107,9 +127,9 @@ impl Holds {
     }
 }
 
-impl Goal {
-    fn of(name: String, holding: usize, candidates: usize) -> Goal {
-        Goal { name, holds: Holds::of(holding, candidates), holding, candidates }
+impl Closed {
+    fn of(count: usize, candidates: usize) -> Closed {
+        Closed { holds: Holds::of(count, candidates), count, candidates }
     }
 }
 
@@ -436,6 +456,10 @@ fn run(
             let hits = progress.hits(model);
             return (progress.report(started, outcome), hits);
         }
+    }
+    if let Err(outcome) = progress.close(model, &mut machines) {
+        let hits = progress.hits(model);
+        return (progress.report(started, outcome), hits);
     }
     let goal = match progress.goal(model, &mut machines) {
         Ok(goal) => goal,
@@ -862,7 +886,7 @@ impl Progress {
     ) -> Result<Enabled, Outcome> {
         let i = self.matched;
         if i == 0 {
-            return Ok(Enabled { holds: Holds::None, enabled: 0, candidates: 0 });
+            return Ok(Enabled { holds: Holds::None, enabled: 0, candidates: 0, closed: None });
         }
         let before = (self.events.len(), self.nodes.len(), self.generated, self.most);
         if let Err(message) = self.read(model, &mut machines.heap, event) {
@@ -874,12 +898,26 @@ impl Progress {
         let (events, lines) = (&self.events[..], &self.lines[..]);
         let (nodes, hits) = (&mut self.nodes, &mut self.hits);
         let mut check = model.check(events, lines, nodes, hits, self.generated, self.most);
-        let mut enabled = 0;
+        // The input may come after hidden steps the run took since the last event, so it is
+        // also judged in the states those reach, as a refusal is judged after internal steps
+        // [Tretmans]. In each a state counts only if the event's own step is enabled there: one
+        // where a further hidden step must come first is one where refusing is right. The
+        // closure starts with the states right after the last event, counted on their own too.
+        let mut enabled = Vec::new();
         let mut stopped = None;
-        for &from in &self.states {
+        let closure = match check.hidden_closure(heap, vm, &self.states) {
+            Ok(closure) => closure,
+            Err(stop) => {
+                stopped = Some(check.stopped(i - 1, stop));
+                Vec::new()
+            }
+        };
+        for &from in &closure {
             match check.step(heap, vm, checks, i, &[from]) {
-                Ok(Stepped::Matched(_)) => enabled += 1,
-                Ok(Stepped::Missed(_)) => {}
+                Ok(Stepped::Matched(after)) => {
+                    enabled.push(after.iter().any(|&a| check.nodes.parent(a) == from));
+                }
+                Ok(Stepped::Missed(_)) => enabled.push(false),
                 Err(stop) => {
                     stopped = Some(check.stopped(i, stop));
                     break;
@@ -896,20 +934,68 @@ impl Progress {
             return Err(outcome);
         }
         let candidates = self.states.len();
-        Ok(Enabled { holds: Holds::of(enabled, candidates), enabled, candidates })
+        let direct = enabled[..candidates].iter().filter(|&&e| e).count();
+        let closed = model
+            .any_hidden
+            .then(|| Closed::of(enabled.iter().filter(|&&e| e).count(), closure.len()));
+        Ok(Enabled { holds: Holds::of(direct, candidates), enabled: direct, candidates, closed })
     }
 
     /// [`Session::goal`].
+    ///
+    /// The run reached the goal if it held right after the last event, whatever hidden steps
+    /// came since, so `holds` and its counts are over the states the run could be in then.
+    /// `closed` counts over those closed under hidden steps too: where the goal holds in none
+    /// right after the event but in some of the closure, a hidden step since may have reached it.
     fn goal<'m>(
-        &self,
+        &mut self,
         model: &'m Model,
         machines: &mut Machines<'m>,
     ) -> Result<Option<Goal>, Outcome> {
         let Some(goal) = &model.goal else { return Ok(None) };
+        let holding = self.goal_holding(model, machines, &self.states.clone())?;
+        let candidates = self.states.len();
+        let at = |closed| Goal {
+            name: goal.name.clone(),
+            holds: Holds::of(holding, candidates),
+            holding,
+            candidates,
+            closed,
+        };
+        if !model.any_hidden {
+            return Ok(Some(at(None)));
+        }
+        let before = (self.nodes.len(), self.generated, self.most);
+        let Machines { heap, vm, .. } = machines;
+        let (events, lines) = (&self.events[..], &self.lines[..]);
+        let (nodes, hits) = (&mut self.nodes, &mut self.hits);
+        let mut check = model.check(events, lines, nodes, hits, self.generated, self.most);
+        let closure = check.hidden_closure(heap, vm, &self.states);
+        let last = self.matched.saturating_sub(1);
+        let closure = closure.map_err(|stop| check.stopped(last, stop));
+        let counted = closure.and_then(|closure| {
+            let holding = self.goal_holding(model, machines, &closure)?;
+            Ok(Closed::of(holding, closure.len()))
+        });
+        // Leave the session as it was.
+        let (nodes, generated, most) = before;
+        self.nodes.truncate(nodes);
+        (self.generated, self.most) = (generated, most);
+        Ok(Some(at(Some(counted?))))
+    }
+
+    /// In how many of `states` the goal holds.
+    fn goal_holding<'m>(
+        &self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        states: &[u32],
+    ) -> Result<usize, Outcome> {
+        let Some(goal) = &model.goal else { return Ok(0) };
         let Machines { heap, checks, .. } = machines;
         grow(&model.store);
         let mut holding = 0;
-        for &id in &self.states {
+        for &id in states {
             // The goal is the negation of the function.
             match checks.holds(heap, &goal.entry, self.nodes.slots(id), None) {
                 Ok(true) => {}
@@ -926,7 +1012,21 @@ impl Progress {
                 }
             }
         }
-        Ok(Some(Goal::of(goal.name.clone(), holding, self.states.len())))
+        Ok(holding)
+    }
+
+    /// Checks the states hidden steps reach from those the run could be in after the last
+    /// event: a behavior may go on past the last line, and every state a matching behavior
+    /// can reach is checked (RFD0008).
+    fn close<'m>(&mut self, model: &'m Model, machines: &mut Machines<'m>) -> Result<(), Outcome> {
+        let Machines { heap, vm, checks } = machines;
+        let last = self.matched.saturating_sub(1);
+        let (events, lines) = (&self.events[..], &self.lines[..]);
+        let (nodes, hits) = (&mut self.nodes, &mut self.hits);
+        let mut check = model.check(events, lines, nodes, hits, self.generated, self.most);
+        let closed = check.close(heap, vm, checks, last, &self.states);
+        (self.generated, self.most) = (check.generated, check.most);
+        closed
     }
 
     /// [`Session::behavior`].
@@ -1688,6 +1788,10 @@ impl Nodes {
         &self.slots[id as usize * self.vars..][..self.vars]
     }
 
+    fn parent(&self, id: u32) -> u32 {
+        self.nodes[id as usize].parent
+    }
+
     fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -1814,6 +1918,83 @@ impl<'s> Check<'_, 's> {
         }
         self.most = self.most.max(states.len());
         Ok(states)
+    }
+
+    /// Closes `states`, those the run could be in after the event `last`, under hidden steps,
+    /// checking every state and step they reach as between two events. A behavior may go on
+    /// past the last line (RFD0008), so a hidden step there that breaks an invariant is a
+    /// violation at `last`.
+    fn close(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+        last: usize,
+        states: &[u32],
+    ) -> Result<(), Outcome> {
+        if !self.m.any_hidden {
+            return Ok(());
+        }
+        // With no events, `step_many` takes only hidden steps.
+        match self.step_many(heap, vm, checks, &[], states) {
+            Ok(_) => Ok(()),
+            Err(stop) => Err(self.stopped(last, stop)),
+        }
+    }
+
+    /// The states the run could be in once hidden steps are taken from `states`, `states`
+    /// first: the run may have taken any number of them since the last event. For queries
+    /// that change nothing ([`Session::goal`], [`Session::enabled`]), so it checks no
+    /// invariant: a state outside its types still stops it.
+    fn hidden_closure(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        states: &[u32],
+    ) -> Result<Vec<u32>, Stop> {
+        let m = &self.m;
+        let mut closure = states.to_vec();
+        if !m.any_hidden {
+            return Ok(closure);
+        }
+        let mut seen: FxHashSet<Box<[Word]>> =
+            states.iter().map(|&id| Box::from(self.nodes.slots(id))).collect();
+        let (mut cur, mut args) = (vec![Word::FALSE; m.compiled.vars], Vec::new());
+        let mut next = 0;
+        while next < closure.len() {
+            let from = closure[next];
+            next += 1;
+            cur.copy_from_slice(self.nodes.slots(from));
+            let (nodes, generated) = (&mut self.nodes, &mut self.generated);
+            let mut stop = None;
+            grow(m.store);
+            let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
+                *generated += 1;
+                let site = m.site(emitted.site);
+                if !m.hidden[site.action as usize] || seen.contains(succ) {
+                    return Ok(true);
+                }
+                if let Some(name) = outside(m, heap.store, succ, Some(&cur[..]), emitted.overflow) {
+                    stop = Some(Stop::Outside { name, from: Some(from) });
+                    return Ok(false);
+                }
+                args_of(site, emitted.regs, &mut args);
+                seen.insert(Box::from(succ));
+                closure.push(nodes.push(succ, from, Step::Hidden { site: emitted.site }, &args));
+                if closure.len() > m.max_states {
+                    stop = Some(Stop::TooMany { from: Some(from) });
+                    return Ok(false);
+                }
+                Ok(true)
+            });
+            if let Err(error) = run {
+                return Err(Stop::Spec { error, from: Some(from) });
+            }
+            if let Some(stop) = stop {
+                return Err(stop);
+            }
+        }
+        Ok(closure)
     }
 
     /// The states the run could be in after event `i`, from the states `before` it could be
