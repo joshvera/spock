@@ -535,7 +535,7 @@ fn a_map_with_a_slot_per_key_matches_by_key_or_whole() {
 #[test]
 fn a_trace_that_says_too_little_stops_with_an_error() {
     let program = load(CHANNEL, "lossy");
-    let options = Options { max_states: 3, ..Options::default() };
+    let options = Options { max_states: 3 };
     let trace = read(&program, "{\"state\": {}}\n{\"state\": {}}\n");
     let report = validate(&program, &trace, &options);
     let Outcome::Error { message, at: Some(1), .. } = &report.outcome else { panic!("{report:?}") };
@@ -814,7 +814,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
     // the state with both done.
     assert_eq!(report.most, 3);
     let program = load(CHANNEL, "lossy_log");
-    let options = Options { max_states: 6, ..Options::default() };
+    let options = Options { max_states: 6 };
     // Losing 1 then 2, or 2 then 1, reaches the same state: the states before the last
     // event hold it once.
     let text = "{\"state\": {}}\n{\"action\": \"send\", \"args\": [1]}\n{\"action\": \"send\", \"args\": [2]}\n{\"state\": {\"inbox\": []}}\n";
@@ -822,7 +822,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
     assert_eq!(report.most, 4, "none lost, 1 lost, 2 lost, both lost");
     // Hidden steps alone can pass the limit.
-    let options = Options { max_states: 3, ..Options::default() };
+    let options = Options { max_states: 3 };
     let report = validate(&program, &read(&program, text), &options);
     let Outcome::Error { message, at: Some(3), .. } = &report.outcome else { panic!("{report:?}") };
     assert!(message.contains("more than 3 states"), "{message}");

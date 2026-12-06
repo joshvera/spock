@@ -249,7 +249,6 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
     let defaults = engine_trace::Options::default();
     let engine = engine_trace::Options {
         max_states: options.max_states.unwrap_or(defaults.max_states),
-        ..defaults
     };
     let started = clock::Started::now();
     let mut report = spock_engine::validate(&program, &trace, &engine);
