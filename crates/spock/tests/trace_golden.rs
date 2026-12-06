@@ -21,6 +21,10 @@ const CASES: &[(&str, &[&str], i32)] = &[
     ("invariant", &["invariant.jsonl", "--model", "checked"], 12),
     ("step_property", &["step_property.jsonl", "--model", "checked"], 13),
     ("diverges", &["diverges.jsonl", "--model", "checked"], 14),
+    ("mapping_error", &["mapping_error.jsonl", "--model", "mapped"], 17),
+    ("strict_inconclusive", &["strict.jsonl", "--model", "m", "--strict"], 18),
+    ("strict_matches", &["strict.jsonl", "--model", "m", "--strict", "--max-inconclusive", "1"], 0),
+    ("strict_diverges", &["strict_fails.jsonl", "--model", "m", "--strict"], 14),
     ("error", &["error.jsonl", "--model", "checked"], 150),
     (
         "error_flag",
@@ -77,10 +81,19 @@ fn every_outcome_and_mode_matches_its_golden_report() {
 
 /// The outcome kind a case's name ends with.
 fn kind(name: &str) -> &'static str {
-    ["matches", "gate_failed", "invariant", "step_property", "diverges", "error"]
-        .into_iter()
-        .find(|k| name.ends_with(k) || name.ends_with(&format!("{k}_flag")))
-        .unwrap_or_else(|| panic!("{name} names no kind"))
+    [
+        "matches",
+        "gate_failed",
+        "invariant",
+        "step_property",
+        "diverges",
+        "mapping_error",
+        "inconclusive",
+        "error",
+    ]
+    .into_iter()
+    .find(|k| name.ends_with(k) || name.ends_with(&format!("{k}_flag")))
+    .unwrap_or_else(|| panic!("{name} names no kind"))
 }
 
 #[test]
@@ -91,8 +104,8 @@ fn the_modes_say_what_they_are() {
     };
     let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
     assert_eq!(mode(CASES[0].1), pair("trace", "breadth_first"));
-    assert_eq!(mode(CASES[7].1), pair("trace", "depth_first"));
-    assert_eq!(mode(CASES[10].1), pair("logs", "breadth_first"));
+    assert_eq!(mode(CASES[11].1), pair("trace", "depth_first"));
+    assert_eq!(mode(CASES[14].1), pair("logs", "breadth_first"));
 }
 
 #[test]

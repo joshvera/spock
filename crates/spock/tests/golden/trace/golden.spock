@@ -2,14 +2,25 @@
 // kind and mode. `incr` and `jump` are logged, `drift` is hidden.
 struct State { x: Int, y: Int }
 
+type Line = | Incr | Teleport
+
 impl State {
     action init() -> State { State { x: 0, y: 0 } }
 
     action incr(self) -> State { require self.x < 4; Self { ..self, x: self.x + 1 } }
-    action jump(self) -> State { require self.y < 4; Self { ..self, y: self.y + 2 } }
-    action drift(self) -> State { require self.y == 1; Self { ..self, y: 0 } }
+    action jump(self) -> State { require self.y < 4 && self.y != 1; Self { ..self, y: self.y + 2 } }
+    action drift(self) -> State { require self.y == 2; Self { ..self, y: 1 } }
 
     action next(self) -> State { any { self.incr(), self.jump(), self.drift() } }
+
+    // The `mapped` model's log action: a line in the system's terms. Teleport maps to a state
+    // no step of next reaches: a mapping error.
+    action from_log(self, line: Line) -> State {
+        match line {
+            Incr => self.incr(),
+            Teleport => Self { ..self, x: 4 },
+        }
+    }
 
     fn small(self) -> Bool { self.x < 3 }
     fn steady(self, next: State) -> Bool { next.y <= self.y + 1 }
@@ -26,4 +37,9 @@ model checked {
     ..m;
     invariants = [State::small];
     step_properties = [State::steady];
+}
+
+model mapped {
+    ..m;
+    log = State::from_log;
 }

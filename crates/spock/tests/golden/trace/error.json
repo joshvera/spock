@@ -13,7 +13,7 @@
       "file": "error.jsonl",
       "line": 2
     },
-    "message": "the model has no action State::nope; its actions are State::init, State::incr, State::jump, State::drift and State::next"
+    "message": "the model has no action State::nope; its actions are State::init, State::incr, State::jump, State::drift, State::next and State::from_log"
   },
   "search": "breadth_first",
   "seconds": 0.0,

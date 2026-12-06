@@ -924,6 +924,26 @@ pub fn trace_json(program: &Program, trace: &[State]) -> serde_json::Value {
 }
 
 /// `value` as trace JSON: the encoding `spock check --json` writes and `spock trace` reads.
+/// What a line saw of a value, as JSON: the value when it saw it whole, null where it saw
+/// nothing, and the parts it saw of a struct, a tuple, a map or a sequence.
+pub fn seen_json(program: &Program, seen: &Seen) -> serde_json::Value {
+    match seen {
+        Seen::Is(value) => value_json(program, value),
+        Seen::Unknown => serde_json::Value::Null,
+        Seen::Fields(parts) => {
+            serde_json::Value::Array(parts.iter().map(|p| seen_json(program, p)).collect())
+        }
+        Seen::Items(items) => serde_json::Value::Array(
+            items.iter().map(|(i, v)| serde_json::json!([i, seen_json(program, v)])).collect(),
+        ),
+        Seen::Keys(keys) => serde_json::Value::Array(
+            keys.iter()
+                .map(|(k, v)| serde_json::json!([value_json(program, k), seen_json(program, v)]))
+                .collect(),
+        ),
+    }
+}
+
 pub fn value_json(program: &Program, value: &Value) -> serde_json::Value {
     serde_json::to_value(JsonValue { program, value }).expect("a value is JSON")
 }
@@ -1041,6 +1061,9 @@ struct TraceJson<'a> {
     /// In `logs` mode, when no order matches: the furthest cuts, each log's position there.
     #[serde(skip_serializing_if = "Option::is_none")]
     frontier: Option<Vec<CutJson<'a>>>,
+    /// With `--strict`: the refused inputs, judged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<StrictJson<'a>>,
 }
 
 #[derive(Serialize)]
@@ -1097,6 +1120,26 @@ enum TraceKind<'a> {
         at: At<'a>,
         misses: Vec<MissJson<'a>>,
     },
+    /// `--strict`: the system refused the input at `line`, but it is enabled in every state
+    /// the run could be in there, so no behavior of the model refuses it.
+    #[serde(rename = "diverges")]
+    RefusalDiverges {
+        line: u32,
+        refused: &'a ProbeJudged,
+        misses: [(); 0],
+    },
+    /// `--strict`: more refused inputs than `--max-inconclusive` are enabled in some but not
+    /// all of the states the run could be in.
+    Inconclusive {
+        count: usize,
+        max: usize,
+    },
+    /// The model's log action maps the line at `line` only to states `next` doesn't reach.
+    MappingError {
+        #[serde(flatten)]
+        at: At<'a>,
+        misses: Vec<MissJson<'a>>,
+    },
     Error {
         message: &'a str,
         location: Option<Location>,
@@ -1105,6 +1148,47 @@ enum TraceKind<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         log: Option<&'a str>,
     },
+}
+
+/// `spock trace --strict`: each refused input and how it was judged, and which, if any, failed.
+pub struct Strict {
+    pub probes: Vec<ProbeJudged>,
+    /// The probe that failed, an index into `probes`: the trace's outcome is then that the
+    /// refusal diverges.
+    pub failed: Option<usize>,
+    /// The inconclusive probes allowed (`--max-inconclusive`); past it the outcome is
+    /// `inconclusive`.
+    pub max_inconclusive: usize,
+}
+
+/// A refused input, judged in F, the states the run could be in after the events before it
+/// closed under hidden steps.
+#[derive(Serialize)]
+pub struct ProbeJudged {
+    pub line: u32,
+    pub action: String,
+    pub args: Vec<serde_json::Value>,
+    /// The states of F from which the input is enabled.
+    pub enabled: usize,
+    /// The states of F.
+    pub candidates: usize,
+    /// `passed` (enabled in none), `failed` (in all), or `inconclusive` (in some).
+    pub verdict: &'static str,
+}
+
+impl Strict {
+    pub fn inconclusive(&self) -> usize {
+        self.probes.iter().filter(|p| p.verdict == "inconclusive").count()
+    }
+}
+
+#[derive(Serialize)]
+struct StrictJson<'a> {
+    probes: &'a [ProbeJudged],
+    passed: usize,
+    failed: usize,
+    inconclusive: usize,
+    max_inconclusive: usize,
 }
 
 /// What was checked: one trace, or several logs.
@@ -1137,13 +1221,25 @@ pub fn trace_report(
     location: Option<Location>,
     coverage: Option<&TraceCoverage>,
     coverage_errors: &[String],
+    strict: Option<&Strict>,
 ) -> String {
     let name_of = |event: usize| match checked {
         Checked::Trace { .. } => None,
         Checked::Logs { logs, of, .. } => Some(logs[of[event] as usize].0),
     };
     let at = |event: usize| At { line: lines[event], log: name_of(event) };
+    let failed = strict.and_then(|st| st.failed.map(|i| &st.probes[i]));
+    let inconclusive = strict.filter(|st| st.inconclusive() > st.max_inconclusive);
     let (outcome, behavior) = match &report.outcome {
+        trace::Outcome::Matches { behavior } if failed.is_some() => {
+            let refused = failed.expect("a failed probe");
+            (TraceKind::RefusalDiverges { line: refused.line, refused, misses: [] }, behavior)
+        }
+        trace::Outcome::Matches { behavior } if inconclusive.is_some() => {
+            let st = inconclusive.expect("too many inconclusive");
+            let (count, max) = (st.inconclusive(), st.max_inconclusive);
+            (TraceKind::Inconclusive { count, max }, behavior)
+        }
         trace::Outcome::Matches { behavior } if !coverage_errors.is_empty() => {
             (TraceKind::GateFailed { errors: coverage_errors }, behavior)
         }
@@ -1155,8 +1251,12 @@ pub fn trace_report(
             (TraceKind::StepProperty { name, at: at(*i) }, behavior)
         }
         trace::Outcome::Diverges { at: i, behavior, misses } => {
+            let at = at(*i);
             let misses = misses.iter().map(|miss| MissJson { program, miss }).collect();
-            (TraceKind::Diverges { at: at(*i), misses }, behavior)
+            match report.outcome.kind() {
+                trace::Kind::MappingError => (TraceKind::MappingError { at, misses }, behavior),
+                _ => (TraceKind::Diverges { at, misses }, behavior),
+            }
         }
         trace::Outcome::Error { message, at: i, behavior, .. } => {
             let (line, log) = (i.map(|i| lines[i]), i.and_then(name_of));
@@ -1216,6 +1316,16 @@ pub fn trace_report(
             .collect(),
         coverage,
         frontier,
+        strict: strict.map(|st| {
+            let count = |v: &str| st.probes.iter().filter(|p| p.verdict == v).count();
+            StrictJson {
+                probes: &st.probes,
+                passed: count("passed"),
+                failed: count("failed"),
+                inconclusive: count("inconclusive"),
+                max_inconclusive: st.max_inconclusive,
+            }
+        }),
     };
     to_string(&json)
 }
@@ -1249,6 +1359,7 @@ pub fn trace_error(
         behavior: Vec::new(),
         coverage: None,
         frontier: None,
+        strict: None,
     };
     to_string(&json)
 }
