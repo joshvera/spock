@@ -590,6 +590,42 @@ fn cover_writes_finds_a_state_that_tells_each_wrong_write_apart() {
 }
 
 #[test]
+fn cover_writes_checks_a_later_domain_under_the_binders_it_uses() {
+    // The initial state is a set over two binders, the second ranging over a set built from
+    // the first. Comparing `count` with the initial value asks where that set is defined,
+    // which has to ask it for each `i`.
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("halves.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        fn halves(i: Int) -> Set<Int> { { i / k for k: 1..=2 } }
+        struct State { s: Set<Int>, n: Int }
+        impl State {
+            action init() -> State { State { s: { m for i: 1..=2, m in halves(i) }, n: 0 } }
+            action count(self) -> State {
+                require self.n < 3;
+                State { ..self, n: self.s.len() }
+            }
+            action next(self) -> State { any { self.count() } }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "writes"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["outcome"]["kind"], "ok", "{report}");
+    let ops: Vec<&str> = report["coverage"]["writes"]
+        .as_array()
+        .expect("writes")
+        .iter()
+        .map(|w| w["op"].as_str().expect("an op"))
+        .collect();
+    assert!(ops.contains(&"read-init"), "{ops:?}");
+}
+
+#[test]
 fn cover_conditions_gives_each_condition_of_an_or_a_pair_of_rows() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("dial.spock");

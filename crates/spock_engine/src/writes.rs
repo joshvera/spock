@@ -1017,6 +1017,18 @@ impl Definer<'_> {
         ))
     }
 
+    /// Where each binder's domain is defined. A later domain may use earlier binders, so each
+    /// one is checked under `all` of the binders before it.
+    fn domains(&mut self, binders: &[(LocalId, Domain)], span: Span) -> Option<Expr> {
+        let mut out = None;
+        for (k, (_, d)) in binders.iter().enumerate() {
+            let dd = self.domain(d);
+            let dd = if k == 0 { dd } else { self.all(&binders[..k], dd, span) };
+            out = self.and(out, dd);
+        }
+        out
+    }
+
     fn domain(&mut self, d: &Domain) -> Option<Expr> {
         match d {
             Domain::Set(e) => self.defined(e),
@@ -1160,21 +1172,13 @@ impl Definer<'_> {
                 self.and(dv, Some(l))
             }
             ExprKind::Quant { binders, body, .. } => {
-                let mut out = None;
-                for (_, d) in binders {
-                    let dd = self.domain(d);
-                    out = self.and(out, dd);
-                }
+                let out = self.domains(binders, span);
                 let db = self.defined(body);
                 let each = self.all(binders, db, span);
                 self.and(out, each)
             }
             ExprKind::SetOf { binders, filter, value } => {
-                let mut out = None;
-                for (_, d) in binders {
-                    let dd = self.domain(d);
-                    out = self.and(out, dd);
-                }
+                let out = self.domains(binders, span);
                 let dv = self.defined(value);
                 let inner = match filter {
                     None => dv,
