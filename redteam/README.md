@@ -154,6 +154,7 @@ python3 redteam/smt/crosscheck.py /tmp/tap/*.smt2    # "LIE" = z3 bug, else an e
   - `three_stores.smt2`: the P0-K query, reduced; unsat, sat at sizes 1–3.
   - `flat_stores.smt2`: a lie with no datatypes at all. `flat_stores_euf.smt2` is the variant where only `sat.euf=true` lies.
 - `perf/` holds the slow cases, kept out of `differential.py`, and `engine_ab.py BIN_A BIN_B`, the engine's wall-time A/B (rotated rounds, medians, answers compared) on the inline-coordinator cases (`narrow_branchy`, `wide_branchy`, chain20000, inner_serial).
+  `perf/multilog/` measures several logs (RFD0008 slice 3); its `b6.sh` regenerates the checked-in Paxos logs and fails if they drift. `perf/fields/fields.py` measures what each field of a log line does to width and to the log mutants rejected (a shortlist, not plan evidence).
 - `gpu/` holds the spock_gpu tools, their synthetic models (`gpu/models/`) and the benchmark cases (`gpu/bench/`). `repros/gpu/` is checked with `gpu/verify.py` and `gpu/regress.py`, not `differential.py`.
 
 ## Suggested use

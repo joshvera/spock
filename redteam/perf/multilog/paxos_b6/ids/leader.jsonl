@@ -1,0 +1,11 @@
+{"state": {}}
+{"action": "State::phase1a", "args": [2], "sends": "1a-2"}
+{"action": "State::phase1a", "args": [3], "sends": "1a-3"}
+{"action": "State::phase1a", "args": [0], "sends": "1a-0"}
+{"action": "State::phase1a", "args": [4], "sends": "1a-4"}
+{"action": "State::phase1a", "args": [1], "sends": "1a-1"}
+{"action": "State::phase2a", "args": [4, "v2"], "sends": "2a-4"}
+{"action": "State::phase2a", "args": [3, "v1"], "sends": "2a-3"}
+{"action": "State::phase1a", "args": [6], "sends": "1a-6"}
+{"action": "State::phase1a", "args": [5], "sends": "1a-5"}
+{"action": "State::phase2a", "args": [6, "v2"], "sends": "2a-6"}
