@@ -194,7 +194,7 @@ fn a_line_the_log_action_maps_to_nothing_diverges() {
 fn a_step_next_doesnt_take_is_no_match_for_the_line() {
     let dir = setup("forced.jsonl", &[A1, r#"{"line":"Forced"}"#]);
     let run = spock(dir.path(), &["trace", "counter.spock", "forced.jsonl", "--model", "two"]);
-    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.code, 17, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains("maps the line only to states that no step of State::next reaches"),
         "{}",
@@ -281,7 +281,7 @@ fn an_invariant_is_checked_between_a_lines_steps() {
 fn a_step_of_a_chain_next_doesnt_take_is_named() {
     let dir = setup("rtb.jsonl", &[A1, r#"{"line":{"ResetThenBump":{"who":"b"}}}"#]);
     let run = spock(dir.path(), &["trace", "counter.spock", "rtb.jsonl", "--model", "two"]);
-    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.code, 17, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
             "State::from_log maps the line to 2 steps, and step 1, State::reset, is no step of \
@@ -309,10 +309,12 @@ fn the_json_report_says_why_a_mapped_line_fails() {
     let dir = setup("forced.jsonl", &[A1, r#"{"line":"Forced"}"#]);
     let run =
         spock(dir.path(), &["trace", "counter.spock", "forced.jsonl", "--model", "two", "--json"]);
-    assert_eq!(run.code, 14, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.code, 17, "{}{}", run.stdout, run.stderr);
     let report: Value = serde_json::from_str(&run.stdout).expect("a JSON report");
     assert!(run.stdout.contains("\"not_next\""), "{report}");
     assert_eq!(report["log"], "State::from_log", "{report}");
+    // The mapper, not the run, is wrong: its own kind and exit code.
+    assert_eq!(report["outcome"]["kind"], "mapping_error", "{report}");
 }
 
 #[test]

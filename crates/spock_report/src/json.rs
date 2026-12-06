@@ -1137,6 +1137,12 @@ enum TraceKind<'a> {
         at: At<'a>,
         misses: Vec<MissJson<'a>>,
     },
+    /// The model's log action maps the line at `line` only to states `next` doesn't reach.
+    MappingError {
+        #[serde(flatten)]
+        at: At<'a>,
+        misses: Vec<MissJson<'a>>,
+    },
     Error {
         message: &'a str,
         location: Option<Location>,
@@ -1195,8 +1201,12 @@ pub fn trace_report(
             (TraceKind::StepProperty { name, at: at(*i) }, behavior)
         }
         trace::Outcome::Diverges { at: i, behavior, misses } => {
+            let at = at(*i);
             let misses = misses.iter().map(|miss| MissJson { program, miss }).collect();
-            (TraceKind::Diverges { at: at(*i), misses }, behavior)
+            match report.outcome.kind() {
+                trace::Kind::MappingError => (TraceKind::MappingError { at, misses }, behavior),
+                _ => (TraceKind::Diverges { at, misses }, behavior),
+            }
         }
         trace::Outcome::Error { message, at: i, behavior, .. } => {
             let (line, log) = (i.map(|i| lines[i]), i.and_then(name_of));

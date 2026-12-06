@@ -123,6 +123,45 @@ pub enum Outcome {
     Error { message: String, span: Option<Span>, at: Option<usize>, behavior: Vec<Matched> },
 }
 
+/// What kind of answer an [`Outcome`] is: one name each, which `spock trace` reports as its
+/// `outcome.kind` and maps to one exit code (RFD0008, the report).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Matches,
+    Invariant,
+    StepProperty,
+    /// No behavior matches a line.
+    Diverges,
+    /// No behavior matches a line of the system's log because the model's `log` action maps
+    /// it, from every state the report says why from, only to states no step of `next` reaches
+    /// ([`Why::NotNext`], [`Why::StepNotNext`]): the mapper, or the log, is wrong rather than
+    /// the run (RFD0008 slice 2).
+    MappingError,
+    Error,
+}
+
+impl Outcome {
+    /// The kind of answer this is.
+    pub fn kind(&self) -> Kind {
+        match self {
+            Outcome::Matches { .. } => Kind::Matches,
+            Outcome::InvariantViolated { .. } => Kind::Invariant,
+            Outcome::PropertyViolated { .. } => Kind::StepProperty,
+            Outcome::Diverges { misses, .. }
+                if !misses.is_empty()
+                    && misses.iter().all(|m| {
+                        matches!(m.why, Why::NotNext { .. } | Why::StepNotNext { .. })
+                    }) =>
+            {
+                Kind::MappingError
+            }
+            Outcome::Diverges { .. } => Kind::Diverges,
+            Outcome::Error { .. } => Kind::Error,
+        }
+    }
+}
+
 /// A state of a behavior that matches a trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Matched {

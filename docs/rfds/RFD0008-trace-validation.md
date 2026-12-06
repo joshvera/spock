@@ -530,7 +530,7 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 | 13 | `step_property` | Such a step violates the step property `name`. |
 | 14 | `diverges` | No behavior matches `line`; `misses` say why. |
 | 16 | `gate_failed` | It matches, but a gate asked for (`--require-*`, `--max-stutters`) failed: `errors`. |
-| 17 | `mapping_error` | Reserved: the log action maps a line to a step `next` doesn't take. |
+| 17 | `mapping_error` | No behavior matches `line`, and from every state `misses` names, the log action maps it only to states no step of `next` reaches (`not_next`, `step_not_next`): the mapper or the log is wrong, not the run. |
 | 18 | `inconclusive` | Reserved: `--strict` can't decide a refusal. |
 | 150 | `error` | The spec, the trace or a flag has an error, or the check stopped. |
 
