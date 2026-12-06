@@ -51,5 +51,5 @@ phases 0 to 2).
 | 41 | `SPOCK_PACK` isn't echoed in the check JSON, so a run can't say which seen set it used | W6 | open: PR 33 adds `seen_set` | |
 | 42 | `closed_value` has no budget: a closure can run unbounded | W6 | open: PR 33 caps it at 2^20 iterations (a `limit` error) | |
 | 43 | `--cover writes` hides where its time goes (no per-search seconds) | W6 | open: PR 33 adds `coverage.seconds` | |
-| 44 | Guard probes name the outer action, but a trace step is named by the innermost action it tail-calls, so `spock trace` refuses the probe line | W1 | open | |
+| 44 | Guard probes name the outer action, but a trace step is named by the innermost action it tail-calls, so `spock trace` refuses the probe line | W1 | fixed: trace and `cases check` take any name of the tail-call chain (PRs 36, 39) | `crates/spock/tests/check.rs::cases_check_takes_an_input_named_by_the_action_that_tail_calls` |
 | 45 | `--cover writes` drops wrong versions past `MAX_PER_ACTION = 200`, and `--cover conditions` searches only N+1 rows past 6 conditions, both silently | P2 | fixed: `coverage.truncated` and a text note say what each cap left out | `crates/spock/tests/check.rs::a_decision_over_the_row_cap_says_so` |
