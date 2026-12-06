@@ -60,7 +60,7 @@ pub fn validate_guards(
     };
     let only = forms.len() == 1;
     for form in forms {
-        let (mut augmented, planned) = augment_with(program, form, true);
+        let (mut augmented, planned) = augment_with(program, form, program.actions.len(), true);
         // The goals go into a copy of `next` that the model steps by, so an action that calls
         // `next` itself, as a `log` action may, still calls the model's own.
         let next = program.model.next;

@@ -3,12 +3,14 @@
 //! lock-free set of the states seen so far.
 
 pub mod conditions;
+pub mod cover;
 pub mod hash;
 pub mod probability;
 pub mod report;
 pub mod requires;
 pub mod seen;
 pub(crate) mod store;
+pub mod values;
 pub mod word;
 pub mod writes;
 

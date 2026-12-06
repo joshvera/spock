@@ -1121,3 +1121,141 @@ fn a_budget_that_hides_a_short_circuit_fallback_pins_no_conflicting_case() {
         .collect();
     assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
 }
+
+const VALUES: &str = r#"
+    type Mode = | Idle | Busy
+    struct State { x: 0..=3, m: Mode, log: Int }
+    impl State {
+        action init() -> State { State { x: 0, m: Idle, log: 0 } }
+        action bump(self) -> State {
+            require self.x < 3;
+            State { ..self, x: self.x + 1 }
+        }
+        action take(self, n: 0..=1) -> State {
+            let s = self.x + n;
+            let busy = s > 2;
+            require s <= 3;
+            State { ..self, log: s, m: if busy { Busy } else { Idle } }
+        }
+        action next(self) -> State { any { self.bump(), any n in 0..=1 { self.take(n) } } }
+    }
+    model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+
+/// Each value of a `let` gets the shortest behavior to a state where the action computes
+/// it and is taken; a value only a refused input computes has none.
+#[test]
+fn cover_values_finds_a_state_for_each_value_of_a_let() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("values.spock");
+    std::fs::write(&spec, VALUES).unwrap();
+    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "values"]);
+    assert_eq!(code, 0, "{report}");
+    let values: Vec<(&str, &str, &str, usize)> = report["coverage"]["values"]
+        .as_array()
+        .expect("values")
+        .iter()
+        .map(|v| {
+            (
+                v["let"].as_str().unwrap(),
+                v["value"].as_str().unwrap(),
+                v["status"].as_str().unwrap(),
+                v["trace"].as_array().map_or(0, |t| t.len()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("s", "0", "reached", 1),
+            ("s", "1", "reached", 1),
+            ("s", "2", "reached", 2),
+            ("s", "3", "reached", 3),
+            // Only x == 3, n == 1 computes 4, and `require s <= 3` refuses it.
+            ("s", "4", "unreachable", 0),
+            ("busy", "false", "reached", 1),
+            ("busy", "true", "reached", 3),
+        ],
+        "{report}"
+    );
+    assert_eq!(
+        report["coverage"]["values"][3]["input"],
+        json!({"action": "State::take", "args": [1]})
+    );
+    assert_eq!(report["coverage"]["searches"], json!(2));
+}
+
+/// `--cover all` finds every family's goals in one more search, and each family's goals are
+/// the ones its own `--cover` gives; the cases pin under one folder.
+#[test]
+fn cover_all_is_each_family_in_one_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("values.spock");
+    std::fs::write(&spec, VALUES).unwrap();
+    let spec = spec.to_str().unwrap();
+    let (code, all) = json(&["check", spec, "--cover", "all"]);
+    assert_eq!(code, 0, "{all}");
+    assert_eq!(all["coverage"]["searches"], json!(2), "{all}");
+    for family in ["guards", "conditions", "writes", "values"] {
+        let (_, one) = json(&["check", spec, "--cover", family]);
+        assert_eq!(all["coverage"][family], one["coverage"][family], "{family}");
+        assert_eq!(all["coverage"]["actions"], one["coverage"]["actions"], "{family}");
+    }
+    let (_, listed) = json(&["check", spec, "--cover", "guards,values"]);
+    assert_eq!(listed["coverage"]["guards"], all["coverage"]["guards"]);
+    assert_eq!(listed["coverage"]["values"], all["coverage"]["values"]);
+    assert!(listed["coverage"].get("writes").is_none(), "{listed}");
+
+    let pins = dir.path().join("pins");
+    let run = spock(&["check", spec, "--cover", "all", "--pin", pins.to_str().unwrap()]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let mut names: Vec<String> = std::fs::read_dir(&pins)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains(".value.") || n.contains(".guard"))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "bump.guard1.json",
+            "take.guard1.json",
+            "take.value.busy.false.json",
+            "take.value.busy.true.json",
+            "take.value.s.0.json",
+            "take.value.s.1.json",
+            "take.value.s.2.json",
+            "take.value.s.3.json",
+        ]
+    );
+    let case: Value =
+        serde_json::from_str(&std::fs::read_to_string(pins.join("take.value.s.3.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        case,
+        json!([
+            {"action": "State::bump", "args": []},
+            {"action": "State::bump", "args": []},
+            {"action": "State::take", "args": [1]},
+        ])
+    );
+}
+
+/// A guard goal undefined past its failing require (`head` of an empty queue) stops the
+/// combined search; it searches again with the short-circuit guards, the goals that
+/// `--cover guards` alone gives, not once per family.
+#[test]
+fn cover_all_takes_each_familys_fallback_in_the_one_search() {
+    let (code, all) = json(&["check", "specs/fifo.spock", "--cover", "all"]);
+    assert_eq!(code, 0, "{all}");
+    let searches = all["coverage"]["searches"].as_u64().unwrap();
+    assert!((3..=4).contains(&searches), "{searches}");
+    for family in ["guards", "conditions", "writes"] {
+        let (_, one) = json(&["check", "specs/fifo.spock", "--cover", family]);
+        assert_eq!(all["coverage"][family], one["coverage"][family], "{family}");
+    }
+    assert!(
+        all["coverage"]["guards"].as_array().unwrap().iter().any(|g| g["form"] == "short_circuit"),
+        "{all}"
+    );
+}
