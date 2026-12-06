@@ -588,7 +588,14 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
         let mut steps = inputs(&entry["trace"]);
         steps.push(entry["probe"].clone());
         let part = entry["part"].as_u64().map(|p| format!(".part{p}")).unwrap_or_default();
-        let name = format!("{}.guard{}{part}.json", short(&entry["action"]), entry["require"]);
+        // A goal is its form's: a short-circuit goal asks less of the other guards, so a replay
+        // checked for the unique-cause goal of the same guard can miss it. The name says so.
+        let form = match entry["form"].as_str() {
+            Some("short_circuit") => ".short_circuit",
+            _ => "",
+        };
+        let name =
+            format!("{}.guard{}{part}{form}.json", short(&entry["action"]), entry["require"]);
         cases.push((name, steps));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;

@@ -130,12 +130,18 @@ pub(crate) struct Goal {
 
 /// The program with the negated and goal actions added, and `next` binding the goals.
 pub(crate) fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
+    augment_with(program, form, false)
+}
+
+/// [`augment`], with goals for the model's `hidden` actions too when `hidden` is set: a trace
+/// check can say a hidden action's guard held, though no test can drive its input.
+pub(crate) fn augment_with(program: &Program, form: Form, hidden: bool) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| *a != program.model.init && !program.model.hidden.contains(a));
+    bound.retain(|a| *a != program.model.init && (hidden || !program.model.hidden.contains(a)));
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 

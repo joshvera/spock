@@ -14,7 +14,7 @@ use spock_ir::{ActionId, Program, Span, Trace};
 
 use crate::{
     Backend,
-    requires::{Form, augment},
+    requires::{Form, augment_with},
     trace::{GoalHit, NO_GOAL, Options, Outcome, Report, validate_recording},
 };
 
@@ -26,6 +26,9 @@ pub struct GuardGoal {
     pub index: u32,
     pub part: Option<u32>,
     pub span: Span,
+    /// Whether the action is one the model's `hidden` lists: its goal can hold, but no
+    /// pinned case drives it.
+    pub hidden: bool,
 }
 
 /// The goals, and where the run held them.
@@ -57,7 +60,7 @@ pub fn validate_guards(
     };
     let only = forms.len() == 1;
     for form in forms {
-        let (mut augmented, planned) = augment(program, form);
+        let (mut augmented, planned) = augment_with(program, form, true);
         // The goals go into a copy of `next` that the model steps by, so an action that calls
         // `next` itself, as a `log` action may, still calls the model's own.
         let next = program.model.next;
@@ -73,7 +76,13 @@ pub fn validate_guards(
         let (report, hits) = validate_recording(&augmented, trace, options, backend, map);
         let goals = planned
             .iter()
-            .map(|g| GuardGoal { action: g.action, index: g.index, part: g.part, span: g.span })
+            .map(|g| GuardGoal {
+                action: g.action,
+                index: g.index,
+                part: g.part,
+                span: g.span,
+                hidden: program.model.hidden.contains(&g.action),
+            })
             .collect();
         let covered = Covered { form, goals, hits };
         // A negated require can make the rest of its action undefined, as `m[k]` after
@@ -152,6 +161,17 @@ model m {{ init = State::init; next = State::step; {hide} deadlock = false; }}
         let end: Vec<_> = hits.iter().filter(|h| h.after == 2).collect();
         assert_eq!(end.len(), 1);
         assert!(end[0].states < end[0].of, "{end:?}");
+    }
+
+    #[test]
+    fn a_hidden_action_has_goals_too() {
+        let (program, tick) = counter(true);
+        let trace = Trace { events: vec![event(tick, 0, Some(0)), event(tick, 1, Some(1))] };
+        let (_, covered) =
+            validate_guards(&program, &trace, &Options::default(), Backend::default(), None);
+        let covered = covered.expect("recorded");
+        let reset = covered.goals.iter().position(|g| g.hidden).expect("reset's goal");
+        assert_eq!(program.actions[covered.goals[reset].action.index()].name, "State::reset");
     }
 
     #[test]

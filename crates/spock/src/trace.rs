@@ -412,6 +412,7 @@ fn guards_json(
                 "action": program.actions[goal.action.index()].name,
                 "require": goal.index,
                 "part": goal.part,
+                "hidden": goal.hidden,
                 "status": status,
                 "hits": hits,
             })
