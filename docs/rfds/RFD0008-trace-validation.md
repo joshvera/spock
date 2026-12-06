@@ -538,7 +538,8 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 `--log`: `version`, `mode` (`trace` or `logs`), `search` (`breadth_first` or
 `depth_first`), `spec`, `model`, then `trace` (its path) in `trace` mode, or `logs` (each
 `{name, path}`) and `edges` (each `{from, to}` as `{log, event}`, and `why`: `{kind: clock}`,
-`{kind: join, id}` or `{kind: given}`) in `logs` mode; `outcome` with its `kind` as above,
+`{kind: join, id}` or `{kind: given}`), `sends` (`once` or `at_least_once`) and
+`unmatched_receives` (each `{log, line, id}`) in `logs` mode; `outcome` with its `kind` as above,
 `line`, and in `logs` mode `log`; `states`, `matched`, `most`, `generated`, `seconds`;
 `behavior`, each state with its `line` (and `log`); `coverage` for one trace searched
 breadth first; and in `logs` mode, on a divergence, `frontier`: each furthest cut's
@@ -700,10 +701,16 @@ two: ok, a behavior matches all 8 states of 2 logs (at most 1 candidate, 11 gene
   line may have besides its event:
   - `"clock": {"a": 3, "b": 1}`, a vector clock: the line follows every line of `b` whose own
     entry is at most 1. A log whose lines carry no entry of their own counts its steps from 1.
-    A clock that counts events the log doesn't write down still works, since a line follows
-    the last line the entry covers.
+    A log gives its own entry on every step or on none: one that mixes them is an error, as
+    no count for the lines without one agrees with the lines that have one. A log's own clock
+    that goes back is an error. A clock that counts events the log doesn't write down still
+    works, since a line follows the last line the entry covers.
   - `"sends": "d-17"` and `"receives": "d-17"`: each receive follows the id's send. An id is
-    sent once. A receive no log sends is a warning, and orders nothing.
+    sent once, unless `--at-least-once` says the run retries: then one log may send an id
+    again, and each receive follows the first send. Sends of one id from two logs are an
+    error either way, since a receive follows one of them and an edge can't say which. A
+    receive no log sends is a warning, orders nothing, and is listed in the JSON report's
+    `unmatched_receives`.
 
   Nothing else orders them. Timestamps don't, as RFD0014 says of telemetry: different
   machines' clocks disagree. The front end makes the edges, `spock_ir::Logs { logs, edges }`,

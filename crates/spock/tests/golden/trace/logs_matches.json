@@ -67,7 +67,9 @@
   },
   "search": "breadth_first",
   "seconds": 0.0,
+  "sends": "once",
   "spec": "golden.spock",
   "states": 4,
+  "unmatched_receives": [],
   "version": 2
 }

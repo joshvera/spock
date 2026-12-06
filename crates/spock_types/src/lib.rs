@@ -18,7 +18,7 @@ use std::fmt;
 
 use spock_syntax::{Diagnostic, ast};
 
-pub use logs::{LogFile, logs};
+pub use logs::{LogFile, Sends, Unmatched, logs};
 pub use lower::{
     lower, lower_abstract, lower_with_expect, lower_with_expect_abstract, lower_with_expect_files,
 };
