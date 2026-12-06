@@ -1,0 +1,561 @@
+# RFD0018 - Shrinking a failing input to the smallest one that shows the same bug
+
+- Feature Name: `shrinking`
+- Status: Draft
+- Author: Josh Vera
+- Start Date: 2026-12-06
+- Builds on: [RFD0008](RFD0008-trace-validation.md) (`spock trace`, its Slice 4),
+  [RFD0013](RFD0013-test-runner-integrations.md), [RFD0015](RFD0015-continuous-trace-monitor.md),
+  [RFD0016](RFD0016-test-generation.md)
+
+## Summary
+
+`examples/README.md` asks of every bug-hunting example for "the smallest input that still
+shows the discrepancy, a nearby input that still passes, and the read that tells them
+apart". RFD0016 gets that triple from a `seek_*` model per guard, whose witness is already
+shortest. Some bugs only show after a long input, where no guard's witness goes: a window
+that has to fill and wrap, a second notice after a first. A seeded random walk through the
+model finds them, but its failing input is 20 to 60 steps long, and most of the steps have
+nothing to do with the bug. This RFD cuts that input down.
+
+Four pieces, none of which changes what a model means:
+
+1. **`spock walk`** prints a seeded random walk through a model, as replay inputs, without
+   the full search `spock check` does first (built, fork branch `shrink`).
+2. **A failure signature**, taken from `spock trace --json`, says when a shorter input shows
+   the *same* bug (built, testbed `harness`).
+3. **A shrinker** deletes inputs, and swaps and renames them, keeping a candidate only when
+   (i) the model takes it, checked by an inputs-only `spock trace` that costs no
+   implementation run, and (ii) replaying it shows the same signature (built, testbed
+   `harness::shrink`).
+4. **Pins**: the shrunk input, the nearby passing input and the read, written as spock-pin
+   cases and never overwritten (in progress).
+
+The model is the shrinker's validity check. Every stateful property-based testing library
+replays a model over each candidate and rejects one whose preconditions fail [PRS] [QSM]
+[PSM]; in Spock that check is `require`, it is exact, and it runs before the implementation
+does. A model-guided jump to the state before the failure is a fifth, optional piece (in
+progress); it is a candidate like any other, kept only if the replay still fails.
+
+On five benchmarks whose shortest failing inputs are known, the shrinker reaches the
+shortest length on 66 of 71 shrunk walks. Deletion alone reaches it on 28.
+
+### Terms
+
+This RFD uses Spock's words where it has them, and RFD0016's otherwise. A *witness* is a
+behavior `spock check` returns; a *pin* is a spock-pin case, a bare `[{action, args}]`
+array; a *seek model* is a `seek_*` model whose search invariant picks the inputs; a *guard*
+is a `require`. A *walk* is a seeded random behavior of a model. A *case* is a failing
+input: the inputs before the failure, and the *trigger*, the input at which the
+implementation and the model disagree. A *probe* is RFD0016's: an input tried after a
+prefix and not kept. *Shrinking* is what property-based testing calls it: replacing a
+failing input with a smaller one that fails the same way.
+
+## Motivation
+
+RFD0016 caught 9 of 9 seeded bugs on the testbed's Paxos acceptor with a witness per guard
+and strict probes. It does worse where a bug needs history:
+
+- **Multi-Paxos** (`specs/multipaxos`, 12 seeded bugs): no generated tier catches
+  `refuse-later-notice`, where a follower takes the first commit notice and refuses the
+  second, which the model enables. The shortest input is 11 steps.
+- **An at-least-once inbox** (`specs/inbox`, a public stand-in for a private service): its
+  task handlers drop rows they have applied, remembering only a window per task. 4 of its
+  5 seeded bugs show only after the window fills and wraps. Generated tiers catch 1 of 5.
+- **A circular buffer** after Hughes [QSM]: guard witnesses with strict probes catch 3 of
+  4; `still-bad-rem` needs `new(2) put get put put`.
+
+Random walks catch all of these: the inbox's 5 of 5, the buffer's 4 of 4, and
+`refuse-later-notice` on 6 of 6 walks. Heimdahl et al. saw the same split on
+model-checker trap tests, which averaged about one step and caught fewer seeded faults
+than random tests [HGW]. But a walk that fails at step 26 is not a regression test anyone
+wants to read. `admit(t2) poll_ok admit(t1) admit(t1) admit(t1) poll_fails(3) poll_ok` is
+1-minimal (deleting any one input loses the bug) and is still two inputs longer than
+`admit(t1) ×3 poll_fails(3) poll_ok`.
+
+Upstream Spock has no random mode, no seed and no shrinker, and no RFD mentions shrinking.
+RFD0016 lists "a seeded random prefix then a shortest suffix" as future work. This RFD
+is that, from the other end: walk first, then shrink.
+
+## Goals
+
+- A walk command whose output is a test's inputs, with a stated seed contract.
+- A definition of "the same bug" that a shrinker preserves and that rejects a shorter input
+  showing a different bug.
+- A shrinker where every candidate the implementation replays is a behavior of the model.
+- The shortest failing input on benchmarks with known answers, at a cost comparable to the
+  best property-based testing shrinkers.
+- Pins in the form `examples/README.md` already uses: failing, nearby passing, the read.
+
+## Non-goals
+
+- A `spock shrink` command. The driver is the user's code; the shrinker lives beside it,
+  as spock-pin does, and calls `spock walk` and `spock trace` (see Q1).
+- Shrinking traces of systems Spock does not drive (RFD0008 logs, RFD0015 monitors).
+  Deleting a line of a log does not give a log the system could have written.
+- Shrinking under hidden actions or partial observation beyond what RFD0016's strict mode
+  supports (Q8).
+- Concurrency. A walk is one behavior; inputs are replayed one at a time.
+- Choosing *which* walks to make. Coverage-guided walks are in Future possibilities.
+
+## Guide-level explanation
+
+A test generates walks, replays each against a fresh implementation, and checks the
+observations as RFD0016's tests do. When one fails, it shrinks it and pins the result
+(output abridged and illustrative):
+
+```console
+$ spock walk specs/inbox/inbox.spock --model small --seed 7 --steps 60 --json
+{"version":1,"spec":"specs/inbox/inbox.spock","model":"small","seed":7,"steps":60,
+ "taken":26,"stopped":"no_moves","trace":[...]}
+
+$ SPOCK_BIN=spock cargo xtask shrink inbox window-too-small
+window-too-small  seed 7  walk 26  cut at trigger 21  delete 7  best 5
+  fails: admit(t1) admit(t1) admit(t1) poll_fails(3) poll_ok
+  passes: admit(t1) admit(t1) poll_fails(3) poll_ok
+  read: Diverged poll_ok whys={"differs"} fields={"applied"}
+```
+
+With the window one row too small, `admit(t1)` three times wraps it; `poll_fails(3)` makes the inbox serve the batch
+again; the next `poll_ok` applies the first row twice, because the window has forgotten it.
+Without the third `admit` the window never wraps and the same polls pass. That is the
+triple: the failing input, the passing one next to it, and the field (`applied`) where they
+part.
+
+The shrinker never sends the implementation an input the model would not take. Before
+replaying `admit(t1) admit(t1) poll_fails(3) poll_ok`, it asks `spock trace` whether the
+model has a behavior taking those four inputs in that order, with no state on any line.
+Deleting the `admit` that put a row in the batch would disable `poll_fails`; that candidate
+is repaired by dropping `poll_fails` too, or rejected, without running the inbox.
+
+A shrunk case shows the same bug as the walk did. If deleting an input makes the
+implementation fail somewhere else, or on another field, the shrinker keeps looking, and
+reports the other failure separately, as Hypothesis does with several bugs [HM].
+
+## Reference-level explanation
+
+### `spock walk`
+
+```
+spock walk X.spock --seed N [--steps K] [--model NAME] [--json]
+```
+
+From an initial state, take at most K steps (default 50), each the seed's pick among the
+current state's successors that change it, and stop sooner at a state with no such
+successor. Stutters are never picked: a stutter is no input. `--json` prints a
+`spock check --json` behavior under `trace`, so its steps' actions and arguments are replay
+inputs, plus `seed`, `steps`, `taken` and `stopped` (`limit` or `no_moves`). The exit code
+is `spock check`'s.
+
+`spock check --cover actions` cannot do this: it finishes the reachable state space before
+it reports a witness, and on the testbed's Paxos with `MAX_BALLOT = 4` that is over 22
+million states. A walk explores only its initial states and one path. It runs on one
+worker.
+
+**The seed contract.** The same binary, spec, model, seed and step count give the same
+walk, whatever the number of workers. The initial state is the seed's pick among the
+initial states in TLC's order, and each step the seed's pick among the successors in the
+order `next` emits them. The generator is SplitMix64, drawn by rejection so every pick is
+equally likely. Editing the spec or the model may change every walk; so may a new release.
+A test keeps a walk's inputs, as a pin, never its seed. This is why the fork's earlier
+random-prefix branch (a seed passed to `--cover`) is not proposed: its pins named seeds, and
+those break on any edit.
+
+Walks are short on the models tried. Paxos walks stop at 11 to 19 steps whatever
+`MAX_BALLOT` is, Multi-Paxos at 16 to 21, the inbox at about 26: every model has a state
+past which nothing changes. The step limit matters for models that never stop.
+
+### The case
+
+A case is a prefix of inputs and a trigger. The trigger is the input at which the
+implementation and the model disagree: either the next step of the run, or a probe tried
+after the prefix (RFD0016). Shrinking edits only the prefix and the trigger's arguments;
+the trigger's action is part of the signature. After any edit that keeps the bug, the
+case is cut again at its own trigger, since a shorter prefix can make the bug show sooner.
+
+A replay starts a fresh implementation, observes its initial state as line 1, and runs each
+input as RFD0016's tests do, with `spock trace --json --require-all-fields --max-stutters
+0`. Those flags never change while a case shrinks: observing less could lose the bug and
+call that a shrink [#46].
+
+### The failure signature
+
+A replayed candidate shows the same bug if its failure has the same signature as the
+original. The signature is:
+
+| Part | From | Why |
+|---|---|---|
+| Kind | how the run failed (below) | the coarsest class of bug |
+| The trigger's action | the input at the failing line | the step the spec can't explain |
+| The kinds of `misses[].why` | `spock trace --json` | `differs` and `not_enabled` are different bugs |
+| The fields in `differences[].path` | `spock trace --json`, by top-level field | where "the read" is |
+
+The kinds are: `Diverged` (no behavior matches at the trigger; `trace` exit 14);
+`Violated(name)` (a behavior matches and invariant or step property `name` fails there,
+exit 12 or 13); `RefusedEnabled` (the implementation did not take an input the model
+enables there); `TookDisabled` (it took an input the model disables); and
+`RefusalChangedState` (it did not take an input, and its state changed anyway).
+
+What is *not* in the signature, and why:
+
+- **The line number.** Shrinking moves it. Truncation makes it the last line.
+- **`seen` and `spec` values.** "Requiring the exact same failure output might be a bad idea
+  when an assertion includes some input value" [TOB]. They are recorded beside the case.
+- **The misses' states and arguments.** RFD0008 caps them (3 states, 8 argument lists),
+  and RFD0015 says a witness names "a possible unsafe behavior, not necessarily the actual
+  one".
+- **Whether the trigger was a probe or a step.** A probe the implementation takes to a
+  wrong state is the same bug as that input taken as a step, and the shortest case is often
+  the step. Before this was dropped, `best` missed the shortest on 2 circular-buffer bugs.
+  For the same reason, an input the model enables that the implementation takes with the
+  wrong effect is `Diverged`.
+- **Errors.** `trace` exit 150, `max_states` reached, a driver error or timeout are not a
+  failure of any signature (RFD0013 calls them non-evidence). The candidate is rejected.
+
+`RefusedEnabled` is its own kind on purpose. If a guard is looser than the
+implementation's real precondition, deleting inputs can reach a state where the
+implementation refuses an input the model enables. That is a guard the model lacks, or a
+bug of its own, and never the original bug. PropEr's tutorial shrinks to a rental by a user
+whose account was already deleted for the same reason [PRT].
+
+### The model check
+
+A candidate is valid if the model takes its inputs in order. The shrinker writes a trace
+whose first line is the implementation's observed initial state and whose other lines name
+only an action and its arguments, and runs `spock trace`. RFD0008 allows a line to leave
+out any field, so exit 0 means some behavior of the model takes those inputs in that order;
+exit 14 at line *n* names the first input it doesn't take. This is RFD0016's strict-mode
+line, used here before any replay rather than after one.
+
+Shrinking also needs each input to pin one model state: if `most` (the largest set of
+states a line could be in) is over 1, the shrinker stops with "the inputs leave the model in
+N states at once". A model whose `any` leaves a choice the inputs do not name cannot be
+shrunk input by input; Q7 asks what to do instead.
+
+Each `spock trace` call costs about 80 ms, nearly all of it compiling the spec. A Paxos
+`delete` shrink makes 3 to 33 of them.
+
+### Passes
+
+Every pass proposes candidates; each candidate is model-checked, and only a valid one is
+replayed. Every candidate tried is cached by its inputs.
+
+- `truncate`: cut after the trigger. No replay is needed under a deterministic driver,
+  since RFD0008 fixes the states matched at line N from lines 1 to N alone.
+- `delete`: delete one input at a time, from the back, until a whole pass deletes none.
+  The result is 1-minimal among model-valid deletions.
+- `ddmin`: Zeller and Hildebrandt's ddmin over the prefix [DD], then `delete`'s last pass.
+- `repair`: `delete`, but a candidate the model doesn't take is repaired by dropping each
+  input it disables, then checked again, instead of rejected (Q2).
+- `best`: `delete`, `ddmin` and `repair`, keeping the shortest; then normalize. Normalizing
+  deletes two neighbouring inputs at once, replaces one input with another input of the
+  model (from the driver's list of every input, `Action::all()`), and renames an argument
+  value throughout the case (`t2` to `t1`), each followed by `delete`. A rewrite is kept if
+  the case gets shorter, or stays as short and comes earlier in `Action::all()`'s order. A
+  rewrite that disables later inputs repairs (drops them); a trigger the model no longer
+  takes hands the trigger to the input before it. This is TSTL's normalization [NORM].
+
+The last `delete` pass of every variant also meets the nearby passing input: a deletion
+the model takes and the implementation passes (`trace` exit 0, not a different failure).
+The first one met is kept as the passing pin. It differs from the failing case by one
+deletion.
+
+### Measured
+
+All numbers are from `joshvera/conformance-testbed` main (83f3bd1), `cargo xtask shrink`,
+with a `spock` built from fork branch `shrink` (e5fe759).
+
+**Against the shortest failing input.** Five benchmarks have a known shortest failing input,
+found by `harness::shrink::shortest`, a breadth-first search over every input sequence up to
+that length. Three come from other libraries' test suites: `circbuf` and `memref` from
+quickcheck-state-machine [QSM], and `unrelated` from Hypothesis's `UnrelatedCall` stateful
+test, which asserts its 4-step shrunk case. `ring` is the circular buffer with capacity as
+an argument. 20 seeds, probes at every state, up to 5 failing walks
+shrunk per bug; cases that reach the shortest length:
+
+| benchmark | bug | shortest | `delete` | `ddmin` | `repair` | `best` |
+|---|---|---|---|---|---|---|
+| ring | no-size-check | 3 | 2 of 5 | 2 of 5 | 3 of 5 | 5 of 5 |
+| ring | full-is-empty | 2 | 2 of 5 | 2 of 5 | 2 of 5 | 5 of 5 |
+| ring | bad-rem | 4 | 1 of 5 | 1 of 5 | 3 of 5 | 5 of 5 |
+| ring | still-bad-rem | 5 | 2 of 5 | 2 of 5 | 3 of 5 | 5 of 5 |
+| circbuf | full-is-empty | 2 | 1 of 5 | 1 of 5 | 1 of 5 | 5 of 5 |
+| circbuf | bad-rem | 4 | 0 of 5 | 0 of 5 | 0 of 5 | 3 of 5 |
+| circbuf | still-bad-rem | 5 | 3 of 5 | 3 of 5 | 3 of 5 | 5 of 5 |
+| memref | logic | 2 | 5 of 5 | 5 of 5 | 5 of 5 | 5 of 5 |
+| memref | race | 5 | 3 of 5 | 5 of 5 | 5 of 5 | 5 of 5 |
+| unrelated | check-after-all-three | 4 | 2 of 5 | 2 of 5 | 2 of 5 | 5 of 5 |
+| inbox | window-too-small | 5 | 0 of 4 | 3 of 4 | 4 of 4 | 4 of 4 |
+| inbox | lookup-skips-last-slot | 5 | 0 of 5 | 1 of 5 | 2 of 5 | 2 of 5 |
+| inbox | ring-wraps-to-one | 7 | 2 of 2 | 1 of 2 | 2 of 2 | 2 of 2 |
+| inbox | remember-duplicates | 6 | 0 of 5 | 2 of 5 | 1 of 5 | 5 of 5 |
+| inbox | ack-whole-batch | 2 | 5 of 5 | 5 of 5 | 5 of 5 | 5 of 5 |
+| **all** | | | **28 of 71** | **35 of 71** | **41 of 71** | **66 of 71** |
+
+`best` takes 0.2 to 4 s a case. Its 5 misses are each one input over the shortest, and
+each needs two changes at once: a swap and a deletion that are each rejected alone. On the
+circular buffers, normalizing also gives the published texts, with the published arguments
+(`new(1) put(0) get put(0)`). On the inbox, 19 shrunk cases are 6 distinct texts, one or
+two per bug; TSTL reports the same effect, 860 failing tests normalizing to 22 [NORM].
+
+**Against property-based testing libraries.** The inbox's 5 bugs, ported to Hypothesis 6.170
+(`RuleBasedStateMachine`) and to proptest-state-machine on the same Rust inbox; 20 runs
+each; shrunk lengths:
+
+| bug | shortest | `best` | Hypothesis | proptest-state-machine |
+|---|---|---|---|---|
+| window-too-small | 5 | 5 | 5 (19 of 20) | not found |
+| lookup-skips-last-slot | 5 | 5 to 6 | 5 to 7 | 7 to 10 (4 of 20 found) |
+| ring-wraps-to-one | 7 | 7 to 9 | 7 (19 of 20) | not found |
+| remember-duplicates | 6 | 6 | 6 (19 of 20) | 7 (1 of 20 found) |
+| ack-whole-batch | 2 | 2 | 2 | 2 |
+
+`best` ties Hypothesis, the strongest shrinker we could test, and takes 60 to 120
+implementation runs a bug against Hypothesis's 350 to 540: 3 to 5 times fewer. Each of ours
+also costs a `spock trace` call, and Hypothesis's runs are in-process, so in wall-clock
+terms the two are close on a model this small. proptest-state-machine finds 3 of the 5 bugs
+in 2,000 cases and shrinks them less. This comparison was run before the two fixes
+described under the signature (probe and step as one bug, normalizing that repairs). The Hypothesis paper reports the same trade on TSTL
+action sequences: outputs about 83% of delta debugging's size, for about 20 times the calls
+[HYP].
+
+**Where it costs.** On the testbed's protocols `delete` is enough, and `best` is slow:
+
+| model | `delete` | `best` |
+|---|---|---|
+| Paxos (`three_ballots`), 9 bugs | at or under the guard witness's length on every bug; 0.1 to 1.5 s | the same lengths but one (9 to 5); 2 to 27 s |
+| Multi-Paxos (`small`, 144 inputs), `refuse-later-notice` | 17 to 11 inputs; 1.8 s | 11 to 12 inputs; 128 s |
+
+Normalizing tries every input of the model at every position, so `best`'s cost grows with
+`Action::all()`. Q4 proposes `delete` by default and `best` once per bug, when pinning.
+
+On Paxos, every bug is caught by some walk, including `refuse-skipped-ballot`, which only
+RFD0016's every-input probes otherwise catch; its shrunk case is 2 inputs. The correct
+implementations fail none of the walks, and the Paxos shrinks are identical on a rerun with
+the same seeds. Two Multi-Paxos bugs (`peak-lowest-vote`; `lead-known-ballot`, which the
+driver can't observe) are caught by no walk in 20.
+
+### Pins (in progress)
+
+Goal-named pins (`ACTION.require1.json`) would collide across every walk that finds the
+same bug, and RFD0016's rule that a pin is never overwritten would turn each rerun into an
+error. Shrunk cases are therefore content-addressed under their signature:
+
+```
+pins/shrunk/<signature hash>/<case hash>.json        the failing input
+pins/shrunk/<signature hash>/<case hash>.pass.json   the nearby passing input
+pins/shrunk/<signature hash>/<case hash>.read.json   the read, and how the case was made
+```
+
+Both inputs are bare `[{action, args}]` arrays, so spock-pin's readers and RFD0016's
+replay tests read them unchanged; the trigger is the last input. The `.read.json` sidecar
+holds the signature, the `seen` and `spec` values at the signature's paths for the failing
+case, the passing case's observed value at the same paths, the walk's length, seed and
+spock version (for people, not for replay), the variant, and the driver's configuration.
+
+Files are created new (`O_EXCL`, as spock-pin's `flag: "wx"`). An identical case is
+skipped. A shorter shrink of the same bug arrives as a new file under the same directory,
+for review, never as a rewrite. The test asserting a pin replays it and its passing
+neighbour and checks the read; it passes only if the failing case shows the signature and
+the passing case passes, which is `examples/README.md`'s acceptance rule.
+
+### Model-guided jump (in progress)
+
+`spock check` counterexamples are shortest (RFD0001, RFD0003). Given a case whose trigger
+is `a(args)`, a seek model can ask for the shortest behavior to a state where `a(args)` is
+enabled and some projection of the matched pre-state holds, append `a(args)`, and offer
+that as a candidate in one replay. No published tool does this, for a reason: the bug may
+depend on implementation state the model doesn't hold (a cache, a counter, a window's
+history), and the shortest path to the same model state can skip it. So the jump is a
+candidate generator over the passes above, accepted only if its replay shows the same
+signature, and off by default until measured on the five benchmarks (Q5).
+
+## Drawbacks
+
+- **The model is trusted as the validity oracle.** A guard looser than the implementation
+  lets a shrunk case run into a precondition the implementation has and the model lacks.
+  The `RefusedEnabled` kind keeps that from being reported as the original bug, but the
+  shrink stops there.
+- **The spec is compiled per candidate.** About 80 ms a `spock trace`. A batch or session
+  mode would cut it (Future possibilities); nothing measured so far needs it.
+- **Walks find what a uniform pick finds.** The two Multi-Paxos bugs no walk catches need a
+  particular ballot ordering that uniform picks rarely make.
+- **`best` scales with the model's inputs.** 128 s a case at 144 inputs.
+- **Determinism is required.** The driver must reset to a fresh initial state and seed its
+  own randomness from the case. A flaky implementation shrinks to noise.
+
+## Rationale and alternatives
+
+- **Shrink the inputs, not the seed.** Hypothesis shrinks the choice sequence and re-runs
+  the generator, so every candidate is one the generator could make [HYP]. Here that would
+  need a stable order of enabled actions across edits, which the seed contract refuses, and
+  deleting an early choice changes what later choices mean. Concrete `{action, args}`
+  lists keep an action's identity across deletions, are already what pins hold, and the
+  model check is exact.
+- **Repair rather than reject** (Q2). Rejecting a candidate whose deletion disables a later
+  input is PropEr's way [PRS]. Repairing finds two-at-once deletions in one replay:
+  repair alone reaches the shortest on 41 of 71 against deletion's 28.
+- **ddmin as a variant, not the default.** On these inputs (under 60 steps) ddmin reaches
+  `delete`'s lengths with up to 3 times the candidates on Paxos. It wins on the inbox,
+  where two deletions at once are needed; `best` covers that case.
+- **A coarse signature.** A signature with values would block most shrinks; Zeller and
+  Hildebrandt's strict matching grew one minimized input from 2 to 60 characters [DD]. A
+  signature without fields would let a shrink slip to another bug; on AVL mutant pairs TSTL
+  measured about 30% slippage for plain reduction and 19% after normalizing [NORM]. Kind, action, miss kinds and fields is DEMi's
+  "specific enough to separate distinct bugs, but general enough" [DEMI] in Spock's terms.
+- **Shrink in the model only.** `spock check` already gives the shortest witness to any
+  state predicate. But a walk finds bugs through implementation history the model doesn't
+  hold, and the shortest model path can drop it. The jump is a candidate, not the answer.
+
+## Prior art
+
+- **Stateful property-based testing.** PropEr [PRS], quickcheck-state-machine [QSM],
+  Hedgehog and proptest-state-machine [PSM] generate commands against a model and shrink
+  by deleting commands, re-running the model from the start over each candidate and
+  dropping any whose precondition fails. Spock's guards are those preconditions.
+- **Delta debugging** [DD]: ddmin, 1-minimality, and the isolation of a failing input from
+  a passing one by a minimal difference, which is the passing pin.
+- **TSTL normalization** [NORM]: rewriting a failing test toward a canonical form, which
+  applies even to 1-minimal tests.
+- **Distributed systems.** STS and DEMi run ddmin over external events, keeping candidates
+  valid with hand-written rules [DEMI]; DEMi lands at a median 1.6 times the hand-found
+  optimum. SandTable and Mocket keep tests short by searching the spec breadth-first, and
+  do not shrink [ST] [MO]. Groce's closest successful execution explains a counterexample
+  by the nearest run that passes [GRO], which is the passing pin.
+
+## Unresolved questions
+
+### Before acceptance (for Leo)
+
+1. **Where shrinking lives.**
+   - (a) beside the driver, as spock-pin lives beside `spock check`: a harness calls
+     `spock walk` and `spock trace`;
+   - (b) a `spock shrink` command, with the driver as a subprocess.
+
+   Recommendation (a). The driver is the user's code either way, both oracles exist, and
+   the testbed built it with no engine change but `walk`. (b) needs a driver protocol
+   (inputs in, observations out) that RFD0013 doesn't have yet.
+2. **A deletion that disables a later input.**
+   - (a) reject the candidate;
+   - (b) drop each input the model no longer takes, then check again.
+
+   Recommendation (b), measured above: 41 of 71 against 28 of 71 at the shortest.
+3. **What "the same bug" is.**
+   - (a) kind, the trigger's action, the kinds of misses, and the top-level fields that
+     differ; a probe and a step are one bug;
+   - (b) (a) with the `seen` and `spec` values.
+
+   Recommendation (a), with the values recorded in the read, and a shorter input showing
+   another signature reported as its own case. Is the top-level field the right grain for
+   "the read", or should the signature keep full `differences[].path`s?
+4. **Which variant by default.**
+   - (a) `delete` in the test loop, and `best` once per bug, when writing a pin;
+   - (b) `best` always.
+
+   Recommendation (a). `best` is shortest on 66 of 71 but 64 times slower on Multi-Paxos.
+5. **The model-guided jump.**
+   - (a) an optional candidate generator over the passes, accepted only on the same
+     signature, off by default;
+   - (b) out of scope: shrink by deletion and normalization only.
+
+   Recommendation (a), and only if it shortens cases on the five benchmarks without
+   slipping. It is the one piece with no published precedent. Should it be a
+   `spock check` flag (a state to reach, given as a trace line), or a generated seek model?
+6. **Naming shrunk pins.**
+   - (a) content-addressed under a signature directory, created new, identical skipped;
+   - (b) named by seed or goal, and replaced by a shorter shrink.
+
+   Recommendation (a). It is the only form that keeps RFD0016's never-overwrite rule with
+   many walks per bug.
+7. **Inputs that leave the model in several states.** The model check needs each input to
+   pin one state.
+   - (a) refuse to shrink such a model, naming the input;
+   - (b) shrink anyway, accepting a candidate if any matched behavior shows the signature.
+
+   Recommendation (a) until a model needs it. None of the seven testbed models does.
+8. **Cases that need hidden steps.**
+   - (a) accept them, with the read saying the witness is a possible behavior, as RFD0015
+     says;
+   - (b) refuse them, as RFD0016 Q3 reports such goals as unreachable by a test.
+
+   Recommendation (a). The implementation did fail; only the witness is one of several.
+9. **The seed contract.**
+   - (a) a walk is stable for a binary, spec, model, seed and step count only, and tests
+     keep inputs;
+   - (b) a walk is stable across releases for an unchanged spec.
+
+   Recommendation (a). (b) would freeze `next`'s successor order and the generator.
+
+### During implementation
+
+- **Reliability.** Replay the final pair K times; every replay must show the signature and
+  the passing case must always pass. Proposed: K = 3 for in-process drivers, none needed
+  yet.
+- **Walk length.** Default `--steps 50`; every model tried stops on its own before that.
+- **Caching.** Every candidate is cached by its inputs for the length of one shrink.
+
+### Out of scope
+
+- Shrinking RFD0008 logs and RFD0015 monitor traces.
+- Concurrent drivers.
+
+## Rollout
+
+| Slice | What | Where | Status |
+|---|---|---|---|
+| 1 | `spock walk` | fork branch `shrink` | built (aec3ef7, merged with `test-generation` at e5fe759) |
+| 2 | Failure signature, replay of a case | testbed `harness` | built (testbed PR 2) |
+| 3 | `truncate`, `delete`, `ddmin`, `repair`; `cargo xtask shrink` | testbed `harness::shrink` | built (testbed PR 2) |
+| 4 | Pins: failing, passing, read; golden pin per seeded bug | testbed | in progress |
+| 5 | `best`: normalization; benchmarks with known shortest inputs | testbed | built (testbed PRs 2 and 4) |
+| 6 | Model-guided jump | fork and testbed | in progress |
+| 7 | This RFD | fork branch `rfd-shrinking` | draft |
+
+`walk` merges into `test-generation` with this RFD. The shrinker stays in the testbed until a
+second driver (a non-Rust one, or a process) needs it; then it moves to a crate beside
+RFD0016's driver code.
+
+Deferred: a `spock trace` batch or session mode for the model check (only if its 80 ms a
+call dominates); dropping disabled inputs inside `trace` (only if repair's extra calls
+dominate); a driver-process protocol for a `spock shrink` command; the full 12-bug
+Multi-Paxos table; and K-of-K reliability, which no benchmark has needed yet.
+
+## Future possibilities
+
+- **Walks that seek coverage.** Pick a walk's next step to reach model states or guards no
+  earlier walk reached, as ModelFuzz keeps schedules that reach new model states [MF].
+  RFD0016's `--cover` results are the goals.
+- **A prefix then a shortest suffix.** RFD0016's future strategy: walk, then ask for the
+  shortest path from the walk's last state to a guard's goal. The two Multi-Paxos bugs no
+  walk catches are where to try it.
+- **In process.** A `trace::Session` that checks a candidate without compiling the spec
+  again, through RFD0016's `spock_drive` crate.
+- **Explaining the read.** Elle reports the minimal transactions that witness an anomaly
+  and explains each edge in prose; a read could say which guard or update the field's
+  value comes from.
+
+## References
+
+- [DD] A. Zeller, R. Hildebrandt. Simplifying and Isolating Failure-Inducing Input. IEEE
+  TSE 28(2), 2002.
+- [NORM] A. Groce, J. Holmes, K. Kellar. One Test to Rule Them All. ISSTA 2017.
+- [HYP] D. R. MacIver, A. F. Donaldson. Test-Case Reduction via Test-Case Generation:
+  Insights from the Hypothesis Reducer. ECOOP 2020.
+- [HM] D. R. MacIver. When multiple bugs attack. hypothesis.works, 2018.
+- [PRS] PropEr, `proper_statem`. https://proper-testing.github.io/apidocs/proper_statem.html
+- [PRT] PropEr tutorial: PropEr testing of generic servers.
+- [QSM] quickcheck-state-machine, `test/CircularBuffer.hs` and `test/MemoryReference.hs`;
+  after J. Hughes, Testing the Hard Stuff and Staying Sane, 2014.
+- [PSM] proptest-state-machine. The proptest book, "State machine testing".
+- [DEMI] C. Scott et al. Minimizing Faulty Executions of Distributed Systems. NSDI 2016.
+- [TOB] Trail of Bits. Test-case reduction. 2019.
+- [GRO] A. Groce et al. Error Explanation with Distance Metrics. STTT 8(3), 2006.
+- [HGW] M. Heimdahl, D. George, R. Weber. Specification Test Coverage Adequacy Criteria =
+  Specification Test Generation Inadequacy Criteria? HASE 2004.
+- [ST] SandTable: Scalable Distributed System Model Checking with Specification-Level State
+  Exploration. EuroSys 2024.
+- [MO] D. Wang et al. Model Checking Guided Testing for Distributed Systems (Mocket).
+  EuroSys 2023.
+- [MF] E. B. Gulcan, B. K. Ozkan, R. Majumdar, S. Nagendra. Model-guided Fuzzing of
+  Distributed Systems. arXiv:2410.02307.
+- [#46] leostera/spock#46: per-line field gate.
