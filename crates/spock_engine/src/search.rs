@@ -1333,9 +1333,11 @@ impl Search<'_, '_> {
     fn cover(&mut self) -> Result<Coverage, String> {
         let shared = self.shared;
         let (program, compiled) = (shared.program, shared.compiled);
-        if compiled.symmetry.is_some() {
-            return Err("--cover actions doesn't support a model with a symmetry yet".into());
-        }
+        // Under a symmetry each level holds one state of each key: the state found at its least
+        // position, a real successor of its parent (`keep`), so every witness here is a real
+        // behavior, with the atoms its states had. A goal holds of a state iff it holds of each
+        // renaming of it, since the spec can't name an atom of a symmetric type, so a goal no
+        // kept state reaches is reached by no state.
         if !compiled.constraints.is_empty() || !compiled.step_constraints.is_empty() {
             return Err("--cover actions doesn't support state or step constraints yet".into());
         }

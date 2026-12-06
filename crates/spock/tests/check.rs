@@ -662,3 +662,60 @@ fn cover_requires_falls_back_to_short_circuit_goals_when_a_negated_require_is_un
         assert!(r["probe"].is_object(), "{r}");
     }
 }
+
+#[test]
+fn cover_guards_under_a_symmetry_reaches_what_the_plain_model_does_with_real_witnesses() {
+    // simplified_paxos's four_replicas has `symmetry = [Replica, Value]`; `plain` is the same
+    // model without it. Each goal has the same status in both, and each witness found under the
+    // symmetry is a behavior of the plain model, atoms and all.
+    let dir = tempfile::tempdir().expect("a temporary directory").keep();
+    let spec = dir.join("simplified_paxos.spock");
+    let source = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/simplified_paxos.spock"),
+    )
+    .expect("the spec");
+    std::fs::write(
+        &spec,
+        source + "\nmodel plain {\n    ..four_replicas;\n    symmetry = [];\n}\n",
+    )
+    .expect("write the spec");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    let goals = |model: &str| {
+        let (code, report) = json(&["check", spec, "--model", model, "--cover", "guards"]);
+        assert_eq!(code, 0, "{report}");
+        report["coverage"]["guards"].as_array().expect("guards").clone()
+    };
+    let (symmetric, plain) = (goals("four_replicas"), goals("plain"));
+    let key =
+        |g: &Value| (g["action"].to_string(), g["require"].to_string(), g["status"].to_string());
+    let mut a: Vec<_> = symmetric.iter().map(key).collect();
+    let mut b: Vec<_> = plain.iter().map(key).collect();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    assert!(a.iter().any(|(.., s)| s == "\"reached\""), "{a:?}");
+    for goal in symmetric.iter().filter(|g| g["status"] == "reached") {
+        let lines: String = goal["trace"]
+            .as_array()
+            .expect("a witness")
+            .iter()
+            .map(|s| {
+                json!({"action": s["action"], "args": s["args"], "state": s["state"]}).to_string()
+                    + "\n"
+            })
+            .collect();
+        let trace = dir.join("witness.jsonl");
+        std::fs::write(&trace, lines).expect("write the witness");
+        let run = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .args(["trace", "--require-all-fields", "--model", "plain", spec])
+            .arg(&trace)
+            .output()
+            .expect("spock trace runs");
+        let run = Run {
+            code: run.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+        };
+        assert_eq!(run.code, 0, "{goal}\n{}{}", run.stdout, run.stderr);
+    }
+}
