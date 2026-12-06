@@ -4,9 +4,9 @@ The acceptance test of RFD0008 Slice 2: the Java implementation's log from tlapl
 (`specifications/ewd998/EWD998ChanTrace.ndjson`, MIT), checked against EWD998Chan through the
 model's `log` action, as TLC checks it through `EWD998ChanTrace.tla`.
 
-- `ewd998_chan_trace.spock`: `specs/ewd998_chan.spock`'s spec (without its refinement of
-  EWD998), then a port of `EWD998ChanTrace.tla`: `trace_init` is TraceInit, `from_log` is
-  TraceNextConstraint's disjunction, a `match` arm per `IsX`.
+- The spec is `specs/ewd998_chan.spock`: its `trace` model, `Line` and `from_log` port
+  `EWD998ChanTrace.tla` (`trace_init` is TraceInit, `from_log` is TraceNextConstraint's
+  disjunction, a `match` arm per `IsX`), next to the spec they check, as `hidden` is.
 - `ewd998_chan_trace.jsonl`: the log in the order TLC checks it (CausalOrder over the vector
   clocks, dumped by `tlc/OrderDump.tla`), decoded by `decode.py` into spock's encoding of
   `Line`. Decoding is the host's (RFD0014): it renames and drops the clocks, nothing else.

@@ -381,6 +381,69 @@ pub fn requires_report(
     to_string(&json)
 }
 
+/// A mutant of what an action writes, with its source text and place, for a report.
+pub struct WriteEntry<'a> {
+    pub goal: &'a spock_engine::writes::WriteGoal,
+    /// The expression the mutant replaces, as written.
+    pub text: Option<String>,
+    pub location: Option<Location>,
+}
+
+/// [`coverage_report`], with each mutant of what an action writes: the behavior to a state
+/// where the action takes `input` and the mutant would write something else (RFD0016).
+pub fn writes_report(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    coverage: Option<&spock_engine::Coverage>,
+    writes: &[WriteEntry<'_>],
+    location: Option<Location>,
+) -> String {
+    let base = coverage_report(spec, program, report, coverage, location);
+    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
+    if let (Some(_), Some(cov)) =
+        (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut()))
+    {
+        let entries: Vec<serde_json::Value> = writes
+            .iter()
+            .map(|entry| {
+                let goal = entry.goal;
+                let name = &program.actions[goal.action.index()].name;
+                let mut value = serde_json::json!({
+                    "action": name,
+                    "mutant": goal.index,
+                    "op": goal.op.name(),
+                    "expression": entry.text,
+                    "with": goal.with,
+                    "at": entry.location,
+                });
+                if let Some((trace, input)) = &goal.witness {
+                    let steps: Vec<Step<'_>> =
+                        trace.iter().map(|state| Step { program, state }).collect();
+                    let args: Vec<JsonValue> = each(program, &input.args).collect();
+                    value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
+                    value["status"] = "reached".into();
+                    value["input"] = serde_json::json!({
+                        "action": name,
+                        "args": serde_json::to_value(&args).expect("arguments are JSON"),
+                    });
+                } else if goal.undefined {
+                    value["status"] = "undefined".into();
+                } else if goal.complete {
+                    value["status"] = "unreachable".into();
+                    value["unreachable"] = serde_json::Value::Bool(true);
+                } else {
+                    value["status"] = "budget_exhausted".into();
+                    value["searched_depth"] = goal.depth.into();
+                }
+                value
+            })
+            .collect();
+        cov.insert("writes".into(), serde_json::Value::Array(entries));
+    }
+    to_string(&json)
+}
+
 /// [`coverage_report`], with each require with `||`: its conditions, its rows of condition
 /// values with a behavior to each and the input then taken or refused, and each condition's
 /// pair of rows (RFD0016).
@@ -896,6 +959,10 @@ struct TraceJson<'a> {
     spec: &'a str,
     model: Option<&'a str>,
     trace: &'a str,
+    /// The log action the trace's lines go through, when they are written in the system's
+    /// own terms: the match is of what it makes of them (RFD0008 slice 2, #53).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log: Option<&'a str>,
     outcome: TraceKind<'a>,
     /// The trace's states.
     states: usize,
@@ -939,13 +1006,15 @@ enum TraceKind<'a> {
     },
 }
 
-/// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's states.
+/// What `spock trace` reports of a check that ran. `lines` are the lines of the trace's states,
+/// and `log` the log action they go through, if any (`spock_report::mapped_by`).
 #[allow(clippy::too_many_arguments)]
 pub fn trace_report(
     spec: &str,
     path: &str,
     program: &Program,
     lines: &[u32],
+    log: Option<spock_ir::ActionId>,
     report: &trace::Report,
     location: Option<Location>,
     coverage: Option<&TraceCoverage>,
@@ -976,6 +1045,7 @@ pub fn trace_report(
         spec,
         model: Some(&program.model.name),
         trace: path,
+        log: log.map(|id| program.actions[id.index()].name.as_str()),
         outcome,
         states: lines.len(),
         matched: report.matched,
@@ -984,7 +1054,10 @@ pub fn trace_report(
         seconds: report.elapsed.as_secs_f64(),
         behavior: behavior
             .iter()
-            .map(|matched| MatchedStep { program, line: matched.event.map(line), matched })
+            .map(|matched| {
+                let event = matched.event.or(matched.part.map(|part| part.event));
+                MatchedStep { program, line: event.map(line), matched }
+            })
             .collect(),
         coverage,
     };
@@ -1004,6 +1077,7 @@ pub fn trace_error(
         spec,
         model,
         trace: path,
+        log: None,
         outcome: TraceKind::Error { message, location, line: None },
         states: 0,
         matched: 0,
@@ -1026,8 +1100,12 @@ struct MatchedStep<'a> {
 
 impl Serialize for MatchedStep<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut map = s.serialize_map(Some(4))?;
+        let mut map = s.serialize_map(None)?;
         map.serialize_entry("line", &self.line)?;
+        // A step of a line mapped to several (RFD0008 slice 2, phase B): which, `k` of `of`.
+        if let Some(part) = self.matched.part {
+            map.serialize_entry("part", &serde_json::json!({ "k": part.k, "of": part.of }))?;
+        }
         step_entries::<S>(&mut map, self.program, &self.matched.state)?;
         map.end()
     }
@@ -1072,6 +1150,12 @@ impl Serialize for WhyJson<'_> {
             }
             Why::NotNext { step } => {
                 map.serialize_entry("kind", "not_next")?;
+                map.serialize_entry("step", &Step { program, state: step })?;
+            }
+            Why::StepNotNext { k, of, step } => {
+                map.serialize_entry("kind", "step_not_next")?;
+                map.serialize_entry("k", k)?;
+                map.serialize_entry("of", of)?;
                 map.serialize_entry("step", &Step { program, state: step })?;
             }
             Why::Differs { step, differences } => {

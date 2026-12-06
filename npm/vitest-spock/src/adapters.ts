@@ -5,7 +5,19 @@ import type { Trace, TraceArgs, TraceLine, TraceState } from "./types.js";
 export type LogRecord = Readonly<Record<string, unknown>>;
 
 /** Maps an arbitrary structured log/span record into a `TraceLine`, or `null`/`undefined` to skip. */
-export type RecordMapper<T = LogRecord> = (record: T) => TraceLine | null | undefined;
+/**
+ * Maps one log record to a `TraceLine`, to several (a record that stands for a batch: one line
+ * per item, each checked as its own step, RFD0008 slice 2), or to `null` for an unrelated one.
+ */
+export type RecordMapper<T = LogRecord> = (
+  record: T,
+) => TraceLine | readonly TraceLine[] | null | undefined;
+
+/** The lines a mapper gave: none, one, or a batch's. */
+function linesOf(mapped: TraceLine | readonly TraceLine[] | null | undefined): readonly TraceLine[] {
+  if (mapped === null || mapped === undefined) return [];
+  return Array.isArray(mapped) ? (mapped as readonly TraceLine[]) : [mapped as TraceLine];
+}
 
 /** Destination accepting mapped `TraceLine`s (either a `Trace` builder or a callback/sink). */
 export type TraceTarget =
@@ -200,16 +212,16 @@ export function captureConsole(options?: ConsoleCaptureOptions | undefined): Con
     c[method] = (...args: unknown[]): void => {
       const record = tryExtractLogObject(args);
       if (record !== null) {
-        let mapped: TraceLine | null | undefined;
+        let mapped: readonly TraceLine[];
         try {
-          mapped = mapper(record);
+          mapped = linesOf(mapper(record));
         } catch (error) {
           unmapped.push({ record, error });
-          mapped = null;
+          mapped = [];
         }
-        if (mapped !== null && mapped !== undefined) {
-          trace.push(mapped);
-          if (target !== undefined) emitToTarget(target, mapped);
+        for (const line of mapped) {
+          trace.push(line);
+          if (target !== undefined) emitToTarget(target, line);
         }
       }
       if (passthrough) {
@@ -329,10 +341,11 @@ export function createOtelSpanProcessor(
   const mapEvent = options?.mapEvent;
   const target = options?.target;
 
-  const record = (line: TraceLine | null | undefined): void => {
-    if (line === null || line === undefined) return;
-    trace.push(line);
-    if (target !== undefined) emitToTarget(target, line);
+  const record = (mapped: TraceLine | readonly TraceLine[] | null | undefined): void => {
+    for (const line of linesOf(mapped)) {
+      trace.push(line);
+      if (target !== undefined) emitToTarget(target, line);
+    }
   };
 
   return {
@@ -384,8 +397,7 @@ export function fromWorkersTail(
       if (entry.message === undefined) continue;
       const record = tryExtractLogObject(entry.message);
       if (record === null) continue;
-      const line = mapper(record);
-      if (line !== null && line !== undefined) {
+      for (const line of linesOf(mapper(record))) {
         trace.push(line);
       }
     }
