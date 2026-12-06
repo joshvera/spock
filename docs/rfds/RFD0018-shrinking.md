@@ -409,9 +409,9 @@ and Paxos `propose-twice` (9 to 5). Walks that pick an action first moved the fi
 seed of two bugs (inbox `ring-wraps-to-one` 11 to 55, Paxos `vote-keeps-old-value` 9 to 36),
 so golden settings name their seeds.
 
-RFD0016's `--pin DIR` is being replaced by `--cases DIR` (case files with an expectation
-per input, and a manifest); shrunk pins will follow that format when it lands, and `reach
---inputs` will accept a case file.
+RFD0016's `--pin DIR` has been replaced by `--cases DIR` (spock PR 35: case files with an
+expectation per input, and a manifest). Shrunk pins are still bare arrays; moving them to
+case files, and letting `reach --inputs` read one, is the next step.
 
 ### Model-guided jump
 
@@ -533,7 +533,7 @@ as each `spock reach` on `small` takes about a second.
    spock reach X.spock --inputs PIN [--model NAME] [--max-distinct N] --json
    ```
 
-   - It reads a pin, a bare `[{action, args}]` array (a case file once `--cases` lands), and
+   - It reads a pin, a bare `[{action, args}]` array (a case file is the next step), and
      prints, for each place in it, a shortest behavior as `spock check --json` writes a
      trace, so a jump's prefix is a pin too.
    - Each place's target is any state the rest of the inputs replays from. The exact state
