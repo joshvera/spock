@@ -58,8 +58,8 @@ env:
   BASELINE_REF: b8f68b359413164983c49b827f05b132a0475509
   # The testbeds' commits, pinned so a testbed push can't change this branch's result.
   # Bump them in the commit that needs a newer testbed.
-  TESTBED_REF: a14b4fa7abdac3e00c6f2aceaacb1b72872d9f25
-  RAFT_TESTBED_REF: 44cd7d2db6c9e213a354b76dbad6c542bddb454d
+  TESTBED_REF: 86ed3dabfc2784dcbe4dde1e7dc1f4a38c5ce5a5
+  RAFT_TESTBED_REF: be36b24750b755144e27232f1877bec817ee9c47
 
 jobs:
   build:
