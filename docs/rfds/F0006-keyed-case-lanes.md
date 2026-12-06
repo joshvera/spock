@@ -1,9 +1,9 @@
 # F0006 - Guard cases in lanes on separate keys (exploration)
 
 - Feature Name: `keyed_case_lanes`
-- Status: **Closed at stage 1** (2026-12-06). F0004's walks and probes, or the stress
-  baseline, caught every class bug in at least 50 of 100 seeds at `k = 4`, in both reruns
-  (Outcome). Nothing is built.
+- Status: **Reopened, under review** (2026-12-06). Stage 1 met its closing rule only
+  through the baseline. F0004 alone missed the bar on two of three bugs, and (b) itself was
+  never run. Stage 1b below is the deciding test.
 - Number: F0006 (fork-only)
 - Author: Josh Vera (drafted with Claude; nothing here is measured beyond what F0004's
   Evidence reports)
@@ -13,25 +13,72 @@
   [F0002](F0002-action-footprints.md) (static footprints), which this exploration does not
   need.
 
-## Outcome
+## Outcome so far
 
-Stage 1 ran as pre-registered in conformance-testbed's `crates/drivers/striped`.
-`PREREG.md` was committed before any class bug existed. Another agent wrote the three class
-bugs from `store.rs` alone, blind to the assertions and the harness. Caught at `k = 4`, out
-of 100 seeds, in two reruns:
+Stage 1 ran in conformance-testbed's `crates/drivers/striped`. Its `PREREG.md` was
+committed before any class bug existed, and another agent wrote the bugs from `store.rs`
+alone. Caught at `k = 4`, out of 100 seeds, in two reruns:
 
-| Bug | Kind | F0004 (walks + probes) | Stress + assertions |
-|---|---|---|---|
-| `stale_row` | shared stripe state | 71, 72 | 98, 99 |
-| `total_guard` | guard reading stripe-wide state | 14, 19 | 100, 100 |
-| `held_leak` | guard-only leak | 5, 6 | 90, 89 |
+| Bug | F0004 (walks + probes) | Same walks + internal assertions |
+|---|---|---|
+| `stale_row` (shared stripe state) | 71, 72 | 98, 99 |
+| `total_guard` (guard reading a stripe total) | 14, 19 | 100, 100 |
+| `held_leak` (leaked reservation, same key) | 5, 6 | 90, 89 |
 
-Neither oracle failed a run on the correct store, so both passed the gate. By the stage-1
-rule, F0006 closes. The baseline wins by asserting on state the model doesn't have:
-stripe totals, reservations and the ledger. F0004, which sees only the model's state,
-catches the two guard bugs only when a wrong decision leaves a visible mark. That points
-at F0004's Future possibilities (a rig's own assertions in lane runs), not at grouping
-cases by key.
+The rule's letter was met, but only through the baseline. An adversarial review (Fable,
+2026-12-06) found that stage 1 does not test (b):
+
+- **(b) was never run.** The two arms share one input strategy (walks) and differ only in
+  oracle, so the baseline's win belongs to its assertions, which could run under (b) too.
+- **The concurrent budget was unequal.** The baseline put 64 calls in lanes, against 24 for
+  F0004, whose 41 probes run alone.
+- **`total_guard`'s 100/100 is not a catch of a wrong decision.** The check sees a stripe
+  total that lags its balances mid-operation.
+- **`held_leak` is a same-key bug, which (b) can't catch by construction.**
+- **The model's guards are shallow.** With `CAP = 4`, every guard boundary is two steps
+  from init, and a 24-input walk reaches most of them. That erases the gap between walks
+  and guard cases that (b) depends on, so the model doesn't meet the "favour this idea"
+  condition.
+- **Deviations from the pre-registration:**
+  - No guard cases were generated, so the per-key case condition wasn't checked.
+  - The baseline gate's clause about controls was dropped.
+  - The `k = 1` cases were omitted.
+
+What stage 1 does show: assertions on implementation state F0004 can't see catch a lot of
+this class. That is an oracle question, on a separate axis from (b); see F0004's Future
+possibilities.
+
+## Stage 1b: the deciding test
+
+This test is built on the striped crate, as Fable proposed. It is pre-registered here
+before it is built.
+
+- **Model.** `CAP = 16`, `n` in 1..=2, eight accounts over two or four stripes.
+  - First, on the correct store, measure how often 24-input walks reach each guard
+    boundary.
+  - At least two guards must be reached in under 5% of runs; otherwise deepen the model
+    until they are.
+- **Bugs.** Three, written blind. Each must couple keys the model calls independent, and
+  at least two must do harm only at a guard boundary (a fast path, quota, pool or threshold
+  consulted near a limit). `stale_row`, `lost_update` and `held_leak` stay as controls.
+- **Arms.** Each arm runs twice: with the model oracle alone, and with `check.rs`'s
+  assertions added.
+  - **A:** walks plus probes.
+  - **B:** keyed guard cases with per-key copies, last inputs after the barrier, then probes.
+  - **C:** one guard case, with walks on other keys.
+- **Budget.** The same total driver calls per seed and the same number of concurrent calls.
+  B and C fill their budget with further runs on fresh stores.
+- **Gates.**
+  - Zero failures on the correct store.
+  - For B and C, zero misses on the correct store. B's aim rate is reported; about 100% is
+    expected.
+- **Rule.**
+  - (b) earns a feature RFD if B or C beats A, in the same oracle column, by at least 10 of
+    100 seeds at `k = 4`, in both reruns, on at least one class bug.
+  - If A with assertions catches every class bug in at least 90 of 100 seeds, and B adds
+    nothing in the model-only column, F0006 closes, recording that the oracle matters and
+    the input strategy doesn't.
+  - Otherwise, the result is reported as inconclusive and F0006 stays open.
 
 ## Summary
 
@@ -197,7 +244,5 @@ the feature RFD names that limit. A negative one closes the question for the cla
 
 ## Open questions
 
-1. Who writes the striped four-account store, the class bugs (blind to the arms) and the
-   baseline harness. Until someone does, this document waits; if no one is assigned by the
-   time F0004's raft-rs run (its Rollout 5) is done, it closes as not pursued and keeps one
-   paragraph in F0004's Future possibilities.
+1. Stage 1b needs `--cover guards` cases for the deeper model, and a check that its
+   guards are symmetric in the key type before cases are copied per key.

@@ -1,8 +1,8 @@
 # F0004 - Driving concurrent systems with random walks in lanes
 
 - Feature Name: `concurrent_drivers`
-- Status: Draft (direction decided 2026-12-06: walks in lanes plus barrier probes, guard cases
-  at `k = 1`)
+- Status: Accepted (Josh, 2026-12-06): walks in lanes plus barrier probes, guard cases
+  at `k = 1`
 - Number: F0004 (fork-only; drafted as RFD0019)
 - Author: Josh Vera (drafted with Claude; the soundness arguments below are reasoning, not
   published results, except where cited; the experiment in Evidence was built and run by
@@ -11,7 +11,7 @@
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`--strict`, several logs),
   [F0001](F0001-fork-extensions.md) (case files, probes, driver contract v2)
 - Followed by: [F0006](F0006-keyed-case-lanes.md), guard cases in lanes on separate keys
-  (explored, closed at stage 1)
+  (an exploration, under review)
 
 ## Summary
 
@@ -528,7 +528,7 @@ A run has no id beyond its record's path.
   the state its prefix built. It removes exactly the conflicts the seeded bugs need, so it
   can catch only bugs where operations the model calls independent interfere in the
   implementation (a shared lock, a global counter). Whether that class is worth the
-  machinery, or walks already catch it, was F0006's staged question; it closed at stage 1.
+  machinery, or walks already catch it, is F0006's staged question.
 - **Walks without probes.** Cheaper, and they caught every state bug as well (Evidence). But
   no refusal is ever judged in a lane run, and the guard-only bug was caught in 1 of 122
   runs where it showed, against 14 of 123 with probes.
@@ -572,7 +572,7 @@ A run has no id beyond its record's path.
 
 1. **What lanes give, and where guard cases run** (was open questions 1 and 2; Josh,
    2026-12-06): random walks in lanes, probes of every input after one barrier, guard cases
-   at `k = 1` only. Cases in lanes on separate keys went to F0006, closed at stage 1.
+   at `k = 1` only. Cases in lanes on separate keys went to F0006, an exploration.
 2. **Acknowledgements:** no per-action declaration; `Took` means applied (driver contract
    v2), and a system that can't show its effect isn't driven concurrently.
 3. **Case files:** unchanged. Run records hold walks, seeds and probe verdicts.
@@ -711,14 +711,14 @@ the next target for those.
 ## Rollout
 
 Prototyped on spock branch `claude/rfd0019-prototype`: the stutter-only line (a `stutter`
-flag on `Event` with the parse-time checks; the `Step | Any | Stutter` enum is for the
-merge), `--strict` under `--log` after every other log, and `spock types --lanes`. The
+flag on `Event` with the parse-time checks, merged as the flag; turning `Event`'s action
+into a `Step | Any | Stutter` enum is a follow-up), `--strict` under `--log` after every other log, and `spock types --lanes`. The
 worked example (`f0004-example/`) runs on today's `spock trace --log`, and the prototype's
 tests (`crates/spock/tests/rfd0019.rs`) turn its `absorb` run into one that must fail. The
 order:
 
 1. **The bank-store experiment** (done, Evidence).
-2. **The two `spock trace` changes:** the stutter-only line with the `Event` enum, and
+2. **The two `spock trace` changes:** the stutter-only line (a flag now, the `Event` enum as a follow-up), and
    `--strict` after the barrier with the RFD0008 and `docs/exit-codes.md` text; the
    example's `absorb` run a test that must fail, and the `probe` run's two verdicts the same
    under `--log` as in one trace. Both merge with this RFD: the barrier needs the first, the
@@ -736,11 +736,15 @@ order:
 
 ## Future possibilities
 
-- **A rig's own assertions in lane runs.** F0006's stage 1 (closed) found that a stress
-  test checking implementation state the model lacks (stripe totals, reservations) caught
-  guard bugs F0004 caught in 5-19% of runs. A rig could run its own assertions on a
-  consistent snapshot after each lane step and at the barrier, reported beside the trace
-  verdict. Such a failure is the rig's claim, not a model verdict.
+- **A rig's own assertions in lane runs.** In F0006's stage 1, the same walks with
+  assertions on implementation state the model lacks caught three bugs F0004 caught in
+  5-72% of runs. Two caveats: those walks also had 64 calls in lanes against F0004's 24, and
+  two of the catches were inconsistent bookkeeping, not a wrong guard decision seen. A rig
+  could run its own assertions on a consistent snapshot after each lane step and at the
+  barrier, and report them beside the trace verdict. Such a failure is the rig's claim, not
+  a model verdict. This is a different question from which inputs to give, which is F0006's.
+- **Guard cases in lanes on separate keys** (F0006, reopened): whether a different input
+  strategy reaches deep guard boundaries under concurrency that walks rarely reach.
 - **Probing from the barrier's state.** A rig that can snapshot and restore its system
   could probe every input from the barrier's own state, as F0001 does per state, instead of
   in sequence.
