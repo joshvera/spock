@@ -215,7 +215,60 @@ failing-or-refused probe and a passing one that differ in one require. Like spoc
 never replaces an existing case: cases are regression tests to review and commit, and a
 changed spec shows up as new files, not rewritten ones. As spock-pin's documentation says,
 pinning inputs doesn't guarantee the implementation reaches the goal; `spock trace` on the
-observations is what judges it.
+observations is what judges it, with `--goal` (below).
+
+### Goal check on replay
+
+Replaying a pin against the checked model and reading the seek model's exit 12 as "goal
+reached" is a false pass. RFD0008 checks invariants on every state *some* matching
+behavior can reach, so under `hidden` steps or a partial observation exit 12 says only
+that the run *could* be at the goal. `spock trace` evaluates the goal itself:
+
+```
+spock trace spec.spock run.trace --model checked --goal seek_capture_first
+```
+
+`--goal NAME` names a `seek_*` model of the spec, whose goal is a violation of the
+invariant its `expect = invariant(..)` names (or its one invariant), or that search
+invariant itself, `State::no_capture_first` or `no_capture_first`. Either way the goal
+is the search invariant's *negation*, so the name a pin's seek model already has is
+passed as is, and the check runs against the model without the search invariant, as
+spock-pin replays. After the trace matches, the engine evaluates the goal on the
+candidate states, those the run could be in at the **last** line (not at earlier
+lines, whose candidates include states with no continuation, and not after hidden steps
+past the last line), and reports one fact:
+
+- **all**: the goal holds in every candidate state. Exit 0, as before.
+- **some**: it holds in some. The observations are too weak to tell; retrying can't
+  help. Observe more fields, or stop hiding the action that makes the states differ.
+- **none**: the run took a legal branch away from the goal, as a concurrent driver's run
+  can. Retry with another seed, or have the driver enforce more order.
+
+`some` and `none` fail a gate: exit 16, which already means "the trace matches but
+misses a gate the caller asked for" (RFD0008's coverage gates, RFD0013's `16/coverage`).
+There is no new exit code or outcome kind. A mismatch (12, 13, 14) or an error (150)
+comes first, and then there is no goal fact. The text adds one line:
+
+```
+goal seek_capture_first: holds in 1 of 2 candidate states (inconclusive: observe more fields or stop hiding actions)
+```
+
+The JSON stays `version: 1`, since RFD0013's decoder leaves additive fields
+forward-compatible and keeps the `16/coverage` pair: `outcome.kind` is `coverage`, the
+goal's line is the last of `outcome.errors`, and two fields are added, `goal`, on any
+match with `--goal`, and `gates`, the failed gates, structured, absent when none failed:
+
+```json
+"goal":  {"name": "State::no_capture_first", "holds": "some", "holding": 1, "candidates": 2},
+"gates": [{"kind": "goal", "name": "State::no_capture_first", "holds": "some", "holding": 1, "candidates": 2}]
+```
+
+A harness reads `gates`, not the English in `errors`. It must never report a missed goal
+as green: exit 16 with a goal gate is **inconclusive**, a test that didn't test what its
+pin aimed at, not a pass and not a runner skip. A `some` is never retried; a `none` may
+be, under a fresh recorded seed. The library has the same fact for drivers that check as
+they go: `Options::goal`, `Report::goal`, and the read-only `Session::goal()`, which
+answers after any event without changing the session.
 
 ### Probes
 
@@ -399,7 +452,9 @@ seeded faults (Rollout).
    generated TypeScript driver and `vitest-spock`, scores the same: one of nine mutants with
    action witnesses, eight with guard witnesses in strict mode, nine with every input of
    `Action.all()` probed. Left: deleting the hand-written searches.
-3. **Slice 3:** a second and third protocol (Multi-Paxos, QuePaxa) in the testbed, and
+3. **Goal check, built on 2026-12-06 on the fork's branch `goal-check`:** `spock trace
+   --goal` and `Session::goal()` (Goal check on replay).
+4. **Slice 3:** a second and third protocol (Multi-Paxos, QuePaxa) in the testbed, and
    conditions inside a guard (`a || b`) on the fork's `cover-conditions`: on
    joshvera/raft-vote-testbed (etcd-raft's vote rules) its rows with MUMCUT's points and
    unfolded quantifiers catch 9 of 9 seeded bugs, against 2 of 9 for `--cover requires`.
