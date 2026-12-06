@@ -57,52 +57,96 @@ pub(crate) struct Graph {
     succ: Vec<u32>,
 }
 
+/// Builds a [`Graph`] a run of states at a time, as the search finishes each level, so the
+/// steps it finds needn't all be kept until the end: only each state's successors, sorted and
+/// without repeats or stutters.
+pub(crate) struct GraphBuilder {
+    start: Vec<u32>,
+    succ: Vec<u32>,
+    /// Whether the steps outgrew `u32` indices.
+    full: bool,
+}
+
+impl Default for GraphBuilder {
+    fn default() -> GraphBuilder {
+        GraphBuilder::new()
+    }
+}
+
+impl GraphBuilder {
+    pub fn new() -> GraphBuilder {
+        GraphBuilder { start: vec![0], succ: Vec::new(), full: false }
+    }
+
+    /// States added so far.
+    pub fn states(&self) -> usize {
+        self.start.len() - 1
+    }
+
+    /// Adds the next `n` states, numbered from [`GraphBuilder::states`] on, and `steps`, all
+    /// from those states, given as pairs in any order, with repeats and stutters.
+    ///
+    /// The steps are bucketed by their source, a counting sort, and then each state's few
+    /// successors are sorted, so it takes time linear in the steps rather than a sort of
+    /// them all.
+    pub fn add(&mut self, n: usize, steps: &[(u32, u32)]) {
+        let base = self.states();
+        let mut count = vec![0u32; n + 1];
+        for &(s, t) in steps {
+            if s != t {
+                count[s as usize - base + 1] += 1;
+            }
+        }
+        for s in 0..n {
+            count[s + 1] += count[s];
+        }
+        let mut fill = count.clone();
+        let mut succ = vec![0u32; count[n] as usize];
+        for &(s, t) in steps {
+            if s != t {
+                let at = &mut fill[s as usize - base];
+                succ[*at as usize] = t;
+                *at += 1;
+            }
+        }
+        for s in 0..n {
+            let next = &mut succ[count[s] as usize..count[s + 1] as usize];
+            next.sort_unstable();
+            let first = self.succ.len();
+            for &t in next.iter() {
+                if self.succ.len() == first || self.succ[self.succ.len() - 1] != t {
+                    self.succ.push(t);
+                }
+            }
+            if self.succ.len() >= u32::MAX as usize {
+                self.full = true;
+            }
+            self.start.push(self.succ.len() as u32);
+        }
+    }
+
+    /// The graph, or none if its steps outgrew `u32` indices.
+    pub fn finish(mut self) -> Option<Graph> {
+        if self.full {
+            return None;
+        }
+        self.succ.shrink_to_fit();
+        self.start.shrink_to_fit();
+        Some(Graph { start: self.start, succ: self.succ })
+    }
+}
+
 /// A step of the graph: the index of a step in [`Graph::succ`], or a stutter.
 const STUTTER: u32 = u32::MAX;
 
 impl Graph {
     /// The graph of `states` states, numbered `0..states`, and `steps` between them, given
     /// as pairs in any order, with repeats and stutters.
-    ///
-    /// The steps are bucketed by their source, a counting sort, and then each state's few
-    /// successors are sorted, so it takes time linear in the steps rather than a sort of
-    /// them all.
+    #[cfg(test)]
     pub fn new(states: usize, steps: &[(u32, u32)]) -> Graph {
-        let mut start = vec![0u32; states + 1];
-        for &(s, t) in steps {
-            if s != t {
-                start[s as usize + 1] += 1;
-            }
-        }
-        for s in 0..states {
-            start[s + 1] += start[s];
-        }
-        let mut fill = start.clone();
-        let mut succ = vec![0u32; start[states] as usize];
-        for &(s, t) in steps {
-            if s != t {
-                succ[fill[s as usize] as usize] = t;
-                fill[s as usize] += 1;
-            }
-        }
-        // Sorts and dedups each state's successors, packing them down: `at` never passes `k`,
-        // and `start[s + 1]` is read before it is rewritten.
-        let mut at = 0;
-        for s in 0..states {
-            let (lo, hi) = (start[s] as usize, start[s + 1] as usize);
-            succ[lo..hi].sort_unstable();
-            let first = at;
-            start[s] = first as u32;
-            for k in lo..hi {
-                if at == first || succ[at - 1] != succ[k] {
-                    succ[at] = succ[k];
-                    at += 1;
-                }
-            }
-        }
-        start[states] = at as u32;
-        succ.truncate(at);
-        Graph { start, succ }
+        let mut graph = GraphBuilder::new();
+        graph.add(states, steps);
+        graph.finish().expect("fewer than 2^32 steps")
     }
 
     pub fn states(&self) -> usize {
