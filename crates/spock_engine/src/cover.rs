@@ -248,10 +248,5 @@ pub fn cover(
 /// The actions a guard, condition or write goal can be about ([`requires::probeable`]). Another
 /// step action of `next` gets action goals only.
 pub fn probed(program: &Program) -> Vec<ActionId> {
-    let mut bound = Vec::new();
-    requires::binds(&program.actions[program.model.next.index()].body, &mut bound);
-    bound.retain(|a| requires::probeable(program, *a, program.actions.len()));
-    bound.sort_by_key(|a| a.index());
-    bound.dedup();
-    bound
+    requires::guarded(program, program.actions.len())
 }

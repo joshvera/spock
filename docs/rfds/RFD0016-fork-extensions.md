@@ -18,7 +18,7 @@ Three pieces, none of which changes what a model means:
 
 1. **Goals from guards and writes.** `spock check --cover actions` gives a shortest behavior
    ending in each action. `--cover guards` adds, for each `require` of an action `next`
-   calls, a reachable state and arguments where that guard alone is false; a `require a &&
+   reaches (directly, or through the actions it tail-calls), a reachable state and arguments where that guard alone is false; a `require a &&
    b` counts as one guard per conjunct. `--cover conditions` gives the conditions of a
    require with `||` pairs of rows that show each decides it alone, and `--cover writes` a
    state where each plausible wrong write would write something else. Every goal has a
@@ -230,8 +230,17 @@ so the model's states don't change.
   values, once with the require true and once false. In `become_leader`'s
   `all s in q { s == i || Granted { from: s, to: i, term: t } in granted }`, that asks for
   a vote from `s` to `i` in another term: a stale vote, which a candidate must not count.
+- an action that `next` reaches only through another's tail call (a PlusCal port's labels,
+  which a `process` action calls) has guards too: a trace names the step by that innermost
+  action, as TLC does. Its goal is met along the path of any action that calls it, with that
+  caller's requires holding, and its probe names it, with the arguments the caller gives it.
 - the domains `next` calls an action on (`any b in self.phase1a { self.phase1b(a, b) }`)
-  are guards too, and get goals as requires do.
+  get no goal of their own: an input outside its domain is one `next` never offers, and the
+  driver decides whether the implementation can be asked it. (Not built; a future family.)
+- with state constraints, goals are looked for only at the states the search expands, the
+  ones the constraints let in. An invariant is also checked at a state the constraints
+  exclude (RFD0001), so a goal met only there is `unreachable_within_constraints`, while an
+  invariant `!goal` fails.
 
 **Undefined values.** Every goal is evaluated inside `Builtin::Defined` (RFD0004's try
 regions): a value a goal can't compute in some state (a missing key, a `choose` with no
