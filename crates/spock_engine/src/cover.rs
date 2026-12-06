@@ -51,9 +51,9 @@ pub struct Covered {
     /// The goals' search's report when it failed though the model's check passed: the
     /// families other than actions then have no goals.
     pub failure: Option<Report>,
-    /// The families asked for that weren't searched, with why: guard, condition and write
-    /// goals are stutters, which no step constraint can judge, so a model with step
-    /// constraints has none of them (until RFD0016's goals honor step constraints).
+    /// The families asked for that weren't searched, with why: under step constraints,
+    /// condition and write goals, whose taken inputs' real steps aren't checked against the
+    /// constraints yet (F0005). Guard goals are searched.
     pub unsupported: Vec<(Family, Unsupported)>,
 }
 
@@ -222,11 +222,22 @@ pub fn cover(
     if goals.is_empty() {
         return (report, Some(covered));
     }
+    // Under step constraints only guard goals are searched (F0005): a guard goal's input is
+    // refused, so it takes no step to constrain, its prefix is a stored path, and its probe's
+    // stutter is exempt as every stutter is. Condition rows and write goals whose input is
+    // taken would need its real step checked against the constraints, which they don't do yet.
+    let mut families = families.to_vec();
     if !program.model.step_constraints.is_empty() {
-        covered.unsupported = goals.iter().map(|f| (*f, Unsupported::StepConstraints)).collect();
-        return (report, Some(covered));
+        let (kept, unsupported): (Vec<Family>, Vec<Family>) =
+            goals.iter().partition(|f| **f == Family::Guards);
+        covered.unsupported =
+            unsupported.iter().map(|f| (*f, Unsupported::StepConstraints)).collect();
+        if kept.is_empty() {
+            return (report, Some(covered));
+        }
+        families.retain(|f| *f == Family::Actions || *f == Family::Guards);
     }
-    let augmented = augment(program, families);
+    let augmented = augment(program, &families);
     // No family has a goal: nothing for a second search to find.
     let found = if augmented.program.actions.len() == augmented.base {
         Coverage { witnesses: Vec::new(), ..covered.actions.clone() }

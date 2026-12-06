@@ -489,8 +489,8 @@ fn check_cover(
             }
             for (f, _) in &c.unsupported {
                 println!(
-                    "coverage: {} unsupported: their goals are stutters, which the model's \
-                     step constraints can't judge",
+                    "coverage: {} unsupported under step constraints: a taken input's step \
+                     isn't checked against them yet (F0005)",
                     family_key(*f)
                 );
             }

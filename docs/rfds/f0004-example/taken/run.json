@@ -1,11 +1,11 @@
 {"version": 1, "spec": "bank.spock", "model": "two_accounts", "k": 2, "seed": 1,
- "lanes": {"a": ["0a1b2c3d4e5f"], "b": ["6f5e4d3c2b1a"]},
  "inputs": [
-   {"case": "0a1b2c3d4e5f", "index": 0, "lane": "a", "returned": "took", "line": 2},
-   {"case": "6f5e4d3c2b1a", "index": 0, "lane": "b", "returned": "took", "line": 2},
-   {"case": "0a1b2c3d4e5f", "index": 1, "lane": "a", "returned": "took", "line": 3}],
- "last": [
-   {"case": "0a1b2c3d4e5f", "expect": "taken", "returned": "took", "line": 3},
-   {"case": "6f5e4d3c2b1a", "expect": "taken", "returned": "took", "line": 4}],
- "outcomes": {"0a1b2c3d4e5f": "as_expected", "6f5e4d3c2b1a": "as_expected"},
+   {"lane": "a", "index": 0, "action": "deposit", "args": ["A", 2], "returned": "took", "line": 2},
+   {"lane": "b", "index": 0, "action": "deposit", "args": ["A", 1], "returned": "took", "line": 2},
+   {"lane": "a", "index": 1, "action": "transfer", "args": ["A", "B", 1], "returned": "took", "line": 3}],
+ "probes": [
+   {"action": "transfer", "args": ["B", "A", 1], "returned": "took", "line": 3},
+   {"action": "deposit", "args": ["B", 1], "returned": "took", "line": 4}],
+ "counts": {"unjudged": 0, "unsupported": 0, "probes": 2, "probe_budget": null,
+            "passed": 0, "inconclusive": 0},
  "trace": {"exit": 0, "report": "trace.json"}}
