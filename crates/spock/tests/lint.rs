@@ -68,7 +68,49 @@ fn the_fixture_shows_the_symmetry_hiding_a_violation() {
 
 #[test]
 fn a_type_a_choose_may_break_isnt_suggested() {
-    let (_, report) =
-        lint(&["crates/spock/tests/fixtures/symmetry_choose.spock", "--model", "plain"]);
+    let (_, report) = lint(&[
+        "crates/spock/tests/fixtures/symmetry_choose.spock",
+        "--model",
+        "plain",
+        "--no-search",
+    ]);
     assert_eq!(report["lints"], serde_json::json!([]), "{report}");
+}
+
+#[test]
+fn a_dead_action_is_found_and_a_domain_guard_isnt_redundant() {
+    let (code, report) = lint(&["crates/spock/tests/fixtures/lint_dead.spock"]);
+    assert_eq!(code, 0, "{report}");
+    let lints = report["lints"].as_array().unwrap();
+    let codes: Vec<&str> = lints.iter().filter_map(|l| l["code"].as_str()).collect();
+    // `never` is never enabled; `m in self.sent` never refuses, since `next` draws `m` from
+    // `sent`, but it is `recv`'s contract for a driver's input, so it isn't reported.
+    assert_eq!(codes, ["dead-action"], "{report}");
+    assert!(lints[0]["message"].as_str().unwrap().starts_with("State::never is never taken"));
+    assert_eq!(lints[0]["location"]["line"], 13);
+}
+
+#[test]
+fn a_guard_another_implies_is_redundant() {
+    let (_, report) = lint(&["specs/token_ring.spock", "--model", "six", "--no-search"]);
+    assert!(
+        report["lints"].as_array().unwrap().iter().all(|l| l["code"] != "redundant-guard"),
+        "--no-search skips the coverage search: {report}"
+    );
+    let (_, report) = lint(&["specs/token_ring.spock", "--model", "six"]);
+    let guard = report["lints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["code"] == "redundant-guard")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert!(guard["message"].as_str().unwrap().starts_with("`i != 0` never alone refuses"));
+}
+
+#[test]
+fn a_search_the_budget_stops_reports_no_dead_action() {
+    let (_, report) = lint(&["crates/spock/tests/fixtures/lint_dead.spock", "--max-distinct", "2"]);
+    let codes: Vec<&str> =
+        report["lints"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+    assert_eq!(codes, ["coverage-incomplete"], "{report}");
 }

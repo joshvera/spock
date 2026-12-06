@@ -11,6 +11,14 @@
 //!   model's symmetry ([`spock_types::symmetry`]).
 //! - `symmetry-undeclared` (note, `exact`): an atom type that a symmetry could permute. With
 //!   `--measure`, the model is checked with and without it, and the answers compared.
+//! - `dead-action` (warning, `spec-bug`): an action of `next` no reachable state takes, from
+//!   `spock check --cover actions`. Its implementation goes untested.
+//! - `redundant-guard` (note, `simplify`): a `require` that never alone refuses its action in
+//!   any reachable state, from `spock check --cover guards`, while the action is taken.
+//!
+//! The last two read the coverage report's goals (the schema of `spock check --cover ..
+//! --json`, with goal ids), from a search stopped at `--max-distinct` states. A search the
+//! budget stopped can't show an action or a guard unreachable, so it gives a note instead.
 
 use std::process::ExitCode;
 
@@ -36,6 +44,12 @@ pub struct LintArgs {
     /// at N distinct states, and compare the states found and the answers.
     #[arg(long, value_name = "N")]
     measure: Option<u64>,
+    /// Stop the coverage search for `dead-action` and `redundant-guard` at N distinct states.
+    #[arg(long, value_name = "N", default_value_t = 1_000_000)]
+    max_distinct: u64,
+    /// Skip the coverage search: report only what reading the spec finds.
+    #[arg(long)]
+    no_search: bool,
     /// Print the lints as JSON.
     #[arg(long)]
     json: bool,
@@ -75,6 +89,9 @@ pub fn run(args: LintArgs) -> ExitCode {
     let mut lints: Vec<Lint> = warnings.iter().map(|w| choose_lint(spec, &source, w)).collect();
     for candidate in spock_types::symmetry::candidates(&program) {
         lints.push(undeclared(&program, &candidate, args.measure));
+    }
+    if !args.no_search {
+        lints.extend(coverage_lints(spec, &program, args.max_distinct));
     }
     let model = program.model.name.clone();
     if args.json {
@@ -153,6 +170,175 @@ fn undeclared(
             "`--cover values` may misreport values of a `let` of this type under a symmetry".into(),
         ],
         measured,
+    }
+}
+
+/// `dead-action` and `redundant-guard` from `spock check --cover actions,guards --json`, run
+/// as its own process so the goals are the ones the coverage report and its cases name.
+fn coverage_lints(spec: &str, program: &Program, budget: u64) -> Vec<Lint> {
+    let model = &program.model.name;
+    let output = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(["check", spec, "--model", model, "--cover", "actions,guards", "--json"])
+            .args(["--no-cache", "--max-distinct", &budget.to_string()])
+            .output()
+    });
+    let report: Option<Value> = output.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok());
+    let Some(coverage) = report.as_ref().and_then(|r| r.get("coverage")) else {
+        return vec![note(
+            "coverage-unavailable",
+            format!(
+                "the coverage search gave no goals, so dead actions and redundant guards \
+                 weren't looked for: {}",
+                report.as_ref().map_or("it didn't run".to_string(), |r| {
+                    let o = &r["outcome"];
+                    match (o["kind"].as_str(), o["name"].as_str(), o["message"].as_str()) {
+                        (_, _, Some(message)) => message.to_string(),
+                        (Some(kind), Some(name), _) => format!("the check found {kind} {name}"),
+                        (Some(kind), None, _) => format!("the check found {kind}"),
+                        _ => "it didn't run".to_string(),
+                    }
+                })
+            ),
+            format!(
+                "run `spock check {spec} --model {model} --cover actions,guards` and fix \
+                     what stops it"
+            ),
+        )];
+    };
+    if coverage["complete"].as_bool() != Some(true) {
+        let distinct = report.as_ref().map_or(Value::Null, |r| r["distinct"].clone());
+        return vec![note(
+            "coverage-incomplete",
+            format!(
+                "the coverage search stopped at {distinct} distinct states, before every \
+                 state was explored, so it can't show an action or a guard unreachable"
+            ),
+            format!("rerun with a larger `--max-distinct`, above {budget}"),
+        )];
+    }
+    let mut lints = Vec::new();
+    let within = coverage["constrained"].as_bool() == Some(true);
+    for (key, constrained) in [("unreachable", false), ("unreachable_within_constraints", true)] {
+        for name in coverage[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            lints.push(dead_action(program, name, constrained || within));
+        }
+    }
+    let taken: Vec<&str> = coverage["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["action"].as_str())
+        .collect();
+    for guard in coverage["guards"].as_array().into_iter().flatten() {
+        let action = guard["action"].as_str().unwrap_or_default();
+        if guard["status"] == "unreachable"
+            && taken.contains(&action)
+            && !is_domain_guard(program, action, &guard["at"])
+        {
+            lints.push(redundant_guard(guard, action));
+        }
+    }
+    lints
+}
+
+/// Whether the guard at `at` is `p in S` for a parameter `p` of `action`: the action's
+/// contract for an input from outside the set, which `next` never offers when it draws `p` from
+/// `S`. A driver can still deliver such an input, so the guard isn't redundant for tests.
+fn is_domain_guard(program: &Program, action: &str, at: &Value) -> bool {
+    let Some(a) = program.actions.iter().find(|a| a.name == action) else { return false };
+    let Some(path) = at["file"].as_str() else { return false };
+    let Some(text) = std::fs::read_to_string(path).ok() else { return false };
+    let (line, column) = (at["line"].as_u64().unwrap_or(0), at["column"].as_u64().unwrap_or(0));
+    let mut found = false;
+    a.body.visit(
+        &mut |e| {
+            if let spock_ir::ExprKind::Binary(spock_ir::BinOp::In, lhs, _) = &e.kind
+                && let spock_ir::ExprKind::Local(l) = lhs.kind
+                && l.index() < a.params as usize
+                && program.files.get(e.span.file as usize).is_some_and(|f| f == path)
+            {
+                let (l2, c2) = spock_syntax::line_col(&text, e.span.lo);
+                found |= l2 as u64 == line && c2 as u64 == column;
+            }
+        },
+        &mut |_| {},
+    );
+    found
+}
+
+fn note(code: &'static str, message: String, fix: String) -> Lint {
+    Lint {
+        code,
+        severity: "note",
+        class: "coverage",
+        message,
+        location: None,
+        fix,
+        verify: String::new(),
+        breaks: Vec::new(),
+        measured: None,
+    }
+}
+
+fn dead_action(program: &Program, name: &str, constrained: bool) -> Lint {
+    let location = program.actions.iter().find(|a| a.name == name).and_then(|a| {
+        let path = program.files.get(a.span.file as usize)?;
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(Location::at(path, &text, a.span.lo))
+    });
+    let within = if constrained { " within the model's constraints" } else { "" };
+    Lint {
+        code: "dead-action",
+        severity: "warning",
+        class: "spec-bug",
+        message: format!(
+            "{name} is never taken: no reachable state{within} enables it, so no test drives \
+             it and the invariants never see its steps"
+        ),
+        location,
+        fix: format!(
+            "find the guard or the initial state that keeps {name} off (`spock check --cover \
+             guards` shows which `require` refuses it in every state), and fix it, or drop \
+             {name} from `next` if the model is meant not to take it"
+        ),
+        verify: format!(
+            "`spock check --cover actions` lists {name} with a witness, not under `unreachable`"
+        ),
+        breaks: Vec::new(),
+        measured: None,
+    }
+}
+
+fn redundant_guard(guard: &Value, action: &str) -> Lint {
+    let at = &guard["at"];
+    let location = at["file"].as_str().map(|file| Location {
+        file: file.to_string(),
+        line: at["line"].as_u64().unwrap_or(0) as usize,
+        column: at["column"].as_u64().unwrap_or(0) as usize,
+    });
+    let condition = guard["condition"].as_str().unwrap_or("?");
+    let condition = condition.split_whitespace().collect::<Vec<_>>().join(" ");
+    Lint {
+        code: "redundant-guard",
+        severity: "note",
+        class: "simplify",
+        message: format!(
+            "`{condition}` never alone refuses {action}: in every reachable state where it is \
+             false, another guard, or the way `next` calls {action}, refuses it too, so it \
+             adds no behavior and no refusal test"
+        ),
+        location,
+        fix: format!(
+            "remove `{condition}` from {action}, or keep it as documentation; if it should \
+             matter, find the input that ought to reach it and let `next` offer it"
+        ),
+        verify: "`spock check` gives the same answer and `--cover actions` the same witnesses"
+            .into(),
+        breaks: vec![
+            "an implementation test that probes this refusal directly has no spec goal".into(),
+        ],
+        measured: None,
     }
 }
 

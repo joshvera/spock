@@ -1,0 +1,29 @@
+
+struct State { n: Int, sent: Set<Int> }
+impl State {
+    action init() -> State { State { n: 0, sent: {} } }
+    action send(self) -> State {
+        require self.n < 2;
+        Self { ..self, n: self.n + 1, sent: self.sent | {self.n} }
+    }
+    action recv(self, m: Int) -> State {
+        require m in self.sent;
+        Self { ..self, sent: self.sent - {m} }
+    }
+    action never(self) -> State {
+        require self.n > 5;
+        Self { ..self, n: 0 }
+    }
+    action next(self) -> State {
+        any {
+            self.send(),
+            any m in self.sent { self.recv(m) },
+            self.never(),
+        }
+    }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
