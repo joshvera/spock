@@ -430,13 +430,26 @@ pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> R
 
 /// What a run of the engine does after the initial states.
 #[derive(Clone, Copy)]
-enum Mode {
+enum Mode<'r> {
     /// Explore every reachable state.
     Check,
     /// [`Mode::Check`], then a shortest behavior to a step of each action.
     Cover,
     /// Explore nothing: walk from an initial state at random ([`crate::walk`]).
     Walk(crate::walk::Walk),
+    /// Replay the inputs, then search the levels until each state the replay went through
+    /// is found ([`crate::walk::Reach`]).
+    Reach(&'r crate::walk::Reach<'r>),
+}
+
+/// The shortest behaviors to the states a replay of `reach`'s inputs goes through.
+pub(crate) fn reach(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    reach: &crate::walk::Reach<'_>,
+) -> Report {
+    checked(program, options, backend, Mode::Reach(reach)).0
 }
 
 /// A random walk through `program`'s model ([`crate::walk`]): the report of its initial
@@ -464,7 +477,7 @@ fn checked(
     program: &Program,
     options: &Options,
     backend: Backend,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
@@ -645,6 +658,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
             last_progress: started,
             options,
             budget_spent: false,
+            targets: None,
         };
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
             if let Some((outcome, depth)) = search.initial() {
@@ -713,7 +727,7 @@ fn run(
     lowered: &Lowered<'_>,
     options: &Options,
     backend: Backend,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past) =
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
@@ -831,6 +845,7 @@ fn run(
             last_progress: started,
             options,
             budget_spent: false,
+            targets: None,
         };
         // The workers wait at the start of a task whenever this thread runs, so if it panics
         // they are released, and the check reports the bug.
@@ -846,9 +861,13 @@ fn run(
                     }
                     Err(message) => (Outcome::Error { message, span: None, trace: Vec::new() }, 0),
                 },
+                (None, Mode::Reach(reach)) => match search.reached(reach) {
+                    Ok(stopped) => stopped,
+                    Err(message) => (Outcome::Error { message, span: None, trace: Vec::new() }, 0),
+                },
                 (None, _) => search.levels(),
             };
-            if let Mode::Walk(_) = mode {
+            if let Mode::Walk(_) | Mode::Reach(_) = mode {
                 // A walk explores one behavior, so no graph check has a graph to check.
                 return (outcome, depth, false, Vec::new());
             }
@@ -939,9 +958,24 @@ struct Search<'a, 'm> {
     options: &'a Options,
     /// Whether the search stopped at `options.max_distinct`.
     budget_spent: bool,
+    /// The states a [`Mode::Reach`] searches for; the levels stop once each is found.
+    targets: Option<Targets<'a>>,
 }
 
-impl Search<'_, '_> {
+/// The states a [`Mode::Reach`] searches for, and where each was found first.
+struct Targets<'r> {
+    reach: &'r crate::walk::Reach<'r>,
+    /// Each state's slots, and the places in the replay it is at (`Goal::State`).
+    want: std::collections::HashMap<Vec<Word>, Vec<usize>>,
+    /// For each place in the replay, the level and id of its state, once found.
+    found: Vec<Option<(usize, StateId)>>,
+    left: usize,
+    /// `Goal::Rest`: whether the inputs from place `i` on replay from a state, by the state's
+    /// hash and `i`.
+    rest: std::collections::HashMap<(u64, usize), bool>,
+}
+
+impl<'a> Search<'a, '_> {
     /// Finds the initial states on every worker, in the order one worker running `init`
     /// alone would find them. Returns the outcome if the check stops there.
     fn initial(&mut self) -> Option<(Outcome, u32)> {
@@ -1114,6 +1148,17 @@ impl Search<'_, '_> {
                 depth += 1;
             }
             self.frontiers.push(new.into_iter().map(|(_, id)| id).collect());
+            if self.targets.is_some() {
+                let level = self.frontiers.len() - 1;
+                let ids = self.frontiers[level].clone();
+                match self.look(level, &ids) {
+                    Ok(true) => return (Outcome::Ok, depth),
+                    Ok(false) => {}
+                    Err(message) => {
+                        return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
+                    }
+                }
+            }
             if let Some(max) = self.options.max_distinct
                 && self.distinct as u64 > max
             {
@@ -1531,6 +1576,208 @@ impl Search<'_, '_> {
             coverage.witnesses.push((ActionId(action), trace));
         }
         Ok(coverage)
+    }
+
+    /// The state that input `i` of `reach` steps to from `cur`, if the model takes it there.
+    fn take(
+        &mut self,
+        reach: &crate::walk::Reach<'_>,
+        i: usize,
+        cur: &[Word],
+    ) -> Result<Option<Vec<Word>>, String> {
+        let shared = self.shared;
+        let (program, compiled, store) = (shared.program, shared.compiled, shared.store);
+        let vars = compiled.vars;
+        let layout = &compiled.code.layout;
+        let mut next = None;
+        let ran = self.walk.run(&mut self.heap, &compiled.next, cur, &mut |_, succ, emitted| {
+            let site = &compiled.code.sites[emitted.site as usize];
+            let action = &program.actions[site.action as usize];
+            let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
+            let params = &action.locals[skip..action.params as usize];
+            let args: Vec<Value> = site
+                .args
+                .iter()
+                .zip(params)
+                .map(|(arg, param)| match arg {
+                    Arg::Reg(reg) => decode(program, store, emitted.regs[*reg as usize], param.ty),
+                    Arg::Cur => {
+                        Value::Struct(program.state, decode_fields(program, layout, store, cur))
+                    }
+                    Arg::Next => Value::Struct(
+                        program.state,
+                        decode_fields(program, layout, store, &succ[..vars]),
+                    ),
+                })
+                .collect();
+            if (reach.matches)(i, ActionId(site.action), &args) {
+                next = Some(succ[..vars].to_vec());
+                return Ok(false);
+            }
+            Ok(true)
+        });
+        ran.map_err(|err| format!("running next for the replay: {}", err.message))?;
+        Ok(next)
+    }
+
+    /// Whether the inputs of `reach` from place `i` on all replay from `cur`, memoized in
+    /// `rest` by the state's hash.
+    fn rest_replays(
+        &mut self,
+        reach: &crate::walk::Reach<'_>,
+        rest: &mut std::collections::HashMap<(u64, usize), bool>,
+        i: usize,
+        cur: &[Word],
+    ) -> Result<bool, String> {
+        let (mut i, mut cur) = (i, cur.to_vec());
+        let mut path = Vec::new();
+        let answer = loop {
+            if i == reach.inputs {
+                break true;
+            }
+            let key = (hash::words(as_u32(&cur)), i);
+            if let Some(&known) = rest.get(&key) {
+                break known;
+            }
+            path.push(key);
+            match self.take(reach, i, &cur)? {
+                Some(next) => {
+                    cur = next;
+                    i += 1;
+                }
+                None => break false,
+            }
+        };
+        for key in path {
+            rest.insert(key, answer);
+        }
+        Ok(answer)
+    }
+
+    /// Looks for the targets among the states of level `level`, `ids`. Whether all are found.
+    fn look(&mut self, level: usize, ids: &[StateId]) -> Result<bool, String> {
+        let mut t = self.targets.take().expect("targets to look for");
+        let shared = self.shared;
+        let vars = shared.compiled.vars;
+        let reach = t.reach;
+        let mut result = Ok(());
+        for &id in ids {
+            if t.left == 0 {
+                break;
+            }
+            // SAFETY: every id here came from this set. A packed set unpacks it.
+            let got = unsafe { shared.seen.state(id) };
+            let words = as_words(&got)[..vars].to_vec();
+            match reach.goal {
+                crate::walk::Goal::State => {
+                    if let Some(places) = t.want.remove(&words) {
+                        for place in places {
+                            t.found[place] = Some((level, id));
+                        }
+                        t.left = t.want.len();
+                    }
+                }
+                crate::walk::Goal::Rest => {
+                    for place in 0..t.found.len() {
+                        if t.found[place].is_some() {
+                            continue;
+                        }
+                        match self.rest_replays(reach, &mut t.rest, place, &words) {
+                            Ok(true) => {
+                                t.found[place] = Some((level, id));
+                                t.left -= 1;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                result = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+        let done = t.left == 0;
+        self.targets = Some(t);
+        result.map(|()| done)
+    }
+
+    /// [`Mode::Reach`]: replays `reach`'s inputs from the initial state that takes the most,
+    /// then searches the levels until each place of the replay is found (its state, or a state
+    /// the rest of the inputs replay from), and leaves a shortest behavior to each in
+    /// `reach.found`. The outcome is the levels', `Ok` when all were found.
+    fn reached(&mut self, reach: &'a crate::walk::Reach<'a>) -> Result<(Outcome, u32), String> {
+        let shared = self.shared;
+        let compiled = shared.compiled;
+        if compiled.symmetry.is_some() {
+            return Err("spock reach doesn't support a model with a symmetry yet".into());
+        }
+        let vars = compiled.vars;
+        let mut best: Vec<Vec<Word>> = Vec::new();
+        for &init in self.frontiers[0].clone().iter() {
+            // SAFETY: every id here came from this set. A packed set unpacks it.
+            let got = unsafe { shared.seen.state(init) };
+            let mut cur = as_words(&got)[..vars].to_vec();
+            let mut states = vec![cur.clone()];
+            for i in 0..reach.inputs {
+                match self.take(reach, i, &cur)? {
+                    Some(next) => {
+                        cur = next;
+                        states.push(cur.clone());
+                    }
+                    None => break,
+                }
+            }
+            if states.len() > best.len() {
+                best = states;
+            }
+            if best.len() == reach.inputs + 1 {
+                break;
+            }
+        }
+        if best.len() < reach.inputs + 1 && reach.goal == crate::walk::Goal::Rest {
+            // The rest of the inputs must replay from somewhere: from the initial state.
+            return Err(format!(
+                "the model takes only {} of the {} inputs",
+                best.len().saturating_sub(1),
+                reach.inputs
+            ));
+        }
+        let mut want: std::collections::HashMap<Vec<Word>, Vec<usize>> = Default::default();
+        for (place, state) in best.iter().enumerate() {
+            want.entry(state.clone()).or_default().push(place);
+        }
+        let left = match reach.goal {
+            crate::walk::Goal::State => want.len(),
+            crate::walk::Goal::Rest => best.len(),
+        };
+        let places = best.len();
+        self.targets = Some(Targets {
+            reach,
+            want,
+            found: vec![None; places],
+            left,
+            rest: Default::default(),
+        });
+        let inits = self.frontiers[0].clone();
+        let (outcome, depth) = match self.look(0, &inits) {
+            Ok(true) => (Outcome::Ok, 1),
+            Ok(false) => self.levels(),
+            Err(message) => (Outcome::Error { message, span: None, trace: Vec::new() }, 0),
+        };
+        let targets = self.targets.take().expect("the targets");
+        let paths: Vec<Option<Vec<State>>> = targets
+            .found
+            .iter()
+            .map(|place| place.map(|(level, id)| self.trace(level, id)))
+            .collect();
+        let complete = paths.iter().all(Option::is_some);
+        *reach.found.lock().expect("the reach") =
+            crate::walk::Reached { replayed: best.len().saturating_sub(1), paths, complete };
+        Ok((outcome, depth))
     }
 
     /// The walk of [`Mode::Walk`], as a coverage whose one behavior is the walk, named by its

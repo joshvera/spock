@@ -16,6 +16,43 @@ pub struct Walk {
     pub steps: u32,
 }
 
+/// A reach to search for (`spock reach`): the inputs of a behavior, each an action and its
+/// arguments, which the model replays from an initial state; then a breadth-first search for
+/// a shortest behavior to each state the replay went through. A shrinker swaps a long prefix of
+/// a failing input for the shortest one to the same state (the model jump).
+pub struct Reach<'a> {
+    /// How many inputs there are.
+    pub inputs: usize,
+    /// Whether the `i`th input is a step of `action` with `args`.
+    pub matches: &'a (dyn Fn(usize, spock_ir::ActionId, &[crate::Value]) -> bool + Sync),
+    /// What each place's target is.
+    pub goal: Goal,
+    /// What the search found, once it has run.
+    pub found: std::sync::Mutex<Reached>,
+}
+
+/// What a [`Reach`] searches for at each place `i` of the replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Goal {
+    /// The state the replay is in after `i` inputs.
+    State,
+    /// A state the inputs from `i` on replay from, the last one included: the rest of the
+    /// input needs no more of the state than that.
+    Rest,
+}
+
+/// What a [`Reach`] found.
+#[derive(Debug, Default, Clone)]
+pub struct Reached {
+    /// How many of the inputs the model took, from the initial state that took the most.
+    pub replayed: usize,
+    /// For each state of the replay, the initial one first: a shortest behavior to it, or
+    /// `None` if the search stopped (at `--max-distinct`) before reaching it.
+    pub paths: Vec<Option<Vec<crate::State>>>,
+    /// Whether every state of the replay was reached.
+    pub complete: bool,
+}
+
 /// SplitMix64: small, seeded and the same on every platform.
 pub(crate) struct Rng(u64);
 
