@@ -41,6 +41,16 @@ pub struct TraceArgs {
     /// Fail if pure-stutter observations exceed N.
     #[arg(long, value_name = "N")]
     max_stutters: Option<usize>,
+    /// Also report which of `spock check --cover guards`' goals held in a state the run could
+    /// be in, and after which line: whether a replayed case got where it was pinned to go.
+    /// Report only; the verdict and exit code are the trace's.
+    #[arg(long, value_name = "GOALS", value_parser = ["guards"])]
+    cover: Option<String>,
+    /// The form of the guard goals, as `spock check --cover guards` reports each goal's: a goal
+    /// held in the other form is another goal. Without it, unique-cause, or short-circuit
+    /// where evaluating unique-cause goals stops the check.
+    #[arg(long, value_name = "FORM", value_parser = ["unique_cause", "short_circuit"], requires = "cover")]
+    guard_form: Option<String>,
     /// Print the report as JSON (RFD0003).
     #[arg(long)]
     json: bool,
@@ -86,7 +96,18 @@ pub fn run(args: TraceArgs) -> ExitCode {
     let defaults = Options::default();
     let options =
         Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
-    let report = spock_engine::validate(&program, &trace, &options);
+    let (report, guards) = if args.cover.is_some() {
+        let backend = spock_engine::Backend::default();
+        let form = args.guard_form.as_deref().map(|f| match f {
+            "short_circuit" => spock_engine::requires::Form::ShortCircuit,
+            _ => spock_engine::requires::Form::UniqueCause,
+        });
+        spock_engine::trace_goals::validate_guards(&program, &trace, &options, backend, form)
+    } else {
+        (spock_engine::validate(&program, &trace, &options), None)
+    };
+    let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
+    let guards = guards.map(|covered| guards_json(&program, &lines, &covered));
     let coverage = match &report.outcome {
         Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
         _ => None,
@@ -105,22 +126,30 @@ pub fn run(args: TraceArgs) -> ExitCode {
             }
             _ => None,
         };
-        let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
-        println!(
-            "{}",
-            json::trace_report(
-                spec,
-                path,
-                &program,
-                &lines,
-                &report,
-                location,
-                coverage.as_ref(),
-                &coverage_errors,
-            )
+        let text = json::trace_report(
+            spec,
+            path,
+            &program,
+            &lines,
+            &report,
+            location,
+            coverage.as_ref(),
+            &coverage_errors,
         );
+        match &guards {
+            Some(guards) => {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&text).expect("the report is JSON");
+                value["guards"] = guards.clone();
+                println!("{value}");
+            }
+            None => println!("{text}"),
+        }
     } else {
         print!("{}", spock_report::trace(&sources, &file, &report));
+        if let Some(guards) = &guards {
+            print!("{}", guards_text(guards));
+        }
         if !coverage_errors.is_empty() {
             println!("error: trace coverage failed:");
             for err in &coverage_errors {
@@ -211,4 +240,87 @@ fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
         errors.push(format!("stutters {} exceeded --max-stutters {max}", cov.stutters));
     }
     errors
+}
+
+/// `--cover guards` for JSON: each goal, and where it held, by the trace's line. A hit's
+/// `states` of `of` says in how many of the states the run could be in after that line it
+/// held: in all of them, the run certainly got there.
+fn guards_json(
+    program: &spock_ir::Program,
+    lines: &[u32],
+    covered: &spock_engine::trace_goals::Covered,
+) -> serde_json::Value {
+    use spock_engine::requires::Form;
+    let goals: Vec<serde_json::Value> = covered
+        .goals
+        .iter()
+        .enumerate()
+        .map(|(i, goal)| {
+            let hits: Vec<serde_json::Value> = covered
+                .hits
+                .iter()
+                .filter(|h| h.goal == i as u32)
+                .map(|h| {
+                    let args: Vec<_> =
+                        h.args.iter().map(|v| json::value_json(program, v)).collect();
+                    serde_json::json!({
+                        "line": lines.get(h.after).copied(),
+                        "after": h.after,
+                        "args": args,
+                        "states": h.states,
+                        "of": h.of,
+                    })
+                })
+                .collect();
+            let every = hits.iter().any(|h| h["states"] == h["of"]);
+            let status = match (hits.is_empty(), every) {
+                (true, _) => "not_held",
+                (false, true) => "held",
+                (false, false) => "possibly_held",
+            };
+            serde_json::json!({
+                "action": program.actions[goal.action.index()].name,
+                "require": goal.index,
+                "part": goal.part,
+                "status": status,
+                "hits": hits,
+            })
+        })
+        .collect();
+    let form = match covered.form {
+        Form::UniqueCause => "unique_cause",
+        Form::ShortCircuit => "short_circuit",
+    };
+    let held = goals.iter().filter(|g| g["status"] == "held").count();
+    serde_json::json!({ "form": form, "held": held, "total": goals.len(), "goals": goals })
+}
+
+/// `--cover guards` for a terminal: how many goals the run held, and where.
+fn guards_text(guards: &serde_json::Value) -> String {
+    let mut out = format!("guards held: {} of {}\n", guards["held"], guards["total"]);
+    for goal in guards["goals"].as_array().into_iter().flatten() {
+        if goal["status"] == "not_held" {
+            continue;
+        }
+        let part = goal["part"].as_u64().map(|p| format!(".{p}")).unwrap_or_default();
+        let name = goal["action"].as_str().unwrap_or_default();
+        let at: Vec<String> = goal["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| format!("line {} {} ({}/{})", h["line"], h["args"], h["states"], h["of"]))
+            .collect();
+        let more = at.len().saturating_sub(3);
+        let mut at: Vec<String> = at.into_iter().take(3).collect();
+        if more > 0 {
+            at.push(format!("and {more} more"));
+        }
+        out += &format!(
+            "  {name}#{}{part} {}: {}\n",
+            goal["require"],
+            goal["status"].as_str().unwrap_or_default(),
+            at.join(", ")
+        );
+    }
+    out
 }

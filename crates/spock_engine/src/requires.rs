@@ -117,19 +117,19 @@ pub fn cover_requires(
     (report, Some((actions, requires)))
 }
 
-struct Goal {
-    action: ActionId,
-    index: u32,
-    part: Option<u32>,
-    span: Span,
+pub(crate) struct Goal {
+    pub(crate) action: ActionId,
+    pub(crate) index: u32,
+    pub(crate) part: Option<u32>,
+    pub(crate) span: Span,
     /// The goal action, `a@k`.
-    goal: ActionId,
+    pub(crate) goal: ActionId,
     /// The type of the states it yields.
     state_ty: spock_ir::Ty,
 }
 
 /// The program with the negated and goal actions added, and `next` binding the goals.
-fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
+pub(crate) fn augment(program: &Program, form: Form) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
     let next = program.model.next;

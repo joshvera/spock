@@ -28,6 +28,7 @@ pub(crate) mod split;
 pub(crate) mod symmetry;
 pub(crate) mod threads;
 pub mod trace;
+pub mod trace_goals;
 pub(crate) mod types;
 pub(crate) mod vm;
 
