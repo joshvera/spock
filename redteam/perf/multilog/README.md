@@ -52,24 +52,40 @@ Paxos with the leader's last `phase2a` logged twice. Times are `spock trace`'s.
 | EWD998 with vector clocks | 0.53 s | 0.69 s | 27,480 / 28,279 | 46.44x |
 | EWD998 without clocks | 1.15 s | 1.25 s | 54,998 / 57,504 | 12.99x |
 | Paxos, 5 acceptors | 1.01 s | 1.15 s | 1,743 / 78,171 (widest 9,380) | 5.55x |
-| Paxos, 5 acceptors, ballots to 6, ids | 14.3 s | 14.5 s | 1,588 / 540,902 (widest 72,046) | 2.80x |
-| Same run, lines that show the ballot (`seen`) | 0.04 s | 0.04 s | 593 / 593 (widest 52) | 19.13x |
+| Paxos, 5 acceptors, ballots to 6, ids | 103-110 s | 112 s | not measured (widest 465,565) | not measured |
+| Same run, lines that show the ballot (`seen`) | 0.06-0.09 s | 0.06-0.09 s | not measured (widest 87) | not measured |
 
-What changes: depth first is no faster than breadth first on a rejecting log (the matching
-stress case took it 0.06 s; rejecting, 14.5 s). By the decision rule above, only the last row
-is a case for a reduction: over 1 s, with a 2.80x bound, an ideal reduction would take it to
-about 5 s. Its cost is still the width of a cut (72,046 states), as in the matching rows. So
-POR stays out of RFD0008 as a plan: the measured gain is under 3x on the one slow case, and
-narrower cuts (lines that see more of the state) attack the width it comes from.
+The two Paxos rows are `b6.sh` (2026-12-06, same box), on the logs checked in under
+`paxos_b6/`. Depth first keeps every (state, position) it visits, 3,226,325 on the `ids` row,
+so it needs `--max-states` above the default million; `b6.sh --depth-first` passes 4,000,000.
+Cuts, pairs and the bound are not measured for these two rows: the `multilog_stats` bench
+reads each `sends` id as sent once, and the rejecting log repeats one.
+
+Until 2026-12-06 these rows read 14.3 s, widest 72,046, and 0.04 s, widest 52. That log came
+from `paxos_logs.py` iterating Python sets, so it depended on the interpreter's hash seed:
+another seed gave a different, harder log for the same arguments. `paxos_logs.py` now iterates
+in sorted order, and its seed-7 log is the one above. It is about 6.5 times wider than the old
+one; 72,046 belonged to one hash order. (The old log, kept outside the repo, still gives
+72,046, in 16.7 s, on this build.)
+
+What changes: depth first is no faster than breadth first on a rejecting log (it generates
+the same 51,469,935 states on the `ids` row as breadth first). By the decision rule above, the
+`ids` row is the one case for a reduction: over 1 s. Its cost is the width of a cut (465,565
+states), as in the matching rows, where the bound measured on the slow Paxos row was 4.55x. So
+POR stays out of RFD0008 as a plan, and narrower cuts (lines that see more of the state)
+attack the width it comes from.
 
 The last row checks that: the same run, with each acceptor's line also showing the ballot it
 moved to (`max_bal[a]` for `phase1b`, `max_vbal[a]` for `phase2b`; `paxos_logs.py ... ids
-seen`). The widest cut goes from 72,046 states to 52 and the rejecting check from 14.3 s to
-0.04 s, about 350x, where an ideal reduction bounds at 2.8x. A log line that says a little
-more of the state is the fix for width, and it costs no new engine code.
+seen`). The widest cut goes from 465,565 states to 87 and the rejecting check from over 100 s
+to under 0.1 s. A log line that says a little more of the state is the fix for width, and it
+costs no new engine code. `MEASUREMENTS.md` has the same comparison for the other fields.
 
-Reproduce: build as below, write the logs, then append the duplicate line to the log named and
-run `run.sh` on the directory.
+Reproduce the Paxos rows with `b6.sh` (below). It fails if `paxos_logs.py` no longer writes
+the checked-in logs, builds the rejecting logs from them with `reject_log.py` (the leader's
+last `phase2a` logged twice; the runs take `--at-least-once`, since the copy repeats the
+line's `sends` id), and fails if a verdict changes. For the EWD998 rows, append node 1's last
+payload `Recv` again by hand and run `run.sh` on the directory.
 
 ## Reproducing
 
@@ -81,9 +97,14 @@ python3 $M/ewd_logs.py /tmp/ewd5            # add noclock for the second row
 $M/run.sh specs/ewd998_chan.spock trace /tmp/ewd5
 d=$(mktemp -d); cp specs/paxos.spock specs/voting.spock specs/consensus.spock $d
 cat $M/paxos_models.spock >> $d/paxos.spock
-python3 $M/paxos_logs.py 5 3 1 $d/p5        # N_ACCEPTORS MAX_BALLOT SEED OUTDIR [ids]
+python3 $M/paxos_logs.py 5 3 1 $d/p5        # N_ACCEPTORS MAX_BALLOT SEED OUTDIR [ids] [seen]
 $M/run.sh $d/paxos.spock five_acceptors $d/p5
+$M/b6.sh                                     # the ballots-to-6 rows; --depth-first, --spock PATH
 ```
 
 The Paxos rows used seed 1 with `MAX_BALLOT` 3 (models `three_acceptors_b3`, `four_acceptors`
-and `five_acceptors`), and seed 7 with `MAX_BALLOT` 6 (`five_acceptors_b6`).
+and `five_acceptors`), and seed 7 with `MAX_BALLOT` 6 (`five_acceptors_b6`). The rows of
+2026-12-05 predate sorted iteration. Rerun with it, seed 1 with five acceptors still gives
+widest 9,380 and 1,009,905 states generated, as the rows above say, and the checked-in b6 `ids`
+log's widest cut when matched is 465,565, the figure in the matching table (104-106 s on the
+4 vCPU box, against 50.1 s on Apple silicon).

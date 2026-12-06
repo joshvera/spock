@@ -1,0 +1,4 @@
+{"state": {}}
+{"action": "State::phase1b", "args": ["a5"], "state": {"max_bal[a5]": 4}, "receives": "1a-4"}
+{"action": "State::phase1b", "args": ["a5"], "state": {"max_bal[a5]": 6}, "receives": "1a-6"}
+{"action": "State::phase2b", "args": ["a5"], "state": {"max_vbal[a5]": 6}, "receives": "2a-6"}

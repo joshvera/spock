@@ -1,0 +1,5 @@
+{"state": {}}
+{"action": "State::phase1b", "args": ["a4"], "receives": "1a-3"}
+{"action": "State::phase1b", "args": ["a4"], "receives": "1a-4"}
+{"action": "State::phase2b", "args": ["a4"], "receives": "2a-4"}
+{"action": "State::phase2b", "args": ["a4"], "receives": "2a-6"}
