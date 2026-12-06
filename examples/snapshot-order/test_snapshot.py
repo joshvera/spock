@@ -26,7 +26,7 @@ class SnapshotOrder(unittest.TestCase):
 
         checked = subprocess.run(
             [SPOCK, "trace", SPEC, "-", "--model", "two_views", "--json", "--max-states", "8",
-             "--require-all-actions", "--require-all-fields", "--max-stutters", "0"],
+             "--require-all-fields", "--max-stutters", "0"],
             input=raw, capture_output=True, timeout=5,
             env={k: v for k, v in os.environ.items() if k != "SPOCK_BIN"})
         report = json.loads(checked.stdout)

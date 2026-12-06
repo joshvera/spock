@@ -1,0 +1,35 @@
+{
+  "behavior": [
+    {
+      "action": null,
+      "args": [],
+      "line": 1,
+      "state": {
+        "x": 0,
+        "y": 0
+      }
+    }
+  ],
+  "generated": 2,
+  "matched": 1,
+  "mode": "trace",
+  "model": "checked",
+  "most": 1,
+  "outcome": {
+    "cause": "budget",
+    "kind": "error",
+    "line": 2,
+    "location": {
+      "column": 1,
+      "file": "budget.jsonl",
+      "line": 2
+    },
+    "message": "the run could be in more than 1 states at line 2: log more of the state, or the step's action and its arguments"
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 3,
+  "trace": "budget.jsonl",
+  "version": 2
+}

@@ -473,10 +473,13 @@ still pass the recorded lines to `spock trace`.
   another step can come between the change and its line.
 - A behavior that `spock check` prints is a trace too. Pass `-` as the trace path
   (`spock trace jobs.spock - --model finishes --json`) to read a trace from stdin.
-- Enforce trace coverage with `--require-all-actions`, `--require-actions a,b`,
-  `--require-all-fields` (expanding nested struct fields as `p.a`, `p.b`),
-  `--require-fields f,g`, and `--max-stutters N` (exit 16 on a coverage failure; `--json`
-  always includes `"coverage"`).
+- Enforce what a trace observes with `--require-all-fields` (expanding nested struct fields
+  as `p.a`, `p.b`), `--require-fields f,g`, and `--max-stutters N` (exit 16 on a failure;
+  `--json` always includes `"coverage"`, with the actions the trace exercised). Which actions
+  a suite of traces covers is `spock check --cover actions`' and the case files' to say, not
+  a trace gate.
+- `--max-states N` caps the states the run could be in at one line; past it, trace exits 20
+  (`error`, cause `budget`), as `check` does at its budget: not an answer.
 - On a failed `spock prove`, spock automatically triages CTI pre-states up to
   `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
   (real bug, with witness trace) or unreachable within N steps (strengthen `inductive`).

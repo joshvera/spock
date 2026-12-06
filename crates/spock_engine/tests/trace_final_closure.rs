@@ -336,7 +336,7 @@ fn every_way(p: &Program, logs: &[Vec<Line>]) -> Vec<(String, (&'static str, usi
                 break;
             }
         }
-        let report = pushed.unwrap_or_else(|| session.finish());
+        let report = pushed.map_or_else(|| session.finish(), |report| *report);
         out.push(("session".into(), (short(&report.outcome), report.matched)));
         // A batch and a session agree on the whole report, behavior included.
         assert_eq!(report.outcome, batch.outcome, "session vs batch on {one:?}");

@@ -22,7 +22,7 @@ function replay(name, status, matched) {
   const { SPOCK_BIN: _ignored, ...env } = process.env;
   const result = spawnSync(process.execPath, [here("./node_modules/spock-cli/bin/spock"),
     "trace", spec, "-", "--model", "two_keys", "--max-states", "8", "--max-stutters", "0",
-    "--require-all-fields", "--require-all-actions", "--json"], {
+    "--require-all-fields", "--json"], {
     env, encoding: "utf8", timeout: 5000, maxBuffer: 256 * 1024,
     input: rows.map(row => JSON.stringify(row)).join("\n") + "\n",
   });

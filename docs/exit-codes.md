@@ -16,7 +16,7 @@ without reading the output. `--json` says the same in `outcome.kind`, and an err
 | 16 | trace | A `--require-*` gate failed | `gate_failed` |
 | 17 | trace | The log can't be mapped to the spec | `mapping_error` |
 | 18 | trace `--strict` | Inconclusive: some states consistent with the prefix take the input, some don't | `inconclusive` |
-| 20 | check | Stopped at the budget (`--max-distinct`) before finding anything: not an answer | `error`, cause `budget` |
+| 20 | check, trace | Stopped at the budget (`check --max-distinct`, `trace --max-states`) before finding anything: not an answer | `error`, cause `budget` |
 | 21 | cases check, check `--cases` | A case conflicts: `cases check` found an input the spec now takes or refuses against the case's `expect`, or a `--cases` run gave a goal other inputs than its case already there (kept) | `conflicts` |
 | 150 | all | An error: the spec, its loading, or a value it asked for | `error`, cause `undefined`, `limit` or `internal` |
 

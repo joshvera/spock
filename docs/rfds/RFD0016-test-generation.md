@@ -59,7 +59,8 @@ Spock's own examples already work this way by hand. Each bug-hunting example in
 `examples/README.md` (RxJS `share`, lru-cache writes, a snapshot reader) writes `seek_*`
 models whose invariant or step property picks the inputs, pins them with spock-pin, replays
 them through a small observer, and checks the observations with `spock trace
---require-all-actions --require-all-fields --max-stutters 0`. Its rule for a case is "the
+--require-all-fields --max-stutters 0` (it used `--require-all-actions` too, which trace no
+longer has: action coverage is `--cover actions`'). Its rule for a case is "the
 smallest input that still shows the discrepancy, a nearby input that still passes, and the
 read that tells them apart", and the lru-cache pairs "change just one argument". That pair
 is a unique-cause MC/DC pair; this RFD generates the `seek_*` goals and their neighbors

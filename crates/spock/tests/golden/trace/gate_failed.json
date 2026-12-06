@@ -10,34 +10,24 @@
       }
     },
     {
-      "action": "State::incr",
+      "action": null,
       "args": [],
       "line": 2,
       "state": {
-        "x": 1,
-        "y": 0
-      }
-    },
-    {
-      "action": "State::incr",
-      "args": [],
-      "line": 3,
-      "state": {
-        "x": 2,
+        "x": 0,
         "y": 0
       }
     }
   ],
   "coverage": {
-    "actions": [
-      "State::incr"
-    ],
+    "actions": [],
     "leaf_actions": [
       "State::incr",
       "State::jump",
       "State::drift"
     ],
     "missing_actions": [
+      "State::incr",
       "State::jump",
       "State::drift"
     ],
@@ -50,23 +40,23 @@
       "x",
       "y"
     ],
-    "stutters": 0
+    "stutters": 1
   },
-  "generated": 7,
-  "matched": 3,
+  "generated": 5,
+  "matched": 2,
   "mode": "trace",
   "model": "checked",
   "most": 1,
   "outcome": {
     "errors": [
-      "actions covered 1/3: missing State::jump, State::drift"
+      "stutters 1 exceeded --max-stutters 0"
     ],
     "kind": "gate_failed"
   },
   "search": "breadth_first",
   "seconds": 0.0,
   "spec": "golden.spock",
-  "states": 3,
-  "trace": "matches.jsonl",
+  "states": 2,
+  "trace": "gate.jsonl",
   "version": 2
 }

@@ -470,8 +470,8 @@ pub enum Outcome {
     /// `name`. `behavior` ends in that state.
     PropertyViolated { name: String, at: usize, behavior: Vec<Matched> },
     /// No behavior matches the event `at`. `behavior` matches the events before it, and
-    /// `misses` says why the step fails from a few of the states the run could be in.
-    Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss> },
+    /// `misses` says why the step fails from a few of the `states` the run could be in.
+    Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss>, states: usize },
     /// The check stopped: at the event `at`, if it got to one, after `behavior`.
     Error { message: String, span: Option<Span>, at: Option<usize>, behavior: Vec<Matched> },
 }
@@ -528,11 +528,12 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 | 0 | `matches` | A behavior matches every line, and every gate passed. |
 | 12 | `invariant` | A state a behavior matching up to `line` can reach violates `name`. |
 | 13 | `step_property` | Such a step violates the step property `name`. |
-| 14 | `diverges` | No behavior matches `line`; `misses` say why. With `--strict`, also a refused input enabled in all of F: `refused` names it. |
+| 14 | `diverges` | No behavior matches `line`; `misses` say why from some of the `states` the run could be in before it (the first three, a sample when `states` is larger). With `--strict`, also a refused input enabled in all of F: `refused` names it. |
 | 16 | `gate_failed` | It matches, but a gate asked for (`--require-*`, `--max-stutters`) failed: `errors`. |
-| 17 | `mapping_error` | No behavior matches `line`, and from every state `misses` names, the log action maps it only to states no step of `next` reaches (`not_next`, `step_not_next`): the mapper or the log is wrong, not the run. |
+| 17 | `mapping_error` | No behavior matches `line`, and from every one of the `states` the run could be in before it, not only the sample `misses` shows, the log action maps it only to states no step of `next` reaches (`not_next`, `step_not_next`): the mapper or the log is wrong, not the run. |
 | 18 | `inconclusive` | `--strict`: more refusals than `--max-inconclusive` are enabled in some but not all of F (`count`, `max`). |
-| 150 | `error` | The spec, the trace or a flag has an error, or the check stopped. |
+| 20 | `error`, cause `budget` | The run could be in more than `--max-states` states at a line: not an answer, as `check` at its budget. |
+| 150 | `error` | The spec, the trace or a flag has an error (cause `undefined`, `limit` or `internal`). |
 
 **The JSON report** (`--json`, version 2) has one schema for one trace, `--depth-first` and
 `--log`: `version`, `mode` (`trace` or `logs`), `search` (`breadth_first` or

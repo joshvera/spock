@@ -125,7 +125,13 @@ pub(crate) fn validate_logs(
     });
     let (report, frontier, stats) = joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
-        let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
+        let outcome = Outcome::Error {
+            cause: crate::ErrorKind::Internal,
+            message,
+            span: None,
+            at: None,
+            behavior: Vec::new(),
+        };
         (failure(started, outcome), Vec::new(), None)
     });
     LogsReport { report, places, frontier, stats }
@@ -284,7 +290,16 @@ fn run(
     measure: bool,
 ) -> (Report, Vec<Cut>, Option<Stats>) {
     let error = |message: String, at: Option<usize>| {
-        failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
+        failure(
+            started,
+            Outcome::Error {
+                cause: crate::ErrorKind::Internal,
+                message,
+                span: None,
+                at,
+                behavior: Vec::new(),
+            },
+        )
     };
     if logs.logs.is_empty() {
         return (error("there are no logs".into(), None), Vec::new(), None);
@@ -401,6 +416,7 @@ fn initial<'m>(
                 at: shape.starts[shape.logs() - 1],
                 behavior: Vec::new(),
                 misses: Vec::new(),
+                states: 1,
             })
         }
         Ok(states) => Ok(states),

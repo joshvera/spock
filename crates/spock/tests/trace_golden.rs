@@ -17,7 +17,8 @@ fn dir() -> PathBuf {
 /// Each case: its name, `spock trace`'s arguments after the spec, and the exit code.
 const CASES: &[(&str, &[&str], i32)] = &[
     ("matches", &["matches.jsonl", "--model", "checked"], 0),
-    ("gate_failed", &["matches.jsonl", "--model", "checked", "--require-all-actions"], 16),
+    ("gate_failed", &["gate.jsonl", "--model", "checked", "--max-stutters", "0"], 16),
+    ("budget", &["budget.jsonl", "--model", "checked", "--max-states", "1"], 20),
     ("invariant", &["invariant.jsonl", "--model", "checked"], 12),
     ("step_property", &["step_property.jsonl", "--model", "checked"], 13),
     ("diverges", &["diverges.jsonl", "--model", "checked"], 14),

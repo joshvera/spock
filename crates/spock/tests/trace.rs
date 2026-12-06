@@ -428,36 +428,19 @@ fn trace_coverage_gates_and_json_report() {
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!(["inbox"]));
     assert_eq!(v["coverage"]["stutters"], 0);
 
-    // `--require-all-actions` fails with exit 16 when `State::lose` was never exercised.
+    // Action coverage is reported, not gated: it is `spock check --cover actions`' and the
+    // case files' (5/5 plan, Phase 4), so trace has no `--require-*actions` flags.
+    for flag in [&["--require-all-actions"][..], &["--require-actions", "send"][..]] {
+        let args = [&["trace", "channel.spock", "partial.jsonl", "--model", "lossy"][..], flag];
+        let run = spock(d.path(), &args.concat());
+        assert_eq!(run.code, 2, "{flag:?}: {}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains("unexpected argument"), "{}", run.stderr);
+    }
+
+    // `--require-fields got` passes cleanly.
     let run = spock(
         d.path(),
-        &["trace", "channel.spock", "partial.jsonl", "--model", "lossy", "--require-all-actions"],
-    );
-    assert_eq!(run.code, 16, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("trace coverage failed"), "{}", run.stdout);
-    assert!(run.stdout.contains("State::lose"), "{}", run.stdout);
-
-    let (code, v) = json(
-        d.path(),
-        &["trace", "channel.spock", "partial.jsonl", "--model", "lossy", "--require-all-actions"],
-    );
-    assert_eq!(code, 16, "{v}");
-    assert_eq!(v["outcome"]["kind"], "gate_failed");
-
-    // `--require-actions send,recv` and `--require-fields got` pass cleanly.
-    let run = spock(
-        d.path(),
-        &[
-            "trace",
-            "channel.spock",
-            "partial.jsonl",
-            "--model",
-            "lossy",
-            "--require-actions",
-            "send,recv",
-            "--require-fields",
-            "got",
-        ],
+        &["trace", "channel.spock", "partial.jsonl", "--model", "lossy", "--require-fields", "got"],
     );
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
 
@@ -521,10 +504,7 @@ model nontail { init = State::init; next = State::next_nontail; deadlock = false
     ]);
 
     // `nontail`: step actions are `[State::wrap, State::next_nontail]`, NOT `State::incr`.
-    let (code, v) = json(
-        d.path(),
-        &["trace", "p2z.spock", "nontail.jsonl", "--model", "nontail", "--require-all-actions"],
-    );
+    let (code, v) = json(d.path(), &["trace", "p2z.spock", "nontail.jsonl", "--model", "nontail"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(
@@ -534,19 +514,10 @@ model nontail { init = State::init; next = State::next_nontail; deadlock = false
     assert_eq!(v["coverage"]["missing_actions"], serde_json::json!([]));
 
     // `inline`: `State::next_inline` yields directly on one branch so it is a step action too.
-    let (code, v) = json(
-        d.path(),
-        &[
-            "trace",
-            "p2z.spock",
-            "inline_partial.jsonl",
-            "--model",
-            "inline",
-            "--require-all-actions",
-        ],
-    );
-    assert_eq!(code, 16, "{v}");
-    assert_eq!(v["outcome"]["kind"], "gate_failed");
+    let (code, v) =
+        json(d.path(), &["trace", "p2z.spock", "inline_partial.jsonl", "--model", "inline"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(
         v["coverage"]["leaf_actions"],
         serde_json::json!(["State::incr", "State::bump", "State::direct", "State::next_inline"])
@@ -682,7 +653,11 @@ fn a_line_may_name_a_step_by_an_action_that_reached_it_through_tail_calls() {
     std::fs::write(d.path().join("t.jsonl"), wrong).unwrap();
     let run = spock(d.path(), &["trace", "store.spock", "t.jsonl"]);
     assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
-    assert!(run.stderr.contains("State::add takes 1 argument after `self`, but the line gives 2"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("State::add takes 1 argument after `self`, but the line gives 2"),
+        "{}",
+        run.stderr
+    );
     // remove's guard is add's opposite: removing a key not there diverges.
     let refused = r#"{"state":{"keys":[]}}
 {"action":"State::remove","args":["a"]}

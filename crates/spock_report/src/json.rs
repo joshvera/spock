@@ -1125,6 +1125,9 @@ enum TraceKind<'a> {
         #[serde(flatten)]
         at: At<'a>,
         misses: Vec<MissJson<'a>>,
+        /// How many states the run could be in before `line`: `misses` is a sample of them
+        /// when it has fewer.
+        states: usize,
     },
     /// `--strict`: the system refused the input at `line`, but it is enabled in every state
     /// the run could be in there, so no behavior of the model refuses it.
@@ -1145,10 +1148,15 @@ enum TraceKind<'a> {
         #[serde(flatten)]
         at: At<'a>,
         misses: Vec<MissJson<'a>>,
+        states: usize,
     },
     Error {
         message: &'a str,
         location: Option<Location>,
+        /// Why it is an error, as `check` says (docs/exit-codes.md): `budget` when the run
+        /// could be in more states than `--max-states` allows (exit 20).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<&'static str>,
         /// The line of the trace the check had got to.
         line: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1268,17 +1276,20 @@ pub fn trace_report(
         trace::Outcome::PropertyViolated { name, at: i, behavior } => {
             (TraceKind::StepProperty { name, at: at(*i) }, behavior)
         }
-        trace::Outcome::Diverges { at: i, behavior, misses } => {
+        trace::Outcome::Diverges { at: i, behavior, misses, states } => {
             let at = at(*i);
             let misses = misses.iter().map(|miss| MissJson { program, miss }).collect();
             match report.outcome.kind() {
-                trace::Kind::MappingError => (TraceKind::MappingError { at, misses }, behavior),
-                _ => (TraceKind::Diverges { at, misses }, behavior),
+                trace::Kind::MappingError => {
+                    (TraceKind::MappingError { at, misses, states: *states }, behavior)
+                }
+                _ => (TraceKind::Diverges { at, misses, states: *states }, behavior),
             }
         }
-        trace::Outcome::Error { message, at: i, behavior, .. } => {
+        trace::Outcome::Error { message, at: i, behavior, cause, .. } => {
             let (line, log) = (i.map(|i| lines[i]), i.and_then(name_of));
-            (TraceKind::Error { message, location, line, log }, behavior)
+            let cause = Some(cause.name());
+            (TraceKind::Error { message, location, cause, line, log }, behavior)
         }
     };
     let (sends, unmatched_receives) = match checked {
@@ -1376,7 +1387,7 @@ pub fn trace_error(
         sends: None,
         unmatched_receives: None,
         log: None,
-        outcome: TraceKind::Error { message, location, line: None, log: None },
+        outcome: TraceKind::Error { message, location, cause: None, line: None, log: None },
         states: 0,
         matched: 0,
         most: 0,
