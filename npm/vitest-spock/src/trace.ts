@@ -182,6 +182,12 @@ class TraceBuilder implements Trace {
     return this;
   }
 
+  /** A line of the system's own log, for the model's `log` action (RFD0008 Slice 2). */
+  line(value: unknown, state?: TraceState): this {
+    this.#lines.push(state === undefined ? { line: value } : { line: value, state });
+    return this;
+  }
+
   push(line: TraceLine): this {
     this.#lines.push(line);
     return this;

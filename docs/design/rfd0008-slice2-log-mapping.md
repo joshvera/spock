@@ -1,6 +1,7 @@
 # RFD0008 Slice 2: logs in the system's own terms (design draft)
 
-- Status: draft for review, not yet built. Branch `rfd0008-slice2-mapping` off upstream `bf4484d`.
+- Status: phase A built (branch `rfd0008-slice2-mapping`, merged into `test-generation`); phase B
+  designed, not built. "As built" below says where the build differs from the draft.
 - Research behind it: "Trace log mapping design" (project report), with notes on TLA+ trace
   validation (EWD998ChanTrace, CCF, etcd), Lamport's interface refinement, other tools
   (PObserve, Spec Explorer, Mocket, quint-connect, ...), and Leo's issues #37 to #53.
@@ -73,22 +74,30 @@ model ewd998_trace {
 }
 ```
 
-(Pattern syntax above is illustrative; or-patterns and nested `..` may need spelling out.)
+The pattern syntax above is a sketch; the built port is
+`crates/spock/tests/fixtures/ewd998_trace/ewd998_chan_trace.spock`.
 
-Rules the front end checks (the mapper is an ordinary action plus these):
+### As built (phase A)
 
-1. **No forged states.** Every path yields `self` (a stutter) or a state bound from a call
-   of an action on `self` or on a state bound so (`let t = self.a(..); ... t`). A struct
-   literal of the state type is an error. So each step is computed by the spec.
-2. **Only steps of `next`.** Each action called must name steps of `next` (`step_actions`,
-   the existing `NAMES_NO_STEP` rule). At run time the engine also checks each step `s -> t`
-   is a successor of `next` from `s` named `a(args)`: a direct call can skip a guard that
-   `next` puts around it (EWD998's `system` requires `i != 0` before `pass_token(i)`).
-3. **The step is named by the call that bound it**, tail or not (`let t = self.send_msg(snd);
-   require ..; t` is `send_msg(snd)`). This is what #45 asks for: the witness shows the
-   action the mapper called, the public one, not an inner one it reaches.
-4. **`require` on the line, on `self`, and on bound states** is how a line says what it saw;
-   `any`, `match` and `if` branch. Every branch that survives goes in the set.
+- **A line's steps are the mapper's successors that `next` also takes, or the state itself
+  (a stutter).** That is TLC's `TraceSpec`: `[Next \/ UNCHANGED vars]_vars` and the line's
+  `IsX`. So a forged state, or a call that skips a guard `next` puts around it, matches
+  nothing; the front end needn't forbid either. A line with no such step diverges, and
+  its miss says so (`Why::NotNext`: "maps the line only to states no step of next reaches").
+- **Static check:** the mapper's shape (`(self, line) -> State`, not `init` or `next`), and
+  no call on a state another call gave (chains are phase B).
+- **Step names come from `next`**, as in slice 1: the witness shows the innermost action
+  `next` names (`incr(a)`), with `// line N`. Naming a step by the mapper's call (#45) is
+  not built: it needs the engine to carry the mapper's call site with its successor.
+- **The contract:** no new `Event` field. A line is an `Event` that names the model's
+  `log` action with one argument, the line: `action: Some((log, [Seen::Is(line)]))`. The
+  reader turns `{"line": .., "state": ..}` into it. `Model.log: Option<ActionId>` is the
+  only addition to `spock_ir`.
+- **The start:** a log whose first line is a mapped line starts at an initial state no
+  line names (event line 0, printed `// start`).
+- **Engine:** the mapper is compiled once as an entry with one parameter register
+  (`Compiled.log`, `Vm::run_with`); per state, its successors go in a set, and `next`'s
+  successors in that set match. Both backends; the CLI tests pass with `SPOCK_VM=1`.
 
 ## Phases
 
@@ -96,23 +105,12 @@ Rules the front end checks (the mapper is an ordinary action plus these):
 mapper is a stutter or exactly one call. Two calls in a row (`self.a().b()`) are an error
 that points to phase B.
 
-- `spock_ir` (contract, announce to the front end): `Model.log: Option<ActionId>`; `Event`
-  gains `mapped: Option<Value>` (the line's value) with `action: None`, `state: Unknown`.
-  One `Event` per source line, `Event.line` its line.
-- Front end: `log = State::f;` in a model; checks 1 to 3; `spock_types::trace` decodes each
-  line as a value of `L` when the model has `log` (spock's JSON value encoding, as Slice 1
-  reads arguments). No init line: the model's `init` (a trace model can restrict it).
-- Engine: compile the mapper as one more entry, taking the line as an argument (interned,
-  as Slice 1 interns what a trace saw; no per-line compiling). `Session::push` on a mapped
-  event: close under `hidden`, run the mapper from each state, keep successors that pass
-  check 2, deduplicate. Witness states say `// line N via from_log: send_msg(1)`.
-- Reports keep three outcomes apart (PObserve, Mocket and quint-connect all do; TLC can't):
-  a line that doesn't decode is an input error (150); a mapper step that isn't a step of
-  `next` is a mapping error (150, naming the mapper's arm); no branch fits from any state
-  is a divergence (14), with misses per arm ("Send/Pl: send_msg(2) enabled but no successor
-  grows inbox[3]"). The report names the mapper (#53: a mapped match must not read as a
-  match on spec-terms lines) and gives the set's size per line (TV §4.5: a loose mapper
-  explains wrong runs away; the size makes that visible).
+- Built as above. Exit codes: a line that doesn't decode is an input error (150); a mapper
+  that fails (a `match` with no arm, an overflow) is an error at its line (150); a line no
+  branch maps to a step of `next` is a divergence (14), with misses from up to 3 states:
+  maps to nothing, maps only to states `next` doesn't reach, or maps to steps whose states
+  differ from what the line saw.
+- Not built yet: naming the mapper in the summary (#53), and coverage by mapper arm.
 
 **Phase B (designed now, built after A):** chains and batches.
 
@@ -150,76 +148,47 @@ that points to phase B.
   in phase A; the set keeps both until a later line decides. Cheaper still if Star logs
   whether a run started (Temporal returns the run; worth checking).
 - `trusted.inbox.take`, a batch: phase B's `for`, or in phase A a spec action `take_batch`.
-- Decoding: Star writes `{"event":"trusted.admit","deliveryId":..}` (tag inside, dotted
-  names), and EWD998 `{"event":"<",.."msg":{"type":"pl"}}`. Spock has no strings and
-  reads serde's outer tag (`{"Recv": {..}}`), so these need a tag table (below).
+- Decoding is the host's (RFD0014: "The adapter owns transport parsing, source identity,
+  allowlisting, natural-event projection"). Star's `{"event":"trusted.admit",..}` becomes
+  `{"line": {"Admit": {..}}}` in a mapper: `spock_trace::try_from_json_logs` in Rust, or
+  `captureConsole({ mapper })` returning `{ line }` in TypeScript. A record the mapper is
+  meant to understand and can't is an error (`Mapped::Invalid`, or a throw kept in
+  `capture.unmapped`), never a silent skip; unrelated ones are skipped explicitly.
 
-### Decoding: a tag table in the model
+### Rejected: a tag table in the model
 
-Strings appear only in the table, never as spock values, so the language stays without
-`String`. The table lives in the model next to `log`, as `hidden` does: it says how the
-system writes its log.
-
-```rust
-model star_trace {
-    init = State::init;
-    next = State::next;
-    log = State::from_log;
-    decode Line by "event" {
-        "trusted.admit" => Admit,
-        "trusted.inbox.take" => InboxTake,
-        "orch.inbox.event" => InboxEvent,
-        "orch.heartbeat" => skip,          // known, carries nothing the spec models
-    }
-    decode Line.InboxEvent.delivery_id = "deliveryId";   // a key renamed
-}
-
-model ewd998_trace {
-    // ..
-    decode Line by "event" { "<" => Recv, ">" => Send, "d" => Deactivate }
-    decode LogMsg by "type" { "tok" => Tok, "pl" => Pl, "trm" => Trm }
-    decode Color { "white" => White, "black" => Black }
-}
-```
-
-- `decode T by "k" { "s" => Ctor, .. }`: a variant `T` read from an object whose key `k`
-  names the constructor, its fields beside it (serde's internally tagged). Without `by`,
-  strings name payload-free constructors or atoms.
-- `skip` drops a known line. A tag the table doesn't list is a decode error (exit 150):
-  RFD0014 asks that unrelated input be told apart from an invalid marked event, and never
-  skipped silently.
-- Keys the line type lacks are ignored (logs carry timestamps, ids, hosts); a key it has
-  and the line lacks is an error unless its type is `Option` (then `None`). Renames go
-  field by field, as above.
-- It is front end only (`spock_types::trace` and the model parser); the engine sees
-  values of `L`. `spock types --lang ts` can print the table as the TS union the system
-  already logs, so Star's schema and the spec are checked against each other by `tsc`.
-- Recommended for Phase A: it is small, it is what lets Star run `spock trace` on its logs
-  with no adapter, and EWD998's log needs it too.
+`decode Line by "event" { "trusted.admit" => Admit, .. }` beside `log` would let `spock
+trace` read raw logs with no host code. Rejected for now: RFD0014 gives decoding to the
+adapter, Leo has built only host-side mappers, and RFD0001 keeps strings out of spock. It
+touches only the reader, so it can come later without changing the mapper or the engine.
 
 ## Slice 3
 
-- One `Event` per source line, in phases A and B (steps inside a line are positions
-  `(line, k)` in the witness only), so Slice 3's edges target lines.
-- Correlation keys are fields of the line value (`Event.mapped`), such as Star's
-  `delivery_id`: Slice 3's join rules name a field path of `L`. The mapper never sees
-  ordering fields; it is a function of (state, line) with no memory across lines, so any
-  interleaving Slice 3 picks can call it.
+- Merged: each log given with `--log NAME=PATH` may be a mapped log. Its lines' `sends`,
+  `receives` and `clock` sit beside `line`, and order it as any log's do. The mapper is a
+  function of (state, line) with no memory across lines, so any order Slice 3 tries can
+  call it. Join keys are still read from those JSON keys; naming a field of the line value
+  (`delivery_id`) instead is a Slice 3 follow-up.
 
-## EWD998ChanTrace acceptance test
+## EWD998ChanTrace acceptance test (passes)
 
-- Fixture: the tlaplus/Examples `.ndjson` (655 lines, N = 5) with the header dropped and
-  ordered as TLC orders it (`CausalOrder`, vector clocks) by a script kept beside it; the
-  tag table reads its lines as written. Slice 3 later reads the per-node order itself.
-- Model: `hidden = []` (TLC's trace spec has none), no `state_constraint` (it would cut
-  real trace states), `init` all active and white.
-- Pass: spock accepts it as TLC does, and rejects the same mutated copies TLC rejects
-  (swap two lines, drop a send, change a token's q or color, a failure line).
+- `crates/spock/tests/fixtures/ewd998_trace/`: the port of `EWD998ChanTrace.tla` (a `match`
+  arm per `IsX`; `IsRecvToken` is a stutter or a step of `next` that leaves the token at the
+  receiver, as TLC allows), the log in TLC's causal order (dumped by TLC), and how it was
+  compared. `hidden = []`, no state constraint, `init` all active and white.
+- spock accepts the log: 655 states, at most 5 candidates at a line, 11,138 successors,
+  0.14 s. TLC: 659 distinct states, 11,147 generated, depth 655.
+- On 51 mutants (token q and color, swapped and dropped lines, receivers, deactivated
+  nodes, failures), spock and TLC (tla2tools v1.8.0, the trace spec with the log in file
+  order) agree on every verdict, 17 accepted and 34 rejected, and reject at the same line.
+  `tests/trace_ewd998.rs` keeps 12; `spock_trace/tests/ewd998_log.rs` decodes the raw log
+  with a Rust mapper and checks it.
 
-## Open decisions (recommended default first)
+## Decisions
 
 1. Settled (Josh, Dec 5): `log = State::f;` in the model.
-2. Settled (Josh, Dec 5): Phase A forbids chains; Phase B makes them real steps.
-3. A tag table in the model (above), in Phase A, vs a host adapter.
-4. Mapping errors exit 150 with their own message (vs a new exit code).
-5. A mapped log has no init line; the model's `init` starts it.
+2. Settled (Josh, Dec 5): phase A forbids chains; phase B makes them real steps.
+3. Settled (Josh, Dec 5): decoding on the host; the tag table is rejected for now.
+4. As built: a step `next` doesn't take matches nothing (TLC's semantics), not an error.
+5. As built: a mapped log has no init line; the model's `init` starts it.
+6. Open: naming steps by the mapper's call (#45), and the mapper in the summary (#53).
