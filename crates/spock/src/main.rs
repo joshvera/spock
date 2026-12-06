@@ -106,9 +106,13 @@ enum Command {
 enum Cover {
     /// Every action of `next`.
     Actions,
-    /// Every action of `next`, and each of its `require`s: a state where that require alone
-    /// refuses an input (RFD0016).
-    Requires,
+    /// Every action of `next`, and each of its guards (`require`s, a conjunction's parts
+    /// apart): a state where that guard alone disables an input (RFD0016).
+    Guards,
+    /// Every action of `next`, and each `require` with `||`: N+1 rows of its conditions'
+    /// values (Robin's Rule), each with a state where the conditions take them, so each
+    /// condition is shown to decide the require alone (RFD0016).
+    Conditions,
 }
 
 #[derive(clap::Args)]
@@ -148,8 +152,8 @@ struct CheckArgs {
     cover: Option<Cover>,
     /// With `--cover`, write each behavior's inputs to DIR as a case for implementation
     /// tests, in spock-pin's format (`[{action, args}]`): `ACTION.json` for each action, and
-    /// `ACTION.requireK.json` for each require's goal, ending in the input it refuses. An
-    /// existing case is never replaced.
+    /// `ACTION.guardK.json` (`ACTION.guardK.partP.json`) for the Kth require, ending in the
+    /// input it disables. An existing case is never replaced.
     #[arg(long, value_name = "DIR", requires = "cover")]
     pin: Option<std::path::PathBuf>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
@@ -274,12 +278,46 @@ fn check(args: CheckArgs) -> ExitCode {
         };
         return prove::run_symbolic(spec, &source, &program, options, args.json);
     }
+    if let Some(Cover::Conditions) = args.cover {
+        let (report, covered) = spock_engine::conditions::cover_conditions(&program, &options);
+        let color = in_color(&std::io::stdout());
+        let sources =
+            Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+        let (coverage, decisions) = match covered {
+            Some((c, d)) => (Some(c), d),
+            None => (None, vec![]),
+        };
+        let text_of = |span| require_text(&sources, span);
+        if args.json {
+            let location = match &report.outcome {
+                Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+                _ => None,
+            };
+            let text = json::conditions_report(
+                spec,
+                &program,
+                &report,
+                coverage.as_ref(),
+                &decisions,
+                &text_of,
+                location,
+            );
+            println!("{text}");
+        } else {
+            print!("{}", spock_report::check(&sources, &report));
+            if let Some(coverage) = &coverage {
+                print!("{}", coverage_text(&program, coverage));
+            }
+            print!("{}", conditions_text(&program, &decisions, &text_of));
+        }
+        return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
+    }
     let (report, coverage, requires) = match args.cover {
-        Some(Cover::Actions) => {
+        Some(Cover::Actions) | Some(Cover::Conditions) => {
             let (report, coverage) = spock_engine::cover_actions(&program, &options);
             (report, coverage, None)
         }
-        Some(Cover::Requires) => {
+        Some(Cover::Guards) => {
             let (report, covered) = spock_engine::requires::cover_requires(&program, &options);
             match covered {
                 Some((coverage, requires)) => (report, Some(coverage), Some(requires)),
@@ -362,13 +400,14 @@ fn coverage_text(program: &Program, coverage: &spock_engine::Coverage) -> String
         let _ =
             writeln!(text, "  {}: {steps} step{}", name(*id), if steps == 1 { "" } else { "s" });
     }
+    let missed = if coverage.complete { "unreachable" } else { "not reached within the budget" };
     for id in &coverage.unreachable {
-        let _ = writeln!(text, "  {}: unreachable", name(*id));
+        let _ = writeln!(text, "  {}: {missed}", name(*id));
     }
     text
 }
 
-/// `--cover requires` for a terminal: each require, with the length of the behavior to its
+/// `--cover guards` for a terminal: each guard, with the length of the behavior to its
 /// goal and the input it refuses there.
 fn requires_text(
     sources: &Sources,
@@ -378,7 +417,7 @@ fn requires_text(
     use std::fmt::Write as _;
     let reached = requires.iter().filter(|g| g.witness.is_some()).count();
     let mut text = String::new();
-    let _ = writeln!(text, "coverage: {reached} of {} requires have a goal", requires.len());
+    let _ = writeln!(text, "coverage: {reached} of {} guards have a goal", requires.len());
     if requires.first().is_some_and(|g| g.form == spock_engine::requires::Form::ShortCircuit) {
         let _ = writeln!(
             text,
@@ -406,11 +445,112 @@ fn requires_text(
             None => {
                 let _ = writeln!(
                     text,
-                    "  {name} require {}{} ({cond}): unreachable from next's calls",
+                    "  {name} require {}{} ({cond}): {}",
                     goal.index,
-                    part(goal.part)
+                    part(goal.part),
+                    if goal.complete {
+                        "unreachable from next's calls"
+                    } else {
+                        "not reached within the budget"
+                    }
                 );
             }
+        }
+    }
+    text
+}
+
+/// `--cover conditions` for a terminal: each require with `||`, its rows, and each
+/// condition's pair.
+fn conditions_text(
+    program: &Program,
+    decisions: &[spock_engine::conditions::Decision],
+    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
+) -> String {
+    use spock_engine::conditions::{Form, RowKind};
+    use std::fmt::Write as _;
+    let one_line =
+        |s: Option<String>| s.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut text = String::new();
+    let conds: usize = decisions.iter().map(|d| d.conditions.len()).sum();
+    let paired: usize = decisions.iter().map(|d| d.pairs.iter().flatten().count()).sum();
+    let unmet: usize = decisions.iter().map(|d| d.unmet.len()).sum();
+    let _ = writeln!(
+        text,
+        "conditions: {paired} of {conds} conditions in {} decisions have a pair; \
+         {unmet} MUMCUT points unreached",
+        decisions.len()
+    );
+    for d in decisions {
+        let name = &program.actions[d.action.index()].name;
+        let form = match d.form {
+            Form::UniqueCause => "",
+            Form::Masking => " (masking)",
+        };
+        let part = d.part.map(|p| format!(" part {p}")).unwrap_or_default();
+        let within = match d.within {
+            Some(q) => {
+                let q = one_line(text_of(q));
+                let q = if q.len() > 60 {
+                    format!("{}...", &q[..q.floor_char_boundary(57)])
+                } else {
+                    q
+                };
+                format!(", in some binding of `{q}`")
+            }
+            None => String::new(),
+        };
+        let _ = writeln!(
+            text,
+            "  {name} require {}{part}{within} ({}){form}:",
+            d.index,
+            one_line(text_of(d.span))
+        );
+        for (c, span) in d.conditions.iter().enumerate() {
+            let pair = match d.pairs[c] {
+                Some((a, b)) => format!("rows {} and {}", a + 1, b + 1),
+                None => "no reachable pair".to_string(),
+            };
+            let label = d.labels[c].as_deref().map(|l| format!("{l} ")).unwrap_or_default();
+            let _ = writeln!(text, "    c{} {label}{}: {pair}", c + 1, one_line(text_of(*span)));
+        }
+        for (r, row) in d.rows.iter().enumerate() {
+            let values: String = row
+                .values
+                .iter()
+                .map(|v| match v {
+                    Some(true) => 'T',
+                    Some(false) => 'F',
+                    None => '-',
+                })
+                .collect();
+            let reach = match &row.witness {
+                Some((trace, probe)) => {
+                    let args: Vec<String> =
+                        probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
+                    format!(
+                        "{} steps, then {name}({}) {}",
+                        trace.len().saturating_sub(1),
+                        args.join(", "),
+                        if row.outcome { "taken" } else { "refused" }
+                    )
+                }
+                None => "unreachable".to_string(),
+            };
+            let kind = match row.kind {
+                RowKind::Planned => "",
+                RowKind::Replacement => " (replacement)",
+                RowKind::Mumcut => " (MUMCUT)",
+            };
+            let _ = writeln!(
+                text,
+                "    row {} {values} -> {}{kind}: {reach}",
+                r + 1,
+                if row.value { 'T' } else { 'F' },
+            );
+        }
+        for point in &d.unmet {
+            let _ = writeln!(text, "    unreached: {point}");
         }
     }
     text
@@ -441,14 +581,14 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
     for entry in coverage["actions"].as_array().into_iter().flatten() {
         cases.push((format!("{}.json", short(&entry["action"])), inputs(&entry["trace"])));
     }
-    for entry in coverage["requires"].as_array().into_iter().flatten() {
+    for entry in coverage["guards"].as_array().into_iter().flatten() {
         if entry["probe"].is_null() {
             continue;
         }
         let mut steps = inputs(&entry["trace"]);
         steps.push(entry["probe"].clone());
         let part = entry["part"].as_u64().map(|p| format!(".part{p}")).unwrap_or_default();
-        let name = format!("{}.require{}{part}.json", short(&entry["action"]), entry["require"]);
+        let name = format!("{}.guard{}{part}.json", short(&entry["action"]), entry["require"]);
         cases.push((name, steps));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;

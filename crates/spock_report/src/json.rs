@@ -295,10 +295,19 @@ pub fn coverage_report(
                 serde_json::json!({ "action": name(*id), "trace": steps })
             })
             .collect();
-        let unreachable: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
+        // Actions no state found takes: unreachable after a complete search, or not reached
+        // before the budget (`--max-distinct`) stopped it.
+        let missed: Vec<String> = coverage.unreachable.iter().map(|id| name(*id)).collect();
+        let (unreachable, not_reached) =
+            if coverage.complete { (missed, Vec::new()) } else { (Vec::new(), missed) };
         map.insert(
             "coverage".into(),
-            serde_json::json!({ "actions": actions, "unreachable": unreachable }),
+            serde_json::json!({
+                "complete": coverage.complete,
+                "actions": actions,
+                "unreachable": unreachable,
+                "budget_exhausted": not_reached,
+            }),
         );
     }
     to_string(&json)
@@ -347,17 +356,101 @@ pub fn requires_report(
                         trace.iter().map(|state| Step { program, state }).collect();
                     let args: Vec<JsonValue> = each(program, &probe.args).collect();
                     value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
+                    value["outcome"] = "reached".into();
                     value["probe"] = serde_json::json!({
                         "action": program.actions[goal.action.index()].name,
                         "args": serde_json::to_value(&args).expect("arguments are JSON"),
                     });
-                } else {
+                } else if goal.complete {
+                    value["outcome"] = "unreachable".into();
                     value["unreachable"] = serde_json::Value::Bool(true);
+                } else {
+                    value["outcome"] = "budget_exhausted".into();
                 }
                 value
             })
             .collect();
-        cov.insert("requires".into(), serde_json::Value::Array(entries));
+        cov.insert("guards".into(), serde_json::Value::Array(entries));
+    }
+    to_string(&json)
+}
+
+/// [`coverage_report`], with each require with `||`: its conditions, its rows of condition
+/// values with a behavior to each and the input then taken or refused, and each condition's
+/// pair of rows (RFD0016).
+pub fn conditions_report(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    coverage: Option<&spock_engine::Coverage>,
+    decisions: &[spock_engine::conditions::Decision],
+    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
+    location: Option<Location>,
+) -> String {
+    let base = coverage_report(spec, program, report, coverage, location);
+    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
+    if let (Some(_), Some(cov)) =
+        (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut()))
+    {
+        let entries: Vec<serde_json::Value> = decisions
+            .iter()
+            .map(|d| {
+                let name = &program.actions[d.action.index()].name;
+                let rows: Vec<serde_json::Value> = d
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let mut value = serde_json::json!({
+                            "values": row.values,
+                            "value": row.value,
+                            "outcome": row.outcome,
+                            "kind": match row.kind {
+                                spock_engine::conditions::RowKind::Planned => "planned",
+                                spock_engine::conditions::RowKind::Replacement => "replacement",
+                                spock_engine::conditions::RowKind::Mumcut => "mumcut",
+                            },
+                        });
+                        if let Some((trace, probe)) = &row.witness {
+                            let steps: Vec<Step<'_>> =
+                                trace.iter().map(|state| Step { program, state }).collect();
+                            let args: Vec<JsonValue> = each(program, &probe.args).collect();
+                            value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
+                            value["probe"] = serde_json::json!({
+                                "action": name,
+                                "args": serde_json::to_value(&args).expect("arguments are JSON"),
+                            });
+                        } else {
+                            value["unreachable"] = serde_json::Value::Bool(true);
+                        }
+                        value
+                    })
+                    .collect();
+                serde_json::json!({
+                    "action": name,
+                    "require": d.index,
+                    "part": d.part,
+                    "condition": text_of(d.span),
+                    "form": match d.form {
+                        spock_engine::conditions::Form::UniqueCause => "unique_cause",
+                        spock_engine::conditions::Form::Masking => "masking",
+                    },
+                    "within": d.within.and_then(text_of),
+                    "conditions": d
+                        .conditions
+                        .iter()
+                        .zip(&d.labels)
+                        .map(|(s, l)| match l {
+                            Some(l) => Some(format!("{l} {}", text_of(*s).unwrap_or_default())),
+                            None => text_of(*s),
+                        })
+                        .collect::<Vec<_>>(),
+                    "unmet": d.unmet,
+                    "pairs": d.pairs,
+                    "rows": rows,
+                })
+            })
+            .collect();
+        cov.insert("conditions".into(), serde_json::Value::Array(entries));
     }
     to_string(&json)
 }
