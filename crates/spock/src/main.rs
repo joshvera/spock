@@ -333,6 +333,7 @@ fn check(args: CheckArgs) -> ExitCode {
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+    let mut pins = None;
     if let (Some(dir), Some(coverage)) = (&args.pin, &coverage) {
         let entries: Vec<json::RequireEntry<'_>> = requires
             .iter()
@@ -340,9 +341,22 @@ fn check(args: CheckArgs) -> ExitCode {
             .map(|goal| json::RequireEntry { goal, text: None, location: None })
             .collect();
         let text = json::requires_report(spec, &program, &report, Some(coverage), &entries, None);
-        if let Err(message) = pin_cases(dir, &text) {
-            eprintln!("error: {message}");
-            return ExitCode::from(SPEC_ERROR);
+        match pin_cases(dir, &text) {
+            Ok(pinned) => {
+                // A goal the budget didn't reach has no case yet; a larger budget adds it.
+                let missed = if coverage.complete {
+                    0
+                } else {
+                    coverage.unreachable.len()
+                        + requires.iter().flatten().filter(|g| g.witness.is_none()).count()
+                };
+                eprintln!("spock: {}", pinned.summary(dir, missed, coverage.depth));
+                pins = Some(pinned);
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(SPEC_ERROR);
+            }
         }
     }
     if args.json {
@@ -374,6 +388,17 @@ fn check(args: CheckArgs) -> ExitCode {
             }
             (None, _) => json::report(spec, &program, &report, location),
         };
+        let text = match &pins {
+            Some(pins) => {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&text).expect("a report is JSON");
+                if let Some(cov) = value.get_mut("coverage").and_then(|c| c.as_object_mut()) {
+                    cov.insert("pins".into(), pins.json());
+                }
+                serde_json::to_string(&value).expect("a report is JSON")
+            }
+            None => text,
+        };
         println!("{text}");
     } else {
         print!("{}", spock_report::check(&sources, &report));
@@ -383,6 +408,15 @@ fn check(args: CheckArgs) -> ExitCode {
         if let Some(requires) = &requires {
             print!("{}", requires_text(&sources, &program, requires));
         }
+    }
+    if let Some(pins) = pins.as_ref().filter(|p| !p.conflicts.is_empty()) {
+        eprintln!(
+            "error: kept {} existing case{} that the model now pins differently: {}",
+            pins.conflicts.len(),
+            if pins.conflicts.len() == 1 { "" } else { "s" },
+            pins.conflicts.join(", ")
+        );
+        return ExitCode::from(SPEC_ERROR);
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
 }
@@ -568,10 +602,52 @@ fn conditions_text(
     text
 }
 
+/// What `--pin` did with each case, by file name.
+#[derive(Default)]
+struct Pinned {
+    written: Vec<String>,
+    identical: Vec<String>,
+    /// Cases already there that the model now pins differently: kept, and an error.
+    conflicts: Vec<String>,
+}
+
+impl Pinned {
+    fn summary(&self, dir: &std::path::Path, missed: usize, depth: usize) -> String {
+        let mut text = format!(
+            "pinned {} new case{} in {} ({} already there",
+            self.written.len(),
+            if self.written.len() == 1 { "" } else { "s" },
+            dir.display(),
+            self.identical.len() + self.conflicts.len()
+        );
+        if !self.conflicts.is_empty() {
+            text += &format!(", {} different", self.conflicts.len());
+        }
+        text += ")";
+        if missed > 0 {
+            text += &format!(
+                "; {missed} goal{} not reached within the budget (no witness of {depth} inputs \
+                 or fewer) have no case yet",
+                if missed == 1 { "" } else { "s" }
+            );
+        }
+        text
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "written": self.written,
+            "identical": self.identical,
+            "conflicts": self.conflicts,
+        })
+    }
+}
+
 /// Writes the cases of a `--cover` report to `dir`: the inputs of each behavior, never the
 /// states it predicts. A case already there is kept: identical, it's skipped; different, it's
-/// an error, as spock-pin never replaces a regression case.
-fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
+/// reported, as spock-pin never replaces a regression case. A run the budget stopped pins
+/// what it reached, the same cases a full run writes, so a larger budget only adds files.
+fn pin_cases(dir: &std::path::Path, report: &str) -> Result<Pinned, String> {
     use std::io::Write as _;
     let report: serde_json::Value =
         serde_json::from_str(report).map_err(|e| format!("reading the coverage report: {e}"))?;
@@ -604,32 +680,28 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
         cases.push((name, steps));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let mut kept = Vec::new();
+    let mut pinned = Pinned::default();
     for (name, steps) in cases {
         let path = dir.join(&name);
         let text = serde_json::to_string_pretty(&steps).expect("inputs are JSON") + "\n";
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => file
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("writing {}: {e}", path.display()))?,
+            Ok(mut file) => {
+                file.write_all(text.as_bytes())
+                    .map_err(|e| format!("writing {}: {e}", path.display()))?;
+                pinned.written.push(name);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let old = std::fs::read_to_string(&path).unwrap_or_default();
-                if old != text {
-                    kept.push(path.display().to_string());
+                if old == text {
+                    pinned.identical.push(name);
+                } else {
+                    pinned.conflicts.push(name);
                 }
             }
             Err(e) => return Err(format!("writing {}: {e}", path.display())),
         }
     }
-    if !kept.is_empty() {
-        return Err(format!(
-            "kept {} existing case{} that the model now pins differently: {}",
-            kept.len(),
-            if kept.len() == 1 { "" } else { "s" },
-            kept.join(", ")
-        ));
-    }
-    Ok(())
+    Ok(pinned)
 }
 
 /// The source text of `span`.

@@ -815,3 +815,47 @@ fn a_spent_budget_reports_the_same_on_any_number_of_workers() {
     };
     assert_eq!(run("1"), run("4"));
 }
+
+#[test]
+fn pinning_after_a_spent_budget_then_topping_up_equals_one_full_pin() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let (cut, full) = (root.path().join("cut"), root.path().join("full"));
+    let args = ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"];
+    let pin = |dir: &std::path::Path, extra: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend_from_slice(&["--pin", dir.to_str().expect("a path")]);
+        all.extend_from_slice(extra);
+        spock(&all)
+    };
+    let first = pin(&cut, &["--max-distinct", "30"]);
+    assert_ne!(first.code, 0, "{}", first.stderr);
+    assert!(first.stderr.contains("not reached within the budget"), "{}", first.stderr);
+    let written = std::fs::read_dir(&cut).expect("cases").count();
+    assert!(written > 0);
+    // The JSON says what --pin did: here every case is already there.
+    let (code, report) = json(
+        &[&args[..], &["--pin", cut.to_str().expect("a path"), "--max-distinct", "30"]].concat(),
+    );
+    assert_ne!(code, 0, "{report}");
+    let pins = &report["coverage"]["pins"];
+    assert_eq!(pins["written"].as_array().expect("written").len(), 0, "{pins}");
+    assert_eq!(pins["identical"].as_array().expect("identical").len(), written, "{pins}");
+    assert!(pins["conflicts"].as_array().expect("conflicts").is_empty(), "{pins}");
+    // A full run adds the rest and keeps what the cut run wrote.
+    assert_eq!(pin(&cut, &[]).code, 0);
+    assert_eq!(pin(&full, &[]).code, 0);
+    let files = |dir: &std::path::Path| {
+        let mut all: Vec<(String, String)> = std::fs::read_dir(dir)
+            .expect("cases")
+            .map(|e| {
+                let e = e.expect("an entry");
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(e.path()).expect("a case"))
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    assert!(files(&cut).len() > written);
+    assert_eq!(files(&cut), files(&full));
+}
