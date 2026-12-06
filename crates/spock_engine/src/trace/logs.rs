@@ -331,6 +331,7 @@ fn breadth<'m>(
         generated: check.generated,
         elapsed: started.elapsed(),
         outcome,
+        goal: None,
     };
     let initial = match initial(&mut check, machines, shape) {
         Ok(states) => states,
@@ -421,6 +422,7 @@ fn depth<'m>(
         generated: check.generated,
         elapsed: started.elapsed(),
         outcome,
+        goal: None,
     };
     let initial = match initial(&mut check, machines, shape) {
         Ok(states) => states,
