@@ -84,8 +84,10 @@ pub fn run(args: TraceArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options =
-        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let options = Options {
+        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
+        ..defaults
+    };
     let report = spock_engine::validate(&program, &trace, &options);
     let coverage = match &report.outcome {
         Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
