@@ -378,7 +378,7 @@ jobs:
             # Every testbed test, the slow tiers included.
             run: cargo test --locked --workspace
           - name: lossy
-            # Refusals under hidden actions (RFD0017 Q3): research output, not a table
+            # Refusals under hidden actions (F0002 Q3): research output, not a table
             # with an expected file.
             run: cargo xtask refusals | tee refusals.txt
     name: long (${{ matrix.name }})

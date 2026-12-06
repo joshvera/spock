@@ -1,5 +1,5 @@
 //! How big a search of several logs is, and how much an ideal partial-order reduction could
-//! save it (RFD0008 slice 3, RFD0017). A measurement, not an interface: `spock trace` has no
+//! save it (RFD0008 slice 3, F0002). A measurement, not an interface: `spock trace` has no
 //! flag for it. See redteam/perf/multilog/README.md for the cases and the decision rule.
 //!
 //! usage: multilog_stats SPEC MODEL [--depth-first] NAME=PATH...
