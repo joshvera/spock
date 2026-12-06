@@ -69,6 +69,10 @@ pub struct TraceArgs {
     /// keeps each log's and what their `clock`s and `sends`/`receives` ids say is searched.
     #[arg(long, value_name = "NAME=PATH")]
     log: Vec<String>,
+    /// The run delivers at least once: a log may send an id again (a retry), and each
+    /// receive follows its first send. Without it, an id sent twice is an error.
+    #[arg(long, conflicts_with = "trace")]
+    at_least_once: bool,
     /// Search depth first, keeping every (state, position) seen: finds a matching behavior
     /// quickly when lines say little and the model checks no invariant or step property;
     /// otherwise it visits every state, as breadth first does, for the same verdict.
@@ -497,10 +501,13 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
         }
         out
     };
-    let (logs, warnings) = match spock_types::logs(&program, &files) {
+    let sends =
+        if args.at_least_once { spock_types::Sends::AtLeastOnce } else { spock_types::Sends::Once };
+    let (logs, unmatched) = match spock_types::logs(&program, &files, sends) {
         Ok(read) => read,
         Err(diagnostics) => return cannot(&diagnostics[0].message, &render(&diagnostics)),
     };
+    let warnings: Vec<_> = unmatched.iter().map(|u| u.diagnostic.clone()).collect();
     eprint!("{}", render(&warnings));
     let defaults = Options::default();
     let options =
@@ -535,6 +542,14 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
         );
         let named: Vec<(&str, &str)> =
             named.iter().map(|(n, p)| (n.as_str(), p.as_str())).collect();
+        let unmatched: Vec<json::UnmatchedReceive> = unmatched
+            .iter()
+            .map(|u| json::UnmatchedReceive {
+                log: named[u.log as usize].0,
+                line: u.line,
+                id: &u.id,
+            })
+            .collect();
         let checked = match &args.trace {
             Some(path) => json::Checked::Trace { path },
             None => json::Checked::Logs {
@@ -542,6 +557,11 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
                 of: &of,
                 edges: &edges,
                 frontier: &report.frontier,
+                sends: match sends {
+                    spock_types::Sends::Once => "once",
+                    spock_types::Sends::AtLeastOnce => "at_least_once",
+                },
+                unmatched: &unmatched,
             },
         };
         let mapped = logs.logs.iter().find_map(|l| spock_report::mapped_by(&program, &l.trace));
