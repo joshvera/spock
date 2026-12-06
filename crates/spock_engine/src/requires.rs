@@ -187,11 +187,17 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
         let mut spans = Vec::new();
         requires(&split, &mut spans);
         debug_assert_eq!(spans.len(), places.len());
+        let mut determined = Vec::new();
+        on_one_path(&split, true, &mut determined);
+        debug_assert_eq!(determined.len(), places.len());
         for (k, span) in spans.into_iter().enumerate() {
             let (index, part) = places[k];
             let negated = ActionId(out.actions.len() as u32);
             let mut body = split.clone();
             negate(&mut body, k, &mut 0, bool_ty, form);
+            if determined[k] {
+                keep_path(&mut body, k, &mut 0);
+            }
             out.actions.push(Action {
                 name: format!("{}#{}", original.name, k + 1),
                 params: original.params,
@@ -212,18 +218,27 @@ pub(crate) fn augment(program: &Program, form: Form, base: usize) -> (Program, V
                 .collect();
             let enabled =
                 |a: ActionId| Expr { kind: ExprKind::Enabled(a, args.clone()), ty: bool_ty, span };
-            let cond = Expr {
-                kind: ExprKind::Binary(
-                    BinOp::And,
-                    Box::new(enabled(negated)),
-                    Box::new(Expr {
-                        kind: ExprKind::Unary(UnOp::Not, Box::new(enabled(action))),
-                        ty: bool_ty,
-                        span,
-                    }),
-                ),
-                ty: bool_ty,
-                span,
+            // A require with no choice above it is reached by one path, which the arguments
+            // decide. With the branches off that path stopped, the negated action is enabled
+            // only where that path reaches the require and it fails, where the action stops,
+            // so `enabled(a)`, which evaluates the whole action and builds its successor, is
+            // left out. (Claude-written argument, unreviewed.)
+            let cond = if determined[k] {
+                enabled(negated)
+            } else {
+                Expr {
+                    kind: ExprKind::Binary(
+                        BinOp::And,
+                        Box::new(enabled(negated)),
+                        Box::new(Expr {
+                            kind: ExprKind::Unary(UnOp::Not, Box::new(enabled(action))),
+                            ty: bool_ty,
+                            span,
+                        }),
+                    ),
+                    ty: bool_ty,
+                    span,
+                }
             };
             let this = args[0].clone();
             out.actions.push(Action {
@@ -263,6 +278,63 @@ fn requires(step: &Step, out: &mut Vec<Span>) {
         out.push(cond.span);
     }
     each_child(step, &mut |s| requires(s, out));
+}
+
+/// For each require of `step`, in `requires`' order, whether every evaluation of the action
+/// that reaches it takes the one path there: no `any`, choice, bind or random draw above it,
+/// only `let`s, `if`s and `match`es, which the same arguments decide the same way.
+fn on_one_path(step: &Step, determined: bool, out: &mut Vec<bool>) {
+    if let Step::If { otherwise, .. } = step
+        && matches!(**otherwise, Step::Stop)
+    {
+        out.push(determined);
+    }
+    let below = determined
+        && matches!(
+            step,
+            Step::Let { .. } | Step::If { .. } | Step::Match { .. } | Step::Yield(_) | Step::Stop
+        );
+    each_child(step, &mut |s| on_one_path(s, below, out));
+}
+
+/// Stops every branch of `step` that doesn't lead to its `k`th require, counting from
+/// `seen`, in `requires`' order: the other arms of the `if`s and `match`es above it. Returns
+/// whether `step` holds that require. Only for a require `on_one_path`.
+fn keep_path(step: &mut Step, k: usize, seen: &mut usize) -> bool {
+    match step {
+        Step::If { then, otherwise, .. } if matches!(**otherwise, Step::Stop) => {
+            let me = *seen;
+            *seen += 1;
+            me == k || keep_path(then, k, seen)
+        }
+        Step::If { then, otherwise, .. } => {
+            if keep_path(then, k, seen) {
+                **otherwise = Step::Stop;
+                true
+            } else if keep_path(otherwise, k, seen) {
+                **then = Step::Stop;
+                true
+            } else {
+                false
+            }
+        }
+        Step::Match { arms, .. } => {
+            let Some(at) = arms.iter_mut().position(|(_, arm)| keep_path(arm, k, seen)) else {
+                return false;
+            };
+            for (i, (_, arm)) in arms.iter_mut().enumerate() {
+                if i != at {
+                    *arm = Step::Stop;
+                }
+            }
+            true
+        }
+        _ => {
+            let mut found = false;
+            each_child_mut(step, &mut |s| found = keep_path(s, k, seen) || found);
+            found
+        }
+    }
 }
 
 /// The conjuncts of `e`: `a && b && c` is `a`, `b` and `c`, in order.
