@@ -338,7 +338,7 @@ about 83% of delta debugging's size, for about 20 times the calls [HYP].
 | Multi-Paxos (`small`, 144 inputs), `refuse-later-notice` | 17 to 11 inputs; 1.8 s | 11 to 12 inputs; 128 s |
 
 Normalizing tries every input of the model at every position, so `best`'s cost grows with
-`Action::all()`. Q4 proposes `delete` by default and `best` once per bug, when pinning.
+`Action::all()`. The default is `jump`, and `best` once per bug, when pinning (Settled 1).
 
 On Paxos, every bug is caught by some walk, including `refuse-skipped-ballot`, which only
 RFD0016's every-input probes otherwise catch; its shrunk case is 2 inputs. The correct
@@ -376,7 +376,7 @@ the passing case passes, which is `examples/README.md`'s acceptance rule.
 fails. `spock reach` asks the model for shorter ways to the same place:
 
 ```
-spock reach X.spock --inputs PIN [--goal state|rest] [--model NAME] [--max-distinct N] --json
+spock reach X.spock --inputs PIN [--goal rest|state] [--model NAME] [--max-distinct N] --json
 ```
 
 It replays the pin's inputs in the model, then searches breadth-first for a shortest
@@ -438,8 +438,8 @@ as each `spock reach` on `small` takes about a second.
 - **Repair rather than reject.** Rejecting a candidate whose deletion disables a later
   input is PropEr's way [PRS]. Repairing finds two-at-once deletions in one replay:
   repair alone reaches the shortest on 41 of 71 against deletion's 28. `delete` stays the
-  fast default (Q4) because on the protocols it reaches the same lengths with fewer
-  `spock trace` calls.
+  fast baseline: on the protocols it reaches the same lengths with fewer `spock trace`
+  calls.
 - **ddmin as a variant, not the default.** On these inputs (under 60 steps) ddmin reaches
   `delete`'s lengths with up to 3 times the candidates on Paxos. It wins on the inbox,
   where two deletions at once are needed; `best` covers that case.
@@ -471,8 +471,38 @@ as each `spock reach` on `small` takes about a second.
 
 ## Unresolved questions
 
-### Before acceptance (for Leo)
+### Settled (by Josh Vera, 2026-12-06)
 
+1. **Which variant by default.** Settled, (a): `jump` shrinks in the test loop, and `best`
+   shrinks a case once per bug, when writing its pin. `jump` reaches the shortest on 50 of 71
+   walks for `delete`'s median 5 candidates; `best` gets 66 of 71, but takes 128 s against
+   `delete`'s 2 s a case on Multi-Paxos. The alternatives were `delete` in the loop (no
+   second engine command) and `best` always.
+2. **The shape of the jump.** Settled, (a): `spock reach`, a command of its own, beside
+   `spock walk`:
+
+   ```
+   spock reach X.spock --inputs PIN [--goal rest|state] [--model NAME] [--max-distinct N] --json
+   ```
+
+   - It reads a pin, the bare `[{action, args}]` array spock-pin and `--pin` write, and
+     prints, for each place in it, a shortest behavior as `spock check --json` writes a
+     trace, so a jump's prefix is a pin too.
+   - `--goal rest` is the default: any state the rest of the inputs replays from. `state`
+     (the exact state) stays as an option; it gained nothing on these models.
+   - A `--max-distinct` stop is not an error: the places it didn't reach are `null`, and
+     `complete` is false, as RFD0016's budget-stopped `--cover` keeps what it reached.
+   - It refuses a model with a symmetry, whose shortest behavior is to a class of states.
+   - It stays separate from `walk`, which takes a seed and no inputs; both are ways to get
+     inputs from a model, and neither needs `check`'s search of the whole state space.
+
+   The alternatives were a `spock check` option taking a pin as its goal, and a generated
+   seek model per place. A seek model needs one model and one search per place where
+   `reach` answers every place in one search, and "a state the rest of the inputs replays
+   from" is not a state predicate a seek model can write. A `check` option would give
+   `check` a second kind of goal with its own output.
+
+### Before acceptance (for Leo)
 1. **Where shrinking lives.**
    - (a) beside the driver, as spock-pin lives beside `spock check`: a harness calls
      `spock walk` and `spock trace`;
@@ -481,11 +511,13 @@ as each `spock reach` on `small` takes about a second.
    Recommendation (a). The driver is the user's code either way, both checks exist, and the
    testbed built it with no engine change but `walk` and `reach`. (b) needs a driver
    protocol (inputs in, observations out) that RFD0013 doesn't have yet.
-2. **How a walk reaches upstream.** `walk` and `reach` are the only engine changes.
+2. **How a walk reaches upstream.** `walk` and `reach` are the only engine changes, and
+   `reach`'s form is settled.
    - (a) a `spock walk` command, as on the fork;
    - (b) a strategy of `spock check --cover`, beside `shortest`.
 
-   Recommendation (a): a walk has no goal and needs none of `check`'s search. Either way,
+   Recommendation (a): a walk has no goal and needs none of `check`'s search, as `reach`
+   (Settled 2). Either way,
    the shrinker relies on two things `trace` does today and no RFD promises: an
    inputs-only line asks whether the model takes that input, and the report says how many
    states a line could be in. Should RFD0008 state both?
@@ -497,15 +529,7 @@ as each `spock reach` on `small` takes about a second.
    Recommendation (a), pending a run with two bugs in one implementation. Either way the
    values are recorded in the read, not matched. And a shorter input that shows another
    signature: count it, as today, or keep it as its own case, as Hypothesis does [HM]?
-4. **Which variant by default.**
-   - (a) `jump` in the test loop, and `best` once per bug, when writing a pin;
-   - (b) `delete` in the test loop, and `best` when writing a pin;
-   - (c) `best` always.
-
-   Recommendation (a). `jump` reaches the shortest on 50 of 71 for `delete`'s median 5
-   candidates; `best` gets 66 of 71 but takes 128 s against `delete`'s 2 s a case on
-   Multi-Paxos. (b) avoids `spock reach`, a second engine command, if Q7 drops it.
-5. **Pins that a shorter shrink supersedes.** Under a signature directory, pins are
+4. **Pins that a shorter shrink supersedes.** Under a signature directory, pins are
    content-addressed and created new, so a directory only grows. RFD0016 Q5 makes a
    changed goal pin an error.
    - (a) keep every pin; a person deletes the longer one when reviewing the shorter;
@@ -514,24 +538,13 @@ as each `spock reach` on `small` takes about a second.
    Recommendation (a), as spock-pin never removes a case. The signature hash needs a fixed
    serialization (today it hashes a debug string), so renaming a field moves the
    directory; that is a rewrite a person should see.
-6. **How a walk picks.**
+5. **How a walk picks.**
    - (a) uniformly among the successors that change the state;
    - (b) uniformly among the actions enabled, then among their arguments.
 
    Recommendation (a) for now, measured. (b) would give an action with few arguments as
    many steps as one with many; on Multi-Paxos, where 144 inputs share a few actions, two
-   bugs are caught by no walk in 20, and (b) is the first thing to try there.
-7. **The shape of the jump.** It needs a shortest behavior to each place in a case.
-   - (a) `spock reach`, a command of its own, as on the fork;
-   - (b) a `spock check` option naming the goal as a pin of inputs;
-   - (c) a generated seek model per place, run by `spock check`.
-
-   Recommendation (a). One search answers every place in a case, which (c) would need a
-   model and a search for each; and its goal, "a state the rest of the inputs replays
-   from", is not a state predicate a seek model can write. Should `reach` and `walk` share
-   a command, as two ways to get inputs from a model?
-
-### During implementation
+   bugs are caught by no walk in 20, and (b) is the first thing to try there.### During implementation
 
 - **Slippage.** Run two seeded bugs in one implementation (two inbox bugs together) and
   count shrinks that end at the other bug's signature.
