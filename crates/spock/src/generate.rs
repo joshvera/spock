@@ -306,12 +306,20 @@ fn search_inventory(
     if args.search || args.test.is_some() {
         let options =
             Options { workers: 1, progress: false, max_distinct: Some(args.max_distinct) };
-        let (report, covered) = spock_engine::cover::cover(program, &options, families);
+        // As upstream: probes aren't searched under step constraints. `check --cover` searches
+        // guard goals there (F0005), which stays fork-only until proposed upstream.
+        let stepped = !program.model.step_constraints.is_empty();
+        let searched: &[Family] = if stepped { &[Family::Actions] } else { families };
+        let (report, covered) = spock_engine::cover::cover(program, &options, searched);
         model_check = model_report(&args.spec, program, &report);
         failed = covered.is_none();
         if let Some(covered) = covered {
             // Synthetic stuttering probes cannot honor arbitrary step constraints.
-            let unsupported: Vec<Family> = covered.unsupported.iter().map(|(f, _)| *f).collect();
+            let unsupported: Vec<Family> = if stepped {
+                families.iter().copied().filter(|f| *f != Family::Actions).collect()
+            } else {
+                covered.unsupported.iter().map(|(f, _)| *f).collect()
+            };
             let failed_families: Vec<Family> = if covered.failure.is_some() {
                 families.iter().copied().filter(|f| *f != Family::Actions).collect()
             } else {
