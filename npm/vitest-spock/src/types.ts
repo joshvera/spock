@@ -9,6 +9,12 @@ export type TraceLine = Readonly<{
   action?: string | undefined;
   args?: TraceArgs | undefined;
   state?: TraceState | undefined;
+  /**
+   * A line of the system's own log, for the model's `log` action to map to the steps it
+   * stands for (RFD0008 Slice 2): a value of the action's line type, in spock's JSON encoding
+   * (`{"Admit": {...}}` for a variant). Goes without `action` and `args`.
+   */
+  line?: unknown;
 }>;
 
 /** Source location reported by `spock` diagnostics. */
@@ -184,6 +190,11 @@ export interface Trace {
   step(action: string, argsOrState?: TraceArgs | TraceState | undefined, state?: TraceState | undefined): this;
   /** Record an observation without naming an action (matches any step or stutter). */
   saw(state: TraceState): this;
+  /**
+   * Record a line of the system's own log, for the model's `log` action to map to steps
+   * (RFD0008 Slice 2), with what the code sees of the state after it, if anything.
+   */
+  line(value: unknown, state?: TraceState): this;
   /** Append a raw `TraceLine`. */
   push(line: TraceLine): this;
   /** Return all recorded lines in order. */

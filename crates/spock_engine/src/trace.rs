@@ -18,6 +18,11 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
 
+mod logs;
+
+pub(crate) use logs::validate_logs;
+pub use logs::{Cut, LogsReport, Search};
+
 use crate::{
     Backend,
     clock::Instant,
@@ -114,6 +119,9 @@ pub enum Why {
     /// one with the fewest differences, or the stutter when it is None. `differences` are
     /// where it differs from what the event saw.
     Differs { step: Option<State>, differences: Vec<Difference> },
+    /// The event is a line of the system's own log, and the model's `log` action maps it, from
+    /// this state, only to `step`: a state no step of `next` reaches (RFD0008 Slice 2).
+    NotNext { step: State },
 }
 
 /// A place where a state differs from what an event saw of it.
@@ -342,6 +350,8 @@ struct Model {
     /// Whether the system logs each action, by index: a hidden one it doesn't.
     hidden: Vec<bool>,
     any_hidden: bool,
+    /// The model's `log` action, by index: an event naming it is a line of the system's log.
+    log: Option<u32>,
     max_states: usize,
 }
 
@@ -510,7 +520,8 @@ impl Session {
             generated: 0,
             most: 0,
         };
-        let model = Model { program, store, compiled, steps, hidden, any_hidden, max_states };
+        let log = program.model.log.map(|id| id.0);
+        let model = Model { program, store, compiled, steps, hidden, any_hidden, log, max_states };
         Ok((model, progress))
     }
 
@@ -579,11 +590,22 @@ impl Progress {
     /// Reads `event`, the next of the trace, interning the values it saw, or says why it
     /// can't.
     fn read(&mut self, model: &Model, heap: &mut Heap<'_>, event: &Event) -> Result<(), String> {
+        let first = self.events.is_empty();
+        self.read_as(model, heap, event, first)
+    }
+
+    /// [`Progress::read`], of an event that is a log's first when `first`.
+    fn read_as(
+        &mut self,
+        model: &Model,
+        heap: &mut Heap<'_>,
+        event: &Event,
+        first: bool,
+    ) -> Result<(), String> {
         // The values the events saw are interned, and may be many.
         grow(&model.store);
-        let first = self.events.is_empty();
         let (program, compiled, steps) = (&model.program, &model.compiled, &model.steps[..]);
-        let mut reader = Reader { program, compiled, heap, steps };
+        let mut reader = Reader { program, compiled, heap, steps, log: model.log };
         let line = reader
             .line(event, first)
             .map_err(|message| format!("line {}: {message}", event.line))?;
@@ -700,6 +722,8 @@ struct ArgPat {
 struct Line {
     /// The action the event names, by index, and what it saw of the arguments after `self`.
     action: Option<(u32, Vec<ArgPat>)>,
+    /// For a line of the system's own log: the line, interned, for the model's `log` action.
+    mapped: Option<Word>,
     state: StatePat,
 }
 
@@ -710,6 +734,8 @@ struct Reader<'a, 'h, 's> {
     heap: &'h mut Heap<'s>,
     /// Whether each action names a step, by index.
     steps: &'a [bool],
+    /// The model's `log` action, by index.
+    log: Option<u32>,
 }
 
 impl Reader<'_, '_, '_> {
@@ -717,6 +743,20 @@ impl Reader<'_, '_, '_> {
         let state = self.state(&event.state)?;
         // The first event's action is the model's `init`, if it names one: every initial
         // state is a step of it.
+        if let Some((id, args)) = &event.action
+            && Some(id.0) == self.log
+        {
+            if first {
+                return Err("a line of the system's log is a step, not the initial state".into());
+            }
+            let program = self.program;
+            let ty = params(&program.actions[id.index()])[0].ty;
+            let [Seen::Is(value)] = &args[..] else {
+                return Err("a line of the system's log is one whole value".into());
+            };
+            let word = self.word(value, ty)?;
+            return Ok(Line { action: None, mapped: Some(word), state });
+        }
         let action = match &event.action {
             Some((id, args)) if !first => {
                 let program = self.program;
@@ -734,7 +774,7 @@ impl Reader<'_, '_, '_> {
             }
             _ => None,
         };
-        Ok(Line { action, state })
+        Ok(Line { action, mapped: None, state })
     }
 
     fn arg(&mut self, seen: &Seen, ty: Ty) -> Result<ArgPat, String> {
@@ -1286,14 +1326,26 @@ impl<'s> Check<'_, 's> {
         vm: &mut Vm<'_, 's>,
         checks: &mut Vm<'_, 's>,
     ) -> Result<Vec<u32>, Stop> {
+        self.initial_of(heap, vm, checks, &[0])
+    }
+
+    /// The initial states that match every one of the events `firsts`: the first of each log.
+    fn initial_of(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+        firsts: &[usize],
+    ) -> Result<Vec<u32>, Stop> {
         let m = &self.m;
-        let (line, nodes, generated) = (&m.lines[0], &mut self.nodes, &mut self.generated);
+        let (nodes, generated) = (&mut self.nodes, &mut self.generated);
         let (mut states, mut stop) = (Vec::new(), None);
         let mut seen = FxHashSet::<Box<[Word]>>::default();
         grow(m.store);
         let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
             *generated += 1;
-            if !m.state_matches(state, emitted.overflow, &line.state) {
+            if !firsts.iter().all(|&i| m.state_matches(state, emitted.overflow, &m.lines[i].state))
+            {
                 return Ok(true);
             }
             if let Some(name) = outside(m, heap.store, state, None, emitted.overflow) {
@@ -1353,9 +1405,24 @@ impl<'s> Check<'_, 's> {
         i: usize,
         before: &[u32],
     ) -> Result<Stepped, Stop> {
+        let (closure, mut after) = self.step_many(heap, vm, checks, &[i], before)?;
+        let after = after.pop().expect("one event, one set");
+        Ok(if after.is_empty() { Stepped::Missed(closure) } else { Stepped::Matched(after) })
+    }
+
+    /// The states the run could be in after each of the events `heads`, any one of which may
+    /// come next, from the states `before` it could be in: for each event, those after it,
+    /// in order, and the states before any of them, hidden steps included. Each event's
+    /// states are without duplicates; one state may follow several events.
+    fn step_many(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+        heads: &[usize],
+        before: &[u32],
+    ) -> Result<(Vec<u32>, Vec<Vec<u32>>), Stop> {
         let m = &self.m;
-        let line = &m.lines[i];
-        let event = i as u32;
         // Every state the run could be in before the event's step: those before it, and those
         // hidden steps reach from them.
         let mut closure = before.to_vec();
@@ -1363,19 +1430,54 @@ impl<'s> Check<'_, 's> {
         if m.any_hidden {
             in_closure.extend(before.iter().map(|&id| Box::from(self.nodes.slots(id))));
         }
-        let (mut after, mut in_after) = (Vec::new(), FxHashSet::<Box<[Word]>>::default());
+        let mut after: Vec<Vec<u32>> = vec![Vec::new(); heads.len()];
+        let mut in_after: Vec<FxHashSet<Box<[Word]>>> = vec![FxHashSet::default(); heads.len()];
+        // Whether some event takes a step of any action: then no step is skipped by its
+        // action before it is matched.
+        let any_action = heads.iter().any(|&i| m.lines[i].action.is_none());
         let (mut cur, mut args) = (vec![Word::FALSE; m.compiled.vars], Vec::new());
+        let mut matched = vec![false; heads.len()];
+        // For each event that is a line of the system's log: the states the model's `log`
+        // action maps it to from the state the run is in. Of them, the event's steps are those
+        // `next` takes too, and the state itself, a stutter.
+        let mut mapped_to: Vec<FxHashSet<Box<[Word]>>> = vec![FxHashSet::default(); heads.len()];
         let mut next = 0;
         while next < closure.len() {
             let from = closure[next];
             next += 1;
             cur.copy_from_slice(self.nodes.slots(from));
-            if line.action.is_none()
-                && m.state_matches(&cur, None, &line.state)
-                && !in_after.contains(&cur[..])
-            {
-                in_after.insert(Box::from(&cur[..]));
-                after.push(self.nodes.push(&cur, from, Step::Stutter { event }, &[]));
+            for (h, &i) in heads.iter().enumerate() {
+                let Some(word) = m.lines[i].mapped else { continue };
+                let to = &mut mapped_to[h];
+                to.clear();
+                let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
+                grow(m.store);
+                let generated = &mut self.generated;
+                let run = vm.run_with(heap, log, &[word], &cur, &mut |_, succ, _| {
+                    *generated += 1;
+                    if !to.contains(succ) {
+                        to.insert(Box::from(succ));
+                    }
+                    Ok(true)
+                });
+                if let Err(error) = run {
+                    return Err(Stop::Spec { error, from: Some(from) });
+                }
+            }
+            let mapped = |h: usize, slots: &[Word]| {
+                m.lines[heads[h]].mapped.is_none() || mapped_to[h].contains(slots)
+            };
+            for (h, &i) in heads.iter().enumerate() {
+                let line = &m.lines[i];
+                if line.action.is_none()
+                    && mapped(h, &cur)
+                    && m.state_matches(&cur, None, &line.state)
+                    && !in_after[h].contains(&cur[..])
+                {
+                    in_after[h].insert(Box::from(&cur[..]));
+                    let event = i as u32;
+                    after[h].push(self.nodes.push(&cur, from, Step::Stutter { event }, &[]));
+                }
             }
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
             let mut stop = None;
@@ -1384,27 +1486,41 @@ impl<'s> Check<'_, 's> {
                 *generated += 1;
                 let site = m.site(emitted.site);
                 let hidden = m.hidden[site.action as usize];
-                let named = line.action.as_ref();
-                if !hidden && named.is_some_and(|(action, _)| *action != site.action) {
+                if !hidden
+                    && !any_action
+                    && heads.iter().all(|&i| {
+                        m.lines[i].action.as_ref().is_some_and(|(a, _)| *a != site.action)
+                    })
+                {
                     return Ok(true);
                 }
                 args_of(site, emitted.regs, &mut args);
                 let overflow = emitted.overflow;
-                let matches = named.is_none_or(|(action, pats)| {
-                    *action == site.action && m.args_match(site, &args, &cur, succ, overflow, pats)
-                }) && m.state_matches(succ, overflow, &line.state);
-                if !hidden && !matches {
+                let mut first = None;
+                for (h, &i) in heads.iter().enumerate() {
+                    let line = &m.lines[i];
+                    let named = line.action.as_ref();
+                    matched[h] = named.is_none_or(|(action, pats)| {
+                        *action == site.action
+                            && m.args_match(site, &args, &cur, succ, overflow, pats)
+                    }) && mapped(h, succ)
+                        && m.state_matches(succ, overflow, &line.state);
+                    if matched[h] && first.is_none() {
+                        first = Some(i as u32);
+                    }
+                }
+                if !hidden && first.is_none() {
                     return Ok(true);
                 }
                 if let Some(name) = outside(m, heap.store, succ, Some(&cur[..]), overflow) {
                     stop = Some(Stop::Outside { name, from: Some(from) });
                     return Ok(false);
                 }
-                let seen_state = in_closure.contains(succ) || in_after.contains(succ);
-                let violating_step = if matches {
-                    Step::Event { event, site: emitted.site }
-                } else {
-                    Step::Hidden { site: emitted.site }
+                let seen_state =
+                    in_closure.contains(succ) || in_after.iter().any(|seen| seen.contains(succ));
+                let violating_step = match first {
+                    Some(event) => Step::Event { event, site: emitted.site },
+                    None => Step::Hidden { site: emitted.site },
                 };
                 // Every state already in `closure` or `after` passed the invariants. For a
                 // new state, `cur` already passed them too, so only invariants reading a
@@ -1457,12 +1573,14 @@ impl<'s> Check<'_, 's> {
                         &args,
                     ));
                 }
-                if matches && !in_after.contains(succ) {
-                    in_after.insert(Box::from(succ));
-                    let step = Step::Event { event, site: emitted.site };
-                    after.push(nodes.push(succ, from, step, &args));
+                for (h, &i) in heads.iter().enumerate() {
+                    if matched[h] && !in_after[h].contains(succ) {
+                        in_after[h].insert(Box::from(succ));
+                        let step = Step::Event { event: i as u32, site: emitted.site };
+                        after[h].push(nodes.push(succ, from, step, &args));
+                    }
                 }
-                if closure.len() > m.max_states || after.len() > m.max_states {
+                if closure.len() > m.max_states || after.iter().any(|a| a.len() > m.max_states) {
                     stop = Some(Stop::TooMany { from: Some(from) });
                     return Ok(false);
                 }
@@ -1475,12 +1593,23 @@ impl<'s> Check<'_, 's> {
                 return Err(stop);
             }
         }
-        self.most = self.most.max(closure.len()).max(after.len());
-        Ok(if after.is_empty() { Stepped::Missed(closure) } else { Stepped::Matched(after) })
+        let widest = after.iter().map(Vec::len).max().unwrap_or(0);
+        self.most = self.most.max(closure.len()).max(widest);
+        Ok((closure, after))
     }
 
     /// The divergence at the first event: no initial state matches it.
     fn diverges_initially(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Outcome {
+        self.diverges_at_start(heap, vm, 0)
+    }
+
+    /// The divergence at `first`, a log's first event: no initial state matches it.
+    fn diverges_at_start(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        first: usize,
+    ) -> Outcome {
         let m = &self.m;
         let mut states = Vec::new();
         grow(m.store);
@@ -1493,7 +1622,7 @@ impl<'s> Check<'_, 's> {
         if let Err(error) = run {
             return self.stopped(0, Stop::Spec { error, from: None });
         }
-        let line = &m.lines[0];
+        let line = &m.lines[first];
         let closest = states
             .iter()
             .map(|state| (state, m.differences(heap, state, &line.state)))
@@ -1551,6 +1680,9 @@ impl<'s> Check<'_, 's> {
             return Err(Stop::Spec { error, from: Some(from) });
         }
         let line = &m.lines[i];
+        if let Some(word) = line.mapped {
+            return self.why_mapped(heap, vm, i, word, from, &cur, &succs);
+        }
         let step = |succ: &Succ| State {
             action: Some(ActionId(m.site(succ.site).action)),
             args: m.args(succ.site, &succ.args, &cur, &succ.slots),
@@ -1598,6 +1730,61 @@ impl<'s> Check<'_, 's> {
             .min_by_key(|(_, differences)| differences.len())
             .expect("a step with the event's arguments");
         Ok(Why::Differs { step: Some(step(succ)), differences })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Why a line of the system's log fails from the state `cur`, node `from`, whose steps of
+    /// `next` are `succs`: the `log` action maps it to nothing there, or only to states no
+    /// step reaches, or to steps whose states differ from what the line saw.
+    fn why_mapped(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        i: usize,
+        word: Word,
+        from: u32,
+        cur: &[Word],
+        succs: &[Succ],
+    ) -> Result<Why, Stop> {
+        let m = &self.m;
+        let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
+        let mut mapped: Vec<Vec<Word>> = Vec::new();
+        grow(m.store);
+        let run = vm.run_with(heap, log, &[word], cur, &mut |_, succ, _| {
+            if !mapped.iter().any(|s| s[..] == *succ) {
+                mapped.push(succ.to_vec());
+            }
+            Ok(mapped.len() < CANDIDATES)
+        });
+        if let Err(error) = run {
+            return Err(Stop::Spec { error, from: Some(from) });
+        }
+        let Some(first) = mapped.first() else { return Ok(Why::NotEnabled) };
+        let line = &m.lines[i];
+        // The candidates: the stutter, if the line maps to it, and the steps of next it maps to.
+        let mut closest: Option<(Option<&Succ>, Vec<Difference>)> = None;
+        let stutter = mapped.iter().any(|s| s[..] == *cur);
+        let steps = succs.iter().filter(|s| mapped.contains(&s.slots));
+        for candidate in steps.map(Some).chain(stutter.then_some(None)) {
+            let slots = candidate.map_or(cur, |s| &s.slots[..]);
+            let differences = m.differences(heap, slots, &line.state);
+            if closest.as_ref().is_none_or(|(_, best)| differences.len() < best.len()) {
+                closest = Some((candidate, differences));
+            }
+        }
+        Ok(match closest {
+            Some((candidate, differences)) => Why::Differs {
+                step: candidate.map(|succ| State {
+                    action: Some(ActionId(m.site(succ.site).action)),
+                    args: m.args(succ.site, &succ.args, cur, &succ.slots),
+                    fields: m.fields(&succ.slots),
+                }),
+                differences,
+            },
+            None => Why::NotNext {
+                step: State { action: None, args: Vec::new(), fields: m.fields(first) },
+            },
+        })
     }
 
     fn stopped(&self, i: usize, stop: Stop) -> Outcome {

@@ -97,6 +97,7 @@ fn generate(program: &Program, driver: bool) -> Result<String, String> {
         uses_disjoint_tags: false,
         pending: BTreeSet::new(),
         emitted: BTreeSet::new(),
+        map_paths: driver,
     };
     let state = g.reference(program.state, Shape::Whole);
     let observation = g.reference(program.state, Shape::Observed);
@@ -194,6 +195,8 @@ struct Generator<'p> {
     uses_disjoint_tags: bool,
     pending: BTreeSet<(TypeId, Shape)>,
     emitted: BTreeSet<(TypeId, Shape)>,
+    /// Let an observation of the state say one key of a map field with a path, `"pc[a]"`.
+    map_paths: bool,
 }
 
 impl Generator<'_> {
@@ -267,6 +270,9 @@ impl Generator<'_> {
                     let ty = self.ty(field.ty, shape)?;
                     writeln!(out, "  readonly {}{mark}: {ty};", quote(&field.name)).unwrap();
                 }
+                if self.map_paths && shape == Shape::Observed && id == program.state {
+                    self.map_paths(out, fields)?;
+                }
                 out.push_str("}\n\n");
             }
             TypeDefKind::Struct(_) => {
@@ -339,6 +345,28 @@ impl Generator<'_> {
 }
 
 impl Generator<'_> {
+    /// Index signatures for a map field's keys said one at a time, as the trace reader takes
+    /// them: `"pc[a]"` for an atom key, `"log[2]"` for an integer one. Other keys are left to
+    /// the whole field.
+    fn map_paths(&mut self, out: &mut String, fields: &[spock_ir::Field]) -> Result<(), String> {
+        let program = self.program;
+        for field in fields {
+            let Type::Map(key, value) = program.ty(field.ty) else { continue };
+            let pattern = match program.ty(*key) {
+                Type::Int | Type::Range { .. } => "${number}",
+                Type::Def(id) if matches!(program.def(*id).kind, TypeDefKind::Atoms(_)) => {
+                    "${string}"
+                }
+                _ => continue,
+            };
+            let name = serde_json::to_string(&field.name).expect("a name is JSON");
+            let name = &name[1..name.len() - 1];
+            let value = self.ty(*value, Shape::Observed)?;
+            writeln!(out, "  readonly [key: `{name}[{pattern}]`]: {value};").unwrap();
+        }
+        Ok(())
+    }
+
     /// The driver section of `--lang ts --driver`: what `--lang rust` emits, for a test that
     /// drives an implementation from TypeScript (RFD0016, Drivers).
     fn driver(
@@ -414,7 +442,10 @@ impl Generator<'_> {
              \x20* rejects is one the system refused. Adding an action to the model breaks the build\n\
              \x20* until it's here.\n */\n\
              export interface Driver {\n\
-             \x20 /** A fresh system in `state`, an initial state of the model. */\n\
+             \x20 /**\n\
+             \x20  * A fresh system in `state`, an initial state of the model. A system with one fixed\n\
+             \x20  * initial state may ignore `state` and implement `init()` with no parameter.\n\
+             \x20  */\n\
              \x20 init(state: State): Promise<void>;\n",
         );
         for m in &methods {
@@ -429,8 +460,13 @@ impl Generator<'_> {
             .unwrap();
         }
         out.push_str(
-            "  /** The implementation's state now. A field left out is unknown to the trace checker. */\n\
-             \x20 observe(): Promise<StateObservation>;\n}\n\n\
+            "  /**\n\
+             \x20  * The implementation's state now. A field left out is unknown to the trace checker. If\n\
+             \x20  * the system applies steps asynchronously, wait here until the last step shows.\n\
+             \x20  */\n\
+             \x20 observe(): Promise<StateObservation>;\n\
+             \x20 /** Tear the system down after a run (servers, timers), if it holds any. */\n\
+             \x20 close?(): Promise<void>;\n}\n\n\
              /** Take `step`'s step on `driver`. */\n\
              export function dispatch(driver: Driver, step: Action): Promise<void> {\n\
              \x20 switch (step.action) {\n",
