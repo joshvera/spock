@@ -146,8 +146,9 @@ struct CheckArgs {
     gpu: bool,
     /// After a check that passes, find a shortest behavior ending in a step of each action of
     /// `next`, and list the actions no reachable state takes: inputs for implementation tests
-    /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Models with a symmetry or
-    /// constraints aren't supported yet.
+    /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Under a symmetry each
+    /// witness is a real behavior; under constraints, what isn't reached is unreachable within
+    /// them, not unreachable.
     #[arg(long, value_enum, value_name = "WHAT", conflicts_with_all = ["symbolic", "gpu"])]
     cover: Option<Cover>,
     /// With `--cover`, write each behavior's inputs to DIR as a case for implementation
