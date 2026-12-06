@@ -100,6 +100,9 @@ pub struct WriteGoal {
     /// out of the search.
     pub undefined: bool,
     pub complete: bool,
+    /// Whether the model has state or step constraints: a goal they keep out of reach is
+    /// unreachable within them, not unreachable.
+    pub constrained: bool,
     pub depth: usize,
 }
 
@@ -120,11 +123,11 @@ pub fn cover_writes(
     model.properties.clear();
     model.fairness.clear();
 
-    let (augmented, goals) = augment(&quiet);
+    let (augmented, goals) = augment(&quiet, quiet.actions.len());
     // A mutant can be undefined where the original isn't: leave out each goal whose step the
     // search reports an error in, and search again.
     let mut dropped: HashSet<ActionId> = HashSet::new();
-    let coverage = loop {
+    let mut coverage = loop {
         let mut program = augmented.clone();
         let keep: Vec<&Goal> = goals.iter().filter(|g| !dropped.contains(&g.goal)).collect();
         let mut body = program.actions[program.model.next.index()].body.clone();
@@ -142,9 +145,21 @@ pub fn cover_writes(
             (_, None) => return (searched, None),
         }
     };
-    let (complete, depth) = (coverage.complete, coverage.depth);
-    let mut reached: HashMap<ActionId, Vec<State>> = coverage.witnesses.into_iter().collect();
-    let writes = goals
+    let mut reached: HashMap<ActionId, Vec<State>> =
+        std::mem::take(&mut coverage.witnesses).into_iter().collect();
+    let writes = finish(goals, &dropped, &mut reached, &coverage);
+    (report, Some((actions, writes)))
+}
+
+/// The goals' witnesses, from those a search of the augmented program reached; `dropped`
+/// are the goal actions left out as undefined.
+pub(crate) fn finish(
+    goals: Vec<Goal>,
+    dropped: &HashSet<ActionId>,
+    reached: &mut HashMap<ActionId, Vec<State>>,
+    coverage: &Coverage,
+) -> Vec<WriteGoal> {
+    goals
         .into_iter()
         .map(|goal| {
             let witness = reached.remove(&goal.goal).map(|mut trace| {
@@ -161,17 +176,17 @@ pub fn cover_writes(
                 with: goal.with,
                 witness,
                 undefined: dropped.contains(&goal.goal),
-                complete,
-                depth,
+                complete: coverage.complete,
+                constrained: coverage.constrained,
+                depth: coverage.depth,
             }
         })
-        .collect();
-    (report, Some((actions, writes)))
+        .collect()
 }
 
 /// The goal whose step the error was in: the action named by the step the error's trace
 /// ends in or was about to take. Without one, nothing is left out.
-fn blame(program: &Program, report: &Report, goals: &[&Goal]) -> Option<ActionId> {
+pub(crate) fn blame(program: &Program, report: &Report, goals: &[&Goal]) -> Option<ActionId> {
     let Outcome::Error { message, span, trace } = &report.outcome else { return None };
     if let Some(last) = trace.last().and_then(|s| s.action)
         && goals.iter().any(|g| g.goal == last)
@@ -196,7 +211,7 @@ fn blame(program: &Program, report: &Report, goals: &[&Goal]) -> Option<ActionId
     inside.first().map(|g| g.goal)
 }
 
-struct Goal {
+pub(crate) struct Goal {
     action: ActionId,
     index: u32,
     op: Op,
@@ -204,6 +219,13 @@ struct Goal {
     with: String,
     goal: ActionId,
     state_ty: spock_ir::Ty,
+}
+
+impl Goal {
+    /// The goal action.
+    pub(crate) fn goal(&self) -> ActionId {
+        self.goal
+    }
 }
 
 /// A wrong version of an expression.
@@ -359,12 +381,14 @@ fn renumber_pattern(p: &mut spock_ir::Pattern, offset: u32) {
 
 /// The program with a goal action per mutant of each action `next` binds. `next` binds none
 /// of them yet: [`bind_goals`] does, for the goals left in.
-fn augment(program: &Program) -> (Program, Vec<Goal>) {
+pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| *a != program.model.init && !program.model.hidden.contains(a));
+    bound.retain(|a| {
+        *a != program.model.init && !program.model.hidden.contains(a) && a.index() < base
+    });
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 
@@ -933,7 +957,7 @@ fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
 
 /// Wherever `step` binds an action with goals, it binds the goals too, with the same
 /// arguments, each yielding the state as it was.
-fn bind_goals(step: &mut Step, goals: &[&Goal]) {
+pub(crate) fn bind_goals(step: &mut Step, goals: &[&Goal]) {
     crate::requires::each_child_mut(step, &mut |s| bind_goals(s, goals));
     let original = step.clone();
     if let Step::Bind { local, action, args, .. } = &original {
