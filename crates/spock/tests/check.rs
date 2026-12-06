@@ -859,3 +859,52 @@ fn pinning_after_a_spent_budget_then_topping_up_equals_one_full_pin() {
     assert!(files(&cut).len() > written);
     assert_eq!(files(&cut), files(&full));
 }
+
+#[test]
+fn a_budget_that_hides_a_short_circuit_fallback_pins_no_conflicting_case() {
+    // `stop`'s third require divides by zero at x == 4, five steps in. A search the budget
+    // stops before then keeps unique-cause goals; a full one falls back to short-circuit
+    // goals. The two are different goals with different cases, so neither replaces the other.
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let spec = dir.path().join("deep.spock");
+    std::fs::write(
+        &spec,
+        r#"
+        struct State { x: 0..=6, done: Bool }
+        impl State {
+            action init() -> State { State { x: 0, done: false } }
+            action inc(self) -> State {
+                require self.x < 6;
+                State { ..self, x: self.x + 1 }
+            }
+            action stop(self) -> State {
+                require self.x >= 2;
+                require self.x != 4;
+                require 10 / (4 - self.x) > 2;
+                State { ..self, done: true }
+            }
+            action next(self) -> State { any { self.inc(), self.stop() } }
+        }
+        model deep { init = State::init; next = State::next; deadlock = false; }
+        "#,
+    )
+    .unwrap();
+    let cases = dir.path().join("cases");
+    let pin = |extra: &[&str]| {
+        let mut all = vec!["check", spec.to_str().unwrap(), "--cover", "guards"];
+        all.extend_from_slice(&["--pin", cases.to_str().unwrap()]);
+        all.extend_from_slice(extra);
+        spock(&all)
+    };
+    let cut = pin(&["--max-distinct", "3"]);
+    assert_ne!(cut.code, 0, "{}", cut.stderr);
+    assert!(cases.join("stop.guard1.json").exists(), "{}", cut.stderr);
+    let full = pin(&[]);
+    assert_eq!(full.code, 0, "{}", full.stderr);
+    assert!(cases.join("stop.guard1.short.json").exists(), "{}", full.stderr);
+    let names: Vec<String> = std::fs::read_dir(&cases)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+}
