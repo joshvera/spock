@@ -154,7 +154,8 @@ struct CheckArgs {
     /// With `--cover`, write each behavior's inputs to DIR as a case for implementation
     /// tests, in spock-pin's format (`[{action, args}]`): `ACTION.json` for each action, and
     /// `ACTION.guardK.json` (`ACTION.guardK.partP.json`) for the Kth require, ending in the
-    /// input it disables. An existing case is never replaced.
+    /// input it disables (`.short.json` for a short-circuit goal). An existing case is never
+    /// replaced. A run the budget stopped pins what it reached; a larger budget adds the rest.
     #[arg(long, value_name = "DIR", requires = "cover")]
     pin: Option<std::path::PathBuf>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
@@ -306,10 +307,11 @@ fn check(args: CheckArgs) -> ExitCode {
             println!("{text}");
         } else {
             print!("{}", spock_report::check(&sources, &report));
+            // A search that refused the model has nothing to say about conditions.
             if let Some(coverage) = &coverage {
                 print!("{}", coverage_text(&program, coverage));
+                print!("{}", conditions_text(&program, &decisions, &text_of));
             }
-            print!("{}", conditions_text(&program, &decisions, &text_of));
         }
         return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
     }
@@ -333,6 +335,7 @@ fn check(args: CheckArgs) -> ExitCode {
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
+    let mut pins = None;
     if let (Some(dir), Some(coverage)) = (&args.pin, &coverage) {
         let entries: Vec<json::RequireEntry<'_>> = requires
             .iter()
@@ -340,9 +343,22 @@ fn check(args: CheckArgs) -> ExitCode {
             .map(|goal| json::RequireEntry { goal, text: None, location: None })
             .collect();
         let text = json::requires_report(spec, &program, &report, Some(coverage), &entries, None);
-        if let Err(message) = pin_cases(dir, &text) {
-            eprintln!("error: {message}");
-            return ExitCode::from(SPEC_ERROR);
+        match pin_cases(dir, &text) {
+            Ok(pinned) => {
+                // A goal the budget didn't reach has no case yet; a larger budget adds it.
+                let missed = if coverage.complete {
+                    0
+                } else {
+                    coverage.unreachable.len()
+                        + requires.iter().flatten().filter(|g| g.witness.is_none()).count()
+                };
+                eprintln!("spock: {}", pinned.summary(dir, missed, coverage.depth));
+                pins = Some(pinned);
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(SPEC_ERROR);
+            }
         }
     }
     if args.json {
@@ -374,6 +390,17 @@ fn check(args: CheckArgs) -> ExitCode {
             }
             (None, _) => json::report(spec, &program, &report, location),
         };
+        let text = match &pins {
+            Some(pins) => {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&text).expect("a report is JSON");
+                if let Some(cov) = value.get_mut("coverage").and_then(|c| c.as_object_mut()) {
+                    cov.insert("pins".into(), pins.json());
+                }
+                serde_json::to_string(&value).expect("a report is JSON")
+            }
+            None => text,
+        };
         println!("{text}");
     } else {
         print!("{}", spock_report::check(&sources, &report));
@@ -383,6 +410,15 @@ fn check(args: CheckArgs) -> ExitCode {
         if let Some(requires) = &requires {
             print!("{}", requires_text(&sources, &program, requires));
         }
+    }
+    if let Some(pins) = pins.as_ref().filter(|p| !p.conflicts.is_empty()) {
+        eprintln!(
+            "error: kept {} existing case{} that the model now pins differently: {}",
+            pins.conflicts.len(),
+            if pins.conflicts.len() == 1 { "" } else { "s" },
+            pins.conflicts.join(", ")
+        );
+        return ExitCode::from(SPEC_ERROR);
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
 }
@@ -401,11 +437,9 @@ fn coverage_text(program: &Program, coverage: &spock_engine::Coverage) -> String
         let _ =
             writeln!(text, "  {}: {steps} step{}", name(*id), if steps == 1 { "" } else { "s" });
     }
-    let missed = match (coverage.complete, coverage.constrained) {
-        (true, false) => "unreachable",
-        (true, true) => "unreachable within the model's constraints",
-        (false, _) => "not reached within the budget",
-    };
+    let missed =
+        spock_engine::Status::of(false, coverage.complete, coverage.constrained, coverage.depth)
+            .missed("unreachable");
     for id in &coverage.unreachable {
         let _ = writeln!(text, "  {}: {missed}", name(*id));
     }
@@ -453,11 +487,8 @@ fn requires_text(
                     "  {name} require {}{} ({cond}): {}",
                     goal.index,
                     part(goal.part),
-                    match (goal.complete, goal.constrained) {
-                        (true, false) => "unreachable from next's calls",
-                        (true, true) => "unreachable within the model's constraints",
-                        (false, _) => "not reached within the budget",
-                    }
+                    spock_engine::Status::of(false, goal.complete, goal.constrained, goal.depth)
+                        .missed("unreachable from next's calls")
                 );
             }
         }
@@ -486,6 +517,15 @@ fn conditions_text(
          {unmet} MUMCUT points unreached",
         decisions.len()
     );
+    // A search the budget stopped says nothing about what it didn't reach.
+    if let Some(d) = decisions.iter().find(|d| !d.complete) {
+        let _ = writeln!(
+            text,
+            "  (the budget stopped the search: what it didn't reach has no witness of {} \
+             inputs or fewer, and may be reachable)",
+            d.depth
+        );
+    }
     for d in decisions {
         let name = &program.actions[d.action.index()].name;
         let form = match d.form {
@@ -514,7 +554,8 @@ fn conditions_text(
         for (c, span) in d.conditions.iter().enumerate() {
             let pair = match d.pairs[c] {
                 Some((a, b)) => format!("rows {} and {}", a + 1, b + 1),
-                None => "no reachable pair".to_string(),
+                None if d.complete => "no reachable pair".to_string(),
+                None => "no pair within the budget".to_string(),
             };
             let label = d.labels[c].as_deref().map(|l| format!("{l} ")).unwrap_or_default();
             let _ = writeln!(text, "    c{} {label}{}: {pair}", c + 1, one_line(text_of(*span)));
@@ -540,11 +581,8 @@ fn conditions_text(
                         if row.outcome { "taken" } else { "refused" }
                     )
                 }
-                None => match (d.complete, d.constrained) {
-                    (true, false) => "unreachable".to_string(),
-                    (true, true) => "unreachable within the model's constraints".to_string(),
-                    (false, _) => "not reached within the budget".to_string(),
-                },
+                None => spock_engine::Status::of(false, d.complete, d.constrained, d.depth)
+                    .missed("unreachable"),
             };
             let kind = match row.kind {
                 RowKind::Planned => "",
@@ -561,14 +599,59 @@ fn conditions_text(
         for point in &d.unmet {
             let _ = writeln!(text, "    unreached: {point}");
         }
+        for point in &d.not_reached {
+            let _ = writeln!(text, "    not reached within the budget: {point}");
+        }
     }
     text
 }
 
+/// What `--pin` did with each case, by file name.
+#[derive(Default)]
+struct Pinned {
+    written: Vec<String>,
+    identical: Vec<String>,
+    /// Cases already there that the model now pins differently: kept, and an error.
+    conflicts: Vec<String>,
+}
+
+impl Pinned {
+    fn summary(&self, dir: &std::path::Path, missed: usize, depth: usize) -> String {
+        let mut text = format!(
+            "pinned {} new case{} in {} ({} already there",
+            self.written.len(),
+            if self.written.len() == 1 { "" } else { "s" },
+            dir.display(),
+            self.identical.len() + self.conflicts.len()
+        );
+        if !self.conflicts.is_empty() {
+            text += &format!(", {} different", self.conflicts.len());
+        }
+        text += ")";
+        if missed > 0 {
+            text += &format!(
+                "; {missed} goal{} not reached within the budget (no witness of {depth} inputs \
+                 or fewer) have no case yet",
+                if missed == 1 { "" } else { "s" }
+            );
+        }
+        text
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "written": self.written,
+            "identical": self.identical,
+            "conflicts": self.conflicts,
+        })
+    }
+}
+
 /// Writes the cases of a `--cover` report to `dir`: the inputs of each behavior, never the
 /// states it predicts. A case already there is kept: identical, it's skipped; different, it's
-/// an error, as spock-pin never replaces a regression case.
-fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
+/// reported, as spock-pin never replaces a regression case. A run the budget stopped pins
+/// what it reached, the same cases a full run writes, so a larger budget only adds files.
+fn pin_cases(dir: &std::path::Path, report: &str) -> Result<Pinned, String> {
     use std::io::Write as _;
     let report: serde_json::Value =
         serde_json::from_str(report).map_err(|e| format!("reading the coverage report: {e}"))?;
@@ -597,36 +680,43 @@ fn pin_cases(dir: &std::path::Path, report: &str) -> Result<(), String> {
         let mut steps = inputs(&entry["trace"]);
         steps.push(entry["probe"].clone());
         let part = entry["part"].as_u64().map(|p| format!(".part{p}")).unwrap_or_default();
-        let name = format!("{}.guard{}{part}.json", short(&entry["action"]), entry["require"]);
+        // A short-circuit goal is a different goal from the unique-cause one, with its own
+        // name: a run the budget stopped can keep unique-cause goals that a full run, finding
+        // a later require undefined, replaces with short-circuit ones.
+        let form = if entry["form"] == "short_circuit" { ".short" } else { "" };
+        let name =
+            format!("{}.guard{}{part}{form}.json", short(&entry["action"]), entry["require"]);
         cases.push((name, steps));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let mut kept = Vec::new();
+    let mut pinned = Pinned::default();
     for (name, steps) in cases {
         let path = dir.join(&name);
         let text = serde_json::to_string_pretty(&steps).expect("inputs are JSON") + "\n";
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => file
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("writing {}: {e}", path.display()))?,
+        // Written whole to a file of its own, then linked to its name, which fails if the name
+        // is taken: a run killed while writing leaves no half a case under a case's name.
+        let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        let written = std::fs::File::create(&temp)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::hard_link(&temp, &path));
+        let _ = std::fs::remove_file(&temp);
+        match written {
+            Ok(()) => pinned.written.push(name),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let old = std::fs::read_to_string(&path).unwrap_or_default();
-                if old != text {
-                    kept.push(path.display().to_string());
+                if old == text {
+                    pinned.identical.push(name);
+                } else {
+                    pinned.conflicts.push(name);
                 }
             }
             Err(e) => return Err(format!("writing {}: {e}", path.display())),
         }
     }
-    if !kept.is_empty() {
-        return Err(format!(
-            "kept {} existing case{} that the model now pins differently: {}",
-            kept.len(),
-            if kept.len() == 1 { "" } else { "s" },
-            kept.join(", ")
-        ));
-    }
-    Ok(())
+    Ok(pinned)
 }
 
 /// The source text of `span`.

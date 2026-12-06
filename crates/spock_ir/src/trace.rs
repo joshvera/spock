@@ -41,3 +41,50 @@ pub struct Event {
 pub struct Trace {
     pub events: Vec<Event>,
 }
+
+/// Several logs of one run, each in its own order, with what is known of the order between
+/// them (RFD0008, slice 3). A behavior matches them when it matches some interleaving of
+/// their events that keeps each log's order and every edge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Logs {
+    pub logs: Vec<Log>,
+    /// Orderings between events of different logs, or within one log beyond its own order.
+    /// Each log's own order is implied: an event comes after the one before it in its log.
+    pub edges: Vec<Edge>,
+}
+
+/// One log: a process's, a node's, a service's. Its first event is what it saw of the
+/// initial state, as a trace's is; each later one a step it took.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Log {
+    /// The name its events' clocks and the report use: a file's, or one given.
+    pub name: String,
+    pub trace: Trace,
+}
+
+/// An event of one of the logs: `logs[log].trace.events[event]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Place {
+    pub log: u32,
+    pub event: u32,
+}
+
+/// `from` happens before `to`, for the reason `why`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: Place,
+    pub to: Place,
+    pub why: Order,
+}
+
+/// What an edge between two logs rests on. The engine treats every edge alike; the reason is
+/// for the report, which says what a rejection depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Order {
+    /// `to`'s vector clock says it saw `from`.
+    Clock,
+    /// `from` sent the id that `to` received: a message, a delivery, a request.
+    Join(String),
+    /// Given as is, by whoever wrote the logs.
+    Given,
+}

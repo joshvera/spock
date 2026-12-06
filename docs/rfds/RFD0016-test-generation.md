@@ -144,7 +144,22 @@ probe; the test fails because no behavior of the model has the step `phase1b(a1,
 
 `--cover actions` (built in 1060a8a): for each step action, a shortest behavior whose last
 step takes it, in the order TLC would find it; actions no behavior takes are listed as
-unreachable. It refuses symmetry and state or step constraints, which can hide a witness.
+unreachable. Under a symmetry the search keeps, for each key, a real successor of a real
+parent, so every witness is a behavior of the model, with its atoms; and a goal can't name an
+atom of a symmetric type, so a goal no kept state reaches is reached by no state. State and
+step constraints only prune: witnesses stay behaviors of the model, but a goal they leave
+unreached may be reachable past them, so it is `unreachable_within_constraints`, never
+`unreachable`.
+
+Every criterion gives each goal one status: `reached`, `unreachable` (the search explored
+every reachable state), `unreachable_within_constraints` (it explored every state the
+constraints allow), or `budget_exhausted` with `searched_depth: d` when `--max-distinct`
+stopped it first. The engine checks the budget only after expanding a whole BFS level, so
+`d` is exact: the goal has no witness of `d` inputs or fewer, counting its own (the action's
+step, or the probe), and a goal the cut search did reach has the same witness a full search
+finds, on any number of workers (tested on Paxos `three_acceptors` at three budgets). The
+run's own invariants are checked one step less deep, `d - 1` steps, since the last level's
+successors are looked at only for goals.
 
 `--cover requires`: an action's path conditions, the conjunction of its `require`s along
 each branch after `let` and `match` are resolved, are what RFD0009's prover already builds.
@@ -173,8 +188,10 @@ For a branch with requires `c1 .. cn`, and each `ci`:
   with a true row of `l` (`||` the same with false rows). Conditions share state (`x == 0`
   and `x == 1` can't both hold), so a planned row can be unreachable; for up to 6
   conditions every row is searched for at once, and a condition whose planned pair is
-  unreachable takes another reachable pair. One with no reachable pair is reported: no
-  test the model allows shows it matters alone. Where evaluating a condition the short
+  unreachable takes another reachable pair. One with no reachable pair after a complete
+  search is reported: no test the model allows shows it matters alone. When `--max-distinct`
+  stops the search first, a row without a witness is `budget_exhausted` with the depth
+  searched, no replacement pair is taken, and nothing is said about the condition. Where evaluating a condition the short
   circuit skips is undefined, the rows fall back to masking form, leaving it out.
   MC/DC shows each condition matters but never varies a masked one, so a condition added to
   or dropped from a term can pass it: `a || (b && c)` implemented as `(a && c) || (b && c)`
@@ -249,7 +266,8 @@ Each goal is reached by a shortest behavior, from the engine's breadth-first sea
 gives short repros and is stable as the spec changes. Shortest behaviors also take the
 shortest way around the logic under test: model-checker traps averaged about one step and
 found fewer seeded faults than random tests in Heimdahl et al. [HGW]. Random prefixes are
-future work.
+future work (question 9). Enumerating every distinct bounded input to a goal, as #37 and #39
+ask, is a separate mode, not part of this RFD.
 
 ### Drivers
 
@@ -359,7 +377,9 @@ seeded faults (Rollout).
    - (b) generated searches stay a recipe that writes `seek_*` models for spock-pin.
 
    Recommendation (a): one search over the model as written, no generated source. The
-   fork reports reached and unreachable today; budget exhausted would come with #42.
+   fork reports all three for actions, guards and condition rows: `unreachable` only after
+   a complete search, and `budget_exhausted` with `searched_depth`, the depth below which no
+   witness exists, when `--max-distinct` stopped it first.
 2. **The name of a guard.** RFD0009 has `require` on an action (false: no step) and
    `requires` on a `fn` (false: a bug). `--cover requires` reads as covering contracts.
    - (a) keep `require`, and name the criterion `--cover guards`;
@@ -377,11 +397,53 @@ seeded faults (Rollout).
    - (b) it is only reported.
 
    Recommendation (b) until a goal can be told apart from a guard `next` already implies.
+   A gate on every goal being reached would fail every model we have tried: on the
+   testbed's Paxos (`three_acceptors`, `three_ballots`) 2 of 7 guards are unreachable, and
+   on its Multi-Paxos (`small`) 2 of 24, each a `require x in S` on an action `next` only
+   calls under `any x in S`. One Paxos condition row is unreachable only because
+   `MAX_BALLOT` is 1, so an exemption would be per model, not per guard.
 5. **Pinned cases** are never overwritten: identical is skipped, different is an error.
    - (a) keep that, as spock-pin keeps regression cases;
    - (b) rewrite them when the model changes.
 
+   Recommendation (a). A short-circuit goal is a different goal from the unique-cause one
+   and is pinned as `ACTION.guardK.short.json`, so the two never collide.
+6. **A budget stop in `spock check`'s outcome.** `--max-distinct` reached is `error`,
+   exit 150, today, told apart from a spec error only by its message, which RFD0013 says
+   not to parse. #37 asks for an exit status that tells exhaustion from truncation, and
+   `--symbolic` already reports an undecided run as `unknown`, exit 15.
+   - (a) `outcome.kind: "unknown"`, exit 15, with a field naming the budget
+     (`"budget": "max_distinct"`, not `reason`, which `--symbolic` fills with English),
+     its `limit` and `depth`, at `version: 1`;
+   - (b) keep `error` and 150, and add that field to the error.
+
+   Recommendation (a), for `--cover` first; but RFD0003 lists `check`'s kinds as a closed
+   set and RFD0012 and RFD0013 call reaching the limit an error, so this is Leo's call. The
+   fork keeps (b) meanwhile; `coverage.complete: false` marks a budget stop.
+7. **The level boundary as a contract.** `budget_exhausted`'s depth, and pinning what a cut
+   search reached, rest on the engine checking `--max-distinct` only after a whole BFS
+   level.
+   - (a) state it in RFD0004, with the test this fork adds;
+   - (b) leave it an implementation detail, and have `--cover` report no depth.
+
    Recommendation (a).
+8. **Pinning from a run the budget stopped.** spock-pin refuses any run whose `distinct`
+   is over its limit, even a witness on the level where the limit was crossed.
+   - (a) `--pin` writes the cases a cut search reached, which are the ones a full search
+     writes (tested on Paxos at three budgets and on 1 and 4 workers), and a larger budget
+     only adds files;
+   - (b) `--pin` writes nothing from such a run, as spock-pin.
+
+   Recommendation (a). Why does spock-pin refuse the crossing level?
+9. **More than one input per goal.** One shortest witness per goal misses bugs on a longer
+   route: on Multi-Paxos, two extra witnesses from a seeded random prefix caught one more
+   of 12 seeded bugs, and a third caught nothing. A seed would be a parameter like
+   `--max-distinct`, in RFD0002's cache key.
+   - (a) seeded random prefixes, seed 0 always the shortest witness;
+   - (b) only deterministic enumeration of distinct witnesses, as #37 and #39 ask.
+
+   No recommendation: the fork dropped its random-prefix prototype as fragile, and one
+   bug on one protocol is not enough to choose.
 
 ## Rollout
 

@@ -20,6 +20,7 @@ pub(crate) mod hoist;
 pub(crate) mod layout;
 pub(crate) mod live;
 pub(crate) mod order;
+pub(crate) mod pack;
 pub(crate) mod past;
 pub(crate) mod properties;
 pub(crate) mod rt;
@@ -31,7 +32,7 @@ pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
 
-pub use report::{Coverage, Ending, Options, Outcome, Report, State, Value};
+pub use report::{Coverage, Ending, Options, Outcome, Report, State, Status, Value};
 pub use rt::MAX_ELEMENTS;
 pub use search::Seed;
 
@@ -114,6 +115,19 @@ pub fn validate_on(
     backend: Backend,
 ) -> trace::Report {
     crate::trace::validate(program, trace, options, backend)
+}
+
+/// Checks several logs of one run against `program`'s model (RFD0008, slice 3): whether some
+/// behavior of the model matches some interleaving of their events that keeps each log's order
+/// and every edge between them. Every such interleaving is searched, so a rejection is as exact
+/// as [`validate`]'s.
+pub fn validate_logs(
+    program: &spock_ir::Program,
+    logs: &spock_ir::Logs,
+    options: &trace::Options,
+    search: trace::Search,
+) -> trace::LogsReport {
+    crate::trace::validate_logs(program, logs, options, search, Backend::default())
 }
 
 #[cfg(test)]

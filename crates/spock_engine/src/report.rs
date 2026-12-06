@@ -46,6 +46,58 @@ pub struct Report {
     pub unchecked: Vec<String>,
 }
 
+/// What a `--cover` search found for one goal: an action, a guard, a row of conditions or a
+/// MUMCUT point (RFD0016). One type, so no criterion can call a goal unreachable after a
+/// search the budget stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// A shortest behavior to it.
+    Reached,
+    /// No reachable state has it: the search explored every one.
+    Unreachable,
+    /// No state the model's state or step constraints allow has it, and the search explored
+    /// every one; a state past the constraints may.
+    UnreachableWithinConstraints,
+    /// `--max-distinct` stopped the search first: no behavior to it has `depth` inputs or
+    /// fewer, counting the goal's own (the action's step, or a guard's or row's probe), but a
+    /// longer one may. The search stops only between BFS levels, so this is exact.
+    BudgetExhausted { depth: usize },
+}
+
+impl Status {
+    pub fn of(reached: bool, complete: bool, constrained: bool, depth: usize) -> Status {
+        match (reached, complete, constrained) {
+            (true, ..) => Status::Reached,
+            (false, true, false) => Status::Unreachable,
+            (false, true, true) => Status::UnreachableWithinConstraints,
+            (false, false, _) => Status::BudgetExhausted { depth },
+        }
+    }
+
+    /// The name in a JSON report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Reached => "reached",
+            Status::Unreachable => "unreachable",
+            Status::UnreachableWithinConstraints => "unreachable_within_constraints",
+            Status::BudgetExhausted { .. } => "budget_exhausted",
+        }
+    }
+
+    /// For a terminal, a goal without a behavior; `unreachable` says why it has none.
+    pub fn missed(self, unreachable: &str) -> String {
+        match self {
+            Status::BudgetExhausted { depth } => {
+                format!("not reached within the budget (no witness of {depth} inputs or fewer)")
+            }
+            Status::UnreachableWithinConstraints => {
+                "unreachable within the model's constraints".to_string()
+            }
+            _ => unreachable.to_string(),
+        }
+    }
+}
+
 /// What `spock check --cover actions` found (RFD0008, slice 4): for each action a step of
 /// `next` can be named by, a shortest behavior whose last step it takes, and the actions no
 /// reachable state takes a step of. Behaviors are in TLC's order: the first such step of the

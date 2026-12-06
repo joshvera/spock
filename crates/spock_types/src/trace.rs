@@ -40,9 +40,23 @@ use spock_syntax::{
     parse_changes, parse_expr, parse_path,
 };
 
+/// The keys a line of a log may have, besides its event, to say how it is ordered with the
+/// lines of other logs (RFD0008, slice 3). See [`crate::logs`].
+pub(crate) const ORDER_KEYS: [&str; 3] = ["clock", "sends", "receives"];
+
 /// The trace `text`, of the file at `path`, read against `program`'s model.
 pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Diagnostic>> {
-    let reader = Reader { program };
+    read_trace(program, path, text, false)
+}
+
+/// [`trace`], taking the keys a log's line may have besides its event when `ordered`.
+pub(crate) fn read_trace(
+    program: &Program,
+    path: &str,
+    text: &str,
+    ordered: bool,
+) -> Result<Trace, Vec<Diagnostic>> {
+    let reader = Reader { program, ordered };
     let lines = lines(text);
     let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
     let read = if json { reader.json(&lines) } else { reader.spock(&lines) };
@@ -57,25 +71,25 @@ pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Dia
 }
 
 /// A line of a trace, trimmed, and where it is.
-struct Line<'t> {
-    text: &'t str,
+pub(crate) struct Line<'t> {
+    pub(crate) text: &'t str,
     /// The byte offset of `text` in the trace.
     at: usize,
     /// 1-based.
-    number: u32,
+    pub(crate) number: u32,
 }
 
 impl Line<'_> {
-    fn ignored(&self) -> bool {
+    pub(crate) fn ignored(&self) -> bool {
         self.text.is_empty() || self.text.starts_with("//")
     }
 
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         Span::new(self.at, self.at + self.text.len())
     }
 }
 
-fn lines(text: &str) -> Vec<Line<'_>> {
+pub(crate) fn lines(text: &str) -> Vec<Line<'_>> {
     let mut at = 0;
     let mut out = Vec::new();
     for (i, raw) in text.split_inclusive('\n').enumerate() {
@@ -129,6 +143,8 @@ enum Given<'g> {
 
 struct Reader<'p> {
     program: &'p Program,
+    /// Whether a JSON line may have [`ORDER_KEYS`]: a log's, read with others.
+    ordered: bool,
 }
 
 impl Reader<'_> {
@@ -141,7 +157,23 @@ impl Reader<'_> {
                 errors.push(e);
             }
         }
-        if errors.is_empty() { Ok(events) } else { Err(errors) }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        self.start_mapped(&mut events);
+        Ok(events)
+    }
+
+    /// A log in the system's own terms starts at an initial state of the model: its first
+    /// line is already a step. The run's first state is then one the trace says nothing of.
+    fn start_mapped(&self, events: &mut Vec<Event>) {
+        let log = self.program.model.log;
+        let Some(first) = events.first() else { return };
+        if log.is_some() && first.action.as_ref().map(|(id, _)| *id) == log {
+            // Line 0: no line of the log names it.
+            let event = self.event(None, 0);
+            events.insert(0, event);
+        }
     }
 
     fn spock_line(&self, line: &Line, events: &mut Vec<Event>) -> R<()> {
@@ -286,6 +318,10 @@ impl Reader<'_> {
     /// That the init names only the first state, and the first state names only the init.
     fn check_place(&self, id: ActionId, first: bool) -> Result<(), String> {
         let init = self.program.model.init;
+        if Some(id) == self.program.model.log {
+            // A mapped line is a step, and a log of them starts at an initial state.
+            return Ok(());
+        }
         let name = |id: ActionId| self.program.actions[id.index()].name.clone();
         match (first, id == init) {
             (true, false) => Err(format!(
@@ -644,7 +680,11 @@ impl Reader<'_> {
                 Err(e) => errors.push(e),
             }
         }
-        if errors.is_empty() { Ok(events) } else { Err(errors) }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        self.start_mapped(&mut events);
+        Ok(events)
     }
 
     fn json_line(&self, line: &Line, first: bool) -> R<Event> {
@@ -653,13 +693,36 @@ impl Reader<'_> {
         let object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line.text)
             .map_err(|e| fail(format!("expected a JSON object on each line: {e}")))?;
         check_no_duplicate_json_keys(line.text).map_err(fail)?;
+        let mapped = object.contains_key("line");
         for key in object.keys() {
-            if !["action", "args", "state"].contains(&key.as_str()) {
-                let message = format!("a line has `action`, `args` and `state`, not `{key}`");
+            let order = self.ordered && ORDER_KEYS.contains(&key.as_str());
+            let allowed: &[&str] =
+                if mapped { &["line", "state"] } else { &["action", "args", "state"] };
+            if !order && !allowed.contains(&key.as_str()) {
+                let message = if mapped {
+                    format!("a line of the system's log has `line` and `state`, not `{key}`")
+                } else {
+                    format!("a line has `action`, `args` and `state`, not `{key}`")
+                };
                 return Err(fail(message));
             }
         }
         let mut event = self.event(None, line.number);
+        if mapped {
+            // A line of the system's own log: a step of the model's `log` action, the line its
+            // argument (RFD0008 Slice 2).
+            let Some(log) = self.program.model.log else {
+                let model = &self.program.model.name;
+                return Err(fail(format!(
+                    "{model} has no `log` action to map a line of the system's log to steps: \
+                     add `log = State::from_log;` to the model"
+                )));
+            };
+            let ty = self.params(log)[0];
+            let value = object.get("line").expect("a mapped line");
+            let value = self.json_value(value, ty, "line").map_err(fail)?;
+            event.action = Some((log, vec![Seen::Is(value)]));
+        }
         let args = match object.get("args") {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::Array(args)) => Some(args),
