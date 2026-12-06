@@ -68,7 +68,8 @@ model sym {
 fn a_least_match_choose_under_symmetry_warns() {
     let (_, warnings) = load_warned("pick.spock", PICK, Some("sym"), false).unwrap();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    let w = &warnings[0];
+    assert_eq!(warnings[0].code, "symmetry-choose");
+    let w = &warnings[0].diagnostic;
     assert!(w.warning);
     assert!(w.message.starts_with("symmetry over P may be unsound"), "{}", w.message);
     assert_eq!(&PICK[w.span.lo as usize..w.span.hi as usize], "choose p in self.seen { true }");
@@ -108,7 +109,7 @@ fn a_model_without_a_plain_sibling_is_told_how_to_write_one() {
         "    deadlock = false;\n    symmetry = [P];\n}\n\nmodel sym",
     );
     let (_, warnings) = load_warned("pick.spock", &source, Some("sym"), false).unwrap();
-    let notes: Vec<&str> = warnings[0].notes.iter().map(|(_, n)| n.as_str()).collect();
+    let notes: Vec<&str> = warnings[0].diagnostic.notes.iter().map(|(_, n)| n.as_str()).collect();
     assert!(
         notes.iter().any(|n| n.contains("`model sym_plain { ..sym; symmetry = []; }`")),
         "{notes:?}"
