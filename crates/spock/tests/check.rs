@@ -603,6 +603,46 @@ fn cover_conditions_tells_a_spent_budget_from_an_unreachable_row() {
     let short: Vec<&Value> = rows.iter().filter(|r| r["status"] == "budget_exhausted").collect();
     assert!(!short.is_empty(), "{report}");
     assert!(short.iter().all(|r| r["searched_depth"].is_u64()), "{report}");
+    assert!(d["unmet"].as_array().expect("unmet").is_empty(), "{report}");
+    // The text says the same: nothing is unreachable, nothing lacks a pair for good.
+    let run = spock(&["check", path, "--cover", "conditions", "--max-distinct", "2"]);
+    for claim in ["unreachable", "no reachable pair", "unreached:"] {
+        assert!(!run.stdout.contains(claim), "{claim}: {}", run.stdout);
+    }
+    assert!(run.stdout.contains("not reached within the budget"), "{}", run.stdout);
+}
+
+#[test]
+fn cover_conditions_on_a_cut_paxos_claims_nothing_unreachable() {
+    let args =
+        ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "conditions"];
+    let (code, cut) = json(&[&args[..], &["--max-distinct", "200"]].concat());
+    assert_ne!(code, 0, "{cut}");
+    let (code, full) = json(&args);
+    assert_eq!(code, 0, "{full}");
+    let decisions = |r: &Value| r["coverage"]["conditions"].as_array().expect("decisions").clone();
+    let (cut, full) = (decisions(&cut), decisions(&full));
+    assert_eq!(cut.len(), full.len());
+    let mut not_reached = 0;
+    for (c, f) in cut.iter().zip(&full) {
+        assert_eq!(c["complete"], false, "{c}");
+        assert!(c["unmet"].as_array().expect("unmet").is_empty(), "{c}");
+        not_reached += c["not_reached_within_budget"].as_array().expect("points").len();
+        for row in c["rows"].as_array().expect("rows") {
+            assert_ne!(row["status"], "unreachable", "{row}");
+            assert_ne!(row["kind"], "replacement", "{row}");
+            // A row the cut search reached is one the full search reaches the same way.
+            if row["status"] == "reached" {
+                let same = f["rows"].as_array().expect("rows").iter().any(|r| {
+                    r["values"] == row["values"]
+                        && r["outcome"] == row["outcome"]
+                        && r["trace"] == row["trace"]
+                });
+                assert!(same, "{row}");
+            }
+        }
+    }
+    assert!(not_reached > 0, "the cut search should leave MUMCUT points open");
 }
 
 #[test]

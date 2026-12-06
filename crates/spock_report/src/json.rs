@@ -457,6 +457,7 @@ pub fn conditions_report(
                         })
                         .collect::<Vec<_>>(),
                     "unmet": d.unmet,
+                    "not_reached_within_budget": d.not_reached,
                     "complete": d.complete,
                     "pairs": d.pairs,
                     "rows": rows,

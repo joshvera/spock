@@ -63,9 +63,12 @@ pub struct Decision {
     /// For each condition, the two rows (indices into `rows`) that show it alone decides the
     /// decision, or `None` when no two reachable rows do.
     pub pairs: Vec<Option<(usize, usize)>>,
-    /// MUMCUT's points that are possible but no reachable state has (none found within the
-    /// budget, when not `complete`).
+    /// MUMCUT's points that are possible but no reachable state has. Empty when the search
+    /// wasn't `complete`: they are in `not_reached` instead.
     pub unmet: Vec<String>,
+    /// MUMCUT's points no state found has before the budget stopped the search: none has a
+    /// witness `depth` steps long or shorter, but a longer one may.
+    pub not_reached: Vec<String>,
     pub form: Form,
     /// Whether the search for the rows explored every reachable state. When not, a row
     /// without a witness has none `depth` steps long or shorter, and no row replaces it.
@@ -360,6 +363,7 @@ fn decide(
     // MUMCUT: the points that catch an inserted or omitted condition, which MC/DC's pairs
     // needn't include. Each is met by a reachable row, added greedily, or reported.
     let mut unmet = Vec::new();
+    let mut not_reached = Vec::new();
     if p.exhaustive && form == Form::UniqueCause {
         let terms = dnf(&p.tree);
         let full =
@@ -387,7 +391,12 @@ fn decide(
                 _ => break,
             }
         }
-        unmet = open.iter().map(|r| r.describe(&terms)).collect();
+        let points: Vec<String> = open.iter().map(|r| r.describe(&terms)).collect();
+        if complete {
+            unmet = points;
+        } else {
+            not_reached = points;
+        }
     }
     let rows = chosen
         .into_iter()
@@ -441,6 +450,7 @@ fn decide(
         rows,
         pairs,
         unmet,
+        not_reached,
         form,
         complete,
         depth,

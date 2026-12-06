@@ -481,6 +481,15 @@ fn conditions_text(
          {unmet} MUMCUT points unreached",
         decisions.len()
     );
+    // A search the budget stopped says nothing about what it didn't reach.
+    if let Some(d) = decisions.iter().find(|d| !d.complete) {
+        let _ = writeln!(
+            text,
+            "  (the budget stopped the search: what it didn't reach has no witness of {} \
+             steps or fewer, and may be reachable)",
+            d.depth
+        );
+    }
     for d in decisions {
         let name = &program.actions[d.action.index()].name;
         let form = match d.form {
@@ -509,7 +518,8 @@ fn conditions_text(
         for (c, span) in d.conditions.iter().enumerate() {
             let pair = match d.pairs[c] {
                 Some((a, b)) => format!("rows {} and {}", a + 1, b + 1),
-                None => "no reachable pair".to_string(),
+                None if d.complete => "no reachable pair".to_string(),
+                None => "no pair within the budget".to_string(),
             };
             let label = d.labels[c].as_deref().map(|l| format!("{l} ")).unwrap_or_default();
             let _ = writeln!(text, "    c{} {label}{}: {pair}", c + 1, one_line(text_of(*span)));
@@ -535,7 +545,11 @@ fn conditions_text(
                         if row.outcome { "taken" } else { "refused" }
                     )
                 }
-                None => "unreachable".to_string(),
+                None if d.complete => "unreachable".to_string(),
+                None => format!(
+                    "not reached within the budget (no witness of {} steps or fewer)",
+                    d.depth
+                ),
             };
             let kind = match row.kind {
                 RowKind::Planned => "",
@@ -551,6 +565,9 @@ fn conditions_text(
         }
         for point in &d.unmet {
             let _ = writeln!(text, "    unreached: {point}");
+        }
+        for point in &d.not_reached {
+            let _ = writeln!(text, "    not reached within the budget: {point}");
         }
     }
     text
