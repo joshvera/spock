@@ -199,6 +199,11 @@ exit 12 or 13); `RefusedEnabled` (the implementation did not take an input the m
 enables there); `TookDisabled` (it took an input the model disables); and
 `RefusalChangedState` (it did not take an input, and its state changed anyway).
 
+In the testbed the signature is a struct (`harness::Signature`) with a fixed serialization:
+JSON with the fields in the order above and each set sorted. Pin folders are named by a hash
+of that text, so the same signature always names the same folder; it was a Debug string
+before, which a renamed variant or field would silently move.
+
 What is *not* in the signature, and why:
 
 - **The line number.** Shrinking moves it. Truncation makes it the last line.
@@ -250,15 +255,17 @@ Each `spock trace` call costs about 80 ms, nearly all of it compiling the spec. 
 Every pass proposes candidates; each candidate is model-checked, and only a valid one is
 replayed. Every candidate tried is cached by its inputs.
 
-- `truncate`: cut after the trigger. Under a deterministic driver this can't change the
-  verdict, since RFD0008 fixes the states matched at line N from lines 1 to N alone; the
-  result is replayed once anyway, as every variant's is, to catch a driver that isn't.
-- `delete`: delete one input at a time, from the back, until a whole pass deletes none.
-  The result is 1-minimal among model-valid deletions.
-- `ddmin`: Zeller and Hildebrandt's ddmin over the prefix [DD], then `delete`'s last pass.
-- `repair`: `delete`, but a candidate the model doesn't take is repaired by dropping each
-  input it disables, then checked again, instead of rejected (see Rationale).
-- `best`: `delete`, `ddmin` and `repair`, keeping the shortest; then normalize. Normalizing
+Every case is first cut after its trigger. Under a deterministic driver this can't change
+the verdict, since RFD0008 fixes the states matched at line N from lines 1 to N alone; each
+result is replayed once anyway, to catch a driver that isn't. Three variants remain:
+
+- `delete`, the default: delete one input at a time, from the back, until a whole pass
+  deletes none. The result is 1-minimal among model-valid deletions.
+- `jump`, opt-in: the model jump (`spock reach`, below), then `delete`, until neither
+  shortens the case.
+- `best`, for pins: `delete`, and `delete` repairing (a candidate the model doesn't take is
+  repaired by dropping each input it disables, then checked again, instead of rejected; see
+  Rationale), keeping the shorter; then normalize. Normalizing
   deletes two neighbouring inputs at once, replaces one input with another input of the
   model (from the driver's list of every input, `Action::all()`), and renames an argument
   value throughout the case (`t2` to `t1`), each followed by `delete`. A rewrite is kept if
@@ -266,12 +273,24 @@ replayed. Every candidate tried is cached by its inputs.
   rewrite that disables later inputs repairs (drops them); a trigger the model no longer
   takes hands the trigger to the input before it. This is TSTL's normalization [NORM].
 
+`ddmin` (Zeller and Hildebrandt's [DD]), `repair` as a variant of its own, `best_jump`,
+`jump_normalize` and the jump's `state` goal were built, compared (tables below and in the
+testbed README) and removed: none reached a length the remaining three don't.
+
+**Slippage.** A candidate that fails with another signature is never kept as the case. The
+first candidate of each other signature is kept as a slipped case, cut at its own trigger:
+the shrinker records it, and when pinning, shrinks and pins it as a bug of its own, as
+Hypothesis keeps the other failures it meets [HM].
+
+**Probe blame.** A probe's `spock trace` run holds every step so far, then the probe. When
+it fails at a line before the probe's, an earlier step is what diverged, and the failure is
+that step's, not the probe's.
+
 The last `delete` pass of every variant also meets the nearby passing input: a deletion
 the model takes and the implementation passes (`trace` exit 0, not a different failure).
-The first one met is kept as the passing pin. Under `delete` and `ddmin` it is one deletion
-from the failing case; under `repair` and `best` it is one deletion plus the inputs that
-deletion disables, and under `best` it can be a neighbour of the case before normalizing.
-Slice 4 makes the passing pin a neighbour of the final case.
+The first one met is kept as the passing pin. Under `delete` it is one deletion from the
+failing case; under `best` it is a deletion or a replacement one edit from the final case
+when one passes (Slice 4), else the closest repairing met.
 
 ### Measured
 
@@ -342,7 +361,7 @@ about 83% of delta debugging's size, for about 20 times the calls [HYP].
 | Multi-Paxos (`small`, 144 inputs), `refuse-later-notice` | 17 to 11 inputs; 1.8 s | 11 to 12 inputs; 128 s |
 
 Normalizing tries every input of the model at every position, so `best`'s cost grows with
-`Action::all()`. The default is `jump`, and `best` once per bug, when pinning (Settled 1).
+`Action::all()`. The default is `delete`, and `best` once per bug, when pinning (Settled 1).
 
 On Paxos, every bug is caught by some walk, including `refuse-skipped-ballot`, which only
 RFD0016's every-input probes otherwise catch; its shrunk case is 2 inputs. The correct
@@ -443,14 +462,14 @@ as each `spock reach` on `small` takes about a second.
   deleting an early choice changes what later choices mean. Concrete `{action, args}`
   lists keep an action's identity across deletions, are already what pins hold, and the
   model check is exact.
-- **Repair rather than reject.** Rejecting a candidate whose deletion disables a later
-  input is PropEr's way [PRS]. Repairing finds two-at-once deletions in one replay:
+- **Repair inside `best`, not as a variant.** Rejecting a candidate whose deletion disables
+  a later input is PropEr's way [PRS]. Repairing finds two-at-once deletions in one replay:
   repair alone reaches the shortest on 41 of 71 against deletion's 28. `delete` stays the
-  fast baseline: on the protocols it reaches the same lengths with fewer `spock trace`
-  calls.
-- **ddmin as a variant, not the default.** On these inputs (under 60 steps) ddmin reaches
-  `delete`'s lengths with up to 3 times the candidates on Paxos. It wins on the inbox,
-  where two deletions at once are needed; `best` covers that case.
+  fast default: on the protocols it reaches the same lengths with fewer `spock trace`
+  calls, and `best` repairs when a case is pinned.
+- **No ddmin.** On these inputs (under 60 steps) ddmin reached `delete`'s lengths with up
+  to 3 times the candidates on Paxos. It won on the inbox, where two deletions at once are
+  needed; `best`'s repairing covers that case, so ddmin was removed.
 - **A coarse signature.** A signature with values would block most shrinks; Zeller and
   Hildebrandt's strict matching grew one minimized input from 2 to 60 characters [DD]. A
   signature without fields would let a shrink slip to another bug; on AVL mutant pairs TSTL
@@ -481,11 +500,12 @@ as each `spock reach` on `small` takes about a second.
 
 ### Settled (by Josh Vera, 2026-12-06)
 
-1. **Which variant by default.** Settled, (a): `jump` shrinks in the test loop, and `best`
-   shrinks a case once per bug, when writing its pin. `jump` reaches the shortest on 50 of 71
-   walks for `delete`'s median 5 candidates; `best` gets 66 of 71, but takes 128 s against
-   `delete`'s 2 s a case on Multi-Paxos. The alternatives were `delete` in the loop (no
-   second engine command) and `best` always.
+1. **Which variant by default.** Settled, then revised (5/5 plan, Phase 5): `delete` shrinks
+   in the test loop, `jump` is opt-in, and `best` shrinks a case once per bug, when writing
+   its pin. `jump` was the default for a day: it reaches the shortest on 50 of 71 small-model
+   walks against `delete`'s 28, but on every Paxos and Multi-Paxos case it ended at
+   `delete`'s length at about 1.6 times the time. `best` gets 66 of 71, but takes 128 s
+   against `delete`'s 2 s a case on Multi-Paxos.
 2. **The shape of the jump.** Settled, (a): `spock reach`, a command of its own, beside
    `spock walk`:
 
@@ -537,8 +557,8 @@ as each `spock reach` on `small` takes about a second.
    - (b) the same, with full `differences[].path`s, indices and map keys removed.
 
    Recommendation (a), pending a run with two bugs in one implementation. Either way the
-   values are recorded in the read, not matched. And a shorter input that shows another
-   signature: count it, as today, or keep it as its own case, as Hypothesis does [HM]?
+   values are recorded in the read, not matched. A shorter input that shows another
+   signature is kept as its own case, as Hypothesis does [HM] (Passes, Slippage).
 4. **Pins that a shorter shrink supersedes.** Under a signature directory, pins are
    content-addressed and created new, so a directory only grows. RFD0016 Q5 makes a
    changed goal pin an error.
@@ -578,10 +598,10 @@ as each `spock reach` on `small` takes about a second.
 |---|---|---|---|
 | 1 | `spock walk` | fork branch `shrink` | built (aec3ef7, merged with `test-generation` at e5fe759) |
 | 2 | Failure signature, replay of a case | testbed `harness` | built (testbed PR 2) |
-| 3 | `truncate`, `delete`, `ddmin`, `repair`; `cargo xtask shrink` | testbed `harness::shrink` | built (testbed PR 2) |
+| 3 | `truncate`, `delete`, `ddmin`, `repair`; `cargo xtask shrink` | testbed `harness::shrink` | built (testbed PR 2); `ddmin` and `repair` cut in Phase 5 |
 | 4 | Pins: failing, passing, read; golden pin per seeded bug | testbed | in progress |
 | 5 | `best`: normalization; benchmarks with known shortest inputs | testbed | built (testbed PRs 2 and 4) |
-| 6 | `spock reach`, the `jump` variants | fork branch `shrink` (spock#12), testbed PR 6 | built |
+| 6 | `spock reach`, the `jump` variants | fork branch `shrink` (spock#12), testbed PR 6 | built; `jump` alone kept, opt-in |
 | 7 | This RFD | fork branch `rfd-shrinking` | draft |
 
 `walk` and `reach` (branch `shrink`) merge into `test-generation` with this RFD. The
