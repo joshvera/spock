@@ -24,6 +24,7 @@
 //! it from the user's cache directory.
 
 mod inputs;
+mod lint_cmd;
 mod prove;
 mod reach_cmd;
 mod test_cmd;
@@ -105,6 +106,11 @@ enum Command {
     /// bug models can declare `expect = invariant(State::safe);`, `expect = property;`,
     /// `expect = deadlock;`, and so on. Exits 0 when every model matches and 1 when any fails.
     Test(test_cmd::TestArgs),
+    /// List what in a model may make its answers wrong or its search needlessly large, each
+    /// with a fix, how to verify it, and what it breaks. `--measure N` checks each suggested
+    /// change against the model, both stopped at N distinct states. Exits 0 unless the spec
+    /// doesn't load.
+    Lint(lint_cmd::LintArgs),
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
     /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
@@ -207,6 +213,7 @@ fn main() -> ExitCode {
         Some(Command::Types(args)) => types_cmd::run(args),
         Some(Command::Walk(args)) => walk_cmd::run(args),
         Some(Command::Reach(args)) => reach_cmd::run(args),
+        Some(Command::Lint(args)) => lint_cmd::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
@@ -249,7 +256,7 @@ fn load_with(
         Ok((program, warnings)) => {
             let color = in_color(&std::io::stderr());
             for warning in &warnings {
-                let one = std::slice::from_ref(warning);
+                let one = std::slice::from_ref(&warning.diagnostic);
                 eprint!("{}", spock_report::diagnostics(one, spec, &source, color));
             }
             return Ok((source, program));
