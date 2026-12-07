@@ -329,6 +329,16 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
          \x20       DriverError(why.to_string())\n\
          \x20   }\n\
          }\n\n\
+         /// Some model fields as another place the system keeps them (persisted state, what an\n\
+         /// application was handed, a redundant wire field), read through the system's own API.\n\
+         /// Each field is a path into `observe`'s JSON (`node.n1.term`, `node.n1.log[0]`; a map\n\
+         /// entry by its key) and its value there; the harness requires it to equal the\n\
+         /// observation's at every state it checks. A view adds no meaning to the model.\n\
+         #[derive(Clone, Debug, PartialEq)]\n\
+         pub struct View {\n\
+         \x20   pub name: String,\n\
+         \x20   pub fields: Vec<(String, serde_json::Value)>,\n\
+         }\n\n\
          /// What a test implements to drive the system under test from a model's behaviors: build\n\
          /// it in an initial state, take each step of `next`, and read its state back through the\n\
          /// implementation's own API. Adding an action to the model breaks the build until it's here.\n\
@@ -353,6 +363,11 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         "    /// The implementation's state now, read through its own API, never computed from the\n\
          \x20   /// model.\n\
          \x20   fn observe(&self) -> Result<Observation, DriverError>;\n\
+         \x20   /// Other copies of model fields the system keeps ([`View`]), each of which must agree\n\
+         \x20   /// with `observe` whenever it is read. None by default.\n\
+         \x20   fn views(&self) -> Result<Vec<View>, DriverError> {\n\
+         \x20       Ok(vec![])\n\
+         \x20   }\n\
          \x20   /// Tear the system down after a run (servers, timers), if it holds any.\n\
          \x20   fn close(self) -> Result<(), DriverError> {\n\
          \x20       Ok(())\n\

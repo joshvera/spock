@@ -193,6 +193,8 @@ fn generates_a_rust_driver_with_a_method_per_step_action() {
     assert!(rust.contains("    Unsupported(String),\n}"), "{rust}");
     assert!(rust.contains("pub struct DriverError(pub String);"), "{rust}");
     assert!(rust.contains("    fn close(self) -> Result<(), DriverError> {"), "{rust}");
+    assert!(rust.contains("    fn views(&self) -> Result<Vec<View>, DriverError> {"), "{rust}");
+    assert!(rust.contains("pub struct View {"), "{rust}");
     assert!(
         rust.contains(
             "pub fn dispatch<D: Driver>(driver: &mut D, action: &Action) -> Result<Applied, DriverError> {"
