@@ -1,4 +1,4 @@
-# Arms of decisions: `spock check --arms`, `spock walk --arms`
+# Arms of decisions: `check --arms`, `walk --arms`, `trace --arms`, lint `dead-arm`
 
 Status: implemented (Dec 7 2026), milestone M2 of the plan in the project report "Coverage
 goals inside spec functions". A report of reach, not a `--cover` family: it makes no goal
@@ -68,7 +68,23 @@ not tested: an arm's effect may be masked before it reaches the state.
 ## Not covered
 
 `--gpu` and `--symbolic` refuse `--arms` (clap `conflicts_with`). `--cover` and `--arms`
-don't combine. `spock trace` has no `--arms` yet (milestone M5).
+don't combine. `spock trace --arms` refuses `--log`, `--strict` and `--session`.
+
+## `spock trace --arms` (milestone M5)
+
+The trace check computes `next` from every state the run could be in at each event, so the
+flags it sets are those of every candidate step, not only the steps of a behavior matching
+the trace. Its statuses say so: `not_taken` is exact (no step from any candidate state took
+the arm); `taken` over-approximates "a step of a matching behavior took it". Whether every
+matching behavior takes an arm needs per-successor attribution, which is not built (M4).
+
+## Lint `dead-arm`
+
+`spock lint` reports an arm a complete search of the model leaves `unreachable`
+(`crates/spock/src/lint_arms.rs`, F0008's catalogue). The file's other models are searched
+within the same budget: an arm one of them takes, or whose decision names only constants,
+is a `configuration` note; the rest are `spec-bug` warnings. A budget-stopped search reports
+none.
 
 ## Tests
 
