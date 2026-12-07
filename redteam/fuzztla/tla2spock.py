@@ -407,8 +407,19 @@ class Translator:
         if o == "SET_UNION2":
             return f"({P(0)} | {P(1)})"
         if o == "SET_INTERSECT":
+            # TLC enumerates the left set (the right one if only that is enumerable) and tests
+            # membership in the other, so Int, Nat and STRING are fine on either side.
+            left, right = (a[1], a[0]) if is_infinite(a[0]) and not is_infinite(a[1]) else (a[0], a[1])
+            if is_infinite(left):
+                return self.fail(t)
+            if mentions_infinite(right):
+                return self.filter(left, right, env, ctx)
             return f"({P(0)} & {P(1)})"
         if o == "SET_MINUS":
+            if is_infinite(a[0]):
+                return self.fail(t)
+            if mentions_infinite(a[1]):
+                return self.filter(a[0], a[1], env, ctx, keep=False)
             return f"({P(0)} - {P(1)})"
         if o == "SET_POWERSET":
             return f"{P(0)}.subsets()"
@@ -432,6 +443,8 @@ class Translator:
         if o == "FiniteSets!Cardinality":
             return f"{P(0)}.len()"
         if o == "FiniteSets!IsFiniteSet":
+            if is_infinite(a[0]):
+                return "false"
             return f"({P(0)} == {P(0)})"  # evaluates its operand, as TLC does
         # quantifiers and choice
         if o in ("EXISTS3", "FORALL3", "CHOOSE3"):
@@ -554,6 +567,12 @@ class Translator:
             n, env2 = self.bind(pairs[i], env2)
             names.append(n)
         return ", ".join(f"{n} in {d}" for n, d in zip(names, doms)), env2
+
+    def filter(self, dom, s, env, ctx, keep=True):
+        """{x \\in dom : x \\in s} (or \\notin): membership in s is tested per element, as TLC does."""
+        x = self.new_name("e")
+        test = self.membership(None, s, env, ctx, xs=x)
+        return f"{{ {x} for {x} in {self.paren(self.expr(dom, env, ctx))} if {test if keep else '!' + test} }}"
 
     def membership(self, x, s, env, ctx, xs=None):
         xs = self.paren(self.expr(x, env, ctx)) if xs is None else xs
@@ -957,6 +976,28 @@ def read_cfg(text):
     if cfg.get("CONSTANT") or cfg.get("SYMMETRY") or cfg.get("VIEW"):
         raise Unsupported("CONSTANT, SYMMETRY or VIEW in the configuration")
     return cfg
+
+
+INFINITE_SETS = ("TlaIntSet", "TlaNatSet", "TlaStrSet")
+
+
+def is_infinite(e):
+    """Int, Nat or STRING: sets TLC can test membership in but not enumerate."""
+    return e["kind"] == "ValEx" and e["value"]["kind"] in INFINITE_SETS
+
+
+def mentions_infinite(e):
+    stack = [e]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            if x.get("kind") == "ValEx" and isinstance(x.get("value"), dict) \
+                    and x["value"].get("kind") in INFINITE_SETS:
+                return True
+            stack.extend(v for k, v in x.items() if k != "type")
+        elif isinstance(x, list):
+            stack.extend(x)
+    return False
 
 
 def has_big_literal(node):
