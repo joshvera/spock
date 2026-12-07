@@ -392,7 +392,7 @@ Determinism across worker counts:
   column:
   - `dead-action`: the action's name.
   - `redundant-guard`: the guard's coverage goal id, a 12-hex-digit digest of the model,
-    family, action, whitespace-normalized source text and occurrence (`cases.rs` L45-101,
+    family, action, source text (as its syntax tree when it parses, issue #71) and occurrence (`cases.rs` `ids`,
     added to `check --cover --json` at `main.rs` L436). Lint ignores them today and matches
     guards by line and column (L249-268).
   - `symmetry-choose`: the enclosing action or function, and the `choose`'s occurrence in

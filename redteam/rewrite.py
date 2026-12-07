@@ -1056,21 +1056,14 @@ LAYOUT = ["  ", "\n", "\n\n    ", " /* zq */ ", " // zq\n", "\t", " /* a /* nest
 
 
 def r10_layout(closure, rng, ctx):
-    """Whitespace and comments between tokens; inside a require's condition, only resized
-    whitespace (goal ids digest the condition with whitespace runs collapsed)."""
+    """Whitespace and comments between tokens, require conditions included: goal ids digest a
+    condition's syntax tree, not its text (issue #71)."""
     def per_file(f, code):
-        inside = set()  # sig i such that the gap before sig i+1 is in a condition
-        for a, b in require_conditions(code):
-            inside.update(range(a, b))
         out, at = [], 0
         for i, t in enumerate(code.sig):
             gap = code.src[at:t.pos]
             if i and rng.random() >= 0.75:
-                if i - 1 in inside:
-                    if gap and gap.isspace():
-                        gap = rng.choice([" ", "   ", "\n        "])
-                else:
-                    gap += rng.choice(LAYOUT)
+                gap += rng.choice(LAYOUT)
             out += [gap, t.text]
             at = t.end
         out.append(code.src[at:])
