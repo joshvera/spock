@@ -118,9 +118,11 @@ pub struct TraceArgs {
 pub fn run(args: TraceArgs) -> ExitCode {
     if args.trace.is_none() || args.depth_first {
         // The coverage gates are checked on one trace searched breadth first. Refuse them
-        // here rather than pass a run whose gate nobody checked.
-        if let Some(gate) = gates(&args).first() {
-            let mode = if args.trace.is_none() { "--log" } else { "--depth-first" };
+        // here rather than pass a run whose gate nobody checked. `--strict` is judged under
+        // `--log` too, breadth first, for refused inputs after every other log (F0004).
+        let logs_strict = |g: &&&str| !(**g == "--strict" && !args.depth_first);
+        if let Some(gate) = gates(&args).iter().find(logs_strict) {
+            let mode = if args.depth_first { "--depth-first" } else { "--log" };
             let message = format!(
                 "{gate} is checked on one trace searched breadth first; {mode} can't check it"
             );
@@ -306,6 +308,7 @@ fn strict_check(
                 enabled: enabled.enabled,
                 candidates: enabled.candidates,
                 verdict,
+                log: None,
             });
             if enabled.holds == Holds::All {
                 strict.failed = Some(strict.probes.len() - 1);
@@ -503,7 +506,8 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     };
     let sends =
         if args.at_least_once { spock_types::Sends::AtLeastOnce } else { spock_types::Sends::Once };
-    let (logs, unmatched) = match spock_types::logs(&program, &files, sends) {
+    let read = if args.strict { spock_types::strict_logs } else { spock_types::logs };
+    let (logs, unmatched) = match read(&program, &files, sends) {
         Ok(read) => read,
         Err(diagnostics) => return cannot(&diagnostics[0].message, &render(&diagnostics)),
     };
@@ -514,6 +518,37 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
         Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let search = if args.depth_first { Search::Depth } else { Search::Breadth };
     let report = spock_engine::validate_logs(&program, &logs, &options, search);
+    let strict = args.strict.then(|| {
+        use spock_engine::trace::Holds;
+        let mut strict =
+            Strict { probes: Vec::new(), failed: None, max_inconclusive: args.max_inconclusive };
+        for (j, enabled) in &report.probes {
+            let probe = &logs.probes[*j];
+            let (name, args) = match &probe.event.action {
+                Some((id, args)) => (program.actions[id.index()].name.clone(), args),
+                None => unreachable!("a probe names an action"),
+            };
+            let args = args.iter().map(|seen| json::seen_json(&program, seen)).collect();
+            let verdict = match enabled.holds {
+                Holds::All => "failed",
+                Holds::None => "passed",
+                Holds::Some => "inconclusive",
+            };
+            strict.probes.push(ProbeJudged {
+                line: probe.event.line,
+                action: name,
+                args,
+                enabled: enabled.enabled,
+                candidates: enabled.candidates,
+                verdict,
+                log: Some(named[probe.log as usize].0.clone()),
+            });
+            if enabled.holds == Holds::All && strict.failed.is_none() {
+                strict.failed = Some(strict.probes.len() - 1);
+            }
+        }
+        strict
+    });
     if args.json {
         let lines: Vec<u32> = report
             .places
@@ -576,7 +611,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
             None,
             None,
             &[],
-            None,
+            strict.as_ref(),
         );
         println!("{text}");
     } else {
@@ -594,8 +629,19 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
             .collect();
         println!("search: {}", search_name(search).replace('_', " "));
         print!("{}", spock_report::logs(&sources, &report_logs, &report));
+        if let Some(strict) = &strict {
+            print!("{}", strict_text(strict));
+        }
     }
-    Exit::of(&report.report.outcome, false).into()
+    match (&report.report.outcome, &strict) {
+        (Outcome::Matches { .. } | Outcome::Diverges { .. }, Some(st)) if st.failed.is_some() => {
+            Exit::Diverges.into()
+        }
+        (Outcome::Matches { .. }, Some(st)) if st.inconclusive() > st.max_inconclusive => {
+            Exit::Inconclusive.into()
+        }
+        (outcome, _) => Exit::of(outcome, false).into(),
+    }
 }
 
 /// The search mode, as JSON names it.

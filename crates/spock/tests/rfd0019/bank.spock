@@ -1,0 +1,43 @@
+// F0004's worked example: a store of account balances. Each operation is one atomic
+// step, as a correct implementation with a lock per account must make it look.
+
+type Account;
+
+struct State {
+    bal: Map<Account, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { bal: { a -> 0 for a: Account } }
+    }
+
+    action deposit(self, a: Account, n: Int) -> State {
+        require n >= 1 && n <= 2;
+        require self.bal[a] + n <= 4;
+        Self { bal: self.bal.update(a, self.bal[a] + n) }
+    }
+
+    action transfer(self, from: Account, to: Account, n: Int) -> State {
+        require from != to;
+        require n >= 1 && n <= 2;
+        require self.bal[from] >= n;
+        require self.bal[to] + n <= 4;
+        Self { bal: self.bal.update(from, self.bal[from] - n).update(to, self.bal[to] + n) }
+    }
+
+    action next(self) -> State {
+        any a: Account {
+            any b: Account {
+                any n in 1..=2 { any { self.deposit(a, n), self.transfer(a, b, n) } }
+            }
+        }
+    }
+}
+
+model two_accounts {
+    type Account = {A, B};
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

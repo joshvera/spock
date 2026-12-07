@@ -59,6 +59,7 @@ fn replay_and_assert_violation(
             action: s.action.map(|aid| (aid, s.args.iter().map(|v| Seen::Is(v.clone())).collect())),
             state: Seen::Fields(s.fields.iter().map(|v| Seen::Is(v.clone())).collect()),
             line: (i + 1) as u32,
+            stutter: false,
         })
         .collect();
     let report =

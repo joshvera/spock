@@ -589,7 +589,8 @@ Still open:
 - **Observed systems.** With RFD0008's Slice 2, a driver's `observe` becomes a spock
   action mapping the system's log to steps: Lamport's interface refinement, `LSpec = ∃∃ h :
   IR ∧ HSpec`, which needs `∃∃ h : IR` valid [SS §10.8]. With Slice 3, tests can run real
-  nodes concurrently.
+  nodes concurrently: F0004 (`F0004-concurrent-drivers.md`) drafts lanes of inputs in
+  flight, ordered by the driver's own vector clocks.
 - **Refusals in the spec.** A protocol that answers with a nack models it as a variant or
   an action, and strict mode then has nothing left to check for it.
 

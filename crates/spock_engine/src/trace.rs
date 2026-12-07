@@ -946,6 +946,8 @@ struct Line {
     /// For a line of the system's own log: the line, interned, for the model's `log` action.
     mapped: Option<Word>,
     state: StatePat,
+    /// Matches only a stutter (F0004): no step of `next`, even one that changes nothing.
+    stutter: bool,
 }
 
 /// Reads events into lines, interning the values they saw.
@@ -976,7 +978,7 @@ impl Reader<'_, '_, '_> {
                 return Err("a line of the system's log is one whole value".into());
             };
             let word = self.word(value, ty)?;
-            return Ok(Line { action: None, mapped: Some(word), state });
+            return Ok(Line { action: None, mapped: Some(word), state, stutter: false });
         }
         let action = match &event.action {
             Some((id, args)) if !first => {
@@ -995,7 +997,7 @@ impl Reader<'_, '_, '_> {
             }
             _ => None,
         };
-        Ok(Line { action, mapped: None, state })
+        Ok(Line { action, mapped: None, state, stutter: event.stutter })
     }
 
     fn arg(&mut self, seen: &Seen, ty: Ty) -> Result<ArgPat, String> {
@@ -1888,9 +1890,11 @@ impl<'s> Check<'_, 's> {
                 for (h, &i) in heads.iter().enumerate() {
                     let line = &m.lines[i];
                     let named = line.action.as_ref();
-                    matched[h] = named.is_none_or(|(action, pats)| {
-                        m.named_by(site, &args, &cur, succ, overflow, *action, pats)
-                    }) && mapped(h, succ)
+                    matched[h] = !line.stutter
+                        && named.is_none_or(|(action, pats)| {
+                            m.named_by(site, &args, &cur, succ, overflow, *action, pats)
+                        })
+                        && mapped(h, succ)
                         && m.state_matches(succ, overflow, &line.state);
                     if matched[h] && first.is_none() {
                         first = Some(i as u32);
@@ -2392,6 +2396,7 @@ model m { init = State::init; next = State::tick; deadlock = false; }
             action: (i > 0).then(|| (tick, Vec::new())),
             state: Seen::Fields(vec![Seen::Is(Value::Int(i64::from(i)))]),
             line: i + 1,
+            stutter: false,
         }
     }
 

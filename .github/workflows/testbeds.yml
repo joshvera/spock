@@ -19,6 +19,10 @@
 #   cache-fuzz       redteam/engine/cache_fuzz.py seeds 0-299: cached runs print what
 #                    --no-cache prints, across edits of specs and used files, flags,
 #                    worktrees and a corrupted cache (RFD0002) (~4 min)
+#   rewrite-fuzz     redteam/engine/rewrite_fuzz.py: two meaning-preserving rewrites of each
+#                    corpus model (458 seeds, offset by the run number so each push draws
+#                    new ones) keep verdicts, counts, goals, cases and IR; its unit tests
+#                    (~4 min)
 #   verdicts         same verdicts and state counts as b8f68b3 (before the perf work) on
 #                    the 14 bench models and the testbeds' models; every --cover mode with
 #                    packed seen sets off, each mode alone and all together
@@ -32,6 +36,8 @@
 #   long-testgen     graph_fuzz.py on 10,000 fresh seeds a night (run N takes seeds
 #                    N*10000 to N*10000+9999), so each night searches new graphs
 #   long-cache-fuzz  cache_fuzz.py on 4,000 fresh seeds a night (run N takes N*4000 on)
+#   long-rewrite     rewrite_fuzz.py, 30 fresh rewrites per corpus model, and the Rust and
+#                    TypeScript of every renamed spec compiled (~45 min)
 #
 # Room for later jobs: the parity matrix (workers 1 vs 4, packed vs plain, symmetry vs
 # plain, budget top-up) once goals have one model, and JSON golden files.
@@ -312,6 +318,34 @@ jobs:
           path: cache-fuzz
           retention-days: 14
 
+  rewrite-fuzz:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock
+          path: bin
+      - run: chmod +x bin/spock
+      - name: Rewrite library and oracle tests
+        run: SPOCK=bin/spock python3 -m unittest redteam/engine/test_rewrite_fuzz.py
+      - name: Two rewrites of each corpus model
+        run: |
+          python3 redteam/engine/rewrite_fuzz.py 0 458 --offset $(( ${{ github.run_number }} * 458 )) \
+            --jobs 4 --spock bin/spock --out rewrite | tee rewrite.txt
+      - if: always() && hashFiles('rewrite.txt') != ''
+        run: |
+          { echo '### rewrite_fuzz.py'; echo '```'; tail -30 rewrite.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewrite-fuzz-findings
+          path: rewrite
+          retention-days: 14
+
   verdicts:
     needs: [build, baseline]
     runs-on: ubuntu-24.04
@@ -515,4 +549,37 @@ jobs:
             cache-fuzz.txt
             cache-fuzz/log.jsonl
             cache-fuzz/seed-*
+          retention-days: 14
+
+  long-rewrite:
+    # Nightly / long=true: 30 rewrites per corpus model no earlier night drew, and the
+    # generated Rust and TypeScript of every renamed spec compiled.
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.long
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock
+          path: bin
+      - run: chmod +x bin/spock
+      - run: npm install --global typescript@5
+      - name: 30 rewrites of each corpus model, codegen compiled
+        run: |
+          python3 redteam/engine/rewrite_fuzz.py 0 6870 --offset $(( ${{ github.run_number }} * 6870 )) \
+            --jobs 4 --spock bin/spock --out rewrite --codegen --tsc "$(command -v tsc)" | tee rewrite.txt
+      - if: always() && hashFiles('rewrite.txt') != ''
+        run: |
+          { echo '### rewrite_fuzz.py, 30 per model'; echo '```'; tail -50 rewrite.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-rewrite
+          path: |
+            rewrite.txt
+            rewrite/log.jsonl
+            rewrite/seeds
           retention-days: 14

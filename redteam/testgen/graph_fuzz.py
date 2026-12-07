@@ -29,8 +29,9 @@ The oracle is a BFS over `(at, b)`. Per seed, for `--cover guards` (which implie
 - BUDGET: with `--max-distinct` below the state count, a goal reached has the full search's
   witness, a `budget_exhausted` goal has no witness of `searched_depth` inputs or fewer, and
   no goal is called unreachable.
-- REWRITE: harmless rewrites keep every goal's id: actions reordered in the impl, branches
-  of `next` reordered, a helper fn and comments, and a require that is always true inserted
+- REWRITE: harmless rewrites keep every goal's id: items reordered (redteam/rewrite.py's
+  R2: the impl's actions, the file's items, the model's settings), branches of `next`
+  reordered (R9), a helper fn and comments, and a require that is always true inserted
   into one action (which adds goals, and must not renumber the others). Except for the
   reordering of `next`, which may break ties between equally short witnesses, the cases'
   inputs stay the same too.
@@ -51,6 +52,7 @@ import argparse, concurrent.futures as cf, copy, json, os, random, shutil, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import add_common_args, isolate_cache, out_dir, panicked, run
+import rewrite  # noqa: E402  (redteam/rewrite.py: the rewrite fuzzer's rewrites)
 
 UNREACHED = ("unreachable", "unreachable_within_constraints")
 CHECKS = ["cover", "cases", "trap", "budget", "rewrite", "parity", "walk"]
@@ -210,8 +212,7 @@ def gen_model(seed):
             Pred(f"self.at <= {c}", lambda at, b, d, c=c: at <= c),
             Pred(f"!(self.b && self.at > {c // 2})", lambda at, b, d, c=c: not (b and at > c // 2))])
     return {"seed": seed, "n": n, "edges": len(edges), "actions": actions, "movers": movers,
-            "constraint": constraint,
-            "order": list(range(k)), "next_order": list(range(k)), "helper": False}
+            "constraint": constraint, "helper": False}
 
 
 def conds_of(action):
@@ -231,8 +232,7 @@ def render(m, model_name="g", invariants=()):
         lines.append("    fn unused_helper(self) -> Bool { self.at == 0 }")
     lines.append("    action init() -> State { State { at: 0, b: false } }")
     acts = m["actions"]
-    for i in m["order"]:
-        a = acts[i]
+    for a in acts:
         lines.append(f"    action {a['name']}(self, d: 0..={n - 1}) -> State {{")
         for req in a["requires"]:
             lines.append("        require " + " && ".join(c.text for c in req) + ";")
@@ -250,7 +250,7 @@ def render(m, model_name="g", invariants=()):
             lines.append("        require " + " && ".join(c.text for c in req) + ";")
         lines.append(f"        State {{ ..self, at: d, b: {mv['b'].text} }}")
         lines.append("    }")
-    branches = ", ".join(f"any d: 0..={n - 1} {{ self.{acts[i]['name']}(d) }}" for i in m["next_order"])
+    branches = ", ".join(f"any d: 0..={n - 1} {{ self.{a['name']}(d) }}" for a in acts)
     lines.append(f"    action next(self) -> State {{ any {{ {branches} }} }}")
     for name, body in invariants:
         lines.append(f"    fn {name}(self) -> Bool {{ {body} }}")
@@ -762,23 +762,27 @@ def check_budget(S, o, want, got, spec):
 
 
 def rewrites(m, rng):
-    """Harmless rewrites: (name, model, whether the cases' inputs must stay identical)."""
+    """Harmless rewrites: (name, spec text, whether the cases' inputs must stay identical).
+    Reordering items and `next`'s branches are redteam/rewrite.py's R2 and R9; the helper
+    and the always-true require are this model's own (the oracle knows the require's
+    goal, which `require true` wouldn't exercise)."""
     out = []
-    r = copy.deepcopy(m)
-    rng.shuffle(r["order"])
-    out.append(("reorder-actions", r, True))
-    r = copy.deepcopy(m)
-    rng.shuffle(r["next_order"])
-    out.append(("reorder-next", r, False))
+    spec = rewrite.Closure({"g.spock": render(m)}, "g.spock")
+    ctx = {"reserved": set(), "keys": set(), "model": "g"}
+    for name, rule, same in (("reorder-items", rewrite.r2_reorder_items, True),
+                             ("reorder-next", rewrite.r9_reorder_next, False)):
+        r = rule(spec, rng, ctx)
+        if r is not None:
+            out.append((name, r.closure.files["g.spock"], same))
     r = copy.deepcopy(m)
     r["helper"] = True
-    out.append(("helper", r, True))
+    out.append(("helper", render(r), True))
     r = copy.deepcopy(m)
     called = {x.get("calls") for x in r["actions"] if not x.get("flip")}
     pool = r["actions"] + [mv for mv in r["movers"] if mv["name"] in called]
     a = pool[rng.randrange(len(pool))]
     a["requires"].insert(rng.randrange(len(a["requires"]) + 1), [always_pred(rng, m["n"])])
-    out.append(("insert-require", r, True))
+    out.append(("insert-require", render(r), True))
     return out
 
 
@@ -786,8 +790,10 @@ def check_rewrites(S, m, report, cases):
     rng = random.Random(S.seed * 7 + 2)
     base = {k: g for k, g in all_goals(report)}
     base_cases = read_cases(cases)
-    for name, r, same_inputs in rewrites(m, rng):
-        spec = S.write_spec(r, f"{name}.spock")
+    for name, text, same_inputs in rewrites(m, rng):
+        spec = os.path.join(S.dir, f"{name}.spock")
+        with open(spec, "w") as f:
+            f.write(text)
         cdir = os.path.join(S.dir, f"cases-{name}")
         rep, _ = S.cover(spec, cdir, name=name)
         if rep is None:

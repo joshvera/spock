@@ -293,9 +293,7 @@ fn relabel(e: &mut Expr, to: &impl Fn(LocalId) -> LocalId) {
         ExprKind::Quant { binders, .. } | ExprKind::SetOf { binders, .. } => {
             binders.iter_mut().for_each(|(l, _)| bump(l))
         }
-        ExprKind::Match { arms, .. } => {
-            arms.iter_mut().for_each(|(p, _)| relabel_pattern(p, to))
-        }
+        ExprKind::Match { arms, .. } => arms.iter_mut().for_each(|(p, _)| relabel_pattern(p, to)),
         _ => {}
     }
     for c in children_mut(e) {
@@ -590,11 +588,8 @@ impl Shared {
             to[old.index()] = LocalId(new as u32);
         }
         relabel(&mut cond, &|l| to[l.index()]);
-        let cond = Expr {
-            kind: ExprKind::Builtin(Builtin::Defined, vec![cond]),
-            ty: bool_ty,
-            span,
-        };
+        let cond =
+            Expr { kind: ExprKind::Builtin(Builtin::Defined, vec![cond]), ty: bool_ty, span };
         Action {
             name,
             params: (params + 1 + self.lets.len()) as u32,

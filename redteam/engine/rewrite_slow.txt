@@ -1,0 +1,28 @@
+# Corpus models too slow for the rewrite fuzzer's per-push run (over 5 s on one worker at
+# 0c1be6f, 4 vCPU). 'cap' runs them with --max-distinct; 'skip' leaves them out (slow even capped).
+aba_asyn_byz.spock:four cap
+bcast_folklore.spock:four cap
+bosco.spock:four cap
+boulanger.spock:three_procs cap
+braf.spock:braf skip  # liveness, 13 s at 3316 states
+btree.spock:mc cap
+cf1s_folklore.spock:four_procs cap
+checkpoint_coordination.spock:three cap
+coffee_can.spock:three_thousand_beans cap
+dijkstra_mutex.spock:four cap
+elevator.spock:safety_medium cap
+elevator.spock:safety_large cap
+ewd998.spock:small cap
+ewd998.spock:four cap
+ewd998_chan.spock:three cap
+ewd998_chan.spock:trace cap
+ewd998_pcal.spock:three cap
+huang.spock:five cap
+key_value_store.spock:small cap
+key_value_store.spock:medium cap
+mc_reachability.spock:graph_7 cap
+multi_paxos.spock:mc cap
+paxos_commit.spock:two_rms cap
+pcon_proof.spock:mc cap
+sailfish.spock:three_nodes cap
+slush.spock:medium cap
