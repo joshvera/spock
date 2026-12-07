@@ -398,6 +398,10 @@ class Translator:
         if o == "SET_ENUM":
             if not a:
                 return self.helper("empty_set", t) + "()"
+            if any(is_infinite(e) for e in a):
+                # TLC holds Int as a value; Spock's sets are finite. Membership tests in such a
+                # set are translated without it (see membership).
+                raise Unsupported("Int, Nat or STRING as a set element")
             return "{" + ", ".join(X(i) for i in range(len(a))) + "}"
         if o in ("SET_IN", "SET_NOT_IN"):
             s = self.membership(a[0], a[1], env, ctx)
@@ -611,6 +615,13 @@ class Translator:
                 return f"({xs} == {xs})"
             if k == "TlaNatSet":
                 return f"({xs} >= 0)"
+        if s["kind"] == "OperEx" and s["oper"] == "SET_ENUM" and any(is_infinite(e) for e in s["args"]):
+            # x is a finite set here (an element of a set Spock can build), so it is none of the
+            # infinite elements.
+            finite = [e for e in s["args"] if not is_infinite(e)]
+            if not finite:
+                return f"({xs} != {xs})"
+            return f"({xs} in {{{', '.join(self.expr(e, env, ctx) for e in finite)}}})"
         if s["kind"] == "OperEx" and s["oper"] == "Sequences!Seq":
             inner = self.paren(self.expr(s["args"][0], env, ctx))
             i = self.new_name("i")
