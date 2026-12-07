@@ -125,6 +125,7 @@ pub(crate) fn finish(
     out
 }
 
+#[derive(Clone)]
 pub(crate) struct Goal {
     action: ActionId,
     index: u32,

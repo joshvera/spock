@@ -144,6 +144,7 @@ pub(crate) fn finish(
         .collect()
 }
 
+#[derive(Clone)]
 pub(crate) struct Goal {
     action: ActionId,
     index: u32,

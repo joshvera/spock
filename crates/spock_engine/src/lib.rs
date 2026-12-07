@@ -97,6 +97,14 @@ pub fn walk(program: &spock_ir::Program, options: &Options, walk: &walk::Walk) -
     search::walk(program, options, Backend::default(), walk)
 }
 
+/// Many walks of `program`'s model ([`walk::Walks`]), with one compilation and one check of
+/// the initial states: each walk, and the report a [`walk`] of it alone would give, goes to
+/// `walks.each` as it ends. The report returned is the run's: the initial states' answer, or
+/// what stopped the run.
+pub fn walks(program: &spock_ir::Program, options: &Options, walks: &walk::Walks<'_>) -> Report {
+    search::walks(program, options, Backend::default(), walks)
+}
+
 /// The shortest behaviors to the states a replay of `reach`'s inputs goes through
 /// ([`walk::Reach`]): the initial states are checked as `check` checks them, the inputs
 /// replayed, then the levels searched until each of those states is found. What it found is
