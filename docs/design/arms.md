@@ -15,8 +15,13 @@ A decision is an `if` that isn't a `require` (whose `else` is `Stop`), or a `mat
 action or in any function an action calls. An `if`'s arms are `then` (0) and `else` (1); a
 `match`'s are its arms by position. An `else if` is a decision of its own. Decisions in the
 checks (invariants, step properties, constraints) are not arms: a walk doesn't evaluate them
-at each state, and a check's decision is not a step the model can take. A recursive function
-is compiled once for every caller, so its arms count whoever calls it.
+at each state, and a check's decision is not a step the model can take. Nor are `init`'s,
+which every run takes before its first step. A recursive function is compiled once for every
+caller, so its arms are listed, and count, whoever calls it: one that only an invariant or
+`init` calls has arms no step takes (known gap).
+
+A decision on a model constant (`if FORWARD { .. }`) is not folded: its live arm is `taken`
+and its dead arm `unreachable`, the same status as a dead arm that depends on the state.
 
 ## Mechanism
 

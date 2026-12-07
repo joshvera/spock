@@ -394,9 +394,6 @@ pub(crate) fn compile(
     }
     let mut c = Compiler::new(program, heap, backend);
     c.constants()?;
-    // After the constants: an arm a constant's value takes is the compiler's, not the
-    // search's.
-    c.arms = arms.then(HashMap::new);
     c.hoist.ints = c.consts.iter().map(|w| w.as_small()).collect();
     c.code.layout = Layout::new(program, c.heap, &c.consts);
     let types = TypeChecks::new(program, &c.code.layout, |bound| {
@@ -406,6 +403,9 @@ pub(crate) fn compile(
     c.splits = true;
     let init = c.action_entry(model.init, false)?;
     c.splits = false;
+    // Arms are the steps' decisions: `next`'s, not the constants' or `init`'s, which every
+    // run takes before its first step.
+    c.arms = arms.then(HashMap::new);
     let next = c.action_entry(model.next, true)?;
     let log = model.log.map(|id| c.log_entry(id)).transpose()?;
     // Arms are the steps' decisions: the checks below (invariants, properties, constraints)

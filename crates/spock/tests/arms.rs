@@ -47,6 +47,9 @@ fn each_kind_of_decision_has_its_arms_and_a_require_has_none() {
         // ExprKind::If in a function inlined in two places: one decision.
         ("x < 3#0", "taken"),
         ("x < 3#1", "unreachable"),
+        // Its `else if`: a decision of its own, never evaluated.
+        ("x == 3#0", "unreachable"),
+        ("x == 3#1", "unreachable"),
         ("x >= 2#0", "taken"),
         ("x >= 2#1", "taken"),
         // A recursive function's, compiled once as a subroutine.
@@ -57,7 +60,7 @@ fn each_kind_of_decision_has_its_arms_and_a_require_has_none() {
         ("self.k#1", "taken"),
         ("x#0", "unreachable"),
         ("x#1", "taken"),
-        // Nothing of the invariant `small`'s `if`: a check, not a step.
+        // Nothing of the invariant `small`'s `if` (a check, not a step), nor of `init`'s.
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
