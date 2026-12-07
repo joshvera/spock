@@ -529,6 +529,8 @@ findings (it changes the language); `--list-suppressions` (nothing to list).
 | `redundant-guard` | `exp/` | `note` | Its own fix text says "or keep it as documentation" (L334), which admits effective false positives. Corpus hits are not verified or triaged |
 | `symmetry-undeclared` | `exp/`, or a `note` that never gates | `note` | Does not check the constants. Fires when a `_sym` sibling already exists |
 | `dead-arm` (Dec 7 2026, `lint_arms.rs`) | `exp/` | `warning` (`spec-bug`) when no model of the file takes the arm; `note` (`configuration`) when another model takes it or the decision reads only constants | From `spock check --arms` (`docs/design/arms.md`), only after a complete search; the file's other models are searched within the same budget. The constant test is by name. Found arms no model takes on lsm (`in_l0`) and admit (`after_ok`/`after_fail` on `Open`); none on raft-rs, whose searches don't complete |
+| `unreachable-goal` (Dec 7 2026) | `exp/`, staged | `note` now. A goal kind becomes a `warning` only after it passes the two-bar census below and has an intent form | A goal `check --cover actions,guards,writes,conditions` reports unreachable after a complete search. Exact as to reach, so soundness should hold by construction; usefulness is the open question. 3c's C (conformance-testbed `eval/RULE.md` item 16) found 45 such goals on 11 clean testbed specs, 39 rated dead code or too narrow, but every one of those is a write goal, and a later review found the dead-code write goals look infeasible by construction (a generator artifact, not a spec bug) |
+| `vacuous-property` (proposed Dec 7 2026) | `exp/` | `note` | A property whose trigger (the antecedent of an implication in an invariant, read with reflexive bindings, or `p` of `leads_to(p, q)`) no reachable state meets. Would be a `--cover triggers` family that lint reads. Intent form: a model that leaves the property out. No finding on the 11 testbed eval protocols; design in the report "Uncovered property triggers" |
 | `coverage-incomplete`, `coverage-unavailable` | Dropped as codes | | Run statuses, not findings. They become `inconclusive` (20) and `check_failed` (check's code) |
 | `trace-choice-unlogged` | Dropped | | A heuristic that is true of correct specs too |
 | Shape heuristics, domain-size estimates, constraint advice, dead-message inference | Dropped | | Heuristic, or they hide bugs. Estimates also break lint's own rule, "reported only as measured, never estimated" (L6-8) |
@@ -590,6 +592,39 @@ and nothing more: meeting the floor by exactly the findings that set it is repor
 
 The census record is regenerated only by `ci/lint_census.sh --write`, run by a person and
 committed; it has no bless path in CI.
+
+**`unreachable-goal`: staged, two bars (Dec 7 2026).** Josh approved this in the project
+chat; the evidence program states the same rule as conformance-testbed `eval/RULE.md` item 19,
+which replaces item 16's "default-on warning". It adds a precision bar to this section's
+soundness bar rather than choosing between them, because they measure different things.
+
+1. **Stage 1, now:** a `note`. It never gates, and `spock check` does not print it by
+   default.
+2. **Stage 2, a `warning`,** per goal kind (actions, guards, conditions, writes), only when
+   the census passes all of:
+   - **Soundness: zero `wrong`.** Wrong means some reachable state meets the goal. Each
+     finding's model is rerun with `SPOCK_VM=1 --workers 1`, and, on a model that declares a
+     `symmetry`, on a copy without it (when that copy completes); a disagreement is `wrong`.
+     One `wrong` fails stage 2 for every kind.
+   - **Precision: more than half useful,** once `intended` findings leave the denominator
+     (a tie fails). Useful is `fix` (dead code in a guard, condition or action) or
+     `too narrow` (the model's constants exclude a state the implementation reaches). A
+     write goal whose wrong version is infeasible by construction is a `generator artifact`
+     and not useful. Every finding is rated (no sample): three raters with the testbed's
+     `eval/lint-rubric.md` plus the `generator artifact` label, majority, no majority =
+     `intended`.
+   - **Floor:** at least 100 complete models, and at least 10 findings over at least 3 spec
+     files in `specs/` and `examples/`. `redteam/` and test fixtures are reported apart and
+     never decide.
+   - **An intent form for the kind.** This section's rule 4 holds: a gating `warning` must
+     clear through a construct in the spec. Action goals have one (`dead-action`'s). A guard
+     goal's finding means the require never decides alone, so its intent form is
+     `redundant-guard`'s: delete the require. A require kept on purpose as documentation has
+     no intent form today, and nor does a write or condition goal. Those kinds stay `note`
+     after a passing census unless this RFD adds a way to mark them (Unresolved 5).
+3. **Marking `intended` in the census.** The triage table's `intended` rows, joined by goal
+   id, as above. The table is the census's record, not something spock reads, so it cannot
+   clear a finding in a user's run; that is why stage 2 also needs the intent form.
 
 **Consumer.** A lint that claims no bug kills needs a named consumer and a negative test
 that failed first; see step 5.
@@ -674,6 +709,12 @@ The `warnings` field and the `Warning` change are announced to whoever owns chec
    `simplified_paxos`) have not been rerun or triaged. The census settles them.
 4. **Load warnings in `spock check` text.** Whether the stderr lines stay, or move into the
    report text only.
+5. **Marks for unreachable goals with no intent form.** A defensive require, a condition
+   row or a write variant that is unreachable on purpose has no construct that clears it, so
+   under rule 4 it can never gate. The options are to keep those kinds at `note` (no new
+   syntax, Unresolved 2 stands), or to reopen Unresolved 2 for this lint alone with a model
+   setting that lists goal ids, which needs an unused-mark check and the front-end owner's
+   agreement. Open, with Josh (Dec 7).
 
 ## Rollout
 
