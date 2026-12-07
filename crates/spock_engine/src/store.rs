@@ -153,9 +153,13 @@ unsafe fn zeroed<T>(len: usize, of: &'static str) -> Result<Box<[T]>, NoMemory> 
     Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) })
 }
 
-pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+pub(crate) fn try_zeroed_slots(log2: u32) -> Result<Box<[AtomicU64]>, NoMemory> {
     // SAFETY: zero is a valid AtomicU64, which has 8 bytes, and 2^log2 isn't 0.
-    unsafe { zeroed(1 << log2, "slots") }.unwrap_or_else(|no| panic!("{no}"))
+    unsafe { zeroed(1 << log2, "slots") }
+}
+
+pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+    try_zeroed_slots(log2).unwrap_or_else(|no| panic!("{no}"))
 }
 
 impl Store {
@@ -279,10 +283,20 @@ impl Store {
     ///
     /// No other thread may use the store while this runs.
     pub unsafe fn grow(&self, log2: u32, threads: usize) {
+        // SAFETY: the caller's guarantee, passed on.
+        unsafe { self.try_grow(log2, threads) }.unwrap_or_else(|no| panic!("{no}"));
+    }
+
+    /// [`Store::grow`], or the table there was no memory for, leaving the store as it was.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may use the store while this runs.
+    pub unsafe fn try_grow(&self, log2: u32, threads: usize) -> Result<(), NoMemory> {
         if self.slots().len() >= 1 << log2 {
-            return;
+            return Ok(());
         }
-        let new = zeroed_slots(log2);
+        let new = try_zeroed_slots(log2)?;
         let mask = new.len() - 1;
         let old = self.slots();
         in_parallel(threads, old.len().div_ceil(REHASH_RUN), |run| {
@@ -299,6 +313,7 @@ impl Store {
         // SAFETY: the caller guarantees nothing else reads the slots meanwhile.
         unsafe { *self.slots.get() = new };
         self.capacity.store(new_len, Ordering::Release);
+        Ok(())
     }
 
     /// Blocks while another thread is running [`Self::grow_live`].
@@ -312,10 +327,11 @@ impl Store {
     /// Safely grows the slot table on demand from inside `StoreWriter::intern`, even while
     /// other writers are actively computing in parallel. Quiesces only active `in_intern`
     /// probes (bounded hash lookups, never VM loops or barriers), so this cannot deadlock.
-    fn grow_live(&self, target_log2: u32) {
+    /// With no memory for the bigger table, the store is as it was, and other writers go on.
+    fn grow_live(&self, target_log2: u32) -> Result<(), NoMemory> {
         let _guard = self.grow_mu.lock().expect("store grow lock");
         if self.slots().len() >= (1usize << target_log2) {
-            return;
+            return Ok(());
         }
         self.growing.store(true, Ordering::SeqCst);
         for arena in &self.arenas {
@@ -326,9 +342,10 @@ impl Store {
         let threads = self.arenas.len().min(8);
         // SAFETY: `growing` is true (blocking new entries into `intern`) and every arena has
         // `in_intern == false`, so no other thread can access `self.slots`.
-        unsafe { self.grow(target_log2, threads) };
+        let grown = unsafe { self.try_grow(target_log2, threads) };
         self.growing.store(false, Ordering::Release);
         self.grow_cv.notify_all();
+        grown
     }
 }
 
@@ -431,6 +448,10 @@ impl<'s> StoreWriter<'s> {
         let store = self.store;
         let arena = &store.arenas[self.writer];
         let mut staged: Option<u64> = None;
+        // Cleared when there was no memory to grow the table: then the probe goes on in the
+        // table there is, which holds every value until it is full. A trace session finds
+        // out between steps, where its own growing is fallible.
+        let mut can_grow = true;
 
         loop {
             if store.growing.load(Ordering::Acquire) {
@@ -482,7 +503,10 @@ impl<'s> StoreWriter<'s> {
                 }
                 i = (i + 1) & mask;
                 probes += 1;
-                if probes >= (mask >> 1).max(1) || (probes >= 256 && store.len() * 2 > slots.len())
+                if !can_grow {
+                    assert!(probes <= mask, "the store's table is full, with no memory to grow it");
+                } else if probes >= (mask >> 1).max(1)
+                    || (probes >= 256 && store.len() * 2 > slots.len())
                 {
                     need_grow = true;
                     break None;
@@ -492,8 +516,8 @@ impl<'s> StoreWriter<'s> {
             let target_log2 = slots.len().trailing_zeros() + 1;
             arena.in_intern.store(false, Ordering::Release);
 
-            if need_grow {
-                store.grow_live(target_log2);
+            if need_grow && store.grow_live(target_log2).is_err() {
+                can_grow = false;
             }
             if let Some(word) = result {
                 return word;
@@ -728,6 +752,26 @@ pub(crate) mod tests {
             assert_eq!(w.intern(Kind::Seq, &[Word::int(i), Word::int(i * 7)]), *word);
         }
         assert_eq!(store.len(), 6);
+    }
+
+    #[test]
+    fn interning_with_no_memory_to_grow_fills_the_table_there_is() {
+        let store = Store::new(4, 1);
+        let mut w = store.writer(0);
+        let value = |i: i32| [Word::int(i), Word::int(i * 7)];
+        NO_MEMORY.set(Some("slots"));
+        let words: Vec<Word> = (0..15).map(|i| w.intern(Kind::Seq, &value(i))).collect();
+        NO_MEMORY.set(None);
+        assert_eq!((store.capacity(), store.len()), (16, 15), "15 of 16 slots, not grown");
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(w.intern(Kind::Seq, &value(i as i32)), *word);
+        }
+        // With memory again, it grows as before.
+        let more: Vec<Word> = (15..40).map(|i| w.intern(Kind::Seq, &value(i))).collect();
+        assert!(store.capacity() > 16);
+        for (i, word) in words.iter().chain(&more).enumerate() {
+            assert_eq!(w.intern(Kind::Seq, &value(i as i32)), *word);
+        }
     }
 
     #[test]

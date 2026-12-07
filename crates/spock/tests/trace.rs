@@ -186,6 +186,15 @@ two: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, "
     let lines: Vec<&Value> =
         report["behavior"].as_array().unwrap().iter().map(|s| &s["line"]).collect();
     assert_eq!(lines, [1, 2]);
+    // What the lines that match cover, though the run doesn't match.
+    let coverage = &report["coverage"];
+    assert_eq!(coverage["actions"], serde_json::json!(["State::incr"]));
+    assert_eq!(coverage["observed_fields"], serde_json::json!(["done", "x"]));
+    assert_eq!(coverage["stutters"], 0);
+    // The gates judge a match only: a prefix says nothing of what the rest covers.
+    let args = ["trace", "counter.spock", "run.jsonl", "--require-actions", "nope"];
+    let (code, report) = json(dir.path(), &args);
+    assert_eq!((code, &report["outcome"]["kind"]), (14, &Value::from("diverges")));
 }
 
 #[test]

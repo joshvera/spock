@@ -19,6 +19,30 @@
       }
     }
   ],
+  "coverage": {
+    "actions": [
+      "State::incr"
+    ],
+    "leaf_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_actions": [
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_fields": [
+      "x",
+      "y"
+    ],
+    "observed_fields": [],
+    "spec_fields": [
+      "x",
+      "y"
+    ],
+    "stutters": 0
+  },
   "generated": 7,
   "log": "State::from_log",
   "matched": 2,
