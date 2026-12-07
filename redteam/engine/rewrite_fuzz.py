@@ -301,7 +301,7 @@ QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 # `refines m via State::f: fairness`). None of it is renamed.
 LABELS = [r"\(to a state\)", r"\(a change\)", r"\(initial states\)", r"\(no change\)",
           r"\((?:step|tuple|tup|elem|key|map|opt)\)", r", disabled\)", r", taken\)",
-          r"\b[a-z_]+ \(no states\)", r": [a-z_]+(?: \d+)?$"]
+          r"\b[a-z_]+ \(no states\)", r": [a-z_]+(?: \d+)?$", r"^[a-z_]+ (?=\(\w+_fair )"]
 
 
 def map_name(s, names):

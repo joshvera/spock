@@ -8,7 +8,7 @@ Where the tool can't tell what a word is, the site is ineligible: it is never gu
 Every rewrite takes a `Closure` (a spec and the files its `use` items name) and a
 `random.Random`, and returns a `Rewrite` (new texts, the name map, what it preserves) or
 None when the spec has no eligible site. `redteam/engine/rewrite_fuzz.py` runs them over the
-corpus; `redteam/testgen/graph_fuzz.py` uses R2, R6 and R9 on the specs it generates."""
+corpus; `redteam/testgen/graph_fuzz.py` uses R2 and R9 on the specs it generates."""
 import os
 import re
 
@@ -278,6 +278,7 @@ class Rewrite:
         for k, v in other.names.items():
             if k not in self.names.values():
                 names.setdefault(k, v)
+        assert len(set(names.values())) == len(names), "a composed rename must be a bijection"
         touched = {map_text(a, other.names) for a in self.touched} | other.touched
         return Rewrite(f"{self.rule}+{other.rule}", other.closure, self.keeps & other.keeps,
                        f"{self.note}; {other.note}", names, touched=touched)
@@ -732,7 +733,11 @@ WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+")
 def r1_rename(closure, rng, ctx):
     """A bijection from spellings to fresh ones, on every word of the closure except
     reserved spellings and model setting keys; a renamed module's file is renamed too."""
-    cands = sorted(closure.words() - ctx["reserved"])
+    renamable = set()  # words with an occurrence a rename reaches (not a setting key)
+    for code in closure.codes().values():
+        keys = model_key_positions(code)
+        renamable |= {t.text for i, t in enumerate(code.sig) if t.kind == "word" and i not in keys}
+    cands = sorted(renamable - ctx["reserved"])
     if not cands:
         return None
     mode = rng.random()

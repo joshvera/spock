@@ -1,7 +1,8 @@
 # Rewrite fuzzing: meaning-preserving rewrites of the corpus
 
-Status: design, revised after a Fable review graded the first draft 2.5/5 (Dec 6 2026). Tool: `redteam/engine/rewrite_fuzz.py`,
-on a shared library `redteam/rewrite.py`.
+Status: implemented (Dec 6 2026). A Fable review graded the first draft 2.5/5 and the first
+build 3/5; this text describes the build after both rounds of fixes. Tool:
+`redteam/engine/rewrite_fuzz.py`, on a shared library `redteam/rewrite.py`.
 
 ## Purpose and scope
 
@@ -69,9 +70,9 @@ anything in a `match` arm pattern (pattern shorthand `Ctor { rm }` binds `rm`).
 | R1 | **rename**: a bijection from identifier spellings to fresh spellings, applied to every word token of the closure; a renamed module's file is renamed with it | N1, N2 | all, through the map; IR equal modulo names |
 | R2 | **reorder items**: shuffle top-level items, the `fn`/`action` items of each `impl`, and a model's items (never the elements of a list such as `invariants`) | N4 | all except error `message`/`location` (the constant reported first can change) |
 | R3 | **reorder literal fields**: permute the `name: expr` entries of a struct or constructor literal in an expression (`..base` stays first); never inside `struct` or `type` items | field init is by name; `kind`/`cause` of errors equal (Q3) | all except error `message` |
-| R4 | **dead action**: `action zq_dead(self) -> State { require false; self }` in the state's `impl`, and a last branch `self.zq_dead()` of `next`'s top-level `any` (else `next`'s step becomes `any { { STEP }, self.zq_dead() }`) | N3 | all except the new action's goals, `unreachable`, lints |
+| R4 | **dead action** (not on a random `next`, RFD0012, whose top must be its arms): `action zq_dead(self) -> State { require false; self }` in the state's `impl`, and a last branch `self.zq_dead()` of `next`'s top-level `any` (else `next`'s step becomes `any { { STEP }, self.zq_dead() }`) | N3 | all except the new action's goals, `unreachable`, lints |
 | R5 | **constant field**: `zq_k: 0..=0` as the last field of the state struct, `zq_k: 0` in every literal of it without `..base` | N2; a one-value type keeps every enumeration of the struct the same size | all except state contents and `spock types` |
-| R6 | **insert `require true;`** before a statement or the step of a step block | N3 | all; guard goals keyed by id (ids digest text and occurrence), plus one new goal |
+| R6 | **insert `require true;`** before a statement or the step of a step block (not in an action that draws `random`) | N3 | all; guard goals keyed by id (ids digest text and occurrence), plus one new goal |
 | R7 | **extract a guard**: `require E;` becomes `require self.zq_g(p1, ..);` with `fn zq_g(self, p1: T1, ..) -> Bool { E }` in the same `impl`. Eligible when E's free words are `self`, parameters of the action (typed in its signature, not rebound in it), words bound inside E, and globals not local-bound anywhere in the action | N1 | verdict, counts, cover actions; that action's guard goals not compared |
 | R8 | **inline a function**: `self.f()` of a non-recursive `fn f(self) -> T` of the same `impl` becomes `(EXPR)` when the body is one expression, `({ LETS; EXPR })` only when it has `let`s (a braced expression without `let` is a set literal), when no free word of the body is local-bound in the caller | N1 | as R7 for the callers' guards |
 | R9 | **reorder `next`'s top-level `any`** | N3 | on base `ok` with a complete search: all counts and cover statuses. On a violation: only "not ok", and the violation's depth when neither side is an error; the violated name only with one invariant and no property |
@@ -93,8 +94,14 @@ every identifier-shaped string a front-end `match` arm or `==`/`!=` compares a n
 in `spock_types/src` and `spock_syntax/src` (built-in types, functions, methods such as
 `len`, `update`, `maps`, `enabled`, temporal operators, `expect` forms); and the model
 setting keys (`SETTINGS` in `lower.rs`). Model keys are handled by position, not spelling:
-the first word of a model item before `=` is never renamed, so an action named `init` is
-renamed while the key `init` stays.
+the first word of a model or `spec` item before `=` is never renamed, so an action named
+`init` is renamed while the key `init` stays. Internal IR local names (`next`, `step`, `self`,
+`arg`, `mapped`, `target`, read from `frame.add` calls) are masked in the IR oracle together
+with their images.
+
+A word that occurs only at key positions is not a candidate, so a second rename can't map a
+fresh spelling onto an image the first rename already produced; a composed rename is asserted
+to be a bijection.
 
 Every other word of the closure is a candidate, including `State`, `init`, atoms, module
 names (with their file) and model names (the command line goes through the map). A rename
@@ -125,9 +132,16 @@ isolated cache. Base results are computed once per model and reused across seeds
 4. **Cases**: the base run's case files (`--cases DIR`), names mapped, replayed on the
    rewritten spec with `spock cases check`; and for rewrites that keep successor order each
    case's `inputs` equal.
-5. **Codegen** (R1 with target keywords, R10; nightly): `spock types` (`--lang ts`,
-   `--driver`, `--lang rust`) compiles via `redteam/codegen/compile_corpus.py`; under R10
-   the output is byte-equal.
+5. **Types**: `spock types` output equal through the map, and `--lang rust` refuses on
+   both sides or neither. With `--codegen` (nightly) the rewritten model's Rust and
+   TypeScript output is compiled by `redteam/codegen/compile_corpus.py`.
+
+Guard goals under a rewrite that edits code: only goals of actions whose `require`
+conditions the rewrite edited (`touched`) are exempt; every other goal compares by id. A base
+model that fails to load, crashes or times out is itself a finding (`BASE-*`), so a broken
+base never makes the oracles vacuous. `--cover` runs only on models whose plain check passes
+(it needs a complete search), and `cases check` replay is skipped above 5000 initial states
+(bakery's 655,200 took over 300 s).
 
 A mismatch is reported only after both sides are run again and agree with themselves. A
 rewritten spec that fails to load is `REFUSED`, counted per rewrite: R7/R8 refusals
@@ -142,22 +156,37 @@ Every `model` of `specs/*.spock` and `examples/*.spock` (229 models, 143 files a
 and run with `--max-distinct` (default 20000). Under a cap, counts compare only for
 rewrites that keep successor order; R9 then compares nothing but loading.
 
-- CI job `rewrite-fuzz` in `testbeds.yml`: one seed per model, seeds offset by the run number
-  so pushes explore new rewrites, under 5 minutes on 4 cores. A finding prints its seed.
-- Long: 20 seeds per model with codegen, `long=true` dispatch and nightly.
-- `graph_fuzz.py` uses `rewrite.py`'s R2 (impl items), R6 and R9 on its rendered text, and
-  keeps its own goal-id expectations.
+- CI job `rewrite-fuzz` in `testbeds.yml`: the unit tests, then 458 seeds (2 per model),
+  offset by the run number so pushes explore new rewrites, on 4 cores. A finding prints its
+  seed; `rewrite_fuzz.py SEED SEED+1 --offset N` reproduces it.
+- Long (`long-rewrite`): 6,870 seeds (30 per model) with `--codegen --tsc`, on `long=true`
+  dispatch and nightly.
+- `graph_fuzz.py` uses `rewrite.py`'s R2 (impl items) and R9 on its rendered text, keeps
+  its own always-true `require` and helper rewrites, and its own goal-id expectations.
 
-## Issues found while reviewing the design (Fable, Dec 6)
+## Issues found
 
-- A constructor literal accepts a field twice: `Prepared { rm: 1, v: 2, rm: 3 }` loads,
-  `rm` is 3 (`lower.rs` checks duplicates for struct literals only). To fix with a test.
+Fixed in this change, each with a test:
+
+- A constructor literal accepted a field twice: `Prepared { rm: 1, v: 2, rm: 3 }` loaded with
+  `rm` = 3 (`lower.rs` checked duplicates for struct literals only). Now refused.
+- Codegen (R1 under `--codegen`): a model type named `Ord` or `Sized` made the Rust driver
+  uncompilable (it collided with prelude traits the driver uses); an action named `new`
+  became a TypeScript construct signature. `redteam/codegen/fixtures/awkward_names.spock`
+  covers both.
+
+Open, not fixed here:
 - RFD0001's namespaces aren't enforced: `const c` and `fn c` coexist, a struct and a
   constructor can share a name; a const or fn then wins over a constructor where a constructor
   is expected. A `match` arm binder named like a constructor is refused, against "locals
   shadow everything".
 - Goal ids change with comments and spacing between tokens in a condition, and with
   parentheses around it.
+- `spock cases check` is slow with many initial states (bakery, 655,200: over 300 s).
+
+Limitations: the tool's scope analysis is token-level and conservative, so R7 and R8 skip
+sites they can't classify; R8, R14 and R15 stay inside one file; R9 compares only weak
+observables on a violating model; slow models run under `--max-distinct`.
 
 ## Answered questions
 

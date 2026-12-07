@@ -90,6 +90,19 @@ class Rules(unittest.TestCase):
             self.assertEqual(len(set(new)), len(new))
             self.assertFalse(set(new) & (closure.words() | res | KEYS))
 
+    def test_a_rename_after_a_rename_stays_a_bijection(self):
+        # queens: `next` is renamed except at model keys; a second rename once reused its image
+        res = R.reserved(ROOT)
+        f = os.path.join(ROOT, "specs", "queens.spock")
+        closure = R.Closure.load(f)
+        for seed in range(30):
+            ctx = {"reserved": res, "keys": KEYS, "model": "four"}
+            a = R.r1_rename(closure, random.Random(seed), ctx)
+            b = R.r1_rename(a.closure, random.Random(seed + 1000), ctx)
+            if b is not None:
+                names = a.then(b).names
+                self.assertEqual(len(set(names.values())), len(names))
+
     def test_model_keys_are_never_renamed(self):
         code = R.Code("model m { init = State::init; next = State::next; }")
         keys = {code.t(i) for i in R.model_key_positions(code)}
@@ -198,6 +211,8 @@ class IrNames(unittest.TestCase):
         self.assertEqual(F.map_name("refines m via State::a: next", {"next": "zq4", "a": "zq2"}),
                          "refines m via State::zq2: next")
         self.assertEqual(F.map_name("(key)", {"key": "zq5"}), "(key)")
+        self.assertEqual(F.map_name("fairness (weakly_fair action 3, disabled)", {"fairness": "zq6"}),
+                         "fairness (weakly_fair action 3, disabled)")
 
     def test_a_typed_binder_ends_at_its_body(self):
         code = R.Code("any { any c: Client, s: Set<R> { self.f(c, s) }, self.g() }")
