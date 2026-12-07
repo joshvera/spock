@@ -142,11 +142,12 @@ fn augment(program: &Program, families: &[Family]) -> Augmented {
 }
 
 /// Each family's goals from the witnesses `found` reached (none, for a [`plan`]).
-fn finish(covered: &mut Covered, augmented: Augmented, found: &Coverage) {
+/// `walked`: the goals come from one random walk ([`cover_by_walk`]), not a search.
+fn finish(covered: &mut Covered, augmented: Augmented, found: &Coverage, walked: bool) {
     let Augmented { guards, rows, writes, truncated, .. } = augmented;
     covered.truncated.extend(truncated);
     let mut reached: HashMap<ActionId, Vec<State>> = found.witnesses.iter().cloned().collect();
-    covered.guards = guards.map(|g| requires::finish(g, &mut reached, found));
+    covered.guards = guards.map(|g| requires::finish(g, &mut reached, found, walked));
     covered.conditions = rows.map(|(unique, masking)| {
         let (complete, depth, constrained) = (found.complete, found.depth, found.constrained);
         let decide = |p, form| conditions::decide(p, form, &reached, complete, depth, constrained);
@@ -202,7 +203,7 @@ pub fn plan(program: &Program, families: &[Family]) -> Covered {
     let mut covered = Covered { actions, ..Covered::default() };
     let augmented = augment(program, families);
     let found = Coverage { complete: false, depth: 0, ..covered.actions.clone() };
-    finish(&mut covered, augmented, &found);
+    finish(&mut covered, augmented, &found, false);
     covered
 }
 
@@ -252,7 +253,7 @@ pub fn cover(
             }
         }
     };
-    finish(&mut covered, augmented, &found);
+    finish(&mut covered, augmented, &found, false);
     (report, Some(covered))
 }
 
@@ -309,7 +310,7 @@ pub fn cover_by_walk(
         found.witnesses.push((*goal, trace));
     }
     let mut covered = Covered { actions, searches: 1, ..Covered::default() };
-    finish(&mut covered, augmented, &found);
+    finish(&mut covered, augmented, &found, true);
     (report, Some(covered))
 }
 
