@@ -437,8 +437,11 @@ class Translator:
             st = self.sp(t[1])
             names = [self.new_name("p") for _ in a]
             fields = ", ".join(f"_{i + 1}: {n}" for i, n in enumerate(names))
-            bs = ", ".join(f"{n} in {P(i)}" for i, n in enumerate(names))
-            return f"{{ {st} {{ {fields} }} for {bs} }}"
+            # Every factor is evaluated, as in TLC, even when an earlier one is empty.
+            ds = [self.new_name("d") for _ in a]
+            lets = "".join(f"let {d} = {P(i)}; " for i, d in enumerate(ds))
+            bs = ", ".join(f"{n} in {d}" for n, d in zip(names, ds))
+            return f"{{ {lets}{{ {st} {{ {fields} }} for {bs} }} }}"
         if o == "FUN_SET":
             return f"maps({X(0)}, {X(1)})"
         if o == "FiniteSets!Cardinality":
@@ -628,14 +631,16 @@ class Translator:
         st = self.sp(kt)
         names = [self.new_name("p") for _ in range(0, len(pairs), 2)]
         fields = ", ".join(f"_{i + 1}: {n}" for i, n in enumerate(names))
-        bs = ", ".join(f"{n} in {self.paren(self.expr(pairs[2 * i + 1], env, ctx))}" for i, n in enumerate(names))
+        ds = [self.new_name("d") for _ in names]
+        lets = "".join(f"let {d} = {self.paren(self.expr(pairs[2 * i + 1], env, ctx))}; " for i, d in enumerate(ds))
+        bs = ", ".join(f"{n} in {d}" for n, d in zip(names, ds))
         k = self.new_name("k")
         env2 = dict(env)
         for i in range(0, len(pairs), 2):
             if pairs[i]["kind"] != "NameEx":
                 raise Unsupported("tuple binder")
             env2[pairs[i]["name"]] = ("val", f"{k}._{i // 2 + 1}")
-        return f"{{ {k} -> {self.expr(body, env2, ctx)} for {k} in {{ {st} {{ {fields} }} for {bs} }} }}"
+        return f"{{ {lets}{{ {k} -> {self.expr(body, env2, ctx)} for {k} in {{ {st} {{ {fields} }} for {bs} }} }} }}"
 
     def fun_app(self, f, x, env, ctx):
         ft = parse_type(f["type"])
