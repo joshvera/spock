@@ -76,9 +76,12 @@ fn first_outside(program: &Program, behavior: &[Matched]) -> Result<Option<(Stri
         Outcome::InvariantViolated { name, at, .. }
         | Outcome::PropertyViolated { name, at, .. } => Ok(Some((name, at))),
         Outcome::Matches { .. } => Ok(None),
+        // A constraint that errors on a state past the bounds: `spock check` errors there
+        // too, and nothing is said of bounds.
+        Outcome::Error { .. } => Err(()),
         // A behavior of the model is one of the bounded model's: a bug, which debug builds
         // (the tests) stop on, and a release says nothing of bounds about.
-        outcome @ (Outcome::Diverges { .. } | Outcome::Error { .. }) => {
+        outcome @ Outcome::Diverges { .. } => {
             debug_assert!(false, "a reported behavior is one of the bounded model's: {outcome:?}");
             Err(())
         }

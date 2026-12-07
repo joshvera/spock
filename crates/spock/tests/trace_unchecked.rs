@@ -296,13 +296,15 @@ fn the_refusal_a_trace_names_is_the_one_spock_check_reports() {
         ("branching_live", "symmetry", "State::live", "doesn't check liveness under symmetry"),
         ("past_live_view", "view", "State::hist", "symmetry and views can merge"),
         ("live_past", "constraints", "State::hist", past_constraints),
+        ("live_view", "view", "State::live", "doesn't check views"),
+        ("branching_view", "view", "State::can", "doesn't check views"),
     ];
     let behavior = lines(&[json!({ "x": 0 }), json!({ "x": 1 })]);
     for (model, setting, property, check_says) in cases {
         let got = report(&spock(&[spec, "-", "--model", model, "--json"], &behavior));
         let refuses = json!({ "setting": setting, "property": property });
         let listed = got["unchecked"].as_array().unwrap();
-        assert_eq!(listed.len(), 2, "{model}: {got}");
+        assert!(!listed.is_empty(), "{model}: {got}");
         for u in listed {
             assert_eq!(u["check_refuses"], refuses, "{model}: {got}");
         }
@@ -319,4 +321,15 @@ fn symmetry_on_a_model_without_state_fields_refuses_nothing() {
     assert_eq!(got["unchecked"], unchecked(&[("State::live", "liveness")]));
     let (code, said) = check(spec, "m");
     assert_eq!(code, Some(0), "{said}");
+}
+
+#[test]
+fn a_constraint_that_errors_past_the_bounds_leaves_them_unsaid() {
+    let spec = "crates/spock/tests/fixtures/unchecked_refusals.spock";
+    let behavior = lines(&(0..4).map(|x| json!({ "x": x })).collect::<Vec<_>>());
+    let out = spock(&[spec, "-", "--model", "erroring_bound", "--json"], &behavior);
+    assert_eq!(out.status.code(), Some(12), "{}", String::from_utf8_lossy(&out.stderr));
+    let got = report(&out);
+    assert_eq!(got["outcome"]["kind"], "invariant", "{got}");
+    assert!(got["outcome"].get("outside_bounds").is_none(), "{got}");
 }

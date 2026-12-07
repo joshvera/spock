@@ -409,13 +409,13 @@ JSON report, in the text report (a warning after the summary), in a session's `f
 answer, and in the `spock_trace` library's `Matched::unchecked`. A property whose safety
 parts are checked and whose liveness part isn't is listed too. `check_refuses` is null when
 `spock check` decides them on this model, and otherwise `{setting, property}`: `spock check`
-refuses past properties with symmetry, a view, constraints or fairness, branching properties
-with symmetry, fairness or constraints, and liveness under symmetry that renames state
-fields (`Needs::refused_by`, the rule the search's own refusals follow), and a refusal stops
-it on the whole model. It tries past, then liveness, then branching (`Needs::CHECK_ORDER`),
-so every entry carries the refusal `spock check` reports, `setting` one of `symmetry`,
-`view`, `constraints` and `fairness` and `property` the first listed property of the first
-refused kind (`tests/trace_unchecked.rs` compares the two), and the
+refuses past properties with symmetry, a view, constraints or fairness, any model with a
+view, branching properties with symmetry, fairness or constraints, and liveness under
+symmetry that renames state fields (`Needs::refused_by`, the rule the search's own refusals
+follow), in that order, and a refusal stops it on the whole model. So every entry carries
+the refusal `spock check` reports, `setting` one of `symmetry`, `view`, `constraints` and
+`fairness` and `property` the first listed property of the refused kind, or for a view the
+first listed (`tests/trace_unchecked.rs` compares the two), and the
 warning says nothing decides them rather than point at `spock check`. The check passes on
 the rest: this is RFD0015's rule that a report never implies a property was checked because it exists in source. The list is of the model alone, computed
 once per run. A model whose properties don't lower is an error of the check, and lists
@@ -453,10 +453,11 @@ state counts: `spock check` checks a state outside its constraints and explores 
 it, so a violation by the first state outside them is one it reports. Both are null when no
 such breach exists: then either `spock check` fails on the model too, or constants,
 symmetry or an incomplete search are left, and the text says so. `outside_bounds` is absent
-for a violation by an initial state, which no bound of the search leaves out. The re-check
-can't fail to match the behavior, which is one of the model's and so of the bounded
-model's; if it does, a debug build stops on an assertion and a release build leaves
-`outside_bounds` absent rather than guess. The
+for a violation by an initial state, which no bound of the search leaves out, and when a
+constraint errors on a state of the behavior (`spock check` errors on that model too). The
+re-check can't otherwise fail to match the behavior, which is one of the model's and so of
+the bounded model's; if it does, a debug build stops on an assertion and a release build
+leaves `outside_bounds` absent rather than guess. The
 verdict is existential over the states the run could be in, so with hidden steps or partial
 observation it names a possible behavior, not the one the system took (RFD0015).
 

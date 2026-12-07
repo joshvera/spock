@@ -122,10 +122,6 @@ impl Needs {
         }
     }
 
-    /// The kinds `spock check` refuses in turn, the first refused stopping it: the order its
-    /// search tests them in (`search::run`).
-    pub const CHECK_ORDER: [Needs; 3] = [Needs::Past, Needs::Liveness, Needs::Branching];
-
     /// The setting of `program`'s model `spock check` refuses a property of this kind with,
     /// if any: [`Needs::refused_by`], where symmetry renames something when the state has
     /// fields. (The search asks its compiled symmetry, which a state of no slots lacks: one of
@@ -158,15 +154,26 @@ impl Needs {
     }
 }
 
-/// `unchecked`'s [`CheckRefuses`]: `spock check` refuses the whole model for the first kind
-/// it refuses, in [`Needs::CHECK_ORDER`], so every property of the list is undecided then,
-/// not only that one. It names the first property of that kind.
+/// `unchecked`'s [`CheckRefuses`]: `spock check` refuses the whole model for the first
+/// refusal it meets, so every property of the list is undecided then, not only the one named.
+/// It meets them in this order: past properties (`past::product::check_model`), any view
+/// (`compile`), then liveness and branching properties (the search). It names the first
+/// property of the refused kind, or for a view the first one listed.
 fn refused_by_check(unchecked: &mut [Unchecked], program: &Program) {
-    let first = Needs::CHECK_ORDER.iter().find_map(|&needs| {
+    let kind = |needs: Needs| {
         let setting = needs.check_refuses(program)?;
         let u = unchecked.iter().find(|u| u.needs == needs)?;
         Some(CheckRefuses { setting, property: u.name.clone() })
-    });
+    };
+    let view = || {
+        program.model.view.as_ref()?;
+        let u = unchecked.first()?;
+        Some(CheckRefuses { setting: Setting::View, property: u.name.clone() })
+    };
+    let first = kind(Needs::Past)
+        .or_else(view)
+        .or_else(|| kind(Needs::Liveness))
+        .or_else(|| kind(Needs::Branching));
     for u in unchecked {
         u.check_refuses = first.clone();
     }
