@@ -83,7 +83,10 @@ impl State {
     // Rebuilds an equal user state: a stutter that still runs the ghost update.
     action touch(self) -> State { Self { ..self, revs: self.revs + 0 }.ghost(self) }
     action next(self) -> State {
-        any { self.sign(), self.queue(), self.revise(), self.ship(), self.cancel(), self.toggle(), self.touch() }
+        any {
+            self.sign(), self.queue(), self.revise(), self.ship(),
+            self.cancel(), self.toggle(), self.touch(),
+        }
     }
 
     // Native past properties (checked by `spock check`, not by `spock trace`).
@@ -101,11 +104,18 @@ impl State {
 
     // Step properties, where the state at the step carries the evidence.
     // since(not_open, signed) as a chain: Shipped only from Ready, Ready only from Signed.
-    fn s_ship_from_ready(self, t: State) -> Bool { !(!self.shipped() && t.shipped()) || self.ready() }
-    fn s_ready_from_signed(self, t: State) -> Bool { !(!self.ready() && t.ready()) || self.signed() }
+    fn s_ship_from_ready(self, t: State) -> Bool {
+        !(!self.shipped() && t.shipped()) || self.ready()
+    }
+    fn s_ready_from_signed(self, t: State) -> Bool {
+        !(!self.ready() && t.ready()) || self.signed()
+    }
     // held ==> prev_distinct(not_held): a held order doesn't change. Exact.
-    fn s_pd(self, t: State) -> Bool { !(self.hold && (self.stage != t.stage || self.revs != t.revs)) }
-    // "Cancelled only from a non-Ready state" is NOT historically(not_ready): see revise_ready_step.
+    fn s_pd(self, t: State) -> Bool {
+        !(self.hold && (self.stage != t.stage || self.revs != t.revs))
+    }
+    // "Cancelled only from a non-Ready state" is NOT historically(not_ready):
+    // see revise_ready_step.
     fn s_hist(self, t: State) -> Bool { !(!self.cancelled() && t.cancelled()) || self.not_ready() }
 }
 
@@ -114,7 +124,9 @@ model clean {
     const SKIP = false; const REVISE_READY = false; const SHIP_HELD = false;
     init = State::init; next = State::next; deadlock = false;
     invariants = [State::i_once, State::i_hist, State::i_since, State::i_pd];
-    step_properties = [State::s_ship_from_ready, State::s_ready_from_signed, State::s_pd, State::s_hist];
+    step_properties = [
+        State::s_ship_from_ready, State::s_ready_from_signed, State::s_pd, State::s_hist,
+    ];
 }
 model clean_native {
     ..clean; const GHOST = false; invariants = []; step_properties = [];
@@ -128,7 +140,8 @@ model naive_prev_distinct {
 }
 
 // Shipping without a signature: the native property, its ghost and its step chain agree.
-model skip_native { ..clean; const GHOST = false; const SKIP = true; invariants = []; step_properties = [];
+model skip_native { ..clean; const GHOST = false; const SKIP = true;
+    invariants = []; step_properties = [];
     properties = [State::p_since]; expect = property(State::p_since); }
 model skip_ghost { ..clean; const SKIP = true; invariants = [State::i_since]; step_properties = [];
     expect = invariant(State::i_since); }
@@ -138,7 +151,8 @@ model skip_step { ..clean; const SKIP = true; invariants = [];
 
 // A merged path: Ready -> Open -> Cancelled. The ghost catches it; the step property can't,
 // because the cancel step starts from Open.
-model revise_ready_native { ..clean; const GHOST = false; const REVISE_READY = true; invariants = []; step_properties = [];
+model revise_ready_native { ..clean; const GHOST = false; const REVISE_READY = true;
+    invariants = []; step_properties = [];
     properties = [State::p_hist]; expect = property(State::p_hist); }
 model revise_ready_ghost { ..clean; const REVISE_READY = true; invariants = [State::i_hist];
     step_properties = []; expect = invariant(State::i_hist); }
@@ -147,7 +161,8 @@ model revise_ready_step { ..clean; const REVISE_READY = true; invariants = [];
     step_properties = [State::s_hist]; }
 
 // A held order ships: prev_distinct, its gated ghost and its step property agree.
-model ship_held_native { ..clean; const GHOST = false; const SHIP_HELD = true; invariants = []; step_properties = [];
+model ship_held_native { ..clean; const GHOST = false; const SHIP_HELD = true;
+    invariants = []; step_properties = [];
     properties = [State::p_pd]; expect = property(State::p_pd); }
 model ship_held_ghost { ..clean; const SHIP_HELD = true; invariants = [State::i_pd];
     step_properties = []; expect = invariant(State::i_pd); }

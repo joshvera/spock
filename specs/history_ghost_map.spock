@@ -21,7 +21,8 @@ impl State {
     }
     action sign(self, i: Item) -> State {
         require self.stage[i] == Open;
-        Self { ..self, stage: self.stage.update(i, Signed), fresh_sig: self.fresh_sig.update(i, true) }
+        Self { ..self, stage: self.stage.update(i, Signed),
+               fresh_sig: self.fresh_sig.update(i, true) }
     }
     action queue(self, i: Item) -> State {
         require self.stage[i] == Signed;
@@ -34,12 +35,18 @@ impl State {
     action reprice(self) -> State {
         require self.price < 2;
         Self { ..self, price: self.price + 1,
-               stage: if STALE_SIG { self.stage }
-                      else { { i -> if self.stage[i] == Shipped { Shipped } else { Open } for i: Item } },
+               stage: if STALE_SIG { self.stage } else {
+                   { i -> if self.stage[i] == Shipped { Shipped } else { Open } for i: Item }
+               },
                fresh_sig: { i -> false for i: Item } }
     }
     action next(self) -> State {
-        any { any i: Item { self.sign(i) }, any i: Item { self.queue(i) }, any i: Item { self.ship(i) }, self.reprice() }
+        any {
+            any i: Item { self.sign(i) },
+            any i: Item { self.queue(i) },
+            any i: Item { self.ship(i) },
+            self.reprice(),
+        }
     }
     fn shipped(self, i: Item) -> Bool { self.stage[i] == Shipped }
     // The event trigger (a ship step) reads the ghost.
@@ -53,4 +60,7 @@ model clean {
     init = State::init; next = State::next; deadlock = false;
     step_properties = [State::ship_needs_fresh_sig];
 }
-model stale { ..clean; const STALE_SIG = true; expect = step_property(State::ship_needs_fresh_sig); }
+model stale {
+    ..clean; const STALE_SIG = true;
+    expect = step_property(State::ship_needs_fresh_sig);
+}
