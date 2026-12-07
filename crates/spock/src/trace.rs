@@ -3,6 +3,8 @@
 
 use std::{io::Read as _, process::ExitCode};
 
+use spock_ir::{Program, Trace};
+
 use spock_engine::trace::{Kind, Options, Outcome};
 use spock_report::{
     Sources, TraceFile, json,
@@ -210,12 +212,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
     } else {
         (spock_engine::validate(&program, &trace, &options), None, None)
     };
-    let coverage = match &report.outcome {
-        Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
-        _ => None,
-    };
-    let coverage_errors =
-        coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, &args));
+    let (coverage, coverage_errors) = coverage(&program, &trace, &report.outcome, &args);
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
@@ -239,7 +236,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
             trace.mapped,
             &report,
             location,
-            coverage.as_ref(),
+            Some(&coverage),
             &coverage_errors,
             strict.as_ref(),
         );
@@ -291,8 +288,8 @@ pub fn run(args: TraceArgs) -> ExitCode {
 /// first stops it before any refusal after it. The report is then the session's verdict at
 /// that point (`Session::finish`).
 fn strict_check(
-    program: &spock_ir::Program,
-    trace: &spock_ir::Trace,
+    program: &Program,
+    trace: &Trace,
     probes: &[spock_types::Probe],
     options: &Options,
 ) -> (spock_engine::trace::Report, Strict) {
@@ -405,6 +402,23 @@ fn action_matches(observed: &[String], req: &str) -> bool {
     }
     let suffix = format!("::{req}");
     observed.iter().any(|name| name.ends_with(&suffix))
+}
+
+/// What the behavior of `outcome` covers, and the coverage gates `args` asks for that it
+/// fails. The behavior is the matched prefix where the trace doesn't match; the gates apply
+/// only to a match, as a prefix says nothing of what the rest of the trace covers.
+pub(crate) fn coverage(
+    program: &Program,
+    trace: &Trace,
+    outcome: &Outcome,
+    args: &TraceArgs,
+) -> (TraceCoverage, Vec<String>) {
+    let coverage = TraceCoverage::of(program, trace, outcome.behavior());
+    let errors = match outcome {
+        Outcome::Matches { .. } => check_coverage_gates(&coverage, args),
+        _ => Vec::new(),
+    };
+    (coverage, errors)
 }
 
 fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {

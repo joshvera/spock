@@ -866,9 +866,15 @@ mod raw {
 
     impl Drop for Table {
         fn drop(&mut self) {
-            for arena in &self.arenas {
-                for cell in &arena.chunks {
-                    let base = cell.load(Ordering::Acquire);
+            for arena in &mut self.arenas {
+                // `append` writes entry `len` into chunk `len / CHUNK` before it is published,
+                // so only chunks up to `published / CHUNK` can have been made. Reading past
+                // them touches untouched pages of the chunk table (half a MiB an arena).
+                let made = (*arena.published.get_mut() / CHUNK + 1).min(arena.chunks.len());
+                for cell in &mut arena.chunks[..made] {
+                    #[cfg(test)]
+                    super::tests::DROP_READS.set(super::tests::DROP_READS.get() + 1);
+                    let base = *cell.get_mut();
                     if !base.is_null() {
                         // SAFETY: allocated in `append` as a boxed slice of this many u64s.
                         drop(unsafe {
@@ -887,6 +893,35 @@ mod raw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Chunk cells `Table::drop` read on this thread.
+        pub(super) static DROP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Dropping a set reads only the chunk cells its arenas could have made, not all
+    /// `CHUNKS` of each (ported from Mazen Alshryfy's fix to upstream's `SeenSet::drop`).
+    #[test]
+    fn drop_reads_only_made_chunks() {
+        let plain: SeenSet = PlainSeen::new(4, 4, 2).into();
+        {
+            let mut w = plain.writer(0);
+            w.put(&[1, 2, 3, 4], 0);
+        }
+        DROP_READS.set(0);
+        drop(plain);
+        assert_eq!(DROP_READS.get(), 2, "one cell for each of the two arenas");
+
+        let codec = crate::pack::tests::codec();
+        let packed: SeenSet = PackedSeen::new(14, codec, 4, 1).into();
+        {
+            let mut w = packed.writer(0);
+            w.put(as_u32(&packable(1, 0)), 0);
+        }
+        DROP_READS.set(0);
+        drop(packed);
+        assert_eq!(DROP_READS.get(), 1);
+    }
 
     #[test]
     fn a_state_is_new_once() {

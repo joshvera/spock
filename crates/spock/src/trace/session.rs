@@ -30,11 +30,11 @@ use std::{
 };
 
 use serde_json::{Value as Json, json};
-use spock_engine::trace::{Holds, Options, Outcome, Report, Session};
+use spock_engine::trace::{Holds, Options, Report, Session};
 use spock_ir::{Event, Program, Trace};
-use spock_report::{json, json::TraceCoverage};
+use spock_report::json;
 
-use super::{TraceArgs, check_coverage_gates};
+use super::{TraceArgs, coverage};
 use crate::{SPEC_ERROR, load};
 
 /// What the reports name as the trace's path.
@@ -214,18 +214,11 @@ impl Run<'_> {
         self.events.iter().map(|e| e.line).collect()
     }
 
-    /// `report` as `spock trace --json` writes it, its events on `lines`: with the coverage
-    /// gates asked for when it is a match.
+    /// `report` as `spock trace --json` writes it, its events on `lines`: with what its
+    /// behavior covers, and the coverage gates asked for when it is a match.
     fn report(&self, report: &Report, lines: &[u32]) -> String {
         let trace = Trace { events: self.events.clone(), ..Default::default() };
-        let coverage = match &report.outcome {
-            Outcome::Matches { behavior } => {
-                Some(TraceCoverage::of(self.program, &trace, behavior))
-            }
-            _ => None,
-        };
-        let errors =
-            coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, self.args));
+        let (coverage, errors) = coverage(self.program, &trace, &report.outcome, self.args);
         json::trace_report(
             &self.args.spec,
             &json::Checked::Trace { path: PATH },
@@ -235,7 +228,7 @@ impl Run<'_> {
             None,
             report,
             None,
-            coverage.as_ref(),
+            Some(&coverage),
             &errors,
             None,
         )
