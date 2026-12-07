@@ -465,8 +465,7 @@ class Translator:
         if o == "DOMAIN":
             ft = parse_type(a[0]["type"])
             if ft[0] == "Fun":
-                if a[0]["kind"] == "OperEx" and a[0]["oper"] == "FUN_CTOR" and len(a[0]["args"]) == 3:
-                    return self.expr(a[0]["args"][2], env, ctx)
+                # Even for [x \\in S |-> e], TLC builds the function, evaluating e at every x.
                 return f"{P(0)}.keys()"
             if ft[0] == "Seq":
                 return f"(1..={P(0)}.len())"
