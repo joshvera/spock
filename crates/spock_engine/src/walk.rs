@@ -28,6 +28,10 @@ pub struct Walk {
     /// Weights of actions in the action pick (`--weight ACTION=N`); an action not listed
     /// weighs 1. A weight of 0 never picks the action while another has a move.
     pub weights: Vec<(spock_ir::ActionId, u32)>,
+    /// Only actions with an id below this are picked; the others (goal actions a cover adds,
+    /// [`crate::cover::cover_by_walk`]) are only noted where they have a successor, in
+    /// [`Walked::goals`]. `None`: every action is picked.
+    pub pick_below: Option<usize>,
     /// The walk, once it has run.
     pub found: Mutex<Walked>,
 }
@@ -45,6 +49,10 @@ pub struct Walked {
     pub ambiguous: Vec<usize>,
     /// Why there is no walk, if there isn't one.
     pub refused: Option<Refused>,
+    /// With [`Walk::pick_below`]: each unpicked action with a successor at some state of the
+    /// walk, at the first such state: the trace index, and that successor's arguments and
+    /// state.
+    pub goals: Vec<(spock_ir::ActionId, usize, State)>,
 }
 
 /// Why a walk ended.
