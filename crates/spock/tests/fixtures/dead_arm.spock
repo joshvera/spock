@@ -1,0 +1,48 @@
+// `spock lint`'s `dead-arm` (tests/lint.rs). In model `off`, three `then` arms are never taken:
+// `ON`'s, whose decision reads only a constant (configuration); `self.x == 1`'s, which model
+// `on` takes (configuration); and `self.x > 5`'s, which no model takes (a spec bug).
+
+const ON: Bool;
+
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action step(self) -> State {
+        require self.x < 2;
+        let y = if ON { self.x + 1 } else { 2 };
+        if self.x == 1 {
+            State { x: y }
+        } else if self.x > 5 {
+            State { x: 0 }
+        } else {
+            State { x: y }
+        }
+    }
+
+    action done(self) -> State {
+        require self.x == 2;
+        self
+    }
+
+    action next(self) -> State {
+        any { self.step(), self.done() }
+    }
+}
+
+model on {
+    init = State::init;
+    next = State::next;
+    const ON = true;
+}
+
+model off {
+    init = State::init;
+    next = State::next;
+    const ON = false;
+}

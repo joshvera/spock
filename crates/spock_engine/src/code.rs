@@ -529,6 +529,12 @@ pub(crate) struct Code {
 }
 
 impl Code {
+    /// Each arm, and whether a run of this code took it (read after the run).
+    pub(crate) fn arm_hits(&self) -> Vec<(crate::report::Arm, bool)> {
+        let hits = self.hits.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed));
+        self.arms.iter().copied().zip(hits).collect()
+    }
+
     /// Replaces labels with the positions they name.
     pub fn resolve(&mut self) {
         let labels = std::mem::take(&mut self.labels);

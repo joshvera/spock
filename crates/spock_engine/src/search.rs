@@ -1048,10 +1048,7 @@ fn run(
         }
     });
     if let Some(arms) = arms {
-        let code = &shared.compiled.code;
-        *arms.lock().expect("the arms") = (code.arms.iter().copied())
-            .zip(code.hits.iter().map(|h| h.load(Ordering::Relaxed)))
-            .collect();
+        *arms.lock().expect("the arms") = shared.compiled.code.arm_hits();
     }
     ran
 }
