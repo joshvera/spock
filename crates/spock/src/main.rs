@@ -381,6 +381,7 @@ fn check(args: CheckArgs) -> ExitCode {
 
 /// `spock check --cover`: the model's answer, then every family asked for, from one search
 /// of their goals together (RFD0016).
+#[allow(clippy::too_many_arguments)]
 fn check_cover(
     spec: &str,
     source: &str,
