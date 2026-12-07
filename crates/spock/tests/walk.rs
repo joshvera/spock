@@ -32,6 +32,29 @@ fn the_same_seed_gives_the_same_walk() {
 }
 
 #[test]
+fn each_step_lists_the_actions_it_picked_among() {
+    let (code, report) = walk(&["--seed", "3", "--steps", "1000"]);
+    assert_eq!(code, 0, "{report}");
+    let trace = report["trace"].as_array().unwrap();
+    let offered = report["offered"].as_array().unwrap();
+    // One list per step, and each step's action is one of its list.
+    assert_eq!(offered.len(), trace.len() - 1);
+    for (step, actions) in trace[1..].iter().zip(offered) {
+        let actions = actions.as_array().unwrap();
+        assert!(!actions.is_empty());
+        assert!(actions.contains(&step["action"]), "{step} not in {actions:?}");
+    }
+    // A weight of 0 never picks an action while another is offered.
+    let (_, weighted) = walk(&["--seed", "3", "--steps", "1000", "--weight", "State::tm_commit=0"]);
+    let trace = weighted["trace"].as_array().unwrap();
+    for (step, actions) in trace[1..].iter().zip(weighted["offered"].as_array().unwrap()) {
+        if actions.as_array().unwrap().len() > 1 {
+            assert_ne!(step["action"], "State::tm_commit");
+        }
+    }
+}
+
+#[test]
 fn a_walk_stops_where_only_stutters_are_left_and_is_a_behavior() {
     let (code, report) = walk(&["--seed", "3", "--steps", "1000"]);
     assert_eq!(code, 0, "{report}");

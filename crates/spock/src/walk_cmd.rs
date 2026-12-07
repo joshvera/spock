@@ -139,6 +139,14 @@ pub fn run(args: WalkArgs) -> ExitCode {
             "stopped": walked.stopped.name(),
             "ambiguous": walked.ambiguous,
             "trace": json::trace_json(&program, &walked.trace),
+            // Per step, the actions the pick was among (see `Walked::offered`).
+            "offered": walked
+                .offered
+                .iter()
+                .map(|step| {
+                    step.iter().map(|id| program.actions[id.index()].name.as_str()).collect()
+                })
+                .collect::<Vec<Vec<&str>>>(),
         });
         if let Some(arms) = arms {
             out["arms"] = arms.into();

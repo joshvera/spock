@@ -45,6 +45,10 @@ pub struct Walked {
     pub ambiguous: Vec<usize>,
     /// Why there is no walk, if there isn't one.
     pub refused: Option<Refused>,
+    /// For each step (`offered[i]` is step i + 1 of the trace): the actions the walk could
+    /// pick from, those with a move at the step's source state, in the order `next` first
+    /// emits them. The pick was among these, by weight. Learned weights fit to this.
+    pub offered: Vec<Vec<spock_ir::ActionId>>,
 }
 
 /// Why a walk ended.

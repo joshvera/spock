@@ -2120,6 +2120,7 @@ impl<'a> Search<'a, '_> {
         // SAFETY: every id here came from this set. A packed set unpacks it.
         let got = unsafe { shared.seen.state(init) };
         let mut cur = as_words(&got)[..vars].to_vec();
+        let mut offered: Vec<Vec<ActionId>> = Vec::new();
         for _ in 0..walk.steps {
             let succs = self.successors(&cur)?;
             // Stutters don't move the walk; it ends where nothing else is left. The actions
@@ -2134,6 +2135,7 @@ impl<'a> Search<'a, '_> {
                 stopped = Stopped::NoMoves;
                 break;
             }
+            offered.push(actions.clone());
             let action = if walk.weights.is_empty() {
                 actions[rng.below(actions.len())]
             } else {
@@ -2167,7 +2169,8 @@ impl<'a> Search<'a, '_> {
             trace.push(State { action: Some(action), args: args.clone(), fields });
             cur = next.clone();
         }
-        *walk.found.lock().expect("the walk") = Walked { trace, stopped, ambiguous, refused: None };
+        *walk.found.lock().expect("the walk") =
+            Walked { trace, stopped, ambiguous, refused: None, offered };
         Ok(())
     }
 
