@@ -1,0 +1,11 @@
+{"version": 1, "spec": "bank.spock", "model": "two_accounts", "k": 2, "seed": 1,
+ "inputs": [
+   {"lane": "a", "index": 0, "action": "deposit", "args": ["A", 2], "returned": "took", "line": 2},
+   {"lane": "b", "index": 0, "action": "deposit", "args": ["A", 1], "returned": "took", "line": 2},
+   {"lane": "a", "index": 1, "action": "transfer", "args": ["A", "B", 1], "returned": "took", "line": 3}],
+ "probes": [
+   {"action": "transfer", "args": ["B", "A", 1], "returned": "took", "line": 3},
+   {"action": "deposit", "args": ["B", 1], "returned": "took", "line": 4}],
+ "counts": {"unjudged": 0, "unsupported": 0, "probes": 2, "probe_budget": null,
+            "passed": 0, "inconclusive": 0},
+ "trace": {"exit": 0, "report": "trace.json"}}
