@@ -430,8 +430,9 @@ class Translator:
             x, env2 = self.bind(a[0], env)
             return f"{{ {x} for {x} in {self.paren(dom)} if {self.expr(a[2], env2, ctx)} }}"
         if o == "SET_MAP":
-            binders, env2 = self.binders(a[1:], env, ctx)
-            return f"{{ {self.expr(a[0], env2, ctx)} for {binders} }}"
+            binders, env2, lets = self.binders(a[1:], env, ctx)
+            comp = f"{{ {self.expr(a[0], env2, ctx)} for {binders} }}"
+            return f"{{ {lets}{comp} }}" if lets else comp
         if o == "SET_TIMES":
             st = self.sp(t[1])
             names = [self.new_name("p") for _ in a]
@@ -560,13 +561,39 @@ class Translator:
         raise Unsupported("UNCHANGED of an expression")
 
     def binders(self, pairs, env, ctx):
+        """Binders `x in S, y in T`, and the lets that evaluate every domain first, as TLC does
+        (an empty S does not spare T's errors)."""
         doms = [self.paren(self.expr(pairs[i + 1], env, ctx)) for i in range(0, len(pairs), 2)]
+        if len(doms) > 1:
+            ds = [self.new_name("d") for _ in doms]
+            lets = "".join(f"let {d} = {x}; " for d, x in zip(ds, doms))
+            doms = ds
+        else:
+            lets = ""
         env2 = dict(env)
         names = []
         for i in range(0, len(pairs), 2):
             n, env2 = self.bind(pairs[i], env2)
             names.append(n)
-        return ", ".join(f"{n} in {d}" for n, d in zip(names, doms)), env2
+        return ", ".join(f"{n} in {d}" for n, d in zip(names, doms)), env2, lets
+
+    def lazy_tuple_app(self, args, xs, ft, env, ctx):
+        """<<e1, ..., en>>[i] where some ei is [x \\in S |-> b]: TLC builds that function lazily, so
+        only its domain is evaluated unless i picks it. The other elements are evaluated as usual."""
+        i = self.new_name("i")
+        lets = [f"let {i} = {xs}; "]
+        arms = []
+        for k, e in enumerate(args):
+            if is_fun_ctor(e):
+                d = self.new_name("d")
+                lets.append(f"let {d} = {self.paren(self.expr(e['args'][2], env, ctx))}; ")
+                arms.append(f"if {i} == {k + 1} {{ {self.expr(e, env, ctx)} }}")
+            else:
+                v = self.new_name("v")
+                lets.append(f"let {v} = {self.expr(e, env, ctx)}; ")
+                arms.append(f"if {i} == {k + 1} {{ {v} }}")
+        chain = " else { ".join(arms) + f" else {{ {self.fail(ft[1])} }}" + " }" * (len(arms) - 1)
+        return "{ " + "".join(lets) + chain + " }"
 
     def filter(self, dom, s, env, ctx, keep=True):
         """{x \\in dom : x \\in s} (or \\notin): membership in s is tested per element, as TLC does."""
@@ -620,6 +647,8 @@ class Translator:
             return f"{self.paren(self.expr(f, env, ctx))}._{x['value']['value']}"
         xs = self.expr(x, env, ctx)
         if ft[0] == "Seq":
+            if f["kind"] == "OperEx" and f["oper"] == "TUPLE" and any(is_fun_ctor(e) for e in f["args"]):
+                return self.lazy_tuple_app(f["args"], xs, ft, env, ctx)
             return f"{self.paren(self.expr(f, env, ctx))}[{self.paren(xs)} - 1]"
         if ft[0] == "Fun":
             # TLC's [x \in S |-> e] is lazy: applying it evaluates e at one point only.
@@ -887,8 +916,10 @@ class Translator:
             return (f"fn {name}(a: Int, b: Int) -> Int {{ if b < 0 || (a == 0 && b == 0) {{ {fi} }} "
                     f"else {{ {self.helper('powr', t)}(a, b) }} }}")
         if kind == "powr":
+            # |a| <= 1 has a closed form; otherwise b > 31 overflows, so the recursion stays shallow.
             return (f"fn {name}(a: Int, b: Int) -> Int {{ if b == 0 {{ 1 }} "
-                    f"else {{ {self.helper('mult', t)}(a, {name}(a, b - 1)) }} }}")
+                    f"else {{ if a == 0 || a == 1 {{ a }} else {{ if a == 0 - 1 {{ if b % 2 == 0 {{ 1 }} else {{ a }} }} "
+                    f"else {{ {self.helper('mult', t)}(a, {name}(a, b - 1)) }} }} }} }}")
         if kind == "union":
             # UNION of a set of sets, by removing the least element until none is left.
             et = self.sp(t[1])
@@ -976,6 +1007,10 @@ def read_cfg(text):
     if cfg.get("CONSTANT") or cfg.get("SYMMETRY") or cfg.get("VIEW"):
         raise Unsupported("CONSTANT, SYMMETRY or VIEW in the configuration")
     return cfg
+
+
+def is_fun_ctor(e):
+    return e["kind"] == "OperEx" and e["oper"] == "FUN_CTOR" and len(e["args"]) == 3
 
 
 INFINITE_SETS = ("TlaIntSet", "TlaNatSet", "TlaStrSet")
