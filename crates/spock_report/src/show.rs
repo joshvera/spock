@@ -6,6 +6,8 @@ use std::{fmt::Write as _, time::Duration};
 use spock_engine::{Outcome, Report, State, Value, trace::Select};
 use spock_ir::{Program, Type, TypeDefKind};
 
+use crate::style::{ACTION, COUNT, HEADING, MUTED, Palette, SUCCESS};
+
 /// `value` as a spock literal.
 pub fn value(program: &Program, value: &Value) -> String {
     value.show(program)
@@ -13,7 +15,14 @@ pub fn value(program: &Program, value: &Value) -> String {
 
 /// The changes that take `before` to `after`, as `path = value`, which a trace reads back. A
 /// struct or a map with the same keys changes part by part; anything else is replaced.
-fn diff(program: &Program, path: String, before: &Value, after: &Value, out: &mut Vec<String>) {
+fn diff(
+    program: &Program,
+    path: String,
+    before: &Value,
+    after: &Value,
+    out: &mut Vec<String>,
+    palette: &Palette,
+) {
     if before == after {
         return;
     }
@@ -21,7 +30,7 @@ fn diff(program: &Program, path: String, before: &Value, after: &Value, out: &mu
         (Value::Struct(a, xs), Value::Struct(b, ys)) if a == b => {
             if let TypeDefKind::Struct(fields) = &program.def(*a).kind {
                 for ((f, x), y) in fields.iter().zip(xs).zip(ys) {
-                    diff(program, format!("{path}.{}", f.name), x, y, out);
+                    diff(program, format!("{path}.{}", f.name), x, y, out, palette);
                 }
                 return;
             }
@@ -30,46 +39,56 @@ fn diff(program: &Program, path: String, before: &Value, after: &Value, out: &mu
             if xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.0 == y.0) =>
         {
             for ((k, x), (_, y)) in xs.iter().zip(ys) {
-                diff(program, format!("{path}[{}]", value(program, k)), x, y, out);
+                diff(program, format!("{path}[{}]", value(program, k)), x, y, out, palette);
             }
             return;
         }
         (Value::Seq(xs), Value::Seq(ys)) if xs.len() == ys.len() => {
             for (i, (x, y)) in xs.iter().zip(ys).enumerate() {
-                diff(program, format!("{path}[{i}]"), x, y, out);
+                diff(program, format!("{path}[{i}]"), x, y, out, palette);
             }
             return;
         }
         _ => {}
     }
-    out.push(format!("{path} = {}", value(program, after)));
+    out.push(palette.assignment(&path, value(program, after)));
 }
 
 /// A counterexample to induction (RFD0009): an arbitrary pre-state satisfying the inductive
 /// invariant (NOT labeled `State::init`), followed optionally by the step and its diff-only
 /// changes to the post-state.
 pub fn cti(program: &Program, pre: &State, post: Option<&State>) -> String {
+    cti_in_color(program, pre, post, false)
+}
+
+pub(crate) fn cti_in_color(
+    program: &Program,
+    pre: &State,
+    post: Option<&State>,
+    color: bool,
+) -> String {
+    let palette = Palette(color);
     let fields = program.state_fields();
     let mut out = String::new();
-    out.push_str("  pre-state:\n");
+    let _ = writeln!(out, "  {}", palette.paint(HEADING, "pre-state:"));
     for (f, v) in fields.iter().zip(&pre.fields) {
-        let _ = writeln!(out, "    {} = {}", f.name, value(program, v));
+        let _ = writeln!(out, "    {}", palette.assignment(&f.name, value(program, v)));
     }
     if let Some(post) = post {
         let header = match post.action {
             Some(id) => call(program, &program.actions[id.index()].name, &post.args),
             None => "next".to_owned(),
         };
-        let _ = writeln!(out, "  step: {header}");
+        let _ = writeln!(out, "  step: {}", palette.paint(ACTION, header));
         let mut updates = Vec::new();
         for (j, (f, v)) in fields.iter().zip(&post.fields).enumerate() {
             match pre.fields.get(j) {
-                Some(before) => diff(program, f.name.clone(), before, v, &mut updates),
-                None => updates.push(format!("{} = {}", f.name, value(program, v))),
+                Some(before) => diff(program, f.name.clone(), before, v, &mut updates, &palette),
+                None => updates.push(palette.assignment(&f.name, value(program, v))),
             }
         }
         if updates.is_empty() {
-            updates.push("(no change)".to_owned());
+            updates.push(palette.paint(MUTED, "(no change)"));
         }
         for update in updates {
             let _ = writeln!(out, "    {update}");
@@ -87,6 +106,20 @@ pub fn trace(program: &Program, trace: &[State]) -> String {
 /// A trace as [`trace`] prints it, with `note(i)` as a comment on the first line of the
 /// state `i`, if it has one: `  2  State::read(a)  // line 4`.
 pub fn noted(program: &Program, trace: &[State], note: impl Fn(usize) -> Option<String>) -> String {
+    noted_in_color(program, trace, note, false)
+}
+
+pub(crate) fn trace_in_color(program: &Program, trace: &[State], color: bool) -> String {
+    noted_in_color(program, trace, |_| None, color)
+}
+
+pub(crate) fn noted_in_color(
+    program: &Program,
+    trace: &[State],
+    note: impl Fn(usize) -> Option<String>,
+    color: bool,
+) -> String {
+    let palette = Palette(color);
     let fields = program.state_fields();
     let mut out = String::new();
     let width = trace.len().to_string().len();
@@ -100,19 +133,20 @@ pub fn noted(program: &Program, trace: &[State], note: impl Fn(usize) -> Option<
         let mut updates = Vec::new();
         for (j, (f, v)) in fields.iter().zip(&state.fields).enumerate() {
             match i.checked_sub(1).and_then(|before| trace[before].fields.get(j)) {
-                Some(before) => diff(program, f.name.clone(), before, v, &mut updates),
-                None => updates.push(format!("{} = {}", f.name, value(program, v))),
+                Some(before) => diff(program, f.name.clone(), before, v, &mut updates, &palette),
+                None => updates.push(palette.assignment(&f.name, value(program, v))),
             }
         }
         if updates.is_empty() {
-            updates.push("(no change)".to_owned());
+            updates.push(palette.paint(MUTED, "(no change)"));
         }
-        let number = format!("{:>width$}", i + 1);
-        let note = note(i).map_or(String::new(), |note| format!("  // {note}"));
+        let number = palette.paint(MUTED, format!("{:>width$}", i + 1));
+        let note =
+            note(i).map_or(String::new(), |note| palette.paint(MUTED, format!("  // {note}")));
         let mut updates = updates.into_iter();
         match action {
             Some(action) => {
-                let _ = writeln!(out, "  {number}  {action}{note}");
+                let _ = writeln!(out, "  {number}  {}{note}", palette.paint(ACTION, action));
             }
             None => {
                 let _ = writeln!(out, "  {number}    {}{note}", updates.next().unwrap_or_default());
@@ -128,11 +162,20 @@ pub fn noted(program: &Program, trace: &[State], note: impl Fn(usize) -> Option<
 /// The last line of a behavior that loops: `  back to 2: State::execute(n3)`, with `to`
 /// counted from 0 and shown from 1, as the trace's states are.
 pub fn back(program: &Program, to: usize, step: &State) -> String {
+    back_in_color(program, to, step, false)
+}
+
+pub(crate) fn back_in_color(program: &Program, to: usize, step: &State, color: bool) -> String {
+    let palette = Palette(color);
     let action = match step.action {
         Some(id) => call(program, &program.actions[id.index()].name, &step.args),
         None => "a step".to_owned(),
     };
-    format!("  back to {}: {action}\n", to + 1)
+    format!(
+        "  {} {}\n",
+        palette.paint(MUTED, format!("back to {}:", to + 1)),
+        palette.paint(ACTION, action)
+    )
 }
 
 /// An action with its arguments after `self`: `State::read(a)`, or `State::next` without any.
@@ -214,13 +257,22 @@ pub fn seconds(elapsed: Duration) -> String {
 
 /// How much a check explored: `288 distinct states, depth 11 (1,146 generated in 0.01 s)`.
 pub fn summary(report: &Report) -> String {
-    let ok = if report.outcome == Outcome::Ok { "ok, " } else { "" };
+    summary_in_color(report, false)
+}
+
+pub(crate) fn summary_in_color(report: &Report, color: bool) -> String {
+    let palette = Palette(color);
+    let ok = if report.outcome == Outcome::Ok {
+        format!("{}, ", palette.paint(SUCCESS, "ok"))
+    } else {
+        String::new()
+    };
     format!(
         "{ok}{} distinct states, depth {} ({} generated in {})",
-        count(report.distinct),
-        report.depth,
-        count(report.generated),
-        seconds(report.elapsed)
+        palette.paint(COUNT, count(report.distinct)),
+        palette.paint(COUNT, report.depth),
+        palette.paint(COUNT, count(report.generated)),
+        palette.paint(MUTED, seconds(report.elapsed))
     )
 }
 

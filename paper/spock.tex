@@ -99,7 +99,7 @@
   Native Compilation, Automatic Proofs, and Trace Conformance\par}
   \vspace{0.7em}
   {\large Leandro Ostera}\\[0.2em]
-  {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io} \quad$\cdot$\quad December 2026 \quad$\cdot$\quad Artifact \texttt{v0.11.0}}\\[0.15em]
+  {\small Cloudflare \quad$\cdot$\quad \texttt{leandro@ostera.io} \quad$\cdot$\quad December 2026 \quad$\cdot$\quad Artifact \texttt{v0.13.0}}\\[0.15em]
   {\small \url{https://spock.leostera.dev} \quad$\cdot$\quad \url{https://github.com/leostera/spock}}
 \end{center}
 
@@ -110,9 +110,9 @@
 \noindent
 Formal verification of concurrent and distributed systems is fragmented across disjoint tools. Design-level specification languages such as \tla{} express nondeterministic protocols, temporal liveness, and refinement naturally, yet remain untyped, JVM-interpreted, and disconnected from production test suites. Conversely, code-level verifiers such as CBMC, Kani, and Verus excel at memory safety and single-process functional correctness, yet are ill-suited to exploring distributed interleavings, crash-recovery protocols, and fairness-dependent liveness.
 
-This tutorial and systems paper introduces \spock{}, a statically typed, natively compiled specification and verification toolchain grounded in \emph{Typed Temporal Logic of Actions} (formalized and mechanized in Lean~4 in a companion theory paper). \spock{} replaces untyped ZFC set theory with a many-sorted algebraic type system inside a Rust-like surface syntax and lowers every specification to a single typed intermediate representation (\code{spock\_ir}) driving five verification engines: (1)~a Cranelift JIT explicit-state model checker storing exact canonical states (zero lossy fingerprints) in a live-growing value store with parallel BFS, Tarjan SCC liveness under weak and strong fairness, symmetry reduction, and BLAKE3 caching; (2)~a bit-packed Metal GPU explicit-state checker (\code{spock\_gpu}) that JIT-compiles typed \code{spock\_ir} to Apple Silicon MSL~3.2 with 100\% exact three-tier state storage (bijective 32-bit quotienting, 62-bit inline tables, and paged multi-word slabs) and radix-partitioned System Level Cache (SLC) BFS waves; (3)~an automatic inductive prover combining a pure-Rust EPR/CDCL/RUP solver with warm non-incremental Z3/cvc5 backends, inductive well-definedness ($\wdop$) obligations, 1D/2D total-map inference, binder-interval static discharge, abstract-sort cardinality cross-checking, automatic CTI reachability triage, and per-VC BLAKE3 caching; (4)~bounded symbolic checking; and (5)~action-labeled trace conformance with coverage gates and zero-instrumentation observability adapters connecting real Rust (\code{spock\_trace}) and TypeScript/Cloudflare Workers (\code{vitest-spock}) tests back to the specification.
+This tutorial and systems paper describes the released \spock{} \texttt{v0.13.0}, a statically typed, natively compiled specification and verification toolchain grounded in \emph{Typed Temporal Logic of Actions} (formalized and mechanized in Lean~4 in a companion theory paper). \spock{} replaces untyped ZFC set theory with a many-sorted algebraic type system inside a Rust-like surface syntax and lowers every specification to a single typed intermediate representation (\code{spock\_ir}) driving five verification paths: (1)~a Cranelift JIT explicit-state model checker storing exact canonical states (zero lossy fingerprints) in a live-growing value store with parallel BFS, Tarjan SCC liveness under weak and strong fairness, symmetry reduction, and BLAKE3 caching; (2)~a bit-packed Metal/CUDA GPU explicit-state checker (\code{spock\_gpu}) that JIT-compiles typed \code{spock\_ir} to Apple Silicon MSL~3.2 and NVIDIA CUDA with 100\% exact three-tier state storage (bijective 32-bit quotienting, 62-bit inline tables, and paged multi-word slabs) and radix-partitioned System Level Cache (SLC) BFS waves; (3)~an automatic inductive prover combining a pure-Rust EPR/CDCL/RUP solver with warm non-incremental Z3/cvc5 backends, inductive well-definedness ($\wdop$) obligations, 1D/2D total-map inference, binder-interval static discharge, abstract-sort cardinality cross-checking, automatic CTI reachability triage, and per-VC BLAKE3 caching; (4)~bounded symbolic checking; and (5)~action-labeled trace conformance with coverage gates and zero-instrumentation observability adapters connecting real Rust (\code{spock\_trace}) and TypeScript/Cloudflare Workers (\code{vitest-spock}) tests back to the specification.
 
-Across a corpus of 126 specifications and 179 models drawn from \texttt{tlaplus/Examples} and production protocols, \spock{} achieves 176/176 verdict and distinct-state parity on the full \tlc{} oracle run (179/179 on the regression baseline), sustains up to 17.9M generated states/s on CPU and \textbf{1.97--2.28B generated states/s (187M distinct states/s) on Apple M4 Pro Metal GPU with 100\% exact states}---checking 248M-state \code{EWD998} in 1.33\,s BFS on an idle machine (303$\times$ faster than \tlc{}) and 562M-state \code{LamportMutex} in 13.17\,s BFS (138$\times$ faster than \tlc{}), with 100/184 (54.3\%) corpus models eligible for GPU acceleration. \spock{} discharges benchmark inductive proofs in 0.00--0.49\,s cold (0.00--0.03\,s warm) and underwent continuous dedicated adversarial differential auditing (16 CPU/SMT/trace rounds plus GPU fuzzing rounds) that uncovered and eliminated pre-release soundness, decoding, store-growth, and GPU lowering issues.
+Release validation answered all 179 regression-baseline models with no differences; an earlier full \tlc{} oracle run matched verdicts and distinct-state counts on 176/176 models. Historical development-build measurements report up to 17.9M generated states/s on CPU and 1.97--2.28B generated states/s on Apple M4 Pro Metal with exact-state storage. These are not fresh \texttt{v0.13.0} speed measurements: CPU comparisons used a shared host, GPU timings distinguish BFS from whole-command latency, and no head-to-head speedup over WarpSpec is established. We present the released language, proof and trace-checking boundaries separately from those historical measurements and the development audits.
 \vspace{0.3em}
 
 \noindent\rule{\textwidth}{0.6pt}
@@ -121,6 +121,9 @@ Across a corpus of 126 specifications and 179 models drawn from \texttt{tlaplus/
 % ============================================================================
 \section{Introduction: One Specification, Four Questions}
 \label{sec:intro}
+
+\paragraph{Release scope and evidence.}
+This revision describes \href{https://github.com/leostera/spock/releases/tag/v0.13.0}{\texttt{v0.13.0}}, released on December~5, 2026 (commit \texttt{979374b3}). Source counts and supported features below refer to that immutable tag, not to unreleased changes on \code{main}. Figure~\ref{fig:tcommit} and the temporal examples were rechecked using the checksum-verified public release executable. Benchmark tables retain their original development-build provenance (Section~\ref{sec:eval}); changing this paper's release label does not remeasure them. The Lean development verifies mathematical semantics and algorithms, not the Rust parser, compiler, backends, or a production implementation.
 
 Suppose you are designing a distributed transaction commit protocol and want to be certain that no resource manager can commit while another aborts. In \spock{}, you write the entire specification in one 48-line statically typed file (Figure~\ref{fig:tcommit}).
 
@@ -176,34 +179,34 @@ model unbounded {
 }
 \end{lstlisting}
 \vspace{-4pt}
-\caption{Two-phase transaction commit in \spock{}. Verified directly with \code{spock check -{}-model three\_rms} (34 distinct states, 94 generated) and \code{spock prove -{}-model unbounded} (5/5 obligations proved in 0.00\,s by pure-Rust EPR).}
+\caption{Two-phase transaction commit in \spock{}. Verified directly with \code{spock check -{}-model three\_rms} (34 distinct states, 94 generated, depth~7) and \code{spock prove -{}-model unbounded} (5/5 obligations proved by pure-Rust EPR in the public \texttt{v0.13.0} executable).}
 \label{fig:tcommit}
 \end{figure}
 
 Every line of Figure~\ref{fig:tcommit} is valid, executable \spock{}. From this single file, an engineer can immediately ask four distinct verification questions:
 \begin{enumerate}[leftmargin=1.5em,itemsep=3pt,topsep=4pt]
-  \item \textbf{Exhaustive finite checking:} \code{spock check tcommit.spock -{}-model three\_rms} compiles the transition relation to native machine code via Cranelift and explores all 34 distinct states (94 generated, depth 7) in 0.01\,s, storing exact canonical states with zero fingerprint collisions.
-  \item \textbf{Unbounded inductive proof:} \code{spock prove tcommit.spock -{}-model unbounded} leaves \code{RM} abstract and proves all 5 inductive and well-definedness obligations for \emph{all} $N \ge 1$ resource managers in 0.00\,s inside \spock{}'s built-in pure-Rust EPR/CDCL/RUP solver---without even spawning Z3.
+  \item \textbf{Exhaustive finite checking:} \code{spock check tcommit.spock -{}-model three\_rms} compiles the transition relation to native machine code via Cranelift and explores all 34 distinct states (94 generated, depth 7), storing exact canonical states with zero fingerprint collisions.
+  \item \textbf{Unbounded inductive proof:} \code{spock prove tcommit.spock -{}-model unbounded} leaves \code{RM} abstract and proves all 5 inductive and well-definedness obligations for \emph{all} $N \ge 1$ resource managers inside \spock{}'s built-in pure-Rust EPR/CDCL/RUP solver---without even spawning Z3.
   \item \textbf{Bounded symbolic search:} \code{spock check -{}-symbolic -{}-depth 10} unrolls the transition relation symbolically over mathematical integers and uninterpreted sorts to catch counterexamples in protocols whose state space is infinite or too large for explicit BFS.
-  \item \textbf{Production trace conformance:} \code{spock trace} (or \code{spock\_trace} in Rust \code{cargo test} and \code{vitest-spock} in TypeScript/Cloudflare Workers tests) replays real execution logs emitted by the service against the exact same specification, pinpointing the first step where the implementation diverges from the model.
+  \item \textbf{Production trace conformance:} \code{spock trace} (or \code{spock\_trace} in Rust \code{cargo test} and \code{vitest-spock} in TypeScript/Cloudflare Workers tests) replays real execution logs emitted by the service against the exact same specification, pinpointing the first observation that no model behavior explains. A match is about the logged finite run and supported checks, not every execution of the implementation.
 \end{enumerate}
 
 Today, answering those four questions usually requires stitching together four separate ecosystems: \tlc{}~\cite{yu1999tlc} (untyped ZFC, JVM-interpreted, 64-bit fingerprints) for finite checking, \textsc{TLAPS}~\cite{cousineau2012tlaps} for deductive proofs, Apalache~\cite{konnov2019apalache} for symbolic checking, and custom trace harnesses for runtime validation~\cite{cirstea2024trace}---while code-level verifiers such as CBMC~\cite{clarke2004cbmc}, Kani~\cite{vanhattum2022kani}, and Verus~\cite{lattuada2023verus} live one layer lower, verifying memory safety and single-process code rather than distributed interleavings and fairness-dependent liveness.
 
 \paragraph{How this paper is organized.}
-We walk through \spock{} (\texttt{v0.11.0}) from the ground up:
+We walk through \spock{} (\texttt{v0.13.0}) from the ground up:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
   \item \textbf{Section~\ref{sec:lang}} walks through writing and debugging specs in \spock{}---surface ergonomics, state diffs, and automatically triaged counterexamples to induction (CTIs).
-  \item \textbf{Section~\ref{sec:arch}} presents the 12-crate workspace (65,398 lines of pure Rust) unified around one typed intermediate representation (\code{spock\_ir}).
+  \item \textbf{Section~\ref{sec:arch}} presents the 13-crate workspace (80,166 lines of Rust source) unified around one typed intermediate representation (\code{spock\_ir}).
   \item \textbf{Section~\ref{sec:engine}} explains the Cranelift JIT explicit-state engine, exact-state storage with live on-demand store growth, symmetry caveats, Tarjan SCC liveness under $\mathsf{WF}/\mathsf{SF}$, and BLAKE3 check caching.
-  \item \textbf{Section~\ref{sec:gpu}} introduces \code{spock\_gpu}: bit-packed exact-state lowering to Apple Silicon Metal~3.2, three-tier 32-bit-atomic exact storage (\code{QUOT32}, \code{INLINE62}, paged \code{SLAB}), radix-partitioned SLC-resident BFS bypassing the 10--13$\times$ DRAM cliff, lazy scatter compilation, and indirect multi-level batching.
+  \item \textbf{Section~\ref{sec:gpu}} introduces \code{spock\_gpu}: bit-packed exact-state lowering to Apple Silicon Metal~3.2 and NVIDIA CUDA, three-tier 32-bit-atomic exact storage (\code{QUOT32}, \code{INLINE62}, paged \code{SLAB}), radix-partitioned SLC-resident BFS bypassing the 10--13$\times$ DRAM cliff, lazy scatter compilation, and indirect multi-level batching.
   \item \textbf{Section~\ref{sec:smt}} develops the inductive prover and symbolic checker: inductive well-definedness ($\wdop$) obligations, option-array map encoding, 1D/2D total-map and binder-interval static discharge, two-stage $\wdop$ checking, the pure-Rust EPR/CDCL/RUP solver, warm non-incremental Z3/cvc5 sessions, finite-cardinality cross-checking, fail-closed decoding, automatic CTI reachability triage, and per-VC caching.
   \item \textbf{Section~\ref{sec:trace}} shows how action-labeled frontier trace validation, action/field/stutter coverage gates, and low-friction observability adapters integrate with Rust and Cloudflare Workers test suites with zero production runtime dependencies.
   \item \textbf{Section~\ref{sec:eval}} evaluates \spock{} empirically---oracle parity, explicit throughput, cold/warm proof latencies, the 184-model corpus sweep, and hard-won lessons from 16 rounds of dedicated adversarial differential auditing.
   \item \textbf{Sections~\ref{sec:related} and~\ref{sec:future}} position \spock{} against related tools (including SPIN and Mur$\varphi$) and outline the roadmap.
 \end{itemize}
 
-The formal foundation---type system (including nominal fixed-width integers $\code{u8}..\code{u64}$ and $\code{i8}..\code{i64}$), signedness-aware canonical total order, big-step partial operational semantics, stuttering invariance and decision procedures across LTL, fairness, past-time bitmask monitors, step-bounded $\code{within}(k)$, CTL branching time, and qualitative MDP probability, the $\wdop$-INV proof calculus, and frontier trace soundness and completeness---is developed and mechanized in 12,087 lines of pure Lean~4 across 19 modules in our companion theory paper~\cite{ostera2026typedtla}. This paper focuses exclusively on the \spock{} language ergonomics, compiler and engine architecture, SMT engineering, test-suite integrations, and empirical evaluation.
+The formal foundation---type system (including nominal fixed-width integers $\code{u8}..\code{u64}$ and $\code{i8}..\code{i64}$), signedness-aware canonical total order, big-step partial operational semantics, stuttering invariance and decision procedures across LTL, fairness, past-time bitmask monitors, step-bounded $\code{within}(k)$, CTL branching time, and qualitative MDP probability, the $\wdop$-INV proof calculus, and frontier trace soundness and completeness---is developed and mechanized in 12,087 lines of pure Lean~4 across 20 modules in our companion theory paper~\cite{ostera2026typedtla}. This paper focuses exclusively on the \spock{} language ergonomics, compiler and engine architecture, SMT engineering, test-suite integrations, and empirical evaluation.
 
 % ============================================================================
 \section{Writing and Debugging Specs in \spock{}}
@@ -220,44 +223,61 @@ Rather than re-deriving Typed TLA's formal typing and operational rules (see~\ci
   \item \textbf{Deterministic partial semantics:} Out-of-domain map reads \code{m[k]}, empty sequence \code{head}/\code{tail}, division or modulo by zero (integer division truncates toward zero, matching Rust: \code{(-7) / 2 == -3}), and empty \code{choose} all surface as explicit evaluation errors rather than unconstrained values. Boolean operators (\code{\&\&}, \code{||}, \code{==>}), \code{all}/\code{any}, and \code{choose} short-circuit left to right in canonical shorter-first value order~\cite{ostera2026typedtla}.
 \end{itemize}
 
-\subsection{Reading a Counterexample Diff vs.\ a Triaged CTI}
+\subsection{Temporal Questions, Types, and Their Checking Boundaries}
 
-When an invariant fails during \code{spock check}, BFS parent pointers produce a shortest behavior printed as field-level state diffs. When an inductive proof fails during \code{spock prove}, the solver produces a \emph{two-state counterexample to induction (CTI)}---a pre-state satisfying the candidate invariant followed by a single action step whose post-state violates it---and automatically runs a bounded reachability check (\code{-{}-triage-depth N}, default 6) to distinguish a \emph{real reachable protocol bug} from an \emph{unreachable CTI} requiring a stronger \code{inductive} invariant. For instance, if we drop \code{self.not\_committed()} from the abort branch of \code{tcommit}, \code{spock prove} immediately points to the broken action and constructs a concrete 5-step witness trace from \code{State::init}:
+Release \texttt{v0.13.0} supports more than future-time LTL. The following surface operators are exercised by the released examples, each pairing a passing model with a deliberately failing neighbor:
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}l >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Question} & \textbf{Surface expression and release example} \\
+\midrule
+Can every state still recover? & \code{always\_branch(possibly(State::serving))}; \code{recovery\_routes.spock} \\
+Must recovery happen on every progressing path? & \code{inevitably(State::serving)}; \code{recovery\_routes.spock} \\
+Did signing occur on this history? & \code{always(B ==> once(A))}; \code{signed\_release.spock} \\
+Does each request get a response within two changes? & \code{within(2) \{ leads\_to(A, B) \}}; \code{lease\_deadline.spock} \\
+Do randomized retries succeed almost surely? & \code{almost\_surely(eventually(P))}; \code{retry\_delivery.spock} \\
+Does a byte counter wrap as the code does? & \code{u8} and \code{wrapping\_add}; \code{sequence\_window.spock} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+The formulas use mathematical predicates \code{A}, \code{B}, and \code{P} as placeholders; the named files contain the executable declarations.
+
+\paragraph{History, progress, and probability are distinct.}
+\code{once}, \code{historically}, and \code{since} include the current state; \code{previously} means the immediately preceding index, including a stutter, and is initially false. Ordinary branching quantifiers range over progressing paths (weak fairness of \code{next}), not arbitrary infinite idle stutters; declared model fairness does not silently strengthen ordinary CTL. The literal bound in \code{within(k)} counts state-changing transitions, not wall-clock time. Qualitative random-model queries distinguish probability one under every scheduler, positive probability under every scheduler (\code{positively\_all}), and positive probability under some scheduler (\code{positively\_exists}); they do not calculate numerical odds. The released random fragment has explicit syntax and compatibility restrictions, and uses CPU checking rather than GPU or SMT.
+
+\paragraph{A shared IR does not make every backend support every formula.}
+These temporal operators are model-checking capabilities. The released trace checker refuses branching-time, past-time, and random models; it does not turn a finite run into a proof of liveness or probability. Nominal \code{u8..u64}/\code{i8..i64} types are separate from \code{Int}, with checked arithmetic by default and explicit wrapping/saturating operations. Their implementation in the native/VM model checker is not a claim of support in every symbolic or GPU path. Mathematical semantics, including fair existential reachability in the companion paper, may be broader than the released surface language.
+
+\subsection{Reading a Counterexample Diff vs.\ a Counterexample to Induction}
+
+When an invariant fails during \code{spock check}, BFS parent pointers produce a shortest behavior printed as field-level diffs. Removing \code{self.not\_committed()} from Figure~\ref{fig:tcommit}'s abort branch makes the public \texttt{v0.13.0} binary report a six-state counterexample. After three prepares, one resource manager commits and another aborts:
 
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}
-error: State::decide doesn't preserve State::consistent
-  --> tcommit.spock:47:8
-counterexample to induction:
-  pre-state:
-    rm_state = {r1 -> Committed, r2 -> Committed, r3 -> Prepared}
-  step: State::decide(r3)
-    rm_state[r3] = Aborted
-triage: pre-state is reachable in 5 steps (real bug):
   1  State::init
        rm_state = {r1 -> Working, r2 -> Working, r3 -> Working}
-  2  State::prepare(r2)
-       rm_state[r2] = Prepared
-  3  State::prepare(r1)
+  2  State::prepare(r1)
        rm_state[r1] = Prepared
+  3  State::prepare(r2)
+       rm_state[r2] = Prepared
   4  State::prepare(r3)
        rm_state[r3] = Prepared
-  5  State::decide(r2)
-       rm_state[r2] = Committed
-  6  State::decide(r1)
+  5  State::decide(r1)
        rm_state[r1] = Committed
+  6  State::decide(r2)
+       rm_state[r2] = Aborted
 \end{lstlisting}
-\end{minipage}
-\vspace{-2pt}
-{\footnotesize\emph{(Source underline snippet elided for brevity.)}}
+\end{minipage}\par\smallskip
+{\footnotesize\emph{Verbatim behavior excerpt; the diagnostic header, counts, timing and closing quote are omitted.}}
 
-Because only changed fields appear under \code{step:} and triage immediately classifies reachability, both human engineers and automated verification loops know at once whether to fix the protocol or strengthen \code{inductive = [...]}.
+A failed induction-preservation query in \code{spock prove} instead yields a \emph{counterexample to induction} (CTI): a state satisfying the candidate invariant and an action that fails to preserve it. That state need not be reachable. Optional bounded CTI triage (\code{-{}-triage-depth N}, default 6) can establish a jointly reachable pre-state and failing step, or exclude a CTI within the searched bound. A bounded exclusion is not a proof of global unreachability; timeout, unsupported decoding, and solver \textsc{unknown} do not justify declaring a real bug or telling the user that strengthening alone will fix it.
 
 % ============================================================================
-\section{One Typed Intermediate Representation, Twelve Crates}
+\section{One Typed Intermediate Representation, Thirteen Crates}
 \label{sec:arch}
 
-\spock{} is a pure-Rust workspace of 12 crates totaling 65,398 lines of Rust in \code{src/} (Table~\ref{tab:crates}) with zero C++ FFI dependencies (no embedded \code{libz3}). Every verification engine consumes the \emph{exact same} lowered typed intermediate representation (\code{spock\_ir}), preventing front-end semantic drift across CPU/GPU model checking, proving, symbolic checking, and trace validation (Figure~\ref{fig:arch}).
+\spock{} is a Rust workspace of 13 crates totaling 80,166 lines of Rust in \code{src/} (Table~\ref{tab:crates}) with zero C++ FFI dependencies (no embedded \code{libz3}). Every verification engine consumes the \emph{exact same} lowered typed intermediate representation (\code{spock\_ir}), sharing name and type resolution across CPU/GPU model checking, proving, symbolic checking, and trace validation. Backend agreement is tested by differential checks; sharing an IR is not by itself a proof of the Rust implementations (Figure~\ref{fig:arch}).
 
 \begin{figure}[t]
 \centering
@@ -274,7 +294,7 @@ Because only changed fields appear under \code{step:} and triage immediately cla
   \node[ir, right=of typ] (ir) {\code{spock\_ir}\\Typed Action IR};
 
   \node[back, below=0.9cm of ir] (smt) {\textbf{Prover \& Symbolic BMC}\\(\code{spock\_smt})\\Pure-Rust EPR/CDCL/RUP\\Z3 / cvc5 $\cdot$ Per-VC Cache};
-  \node[back, left=0.45cm of smt] (eng) {\textbf{Explicit Model Checkers}\\(\code{spock\_engine} + \code{spock\_gpu})\\Cranelift CPU $\cdot$ Metal GPU\\100\% Exact States $\cdot$ Tarjan SCC};
+  \node[back, left=0.45cm of smt] (eng) {\textbf{Explicit Model Checkers}\\(\code{spock\_engine} + \code{spock\_gpu})\\Cranelift CPU $\cdot$ Metal/CUDA GPU\\100\% Exact States $\cdot$ Tarjan SCC};
   \node[back, right=0.45cm of smt] (trc) {\textbf{Trace Conformance}\\(\code{spock\_trace}, \code{vitest-spock})\\Frontier Simulation\\Rust \code{tracing} $\cdot$ Workers};
 
   \draw[arr] (src) -- (syn);
@@ -296,25 +316,31 @@ Because only changed fields appear under \code{step:} and triage immediately cla
 \toprule
 \textbf{Crate} & \textbf{Rust LOC} & \textbf{Responsibility} \\
 \midrule
-\code{spock\_syntax}  &  2,085 & Lexer, recursive-descent parser, AST, source spans \\
-\code{spock\_types}   &  6,802 & Type checker, range/refinement lowering, model config \\
-\code{spock\_ir}      &  1,731 & Shared typed IR, canonical values, trace event schema \\
-\code{spock\_engine}  & 13,708 & Cranelift JIT, live-growing store, exact BFS, Tarjan SCC, symmetry, trace \\
-\code{spock\_gpu}     & 13,564 & Bit-packed lowering, MSL~3.2 JIT, 3-tier exact Metal GPU runtime \\
-\code{spock\_smt}     & 16,719 & SMT encoder, EPR/CDCL/RUP, prover, BMC, CTI triage, per-VC cache \\
-\code{spock\_cache}   &  1,897 & Content-addressed BLAKE3 model-check cache \\
-\code{spock\_check}   &    155 & Check facade integrating engine and cache \\
-\code{spock\_trace}   &  3,088 & Rust \code{cargo test}, \code{tracing}/\code{log}/JSON/OTel adapters, coverage gates \\
-\code{spock\_report}  &  1,267 & Human diagnostics, state diffs, triage rendering, JSON output \\
-\code{spock\_oracle}  &  2,234 & Automated \tlc{} / \code{everystate} differential oracle harness \\
-\code{spock} (\code{spock-cli}) & 2,148 & CLI (\code{check -{}-gpu}, \code{prove}, \code{trace}, \code{test}, \code{skill}) \\
+\code{spock\_syntax} & 2734 & Lexer, parser, AST, source spans \\
+\code{spock\_types} & 7846 & Type checking, refinement/import lowering, model config \\
+\code{spock\_ir} & 3558 & Typed IR, values, temporal and trace schemas \\
+\code{spock\_engine} & 17900 & Cranelift JIT, VM, exact BFS, liveness, symmetry, trace \\
+\code{spock\_gpu} & 19338 & Bit-packed lowering and exact Metal/CUDA runtimes \\
+\code{spock\_smt} & 16916 & SMT encoding, EPR/CDCL/RUP, prover, BMC, CTI triage \\
+\code{spock\_cache} & 1894 & Content-addressed BLAKE3 cache \\
+\code{spock\_check} & 155 & Native check/cache facade \\
+\code{spock\_trace} & 3106 & Rust test capture, observability adapters, coverage gates \\
+\code{spock\_report} & 2276 & Human diagnostics, state diffs, JSON \\
+\code{spock\_oracle} & 2234 & External TLC / everystate comparison harness \\
+\code{spock} (\code{spock-cli}) & 1653 & CLI: check, prove, trace, types, test, skill \\
+\code{spock\_wasm} & 556 & Browser/Worker source-text and JSON bindings \\
 \midrule
-\textbf{Total} & \textbf{65,398} & Pure-Rust workspace \code{src/} (zero \code{libz3} FFI) \\
+\textbf{Total} & \textbf{80,166} & Rust workspace source at the release tag \\
 \bottomrule
 \end{tabularx}
-\caption{Workspace crate breakdown of \spock{} \texttt{v0.11.0} (\code{crates/*/src/**/*.rs}).}
+\caption{Workspace crate breakdown at the \spock{} \texttt{v0.13.0} release tag (\code{crates/*/src/**/*.rs}).}
 \label{tab:crates}
 \end{table}
+
+% ============================================================================
+\subsection{WebAssembly without Runtime Code Generation}
+
+The release source also contains \code{spock\_wasm}, with JavaScript bindings for browsers and Cloudflare Workers. It runs the same compiled bytecode through a single-threaded VM loop because those hosts cannot JIT native code; this is not a second interpretation of the surface language. The source package is not a separately published npm wasm distribution in \texttt{v0.13.0}. Calls take source text and return native-style JSON reports, but imported files are not yet supported by that API. State-count limits do not bound all liveness-product memory or synchronous wall time; callers needing a hard deadline must isolate the call in a worker they can terminate. Such host limits and explicit errors remain part of the deployment boundary, not consequences of the mathematical proofs.
 
 % ============================================================================
 \section{Cranelift-Compiled Exact-State Model Checking}
@@ -334,15 +360,15 @@ Exploration runs level by level across worker threads:
 \begin{itemize}[leftmargin=1.5em,itemsep=3pt,topsep=3pt]
   \item \textbf{Shortest counterexamples:} Breadth-first exploration with parent pointers guarantees that any invariant violation, deadlock, or step-property failure produces a shortest trace.
   \item \textbf{Symmetry reduction (and its exact boundary):} When a model marks an atom sort in \code{symmetry = [Node]}, \spock{} canonicalizes each newly generated state under permutations of the symmetric sort before deduplication, shrinking state spaces up to $k!$. Two important caveats apply: (1)~safety preservation holds only when the specification itself is symmetric in the marked sort (a user assumption not statically verified, since deterministic \code{choose} over a symmetric sort breaks symmetry); and (2)~liveness checking under symmetry is explicitly refused (\code{exit 150}).
-  \item \textbf{Temporal liveness and fairness:} For temporal properties ($\Diamond P$, $\Box\Diamond P$, $P \leadsto Q$) with weak or strong fairness ($\mathsf{WF}, \mathsf{SF}$), \spock{} builds the reachable state graph (or B\"uchi product) and runs Tarjan's strongly connected components algorithm~\cite{tarjan1972scc}, emitting a minimal lasso counterexample (stem + cycle) whenever a fair accepting cycle violates the property.
-  \item \textbf{BLAKE3 result caching:} \code{spock\_cache} hashes the normalized IR, model configuration, and engine version with BLAKE3 so unchanged \code{spock check} and \code{spock test} invocations return instantaneously.
+  \item \textbf{Temporal liveness and fairness:} For temporal properties ($\Diamond P$, $\Box\Diamond P$, $P \leadsto Q$) with weak or strong fairness ($\mathsf{WF}, \mathsf{SF}$), \spock{} builds the reachable state graph (or B\"uchi product) and runs Tarjan's strongly connected components algorithm~\cite{tarjan1972scc}, emitting a lasso counterexample (stem + cycle), not necessarily the globally shortest lasso, whenever a fair accepting cycle violates the property.
+  \item \textbf{BLAKE3 result caching:} \code{spock\_cache} hashes the normalized IR, model configuration, and engine version with BLAKE3 so unchanged \code{spock check} and \code{spock test} invocations reuse a saved answer. This is result caching, not incremental exploration of an edited state graph.
 \end{itemize}
 
 % ============================================================================
 \section{Exact-State GPU Model Checking (Apple Metal \& NVIDIA CUDA)}
 \label{sec:gpu}
 
-Explicit-state exploration of protocols with $10^8$--$10^9$ reachable states is fundamentally memory-bandwidth bound on CPUs. While prior GPU model checkers such as GPUexplore~\cite{wijs2014gpuexplore} and WarpSpec~\cite{warpspec} accelerate BFS by hashing states into lossy 64-bit fingerprints, \code{spock\_gpu} (invoked via \code{spock check -{}-gpu}) exploits \spock{}'s static type system to lower \code{spock\_ir} directly into \textbf{100\% exact-state GPU kernels with zero fingerprint collisions}, targeting both \textbf{Apple Silicon Metal~3.2} and \textbf{Linux NVIDIA CUDA/PTX} (via dynamic \code{libcuda.so.1} and header-free \code{clang++} PTX compilation with zero CUDA SDK build dependencies).
+Explicit-state exploration of protocols with $10^8$--$10^9$ reachable states is fundamentally memory-bandwidth bound on CPUs. Building on prior many-core exploration such as GPUexplore~\cite{wijs2014gpuexplore}, and contrasting with WarpSpec's recorded 64-bit-fingerprint configuration~\cite{warpspec}, \code{spock\_gpu} (invoked via \code{spock check -{}-gpu}) exploits \spock{}'s static type system to lower \code{spock\_ir} directly into \textbf{100\% exact-state GPU kernels with zero fingerprint collisions}, targeting both \textbf{Apple Silicon Metal~3.2} and \textbf{Linux NVIDIA CUDA/PTX} (via dynamic \code{libcuda.so.1} and header-free \code{clang++} PTX compilation with zero CUDA SDK build dependencies).
 
 \subsection{Typed Bit-Packed Lowering and Fail-Closed Soundness}
 
@@ -418,16 +444,16 @@ Obligations outside the built-in EPR fragment run over standard SMT-LIB2 pipes a
 
 A specification that lives in a separate directory inevitably drifts from the running implementation. \spock{} bridges that gap with native trace conformance (\code{spock trace}), implementing the action-labeled frontier simulation formalized and proved sound and complete in~\cite{ostera2026typedtla} (following~\cite{cirstea2024trace}).
 
-An implementation emits an NDJSON stream of partial state snapshots with optional action labels. Unlabeled observations permit stuttering steps alongside real transitions, while labeled observations require a genuine transition of the named action (with optional bounded hidden transitions when configured). Because the frontier simulator reuses \code{spock\_engine}'s Cranelift-compiled transition relation, it handles nondeterministic specs and omitted ghost variables at native speed, pinpointing the exact first diverging observation together with the closest surviving predecessor states.
+An implementation emits an NDJSON stream of partial state snapshots with optional action labels. Unlabeled observations permit stuttering steps alongside real transitions, while labeled observations require a genuine transition of the named action (with optional bounded hidden transitions when configured). Because the frontier simulator reuses \code{spock\_engine}'s Cranelift-compiled transition relation, it handles nondeterministic specs and omitted ghost variables at native speed, pinpointing the exact first diverging observation with an illustrative candidate continuation when available. A displayed mismatch example is not an exhaustive enumeration of nondeterministic alternatives.
 
-To keep adoption low-friction across both systems and web stacks---and rule out vacuous traces that pass by omitting fields or stuttering---\spock{} combines \textbf{observability adapters}, \textbf{action/field/stutter coverage gates}, and \textbf{fail-fast observation decoding} with zero production runtime dependencies:
+To keep adoption low-friction across both systems and web stacks, and expose configured gaps in action/field coverage or excessive stuttering, \spock{} combines \textbf{observability adapters}, \textbf{action/field/stutter coverage gates}, and \textbf{fail-fast observation decoding} with zero production runtime dependencies:
 
 \paragraph{Rust (\code{spock\_trace}, strictly under \code{[dev-dependencies]}).}
 Applications reuse existing \code{tracing}, \code{log}, structured JSON log files (\code{from\_json\_logs}, including \code{tracing\_subscriber::fmt().json()}), or OTLP/JSON span exports (\code{from\_otel\_json}) alongside explicit builders; \code{cargo test} captures them and validates conformance and action/field coverage directly against the \code{.spock} file:
 
 \noindent\begin{minipage}{\linewidth}
 \begin{lstlisting}[language=RustCode]
-// [dev-dependencies]: spock_trace = { version = "0.11", features = ["tracing"] }
+// [dev-dependencies]: spock_trace = { version = "0.13", features = ["tracing"] }
 #[test]
 fn coordinator_conforms_to_tcommit() {
     let run = spock_trace::tracing::capture();
@@ -453,26 +479,26 @@ it("worker durable object conforms to tcommit", async () => {
 \end{minipage}
 
 \paragraph{Coverage gates and fail-fast observation decoding.}
-Both the CLI (\code{spock trace -{}-require-all-actions -{}-require-all-fields -{}-max-stutters N}, exiting with code~16 on unmet coverage) and the Rust/TypeScript libraries enforce that every compiled leaf action (derived directly from \code{spock\_engine::trace::step\_actions}) and every leaf field path on \code{State} (expanding nested structs as \code{p.a}, \code{p.b}) is observed at least once, with at most $N$ stutters. To prevent common serialization hazards from degrading into missing-field wildcards, \code{vitest-spock} rejects \code{NaN}, $\pm\infty$, \code{undefined}, \code{bigint}, functions, symbols, cycles, non-plain class/\code{Map}/\code{Set} instances, and custom \code{toJSON} methods during serialization (hardened on \code{main} right after \texttt{v0.10.0}), \code{spock\_trace} encodes non-finite \code{f64} values as explicit strings and ignores all-unknown composite observations for field coverage, and \code{spock trace} (on \code{main}) rejects both JSON \code{null} in non-\code{Option} state fields and empty \code{\{\}} for non-empty structs (requiring field omission to indicate an unobserved field).
+Both the CLI (\code{spock trace -{}-require-all-actions -{}-require-all-fields -{}-max-stutters N}, exiting with code~16 on unmet coverage) and the Rust/TypeScript libraries can enforce, when those gates are requested, that every compiled leaf action (derived directly from \code{spock\_engine::trace::step\_actions}) and every leaf field path on \code{State} (expanding nested structs as \code{p.a}, \code{p.b}) is observed at least once over the whole matching input, with at most $N$ stutters. Exit~16 is a coverage failure after a complete conformance match, not a successful partial match. These union gates do not require every field at every event, prove capture completeness, or establish all-path conformance. To prevent common serialization hazards from degrading into missing-field wildcards, \code{vitest-spock} rejects \code{NaN}, $\pm\infty$, \code{undefined}, \code{bigint}, functions, symbols, cycles, non-plain class/\code{Map}/\code{Set} instances, and custom \code{toJSON} methods during serialization (hardened on \code{main} right after \texttt{v0.10.0}), \code{spock\_trace} encodes non-finite \code{f64} values as explicit strings and ignores all-unknown composite observations for field coverage, and the released \code{spock trace} rejects both JSON \code{null} in non-\code{Option} state fields and empty \code{\{\}} for non-empty structs (requiring field omission to indicate an unobserved field).
 
 % ============================================================================
 \section{Empirical Evaluation and Adversarial Auditing}
 \label{sec:eval}
 
-All quiet-machine throughput and latency measurements (Tables~\ref{tab:check}--\ref{tab:prove}) were collected on an idle Apple M4 Pro (12 CPU cores, 48\,GiB RAM, macOS; \code{rustc 1.100.0}, Z3~\texttt{5.4.1}, cvc5~\texttt{1.4.2}), with the full regression oracle and Audit~\#16--\#21 verification suites re-run through \spock{} \texttt{v0.11.0}. Cold timings disable all caches via \code{-{}-no-cache} or \code{SPOCK\_NO\_CACHE=1}.
+The implementation description and source inventory are pinned to \texttt{v0.13.0}; the performance data are historical and were not remeasured for that release. Table~\ref{tab:check} is generated from the saved November~29 CPU runs in \code{bench/results/2026-11-29-3fe70cb-\{jit-vm,tlc,everystate\}.json}, which record executable identities, configuration and starting load. All CPU tools ran on an Apple M4 Pro (12 cores, 48\,GiB RAM, macOS), but in separate sessions on a shared machine, not an idle, alternating all-tool trial. Spock and everystate have three measured command runs per point; TLC has one. The GPU and proof tables retain their separately recorded development measurements. Parsing, compilation, startup and checking belong to command wall time; BFS kernel time is labeled separately. Disabling Spock's result cache does not clear GPU shader/driver caches or remove cold/warm differences.
 
 \subsection{Oracle Parity Against \tlc{} and \code{everystate}}
 
-We maintain a corpus of 126 specifications and 179 concrete models translated from \texttt{tlaplus/Examples} and real distributed protocols (Paxos, Two-Phase Commit, Bakery, Boulanger, EWD998, Lamport Mutex, Raft-style voting, CRDTs, elevators, weak/strong fairness liveness, symmetry sets, and deliberate counterexamples). Our differential harness (\code{spock\_oracle}) compares \spock{} against \tlc{} (or \code{everystate} / a saved \spock{} baseline) on:
+The historical oracle corpus comprised 126 specifications and 179 concrete models translated from \texttt{tlaplus/Examples} and real distributed protocols (Paxos, Two-Phase Commit, Bakery, Boulanger, EWD998, Lamport Mutex, Raft-style voting, CRDTs, elevators, weak/strong fairness liveness, symmetry sets, and deliberate counterexamples). Our differential harness (\code{spock\_oracle}) compares \spock{} against \tlc{} (or \code{everystate} / a saved \spock{} baseline) on:
 \begin{enumerate}[leftmargin=1.5em,itemsep=1pt,topsep=2pt]
   \item Verdict (pass, invariant violation, deadlock, or liveness violation; runtime errors are excluded rather than compared as answers); and
   \item Exact count of distinct reachable states on exhaustive passing runs.
 \end{enumerate}
-The recorded full \tlc{} oracle sweep achieved \textbf{176/176} matching models (0 differences), and the continuous regression baseline across 179 models reports \textbf{179/179 identical models and 0 differences}.
+The historical full \tlc{} oracle sweep answered \textbf{176/176} models with matching verdicts and distinct-state counts. The \href{https://github.com/leostera/spock/actions/runs/47472126367}{\texttt{v0.13.0} release validation} answered \textbf{179/179} regression-baseline models with 0 differences; this is a comparison with the saved Spock baseline, not a new TLC sweep. The release source tree contains 130 files and 194 \code{model} declarations in \code{specs/}; that inventory is not an additional checking result. Historical 184-model GPU/prover censuses below have their own scope and denominator.
 
 \subsection{Explicit-State CPU and GPU Model Checking Throughput}
 
-Table~\ref{tab:check} compares 12-worker explicit-state wall-clock times across \tlc{} (JVM, 64-bit fingerprints), \code{everystate}~\cite{everystate} (parallel Rust \tla{} checker), and \spock{}'s Cranelift JIT (exact canonical states) on the same Apple M4 Pro. Even while storing exact states without lossy fingerprints, \spock{}'s CPU engine runs \textbf{6.6--20$\times$ faster than \tlc{}} and \textbf{2.1--6.8$\times$ faster than \code{everystate}} on multi-million-state protocols, sustaining up to 17.9M generated states/s on \code{bakery} and 11.5M generated states/s on \code{ewd998::small}.
+Table~\ref{tab:check} reports selected 12-worker explicit-state command times for \tlc{} (JVM, 64-bit fingerprints), \code{everystate}~\cite{everystate} (version 0.4.1), and Spock's native JIT on the same Apple M4 Pro. Recorded verdicts and distinct-state counts agree. On these six examples the observed ratios are 7.9--19.8$\times$ versus TLC and 2.1--6.8$\times$ versus everystate. These are selected historical results, not a universal ranking or a controlled current-release speedup estimate: loads differ, TLC has only one sample per point, and small models are especially affected by JVM startup.
 
 \begin{table}[t]
 \centering
@@ -481,15 +507,15 @@ Table~\ref{tab:check} compares 12-worker explicit-state wall-clock times across 
 \toprule
 \textbf{Spec} & \textbf{Model} & \textbf{Distinct} & \textbf{\tlc{} (12w)} & \textbf{\code{everystate} (12w)} & \textbf{\spock{} CPU (12w)} & \textbf{vs.\ \tlc{}} \\
 \midrule
-\code{bakery}        & \code{two\_procs}   &   655,200 &  5.18\,s &  2.29\,s & \textbf{0.34\,s} & 15.2$\times$ \\
-\code{lamport\_mutex}& \code{three\_procs} &   724,274 &  3.52\,s &  1.24\,s & \textbf{0.30\,s} & 11.7$\times$ \\
-\code{paxos\_commit} & \code{two\_rms}     & 1,321,761 & 22.88\,s &  6.00\,s & \textbf{1.16\,s} & 19.7$\times$ \\
-\code{cf1s\_folklore}& \code{four\_procs}  & 2,057,174 & 30.90\,s &  6.52\,s & \textbf{3.08\,s} & 10.0$\times$ \\
-\code{boulanger}     & \code{three\_procs} & 7,866,982 & 34.87\,s & 29.11\,s & \textbf{4.41\,s} &  7.9$\times$ \\
-\code{slush}         & \code{medium}       & 9,886,336 & 45.02\,s & 18.03\,s & \textbf{4.97\,s} &  9.1$\times$ \\
+\code{bakery} & \code{two\_procs} & 655200 & 5.181\,s & 2.286\,s & \textbf{0.335\,s} & 15.5$\times$ \\
+\code{lamport\_mutex} & \code{three\_procs} & 724274 & 3.522\,s & 1.242\,s & \textbf{0.298\,s} & 11.8$\times$ \\
+\code{paxos\_commit} & \code{two\_rms} & 1321761 & 22.876\,s & 5.999\,s & \textbf{1.155\,s} & 19.8$\times$ \\
+\code{cf1s\_folklore} & \code{four\_procs} & 2057174 & 30.899\,s & 6.518\,s & \textbf{3.080\,s} & 10.0$\times$ \\
+\code{boulanger} & \code{three\_procs} & 7866982 & 34.872\,s & 29.114\,s & \textbf{4.412\,s} & 7.9$\times$ \\
+\code{slush} & \code{medium} & 9886336 & 45.020\,s & 18.026\,s & \textbf{4.974\,s} & 9.1$\times$ \\
 \bottomrule
 \end{tabular}
-\caption{12-worker explicit-state CPU wall-clock medians on Apple M4 Pro (\tlc{} uses 64-bit fingerprints; \spock{} stores 100\% exact canonical states).}
+\caption{Historical 12-worker command wall times on Apple M4 Pro: medians of three measured runs for Spock/everystate, one measured invocation for TLC. Runs used a shared host in separate sessions. TLC stores fingerprints; Spock stores exact canonical states.}
 \label{tab:check}
 \end{table}
 
@@ -521,6 +547,25 @@ Table~\ref{tab:gpu} evaluates \code{spock\_gpu} across \textbf{two distinct GPU 
 \label{tab:gpu}
 \end{table}
 
+\subsection{Matched Questions across Temporal and Probabilistic Tools}
+
+A separate saved study on December~4 used one worker on an Apple M1 Ultra, one warm-up and three measured rounds per case, rotating Spock's native JIT, its VM, and the other checker. The 27 paired cases include negative controls for branching time, step bounds, past time, machine integers and qualitative probability. The timed Spock executable was the pinned \texttt{de99e3c} build, not a fresh measurement of the \texttt{v0.13.0} release. The complete input hashes, versions, individual samples and answer checks are in \code{bench/results/2026-12-04-de99e3c-features.json}.
+
+\begin{center}
+\small
+\begin{tabular}{@{}l l r r@{}}
+\toprule
+\textbf{Matched case} & \textbf{Other checker} & \textbf{Spock JIT} & \textbf{Other} \\
+\midrule
+Recovery shortcut, 12 & NuSMV 2.7.0 & 12.29\,ms & 7.84\,ms \\
+Fleet repair, 14 sites & NuSMV 2.7.0 & 29.74\,ms & 10.11\,ms \\
+Almost-sure retry, 512 & PRISM 4.11 (explicit) & 13.72\,ms & 1694.84\,ms \\
+Byte range & Quint 0.35.0 $\to$ TLC & 12.63\,ms & 3321.91\,ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+These are whole-command median latencies for the same finite questions, not general engine rankings. NuSMV's symbolic representation wins the two examples shown; PRISM includes JVM startup, and the Quint path includes Node, translation through Apalache and TLC startup. The fleet has 16,384 reachable explicit subsets but a compact symbolic representation. Qualitative probability compares the same positive support, not numerical probability estimates. No claim that Spock is universally faster follows from this suite.
+
 \subsection{Inductive Proof Latencies and 184-Model Corpus Sweep}
 
 Table~\ref{tab:prove} reports cold and warm-cache latencies for \code{spock prove} across representative specifications exercising pure-Rust EPR, 1D/2D inductive total-map inference, quantified Z3 discharge, and two-stage $\wdop$ + binder-interval discharge. Larger quantified models in the full corpus take up to 5.3--7.3\,s cold at 12 workers (\code{voting three\_acceptors}: 5.3\,s; \code{barriers six}: 7.3\,s).
@@ -544,7 +589,7 @@ Table~\ref{tab:prove} reports cold and warm-cache latencies for \code{spock prov
 \label{tab:prove}
 \end{table}
 
-Across a full single-worker corpus sweep of 184 models (10\,s per-VC timeout, 240\,s per-model cap, \code{SPOCK\_NO\_CACHE=1}):
+In the historical single-worker corpus sweep of 184 models (10\,s per-VC timeout, 240\,s per-model cap, \code{SPOCK\_NO\_CACHE=1}):
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
   \item \textbf{55 models proved} completely (54 under heavy machine load when \code{barriers six} hits a per-VC timeout);
   \item \textbf{72 models failed with CTIs} (specifications whose stated safety invariants are not inductive without strengthening);
@@ -611,13 +656,14 @@ CBMC~\cite{clarke2004cbmc}, Kani~\cite{vanhattum2022kani}, and Verus~\cite{lattu
 \section{Limitations, Roadmap, and Conclusion}
 \label{sec:future}
 
-\spock{} \texttt{v0.11.0} has deliberate boundaries that shape its roadmap:
+\spock{} \texttt{v0.13.0} has deliberate boundaries that shape its roadmap:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
   \item \textbf{Built-in solver theories:} Today the pure-Rust solver handles the decidable EPR fragment, delegating QF\_LIA, arrays, and datatypes to external Z3 or cvc5 binaries. Extending the built-in solver with native EUF and linear integer arithmetic will further reduce external dependencies.
-  \item \textbf{Covering-trace and invariant synthesis:} Extending the verification loop with automatic covering-trace/schedule synthesis from \code{spock\_engine} (generating minimal test drivers hitting every action) and finite-model-guided inductive invariant synthesis (turning unreachable CTIs into candidate strengthening clauses automatically).
+  \item \textbf{Covering-trace and invariant synthesis (not released in \texttt{v0.13.0}):} Extending the verification loop with automatic covering-trace/schedule synthesis from \code{spock\_engine} (generating minimal test drivers hitting every action) and finite-model-guided inductive invariant synthesis (turning unreachable CTIs into candidate strengthening clauses automatically).
   \item \textbf{Deductive escape hatch:} Automatic SMT proving intentionally avoids manual tactic scripts; for invariants requiring structural induction over recursive functions (such as the 36 refused corpus models) or nonlinear arithmetic beyond SMT, we plan a Lean~4 export (\code{spock export -{}-lean}) translating \code{spock\_ir} obligations into machine-checked Lean theorems.
   \item \textbf{Dynamic contracts:} Adding first-class \code{where} type refinements and \code{requires}/\code{ensures} helper contracts across both the engine and prover.
   \item \textbf{CPU/GPU racing and discrete-VRAM paging:} Racing CPU exploration against cold GPU shader compilation for seamless default auto-dispatch, adding a CLI \code{-{}-safety-only} flag for GPU safety checks on liveness-bearing specs, and adding host-memory slab paging for multi-word \code{SLAB} models exceeding discrete GPU VRAM.
+  \item \textbf{Trace scope and continuous monitoring:} The released checker validates finite observations; arbitrary telemetry needs a reviewed mapping to model actions, arguments and state. A matching prefix does not establish capture completeness or 24/7 compliance. Trace checking refuses branching-time, past-time and random models; live telemetry and continuous monitoring remain draft designs.
   \item \textbf{Unbounded liveness:} Currently temporal liveness and fairness are checked exhaustively on finite models in \code{spock check}; supporting ranking-function / liveness-to-safety reductions in \code{spock prove} remains future work.
 \end{itemize}
 

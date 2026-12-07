@@ -14,7 +14,7 @@ use spock_engine::{
 use spock_ir::{ActionId, Edge, Event, Log, Logs, Order, Place, Program, Seen, Trace, Value};
 
 /// `e` and `f` are logged; the hidden `h` is enabled only once `f` has set `x`, and breaks the
-/// invariant. RFD0017's counterexample 2.
+/// invariant. F0002's counterexample 2.
 const SPEC: &str = r#"
 struct State { x: Int, y: Int, z: Int }
 

@@ -1,0 +1,70 @@
+# A smoke check of the TLA+-to-Spock translator (redteam/fuzztla/README.md): a 200-entry
+# FuzzTLA campaign, Spock vs TLC, on a push that touches redteam/fuzztla. Real campaigns run
+# on a big machine (run-local.sh) and keep their reports in joshvera/model-checker-hardening.
+name: FuzzTLA
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "capture (dump generated inputs) or campaign"
+        default: campaign
+      entries:
+        description: max_entries of the campaign
+        default: "200"
+  push:
+    branches-ignore: [test-generation, main]
+    paths: [redteam/fuzztla/**, .github/workflows/fuzztla.yml]
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FUZZTLA_REPO: joshvera/model-checker-hardening
+  FUZZTLA_REV: 4db5488140a07c1df9b31897fa1b9fbf920c3fdf
+  MODE: ${{ inputs.mode || 'campaign' }}
+  ENTRIES: ${{ inputs.entries || '200' }}
+
+jobs:
+  fuzztla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FUZZTLA_REPO }}
+          ref: ${{ env.FUZZTLA_REV }}
+          path: mch
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.MODE != 'capture'
+      - uses: Swatinem/rust-cache@v2
+        if: env.MODE != 'capture'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      - name: Build FuzzTLA
+        run: cd mch && mvn -B -q -DskipTests package && ./bin/fuzztla --version
+      - name: Build spock
+        if: env.MODE != 'capture'
+        # The gate profile: release's optimizations without LTO, about 3x faster to build.
+        run: |
+          cargo build --profile gate -p spock-cli
+          mkdir -p target/release && cp target/gate/spock target/release/spock
+      - name: Campaign
+        run: redteam/fuzztla/campaign.sh "$PWD/mch" "$PWD/corpus" "$MODE" "$ENTRIES"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzztla-${{ env.MODE }}
+          path: |
+            corpus/summary.txt
+            corpus/report.md
+            corpus/*triage.csv
+            corpus/config.toml
+            corpus/differ/
+            capture/
+          if-no-files-found: warn

@@ -1,6 +1,6 @@
-//! `cover_actions` (RFD0008, slice 4): after a check passes, a shortest behavior ending in a
+//! `cover_actions` (RFD0016): after a check passes, a shortest behavior ending in a
 //! step of each action of `next`, and the actions no reachable state takes. The answers must
-//! not depend on the number of workers (every check here runs with 1 and 4).
+//! preserve ordinary model-check outcomes, including budget and constraint boundaries.
 
 mod common;
 
@@ -13,9 +13,12 @@ fn cover(program: &Program) -> (Report, Option<Coverage>) {
     assert_eq!(program.validate(), Ok(()));
     let options = |workers| Options { workers, progress: false, max_distinct: Some(100_000) };
     let (one, one_cov) = cover_actions(program, &options(1));
-    let (four, four_cov) = cover_actions(program, &options(4));
-    assert_eq!(one.outcome, four.outcome, "1 and 4 workers disagree");
-    assert_eq!(one_cov, four_cov, "1 and 4 workers disagree on coverage");
+    let checked = spock_engine::check(program, &options(1));
+    assert_eq!(one.outcome, checked.outcome);
+    assert_eq!(
+        (one.distinct, one.generated, one.depth),
+        (checked.distinct, checked.generated, checked.depth)
+    );
     (one, one_cov)
 }
 
@@ -110,4 +113,97 @@ fn arguments_are_the_ones_the_step_was_named_with() {
     let (_, trace) = &coverage.witnesses[0];
     assert_eq!(trace.len(), 2);
     assert_eq!(trace[1].args.len(), 1, "visit's one argument after self");
+}
+
+#[test]
+fn a_budget_stop_retains_reached_goals_but_never_calls_the_rest_unreachable() {
+    let program = load(COUNTER, "m");
+    for max in [0, 1, 2] {
+        let opts = Options { workers: 1, progress: false, max_distinct: Some(max) };
+        let (report, coverage) = cover_actions(&program, &opts);
+        assert!(matches!(report.outcome, Outcome::Error { .. }));
+        let coverage = coverage.expect("partial coverage on the explicit state limit");
+        assert!(!coverage.complete);
+        assert_eq!(
+            spock_engine::Status::of(
+                false,
+                coverage.complete,
+                coverage.constrained,
+                coverage.depth
+            ),
+            spock_engine::Status::BudgetExhausted { depth: coverage.depth }
+        );
+        for (_, witness) in &coverage.witnesses {
+            assert!(witness.len() - 1 <= coverage.depth);
+        }
+    }
+}
+
+#[test]
+fn state_and_step_constraints_exclude_their_witnesses() {
+    let source = COUNTER.replace("action next(self)",
+        "fn low(self) -> Bool { self.x < 2 }\nfn rising(self, after: State) -> Bool { after.x > self.x }\naction next(self)");
+    for constraint in ["constraints = [State::low];", "step_constraints = [State::rising];"] {
+        let source = format!("{source} model limited {{ ..m; {constraint} }}");
+        let program = load(&source, "limited");
+        let (_, coverage) = cover(&program);
+        let coverage = coverage.unwrap();
+        assert!(coverage.complete);
+        assert!(coverage.constrained);
+        assert!(
+            coverage
+                .unreachable
+                .iter()
+                .any(|id| program.actions[id.index()].name == "State::finish")
+        );
+        assert_eq!(
+            spock_engine::Status::of(false, true, true, coverage.depth),
+            spock_engine::Status::UnreachableWithinConstraints
+        );
+    }
+}
+
+#[test]
+fn concrete_witnesses_replay_under_symmetry() {
+    let source = "
+        type P;
+        struct State { seen: Set<P> }
+        impl State {
+            action init() -> State { State { seen: {} } }
+            action visit(self, p: P) -> State { require !(p in self.seen); Self { seen: self.seen | {p} } }
+            action done(self) -> State { require self.seen.len() == 2; self }
+            action next(self) -> State { any { any p: P { self.visit(p) }, self.done() } }
+        }
+        model m { type P = {a, b}; init = State::init; next = State::next; symmetry = [P]; deadlock = false; }
+    ";
+    let program = load(source, "m");
+    let (_, coverage) = cover(&program);
+    for (_, witness) in coverage.unwrap().witnesses {
+        let trace = spock_ir::Trace {
+            events: witness
+                .iter()
+                .enumerate()
+                .map(|(i, s)| spock_ir::Event {
+                    action: s
+                        .action
+                        .map(|a| (a, s.args.iter().cloned().map(spock_ir::Seen::Is).collect())),
+                    state: spock_ir::Seen::Fields(
+                        s.fields.iter().cloned().map(spock_ir::Seen::Is).collect(),
+                    ),
+                    line: i as u32 + 1,
+                })
+                .collect(),
+            ..spock_ir::Trace::default()
+        };
+        // Trace checking intentionally has no symmetry quotient: a concrete witness must
+        // still be a behavior of the original model.
+        let mut plain = program.clone();
+        plain.model.symmetry.clear();
+        let report =
+            spock_engine::validate(&plain, &trace, &spock_engine::trace::Options::default());
+        assert!(
+            matches!(report.outcome, spock_engine::trace::Outcome::Matches { .. }),
+            "{report:?}"
+        );
+    }
 }

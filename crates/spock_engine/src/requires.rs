@@ -133,11 +133,23 @@ pub(crate) struct Goal {
     state_ty: spock_ir::Ty,
 }
 
-/// The program with the negated and goal actions added, and `next` binding the goals. Only
-/// actions below `base`, those of the program as written, get goals.
-pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
-    let mut out = program.clone();
-    let bool_ty = out.intern(Type::Bool);
+/// Whether goals can be about `action`, one `next` binds: a method of the state (its first
+/// parameter `self`, as the goals' stutter yields it) of the program as written (below
+/// `base`), not `Init`, and not hidden. A free action, as `reset()`, has action goals only.
+pub(crate) fn probeable(program: &Program, action: ActionId, base: usize) -> bool {
+    let a = &program.actions[action.index()];
+    action != program.model.init
+        && !program.model.hidden.contains(&action)
+        && action.index() < base
+        && a.params > 0
+        && a.locals.first().is_some_and(|l| {
+            l.name == "self" && *program.ty(l.ty) == spock_ir::Type::Def(program.state)
+        })
+}
+
+/// The actions with guard goals: those `next` binds and those they tail-call, transitively,
+/// that are [`probeable`].
+pub(crate) fn guarded(program: &Program, base: usize) -> Vec<ActionId> {
     let next = program.model.next;
     let skip = |a: &ActionId| {
         *a == program.model.init || program.model.hidden.contains(a) || a.index() >= base
@@ -162,9 +174,19 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
             }
         }
     }
-    bound.retain(|a| !skip(a));
+    bound.retain(|a| probeable(program, *a, base));
     bound.sort_by_key(|a| a.index());
     bound.dedup();
+    bound
+}
+
+/// The program with the negated and goal actions added, and `next` binding the goals. Only
+/// actions below `base`, those of the program as written, get goals.
+pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
+    let mut out = program.clone();
+    let bool_ty = out.intern(Type::Bool);
+    let next = program.model.next;
+    let bound = guarded(program, base);
 
     let mut goals = Vec::new();
     for &action in &bound {

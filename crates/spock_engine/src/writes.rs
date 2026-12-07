@@ -38,7 +38,7 @@ use spock_ir::{
 };
 
 use crate::report::{Coverage, State};
-use crate::requires::{binds, each_child};
+use crate::requires::{binds, each_child, probeable};
 
 /// A kind of wrong version of an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -332,9 +332,7 @@ pub(crate) fn augment(
     let next = program.model.next;
     let mut bound = Vec::new();
     binds(&program.actions[next.index()].body, &mut bound);
-    bound.retain(|a| {
-        *a != program.model.init && !program.model.hidden.contains(a) && a.index() < base
-    });
+    bound.retain(|a| probeable(program, *a, base));
     bound.sort_by_key(|a| a.index());
     bound.dedup();
 

@@ -16,6 +16,9 @@
 #   testgen-fuzz     redteam/testgen/graph_fuzz.py seeds 0-299: --cover guards, case files,
 #                    cases check, budgets, rewrites, parity, walk and reach against a
 #                    Python BFS on known-answer graphs (~2 min)
+#   cache-fuzz       redteam/engine/cache_fuzz.py seeds 0-299: cached runs print what
+#                    --no-cache prints, across edits of specs and used files, flags,
+#                    worktrees and a corrupted cache (RFD0002) (~4 min)
 #   rewrite-fuzz     redteam/engine/rewrite_fuzz.py: two meaning-preserving rewrites of each
 #                    corpus model (458 seeds, offset by the run number so each push draws
 #                    new ones) keep verdicts, counts, goals, cases and IR; its unit tests
@@ -32,6 +35,7 @@
 #                    on Multi-Paxos small
 #   long-testgen     graph_fuzz.py on 10,000 fresh seeds a night (run N takes seeds
 #                    N*10000 to N*10000+9999), so each night searches new graphs
+#   long-cache-fuzz  cache_fuzz.py on 4,000 fresh seeds a night (run N takes N*4000 on)
 #   long-rewrite     rewrite_fuzz.py, 30 fresh rewrites per corpus model, and the Rust and
 #                    TypeScript of every renamed spec compiled (~45 min)
 #
@@ -288,6 +292,32 @@ jobs:
           path: fuzz
           retention-days: 14
 
+  cache-fuzz:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock
+          path: bin
+      - run: chmod +x bin/spock
+      - name: The cache never changes an answer (seeds 0-299)
+        run: |
+          python3 redteam/engine/cache_fuzz.py 0 300 --jobs 4 --spock bin/spock \
+            --out cache-fuzz --summary | tee cache-fuzz.txt
+      - if: always() && hashFiles('cache-fuzz.txt') != ''
+        run: |
+          { echo '### cache_fuzz.py 0-299'; echo '```'; tail -50 cache-fuzz.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cache-fuzz-findings
+          path: cache-fuzz
+          retention-days: 14
+
   rewrite-fuzz:
     needs: build
     runs-on: ubuntu-24.04
@@ -382,7 +412,7 @@ jobs:
             # Every testbed test, the slow tiers included.
             run: cargo test --locked --workspace
           - name: lossy
-            # Refusals under hidden actions (RFD0017 Q3): research output, not a table
+            # Refusals under hidden actions (F0002 Q3): research output, not a table
             # with an expected file.
             run: cargo xtask refusals | tee refusals.txt
     name: long (${{ matrix.name }})
@@ -487,6 +517,38 @@ jobs:
             fuzz.txt
             fuzz/log.jsonl
             fuzz/seed-*
+          retention-days: 14
+
+  long-cache-fuzz:
+    # Nightly / long=true: 4,000 seeds no earlier night ran.
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.long
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock
+          path: bin
+      - run: chmod +x bin/spock
+      - name: The cache never changes an answer, 4,000 fresh seeds
+        run: |
+          from=$(( ${{ github.run_number }} * 4000 ))
+          python3 redteam/engine/cache_fuzz.py "$from" "$(( from + 4000 ))" --jobs 4 \
+            --spock bin/spock --out cache-fuzz --summary | tee cache-fuzz.txt
+      - if: always() && hashFiles('cache-fuzz.txt') != ''
+        run: |
+          { echo '### cache_fuzz.py, 4,000 seeds'; echo '```'; tail -50 cache-fuzz.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-cache-fuzz
+          path: |
+            cache-fuzz.txt
+            cache-fuzz/log.jsonl
+            cache-fuzz/seed-*
           retention-days: 14
 
   long-rewrite:

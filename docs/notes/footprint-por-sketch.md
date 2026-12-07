@@ -3,13 +3,13 @@
 > Unreviewed; written by Claude research agents; not part of any accepted design.
 
 This note holds the partial-order reduction (POR) material that was cut from
-[RFD0017](../rfds/RFD0017-action-footprints.md) when that RFD was rescoped to coverage, strict
+[F0002](../rfds/F0002-action-footprints.md) when that RFD was rescoped to coverage, strict
 refusals and lints. It is kept so the work is not lost, not because anyone plans to build it.
-RFD0017's Future possibilities says when it would be worth reopening: only if the
+F0002's Future possibilities says when it would be worth reopening: only if the
 `multilog-counters` measurement shows real cost that barriers, bounded in-flight work, more
 edges and partitioning by correlation id cannot fix. Partitioning comes first.
 
-It uses RFD0017's definitions: D1 (sound footprint: frame F1 and locality F2), D2
+It uses F0002's definitions: D1 (sound footprint: frame F1 and locality F2), D2
 (independence) and Lemma 1 (diamond). Nothing here is mechanized, and the counterexamples
 were built by hand, not run.
 
@@ -67,7 +67,7 @@ P2 the endpoint agrees with σ's on invariant reads, and each deleted cone step 
 every step property by stutter-closure.
 
 Theorem B depends on hidden steps after the last event counting as part of the run. Whether
-they do is RFD0017's first unresolved question; the branch `final-closure-test` holds the
+they do is F0002's first unresolved question; the branch `final-closure-test` holds the
 failing test for today's unreduced engine.
 
 ## Status of the argument

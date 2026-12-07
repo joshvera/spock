@@ -24,6 +24,7 @@
 //! it from the user's cache directory.
 
 mod cases;
+mod generate;
 mod inputs;
 mod lint_cmd;
 mod prove;
@@ -103,6 +104,8 @@ enum Command {
     Reach(reach_cmd::ReachArgs),
     /// Work with the case files `spock check --cover F --cases DIR` writes.
     Cases(cases::CasesArgs),
+    /// Discover model-derived test opportunities; search explicitly or select one ID.
+    Generate(generate::Args),
     /// Check every model in `.spock` files and directories against its `expect` setting.
     ///
     /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
@@ -218,6 +221,7 @@ fn main() -> ExitCode {
         Some(Command::Reach(args)) => reach_cmd::run(args),
         Some(Command::Lint(args)) => lint_cmd::run(args),
         Some(Command::Cases(args)) => cases::run(args),
+        Some(Command::Generate(args)) => generate::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
@@ -363,7 +367,11 @@ fn check_cover(
     families.sort();
     families.dedup();
     let started = std::time::Instant::now();
-    let (report, covered) = spock_engine::cover::cover(program, options, &families);
+    let (report, covered) = match spock_engine::cover::cover(program, options, &families) {
+        // The goals' search failed: report it, as a failed check, with no coverage.
+        (_, Some(spock_engine::cover::Covered { failure: Some(failed), .. })) => (failed, None),
+        found => found,
+    };
     // Every search the coverage took, the model's own included: `seconds` is that one's.
     let cover_seconds = started.elapsed().as_secs_f64();
     let color = in_color(&std::io::stdout());
@@ -417,6 +425,12 @@ fn check_cover(
         cov.insert("searches".into(), c.searches.into());
         cov.insert("seconds".into(), cover_seconds.into());
         cov.insert("truncated".into(), truncated_json(program, &c.truncated));
+        let unsupported: Vec<serde_json::Value> = c
+            .unsupported
+            .iter()
+            .map(|(f, why)| serde_json::json!({"family": family_key(*f), "reason": why.as_str()}))
+            .collect();
+        cov.insert("unsupported".into(), unsupported.into());
     }
     if let Some(cov) = value.get_mut("coverage").filter(|c| c.is_object())
         && let Err(message) = cases::add_ids(&program.model.name, cov)
@@ -473,6 +487,13 @@ fn check_cover(
             for t in &c.truncated {
                 println!("{}", truncated_text(program, t));
             }
+            for (f, _) in &c.unsupported {
+                println!(
+                    "coverage: {} unsupported under step constraints: a taken input's step \
+                     isn't checked against them yet (F0005)",
+                    family_key(*f)
+                );
+            }
         }
     }
     if let Some(w) = written.as_ref().filter(|w| !w.conflicts.is_empty()) {
@@ -487,6 +508,17 @@ fn check_cover(
         return ExitCode::from(cases::CASE_CONFLICT);
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// A family's key in a coverage report.
+fn family_key(f: spock_engine::cover::Family) -> &'static str {
+    use spock_engine::cover::Family;
+    match f {
+        Family::Actions => "actions",
+        Family::Guards => "guards",
+        Family::Conditions => "conditions",
+        Family::Writes => "writes",
+    }
 }
 
 /// How many goals of every family in a coverage report have `status`, with the actions

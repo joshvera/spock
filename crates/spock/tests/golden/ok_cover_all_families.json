@@ -231,6 +231,7 @@
       "truncated": [],
       "unreachable": [],
       "unreachable_within_constraints": [],
+      "unsupported": [],
       "writes": [
         {
           "action": "State::read",

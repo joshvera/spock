@@ -193,6 +193,8 @@ finishes: 44 distinct states, depth 7 (97 generated in 0.00 s)
   positional or named payloads (matchable with `match` and `require let`). A constructor is
   written bare (`Idle`) when its name is unique in the file or the type expected where it
   stands says which, as in `self.status[w] == Idle`, and as `Status::Idle` otherwise.
+  Match a named payload by its field names, with `..` for the rest:
+  `match m { Req { term, .. } => term, Ack(x) => x }`.
 - `struct State { .. }` is a struct. A model's state type is the struct its `init` returns.
 - `const N: Int;` is given by each model. `const LAST: Int = N - 1;` is derived, and may
   call functions.
@@ -263,6 +265,8 @@ action receive(self, p: Proc) -> State {
   position. Reports and traces use that name.
 - A `fn` can't call an action, except inside `enabled(..)` and `steps_to(..)`, and actions
   can't be recursive. `one_of`, `require` and `any` around steps appear only in actions.
+- `one_of` is bound by a `let` of its own. To match its value, bind it first:
+  `let m = one_of(self.msgs); require let Req(t) = m;`, not `require let Req(t) = one_of(..)`.
 
 ### Expressions
 
@@ -274,6 +278,8 @@ action receive(self, p: Proc) -> State {
 | `{a, b}`, `{}`, `0..N`, `1..=N`, `{ f(x) for x in s if p(x) }` | sets |
 | `{ k -> v for k in s }`, `{ (a, b) -> 0 for a: A, b: B }`, `m[k]`, `m.keys()` | maps |
 | `[a, b]`, `s ++ t`, `s.push(x)`, `s[i]`, `s.head()`, `s.tail()` | sequences |
+| `s.update(i, v)`, `s.slice(i, j)`, `s.elements()` | replace element `i`; elements `i` to `j - 1`; the set of its elements |
+| `m.contains_key(k)`, `m.remove(k)`, `s.is_empty()`, `s.flatten()` | map key test and removal; emptiness of a set, map or sequence; union of a set of sets |
 | `s.len()`, `s.subsets()`, `maps(s, t)` | size, all subsets, all maps from `s` to `t` |
 | `s.min()`, `s.max()` | the least and the greatest of a set of integers |
 | `all x in s { p }`, `any x: T { p }` | for all, there exists |
@@ -283,6 +289,13 @@ action receive(self, p: Proc) -> State {
 | `enabled(self.a(x))` | `a(x)` can take a step |
 
 - A binder is `x in s` or `x: T`, or a tuple of names: `{ v for (b, v) in votes }`.
+  Several binders are separated by commas, after one `for`: `{ a + b for a in A, b in B }`.
+  A second `for` is a parse error.
+- `x: T` needs a type with finitely many values (atoms, ranges, `Bool`, and enums and
+  structs of those). For messages, or anything holding an `Int`, `Seq` or `Set`, bind over a
+  set in the state: `any m in self.msgs { .. }`, not `any m: Msg { .. }`.
+- A range's bounds are constant only in a type. In an expression they can be any integers:
+  `0..self.next_id`, `(n - k)..n`.
 - In a `match` arm, braces after `=>` start a block, so put a set or a map value in
   parentheses: `None => ({})`.
 - A struct literal as the subject of an `if` or a `match` needs parentheses.
@@ -412,7 +425,8 @@ A model picks the values to check with and what must hold. A file may have sever
   (macOS) or zero-SDK NVIDIA CUDA/PTX (Linux) with zero lossy fingerprints, replaying
   violations on CPU for shortest traces and falling back to CPU when a model is ineligible.
 - A check of the same model with the same options by the same build answers from the cache,
-  and says so on stderr. Use `--no-cache` when timing.
+  without searching again, and says so on stderr (`spock: answered from the cache`). Running
+  it again therefore checks nothing new; use `--no-cache` to search again, and when timing.
 - `--json` prints `version`, `spec`, `model`, `outcome`, `distinct`, `generated`, `depth`,
   `seconds`, `unchecked` and `trace`. `outcome.kind` is `ok`, `assumption`, `invariant`,
   `step_property`, `property`, `deadlock` or `error`. A violation has a `name`, and an error

@@ -90,6 +90,58 @@ ${FEATURE_EXAMPLES.map(({ topic, question, file, chapter, chapterTitle }) =>
   `- **${topic}:** ${question} [${file}](${exampleSource(file)}) · [${chapterTitle}](${ORIGIN}${chapter})`,
 ).join('\n')}
 
+## Choose how far to go — ask the user
+
+After installing spock and reading \`spock skill\`, ask this question and wait for the answer
+before writing project specs or changing implementation code:
+
+> Do you want just the setup, or a spec-driven bug hunt? For the bug hunt, I'll map the
+> project's documented behavior and interactions, write and check specs, use them to find
+> bugs in the real implementation, capture each bug in a regression test, fix it, and
+> replay the same inputs against the spec again — including inductive proofs where they
+> apply. We can start with one subsystem you choose.
+
+If the user wants **setup only**, stop after confirming installation and explaining the
+commands. Do not silently start an autonomous bug hunt. If the user opts in, agree on the
+subsystem, documented contracts, permitted local test environment, and time/resource budget.
+The opt-in does not authorize production access, publishing, upstream issue filing,
+destructive operations, or unbounded work. Ask separately when those are needed.
+
+### The spec-driven bug-hunt loop
+
+1. **Map the promised behavior.** Read the versioned docs, public APIs and existing tests.
+   Cover preconditions, replies, boundaries, lifecycle and interactions sharing state —
+   not just the happy path or a list of API names. Track what is unmodeled, modeled only,
+   exercised, discrepant or blocked. One passing model or one found bug isn't completion.
+2. **Challenge the design.** Make small specs with explicit bounds. Check invariants,
+   possible versus inevitable outcomes, deadlines, history and probability as the question
+   needs. A counterexample might reveal a spec error: establish the documented contract
+   before calling it an implementation bug.
+3. **Drive the real implementation.** Select and save concrete actions and arguments from
+   the model, excluding predicted state. With released versions, a derived search model
+   can negate a goal as an invariant: accept its counterexample only for that exact named
+   violation, with no unchecked obligations or exceeded limits. Replay against the base
+   conformance model, not the search invariant. Use only features the installed CLI supports.
+4. **Turn a discrepancy into a test.** Observe replies and post-state immediately, including
+   unchanged neighbors, from the real code — never from model predictions. Minimize the
+   failing input, reproduce it on fresh state, and keep the nearest passing control. Confirm
+   through the public API independently when feasible. Assert the real goal was reached:
+   a matching finite prefix alone doesn't establish completion, liveness or fairness.
+5. **Repair and replay.** Run the same saved failing input and passing control before and
+   after the fix, checking both the application's result and its trace against the spec.
+   A regression test must fail before the fix and pass after it. If the spec was wrong,
+   correct it against the contract, preserve the disagreement, and don't count a code bug.
+   Never weaken a correct property or change the input to make the failure disappear.
+6. **Prove what can be proved.** Add abstract models and inductive invariants where the
+   contract supports an unbounded safety proof. Run \`spock prove\`, resolve failed or
+   unknown obligations, and recheck after each change. A bounded search isn't an unbounded
+   proof; a proof of the model isn't a proof of the Rust/JavaScript implementation; a trace
+   match covers only the observed run. Report timeouts, unsupported features and unchecked
+   obligations as not checked, not passes.
+7. **Repeat within the agreed scope.** Move to the next uncovered behavior or interaction.
+   Finish with replayable tests, checked specs, fixes and explicit residual gaps, not a
+   claim that all code is correct. Ask before extending the agreed budget or scope.
+
 ## Workflow in a project
 
 1. Put specs in \`specs/<protocol>.spock\` with concrete models for \`spock check\` and abstract

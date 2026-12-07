@@ -1,0 +1,39 @@
+// expect: break #56
+type P;
+
+struct State { x: Set<P>, n: Int }
+
+impl State {
+    action init() -> State { State { x: {}, n: 0 } }
+
+    action pick(self, p: P) -> State {
+        require self.n == 0;
+        Self { x: {p}, n: 1 }
+    }
+
+    action step(self) -> State {
+        require self.n == 1;
+        Self { ..self, n: 2 }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: P { self.pick(p) },
+            self.step(),
+        }
+    }
+
+    // Fails on the step from (x, 1) whose x lacks the least atom.
+    fn prop(self, next: State) -> Bool {
+        self.n != 1 || (choose p: P { true }) in self.x
+    }
+}
+
+model plain {
+    type P = {a, b};
+    init = State::init;
+    next = State::next;
+    step_properties = [State::prop];
+    deadlock = false;
+}
+model sym { ..plain; symmetry = [P]; }

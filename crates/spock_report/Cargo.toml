@@ -10,9 +10,13 @@ keywords = ["model-checking", "tla", "formal-methods", "verification"]
 categories = ["development-tools"]
 
 [dependencies]
+anstyle = "1.0.14"
 serde = { workspace = true }
 serde_json = { workspace = true }
 spock_engine = { workspace = true }
 spock_ir = { workspace = true }
 spock_smt = { workspace = true }
 spock_syntax = { workspace = true }
+
+[dev-dependencies]
+spock_types = { workspace = true }

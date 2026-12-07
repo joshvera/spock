@@ -46,6 +46,27 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
   });
 
+  test('setup asks before starting a spec-driven bug hunt and preserves proof boundaries', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
+    const consent = guide.indexOf('## Choose how far to go');
+    const workflow = guide.indexOf('## Workflow in a project');
+    expect(consent).toBeGreaterThan(guide.indexOf('## Learn the language'));
+    expect(workflow).toBeGreaterThan(consent);
+    expect(guide).toContain('Do you want just the setup, or a spec-driven bug hunt?');
+    expect(guide).toContain('wait for the answer');
+    expect(guide).toContain('If the user wants **setup only**, stop');
+    expect(guide).toContain('The opt-in does not authorize production access');
+    for (const step of [
+      'Map the promised behavior', 'Challenge the design', 'Drive the real implementation',
+      'Turn a discrepancy into a test', 'Repair and replay', 'Prove what can be proved',
+      'Repeat within the agreed scope',
+    ]) expect(guide).toContain(step);
+    expect(guide).toContain('A regression test must fail before the fix and pass after it.');
+    expect(guide).toContain("a matching finite prefix alone doesn't establish completion");
+    expect(guide).toContain("a proof of the model isn't a proof");
+    expect(guide).toContain('obligations as not checked, not passes.');
+  });
+
   test('old setup prompts redirect to the read-only install guide', async () => {
     const origin = 'https://spock.leostera.dev';
     for (const method of ['GET', 'HEAD']) {

@@ -364,6 +364,34 @@ fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
     assert!(!uncached.stderr.contains("answered from the cache"), "{}", uncached.stderr);
 }
 
+/// `SPOCK_PACK=0` changes the report's `seen_set`, so a run without packing must not print a
+/// packed run's cached report (found by redteam/engine/cache_fuzz.py).
+#[test]
+fn a_run_without_packing_is_not_answered_by_a_packed_runs_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |pack: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spock"));
+        command
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args(["check", "specs/die_hard.spock", "--json", "--workers", "2", "--cache-dir"])
+            .arg(dir.path())
+            .env_remove("SPOCK_PACK");
+        if let Some(pack) = pack {
+            command.env("SPOCK_PACK", pack);
+        }
+        let output = command.output().expect("spock runs");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("a JSON report");
+        (report["seen_set"].clone(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let (packed, _) = run(None);
+    assert_eq!(packed, "packed");
+    let (plain, stderr) = run(Some("0"));
+    assert_eq!(plain, "plain", "{stderr}");
+    let (again, stderr) = run(Some("0"));
+    assert_eq!(again, "plain");
+    assert!(stderr.contains("answered from the cache"), "{stderr}");
+}
+
 #[test]
 fn exclusive_range_with_i64_min_is_empty_without_overflow() {
     let dir = tempfile::tempdir().unwrap();
@@ -1638,4 +1666,71 @@ fn cases_check_takes_an_input_named_by_the_action_that_tail_calls() {
     std::fs::write(&path, case.to_string()).unwrap();
     let (code, report) = json(&["cases", "check", c]);
     assert_eq!(code, 0, "{report}");
+}
+
+#[test]
+fn cover_searches_guards_but_not_conditions_or_writes_under_step_constraints() {
+    // F0005: a guard goal's input is refused, so it takes no step a step constraint could
+    // exclude, and its prefix is a path the bounded search explored. Condition and write goals
+    // whose input is taken don't check that step against the constraints yet.
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("counter.spock");
+    std::fs::write(
+        &path,
+        "
+        struct State { x: Int, y: Int }
+        impl State {
+            action init() -> State { State { x: 0, y: 0 } }
+            action inc(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
+            action reset(self) -> State {
+                require self.x >= 2;
+                Self { ..self, x: 0, y: self.y + self.x }
+            }
+            action next(self) -> State { any { self.inc(), self.reset() } }
+            fn no_reset(self, after: State) -> Bool { !(self.x >= 2 && after.x == 0) }
+        }
+        model m { init = State::init; next = State::next; deadlock = false;
+                  step_constraints = [State::no_reset]; }
+    ",
+    )
+    .expect("the spec is written");
+    let cases = dir.path().join("cases");
+    let (p, c) = (path.to_str().expect("a UTF-8 path"), cases.to_str().expect("a UTF-8 path"));
+    let (code, report) =
+        json(&["check", p, "--model", "m", "--cover", "guards,conditions,writes", "--cases", c]);
+    assert_eq!(code, 0, "{report}");
+    let coverage = &report["coverage"];
+    assert_eq!(
+        coverage["unsupported"],
+        json!([
+            {"family": "conditions", "reason": "step_constraints"},
+            {"family": "writes", "reason": "step_constraints"},
+        ])
+    );
+    // Each guard's refused input is found: `inc` at x = 2, `reset` below 2.
+    let guards = coverage["guards"].as_array().expect("guards");
+    assert!(!guards.is_empty(), "{coverage}");
+    for g in guards {
+        assert_eq!(g["status"], "reached", "{g}");
+    }
+    // `reset` is never taken within the constraints, so it is no action witness.
+    assert_eq!(coverage["unreachable_within_constraints"], json!(["State::reset"]), "{coverage}");
+    // Every case agrees with the model: no input the constraints exclude is expected taken.
+    let checked = spock(&["cases", "check", c]);
+    assert_eq!(checked.code, 0, "{}{}", checked.stdout, checked.stderr);
+    for entry in std::fs::read_dir(&cases).expect("cases") {
+        let path = entry.expect("an entry").path();
+        if path.file_name().is_some_and(|n| n == "goals.json") {
+            continue;
+        }
+        let case: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("a case")).expect("JSON");
+        for input in case["inputs"].as_array().expect("inputs") {
+            assert!(
+                !(input["action"] == "State::reset" && input["expect"] == "taken"),
+                "{}: {case}",
+                path.display()
+            );
+        }
+    }
 }
