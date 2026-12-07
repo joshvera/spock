@@ -1,0 +1,92 @@
+{
+  "behavior": [
+    {
+      "action": null,
+      "args": [],
+      "line": 1,
+      "log": "a",
+      "state": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "action": "State::incr",
+      "args": [],
+      "line": 2,
+      "log": "a",
+      "state": {
+        "x": 1,
+        "y": 0
+      }
+    },
+    {
+      "action": "State::incr",
+      "args": [],
+      "line": 2,
+      "log": "b",
+      "state": {
+        "x": 2,
+        "y": 0
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": {
+        "event": 1,
+        "log": "a"
+      },
+      "to": {
+        "event": 1,
+        "log": "b"
+      },
+      "why": {
+        "id": "a",
+        "kind": "join"
+      }
+    }
+  ],
+  "generated": 7,
+  "logs": [
+    {
+      "name": "a",
+      "path": "a.jsonl"
+    },
+    {
+      "name": "b",
+      "path": "b.jsonl"
+    }
+  ],
+  "matched": 4,
+  "mode": "logs",
+  "model": "props",
+  "most": 1,
+  "outcome": {
+    "errors": [
+      "properties not decided by a trace: State::finishes (liveness), State::moved_from_start (past), State::can_finish (branching)"
+    ],
+    "kind": "gate_failed"
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "sends": "once",
+  "spec": "golden.spock",
+  "states": 4,
+  "unchecked": [
+    {
+      "name": "State::finishes",
+      "needs": "liveness"
+    },
+    {
+      "name": "State::moved_from_start",
+      "needs": "past"
+    },
+    {
+      "name": "State::can_finish",
+      "needs": "branching"
+    }
+  ],
+  "unmatched_receives": [],
+  "version": 3
+}

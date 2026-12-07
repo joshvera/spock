@@ -9,6 +9,41 @@ use spock_syntax::{Diagnostic, Span};
 
 use crate::{Sources, quote, render, show};
 
+/// What follows a trace check's summary: what a violation means when the model checks, and
+/// the properties the check didn't decide.
+fn after_summary(sources: &Sources, outcome: &Outcome) -> String {
+    let palette = crate::style::Palette(sources.color);
+    let mut out = String::new();
+    if let Outcome::InvariantViolated { .. } | Outcome::PropertyViolated { .. } = outcome {
+        out += &palette.paint(crate::style::MUTED, OUTSIDE_BOUNDS);
+    }
+    let unchecked = unchecked_properties(sources.program);
+    if !unchecked.is_empty() {
+        let message = format!(
+            "warning: a trace doesn't decide {unchecked}; `spock check` does, on the whole \
+             reachable graph\n"
+        );
+        out += &palette.paint(crate::style::WARNING, message);
+    }
+    out
+}
+
+/// What an invariant or step property a matching run violates means (RFD0008, the report).
+const OUTSIDE_BOUNDS: &str = "note: where `spock check` passes on this model, the run left \
+    the bounds it checked: its constraints or step constraints, smaller constants, or a \
+    search that stopped early. That is a finding about the model first: a bound hid this, or \
+    the property is wrong outside it\n";
+
+/// `p (liveness), q (past)`: the properties of `program`'s model a trace check doesn't
+/// decide, empty when it decides them all.
+pub fn unchecked_properties(program: &Program) -> String {
+    let unchecked: Vec<String> = spock_engine::trace::unchecked(program)
+        .iter()
+        .map(|u| format!("{} ({})", u.name, u.needs.name()))
+        .collect();
+    unchecked.join(", ")
+}
+
 /// A trace, and the file it was read from: its path, as the report names it, and its text.
 pub struct TraceFile<'a> {
     pub path: &'a str,
@@ -121,6 +156,7 @@ impl Run<'_> {
             }
         };
         out += &self.summary(report);
+        out += &after_summary(self.sources, &report.outcome);
         if let Some(q) = quote::for_trace(model, &report.outcome) {
             out += &q;
         }
@@ -543,7 +579,7 @@ impl Logs<'_> {
             show::count(r.generated),
             show::seconds(r.elapsed)
         );
-        out
+        out + &after_summary(self.sources, &r.outcome)
     }
 
     /// Where every order stops: each cut, with what each log has left.

@@ -111,6 +111,7 @@
   "sends": "once",
   "spec": "golden.spock",
   "states": 4,
+  "unchecked": [],
   "unmatched_receives": [],
-  "version": 2
+  "version": 3
 }

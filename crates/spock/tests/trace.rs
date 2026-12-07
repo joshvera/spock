@@ -168,7 +168,7 @@ two: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, "
 
     let (code, report) = json(dir.path(), &["trace", "counter.spock", "run.jsonl"]);
     assert_eq!(code, 14);
-    assert_eq!(report["version"], 2);
+    assert_eq!(report["version"], 3);
     assert_eq!(report["model"], "two");
     assert_eq!(report["trace"], "run.jsonl");
     assert_eq!((report["states"].as_u64(), report["matched"].as_u64()), (Some(3), Some(2)));

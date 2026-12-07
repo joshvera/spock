@@ -41,6 +41,27 @@ const CASES: &[(&str, &[&str], i32)] = &[
         14,
     ),
     ("logs_error", &["--model", "checked", "--log", "a=a.jsonl", "--log", "b=missing.jsonl"], 150),
+    // Liveness, past and branching properties are listed under `unchecked`, not refused.
+    ("unchecked_matches", &["matches.jsonl", "--model", "props"], 0),
+    (
+        "unchecked_gate_failed",
+        &["matches.jsonl", "--model", "props", "--require-all-properties"],
+        16,
+    ),
+    (
+        "logs_unchecked_gate_failed",
+        &[
+            "--model",
+            "props",
+            "--log",
+            "a=a.jsonl",
+            "--log",
+            "b=b.jsonl",
+            "--require-all-properties",
+        ],
+        16,
+    ),
+    ("unchecked_invariant", &["invariant.jsonl", "--model", "props"], 12),
 ];
 
 /// The case's exit code and report, `seconds` zeroed.
@@ -70,7 +91,7 @@ fn every_outcome_and_mode_matches_its_golden_report() {
     for &(name, args, exit) in CASES {
         let (code, report) = run(args);
         assert_eq!(code, exit, "{name}: {report}");
-        assert_eq!(report["version"], 2, "{name}");
+        assert_eq!(report["version"], 3, "{name}");
         assert_eq!(report["outcome"]["kind"], kind(name), "{name}");
         let text = std::fs::read_to_string(golden(name))
             .unwrap_or_else(|e| panic!("{name}: {e}; bless the goldens"));

@@ -464,12 +464,18 @@ a behavior that matches lines 1 to 2, 2 states:
        todo = {1, 2}
        status[w1] = Busy(0)
 finishes: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, 10 generated in 0.00 s)
+warning: a trace doesn't decide State::all_done (liveness); `spock check` does, on the whole reachable graph
 🖖 "Speculation is unnecessary when the facts contradict the model." — Spock
 ```
 
 The worker `w1` took a second job while it was busy, which the spec doesn't allow. `spock
 trace` also checks the model's range types, `invariants` and `step_properties` on every
 initial, hidden and logged state or step along the trace (exiting 12 or 13 on a violation).
+On a model whose `spock check` passes, such a violation means the run left the bounds the
+check explored (its `constraints`, smaller constants, a search that stopped): fix the model
+first. A trace doesn't decide liveness, branching, past or probability properties: it lists
+them as `unchecked` (the warning above) and checks the rest; `--require-all-properties` makes
+that a failure (exit 16).
 
 To catch misspelled actions and wrong argument tuples in TypeScript, generate the types
 with `spock types jobs.spock --model finishes > jobs-trace.ts`. Use `satisfies InitEvent`

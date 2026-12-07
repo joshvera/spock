@@ -530,10 +530,10 @@ fn checked(
         };
         let (mut report, reached_graph_checks, coverage) = run(&lowered, options, backend, mode);
         if !reached_graph_checks {
-            report.unchecked = lowered.unchecked;
+            report.unchecked = lowered.unchecked_names();
         } else if lowered.past.plan.is_some() {
             report.unchecked = lowered
-                .unchecked
+                .unchecked_names()
                 .into_iter()
                 .filter(|name| report.unchecked.contains(name))
                 .collect();
@@ -623,7 +623,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         );
     }
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
-    let unchecked = &lowered.unchecked;
+    let unchecked = &lowered.unchecked_names();
     let workers = threads::workers(options.workers);
     let store = Store::new(FIRST_LOG2, workers + 1);
     let mut heap = Heap::new(store.writer(0));

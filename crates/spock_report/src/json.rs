@@ -1030,8 +1030,10 @@ fn each<'a>(program: &'a Program, values: &'a [Value]) -> impl Iterator<Item = J
 }
 
 /// The version of `spock trace --json`'s report. 2: one schema for one trace, `--log` and
-/// `--depth-first`, with `mode` and `search`; a failed gate is `gate_failed`.
-pub const TRACE_VERSION: u32 = 2;
+/// `--depth-first`, with `mode` and `search`; a failed gate is `gate_failed`. 3: `unchecked`,
+/// the properties the check doesn't decide, where models with branching, past or
+/// probability properties were refused (exit 150) before.
+pub const TRACE_VERSION: u32 = 3;
 
 /// The report of `spock trace`: whether a behavior of the model matches the trace, or the
 /// logs. One schema for every mode (RFD0008, the report).
@@ -1064,6 +1066,10 @@ struct TraceJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     log: Option<&'a str>,
     outcome: TraceKind<'a>,
+    /// The model's properties the check doesn't decide, each `{"name", "needs"}`, `needs`
+    /// one of `liveness`, `branching`, `past` and `probability`: only `spock check` does.
+    /// Empty when the check decides every property, and when it couldn't load the model.
+    unchecked: Vec<trace::Unchecked>,
     /// The trace's states: the lines of every log, in `logs` mode.
     states: usize,
     /// How many of them, from the first, a behavior matches.
@@ -1336,6 +1342,7 @@ pub fn trace_report(
         unmatched_receives,
         log: log.map(|id| program.actions[id.index()].name.as_str()),
         outcome,
+        unchecked: trace::unchecked(program),
         states: lines.len(),
         matched: report.matched,
         most: report.most,
@@ -1392,6 +1399,7 @@ pub fn trace_error(
         unmatched_receives: None,
         log: None,
         outcome: TraceKind::Error { message, location, line: None, log: None },
+        unchecked: Vec::new(),
         states: 0,
         matched: 0,
         most: 0,

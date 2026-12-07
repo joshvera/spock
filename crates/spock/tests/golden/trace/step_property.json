@@ -34,5 +34,6 @@
   "spec": "golden.spock",
   "states": 2,
   "trace": "step_property.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }

@@ -52,5 +52,6 @@
   "spec": "golden.spock",
   "states": 4,
   "trace": "invariant.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }

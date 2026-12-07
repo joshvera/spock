@@ -16,7 +16,8 @@
 //!   in the states the run could be in, as `--strict` judges a refused one: `holds` is `all`,
 //!   `some` or `none`.
 //! - `{"finish": true}`: the run's verdict, the report `spock trace --json` gives of the lines
-//!   pushed, with the coverage gates asked for. The session goes on.
+//!   pushed, with the coverage gates asked for and the properties a trace doesn't decide
+//!   (`unchecked`, and `--require-all-properties`). The session goes on.
 //! - `{"reset": true}`: forgets the lines pushed, for the next run on the same model.
 //!
 //! The answers `took`, `enabled` and `reset` are `{"outcome": {"kind": .., ..}}`; the rest
@@ -34,7 +35,7 @@ use spock_engine::trace::{Holds, Options, Outcome, Report, Session};
 use spock_ir::{Event, Program, Trace};
 use spock_report::{json, json::TraceCoverage};
 
-use super::{TraceArgs, check_coverage_gates};
+use super::{TraceArgs, gate_errors};
 use crate::{SPEC_ERROR, load};
 
 /// What the reports name as the trace's path.
@@ -222,8 +223,10 @@ impl Run<'_> {
             }
             _ => None,
         };
-        let errors =
-            coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, self.args));
+        let errors = match &report.outcome {
+            Outcome::Matches { .. } => gate_errors(self.program, coverage.as_ref(), self.args),
+            _ => Vec::new(),
+        };
         json::trace_report(
             &self.args.spec,
             &json::Checked::Trace { path: PATH },

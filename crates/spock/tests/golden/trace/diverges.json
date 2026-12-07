@@ -54,5 +54,6 @@
   "spec": "golden.spock",
   "states": 2,
   "trace": "diverges.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }

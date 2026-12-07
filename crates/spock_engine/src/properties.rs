@@ -23,6 +23,8 @@
 
 use std::borrow::Cow;
 
+use serde::{Deserialize, Serialize};
+
 use spock_ir::{
     Action, ActionId, BinOp, Domain, Expr, ExprKind, Fairness, FnId, Function, Local, LocalId,
     PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
@@ -36,12 +38,55 @@ pub(crate) struct Lowered<'p> {
     pub program: Cow<'p, Program>,
     /// The parts about the first state, checked on every initial state.
     pub initial: Vec<FnId>,
-    /// The properties that require a complete reachable graph.
-    pub unchecked: Vec<String>,
+    /// The properties that require a complete reachable graph, each with why: in order, and
+    /// once each.
+    pub unchecked: Vec<Unchecked>,
     pub live: Live,
     pub branch: branch::Properties<'p>,
     pub past: past::Properties,
     pub probability: Vec<(&'p str, spock_ir::ProbabilityOp, FnId)>,
+}
+
+/// A property, or part of one, that only a check of the whole reachable graph decides, and
+/// so a trace doesn't (RFD0008, what a trace checks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unchecked {
+    pub name: String,
+    pub needs: Needs,
+}
+
+/// What kind of property an [`Unchecked`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Needs {
+    /// A part with `eventually` or `leads_to`, or `always` over one: no finite run refutes
+    /// it. The property's safety parts are checked.
+    Liveness,
+    /// A branching property (RFD0012): about the behaviors from a state, not one behavior.
+    Branching,
+    /// A past property (RFD0012).
+    Past,
+    /// A qualitative probability question about a random model.
+    Probability,
+}
+
+impl Needs {
+    /// Its name in reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            Needs::Liveness => "liveness",
+            Needs::Branching => "branching",
+            Needs::Past => "past",
+            Needs::Probability => "probability",
+        }
+    }
+}
+
+impl Lowered<'_> {
+    /// The names of [`Lowered::unchecked`].
+    pub fn unchecked_names(&self) -> Vec<String> {
+        self.unchecked.iter().map(|u| u.name.clone()).collect()
+    }
 }
 
 /// What the liveness check runs (RFD0006).
@@ -149,13 +194,18 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     for property in properties {
         if let Temporal::Probability(op, f) = property.formula {
             probability.push((property.name.as_str(), op, f));
-            unchecked.push(property.name.clone());
+            unchecked.push(Unchecked { name: property.name.clone(), needs: Needs::Probability });
             continue;
         }
-        if matches!(property.formula, Temporal::Branch(_))
-            || property.formula.past_safety().is_some()
-        {
-            unchecked.push(property.name.clone());
+        let needs = if matches!(property.formula, Temporal::Branch(_)) {
+            Some(Needs::Branching)
+        } else if property.formula.past_safety().is_some() {
+            Some(Needs::Past)
+        } else {
+            None
+        };
+        if let Some(needs) = needs {
+            unchecked.push(Unchecked { name: property.name.clone(), needs });
             continue;
         }
         let mut parts = Vec::new();
@@ -190,7 +240,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             }
         }
         if !liveness.is_empty() {
-            unchecked.push(property.name.clone());
+            unchecked.push(Unchecked { name: property.name.clone(), needs: Needs::Liveness });
             let (name, locals) = (property.name.clone(), property.locals.len());
             live.properties.push(Liveness { name, locals, parts: liveness });
         }

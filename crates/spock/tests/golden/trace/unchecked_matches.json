@@ -1,0 +1,83 @@
+{
+  "behavior": [
+    {
+      "action": null,
+      "args": [],
+      "line": 1,
+      "state": {
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "action": "State::incr",
+      "args": [],
+      "line": 2,
+      "state": {
+        "x": 1,
+        "y": 0
+      }
+    },
+    {
+      "action": "State::incr",
+      "args": [],
+      "line": 3,
+      "state": {
+        "x": 2,
+        "y": 0
+      }
+    }
+  ],
+  "coverage": {
+    "actions": [
+      "State::incr"
+    ],
+    "leaf_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_actions": [
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_fields": [],
+    "observed_fields": [
+      "x",
+      "y"
+    ],
+    "spec_fields": [
+      "x",
+      "y"
+    ],
+    "stutters": 0
+  },
+  "generated": 7,
+  "matched": 3,
+  "mode": "trace",
+  "model": "props",
+  "most": 1,
+  "outcome": {
+    "kind": "matches"
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 3,
+  "trace": "matches.jsonl",
+  "unchecked": [
+    {
+      "name": "State::finishes",
+      "needs": "liveness"
+    },
+    {
+      "name": "State::moved_from_start",
+      "needs": "past"
+    },
+    {
+      "name": "State::can_finish",
+      "needs": "branching"
+    }
+  ],
+  "version": 3
+}
