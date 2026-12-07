@@ -11,6 +11,8 @@ use spock_report::{
 
 use crate::{SPEC_ERROR, in_color, load, location};
 
+mod session;
+
 /// What `spock trace` exits with: one meaning a code, the table in RFD0008 (the report).
 /// 12 and 13 mean what they mean for `spock check`; 150 is any command's error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +64,7 @@ pub struct TraceArgs {
     spec: String,
     /// The trace: JSON lines, a behavior as `spock check` prints one, or `-` for stdin. Leave
     /// it out to check `--log`s instead.
-    #[arg(required_unless_present = "log", conflicts_with = "log")]
+    #[arg(required_unless_present_any = ["log", "session"], conflicts_with = "log")]
     trace: Option<String>,
     /// A log of the run, as `NAME=PATH`, one of several that each keep their own order: a
     /// process's, a node's, a service's (RFD0008, slice 3). Every order of their lines that
@@ -85,6 +87,12 @@ pub struct TraceArgs {
     /// --max-inconclusive).
     #[arg(long)]
     strict: bool,
+    /// Check a run a line at a time, as a driver walks it: read requests on stdin, one JSON
+    /// object per line (`push`, `peek`, `enabled`, `finish`, `reset`), and answer each with
+    /// a line of JSON on stdout. The model is compiled once, and a `peek` judges a probe
+    /// without replaying the run before it. The coverage gates apply at `finish`.
+    #[arg(long, conflicts_with_all = ["trace", "log", "strict", "depth_first"])]
+    session: bool,
     /// With --strict, how many refusals may be inconclusive before the check fails.
     #[arg(long, value_name = "N", default_value_t = 0, requires = "strict")]
     max_inconclusive: usize,
@@ -116,6 +124,9 @@ pub struct TraceArgs {
 }
 
 pub fn run(args: TraceArgs) -> ExitCode {
+    if args.session {
+        return session::run(&args);
+    }
     if args.trace.is_none() || args.depth_first {
         // The coverage gates are checked on one trace searched breadth first. Refuse them
         // here rather than pass a run whose gate nobody checked. `--strict` is judged under
