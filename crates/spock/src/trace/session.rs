@@ -59,8 +59,10 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options =
-        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let options = Options {
+        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
+        ..defaults
+    };
     let session = match Session::open(&program, &options) {
         Ok(session) => session,
         Err(outcome) => {

@@ -7,7 +7,10 @@
 //! and run first, so the rest of the code uses their values as literals. The state is never
 //! built as a value unless the code uses it as one: `self.f` reads the field.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use spock_ir::{
     ActionId, BinOp, Builtin, Domain, Expr, ExprKind, FnId, LocalId, PathStep, Pattern, Program,
@@ -354,13 +357,15 @@ fn native(_: &Code, _: &[usize], _: &crate::store::Store) -> R<Native> {
 
 /// Compiles `program` for the search, with `initial` checked on every initial state, and
 /// `live`, each with how many states it takes and how many arguments after them, for the
-/// liveness check. Its constants are run, and interned in `heap`.
+/// liveness check. Its constants are run, and interned in `heap`. With `arms`, each arm of a
+/// decision marks itself taken (`Inst::Hit`, `Code::arms`).
 pub(crate) fn compile(
     program: &Program,
     initial: &[FnId],
     live: &[(FnId, usize, usize)],
     heap: &mut Heap,
     backend: Backend,
+    arms: bool,
 ) -> R<Compiled> {
     let model = &program.model;
     let unsupported = |what: &str| -> R<Compiled> {
@@ -401,8 +406,14 @@ pub(crate) fn compile(
     c.splits = true;
     let init = c.action_entry(model.init, false)?;
     c.splits = false;
+    // Arms are the steps' decisions: `next`'s, not the constants' or `init`'s, which every
+    // run takes before its first step.
+    c.arms = arms.then(HashMap::new);
     let next = c.action_entry(model.next, true)?;
     let log = model.log.map(|id| c.log_entry(id)).transpose()?;
+    // Arms are the steps' decisions: the checks below (invariants, properties, constraints)
+    // compile none. A recursive function, compiled once below, has its arms whoever calls it.
+    let arms = c.arms.take();
     let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<Predicate>> {
         fns.iter()
             .map(|f| {
@@ -435,6 +446,7 @@ pub(crate) fn compile(
         let param = c.parametric(f, &[Src::Cur, Src::Next][..states], extra)?;
         params.insert(f, param);
     }
+    c.arms = arms;
     c.functions()?;
     c.code.resolve();
     // Every entry the search, the checks and the liveness check run.
@@ -479,6 +491,8 @@ struct Compiler<'p, 'h, 's> {
     /// Recursive functions with code, or code to come: their index in `code.functions`.
     fns: HashMap<FnId, u32>,
     pending: Vec<FnId>,
+    /// The subroutine functions a step calls, directly or through others: those with arms.
+    stepped: HashSet<FnId>,
     type_values: HashMap<Ty, Word>,
     masks: HashMap<Vec<u32>, u32>,
     /// The register that holds each constant word, in `code.consts`.
@@ -520,6 +534,9 @@ struct Compiler<'p, 'h, 's> {
     /// Which types can hold an atom the model's symmetry permutes, if it has one
     /// (`atom_ordered`).
     permuted: Option<crate::symmetry::Mentions>,
+    /// With `spock check --arms`: each arm's place in `Code::arms`. One arm per place in
+    /// the source, however often the compiler inlines the function it is in.
+    arms: Option<HashMap<crate::report::Arm, u32>>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -551,6 +568,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             consts: Vec::new(),
             fns: HashMap::new(),
             pending: Vec::new(),
+            stepped: HashSet::new(),
             type_values: HashMap::new(),
             masks: HashMap::new(),
             pool: HashMap::new(),
@@ -567,7 +585,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             lenient: false,
             owner: None,
             permuted: crate::symmetry::Mentions::of_model(p),
+            arms: None,
         }
+    }
+
+    /// Marks arm `index` of the decision at `decision` taken, when arms are recorded. Not
+    /// while working out a closed value, whose arms the search never takes.
+    fn hit(&mut self, decision: Span, kind: crate::report::ArmKind, index: u32, of: u32) {
+        if self.folding {
+            return;
+        }
+        let Some(arms) = &mut self.arms else { return };
+        let arm = crate::report::Arm { decision, kind, index, of };
+        let at = *arms.entry(arm).or_insert_with(|| {
+            self.code.arms.push(arm);
+            self.code.hits.push(std::sync::atomic::AtomicBool::new(false));
+            self.code.arms.len() as u32 - 1
+        });
+        self.emit(Inst::Hit { arm: at });
     }
 
     fn error(&self, message: impl Into<String>) -> Error {
@@ -841,8 +876,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Compiles the subroutine functions called so far (recursive, or past `MAX_INLINED`),
     /// each into registers of its own.
     fn functions(&mut self) -> R<()> {
-        let p = self.p;
+        // With arms on, first the subroutines a step calls (`stepped`, which grows as they
+        // are compiled), with arms; then the rest, which only checks and `init` call, without.
+        while let Some(i) = self.pending.iter().rposition(|f| self.stepped.contains(f)) {
+            let f = self.pending.remove(i);
+            self.function(f)?;
+        }
+        let arms = self.arms.take();
         while let Some(f) = self.pending.pop() {
+            self.function(f)?;
+        }
+        self.arms = arms;
+        Ok(())
+    }
+
+    fn function(&mut self, f: FnId) -> R<()> {
+        let p = self.p;
+        {
             let func = &p.fns[f.index()];
             let index = self.fns[&f] as usize;
             let (regs, iters, builders) = (self.code.regs, self.code.iters, self.code.builders);
@@ -901,12 +951,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     let (other, end) = (self.label(), self.label());
                     self.emit(Inst::Test { cond: c, when: false, to: other });
                     if matches!(**otherwise, Step::Stop) {
+                        // A `require`: its guard, not a decision.
                         labels.extend([end, other]);
                         s = then;
                     } else {
+                        self.hit(cond.span, crate::report::ArmKind::If, 0, 2);
                         self.step(then, scope, y)?;
                         self.emit(Inst::Jump { to: end });
                         self.place(other);
+                        self.hit(cond.span, crate::report::ArmKind::If, 1, 2);
                         labels.push(end);
                         s = otherwise;
                     }
@@ -975,9 +1028,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Step::Match { scrutinee, arms } => {
                 let v = self.expr(scrutinee, scope)?;
                 let end = self.label();
-                for (pattern, arm) in arms {
+                let of = arms.len() as u32;
+                for (i, (pattern, arm)) in arms.iter().enumerate() {
                     let next = self.label();
                     self.pattern(pattern, v, scrutinee.ty, scope, next)?;
+                    self.hit(scrutinee.span, crate::report::ArmKind::Match, i as u32, of);
                     self.step(arm, scope, y)?;
                     self.emit(Inst::Jump { to: end });
                     self.place(next);
@@ -1427,10 +1482,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     let dst = self.reg();
                     let (other, end) = (self.label(), self.label());
                     self.emit(Inst::Test { cond: c, when: false, to: other });
+                    self.hit(cond.span, crate::report::ArmKind::If, 0, 2);
                     let t = self.expr(then, scope)?;
                     self.emit(Inst::Move { dst, src: t });
                     self.emit(Inst::Jump { to: end });
                     self.place(other);
+                    self.hit(cond.span, crate::report::ArmKind::If, 1, 2);
                     ifs.push((dst, end, e.span));
                     e = otherwise;
                 }
@@ -1532,9 +1589,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let v = self.expr(scrutinee, scope)?;
                 let dst = self.reg();
                 let end = self.label();
-                for (pattern, arm) in arms {
+                let of = arms.len() as u32;
+                for (i, (pattern, arm)) in arms.iter().enumerate() {
                     let next = self.label();
                     self.pattern(pattern, v, scrutinee.ty, scope, next)?;
+                    self.hit(scrutinee.span, crate::report::ArmKind::Match, i as u32, of);
                     let r = self.expr(arm, scope)?;
                     self.emit(Inst::Move { dst, src: r });
                     self.emit(Inst::Jump { to: end });
@@ -2089,6 +2148,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     /// The index of a subroutine function's code, which is compiled after the entries.
     fn function_index(&mut self, f: FnId) -> u32 {
+        if self.arms.is_some() {
+            self.stepped.insert(f);
+        }
         if let Some(i) = self.fns.get(&f) {
             return *i;
         }
@@ -2626,8 +2688,8 @@ mod tests {
         let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
-        let compiled =
-            compile(&program, &[], &[], &mut heap, Backend::default()).expect("the spec compiles");
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::default(), false)
+            .expect("the spec compiles");
         compiled.code.insts.iter().any(|inst| {
             matches!(
                 inst,
@@ -2705,7 +2767,7 @@ mod tests {
         let compiles = || {
             let store = Store::new(12, 1);
             let mut heap = Heap::new(store.writer(0));
-            compile(&program, &[], &[], &mut heap, Backend::default()).is_ok()
+            compile(&program, &[], &[], &mut heap, Backend::default(), false).is_ok()
         };
         let small = std::thread::Builder::new().stack_size(256 * 1024);
         let compiled = std::thread::scope(|s| small.spawn_scoped(s, compiles).map(|t| t.join()));
@@ -2751,7 +2813,7 @@ mod tests {
             let store = Store::new(12, 1);
             let mut heap = Heap::new(store.writer(0));
             // The VM's loop, as in wasm: machine code would take seconds in cranelift.
-            let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).is_ok();
+            let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm, false).is_ok();
             compiled && crate::trace::step_actions(&program) == ["State::flip", "State::pick"]
         };
         let small = std::thread::Builder::new().stack_size(256 * 1024);

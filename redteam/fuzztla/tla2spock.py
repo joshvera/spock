@@ -398,6 +398,10 @@ class Translator:
         if o == "SET_ENUM":
             if not a:
                 return self.helper("empty_set", t) + "()"
+            if any(is_infinite(e) for e in a):
+                # TLC holds Int as a value; Spock's sets are finite. Membership tests in such a
+                # set are translated without it (see membership).
+                raise Unsupported("Int, Nat or STRING as a set element")
             return "{" + ", ".join(X(i) for i in range(len(a))) + "}"
         if o in ("SET_IN", "SET_NOT_IN"):
             s = self.membership(a[0], a[1], env, ctx)
@@ -407,8 +411,19 @@ class Translator:
         if o == "SET_UNION2":
             return f"({P(0)} | {P(1)})"
         if o == "SET_INTERSECT":
+            # TLC enumerates the left set (the right one if only that is enumerable) and tests
+            # membership in the other, so Int, Nat and STRING are fine on either side.
+            left, right = (a[1], a[0]) if is_infinite(a[0]) and not is_infinite(a[1]) else (a[0], a[1])
+            if is_infinite(left):
+                return self.fail(t)
+            if mentions_infinite(right):
+                return self.filter(left, right, env, ctx)
             return f"({P(0)} & {P(1)})"
         if o == "SET_MINUS":
+            if is_infinite(a[0]):
+                return self.fail(t)
+            if mentions_infinite(a[1]):
+                return self.filter(a[0], a[1], env, ctx, keep=False)
             return f"({P(0)} - {P(1)})"
         if o == "SET_POWERSET":
             return f"{P(0)}.subsets()"
@@ -419,19 +434,25 @@ class Translator:
             x, env2 = self.bind(a[0], env)
             return f"{{ {x} for {x} in {self.paren(dom)} if {self.expr(a[2], env2, ctx)} }}"
         if o == "SET_MAP":
-            binders, env2 = self.binders(a[1:], env, ctx)
-            return f"{{ {self.expr(a[0], env2, ctx)} for {binders} }}"
+            binders, env2, lets = self.binders(a[1:], env, ctx)
+            comp = f"{{ {self.expr(a[0], env2, ctx)} for {binders} }}"
+            return f"{{ {lets}{comp} }}" if lets else comp
         if o == "SET_TIMES":
             st = self.sp(t[1])
             names = [self.new_name("p") for _ in a]
             fields = ", ".join(f"_{i + 1}: {n}" for i, n in enumerate(names))
-            bs = ", ".join(f"{n} in {P(i)}" for i, n in enumerate(names))
-            return f"{{ {st} {{ {fields} }} for {bs} }}"
+            # Every factor is evaluated, as in TLC, even when an earlier one is empty.
+            ds = [self.new_name("d") for _ in a]
+            lets = "".join(f"let {d} = {P(i)}; " for i, d in enumerate(ds))
+            bs = ", ".join(f"{n} in {d}" for n, d in zip(names, ds))
+            return f"{{ {lets}{{ {st} {{ {fields} }} for {bs} }} }}"
         if o == "FUN_SET":
             return f"maps({X(0)}, {X(1)})"
         if o == "FiniteSets!Cardinality":
             return f"{P(0)}.len()"
         if o == "FiniteSets!IsFiniteSet":
+            if is_infinite(a[0]):
+                return "false"
             return f"({P(0)} == {P(0)})"  # evaluates its operand, as TLC does
         # quantifiers and choice
         if o in ("EXISTS3", "FORALL3", "CHOOSE3"):
@@ -448,8 +469,7 @@ class Translator:
         if o == "DOMAIN":
             ft = parse_type(a[0]["type"])
             if ft[0] == "Fun":
-                if a[0]["kind"] == "OperEx" and a[0]["oper"] == "FUN_CTOR" and len(a[0]["args"]) == 3:
-                    return self.expr(a[0]["args"][2], env, ctx)
+                # Even for [x \\in S |-> e], TLC builds the function, evaluating e at every x.
                 return f"{P(0)}.keys()"
             if ft[0] == "Seq":
                 return f"(1..={P(0)}.len())"
@@ -547,13 +567,45 @@ class Translator:
         raise Unsupported("UNCHANGED of an expression")
 
     def binders(self, pairs, env, ctx):
+        """Binders `x in S, y in T`, and the lets that evaluate every domain first, as TLC does
+        (an empty S does not spare T's errors)."""
         doms = [self.paren(self.expr(pairs[i + 1], env, ctx)) for i in range(0, len(pairs), 2)]
+        if len(doms) > 1:
+            ds = [self.new_name("d") for _ in doms]
+            lets = "".join(f"let {d} = {x}; " for d, x in zip(ds, doms))
+            doms = ds
+        else:
+            lets = ""
         env2 = dict(env)
         names = []
         for i in range(0, len(pairs), 2):
             n, env2 = self.bind(pairs[i], env2)
             names.append(n)
-        return ", ".join(f"{n} in {d}" for n, d in zip(names, doms)), env2
+        return ", ".join(f"{n} in {d}" for n, d in zip(names, doms)), env2, lets
+
+    def lazy_tuple_app(self, args, xs, ft, env, ctx):
+        """<<e1, ..., en>>[i] where some ei is [x \\in S |-> b]: TLC builds that function lazily, so
+        only its domain is evaluated unless i picks it. The other elements are evaluated as usual."""
+        i = self.new_name("i")
+        lets = [f"let {i} = {xs}; "]
+        arms = []
+        for k, e in enumerate(args):
+            if is_fun_ctor(e):
+                d = self.new_name("d")
+                lets.append(f"let {d} = {self.paren(self.expr(e['args'][2], env, ctx))}; ")
+                arms.append(f"if {i} == {k + 1} {{ {self.expr(e, env, ctx)} }}")
+            else:
+                v = self.new_name("v")
+                lets.append(f"let {v} = {self.expr(e, env, ctx)}; ")
+                arms.append(f"if {i} == {k + 1} {{ {v} }}")
+        chain = " else { ".join(arms) + f" else {{ {self.fail(ft[1])} }}" + " }" * (len(arms) - 1)
+        return "{ " + "".join(lets) + chain + " }"
+
+    def filter(self, dom, s, env, ctx, keep=True):
+        """{x \\in dom : x \\in s} (or \\notin): membership in s is tested per element, as TLC does."""
+        x = self.new_name("e")
+        test = self.membership(None, s, env, ctx, xs=x)
+        return f"{{ {x} for {x} in {self.paren(self.expr(dom, env, ctx))} if {test if keep else '!' + test} }}"
 
     def membership(self, x, s, env, ctx, xs=None):
         xs = self.paren(self.expr(x, env, ctx)) if xs is None else xs
@@ -563,6 +615,13 @@ class Translator:
                 return f"({xs} == {xs})"
             if k == "TlaNatSet":
                 return f"({xs} >= 0)"
+        if s["kind"] == "OperEx" and s["oper"] == "SET_ENUM" and any(is_infinite(e) for e in s["args"]):
+            # x is a finite set here (an element of a set Spock can build), so it is none of the
+            # infinite elements.
+            finite = [e for e in s["args"] if not is_infinite(e)]
+            if not finite:
+                return f"({xs} != {xs})"
+            return f"({xs} in {{{', '.join(self.expr(e, env, ctx) for e in finite)}}})"
         if s["kind"] == "OperEx" and s["oper"] == "Sequences!Seq":
             inner = self.paren(self.expr(s["args"][0], env, ctx))
             i = self.new_name("i")
@@ -582,14 +641,16 @@ class Translator:
         st = self.sp(kt)
         names = [self.new_name("p") for _ in range(0, len(pairs), 2)]
         fields = ", ".join(f"_{i + 1}: {n}" for i, n in enumerate(names))
-        bs = ", ".join(f"{n} in {self.paren(self.expr(pairs[2 * i + 1], env, ctx))}" for i, n in enumerate(names))
+        ds = [self.new_name("d") for _ in names]
+        lets = "".join(f"let {d} = {self.paren(self.expr(pairs[2 * i + 1], env, ctx))}; " for i, d in enumerate(ds))
+        bs = ", ".join(f"{n} in {d}" for n, d in zip(names, ds))
         k = self.new_name("k")
         env2 = dict(env)
         for i in range(0, len(pairs), 2):
             if pairs[i]["kind"] != "NameEx":
                 raise Unsupported("tuple binder")
             env2[pairs[i]["name"]] = ("val", f"{k}._{i // 2 + 1}")
-        return f"{{ {k} -> {self.expr(body, env2, ctx)} for {k} in {{ {st} {{ {fields} }} for {bs} }} }}"
+        return f"{{ {lets}{{ {k} -> {self.expr(body, env2, ctx)} for {k} in {{ {st} {{ {fields} }} for {bs} }} }} }}"
 
     def fun_app(self, f, x, env, ctx):
         ft = parse_type(f["type"])
@@ -601,6 +662,8 @@ class Translator:
             return f"{self.paren(self.expr(f, env, ctx))}._{x['value']['value']}"
         xs = self.expr(x, env, ctx)
         if ft[0] == "Seq":
+            if f["kind"] == "OperEx" and f["oper"] == "TUPLE" and any(is_fun_ctor(e) for e in f["args"]):
+                return self.lazy_tuple_app(f["args"], xs, ft, env, ctx)
             return f"{self.paren(self.expr(f, env, ctx))}[{self.paren(xs)} - 1]"
         if ft[0] == "Fun":
             # TLC's [x \in S |-> e] is lazy: applying it evaluates e at one point only.
@@ -868,8 +931,10 @@ class Translator:
             return (f"fn {name}(a: Int, b: Int) -> Int {{ if b < 0 || (a == 0 && b == 0) {{ {fi} }} "
                     f"else {{ {self.helper('powr', t)}(a, b) }} }}")
         if kind == "powr":
+            # |a| <= 1 has a closed form; otherwise b > 31 overflows, so the recursion stays shallow.
             return (f"fn {name}(a: Int, b: Int) -> Int {{ if b == 0 {{ 1 }} "
-                    f"else {{ {self.helper('mult', t)}(a, {name}(a, b - 1)) }} }}")
+                    f"else {{ if a == 0 || a == 1 {{ a }} else {{ if a == 0 - 1 {{ if b % 2 == 0 {{ 1 }} else {{ a }} }} "
+                    f"else {{ {self.helper('mult', t)}(a, {name}(a, b - 1)) }} }} }} }}")
         if kind == "union":
             # UNION of a set of sets, by removing the least element until none is left.
             et = self.sp(t[1])
@@ -957,6 +1022,32 @@ def read_cfg(text):
     if cfg.get("CONSTANT") or cfg.get("SYMMETRY") or cfg.get("VIEW"):
         raise Unsupported("CONSTANT, SYMMETRY or VIEW in the configuration")
     return cfg
+
+
+def is_fun_ctor(e):
+    return e["kind"] == "OperEx" and e["oper"] == "FUN_CTOR" and len(e["args"]) == 3
+
+
+INFINITE_SETS = ("TlaIntSet", "TlaNatSet", "TlaStrSet")
+
+
+def is_infinite(e):
+    """Int, Nat or STRING: sets TLC can test membership in but not enumerate."""
+    return e["kind"] == "ValEx" and e["value"]["kind"] in INFINITE_SETS
+
+
+def mentions_infinite(e):
+    stack = [e]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            if x.get("kind") == "ValEx" and isinstance(x.get("value"), dict) \
+                    and x["value"].get("kind") in INFINITE_SETS:
+                return True
+            stack.extend(v for k, v in x.items() if k != "type")
+        elif isinstance(x, list):
+            stack.extend(x)
+    return False
 
 
 def has_big_literal(node):

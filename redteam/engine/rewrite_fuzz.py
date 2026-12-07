@@ -175,7 +175,7 @@ SUMMARY = ("complete", "truncated", "budget_exhausted", "unreachable",
 
 def goals(cov, names, by_id):
     """Action goals by action; guard goals by id, or under a rename (ids digest the renamed
-    text) by action, condition and the condition's occurrence in the action."""
+    text) by action, the condition's tokens and their occurrence in the action."""
     acts, guards, seen = {}, {}, {}
     for g in cov.get("actions", []):
         acts[R.map_text(g["action"], names)] = (g.get("status", "reached"), len(g.get("trace") or []))
@@ -184,7 +184,8 @@ def goals(cov, names, by_id):
         if by_id:
             key = (act, g.get("id"))
         else:
-            cond = R.map_text(" ".join((g.get("condition") or "").split()), names)
+            # The condition's tokens without layout: R10 puts comments inside conditions.
+            cond = R.map_text(" ".join(t.text for t in R.Code(g.get("condition") or "").sig), names)
             n = seen[(act, cond)] = seen.get((act, cond), 0) + 1
             key = (act, cond, n)
         guards[key] = (g.get("status"), g.get("form"), len(g.get("trace") or []))

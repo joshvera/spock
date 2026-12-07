@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 if [ "$mode" = capture ]; then toml=$here/capture.toml; export FUZZTLA_CAPTURE=$PWD/capture
 else toml=$here/spock.toml; fi
 "$mch/bin/fuzztla" init --how=pbt --corpus "$corpus" --generic "$toml"
-python3 "$here/configure.py" "$corpus/config.toml" "$entries"
+python3 "$here/configure.py" "$corpus/config.toml" "$entries" "${MAX_CPUS:-}"
 "$mch/bin/fuzztla" run --corpus "$corpus" ${MAX_CPUS:+--max-cpus="$MAX_CPUS"} 2>&1 | tail -80 | tee "$corpus/summary.txt"
 # The modules behind each disagreement, and in capture mode TLC's verdict of every entry.
 dirs="03aggregator-fail 02gen-crash"

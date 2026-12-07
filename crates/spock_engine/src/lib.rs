@@ -35,7 +35,9 @@ pub(crate) mod types;
 pub(crate) mod vm;
 pub mod walk;
 
-pub use report::{Coverage, Ending, Options, Outcome, Report, SearchStats, State, Status, Value};
+pub use report::{
+    Arm, ArmKind, Coverage, Ending, Options, Outcome, Report, SearchStats, State, Status, Value,
+};
 pub use rt::{ErrorKind, MAX_ELEMENTS};
 pub use search::Seed;
 
@@ -97,6 +99,24 @@ pub fn walk(program: &spock_ir::Program, options: &Options, walk: &walk::Walk) -
     search::walk(program, options, Backend::default(), walk)
 }
 
+/// [`check`], and each arm of the model's decisions (an `if` that isn't a `require`, a
+/// `match`) with whether some reachable state's step took it. An arm in a function inlined
+/// in several places is one arm, at its place in the source. An arm the compiler decided
+/// (a closed expression worked out before the search) is never taken.
+pub fn check_arms(program: &spock_ir::Program, options: &Options) -> (Report, Vec<(Arm, bool)>) {
+    search::check_arms(program, options, Backend::default())
+}
+
+/// [`walk`], and each arm with whether a successor of a state the walk visited took it:
+/// every successor of each visited state counts, not only the one the walk chose.
+pub fn walk_arms(
+    program: &spock_ir::Program,
+    options: &Options,
+    walk: &walk::Walk,
+) -> (Report, Vec<(Arm, bool)>) {
+    search::walk_arms(program, options, Backend::default(), walk)
+}
+
 /// The shortest behaviors to the states a replay of `reach`'s inputs goes through
 /// ([`walk::Reach`]): the initial states are checked as `check` checks them, the inputs
 /// replayed, then the levels searched until each of those states is found. What it found is
@@ -139,7 +159,18 @@ pub fn validate_on(
     options: &trace::Options,
     backend: Backend,
 ) -> trace::Report {
-    crate::trace::validate(program, trace, options, backend)
+    crate::trace::validate(program, trace, options, backend).0
+}
+
+/// [`validate`], and each arm of the model's decisions with whether a step the check computed
+/// took it ([`trace::Arms`]).
+pub fn validate_arms(
+    program: &spock_ir::Program,
+    trace: &spock_ir::Trace,
+    options: &trace::Options,
+) -> (trace::Report, trace::Arms) {
+    let options = trace::Options { arms: true, ..options.clone() };
+    crate::trace::validate(program, trace, &options, Backend::default())
 }
 
 /// Checks several logs of one run against `program`'s model (RFD0008, slice 3): whether some

@@ -339,6 +339,10 @@ pub(crate) enum Inst {
     },
     /// Ends the last `Try`'s region.
     EndTry,
+    /// Marks an arm of a decision (`Code::arms[arm]`) taken: `spock check --arms`.
+    Hit {
+        arm: u32,
+    },
 }
 
 impl Inst {
@@ -395,6 +399,7 @@ impl Inst {
             | Inst::StackReset { .. }
             | Inst::Try { .. }
             | Inst::EndTry
+            | Inst::Hit { .. }
             | Inst::Cached { .. } => None,
             Inst::Cache { .. } => unreachable!("Inst::writes takes Cache's two registers"),
         }
@@ -499,6 +504,11 @@ pub(crate) struct Code {
     /// For each `Try` region, whether a run has caught an undefined error in it. Runs on
     /// every worker set it; it only goes from false to true.
     pub caught: Vec<std::sync::atomic::AtomicBool>,
+    /// The arms of the model's decisions (`if`s that aren't `require`s, and `match`es), when
+    /// compiled for `spock check --arms`, and whether a run has taken each: set by `Hit`
+    /// on any worker, only from false to true.
+    pub arms: Vec<crate::report::Arm>,
+    pub hits: Vec<std::sync::atomic::AtomicBool>,
     pub args: Vec<Reg>,
     pub functions: Vec<FnCode>,
     /// Where each field of the state lives.
@@ -519,6 +529,12 @@ pub(crate) struct Code {
 }
 
 impl Code {
+    /// Each arm, and whether a run of this code took it (read after the run).
+    pub(crate) fn arm_hits(&self) -> Vec<(crate::report::Arm, bool)> {
+        let hits = self.hits.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed));
+        self.arms.iter().copied().zip(hits).collect()
+    }
+
     /// Replaces labels with the positions they name.
     pub fn resolve(&mut self) {
         let labels = std::mem::take(&mut self.labels);
