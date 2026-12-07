@@ -273,6 +273,28 @@ the functions they call, each call site apart), a small set of plausible wrong v
 - `read-init`: a read of the state replaced by the initial value of what it reads, so a
   write that doesn't depend on it differs (data flow, within one step).
 
+A wrong version that writes the same as the original in every state where the action
+takes the input, whatever the bounds, is left out, as is one whose goal is another's
+(Dec 7, after the unreachable-goal census found 443 write goals no state meets in
+`specs/` and `examples/`). Each rule is syntactic, so it is sound without a search:
+
+- `boundary` on the condition of an `if` whose branches are equal where its two sides
+  are (`min` and `max` written as `if a <= b { a } else { b }`, `|a - b|`, and
+  `s.slice(x, x)` as `[]`).
+- Facts: `x == c` from a `require`, an `if` and a `!=` that fails, a Boolean read, and a
+  `match` arm that binds nothing, with `c` closed (literals and constants), pin `x` on
+  the way to a site. `keep-old` and `keep-old-when-set` are left out where the old value
+  is pinned to the value written; `keep-old-when-set` where it is pinned to the initial
+  value (it is never set here); `read-init` where the read is pinned to its initial value.
+- `read-init` of a field no action `next` takes writes.
+- `keep-old-when-set` where the value written is the initial value (its goal is
+  `keep-old`'s), or a Boolean literal and the initial value the other one.
+
+On the 160 complete models of `specs/` and `examples/` this leaves out 166 goals no
+state met and 80 once-set goals equal to their `keep-old`, of 3,590, and drops no goal a
+state met. What is left unreachable needs the model's reachable states to tell
+(an action that fires once, a field another field's value fixes): F0008's lint.
+
 Each wrong version is a goal: a state and arguments where the action takes the input and
 the wrong version would yield a different state, where it is defined (a `choose` with no
 element, or `max` of nothing, is a spec artifact, not a write). It is weak mutation of the
