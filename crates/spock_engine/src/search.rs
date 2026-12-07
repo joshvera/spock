@@ -37,7 +37,7 @@ use crate::{
     live,
     pack::Codec,
     past,
-    properties::{self, Live, Lowered, Needs},
+    properties::{self, Live, Lowered, Needs, Setting},
     report::{
         Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode,
         decode_fields, decode_overflowing, decode_state,
@@ -825,7 +825,7 @@ fn run(
                 return (report(0, 0, 0, outcome), false, None);
             }
         };
-    if compiled.symmetry.is_some() && !live.properties.is_empty() {
+    if !live.properties.is_empty() && Needs::Liveness.check_refuses(&program.model).is_some() {
         let message = "the engine doesn't check liveness under symmetry yet: checking it on the \
                        classes of states can miss violations under fairness (RFD0007)";
         let outcome = Outcome::Error {
@@ -837,8 +837,14 @@ fn run(
         return (report(0, 0, 0, outcome), false, None);
     }
     if !branch.formulas.is_empty()
-        && let Some(why) = Needs::Branching.check_refuses(&program.model)
+        && let Some(setting) = Needs::Branching.check_refuses(&program.model)
     {
+        let why = match setting {
+            Setting::Symmetry => "symmetry",
+            Setting::Fairness => "model fairness",
+            Setting::Constraints => "state or step constraints",
+            Setting::View => "views",
+        };
         let err = Error::new(format!("the engine doesn't check branching properties with {why}"))
             .at(program.model.span);
         return (report(0, 0, 0, temporal_error(err)), false, None);

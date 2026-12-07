@@ -51,37 +51,30 @@ fn bounds_note(bounds: &Bounds, behavior: &[Matched], line: impl Fn(usize) -> St
             )
         }
         _ => format!(
-            "{first} the run left the bounds it checked: constants smaller than this run's, \
-             or a search that stopped early. {finding}\n"
+            "note: if `spock check` fails on this model too, this is the same finding. If it \
+             passes, the run left the bounds it explored: constants smaller than this run's, \
+             symmetry over atoms the spec doesn't treat alike, or a search that stopped early. \
+             {finding}\n"
         ),
     }
 }
 
 /// The warning that lists the properties a trace doesn't decide, and whether `spock check`
-/// does on this model.
+/// does on this model: it refuses the whole model for one property it can't check there.
 fn unchecked_note(unchecked: &[Unchecked]) -> String {
-    let (decided, refused): (Vec<&Unchecked>, Vec<&Unchecked>) =
-        unchecked.iter().partition(|u| u.check_refuses.is_none());
-    let mut out = String::new();
-    if !decided.is_empty() {
-        let names: Vec<String> =
-            decided.iter().map(|u| format!("{} ({})", u.name, u.needs.name())).collect();
-        out += &format!(
-            "warning: a trace doesn't decide {}; `spock check` does, on the whole reachable \
-             graph\n",
-            names.join(", ")
-        );
+    let names = unchecked_names(unchecked);
+    match unchecked.first().and_then(|u| u.check_refuses.as_ref()) {
+        None => format!(
+            "warning: a trace doesn't decide {names}; `spock check` does, on the whole \
+             reachable graph\n"
+        ),
+        Some(refuses) => format!(
+            "warning: nothing decides {names} on this model: a trace doesn't, and `spock \
+             check` refuses the model, for {} with {}\n",
+            refuses.property,
+            refuses.setting.code()
+        ),
     }
-    for u in refused {
-        let why = u.check_refuses.unwrap_or_default();
-        out += &format!(
-            "warning: nothing decides {} ({}) on this model: a trace doesn't, and `spock \
-             check` refuses it ({why})\n",
-            u.name,
-            u.needs.name()
-        );
-    }
-    out
 }
 
 /// `p (liveness), q (past)`: `unchecked` for a gate's error.

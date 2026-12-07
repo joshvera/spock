@@ -152,7 +152,7 @@ fn a_violation_says_what_it_means_outside_the_checked_bounds() {
     );
     assert_eq!(out.status.code(), Some(12));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("the run left the bounds it checked"), "{stdout}");
+    assert!(stdout.contains("the run left the bounds it explored"), "{stdout}");
 }
 
 const FIXTURE: &str = "crates/spock/tests/fixtures/unchecked.spock";
@@ -187,12 +187,18 @@ fn the_warning_says_when_spock_check_refuses_the_property_too() {
     assert_eq!(out.status.code(), Some(0));
     let unchecked = &report(&out)["unchecked"][0];
     assert_eq!(unchecked["needs"], "past");
-    let why = unchecked["check_refuses"].as_str().expect("check refuses it");
-    assert!(why.contains("constraints"), "{why}");
+    assert_eq!(
+        unchecked["check_refuses"],
+        json!({ "setting": "constraints", "property": "State::past_only" })
+    );
 
     let text = spock(&[FIXTURE, "-", "--model", "past_bounded"], &counting());
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("nothing decides State::past_only (past) on this model"), "{stdout}");
+    assert!(
+        stdout.contains("refuses the model, for State::past_only with constraints"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("`spock check` does"), "{stdout}");
 }
 
@@ -202,7 +208,7 @@ fn the_bounds_note_is_only_on_a_violation_past_the_initial_state() {
         let out = spock(&[FIXTURE, "-", "--model", model], input);
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let note = "note: where `spock check` passes";
+    let note = "a finding about the model first";
     let (code, out) = text("mixed", &counting());
     assert_eq!(code, Some(12));
     assert!(out.contains(note), "{out}");
@@ -230,4 +236,41 @@ fn a_gate_prints_nothing_on_a_run_that_fails_first() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout.contains("gates failed"), "{stdout}");
     }
+}
+
+#[test]
+fn check_refusing_the_model_for_one_property_leaves_every_one_undecided() {
+    let out = spock(&[FIXTURE, "-", "--model", "refused", "--json"], &counting());
+    assert_eq!(out.status.code(), Some(0));
+    let refuses = json!({ "setting": "fairness", "property": "State::can_finish" });
+    let got = report(&out);
+    assert_eq!(got["unchecked"][0]["name"], "State::live");
+    assert_eq!(got["unchecked"][0]["check_refuses"], refuses);
+    assert_eq!(got["unchecked"][1]["check_refuses"], refuses);
+    let text = spock(&[FIXTURE, "-", "--model", "refused"], &counting());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(!stdout.contains("`spock check` does"), "{stdout}");
+}
+
+#[test]
+fn the_bounds_note_names_a_constraint_only_when_it_cut_before_the_violation() {
+    let bounds = |model: &str| {
+        let out = spock(&[FIXTURE, "-", "--model", model, "--json"], &counting());
+        assert_eq!(out.status.code(), Some(12), "{model}");
+        report(&out)["outcome"]["outside_bounds"].clone()
+    };
+    // x = 2 is outside `low`, and x = 3 violates `small`: the check never explored it.
+    assert_eq!(bounds("cut"), json!({ "constraint": "State::low", "state": 2 }));
+    assert_eq!(bounds("step_cut"), json!({ "constraint": "State::slowly", "state": 2 }));
+    // x = 3 is the first state outside `small` and violates it: the check would see it.
+    assert_eq!(bounds("same"), json!({ "constraint": null, "state": null }));
+    let text = spock(&[FIXTURE, "-", "--model", "cut"], &counting());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("state 3 of the behavior (line 3) breaks the constraint State::low"),
+        "{stdout}"
+    );
+    let text = spock(&[FIXTURE, "-", "--model", "same"], &counting());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("if `spock check` fails on this model too"), "{stdout}");
 }

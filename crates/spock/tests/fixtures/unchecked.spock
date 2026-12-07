@@ -21,6 +21,10 @@ impl State {
     }
     fn past_only() -> Temporal { always(State::moved ==> once(State::started)) }
     fn starts_at_one() -> Temporal { |s: State| s.x == 1 }
+    fn low(self) -> Bool { self.x < 2 }
+    fn slowly(self, next: State) -> Bool { next.x < 2 }
+    fn live() -> Temporal { eventually(State::done) }
+    fn can_finish() -> Temporal { possibly(State::done) }
 }
 model base { init = State::init; next = State::next; deadlock = false; }
 model mixed { ..base; properties = [State::mixed_live]; }
@@ -29,3 +33,11 @@ model binder { ..base; properties = [State::binder]; }
 model past_bounded { ..base; properties = [State::past_only]; constraints = [State::small]; }
 // The initial state violates the property: no bound explains that.
 model initial { ..base; invariants = [State::small]; properties = [State::starts_at_one]; }
+// `spock check` explores up to x = 1 and checks x = 2, which passes: the run left the bound.
+model cut { ..base; invariants = [State::small]; constraints = [State::low]; }
+model step_cut { ..base; invariants = [State::small]; step_constraints = [State::slowly]; }
+// The violating state is the first outside the bound: `spock check` checks it, so the bound
+// didn't hide it.
+model same { ..base; invariants = [State::small]; constraints = [State::small]; }
+// `spock check` refuses the model for the branching property: the liveness one is undecided too.
+model refused { ..base; properties = [State::live, State::can_finish]; fairness = [weakly_fair(|s: State| s.incr())]; }

@@ -6,7 +6,11 @@ use rustc_hash::FxHashSet;
 use spock_ir::Model;
 
 use super::{MonitorBits, MonitorPlan, UserStep};
-use crate::{live::Graph, properties::Needs, rt::Error};
+use crate::{
+    live::Graph,
+    properties::{Needs, Setting},
+    rt::Error,
+};
 
 /// The base graph's size bound does not bound the number of histories per state.
 const DEFAULT_PRODUCT_LIMIT: u64 = 1_000_000;
@@ -22,12 +26,17 @@ pub(crate) struct Failure {
 /// Refuse settings for which checking all prefixes of this graph would not
 /// establish safety in the model. Call at setup even if Init yields no states.
 pub(crate) fn check_model(model: &Model) -> Result<(), Error> {
-    match Needs::Past.check_refuses(model) {
-        Some(why) => {
-            Err(Error::new(format!("cannot check pure-past safety: {why}")).at(model.span))
+    let why = match Needs::Past.check_refuses(model) {
+        None => return Ok(()),
+        Some(Setting::Symmetry | Setting::View) => {
+            "symmetry and views can merge unequal user states"
         }
-        None => Ok(()),
-    }
+        Some(Setting::Constraints) => "the graph omits successors cut by state or step constraints",
+        Some(Setting::Fairness) => {
+            "the check does not restrict prefixes to those with fair extensions"
+        }
+    };
+    Err(Error::new(format!("cannot check pure-past safety: {why}")).at(model.span))
 }
 
 /// Check all designated `always` roots in a single product search. The caller

@@ -20,7 +20,7 @@ use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, T
 
 mod logs;
 
-pub use crate::properties::{Needs, Unchecked};
+pub use crate::properties::{CheckRefuses, Needs, Setting, Unchecked};
 pub(crate) use logs::validate_logs;
 pub use logs::{Cut, LogsReport, Search, Stats};
 

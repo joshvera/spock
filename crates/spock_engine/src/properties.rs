@@ -53,15 +53,45 @@ pub(crate) struct Lowered<'p> {
 pub struct Unchecked {
     pub name: String,
     pub needs: Needs,
-    /// Why `spock check` refuses it on this model too, if it does: then nothing decides it
-    /// here, and the model must drop the setting to have it checked.
-    pub check_refuses: Option<&'static str>,
+    /// Why `spock check` doesn't decide it on this model either, if it doesn't: then
+    /// nothing decides it here.
+    pub check_refuses: Option<CheckRefuses>,
 }
 
-impl Unchecked {
-    fn new(property: &Property, needs: Needs, model: &Model) -> Unchecked {
-        let check_refuses = needs.check_refuses(model);
-        Unchecked { name: property.name.clone(), needs, check_refuses }
+/// Why `spock check` decides no property on a model: it refuses the model for one of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckRefuses {
+    /// The model setting it refuses the property with.
+    pub setting: Setting,
+    /// The property it refuses, which stops it before every other.
+    pub property: String,
+}
+
+/// A model setting `spock check` refuses some kinds of property with (RFD0012, RFD0007).
+/// Its code in reports is [`Setting::code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Setting {
+    Symmetry,
+    View,
+    Constraints,
+    Fairness,
+}
+
+impl Setting {
+    /// Its code in reports, JSON's too: a stable name, not prose.
+    pub fn code(self) -> &'static str {
+        match self {
+            Setting::Symmetry => "symmetry",
+            Setting::View => "view",
+            Setting::Constraints => "constraints",
+            Setting::Fairness => "fairness",
+        }
+    }
+}
+
+impl Serialize for Setting {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.code())
     }
 }
 
@@ -92,36 +122,50 @@ impl Needs {
         }
     }
 
-    /// Why `spock check` doesn't check a property of this kind on `model`, if it doesn't:
-    /// the one place these refusals are decided, which the search reports in its errors.
-    pub fn check_refuses(self, model: &Model) -> Option<&'static str> {
+    /// The setting of `model` `spock check` refuses a property of this kind with, if any:
+    /// the one rule these refusals follow, which the search reports in its errors (a random
+    /// model with any of them is an error of the spec, for trace too).
+    pub fn check_refuses(self, model: &Model) -> Option<Setting> {
         let symmetry = !model.symmetry.is_empty();
         let constraints = !model.constraints.is_empty() || !model.step_constraints.is_empty();
         let fairness = !model.fairness.is_empty();
         match self {
-            Needs::Liveness if symmetry => Some("liveness under symmetry"),
+            Needs::Liveness if symmetry => Some(Setting::Symmetry),
             Needs::Liveness | Needs::Probability => None,
-            Needs::Branching if symmetry => Some("symmetry"),
-            Needs::Branching if fairness => Some("model fairness"),
-            Needs::Branching if constraints => Some("state or step constraints"),
+            Needs::Branching if symmetry => Some(Setting::Symmetry),
+            Needs::Branching if fairness => Some(Setting::Fairness),
+            Needs::Branching if constraints => Some(Setting::Constraints),
             Needs::Branching => None,
-            Needs::Past if symmetry || model.view.is_some() => {
-                Some("symmetry and views can merge unequal user states")
-            }
-            Needs::Past if constraints => {
-                Some("the graph omits successors cut by state or step constraints")
-            }
-            Needs::Past if fairness => {
-                Some("the check does not restrict prefixes to those with fair extensions")
-            }
+            Needs::Past if symmetry => Some(Setting::Symmetry),
+            Needs::Past if model.view.is_some() => Some(Setting::View),
+            Needs::Past if constraints => Some(Setting::Constraints),
+            Needs::Past if fairness => Some(Setting::Fairness),
             Needs::Past => None,
         }
+    }
+}
+
+/// `unchecked`'s [`CheckRefuses`]: `spock check` refuses the whole model for the first
+/// property it refuses, so every property of the list is undecided then, not only that one.
+fn refused_by_check(unchecked: &mut [Unchecked], model: &Model) {
+    let first = unchecked.iter().find_map(|u| {
+        let setting = u.needs.check_refuses(model)?;
+        Some(CheckRefuses { setting, property: u.name.clone() })
+    });
+    for u in unchecked {
+        u.check_refuses = first.clone();
     }
 }
 
 impl Serialize for Needs {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(self.name())
+    }
+}
+
+impl Unchecked {
+    fn new(property: &Property, needs: Needs) -> Unchecked {
+        Unchecked { name: property.name.clone(), needs, check_refuses: None }
     }
 }
 
@@ -237,7 +281,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     for property in properties {
         if let Temporal::Probability(op, f) = property.formula {
             probability.push((property.name.as_str(), op, f));
-            unchecked.push(Unchecked::new(property, Needs::Probability, &program.model));
+            unchecked.push(Unchecked::new(property, Needs::Probability));
             continue;
         }
         let needs = if matches!(property.formula, Temporal::Branch(_)) {
@@ -248,7 +292,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             None
         };
         if let Some(needs) = needs {
-            unchecked.push(Unchecked::new(property, needs, &program.model));
+            unchecked.push(Unchecked::new(property, needs));
             continue;
         }
         let mut parts = Vec::new();
@@ -283,7 +327,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             }
         }
         if !liveness.is_empty() {
-            unchecked.push(Unchecked::new(property, Needs::Liveness, &program.model));
+            unchecked.push(Unchecked::new(property, Needs::Liveness));
             let (name, locals) = (property.name.clone(), property.locals.len());
             live.properties.push(Liveness { name, locals, parts: liveness });
         }
@@ -294,6 +338,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live.fairness.push(fair);
         }
     }
+    refused_by_check(&mut unchecked, &program.model);
     Ok(Lowered {
         program: Cow::Owned(lowered),
         initial,

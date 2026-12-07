@@ -10,8 +10,9 @@ use spock_ir::Program;
 /// Where a violating behavior left the model's checked bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Bounds {
-    /// The constraint or step constraint the behavior first breaks, at `state`. None when it
-    /// breaks none (or the model has none): then constants or an incomplete search are left.
+    /// The constraint or step constraint the behavior first breaks, at `state`, before the
+    /// violating state. None when it breaks none there (or the model has none): then the
+    /// check failed too, or constants, symmetry or an incomplete search are left.
     pub constraint: Option<String>,
     /// The state of the reported behavior, from 0, that breaks it, or the state after the
     /// step that breaks a step constraint.
@@ -21,7 +22,7 @@ pub struct Bounds {
 impl Bounds {
     /// The bounds an invariant or step-property violation left, or None for any other
     /// outcome and for a violation by an initial state, which no bound of `spock check`
-    /// leaves out: its constants differ, or the check didn't pass.
+    /// leaves out, and when re-checking the behavior against the constraints fails.
     pub fn of(program: &Program, outcome: &Outcome) -> Option<Bounds> {
         let behavior = match outcome {
             Outcome::InvariantViolated { behavior, .. }
@@ -31,21 +32,25 @@ impl Bounds {
         if behavior.len() <= 1 {
             return None;
         }
-        let (constraint, state) = match first_outside(program, behavior) {
-            Some((name, state)) => (Some(name), Some(state)),
-            None => (None, None),
+        // `spock check` checks a state outside its constraints, and explores none after it:
+        // only a breach before the violating state hid the violation from it. A re-check
+        // that fails says nothing either way, so the report says nothing of bounds.
+        let violating = behavior.len() - 1;
+        let (constraint, state) = match first_outside(program, behavior).ok()? {
+            Some((name, state)) if state < violating => (Some(name), Some(state)),
+            _ => (None, None),
         };
         Some(Bounds { constraint, state })
     }
 }
 
-/// The first constraint `behavior` breaks, and the state where: the behavior checked as a
-/// trace against the model with its constraints as its only invariants and step properties,
-/// every step logged.
-fn first_outside(program: &Program, behavior: &[Matched]) -> Option<(String, usize)> {
+/// The first constraint `behavior` breaks, and the state where, or None: the behavior
+/// checked as a trace against the model with its constraints as its only invariants and step
+/// properties, every step logged. An error when that check can't read or match the behavior.
+fn first_outside(program: &Program, behavior: &[Matched]) -> Result<Option<(String, usize)>, ()> {
     let model = &program.model;
     if model.constraints.is_empty() && model.step_constraints.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut bounded = program.clone();
     let model = &mut bounded.model;
@@ -62,11 +67,13 @@ fn first_outside(program: &Program, behavior: &[Matched]) -> Option<(String, usi
         .iter()
         .map(|line| format!("{line}\n"))
         .collect();
-    let trace = spock_types::trace(&bounded, "<behavior>", &text).ok()?;
+    let trace = spock_types::trace(&bounded, "<behavior>", &text).map_err(drop)?;
     let options = spock_engine::trace::Options::default();
     match spock_engine::validate(&bounded, &trace, &options).outcome {
         Outcome::InvariantViolated { name, at, .. }
-        | Outcome::PropertyViolated { name, at, .. } => Some((name, at)),
-        _ => None,
+        | Outcome::PropertyViolated { name, at, .. } => Ok(Some((name, at))),
+        Outcome::Matches { .. } => Ok(None),
+        // A behavior of the model is one of the bounded model's: a bug, said nothing of.
+        Outcome::Diverges { .. } | Outcome::Error { .. } => Err(()),
     }
 }

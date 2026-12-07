@@ -407,13 +407,15 @@ Each such property is listed in the report's `unchecked`, as `{name, needs,
 check_refuses}`, `needs` one of `liveness`, `branching`, `past` and `probability`, in the
 JSON report, in the text report (a warning after the summary), in a session's `finish`
 answer, and in the `spock_trace` library's `Matched::unchecked`. A property whose safety
-parts are checked and whose liveness part isn't is listed too. `check_refuses` is why
-`spock check` doesn't decide it on this model either, or null: past properties with
-symmetry, views, constraints or fairness, branching properties with symmetry, fairness or
-constraints, and liveness under symmetry (`Needs::check_refuses`, the rule the search's own
-refusals use). Then nothing decides it, and the warning says so rather than point at `spock
-check`. The check passes on the rest: this is RFD0015's rule that a report never implies a
-property was checked because it exists in source. The list is of the model alone, computed
+parts are checked and whose liveness part isn't is listed too. `check_refuses` is null when
+`spock check` decides them on this model, and otherwise `{setting, property}`: `spock check`
+refuses past properties with symmetry, a view, constraints or fairness, branching properties
+with symmetry, fairness or constraints, and liveness under symmetry (`Needs::check_refuses`,
+the rule the search's own refusals follow), and a refusal stops it on the whole model. So
+when one listed property is refused, every entry carries that refusal, `setting` one of
+`symmetry`, `view`, `constraints` and `fairness` and `property` the one refused, and the
+warning says nothing decides them rather than point at `spock check`. The check passes on
+the rest: this is RFD0015's rule that a report never implies a property was checked because it exists in source. The list is of the model alone, computed
 once per run. A model whose properties don't lower is an error of the check, and lists
 none.
 
@@ -441,11 +443,16 @@ run left the bounds the check explored:
 Either the bound hid a bug the model has, or the property is wrong outside it; fix the
 model or widen its bounds before blaming the system. The report says this after the
 summary of a violation, and in JSON as `outcome.outside_bounds`: `{constraint, state}`, the
-first constraint or step constraint the reported behavior breaks and the index of its state
-in `behavior` (for a step constraint, the state after the step), found by checking that
-behavior against the model with its constraints as its only invariants and step
-properties; both null when it breaks none, leaving constants or an incomplete search. It is
-absent for a violation by an initial state, which no bound of the search leaves out. The
+first constraint or step constraint the reported behavior breaks before its violating state
+and the index of the state that breaks it in `behavior` (for a step constraint, the state
+after the step). It is found by checking that behavior against the model with its
+constraints as its only invariants and step properties. Only a breach before the violating
+state counts: `spock check` checks a state outside its constraints and explores none after
+it, so a violation by the first state outside them is one it reports. Both are null when no
+such breach exists: then either `spock check` fails on the model too, or constants,
+symmetry or an incomplete search are left, and the text says so. `outside_bounds` is absent
+for a violation by an initial state, which no bound of the search leaves out, and when that
+re-check can't match the behavior. The
 verdict is existential over the states the run could be in, so with hidden steps or partial
 observation it names a possible behavior, not the one the system took (RFD0015).
 
@@ -622,7 +629,7 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 `unmatched_receives` (each `{log, line, id}`) in `logs` mode; `outcome` with its `kind` as above,
 `line`, and in `logs` mode `log`, and on a violation `outside_bounds`; `unchecked`, the
 properties the check doesn't decide (What a trace checks), each `{name, needs,
-check_refuses}`, empty when the check loaded no model or couldn't lower its properties;
+check_refuses}` (`check_refuses` null or `{setting, property}`), empty when the check loaded no model or couldn't lower its properties;
 `states`, `matched`, `most`, `generated`, `seconds`;
 `behavior`, each state with its `line` (and `log`); `coverage` for one trace searched
 breadth first; and in `logs` mode, on a divergence, `frontier`: each furthest cut's
