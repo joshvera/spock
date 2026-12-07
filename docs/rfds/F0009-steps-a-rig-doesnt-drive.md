@@ -9,9 +9,9 @@
   [extensions](F0001-fork-extensions.md)), [F0004](F0004-concurrent-drivers.md) (whose Future
   possibilities defer "Steps a rig doesn't drive" to its own RFD)
 
-Code references are to `test-generation` at 8abb309 plus this branch's commit 5bf75e1, and to
-conformance-testbed branch `claude/project-thread-sa8h4a` at 1e0f507 (harness and the
-job-queue rig). No TLC, Apalache or generic checker is involved.
+Code references are to `test-generation` at 8abb309 plus this branch's commits 5bf75e1 and
+b64ed03, and to conformance-testbed branch `claude/project-thread-sa8h4a` at 62f7732 (harness
+and the job-queue rig). No TLC, Apalache or generic checker is involved.
 
 ## Summary
 
@@ -36,8 +36,11 @@ Implemented in this slice:
 3. In the testbed harness: `Target::own`, `Target::wait`, `Waited`, the waits, and
    `Kind::Quiescent` (§4).
 4. A job-queue rig with pre-registered blind mutants (§5). The first pre-registered run fell
-   below its bar (1 of 4 silent mutants); the harness change that analysis found, run on a
-   fresh set, killed 3 of 4 with no clean failure in 1,000 runs.
+   below its bar (1 of 4 silent mutants). After the harness change that analysis found, a
+   second blind set killed 3 of 4 with no clean failure in 1,000 runs. The second agent wrote
+   the same three bug shapes as the first, so this shows the harness catches those shapes, not
+   others; and the rig has no hidden actions, so the environment half of the design is tested
+   only by engine unit tests.
 
 Proposed, not built: `must_move` for rigs that can only say "nothing came in time", background
 driven actions during a wait, unnamed wait lines, ownership by action instance, free-running
@@ -88,7 +91,9 @@ Rules, checked by `spock_ir::validate` (`crates/spock_ir/src/validate.rs:669`):
   below applies and every existing model behaves as before.
 
 Ownership is by leaf action. A closure or wrapper action that calls others (`work`, `end`,
-`next`) belongs to whoever owns the actions it reaches (`crates/spock_engine/src/trace/owes.rs`).
+`next`) belongs to whoever owns the actions it reaches. A leaf that a driven or environment
+action takes a step of is theirs, even where the system's actions call it too, so a fairness of
+it is assumed, not owed: that errs toward owing less (`crates/spock_engine/src/trace/owes.rs`).
 
 ### 2.1 The system's fairness
 
@@ -99,8 +104,8 @@ an input action only assumes the environment keeps sending").
 
 A fairness over actions of different owners, such as `weakly_fair(State::next)`, cannot be
 split without weakening it, since WF of a disjunction is weaker than the WFs of its disjuncts.
-`owes` refuses such a model and names the condition, so the author splits it. 16 of the 62 fork
-specs with fairness use `weakly_fair(State::next)`.
+`owes` refuses such a model and names the condition, so the author splits it. 15 of the 62 fork
+specs with fairness write a fairness of `next`.
 
 ## 3. The engine: `owes`, `mark`, `rewind`
 
@@ -111,8 +116,16 @@ for the run so far. Let F be the frontier: the states the run could be in after 
 closed under hidden steps (RFD0008). For each c in F, take the closure of c under environment
 steps only. Then:
 
-- c **owes** if one condition of Φ_sys is enabled in every state of that closure;
+- c **owes** if the closure has no cycle and one condition of Φ_sys is enabled in every state
+  of it;
 - c is **free** if some state of that closure enables no condition of Φ_sys.
+
+The cycle rule is needed because an environment step may also be a step of a fair own action
+(the same transition under two names): a cycle of them satisfies the fairness while the
+system stays put. Deciding owing over a cycle needs RFD0006's fair-cycle search, which this
+slice does not do, so such a c does not owe. Without a cycle, every environment-only
+continuation from c ends stuttering in some state of the closure, where the condition is
+enabled and, from then on, never taken.
 
 `holds` is **All** when every c owes, **None** when every c is free, and **Some** otherwise
 (including a c that is neither, which an environment cycle alternating obligations can make).
@@ -141,9 +154,10 @@ own, visible or hidden, at any future time.
 1. The system's abstract state c is in F, by frontier completeness (RFD0008).
 2. Its continuation is environment steps only, then stuttering: the test gives nothing and
    the system does nothing.
-3. c owes: some condition of Φ_sys is enabled in every state that continuation can reach and
-   is never taken. A weakly or strongly fair condition continuously enabled and never taken is
-   broken.
+3. c owes, so its environment closure is acyclic: the continuation takes finitely many
+   environment steps and then stutters forever in a state where some condition of Φ_sys is
+   enabled. A weakly or strongly fair condition enabled forever from some point and never
+   taken after it is broken.
 
 So no behavior of the model that satisfies its system fairness matches the run plus its
 certified tail. This is Lynch and Tuttle's rule for fair finite executions (an execution
@@ -186,9 +200,12 @@ pub enum Waited { Stepped(Input), Idle, Elapsed, Unsupported }
 - after every probe the system **took**, on the probed clone: a probe's state is a state of
   the run.
 
+Waits at the run's own states are never skipped as seen: states the model cannot tell apart
+may differ in what the system has armed. Waits after probes follow the probes' own dedup.
+
 Each wait marks the session, pushes each `Stepped` line (a line no behavior takes fails as
 usual), and stops on `Idle` (ask `owes`), `Elapsed` (counted, never a failure), `Unsupported`,
-or 64 own steps ("busy", counted). Then it rewinds.
+or 64 own steps ("busy", counted). Then it rewinds, on every path.
 
 A copy that took own steps is thrown away. A copy that was idle without a step is **kept**:
 the model cannot tell it from the system before the wait, and a real system sits there
@@ -212,9 +229,10 @@ system took. The final verdict judges the inputs the run actually took.
 | `Unsupported` | – | unsupported | pass, counted |
 
 A `Quiescent` failure's signature has `whys = {"quiescent"}`, the unmet obligations' action
-names as `fields`, and as its trigger the last input before the wait (the refused or taken
-probe, for a wait after a probe), so F0003's slippage check tells a lost timer from a lost
-wakeup.
+names as `fields`, and as its trigger the test's last input before the wait (the refused or
+taken probe, for a wait after a probe); the own steps taken during the wait are in its detail.
+So a lost wakeup (owes `start`) and a lost timer (owes `retry`) have different signatures; two
+bugs that leave the same obligation unmet after the same input do not.
 
 ## 5. Evaluation: a job queue
 
@@ -270,12 +288,24 @@ worker (`consensus::jobs_v2`):
 | L1 fails forever | survives (1,270 busy) | survives | survives |
 
 The 1,000-run clean W check failed 0 runs over 19,616 waits, none inconclusive. The bar is
-met. The caveat: the second agent wrote the same three bug shapes as the first, so v2 shows
-the frozen harness catches these shapes written afresh, not that it catches other shapes.
+met, with two caveats. The second agent got the same brief and wrote the same three bug shapes
+as the first (per-tick wakeup coalescing, no timer on the last allowed failure, a refused
+re-enqueue dropping the timer), so the kill counts equal the fitted run's: v2 shows the frozen
+harness catches these shapes written afresh, not other shapes. And the rig has no hidden
+actions, so the frontier is always one state, `Some` cannot occur, and the inconclusive bar is
+vacuous here.
 
-W0 is the control that matters: with the same waits and no certificate, every silent mutant
-survives, and S2 and S4 show up only as inconclusive counts. D, today's style, cannot see any
-of them: forcing the worker's steps runs the job the worker would have dropped.
+The controls cannot fail on silence by construction: W0 never fails an `Elapsed`, and D's
+forced steps bypass the wakeups and timers the bugs live in. They show that none of these bugs
+breaks a step of the model, so only the quiescence verdict sees them. A hand-written
+drain-and-assert oracle would catch the same bugs; quiescence derives that oracle from the
+model's fairness, with no per-target code.
+
+**v2.1, after review.** The review found waits at the run's states were skipped when another
+run had seen the same observed state, so kills depended on sharing the seen set (LostWakeup
+13 per run, 2 shared). With waits at every visit (§4.1) and spock b64ed03, the v2 bugs give
+13, 85 and 64 kills per run and 13, 81 and 64 with the seen set shared; the clean check fails
+0 of 1,000 runs over 20,701 waits (`specs/jobs/PREREG.md`).
 
 ## 6. What it misses
 
@@ -304,6 +334,10 @@ of them: forcing the worker's steps runs the job the worker would have dropped.
 - **Free mode**: own steps at any time, through F0004 lanes joined to the system's log.
 - **`Waited` generated by `spock types --driver`**, as `Applied` and `DriverError` are.
 - **The Typed TLA lemma** for §3.3, on top of `frontier_sound_and_complete`.
+- **Fair-cycle `owes`** over a cyclic environment closure, which this slice answers
+  conservatively (not owing).
+- **A rig with hidden environment and system steps**, so that the frontier, `Some` and the
+  inconclusive rate are measured, not only unit-tested.
 - **A real target.** No rig outside the job queue has own actions. Star's Durable Object alarms
   and QuePaxa's timers are the candidates F0004's research names.
 
@@ -316,6 +350,8 @@ of them: forcing the worker's steps runs the job the worker would have dropped.
    changes the model's meaning.
 3. Should a kept idle copy also be kept after `Elapsed`? Not without a certificate: the system
    may still be working.
+4. `Session::rewind` trusts its mark; only `spock trace --session` checks that one was taken.
+   Should the library check it too?
 
 ## References
 
