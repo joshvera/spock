@@ -1,9 +1,8 @@
 # F0006 - Guard cases in lanes on separate keys (exploration)
 
 - Feature Name: `keyed_case_lanes`
-- Status: **Reopened, under review** (2026-12-06). Stage 1 met its closing rule only
-  through the baseline. F0004 alone missed the bar on two of three bugs, and (b) itself was
-  never run. Stage 1b below is the deciding test.
+- Status: **Stage 1b met its rule; a feature RFD for (b) is warranted, as a complement to
+  walks** (2026-12-07, Stage 1b result). Not built yet.
 - Number: F0006 (fork-only)
 - Author: Josh Vera (drafted with Claude; nothing here is measured beyond what F0004's
   Evidence reports)
@@ -48,10 +47,72 @@ What stage 1 does show: assertions on implementation state F0004 can't see catch
 this class. That is an oracle question, on a separate axis from (b); see F0004's Future
 possibilities.
 
-## Stage 1b: the deciding test
+## Stage 1b result
 
-This test is built on the striped crate, as Fable proposed. It is pre-registered here
-before it is built.
+Stage 1b ran as pre-registered in conformance-testbed's `crates/drivers/striped`
+(`PREREG_1B.md`). An adversarial review followed, then a second, pre-registered check on
+fresh seeds, both described below.
+
+**Setup.**
+- **Model:** four accounts, `CAP = 8`. Walks reached the deposit cap in 1-2% of runs.
+- **Arm B's cases:** 32, the 5 guard cases with a prefix and every renaming of their
+  accounts, each confirmed by `spock cases check`.
+- **Bugs:** three class bugs, written blind, each coupling accounts the model keeps apart
+  and doing harm only near a limit:
+  - `hot_mask`: a store-wide "half full" bitmask lets deposits skip the cap check;
+  - `floor_cache`: a per-stripe cache of available funds;
+  - `slack_cache`: a per-stripe cache of cap headroom.
+- **Gates:** on the correct store, every arm had 0 trace failures, 0 misses and 0 assertion
+  failures.
+
+**First run** (seeds 1-100, two reruns, `k = 4`):
+- B caught `hot_mask` in 10 and 12 seeds, against 0 and 0 for A.
+- That met the bar, only just.
+- The review found:
+  - the reruns share seeds, so they aren't independent;
+  - B's packer stopped at the first conflicting case, so most groups ran alone;
+  - A is the weakest reasonable walk, since it spreads its inputs over every account.
+
+**Check 2** (seeds 101-200, `k = 4`). B's packer now skips conflicts. A2 is new: walks
+confined to a seeded pair of accounts. Seeds caught out of 100, trace column (the
+assertions added nothing for the class bugs):
+
+| Bug | A (walks) | A2 (walks on two accounts) | B (keyed guard cases) | C (case + other-key walks) |
+|---|---|---|---|---|
+| `hot_mask` | 0 | 5 | 21 | 4 |
+| `slack_cache` | 0 | 24 | 7 | 9 |
+| `floor_cache` | 7 | 1 | 0 | 1 |
+| `lost_update` (control) | 69 | 98 | 0 | 92 |
+| `overdraft` (control) | 40 | 27 | 0 | 18 |
+| `held_leak` (control) | 7 | 13 | 0 | 5 |
+
+**Verdict.** B beats A and A2 by at least 10 on `hot_mask` (21 against 0 and 5). That
+meets the rule, so (b) earns a feature RFD. The strategies catch different bugs:
+
+- **Keyed guard cases** reach guard-boundary states that walks rarely reach. `hot_mask` needs
+  an account above half the cap while another stripe changes; B's catches are all its
+  aimed last inputs, and all came from groups with more than one lane.
+- **Concentrated walks** make the same-key overlaps that guard cases on separate keys never
+  make. They also catch `slack_cache` best.
+- **Uniform walks** (F0004 as specified) are the weakest arm here on everything but
+  `floor_cache`.
+
+**What the feature RFD must say.**
+- (b) complements walks and never replaces them. B caught nothing that needs two
+  operations on one account.
+- Its yield is low: about 1 seed in 5 on the one bug it wins.
+- It pays only where guards are deep relative to walk length and the implementation shares
+  state across keys.
+- Grouping is capped by the number of keys.
+- One store, and bugs written by an agent of the same model told what class to write:
+  real-system evidence (raft-rs, a sharded store) should come before it merges.
+
+**For F0004.** Walks confined to fewer keys beat uniform walks on most bugs here. Weighting
+or confining walks is a cheap change to F0004's walks, independent of (b).
+
+## Stage 1b: the deciding test (as pre-registered)
+
+This test is built on the striped crate, as Fable proposed.
 
 - **Model.** Four accounts over two stripes, `CAP = 8`, `n` in 1..=2.
   - The guard boundaries must be rare for walks: on the correct store, at least two guards

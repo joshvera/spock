@@ -11,7 +11,7 @@
 - Builds on: [RFD0008](RFD0008-trace-validation.md) (`--strict`, several logs),
   [F0001](F0001-fork-extensions.md) (case files, probes, driver contract v2)
 - Followed by: [F0006](F0006-keyed-case-lanes.md), guard cases in lanes on separate keys
-  (an exploration, under review)
+  (explored; a complement to walks, feature RFD warranted)
 
 ## Summary
 
@@ -743,8 +743,13 @@ order:
   could run its own assertions on a consistent snapshot after each lane step and at the
   barrier, and report them beside the trace verdict. Such a failure is the rig's claim, not
   a model verdict. This is a different question from which inputs to give, which is F0006's.
-- **Guard cases in lanes on separate keys** (F0006, reopened): whether a different input
-  strategy reaches deep guard boundaries under concurrency that walks rarely reach.
+- **Guard cases in lanes on separate keys** (F0006): a different input strategy that
+  reached deep guard boundaries under concurrency that walks rarely reach. In F0006's stage
+  1b it caught a bug that uniform walks never did, and none that needs two operations on
+  one key. It complements walks; a feature RFD is warranted.
+- **Concentrated walks.** In the same experiment, walks confined to a seeded pair of keys
+  beat uniform walks on most bugs. Weighting or confining a lane's draws is a small change
+  to Walks, to measure on raft-rs.
 - **Probing from the barrier's state.** A rig that can snapshot and restore its system
   could probe every input from the barrier's own state, as F0001 does per state, instead of
   in sequence.
