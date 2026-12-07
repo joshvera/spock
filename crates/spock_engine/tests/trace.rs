@@ -1245,6 +1245,51 @@ fn a_session_answers_an_event_at_a_time_as_validate_does_the_trace() {
 }
 
 #[test]
+fn a_peek_answers_as_a_push_and_leaves_the_session_as_it_was() {
+    let program = lost_update();
+    let mut reads_hidden = lost_update();
+    reads_hidden.model.hidden = vec![ActionId(1)];
+    let mut rng = Rng(0x9ee_c0de);
+    let (mut took, mut refused) = (0, 0);
+    for case in 0..300 {
+        let events = random_trace(&mut rng);
+        let program = if case % 3 == 2 { &reads_hidden } else { &program };
+        let mut peeking = Session::open(program, &Options::default()).expect("it compiles");
+        let mut pushing = Session::open(program, &Options::default()).expect("it compiles");
+        for (i, event) in events.iter().enumerate() {
+            // Each event is peeked, from the start too, then pushed: the peek answers as the
+            // push does, and the session that peeked goes on as the one that didn't.
+            let peeked = peeking.peek(event).map_err(answer);
+            assert_eq!(peeking.matched(), i, "case {case}: event {i}");
+            let pushed = pushing.push(event).map_err(answer);
+            assert_eq!(peeked, pushed, "case {case}: event {i}");
+            if pushed.is_err() {
+                refused += 1;
+                break;
+            }
+            took += 1;
+            peeking.push(event).expect("the push took it");
+            let (ours, theirs) = (peeking.behavior(), pushing.behavior());
+            assert_eq!(ours.expect("a stack"), theirs.expect("a stack"), "case {case}");
+        }
+        assert_eq!(peeking.finish().outcome, pushing.finish().outcome, "case {case}");
+        // A reset session takes the trace as a fresh one does.
+        peeking.reset();
+        assert_eq!(peeking.matched(), 0);
+        let mut fresh = Session::open(program, &Options::default()).expect("it compiles");
+        for event in &events {
+            let (ours, theirs) =
+                (peeking.push(event).map_err(answer), fresh.push(event).map_err(answer));
+            assert_eq!(ours, theirs, "case {case}: after a reset");
+            if ours.is_err() {
+                break;
+            }
+        }
+    }
+    assert!(took > 300 && refused > 30, "{took} took, {refused} refused");
+}
+
+#[test]
 fn an_event_a_session_refuses_leaves_it_as_it_was() {
     let program = load(COUNTER, "two");
     let events = read(

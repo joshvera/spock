@@ -598,19 +598,9 @@ impl Session {
             }
         }
         drop((vm, heap));
-        let nodes =
-            Nodes { vars: compiled.vars, slots: Vec::new(), args: Vec::new(), nodes: Vec::new() };
         let any_hidden = hidden.contains(&true);
         let max_states = options.max_states;
-        let progress = Progress {
-            events: Vec::new(),
-            lines: Vec::new(),
-            matched: 0,
-            nodes,
-            states: Vec::new(),
-            generated: 0,
-            most: 0,
-        };
+        let progress = Progress::new(compiled.vars);
         let log = program.model.log.map(|id| id.0);
         let model = Model { program, store, compiled, steps, hidden, any_hidden, log, max_states };
         Ok((model, progress))
@@ -628,6 +618,27 @@ impl Session {
             let outcome = no_stack(no, Some(progress.events.len()));
             Err(progress.report(started, outcome))
         })
+    }
+
+    /// Whether `event`, the trace's next, would be taken: [`Session::push`]'s answer, after
+    /// which the session is as it was either way. A driver asks it of an input it tried on a
+    /// copy of the system and threw away, a probe that is a branch off the run rather than a
+    /// step of it (RFD0016): the run's own next event is then pushed as before.
+    pub fn peek(&mut self, event: &Event) -> Result<usize, Report> {
+        let Session { model, progress } = self;
+        let started = Instant::now();
+        let peeked =
+            threads::on_session_stack(|| progress.peek(model, &mut Machines::new(model), event));
+        peeked.unwrap_or_else(|no| {
+            let outcome = no_stack(no, Some(progress.events.len()));
+            Err(progress.report(started, outcome))
+        })
+    }
+
+    /// Forgets every event pushed, keeping the compiled model: the session is as
+    /// [`Session::open`] made it, for the next run. Values the events saw stay interned.
+    pub fn reset(&mut self) {
+        self.progress = Progress::new(self.model.compiled.vars);
     }
 
     /// Whether the input `event` names is enabled in the states the run could be in, as a
@@ -684,6 +695,41 @@ fn no_stack(no: NoStack, at: Option<usize>) -> Outcome {
 }
 
 impl Progress {
+    /// No event yet, on a model with `vars` state variables.
+    fn new(vars: usize) -> Progress {
+        let nodes = Nodes { vars, slots: Vec::new(), args: Vec::new(), nodes: Vec::new() };
+        Progress {
+            events: Vec::new(),
+            lines: Vec::new(),
+            matched: 0,
+            nodes,
+            states: Vec::new(),
+            generated: 0,
+            most: 0,
+        }
+    }
+
+    /// [`Session::peek`]: [`Progress::push`], then undone if it took the event, as a push
+    /// it refuses undoes itself.
+    #[allow(clippy::result_large_err)]
+    fn peek<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        event: &Event,
+    ) -> Result<usize, Report> {
+        let (events, nodes, generated, most) =
+            (self.events.len(), self.nodes.len(), self.generated, self.most);
+        let (states, matched) = (self.states.clone(), self.matched);
+        let after = self.push(model, machines, event)?;
+        self.events.truncate(events);
+        self.lines.truncate(events);
+        self.nodes.truncate(nodes);
+        (self.generated, self.most) = (generated, most);
+        (self.states, self.matched) = (states, matched);
+        Ok(after)
+    }
+
     /// [`Session::push`].
     #[allow(clippy::result_large_err)]
     fn push<'m>(

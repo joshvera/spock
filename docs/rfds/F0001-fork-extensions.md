@@ -374,6 +374,24 @@ which guards the environment owns is still open (Future possibilities).
 Probing from a state needs the driver to be cloned there or replayed from `init`; the
 generated `Driver` trait leaves that to the test (the testbed's drivers are `Clone`).
 
+**One session per run (implemented).** Judging each probe by running `spock trace` on the
+run plus the probe costs a process start, a compile and a replay of the prefix per probe:
+about 900 calls for a 60-step walk with 15 probes a step, on raft-rs 10 to 25 s a walk, where
+one check of the whole walk takes 19 ms. `spock trace --session` keeps one
+`trace::Session` open and reads requests on stdin, one JSON line each:
+
+- `push` takes the run's next line; `peek` gives `push`'s answer for a taken probe and then
+  undoes it (`Session::peek`), so the session stays on the run;
+- `enabled` judges a refused probe with `Session::enabled` (all, some, none);
+- `finish` gives the run's verdict, with the coverage gates; `reset` starts the next run on
+  the same compiled model (`Session::reset`).
+
+A refused `push` or `peek`, and `finish`, answer with the report `spock trace --json` gives
+of the run up to that line, so a driver reads one format either way. A driver keeps one
+session per process and resets it between runs. The session reads JSON lines with
+`action`, `args` and `state` only: a log of the system's own lines (`{"line": ..}`) is
+checked whole.
+
 ### Generation
 
 Each goal is reached by a shortest behavior, from the engine's breadth-first search, which
@@ -584,7 +602,9 @@ Still open:
   and keeps schedules that reach new states of a TLA+ model [MF]; SandTable explores the
   spec breadth-first and replays random spec traces against the implementation [ST].
 - **In process.** A `spock_drive` crate running the loop on a `trace::Session`, a Rust
-  library rather than a transport (RFD0013).
+  library rather than a transport (RFD0013). `spock trace --session` (Probes) gives the
+  same session over stdin, which keeps the driver on whichever `spock` binary it is given;
+  linking would save only the pipe.
 
 - **Observed systems.** With RFD0008's Slice 2, a driver's `observe` becomes a spock
   action mapping the system's log to steps: Lamport's interface refinement, `LSpec = ∃∃ h :

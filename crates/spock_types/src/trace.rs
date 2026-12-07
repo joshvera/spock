@@ -49,6 +49,31 @@ pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Dia
     read_trace(program, path, text, false)
 }
 
+/// One JSON line of a trace, `text`, read as [`trace`] reads its `number`th line: the
+/// initial state's when `first`. A session (`spock trace --session`) reads a run a line at a
+/// time with it. It doesn't read a line of the system's own log (`{"line": ..}`), whose first
+/// may stand for a state before it: such a log is checked whole.
+pub fn trace_line(
+    program: &Program,
+    text: &str,
+    number: u32,
+    first: bool,
+) -> Result<Event, Diagnostic> {
+    let reader = Reader::new(program, false);
+    let text = text.trim();
+    let line = Line { text, at: 0, number };
+    if !text.starts_with('{') {
+        return Err(Diagnostic::new(line.span(), "expected a JSON object"));
+    }
+    let event = reader.json_line(&line, first)?;
+    if reader.mapped.get() {
+        let message = "a session reads lines with `action`, `args` and `state`; a log of the \
+                       system's own lines is checked whole";
+        return Err(Diagnostic::new(line.span(), message));
+    }
+    Ok(event)
+}
+
 /// An input the system refused, as a driver's strict probe records it (`spock trace
 /// --strict`, RFD0016): a JSON line `{"refused": true, "action": .., "args": ..}`, which is no
 /// step of the run.

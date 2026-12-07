@@ -1,0 +1,246 @@
+//! `spock trace --session`: a run checked a line at a time, in one process, as a driver walks
+//! it (RFD0016, F0001). A driver that tries probes on copies of its system asks of each
+//! whether the model would take it, without replaying the run so far: the model is loaded and
+//! compiled once, and each answer costs one step of the check.
+//!
+//! It reads one request per line on stdin and writes one answer per line on stdout, in the
+//! order asked. A request is a JSON object with one key:
+//!
+//! - `{"push": LINE}`: the run's next line, as a JSON-lines trace writes it (`action`, `args`,
+//!   `state`), its first the initial state. Taken, the answer is `took`; refused, it is the
+//!   report `spock trace --json` gives of the run so far and this line, and the session is as
+//!   it was before it.
+//! - `{"peek": LINE}`: `push`'s answer, after which the session is as it was either way: a
+//!   probe the driver tried on a copy of the system and threw away.
+//! - `{"enabled": LINE}`: whether the model enables the input LINE names (`action`, `args`)
+//!   in the states the run could be in, as `--strict` judges a refused one: `holds` is `all`,
+//!   `some` or `none`.
+//! - `{"finish": true}`: the run's verdict, the report `spock trace --json` gives of the lines
+//!   pushed, with the coverage gates asked for. The session goes on.
+//! - `{"reset": true}`: forgets the lines pushed, for the next run on the same model.
+//!
+//! The answers `took`, `enabled` and `reset` are `{"outcome": {"kind": .., ..}}`; the rest
+//! are trace reports, whose `outcome.kind` says what they are. A request the session can't
+//! read is answered with an `error` and changes nothing. Lines are numbered from 1 by the
+//! order pushed, the line a request asks about the next.
+
+use std::{
+    io::{BufRead as _, Write as _},
+    process::ExitCode,
+};
+
+use serde_json::{Value as Json, json};
+use spock_engine::trace::{Holds, Options, Outcome, Report, Session};
+use spock_ir::{Event, Program, Trace};
+use spock_report::{json, json::TraceCoverage};
+
+use super::{TraceArgs, check_coverage_gates};
+use crate::{SPEC_ERROR, load};
+
+/// What the reports name as the trace's path.
+const PATH: &str = "<session>";
+
+pub(super) fn run(args: &TraceArgs) -> ExitCode {
+    let (spec, model) = (args.spec.as_str(), args.model.as_deref());
+    let (_, program) = match load(spec, model) {
+        Ok(loaded) => loaded,
+        Err(not) => {
+            println!("{}", json::trace_error(spec, model, Some(PATH), false, &not.message, None));
+            eprint!("{}", not.text);
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+    let defaults = Options::default();
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let session = match Session::open(&program, &options) {
+        Ok(session) => session,
+        Err(outcome) => {
+            let report = Report {
+                matched: 0,
+                most: 0,
+                generated: 0,
+                elapsed: std::time::Duration::ZERO,
+                outcome,
+            };
+            let run = Run { args, program: &program, session: None, events: Vec::new() };
+            println!("{}", run.report(&report, &[]));
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+    let mut run = Run { args, program: &program, session: Some(session), events: Vec::new() };
+    let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
+    let mut out = stdout.lock();
+    for request in stdin.lock().lines() {
+        let Ok(request) = request else { break };
+        if request.trim().is_empty() {
+            continue;
+        }
+        let answer = run.answer(&request);
+        if writeln!(out, "{answer}").and_then(|()| out.flush()).is_err() {
+            break;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// A session and the lines it took.
+struct Run<'a> {
+    args: &'a TraceArgs,
+    program: &'a Program,
+    /// None only when the session couldn't open.
+    session: Option<Session>,
+    events: Vec<Event>,
+}
+
+/// What a request asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Push,
+    Peek,
+    Enabled,
+    Finish,
+    Reset,
+}
+
+impl Op {
+    const ALL: [(&str, Op); 5] = [
+        ("push", Op::Push),
+        ("peek", Op::Peek),
+        ("enabled", Op::Enabled),
+        ("finish", Op::Finish),
+        ("reset", Op::Reset),
+    ];
+}
+
+impl Run<'_> {
+    /// The answer to one request, a line of JSON.
+    fn answer(&mut self, request: &str) -> String {
+        match self.read(request) {
+            Ok((op, line)) => self.ask(op, line.as_ref()),
+            Err(message) => outcome(json!({"kind": "error", "message": message})),
+        }
+    }
+
+    /// The request's op, and its line for those that take one.
+    fn read(&self, request: &str) -> Result<(Op, Option<Event>), String> {
+        let object: serde_json::Map<String, Json> = serde_json::from_str(request)
+            .map_err(|e| format!("a request is a JSON object: {e}"))?;
+        let mut keys = object.iter();
+        let (Some((key, value)), None) = (keys.next(), keys.next()) else {
+            return Err("a request has one key: push, peek, enabled, finish or reset".into());
+        };
+        let Some(&(_, op)) = Op::ALL.iter().find(|(name, _)| name == key) else {
+            return Err(format!("no request {key}: push, peek, enabled, finish or reset"));
+        };
+        if matches!(op, Op::Finish | Op::Reset) {
+            return Ok((op, None));
+        }
+        let first = self.events.is_empty();
+        if op == Op::Enabled && first {
+            return Err("enabled asks after the initial state: push it first".into());
+        }
+        let number = self.events.len() as u32 + 1;
+        let event = spock_types::trace_line(self.program, &value.to_string(), number, first)
+            .map_err(|d| format!("line {number}: {}", d.message))?;
+        Ok((op, Some(event)))
+    }
+
+    fn ask(&mut self, op: Op, line: Option<&Event>) -> String {
+        let session = self.session.as_mut().expect("an open session");
+        match (op, line) {
+            (Op::Push | Op::Peek, Some(event)) => {
+                let answer = if op == Op::Push { session.push(event) } else { session.peek(event) };
+                match answer {
+                    Ok(states) => {
+                        if op == Op::Push {
+                            self.events.push(event.clone());
+                        }
+                        let line = event.line;
+                        outcome(json!({"kind": "took", "line": line, "states": states}))
+                    }
+                    Err(report) => {
+                        let mut lines = self.lines();
+                        lines.push(event.line);
+                        self.report(&report, &lines)
+                    }
+                }
+            }
+            (Op::Enabled, Some(event)) => match session.enabled(event) {
+                Ok(enabled) => {
+                    let holds = match enabled.holds {
+                        Holds::All => "all",
+                        Holds::Some => "some",
+                        Holds::None => "none",
+                    };
+                    outcome(json!({
+                        "kind": "enabled",
+                        "line": event.line,
+                        "holds": holds,
+                        "enabled": enabled.enabled,
+                        "candidates": enabled.candidates,
+                    }))
+                }
+                Err(outcome) => {
+                    let report = Report {
+                        matched: session.matched(),
+                        most: 0,
+                        generated: 0,
+                        elapsed: std::time::Duration::ZERO,
+                        outcome,
+                    };
+                    let mut lines = self.lines();
+                    lines.push(event.line);
+                    self.report(&report, &lines)
+                }
+            },
+            (Op::Finish, _) => {
+                let report = session.finish();
+                self.report(&report, &self.lines())
+            }
+            (Op::Reset, _) => {
+                session.reset();
+                self.events.clear();
+                outcome(json!({"kind": "reset"}))
+            }
+            (Op::Push | Op::Peek | Op::Enabled, None) => unreachable!("read gives it a line"),
+        }
+    }
+
+    /// The line of each event pushed.
+    fn lines(&self) -> Vec<u32> {
+        self.events.iter().map(|e| e.line).collect()
+    }
+
+    /// `report` as `spock trace --json` writes it, its events on `lines`: with the coverage
+    /// gates asked for when it is a match.
+    fn report(&self, report: &Report, lines: &[u32]) -> String {
+        let trace = Trace { events: self.events.clone(), ..Default::default() };
+        let coverage = match &report.outcome {
+            Outcome::Matches { behavior } => {
+                Some(TraceCoverage::of(self.program, &trace, behavior))
+            }
+            _ => None,
+        };
+        let errors =
+            coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, self.args));
+        json::trace_report(
+            &self.args.spec,
+            &json::Checked::Trace { path: PATH },
+            false,
+            self.program,
+            lines,
+            None,
+            report,
+            None,
+            coverage.as_ref(),
+            &errors,
+            None,
+        )
+    }
+}
+
+/// An answer that is only an outcome.
+fn outcome(outcome: Json) -> String {
+    json!({"outcome": outcome}).to_string()
+}
