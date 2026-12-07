@@ -46,6 +46,20 @@ const RESERVED_TYPES: &[&str] = &[
     "Ok",
     "Err",
     "Self",
+    // The prelude's traits, named in bounds (`K: Ord`, `Driver: Sized`) and impls: a model
+    // type named `Ord` would shadow the trait (found by redteam/engine/rewrite_fuzz.py).
+    "Sized",
+    "Ord",
+    "PartialOrd",
+    "Eq",
+    "PartialEq",
+    "Clone",
+    "Debug",
+    "Default",
+    "Hash",
+    "From",
+    "FromIterator",
+    "IntoIterator",
 ];
 
 /// With `lanes`, also a `Lanes` trait for giving inputs from many threads at once (F0004).

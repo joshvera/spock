@@ -380,9 +380,10 @@ fn rust_driver_names_avoid_its_own_code() {
         "    fn close_action(&mut self, driver: bool, step: Vec_1) -> Result<Applied, DriverError>;",
         "    fn observe_action(&mut self, args: Result_0) -> Result<Applied, DriverError>;",
         "        Action::Close { driver: a0, step: a1 } => driver.close_action(a0, a1),",
-        "    pub crate_: Option<Box_2>,",
+        "    pub crate_: Option<Box_4>,",
         "pub enum Result_0 {",
         "    Self_,",
+        "    fn sort(&mut self, o: Ord_2, s: Sized_3) -> Result<Applied, DriverError>;",
     ] {
         assert!(rust.contains(expected), "missing {expected:?}\n{rust}");
     }
@@ -391,6 +392,7 @@ fn rust_driver_names_avoid_its_own_code() {
         ts.contains("  close_action(driver: boolean, step: Spock_Vec): Promise<Applied>;"),
         "{ts}"
     );
+    assert!(ts.contains("  \"State::new\"(): Promise<Applied>;"), "{ts}");
 }
 
 #[test]

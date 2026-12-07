@@ -426,7 +426,8 @@ impl Generator<'_> {
             let short = action.name.rsplit("::").next().unwrap_or(&action.name);
             let unique =
                 steps.iter().filter(|a| a.name.rsplit("::").next() == Some(short)).count() == 1;
-            let method = if !unique || !is_ts_ident(short) {
+            // `new()` in an interface is a construct signature, not a method: quote it.
+            let method = if !unique || !is_ts_ident(short) || short == "new" {
                 quote(&action.name)
             } else if ["init", "observe", "close"].contains(&short) {
                 format!("{short}_action")
