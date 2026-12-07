@@ -23,6 +23,7 @@
 //! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
 //! it from the user's cache directory.
 
+mod arms;
 mod cases;
 mod generate;
 mod inputs;
@@ -208,6 +209,11 @@ struct CheckArgs {
     /// Print the SMT-LIB2 transcript when running `--symbolic`.
     #[arg(long)]
     dump_smt: bool,
+    /// Also report each arm of the model's decisions (an `if` that isn't a `require`, a
+    /// `match`, in actions and in the functions they call) and whether a reachable state's
+    /// step takes it. Runs without the cache. A report of reach, not a test goal.
+    #[arg(long, conflicts_with_all = ["cover", "symbolic", "gpu"])]
+    arms: bool,
 }
 
 fn main() -> ExitCode {
@@ -326,6 +332,9 @@ fn check(args: CheckArgs) -> ExitCode {
         let cases = args.cases.as_deref();
         return check_cover(spec, &source, &program, &options, &args.cover, cases, args.json);
     }
+    if args.arms {
+        return check_arms(spec, &source, &program, &options, args.json);
+    }
     let cache = cache.as_deref().and_then(Cache::open);
     let report = run_check(&program, &options, cache.as_ref(), args.gpu);
     let color = in_color(&std::io::stdout());
@@ -339,6 +348,42 @@ fn check(args: CheckArgs) -> ExitCode {
         println!("{}", json::report(spec, &program, &report, location));
     } else {
         print!("{}", spock_report::check(&sources, &report));
+    }
+    ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// `spock check --arms`: the model's answer, and which arms of its decisions the search took.
+fn check_arms(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    options: &Options,
+    json_out: bool,
+) -> ExitCode {
+    let (report, arms) = spock_engine::check_arms(program, options);
+    let color = in_color(&std::io::stdout());
+    let sources = Sources { spec, source, program, files: &spock_report::Disk, color };
+    let constrained =
+        !program.model.constraints.is_empty() || !program.model.step_constraints.is_empty();
+    let untaken = match (&report.outcome, constrained) {
+        (Outcome::Ok, false) => arms::Untaken::Unreachable,
+        (Outcome::Ok, true) => arms::Untaken::UnreachableWithinConstraints,
+        _ => arms::Untaken::NotReached,
+    };
+    let entries = arms::entries(&sources, &arms, untaken);
+    if json_out {
+        let location = match &report.outcome {
+            Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+            _ => None,
+        };
+        let mut value: serde_json::Value =
+            serde_json::from_str(&json::report(spec, program, &report, location))
+                .expect("a report is JSON");
+        value["arms"] = entries.into();
+        println!("{value}");
+    } else {
+        print!("{}", spock_report::check(&sources, &report));
+        print!("{}", arms::text(&entries));
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
 }

@@ -625,6 +625,16 @@ impl<'c, 's> Vm<'c, 's> {
         self.tries.push(Try { handler, site, stack, frames });
     }
 
+    /// `Hit`: arm `arm` of a decision is taken.
+    pub(crate) fn hit(&mut self, arm: u32) {
+        // Stored only while still false: workers that all write the flags' cache line on
+        // every arm would contend for it.
+        let flag = &self.code.hits[arm as usize];
+        if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// `EndTry`: the last `Try`'s region is done.
     pub(crate) fn try_end(&mut self) {
         self.tries.pop();
@@ -896,6 +906,7 @@ impl<'c, 's> Vm<'c, 's> {
                 }
                 Inst::Try { handler, site } => self.try_start(handler.0 as usize, site),
                 Inst::EndTry => self.try_end(),
+                Inst::Hit { arm } => self.hit(arm),
                 Inst::IterStart { it, src } => {
                     self.epochs[it as usize] += 1;
                     let words = heap.store.words(self.regs[src as usize]);

@@ -93,6 +93,9 @@ fn goal_keys(coverage: &Value) -> Vec<(&'static str, Vec<String>)> {
             keys.push(("condition", key));
         }
     }
+    for e in coverage["arms"].as_array().into_iter().flatten() {
+        keys.push(("arm", vec![s(&e["kind"]), code(&e["decision"]), e["arm"].to_string()]));
+    }
     for e in coverage["writes"].as_array().into_iter().flatten() {
         keys.push((
             "write",
@@ -103,7 +106,7 @@ fn goal_keys(coverage: &Value) -> Vec<(&'static str, Vec<String>)> {
 }
 
 /// The id of each goal of `coverage`, in [`goal_keys`]' order.
-fn ids(model: &str, coverage: &Value) -> Result<Vec<String>, String> {
+pub(crate) fn ids(model: &str, coverage: &Value) -> Result<Vec<String>, String> {
     let mut seen: std::collections::HashMap<(String, Vec<String>), usize> = Default::default();
     let mut taken: std::collections::HashMap<String, Vec<String>> = Default::default();
     let mut out = Vec::new();

@@ -560,7 +560,7 @@ impl Session {
         }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = match compile(&program, &initial, &[], &mut heap, backend) {
+        let compiled = match compile(&program, &initial, &[], &mut heap, backend, false) {
             Ok(compiled) => compiled,
             Err(err) => return Err(error(err.message, err.span)),
         };
