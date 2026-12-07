@@ -1036,13 +1036,31 @@ impl Progress {
             // from it, and whether one it reaches has none enabled.
             let mut per = Vec::with_capacity(closure.len());
             for &from in &closure {
-                let reach = if model.any_environment {
-                    let mut env = model.check_environment(events, lines, &mut self.nodes, 0, 0);
-                    env.close(heap, vm, checks, i - 1, &[from])?
-                } else {
-                    vec![from]
+                let mut close = |nodes: &mut Nodes, from: u32| {
+                    let mut env = model.check_environment(events, lines, nodes, 0, 0);
+                    env.close(heap, vm, checks, i - 1, &[from])
                 };
-                let mut every = vec![true; obligations.len()];
+                let reach =
+                    if model.any_environment { close(&mut self.nodes, from)? } else { vec![from] };
+                // An environment step may be a step of a fair own action too, so a cycle of
+                // them may discharge the fairness while the system stays put: with a cycle,
+                // owing needs a fair-cycle search this doesn't do, so the state isn't owing.
+                let cyclic = reach.len() > 1 && {
+                    let slots = |nodes: &Nodes, n: u32| nodes.slots(n).to_vec();
+                    let mut reaches = Vec::with_capacity(reach.len());
+                    for &state in &reach {
+                        let to = close(&mut self.nodes, state)?;
+                        let to: FxHashSet<Vec<Word>> =
+                            to.iter().map(|&t| slots(&self.nodes, t)).collect();
+                        reaches.push((slots(&self.nodes, state), to));
+                    }
+                    reaches.iter().enumerate().any(|(a, (sa, ta))| {
+                        reaches.iter().enumerate().any(|(b, (sb, tb))| {
+                            a != b && sa != sb && ta.contains(sb) && tb.contains(sa)
+                        })
+                    })
+                };
+                let mut every = vec![!cyclic; obligations.len()];
                 let mut free = false;
                 for &state in &reach {
                     let slots = self.nodes.slots(state).to_vec();

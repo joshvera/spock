@@ -46,16 +46,21 @@ pub(super) fn lower(
             .to_owned());
     };
     let environment = environment(model);
+    // Every action a step of a driven or environment action may be: a test's or the
+    // environment's step even where the system's own actions call it too.
+    let theirs: FxHashSet<ActionId> =
+        driven.iter().chain(environment).flat_map(|&a| reached(program, a)).collect();
     let mut system = Vec::new();
     for fairness in &model.fairness {
         let name = named(program, fairness.action);
         let reached = reached(program, fairness.action);
-        let others = reached.iter().any(|a| driven.contains(a) || environment.contains(a));
+        let others = reached.iter().any(|a| theirs.contains(a));
         // An action that takes steps of others (a closure, `work`, `next`) is whose they are;
-        // one that takes none of its own listing is the system's.
-        let own = reached.iter().any(|a| {
-            !driven.contains(a) && !environment.contains(a) && calls(program, *a).is_empty()
-        });
+        // one that takes none, and that no driven or environment action takes a step of, is
+        // the system's.
+        let own = reached
+            .iter()
+            .any(|a| !theirs.contains(a) && calls(program, *a).is_empty());
         match (own, others) {
             // The test's or the environment's: assumed, not owed.
             (false, _) => {}

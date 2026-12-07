@@ -23,6 +23,10 @@ impl Jobs {
         require let Some(j) = self.running;
         Jobs { ..self, running: None, done: self.done | {j} }
     }
+    action finish_of(self, j: Job) -> Jobs {
+        require self.running == Some(j);
+        Jobs { ..self, running: None, done: self.done | {j} }
+    }
     action work(self) -> Jobs { any { self.start(), self.finish() } }
     action next(self) -> Jobs { any { any j: Job { self.enqueue(j) }, self.work() } }
 }
@@ -34,9 +38,11 @@ model jobs {
     fairness = [weakly_fair(|s: Jobs| s.work())];
     deadlock = false;
 }
-model unsaid { ..jobs; driven = []; }
+model no_inputs { ..jobs; driven = []; }
 model mixed { ..jobs; fairness = [weakly_fair(|s: Jobs| s.next())]; }
 model inputs_fair { ..jobs; fairness = [all j: Job { weakly_fair(|s: Jobs| s.enqueue(j)) }]; }
+model strong { ..jobs; fairness = [strongly_fair(|s: Jobs| s.work())]; }
+model each { ..jobs; fairness = [all j: Job { weakly_fair(|s: Jobs| s.finish_of(j)) }]; }
 "#;
 
 /// A request crosses a network to a server: `request` is the test's, `deliver` the network's
@@ -147,7 +153,7 @@ fn owes_needs_driven_and_unmixed_fairness() {
     };
     // `driven = []` says the test gives nothing: every step is the system's own, so it may be
     // asked; a model that says nothing can't be.
-    let program = load(JOBS, "unsaid");
+    let program = load(JOBS, "no_inputs");
     let mut s = session(&program);
     push(&mut s, &program, IDLE);
     assert_eq!(owes(&mut s).holds, Holds::None);
@@ -188,4 +194,98 @@ fn the_environments_fairness_is_not_the_systems() {
     let owed = owes(&mut s);
     assert_eq!((owed.holds, owed.owing, owed.candidates), (Holds::All, 2, 2));
     assert_eq!(names(&owed), ["Rpc::deliver", "Rpc::reply"]);
+}
+
+/// Small models where the environment moves while the system stays put (F0009 review).
+const MOVES: &str = r#"
+struct S { on: Bool, x: Bool, n: Int, done: Bool }
+impl S {
+    action init() -> S { S { on: false, x: false, n: 0, done: false } }
+    action go(self) -> S { require !self.on; S { ..self, on: true } }
+    // The system's `tick` and the environment's `flip` are the same transition.
+    action tick(self) -> S { require self.on; S { ..self, x: !self.x } }
+    action flip(self) -> S { require self.on; S { ..self, x: !self.x } }
+    // The environment drifts `n` up to 2; the system's `act` is enabled while n < 2.
+    action drift(self) -> S { require self.on && self.n < 2; S { ..self, n: self.n + 1 } }
+    action act(self) -> S { require self.on && self.n < 2 && !self.done; S { ..self, done: true } }
+    // `poke` is the test's, and the only way `a` happens.
+    action a(self) -> S { require !self.done; S { ..self, done: true } }
+    action poke(self) -> S { self.a() }
+    action step(self) -> S { self.poke() }
+    action next(self) -> S { any { self.go(), self.tick(), self.flip(), self.drift(), self.act() } }
+}
+model flip {
+    init = S::init;
+    next = S::next;
+    hidden = [S::flip, S::drift];
+    driven = [S::go];
+    fairness = [weakly_fair(|s: S| s.tick())];
+    deadlock = false;
+}
+model chain { ..flip; fairness = [weakly_fair(|s: S| s.act())]; }
+model chain_internal { ..chain; environment = []; }
+model wrapped {
+    init = S::init;
+    next = S::step;
+    driven = [S::poke];
+    fairness = [weakly_fair(|s: S| s.a())];
+    deadlock = false;
+}
+"#;
+
+const S_INIT: &str = r#"{"action":null,"args":[],"state":{"on":false,"x":false,"n":0,"done":false}}"#;
+const S_GO: &str = r#"{"action":"S::go","args":[],"state":{"on":true,"x":false,"n":0,"done":false}}"#;
+
+fn after_go(model: &str) -> Owes {
+    let program = load(MOVES, model);
+    let mut s = session(&program);
+    push(&mut s, &program, S_INIT);
+    push(&mut s, &program, S_GO);
+    owes(&mut s)
+}
+
+#[test]
+fn an_environment_cycle_never_makes_the_system_owe() {
+    // `flip` forever is a `tick` step forever: WF(tick) holds while the system stays put.
+    assert_ne!(after_go("flip").holds, Holds::All);
+}
+
+#[test]
+fn an_environment_chain_to_a_free_state_frees_the_system() {
+    // The environment may drift to n = 2, where `act` is disabled: staying put is fair.
+    let owed = after_go("chain");
+    assert_eq!((owed.holds, owed.owing), (Holds::None, 0));
+    // When the drift is the system's own, it is no excuse: the states it hasn't drifted to
+    // n = 2 in owe `act`, and the run can't tell which it is in.
+    let owed = after_go("chain_internal");
+    assert_eq!(owed.holds, Holds::Some);
+    assert_eq!(names(&owed), ["S::act"]);
+}
+
+#[test]
+fn a_fairness_only_a_driven_action_takes_is_not_owed() {
+    let program = load(MOVES, "wrapped");
+    let mut s = session(&program);
+    push(&mut s, &program, S_INIT);
+    assert_eq!(owes(&mut s).holds, Holds::None);
+}
+
+#[test]
+fn strong_fairness_and_binders_are_owed_too() {
+    let program = load(JOBS, "strong");
+    let mut s = session(&program);
+    push(&mut s, &program, IDLE);
+    push(&mut s, &program, QUEUED);
+    assert_eq!(owes(&mut s).holds, Holds::All);
+    // One obligation per binder value; only the running job's is owed.
+    let program = load(JOBS, "each");
+    let mut s = session(&program);
+    push(&mut s, &program, IDLE);
+    push(&mut s, &program, QUEUED);
+    assert_eq!(owes(&mut s).holds, Holds::None);
+    push(&mut s, &program, RUNNING);
+    let owed = owes(&mut s);
+    assert_eq!(owed.holds, Holds::All);
+    assert_eq!(owed.obligations.len(), 1);
+    assert_eq!(owed.obligations[0].args.len(), 1);
 }
