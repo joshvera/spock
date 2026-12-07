@@ -25,6 +25,9 @@ use crate::report::State;
 pub struct Walk {
     pub seed: u64,
     pub steps: u32,
+    /// Weights of actions in the action pick (`--weight ACTION=N`); an action not listed
+    /// weighs 1. A weight of 0 never picks the action while another has a move.
+    pub weights: Vec<(spock_ir::ActionId, u32)>,
     /// The walk, once it has run.
     pub found: Mutex<Walked>,
 }
