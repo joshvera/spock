@@ -753,7 +753,10 @@ def r1_rename(closure, rng, ctx):
     for w in chosen:
         r = rng.random()
         if r < 0.3:  # special in a code generator's target language
-            opts = [t for t in TARGET_WORDS if t not in taken]
+            # Not one that equals a taken spelling but for case: the Rust driver's fields are
+            # snake_case, so `default` beside `Default` is a refusal ("rename one"), not a bug.
+            folded = {x.lower() for x in taken}
+            opts = [t for t in TARGET_WORDS if t.lower() not in folded]
             new = rng.choice(opts) if opts else None
         elif r < 0.45:  # differs only in case
             new = w[0].swapcase() + w[1:]
@@ -1056,21 +1059,14 @@ LAYOUT = ["  ", "\n", "\n\n    ", " /* zq */ ", " // zq\n", "\t", " /* a /* nest
 
 
 def r10_layout(closure, rng, ctx):
-    """Whitespace and comments between tokens; inside a require's condition, only resized
-    whitespace (goal ids digest the condition with whitespace runs collapsed)."""
+    """Whitespace and comments between tokens, require conditions included: goal ids digest a
+    condition's syntax tree, not its text (issue #71)."""
     def per_file(f, code):
-        inside = set()  # sig i such that the gap before sig i+1 is in a condition
-        for a, b in require_conditions(code):
-            inside.update(range(a, b))
         out, at = [], 0
         for i, t in enumerate(code.sig):
             gap = code.src[at:t.pos]
             if i and rng.random() >= 0.75:
-                if i - 1 in inside:
-                    if gap and gap.isspace():
-                        gap = rng.choice([" ", "   ", "\n        "])
-                else:
-                    gap += rng.choice(LAYOUT)
+                gap += rng.choice(LAYOUT)
             out += [gap, t.text]
             at = t.end
         out.append(code.src[at:])

@@ -2,10 +2,12 @@
 //! check DIR` re-checks against the spec.
 //!
 //! Every goal of a coverage report gets an `id`: twelve hex digits of a digest of the model's
-//! name, the goal's family and action, the normalized source text it is about (a require's
-//! condition, a write's expression and its wrong version, a condition row's values), and its
-//! place among the goals of the same action with the same text. An edit elsewhere in the spec
-//! keeps the id; an edit of the goal's own text makes it a new goal.
+//! name, the goal's family and action, the source text it is about (a require's condition, a
+//! write's expression and its wrong version, a condition row's values), and its place among the
+//! goals of the same action with the same text. Text that parses as an expression is digested
+//! as its syntax tree, so spacing, comments and redundant parentheses keep the id. An edit
+//! elsewhere in the spec keeps the id; an edit of what the goal's own text says makes it a new
+//! goal.
 //!
 //! `DIR/<id>.json` is one goal's case: `{version, spec, model, goal, family, action, describes,
 //! source, drivable, inputs: [{action, args, expect}]}`, where `expect` is `taken`, `refused`
@@ -46,34 +48,65 @@ fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What an id digests of a goal's source text: its syntax tree when the text is an expression,
+/// so spacing, comments and redundant parentheses (which the tree doesn't keep) don't change
+/// the id (issue #71); else the whitespace-normalized text.
+fn canonical(text: &str) -> String {
+    match spock_syntax::parse_expr(text) {
+        Ok(expr) => without_spans(&format!("{expr:?}")),
+        Err(_) => normalize(text),
+    }
+}
+
+/// A syntax tree's `Debug` text without its spans: `span: Span { lo: 3, hi: 9 }`.
+fn without_spans(debug: &str) -> String {
+    const SPAN: &str = "span: Span { lo: ";
+    let mut out = String::with_capacity(debug.len());
+    let mut rest = debug;
+    while let Some(at) = rest.find(SPAN) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + SPAN.len()..];
+        // Skip `N, hi: N }`.
+        let end = rest.find('}').map_or(rest.len(), |i| i + 1);
+        rest = &rest[end..];
+        out.push_str("span");
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Every goal of `coverage`, by family, in report order: its entry and its identifying text.
 /// Condition goals are the rows of each decision.
 fn goal_keys(coverage: &Value) -> Vec<(&'static str, Vec<String>)> {
     let s = |v: &Value| v.as_str().map(normalize).unwrap_or_else(|| v.to_string());
+    let code = |v: &Value| v.as_str().map(canonical).unwrap_or_else(|| v.to_string());
     let mut keys = Vec::new();
     for e in coverage["actions"].as_array().into_iter().flatten() {
         keys.push(("action", vec![s(&e["action"])]));
     }
     for e in coverage["guards"].as_array().into_iter().flatten() {
-        keys.push(("guard", vec![s(&e["action"]), s(&e["condition"])]));
+        keys.push(("guard", vec![s(&e["action"]), code(&e["condition"])]));
     }
     for d in coverage["conditions"].as_array().into_iter().flatten() {
         for row in d["rows"].as_array().into_iter().flatten() {
-            let key = vec![s(&d["action"]), s(&d["condition"]), row["values"].to_string()];
+            let key = vec![s(&d["action"]), code(&d["condition"]), row["values"].to_string()];
             keys.push(("condition", key));
         }
+    }
+    for e in coverage["arms"].as_array().into_iter().flatten() {
+        keys.push(("arm", vec![s(&e["kind"]), code(&e["decision"]), e["arm"].to_string()]));
     }
     for e in coverage["writes"].as_array().into_iter().flatten() {
         keys.push((
             "write",
-            vec![s(&e["action"]), s(&e["expression"]), s(&e["op"]), s(&e["with"])],
+            vec![s(&e["action"]), code(&e["expression"]), s(&e["op"]), code(&e["with"])],
         ));
     }
     keys
 }
 
 /// The id of each goal of `coverage`, in [`goal_keys`]' order.
-fn ids(model: &str, coverage: &Value) -> Result<Vec<String>, String> {
+pub(crate) fn ids(model: &str, coverage: &Value) -> Result<Vec<String>, String> {
     let mut seen: std::collections::HashMap<(String, Vec<String>), usize> = Default::default();
     let mut taken: std::collections::HashMap<String, Vec<String>> = Default::default();
     let mut out = Vec::new();
@@ -670,5 +703,38 @@ mod tests {
         assert_ne!(a[1], a[2], "the same text twice is two goals");
         assert_ne!(ids("other", &report("self.x == 1")).unwrap(), b, "the model is in the id");
         assert_eq!(a[0].len(), 12);
+    }
+
+    #[test]
+    fn an_id_ignores_comments_and_redundant_parentheses() {
+        // Issue #71: each of these is the same condition as `self.tm_state == Init`.
+        let id = |cond: &str| {
+            ids("m", &json!({ "guards": [{ "action": "S::a", "condition": cond }] })).unwrap()
+        };
+        let plain = id("self.tm_state == Init");
+        for same in [
+            "self.tm_state==Init",
+            "self . tm_state == Init",
+            "(self.tm_state == Init)",
+            "self.tm_state /* c */ == Init",
+            "self.tm_state // c\n == Init",
+            "((self.tm_state) == (Init))",
+        ] {
+            assert_eq!(id(same), plain, "{same}");
+        }
+        for other in ["self.tm_state != Init", "self.tm_state == Done", "(a || b) && c"] {
+            assert_ne!(id(other), plain, "{other}");
+        }
+        // Parentheses that change the meaning change the id.
+        assert_ne!(id("(a || b) && c"), id("a || (b && c)"));
+    }
+
+    #[test]
+    fn the_id_format_is_pinned() {
+        // Case files, pins and lint goldens are keyed by ids: a change to what an id digests
+        // must be deliberate, and changes this value. The syntax tree's `Debug` text is part
+        // of the digest, so a change to `spock_syntax::ast`'s shape fails here too.
+        let ids = ids("m", &json!({ "guards": [{ "action": "S::a", "condition": "x == 1" }] }));
+        assert_eq!(ids.unwrap(), ["8ceb91b8b2ea"]);
     }
 }
