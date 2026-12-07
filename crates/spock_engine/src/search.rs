@@ -2097,7 +2097,28 @@ impl<'a> Search<'a, '_> {
                 stopped = Stopped::NoMoves;
                 break;
             }
-            let action = actions[rng.below(actions.len())];
+            let action = if walk.weights.is_empty() {
+                actions[rng.below(actions.len())]
+            } else {
+                let w = |a: &ActionId| {
+                    walk.weights.iter().find(|(id, _)| id == a).map_or(1, |(_, n)| *n as usize)
+                };
+                let total: usize = actions.iter().map(w).sum();
+                if total == 0 {
+                    actions[rng.below(actions.len())]
+                } else {
+                    let mut pick = rng.below(total);
+                    let mut chosen = actions[0];
+                    for a in &actions {
+                        if pick < w(a) {
+                            chosen = *a;
+                            break;
+                        }
+                        pick -= w(a);
+                    }
+                    chosen
+                }
+            };
             let moves: Vec<usize> =
                 (0..succs.len()).filter(|&k| succs[k].0 == action && succs[k].2 != cur).collect();
             let k = moves[rng.below(moves.len())];
