@@ -315,10 +315,11 @@ require's index and source span, the behavior, and the probe input.
 ### Case files
 
 Every goal in the JSON has an `id`: twelve hex digits of a digest of the model's name, the
-goal's family and action, the normalized source text it is about (a require's condition, a
-write's expression and its wrong version, a condition row's values), and its place among the
-goals of the same action with the same text. An edit elsewhere in the spec keeps the id; an
-edit of the goal's own text makes a new goal.
+goal's family and action, the source text it is about (a require's condition, a write's
+expression and its wrong version, a condition row's values), and its place among the goals of
+the same action with the same text. Text that parses as an expression is digested as its
+syntax tree, so spacing, comments and redundant parentheses keep the id (issue #71). An edit
+elsewhere in the spec keeps the id; an edit of what the goal's own text says makes a new goal.
 
 `spock check --cover F --cases DIR` writes `DIR/<id>.json` for each reached goal:
 
@@ -413,12 +414,12 @@ argument to the model breaks the test's build until the driver handles it.
 field optional, the model's types, `enum Action` with `name`, `args` and `from_step`, a
 `Driver` trait with `init`, a method per step action, `observe` and `close`, and `dispatch`.
 
-A step method says what happened to the step, and only a failure of the driver itself is
-an error:
+A step method says what happened to the step. An error is either a failure of the driver
+itself or an output of the system that the model's types can't hold:
 
 ```rust
 pub enum Applied { Took, Refused(String), Unsupported(String) }
-pub struct DriverError(pub String);
+pub enum DriverError { Broken(String), Unmodelled(String) }
 
 pub trait Driver: Sized {
     fn init(state: &State) -> Result<Self, DriverError>;
@@ -437,8 +438,18 @@ pub trait Driver: Sized {
   refuses).
 - `Unsupported(reason)`: the driver can't give this step to the system. The harness skips the
   witness (or the probe) and counts it; nothing is judged.
-- `Err(DriverError)`: the driver failed (a server down, an id the model names that the
-  driver doesn't know). It aborts the run; it is never read as a refusal.
+- `Err(DriverError::Broken(why))`: the driver failed (a server down, an id the model names
+  that the driver doesn't know). It aborts the run with no verdict; it is never read as a
+  refusal. `From<String>` and `From<&str>` make this case.
+- `Err(DriverError::Unmodelled(what))`: the system produced an output the model's types
+  exclude, so the driver can't observe it as model values (a message kind the model has no
+  case for, a node id outside its set). The run fails at the step (or probe) that produced
+  it, as a state outside its types fails `TypeOK` in `spock check`. It is the output-side
+  twin of `Unsupported`, and the driver's claim that the model rules the output out: an
+  output the model merely leaves out (abstracts away) stays `Broken` until the model
+  covers it. Added Dec 7, 2026, after three raft-rs mutants (a message from node 0, a
+  `MsgHup` on the wire, a transfer forwarded to node 0) scored as driver errors although
+  each is a real divergence ("Driver errors as kills (raft-rs)" report).
 
 `spock types --driver` (TypeScript, the default language) adds the same to the trace
 declarations, as a module beside `vitest-spock`:
@@ -454,6 +465,7 @@ export type Applied =
   | { readonly kind: "refused"; readonly reason: string }
   | { readonly kind: "unsupported"; readonly reason: string };
 export class DriverError extends Error {}
+export class Unmodelled extends Error {}
 
 export interface Driver {
   init(state: State): Promise<void>;
@@ -473,8 +485,9 @@ An `Action` is a trace line's `action` and `args`, so a test records a step with
 `toConformTo` or `checkTrace`. Methods are async, since a system under test in TypeScript
 usually is (a Durable Object, a queue, a database). The contract is Rust's: a step resolves
 `Applied.took` once its effects show in `observe()`, a refusal resolves
-`Applied.refused(reason)`, and a rejection (a `DriverError` or any other) is the driver's
-failure and aborts the run. `init` resets the driver rather than constructing one, as
+`Applied.refused(reason)`, a rejection with `Unmodelled` fails the run at that step, and
+any other rejection (a `DriverError` or any other) is the driver's failure and aborts the
+run. `init` resets the driver rather than constructing one, as
 an interface can't require a constructor; a system with one fixed initial state (a
 Temporal dev server, an empty inbox) implements `init()` and ignores the model's state,
 which TypeScript allows. `observe` may leave fields out, and say one key of a map field at a time

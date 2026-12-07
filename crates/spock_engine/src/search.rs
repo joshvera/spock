@@ -439,7 +439,37 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, Mode::Check).0
+    checked(program, options, backend, Mode::Check, None).0
+}
+
+/// Where a run with arms ([`check_arms`], [`walk_arms`]) leaves them: each arm of the
+/// model's decisions, and whether a state the run expanded took it.
+pub(crate) type Arms = Mutex<Vec<(crate::report::Arm, bool)>>;
+
+/// [`check`], recording which arms of the model's decisions some reachable state's
+/// successors took (`spock check --arms`).
+pub(crate) fn check_arms(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+) -> (Report, Vec<(crate::report::Arm, bool)>) {
+    let arms = Arms::default();
+    let report = checked(program, options, backend, Mode::Check, Some(&arms)).0;
+    (report, arms.into_inner().expect("the arms"))
+}
+
+/// [`walk`], recording which arms the walk took. Each state of the walk has every successor
+/// computed, so an arm counts when the step to any of them took it, not only the step the
+/// walk chose (per-step attribution is not built: report M4).
+pub(crate) fn walk_arms(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    walk: &crate::walk::Walk,
+) -> (Report, Vec<(crate::report::Arm, bool)>) {
+    let arms = Arms::default();
+    let report = checked(program, options, backend, Mode::Walk(walk), Some(&arms)).0;
+    (report, arms.into_inner().expect("the arms"))
 }
 
 /// What a run of the engine does after the initial states.
@@ -468,7 +498,7 @@ pub(crate) fn replay(
     backend: Backend,
     replay: &crate::walk::Replay<'_>,
 ) -> Report {
-    checked(program, options, backend, Mode::Replay(replay)).0
+    checked(program, options, backend, Mode::Replay(replay), None).0
 }
 
 /// The shortest behaviors to the states a replay of `reach`'s inputs goes through.
@@ -478,7 +508,7 @@ pub(crate) fn reach(
     backend: Backend,
     reach: &crate::walk::Reach<'_>,
 ) -> Report {
-    checked(program, options, backend, Mode::Reach(reach)).0
+    checked(program, options, backend, Mode::Reach(reach), None).0
 }
 
 /// A random walk through `program`'s model ([`crate::walk`]): the report of its initial
@@ -489,7 +519,7 @@ pub(crate) fn walk(
     backend: Backend,
     walk: &crate::walk::Walk,
 ) -> Report {
-    checked(program, options, backend, Mode::Walk(walk)).0
+    checked(program, options, backend, Mode::Walk(walk), None).0
 }
 
 /// Many walks through `program`'s model ([`crate::walks`]).
@@ -499,7 +529,7 @@ pub(crate) fn walks(
     backend: Backend,
     walks: &crate::walk::Walks<'_>,
 ) -> Report {
-    checked(program, options, backend, Mode::Walks(walks)).0
+    checked(program, options, backend, Mode::Walks(walks), None).0
 }
 
 /// [`check`], then the coverage of `next`'s actions when nothing was violated
@@ -509,7 +539,7 @@ pub(crate) fn cover_actions(
     options: &Options,
     backend: Backend,
 ) -> (Report, Option<Coverage>) {
-    checked(program, options, backend, Mode::Cover)
+    checked(program, options, backend, Mode::Cover, None)
 }
 
 fn checked(
@@ -517,6 +547,7 @@ fn checked(
     options: &Options,
     backend: Backend,
     mode: Mode<'_>,
+    arms: Option<&Arms>,
 ) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
@@ -540,7 +571,8 @@ fn checked(
                 return (report, None);
             }
         };
-        let (mut report, reached_graph_checks, coverage) = run(&lowered, options, backend, mode);
+        let (mut report, reached_graph_checks, coverage) =
+            run(&lowered, options, backend, mode, arms);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
         } else if lowered.past.plan.is_some() {
@@ -648,7 +680,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         unchecked: unchecked.clone(),
         search: None,
     };
-    let compiled = match compile(program, initial, &[], &mut heap, backend) {
+    let compiled = match compile(program, initial, &[], &mut heap, backend, false) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome = Outcome::Error {
@@ -780,6 +812,7 @@ fn run(
     options: &Options,
     backend: Backend,
     mode: Mode<'_>,
+    arms: Option<&Arms>,
 ) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past) =
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
@@ -805,7 +838,7 @@ fn run(
     let mut fns = live.fns.clone();
     fns.extend(probability.iter().map(|&(_, _, f)| (f, 1, 0)));
     fns.extend(branch.predicates.iter().chain(&past.predicates).map(|&(f, _)| (f, 1, 0)));
-    let mut compiled = match compile(program, initial, &fns, &mut heap, backend) {
+    let mut compiled = match compile(program, initial, &fns, &mut heap, backend, arms.is_some()) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome = Outcome::Error {
@@ -893,7 +926,7 @@ fn run(
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
         firsts: matches!(mode, Mode::Cover).then(|| Firsts::new(program.actions.len())),
     };
-    std::thread::scope(|s| {
+    let ran = std::thread::scope(|s| {
         let mut search = Search {
             shared: &shared,
             heap,
@@ -1027,7 +1060,11 @@ fn run(
                 (report, false, None)
             }
         }
-    })
+    });
+    if let Some(arms) = arms {
+        *arms.lock().expect("the arms") = shared.compiled.code.arm_hits();
+    }
+    ran
 }
 
 /// A walk's outcome: it ran, or why it couldn't (an internal error, as a refusal is one).

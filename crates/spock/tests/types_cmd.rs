@@ -187,11 +187,14 @@ fn generates_a_rust_driver_with_a_method_per_step_action() {
     assert!(!rust.contains("fn unused("), "{rust}");
     assert!(rust.contains("fn observe(&self) -> Result<Observation, DriverError>;"), "{rust}");
     // The driver contract: a step is taken, refused or unsupported, and an `Err` is the
-    // driver's own failure, which aborts a run.
+    // driver's own failure, which aborts a run, or an output the model's types exclude,
+    // which fails it.
     assert!(rust.contains("pub enum Applied {\n"), "{rust}");
     assert!(rust.contains("    Refused(String),\n    /// The driver can't"), "{rust}");
     assert!(rust.contains("    Unsupported(String),\n}"), "{rust}");
-    assert!(rust.contains("pub struct DriverError(pub String);"), "{rust}");
+    assert!(rust.contains("pub enum DriverError {\n"), "{rust}");
+    assert!(rust.contains("    Broken(String),\n"), "{rust}");
+    assert!(rust.contains("    Unmodelled(String),\n}"), "{rust}");
     assert!(rust.contains("    fn close(self) -> Result<(), DriverError> {"), "{rust}");
     assert!(
         rust.contains(
@@ -273,6 +276,7 @@ fn generates_a_typescript_driver_on_request() {
         "{ts}"
     );
     assert!(ts.contains("export class DriverError extends Error {"), "{ts}");
+    assert!(ts.contains("export class Unmodelled extends Error {"), "{ts}");
     assert!(ts.contains("  observe(): Promise<StateObservation>;"), "{ts}");
     assert!(ts.contains("      return driver.move(...step.args);"), "{ts}");
     // Inputs over finite domains: an Option is "None" or {"Some": v}, a struct an object; an

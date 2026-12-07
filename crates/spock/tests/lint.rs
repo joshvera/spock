@@ -126,3 +126,30 @@ fn a_measure_the_budget_stops_compares_at_equal_depth() {
     assert!(d["depth"].as_u64().unwrap() >= 1, "{m}");
     assert!(d["with"].as_u64().unwrap() <= d["without"].as_u64().unwrap(), "{m}");
 }
+
+#[test]
+fn an_arm_no_model_takes_is_a_spec_bug_and_one_another_model_takes_is_configuration() {
+    let spec = "crates/spock/tests/fixtures/dead_arm.spock";
+    let arms = |model: &str| {
+        let (code, report) = lint(&[spec, "--model", model]);
+        assert_eq!(code, 0, "{report}");
+        let mut got: Vec<(u64, String, String)> = report["lints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["code"] == "dead-arm")
+            .map(|l| {
+                let line = l["location"]["line"].as_u64().unwrap();
+                (line, l["severity"].as_str().unwrap().into(), l["class"].as_str().unwrap().into())
+            })
+            .collect();
+        got.sort();
+        got
+    };
+    let note = |line: u64| (line, "note".to_string(), "configuration".to_string());
+    let bug = (21, "warning".to_string(), "spec-bug".to_string());
+    // `ON` and `self.x == 1`: model `on` takes their `then` arms. `self.x > 5`: no model does.
+    assert_eq!(arms("off"), [note(18), note(19), bug.clone()]);
+    // `ON`'s `else` arm: model `off` takes it.
+    assert_eq!(arms("on"), [note(18), bug]);
+}

@@ -555,7 +555,8 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 `unmatched_receives` (each `{log, line, id}`) in `logs` mode; `outcome` with its `kind` as above,
 `line`, and in `logs` mode `log`; `states`, `matched`, `most`, `generated`, `seconds`;
 `behavior`, each state with its `line` (and `log`); `coverage` for one trace searched
-breadth first; and in `logs` mode, on a divergence, `frontier`: each furthest cut's
+breadth first, of the behavior reported (on a trace that doesn't match, of the lines before
+the one it stops at; the coverage gates judge only a match); and in `logs` mode, on a divergence, `frontier`: each furthest cut's
 `matched` (`{log, events}`), `states`, and the logs `blocked` and `waiting` there. A flag a
 mode can't honour is an `error`, never ignored. Golden files for every kind and mode are in
 `crates/spock/tests/golden/trace/`. Version 1, before Dec 2026, was one trace's only, called

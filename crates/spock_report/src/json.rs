@@ -29,9 +29,9 @@ pub struct TraceCoverage {
 }
 
 impl TraceCoverage {
-    /// What `behavior`, a behavior of `program`'s model that matches `trace`, covers: the
-    /// actions its steps take, of those that can name a step, its stutters, and the fields
-    /// of the state the trace's events saw.
+    /// What `behavior`, a behavior of `program`'s model that matches `trace` or the events
+    /// of it before the check stopped, covers: the actions its steps take, of those that can
+    /// name a step, its stutters, and the fields of the state the events it matches saw.
     pub fn of(program: &Program, trace: &Trace, behavior: &[Matched]) -> TraceCoverage {
         let mut actions = BTreeSet::new();
         let mut stutters = 0usize;
@@ -50,7 +50,8 @@ impl TraceCoverage {
         let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
         if let Some(ty_idx) = state_ty {
             let state_ty = Ty(ty_idx as u32);
-            for ev in &trace.events {
+            let matched = behavior.iter().filter_map(|step| trace.events.get(step.event?));
+            for ev in matched {
                 collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
             }
         }

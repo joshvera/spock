@@ -490,7 +490,8 @@ still pass the recorded lines to `spock trace`.
 - Enforce trace coverage with `--require-all-actions`, `--require-actions a,b`,
   `--require-all-fields` (expanding nested struct fields as `p.a`, `p.b`),
   `--require-fields f,g`, and `--max-stutters N` (exit 16 on a coverage failure; `--json`
-  always includes `"coverage"`).
+  always includes `"coverage"`, of the matched lines when the trace doesn't match; the gates
+  judge only a match).
 - On a failed `spock prove`, spock automatically triages CTI pre-states up to
   `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
   (real bug, with witness trace) or unreachable within N steps (strengthen `inductive`).

@@ -49,6 +49,26 @@ pub struct Report {
     pub search: Option<SearchStats>,
 }
 
+/// An arm of a decision: the `then` (0) or `else` (1) of an `if` that isn't a `require`, or
+/// a `match`'s arm by position. A decision in a function the compiler inlines in several
+/// places is one decision, at its place in the source: arms are per location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Arm {
+    /// The decision: an `if`'s condition, a `match`'s scrutinee.
+    pub decision: Span,
+    pub kind: ArmKind,
+    pub index: u32,
+    /// How many arms the decision has.
+    pub of: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmKind {
+    If,
+    Match,
+}
+
 /// Facts about an explicit-state search beyond its totals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchStats {
