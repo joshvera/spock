@@ -2688,8 +2688,8 @@ mod tests {
         let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
-        let compiled =
-            compile(&program, &[], &[], &mut heap, Backend::default(), false).expect("the spec compiles");
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::default(), false)
+            .expect("the spec compiles");
         compiled.code.insts.iter().any(|inst| {
             matches!(
                 inst,

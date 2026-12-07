@@ -103,10 +103,7 @@ pub fn walk(program: &spock_ir::Program, options: &Options, walk: &walk::Walk) -
 /// `match`) with whether some reachable state's step took it. An arm in a function inlined
 /// in several places is one arm, at its place in the source. An arm the compiler decided
 /// (a closed expression worked out before the search) is never taken.
-pub fn check_arms(
-    program: &spock_ir::Program,
-    options: &Options,
-) -> (Report, Vec<(Arm, bool)>) {
+pub fn check_arms(program: &spock_ir::Program, options: &Options) -> (Report, Vec<(Arm, bool)>) {
     search::check_arms(program, options, Backend::default())
 }
 
@@ -162,7 +159,18 @@ pub fn validate_on(
     options: &trace::Options,
     backend: Backend,
 ) -> trace::Report {
-    crate::trace::validate(program, trace, options, backend)
+    crate::trace::validate(program, trace, options, backend).0
+}
+
+/// [`validate`], and each arm of the model's decisions with whether a step the check computed
+/// took it ([`trace::Arms`]).
+pub fn validate_arms(
+    program: &spock_ir::Program,
+    trace: &spock_ir::Trace,
+    options: &trace::Options,
+) -> (trace::Report, trace::Arms) {
+    let options = trace::Options { arms: true, ..options.clone() };
+    crate::trace::validate(program, trace, &options, Backend::default())
 }
 
 /// Checks several logs of one run against `program`'s model (RFD0008, slice 3): whether some

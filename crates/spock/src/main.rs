@@ -27,6 +27,7 @@ mod arms;
 mod cases;
 mod generate;
 mod inputs;
+mod lint_arms;
 mod lint_cmd;
 mod prove;
 mod reach_cmd;
