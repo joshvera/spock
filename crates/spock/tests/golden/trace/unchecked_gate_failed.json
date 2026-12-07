@@ -70,14 +70,17 @@
   "trace": "matches.jsonl",
   "unchecked": [
     {
+      "check_refuses": null,
       "name": "State::finishes",
       "needs": "liveness"
     },
     {
+      "check_refuses": null,
       "name": "State::moved_from_start",
       "needs": "past"
     },
     {
+      "check_refuses": null,
       "name": "State::can_finish",
       "needs": "branching"
     }

@@ -62,6 +62,25 @@ const CASES: &[(&str, &[&str], i32)] = &[
         16,
     ),
     ("unchecked_invariant", &["invariant.jsonl", "--model", "props"], 12),
+    // A gate says nothing on a run that fails first: the failure's exit and kind stand.
+    ("unchecked_diverges", &["diverges.jsonl", "--model", "props", "--require-all-properties"], 14),
+    (
+        "unchecked_strict_inconclusive",
+        &["strict.jsonl", "--model", "m_props", "--strict", "--require-all-properties"],
+        18,
+    ),
+    (
+        "unchecked_strict_diverges",
+        &["strict_fails.jsonl", "--model", "m_props", "--strict", "--require-all-properties"],
+        14,
+    ),
+    (
+        "depth_first_unchecked_gate_failed",
+        &["matches.jsonl", "--model", "props", "--depth-first", "--require-all-properties"],
+        16,
+    ),
+    // The run leaves the constraint `spock check` explores `bounded` within.
+    ("bounded_invariant", &["invariant.jsonl", "--model", "bounded"], 12),
 ];
 
 /// The case's exit code and report, `seconds` zeroed.

@@ -45,7 +45,11 @@
   "outcome": {
     "kind": "invariant",
     "line": 4,
-    "name": "State::small"
+    "name": "State::small",
+    "outside_bounds": {
+      "constraint": null,
+      "state": null
+    }
   },
   "search": "depth_first",
   "seconds": 0.0,

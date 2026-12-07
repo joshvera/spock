@@ -24,6 +24,7 @@ impl State {
 
     fn small(self) -> Bool { self.x < 3 }
     fn done(self) -> Bool { self.x == 4 }
+    fn low(self) -> Bool { self.x < 2 }
     fn moved(self) -> Bool { self.y > 0 }
     fn started(self) -> Bool { self.x == 0 && self.y == 0 }
 
@@ -51,6 +52,18 @@ model checked {
 model props {
     ..checked;
     properties = [State::finishes, State::moved_from_start, State::can_finish];
+}
+
+// `props` without invariants, for --strict.
+model m_props {
+    ..m;
+    properties = [State::finishes, State::moved_from_start, State::can_finish];
+}
+
+// `spock check` bounds `checked` here: a run past x = 1 left what it explored.
+model bounded {
+    ..checked;
+    constraints = [State::low];
 }
 
 model mapped {

@@ -4,6 +4,7 @@
 //! what `spock trace` would print. [`json`] is the same reports for programs, as
 //! `spock check --json` and the wasm module (RFD0011) give them.
 
+mod bounds;
 pub mod json;
 pub mod quote;
 pub mod show;
@@ -15,9 +16,10 @@ use spock_engine::{Ending, Outcome, Report};
 use spock_ir::Program;
 use spock_syntax::{Diagnostic, Span};
 
+pub use bounds::Bounds;
 pub use smt::{prove, prove_with_triage, smt_unchecked, symbolic};
 pub use spock_syntax::{Disk, Files};
-pub use trace::{LogFile, TraceFile, logs, trace, unchecked_properties};
+pub use trace::{LogFile, TraceFile, logs, trace, unchecked_names};
 
 /// The spec a report is about, and how to print it.
 pub struct Sources<'a> {

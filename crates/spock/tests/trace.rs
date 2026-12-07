@@ -341,7 +341,12 @@ model m {
     assert_eq!(code, 12);
     assert_eq!(
         report["outcome"],
-        serde_json::json!({ "kind": "invariant", "name": "State::small", "line": 3 })
+        serde_json::json!({
+            "kind": "invariant",
+            "name": "State::small",
+            "line": 3,
+            "outside_bounds": { "constraint": null, "state": null },
+        })
     );
 
     let run = spock(d.path(), &["trace", "s.spock", "step.jsonl"]);
@@ -357,7 +362,12 @@ model m {
     assert_eq!(code, 13);
     assert_eq!(
         report["outcome"],
-        serde_json::json!({ "kind": "step_property", "name": "State::non_decreasing", "line": 2 })
+        serde_json::json!({
+            "kind": "step_property",
+            "name": "State::non_decreasing",
+            "line": 2,
+            "outside_bounds": { "constraint": null, "state": null },
+        })
     );
 }
 
@@ -434,7 +444,7 @@ fn trace_coverage_gates_and_json_report() {
         &["trace", "channel.spock", "partial.jsonl", "--model", "lossy", "--require-all-actions"],
     );
     assert_eq!(run.code, 16, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("trace coverage failed"), "{}", run.stdout);
+    assert!(run.stdout.contains("trace gates failed"), "{}", run.stdout);
     assert!(run.stdout.contains("State::lose"), "{}", run.stdout);
 
     let (code, v) = json(

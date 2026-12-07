@@ -23,11 +23,11 @@
 
 use std::borrow::Cow;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use spock_ir::{
     Action, ActionId, BinOp, Domain, Expr, ExprKind, Fairness, FnId, Function, Local, LocalId,
-    PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
+    Model, PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
 };
 
 use crate::{branch, past, rt::Error};
@@ -49,20 +49,31 @@ pub(crate) struct Lowered<'p> {
 
 /// A property, or part of one, that only a check of the whole reachable graph decides, and
 /// so a trace doesn't (RFD0008, what a trace checks).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unchecked {
     pub name: String,
     pub needs: Needs,
+    /// Why `spock check` refuses it on this model too, if it does: then nothing decides it
+    /// here, and the model must drop the setting to have it checked.
+    pub check_refuses: Option<&'static str>,
 }
 
-/// What kind of property an [`Unchecked`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+impl Unchecked {
+    fn new(property: &Property, needs: Needs, model: &Model) -> Unchecked {
+        let check_refuses = needs.check_refuses(model);
+        Unchecked { name: property.name.clone(), needs, check_refuses }
+    }
+}
+
+/// What kind of property an [`Unchecked`] is. Its name in reports is [`Needs::name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Needs {
-    /// A part with `eventually` or `leads_to`, or `always` over one: no finite run refutes
-    /// it. The property's safety parts are checked.
+    /// A part with `eventually` or `leads_to`, or any other part that isn't about the first
+    /// state or `always` of a state or step formula: no finite run refutes it in general.
+    /// The property's safety parts are checked.
     Liveness,
     /// A branching property (RFD0012): about the behaviors from a state, not one behavior.
+    /// Its safety-looking conjuncts aren't checked either.
     Branching,
     /// A past property (RFD0012).
     Past,
@@ -71,7 +82,7 @@ pub enum Needs {
 }
 
 impl Needs {
-    /// Its name in reports.
+    /// Its name in reports, JSON's too.
     pub fn name(self) -> &'static str {
         match self {
             Needs::Liveness => "liveness",
@@ -79,6 +90,38 @@ impl Needs {
             Needs::Past => "past",
             Needs::Probability => "probability",
         }
+    }
+
+    /// Why `spock check` doesn't check a property of this kind on `model`, if it doesn't:
+    /// the one place these refusals are decided, which the search reports in its errors.
+    pub fn check_refuses(self, model: &Model) -> Option<&'static str> {
+        let symmetry = !model.symmetry.is_empty();
+        let constraints = !model.constraints.is_empty() || !model.step_constraints.is_empty();
+        let fairness = !model.fairness.is_empty();
+        match self {
+            Needs::Liveness if symmetry => Some("liveness under symmetry"),
+            Needs::Liveness | Needs::Probability => None,
+            Needs::Branching if symmetry => Some("symmetry"),
+            Needs::Branching if fairness => Some("model fairness"),
+            Needs::Branching if constraints => Some("state or step constraints"),
+            Needs::Branching => None,
+            Needs::Past if symmetry || model.view.is_some() => {
+                Some("symmetry and views can merge unequal user states")
+            }
+            Needs::Past if constraints => {
+                Some("the graph omits successors cut by state or step constraints")
+            }
+            Needs::Past if fairness => {
+                Some("the check does not restrict prefixes to those with fair extensions")
+            }
+            Needs::Past => None,
+        }
+    }
+}
+
+impl Serialize for Needs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
     }
 }
 
@@ -194,7 +237,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     for property in properties {
         if let Temporal::Probability(op, f) = property.formula {
             probability.push((property.name.as_str(), op, f));
-            unchecked.push(Unchecked { name: property.name.clone(), needs: Needs::Probability });
+            unchecked.push(Unchecked::new(property, Needs::Probability, &program.model));
             continue;
         }
         let needs = if matches!(property.formula, Temporal::Branch(_)) {
@@ -205,7 +248,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             None
         };
         if let Some(needs) = needs {
-            unchecked.push(Unchecked { name: property.name.clone(), needs });
+            unchecked.push(Unchecked::new(property, needs, &program.model));
             continue;
         }
         let mut parts = Vec::new();
@@ -240,7 +283,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             }
         }
         if !liveness.is_empty() {
-            unchecked.push(Unchecked { name: property.name.clone(), needs: Needs::Liveness });
+            unchecked.push(Unchecked::new(property, Needs::Liveness, &program.model));
             let (name, locals) = (property.name.clone(), property.locals.len());
             live.properties.push(Liveness { name, locals, parts: liveness });
         }

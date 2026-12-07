@@ -2,7 +2,7 @@
 //! Objects keep declared order: a state's fields are in the order the state struct declares
 //! them.
 
-use crate::show;
+use crate::{bounds::Bounds, show};
 use std::collections::BTreeSet;
 
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
@@ -1032,7 +1032,8 @@ fn each<'a>(program: &'a Program, values: &'a [Value]) -> impl Iterator<Item = J
 /// The version of `spock trace --json`'s report. 2: one schema for one trace, `--log` and
 /// `--depth-first`, with `mode` and `search`; a failed gate is `gate_failed`. 3: `unchecked`,
 /// the properties the check doesn't decide, where models with branching, past or
-/// probability properties were refused (exit 150) before.
+/// probability properties were refused (exit 150) before, and `outcome.outside_bounds` on an
+/// invariant or step-property violation.
 pub const TRACE_VERSION: u32 = 3;
 
 /// The report of `spock trace`: whether a behavior of the model matches the trace, or the
@@ -1066,10 +1067,11 @@ struct TraceJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     log: Option<&'a str>,
     outcome: TraceKind<'a>,
-    /// The model's properties the check doesn't decide, each `{"name", "needs"}`, `needs`
-    /// one of `liveness`, `branching`, `past` and `probability`: only `spock check` does.
-    /// Empty when the check decides every property, and when it couldn't load the model.
-    unchecked: Vec<trace::Unchecked>,
+    /// The model's properties the check doesn't decide, each `{"name", "needs",
+    /// "check_refuses"}`: `needs` one of `liveness`, `branching`, `past` and `probability`,
+    /// and `check_refuses` why `spock check` doesn't decide it on this model either, or null
+    /// when it does. Empty when the check decides every property, or loaded no model.
+    unchecked: &'a [trace::Unchecked],
     /// The trace's states: the lines of every log, in `logs` mode.
     states: usize,
     /// How many of them, from the first, a behavior matches.
@@ -1132,11 +1134,17 @@ enum TraceKind<'a> {
         name: &'a str,
         #[serde(flatten)]
         at: At<'a>,
+        /// Where the violating behavior left the bounds `spock check` explored; absent for
+        /// an initial state's violation (RFD0008, what a trace checks).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outside_bounds: Option<Bounds>,
     },
     StepProperty {
         name: &'a str,
         #[serde(flatten)]
         at: At<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outside_bounds: Option<Bounds>,
     },
     /// No behavior matches the trace's state at `line`.
     Diverges {
@@ -1207,6 +1215,11 @@ impl Strict {
     pub fn inconclusive(&self) -> usize {
         self.probes.iter().filter(|p| p.verdict == "inconclusive").count()
     }
+
+    /// Whether more refusals are inconclusive than `max_inconclusive` allows.
+    pub fn too_inconclusive(&self) -> bool {
+        self.inconclusive() > self.max_inconclusive
+    }
 }
 
 #[derive(Serialize)]
@@ -1261,6 +1274,7 @@ pub fn trace_report(
     coverage: Option<&TraceCoverage>,
     coverage_errors: &[String],
     strict: Option<&Strict>,
+    unchecked: &[trace::Unchecked],
 ) -> String {
     let name_of = |event: usize| match checked {
         Checked::Trace { .. } => None,
@@ -1268,7 +1282,7 @@ pub fn trace_report(
     };
     let at = |event: usize| At { line: lines[event], log: name_of(event) };
     let failed = strict.and_then(|st| st.failed.map(|i| &st.probes[i]));
-    let inconclusive = strict.filter(|st| st.inconclusive() > st.max_inconclusive);
+    let inconclusive = strict.filter(|st| st.too_inconclusive());
     let (outcome, behavior) = match &report.outcome {
         trace::Outcome::Matches { behavior } if failed.is_some() => {
             let refused = failed.expect("a failed probe");
@@ -1284,10 +1298,12 @@ pub fn trace_report(
         }
         trace::Outcome::Matches { behavior } => (TraceKind::Matches, behavior),
         trace::Outcome::InvariantViolated { name, at: i, behavior } => {
-            (TraceKind::Invariant { name, at: at(*i) }, behavior)
+            let outside_bounds = Bounds::of(program, &report.outcome);
+            (TraceKind::Invariant { name, at: at(*i), outside_bounds }, behavior)
         }
         trace::Outcome::PropertyViolated { name, at: i, behavior } => {
-            (TraceKind::StepProperty { name, at: at(*i) }, behavior)
+            let outside_bounds = Bounds::of(program, &report.outcome);
+            (TraceKind::StepProperty { name, at: at(*i), outside_bounds }, behavior)
         }
         trace::Outcome::Diverges { at: i, behavior, misses } => {
             let at = at(*i);
@@ -1342,7 +1358,7 @@ pub fn trace_report(
         unmatched_receives,
         log: log.map(|id| program.actions[id.index()].name.as_str()),
         outcome,
-        unchecked: trace::unchecked(program),
+        unchecked,
         states: lines.len(),
         matched: report.matched,
         most: report.most,
@@ -1399,7 +1415,7 @@ pub fn trace_error(
         unmatched_receives: None,
         log: None,
         outcome: TraceKind::Error { message, location, line: None, log: None },
-        unchecked: Vec::new(),
+        unchecked: &[],
         states: 0,
         matched: 0,
         most: 0,

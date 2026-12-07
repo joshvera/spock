@@ -37,7 +37,7 @@ use crate::{
     live,
     pack::Codec,
     past,
-    properties::{self, Live, Lowered},
+    properties::{self, Live, Lowered, Needs},
     report::{
         Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode,
         decode_fields, decode_overflowing, decode_state,
@@ -836,24 +836,12 @@ fn run(
         };
         return (report(0, 0, 0, outcome), false, None);
     }
-    if !branch.formulas.is_empty() {
-        let why = if !program.model.symmetry.is_empty() {
-            Some("symmetry")
-        } else if !program.model.fairness.is_empty() {
-            Some("model fairness")
-        } else if !program.model.constraints.is_empty()
-            || !program.model.step_constraints.is_empty()
-        {
-            Some("state or step constraints")
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            let err =
-                Error::new(format!("the engine doesn't check branching properties with {why}"))
-                    .at(program.model.span);
-            return (report(0, 0, 0, temporal_error(err)), false, None);
-        }
+    if !branch.formulas.is_empty()
+        && let Some(why) = Needs::Branching.check_refuses(&program.model)
+    {
+        let err = Error::new(format!("the engine doesn't check branching properties with {why}"))
+            .at(program.model.span);
+        return (report(0, 0, 0, temporal_error(err)), false, None);
     }
     let vars = compiled.vars;
     // Under a symmetry, an entry is the state and then its key, of the same width.

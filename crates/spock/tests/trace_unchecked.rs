@@ -35,7 +35,10 @@ fn report(output: &Output) -> Value {
 }
 
 fn unchecked(pairs: &[(&str, &str)]) -> Value {
-    pairs.iter().map(|(name, needs)| json!({ "name": name, "needs": needs })).collect()
+    // Each decided by `spock check` on its model.
+    let entry =
+        |(name, needs): &(&str, &str)| json!({"name": name, "needs": needs, "check_refuses": null});
+    pairs.iter().map(entry).collect()
 }
 
 /// A run that skips sign-off, on a model that says it can't: a trace doesn't decide the past
@@ -150,4 +153,81 @@ fn a_violation_says_what_it_means_outside_the_checked_bounds() {
     assert_eq!(out.status.code(), Some(12));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("the run left the bounds it checked"), "{stdout}");
+}
+
+const FIXTURE: &str = "crates/spock/tests/fixtures/unchecked.spock";
+
+/// Four states, x from 0 to 3.
+fn counting() -> String {
+    lines(&(0..4).map(|x| json!({ "x": x, "y": 0 })).collect::<Vec<_>>())
+}
+
+#[test]
+fn a_mixed_property_checks_its_safety_part_and_lists_the_rest() {
+    let out = spock(&[FIXTURE, "-", "--model", "mixed", "--json"], &counting());
+    assert_eq!(out.status.code(), Some(12));
+    let got = report(&out);
+    assert_eq!(got["outcome"]["name"], "State::mixed_live");
+    assert_eq!(got["outcome"]["line"], 4);
+    assert_eq!(got["unchecked"][0]["needs"], "liveness");
+}
+
+#[test]
+fn a_binders_safety_part_is_checked_for_each_value() {
+    let out = spock(&[FIXTURE, "-", "--model", "binder", "--json"], &counting());
+    assert_eq!(out.status.code(), Some(12));
+    let got = report(&out);
+    assert_eq!(got["outcome"]["name"], "State::binder");
+    assert_eq!(got["outcome"]["line"], 3, "x = 2 breaks the part for One");
+}
+
+#[test]
+fn the_warning_says_when_spock_check_refuses_the_property_too() {
+    let out = spock(&[FIXTURE, "-", "--model", "past_bounded", "--json"], &counting());
+    assert_eq!(out.status.code(), Some(0));
+    let unchecked = &report(&out)["unchecked"][0];
+    assert_eq!(unchecked["needs"], "past");
+    let why = unchecked["check_refuses"].as_str().expect("check refuses it");
+    assert!(why.contains("constraints"), "{why}");
+
+    let text = spock(&[FIXTURE, "-", "--model", "past_bounded"], &counting());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("nothing decides State::past_only (past) on this model"), "{stdout}");
+    assert!(!stdout.contains("`spock check` does"), "{stdout}");
+}
+
+#[test]
+fn the_bounds_note_is_only_on_a_violation_past_the_initial_state() {
+    let text = |model: &str, input: &str| {
+        let out = spock(&[FIXTURE, "-", "--model", model], input);
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let note = "note: where `spock check` passes";
+    let (code, out) = text("mixed", &counting());
+    assert_eq!(code, Some(12));
+    assert!(out.contains(note), "{out}");
+    // A match, a divergence, and an initial state's violation say nothing of bounds.
+    let (code, out) = text("past_bounded", &counting());
+    assert_eq!(code, Some(0));
+    assert!(!out.contains(note), "{out}");
+    let skips = lines(&[json!({ "x": 0, "y": 0 }), json!({ "x": 2, "y": 0 })]);
+    let (code, out) = text("mixed", &skips);
+    assert_eq!(code, Some(14));
+    assert!(!out.contains(note), "{out}");
+    let (code, out) = text("initial", &counting());
+    assert_eq!(code, Some(13));
+    assert!(!out.contains(note), "{out}");
+    let out = spock(&[FIXTURE, "-", "--model", "initial", "--json"], &counting());
+    assert!(report(&out)["outcome"].get("outside_bounds").is_none());
+}
+
+#[test]
+fn a_gate_prints_nothing_on_a_run_that_fails_first() {
+    let skips = lines(&[json!({ "x": 0, "y": 0 }), json!({ "x": 2, "y": 0 })]);
+    for (input, exit) in [(counting(), 12), (skips, 14)] {
+        let out = spock(&[FIXTURE, "-", "--model", "mixed", "--require-all-properties"], &input);
+        assert_eq!(out.status.code(), Some(exit));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("gates failed"), "{stdout}");
+    }
 }

@@ -27,7 +27,11 @@
   "outcome": {
     "kind": "step_property",
     "line": 2,
-    "name": "State::steady"
+    "name": "State::steady",
+    "outside_bounds": {
+      "constraint": null,
+      "state": null
+    }
   },
   "search": "breadth_first",
   "seconds": 0.0,

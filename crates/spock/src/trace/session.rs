@@ -31,7 +31,7 @@ use std::{
 };
 
 use serde_json::{Value as Json, json};
-use spock_engine::trace::{Holds, Options, Outcome, Report, Session};
+use spock_engine::trace::{Holds, Options, Outcome, Report, Session, Unchecked};
 use spock_ir::{Event, Program, Trace};
 use spock_report::{json, json::TraceCoverage};
 
@@ -64,12 +64,21 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
                 elapsed: std::time::Duration::ZERO,
                 outcome,
             };
-            let run = Run { args, program: &program, session: None, events: Vec::new() };
+            let run = Run {
+                args,
+                program: &program,
+                session: None,
+                events: Vec::new(),
+                unchecked: Vec::new(),
+            };
             println!("{}", run.report(&report, &[]));
             return ExitCode::from(SPEC_ERROR);
         }
     };
-    let mut run = Run { args, program: &program, session: Some(session), events: Vec::new() };
+    // What the session's reports list as unchecked, and the gate judges: of the model alone.
+    let unchecked = spock_engine::trace::unchecked(&program);
+    let mut run =
+        Run { args, program: &program, session: Some(session), events: Vec::new(), unchecked };
     let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
     let mut out = stdout.lock();
     for request in stdin.lock().lines() {
@@ -92,6 +101,8 @@ struct Run<'a> {
     /// None only when the session couldn't open.
     session: Option<Session>,
     events: Vec<Event>,
+    /// The model's properties a trace doesn't decide.
+    unchecked: Vec<Unchecked>,
 }
 
 /// What a request asks.
@@ -223,10 +234,8 @@ impl Run<'_> {
             }
             _ => None,
         };
-        let errors = match &report.outcome {
-            Outcome::Matches { .. } => gate_errors(self.program, coverage.as_ref(), self.args),
-            _ => Vec::new(),
-        };
+        let errors =
+            gate_errors(&report.outcome, None, &self.unchecked, coverage.as_ref(), self.args);
         json::trace_report(
             &self.args.spec,
             &json::Checked::Trace { path: PATH },
@@ -239,6 +248,7 @@ impl Run<'_> {
             coverage.as_ref(),
             &errors,
             None,
+            &self.unchecked,
         )
     }
 }
