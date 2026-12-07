@@ -356,9 +356,33 @@ fn a_model_names_the_actions_a_system_does_not_log() {
         ("hidden = [State::init];", "makes initial states"),
         ("hidden = [State::next];", "State::next is next"),
         ("hidden = [State::unused];", "next never takes a step of State::unused"),
-        ("hidden = [State::lose, State::lose];", "State::lose is hidden twice"),
+        ("hidden = [State::lose, State::lose];", "hidden lists State::lose twice"),
         ("hidden = [State::gone];", "there's no function State::gone"),
         ("hidden = [1];", "hidden lists actions"),
+    ];
+    for (setting, expected) in cases {
+        let message = network(setting).expect_err(setting);
+        assert!(message.contains(expected), "for {setting}: {message}");
+    }
+}
+
+#[test]
+fn a_model_names_who_drives_each_action() {
+    let program =
+        network("hidden = [State::lose]; driven = [State::send]; environment = [State::lose];")
+            .expect("it loads");
+    assert_eq!(program.model.driven, Some(vec![action(&program, "State::send")]));
+    assert_eq!(program.model.environment, Some(vec![action(&program, "State::lose")]));
+    assert_eq!(program.validate(), Ok(()));
+    assert_eq!(network("").expect("it loads").model.driven, None);
+    let empty = network("driven = [];").expect("it loads");
+    assert_eq!(empty.model.driven, Some(vec![]));
+    let cases = [
+        ("hidden = [State::lose]; driven = [State::lose];", "State::lose is hidden"),
+        ("hidden = [State::lose]; environment = [State::lose];", "needs driven"),
+        ("driven = [State::send]; environment = [State::deliver];", "State::deliver isn't hidden"),
+        ("driven = [State::send, State::send];", "driven lists State::send twice"),
+        ("driven = [State::next];", "State::next is next"),
     ];
     for (setting, expected) in cases {
         let message = network(setting).expect_err(setting);

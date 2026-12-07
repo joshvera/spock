@@ -464,7 +464,7 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error("", "colour = 3;"),
-        "a model has no setting colour; it has init, next, assumptions, invariants, inductive, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, log, expect, spec and refines"
+        "a model has no setting colour; it has init, next, assumptions, invariants, inductive, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, driven, environment, log, expect, spec and refines"
     );
 }
 

@@ -483,6 +483,7 @@ pub enum Pattern {
 /// - `view`: `fn(self: State) -> T`.
 /// - `terminal`: `fn(self: State) -> Bool`, only when `deadlock` is true.
 /// - `hidden`: actions with `self: State`, but `init` and `next`.
+/// - `driven`: actions with `self: State` that aren't hidden; `environment`: hidden actions.
 /// - `log`: an action with `self: State` and one more parameter, the line.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
@@ -494,6 +495,17 @@ pub struct Model {
     /// model ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden: Vec<ActionId>,
+    /// The actions a test of a system gives it, its inputs (F0009): every other action that
+    /// isn't hidden is the system's own, a step it takes by itself that a test waits for.
+    /// `None` when the model doesn't say, and then every action a line names is an input and
+    /// the system owes nothing (no quiescence check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driven: Option<Vec<ActionId>>,
+    /// The hidden actions that are the environment's, as a lossy network's losses (F0009);
+    /// those not listed are the system's own internal steps. Only with `driven`. `None` when
+    /// the model doesn't say, and then every hidden action is the environment's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Vec<ActionId>>,
     /// The action that maps a line of the system's own log to the steps it stands for
     /// (RFD0008 Slice 2): `fn(self: State, line: L) -> State`. A trace event that names it,
     /// with the line as its one argument, is matched by its successors that are steps of

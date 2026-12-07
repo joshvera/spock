@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
 
 mod logs;
+mod owes;
 
 pub(crate) use logs::validate_logs;
 pub use logs::{Cut, LogsReport, Search, Stats};
@@ -77,6 +78,30 @@ pub struct Enabled {
     /// The states the run could be in: those right after the last event and every state
     /// hidden steps reach from them.
     pub candidates: usize,
+}
+
+/// What a system that gives no sign of life owes the model, as a test that waits for it asks
+/// (F0009): the system's own fair actions enabled in the states the run could be in, those
+/// right after the last event closed under hidden steps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Owes {
+    /// `All` when every state the run could be in owes a step, so a system that stays put
+    /// from here breaks the model's fairness whichever state it is in; `None` when from every
+    /// one the environment may reach a state where staying put is fair; `Some` otherwise.
+    pub holds: Holds,
+    /// The states the run could be in that owe a step: one fairness of the system's own
+    /// actions is enabled in every state the environment's hidden steps reach from it.
+    pub owing: usize,
+    pub candidates: usize,
+    /// The fairnesses some state owes, in the model's order.
+    pub obligations: Vec<Owed>,
+}
+
+/// A fairness of the system's own actions, for one combination of its binders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Owed {
+    pub action: String,
+    pub args: Vec<Value>,
 }
 
 impl Holds {
@@ -440,6 +465,12 @@ struct Model {
     /// The model's `log` action, by index: an event naming it is a line of the system's log.
     log: Option<u32>,
     max_states: usize,
+    /// The fairnesses of the system's own actions (F0009), or why the model can't say.
+    owes: Result<Vec<owes::Obligation>, String>,
+    /// Whether each action is a hidden one of the environment's, by index (F0009): the steps
+    /// that may still come while the system stays put.
+    environment: Vec<bool>,
+    any_environment: bool,
 }
 
 /// How far a session has got.
@@ -498,6 +529,22 @@ impl Model {
             max_states: self.max_states,
         };
         Check { m, nodes, generated, most }
+    }
+
+    /// [`Model::check`], with only the environment's hidden steps hidden: what may still
+    /// happen while the system stays put (F0009).
+    fn check_environment<'a, 's: 'a>(
+        &'s self,
+        events: &'a [u32],
+        lines: &'a [Line],
+        nodes: &'a mut Nodes,
+        generated: u64,
+        most: usize,
+    ) -> Check<'a, 's> {
+        let mut check = self.check(events, lines, nodes, generated, most);
+        check.m.hidden = &self.environment;
+        check.m.any_hidden = self.any_environment;
+        check
     }
 }
 
@@ -558,9 +605,11 @@ impl Session {
                 Some(program.model.span),
             ));
         }
-        let (program, initial) = (lowered.program.into_owned(), lowered.initial);
+        let (mut program, initial) = (lowered.program.into_owned(), lowered.initial);
+        let mut fns = Vec::new();
+        let owed = owes::lower(&mut program, &mut fns);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = match compile(&program, &initial, &[], &mut heap, backend) {
+        let compiled = match compile(&program, &initial, &fns, &mut heap, backend) {
             Ok(compiled) => compiled,
             Err(err) => return Err(error(err.message, err.span)),
         };
@@ -597,12 +646,32 @@ impl Session {
                 }
             }
         }
-        drop((vm, heap));
+        drop(vm);
+        let owes =
+            owed.and_then(|owed| owes::obligations(owed, &program, &compiled, &store, &mut heap));
+        drop(heap);
         let any_hidden = hidden.contains(&true);
+        let mut environment = vec![false; program.actions.len()];
+        for action in owes::environment(&program.model) {
+            environment[action.index()] = true;
+        }
+        let any_environment = environment.contains(&true);
         let max_states = options.max_states;
         let progress = Progress::new(compiled.vars);
         let log = program.model.log.map(|id| id.0);
-        let model = Model { program, store, compiled, steps, hidden, any_hidden, log, max_states };
+        let model = Model {
+            program,
+            store,
+            compiled,
+            steps,
+            hidden,
+            any_hidden,
+            log,
+            max_states,
+            owes,
+            environment,
+            any_environment,
+        };
         Ok((model, progress))
     }
 
@@ -635,6 +704,32 @@ impl Session {
         })
     }
 
+    /// Where the session is now, for [`Session::rewind`]: a driver that tries a branch of
+    /// several events on a copy of its system (waiting for its own steps, F0009) marks the
+    /// run first and rewinds to it after.
+    pub fn mark(&self) -> Mark {
+        let p = &self.progress;
+        Mark {
+            events: p.events.len(),
+            nodes: p.nodes.len(),
+            generated: p.generated,
+            most: p.most,
+            states: p.states.clone(),
+            matched: p.matched,
+        }
+    }
+
+    /// Forgets the events pushed since `mark`, a mark of this session taken since its last
+    /// reset with no event forgotten since: the session is as it was then.
+    pub fn rewind(&mut self, mark: Mark) {
+        let p = &mut self.progress;
+        p.events.truncate(mark.events);
+        p.lines.truncate(mark.events);
+        p.nodes.truncate(mark.nodes);
+        (p.generated, p.most) = (mark.generated, mark.most);
+        (p.states, p.matched) = (mark.states, mark.matched);
+    }
+
     /// Forgets every event pushed, keeping the compiled model: the session is as
     /// [`Session::open`] made it, for the next run. Values the events saw stay interned.
     pub fn reset(&mut self) {
@@ -656,6 +751,18 @@ impl Session {
         let enabled =
             threads::on_session_stack(|| progress.enabled(model, &mut Machines::new(model), event));
         enabled.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
+    }
+
+    /// What the system owes if it stays put from here (F0009, [`Owes`]): for a test whose
+    /// system certifies it has nothing left to do with no input. It changes nothing. An error
+    /// before the first event, where the model has no `driven` or a fairness mixes the
+    /// system's actions with others, where a state the hidden steps reach breaks an
+    /// invariant (the prefix's own verdict), or where there was no stack.
+    pub fn owes(&mut self) -> Result<Owes, Outcome> {
+        let Session { model, progress } = self;
+        let at = progress.events.len();
+        let owes = threads::on_session_stack(|| progress.owes(model, &mut Machines::new(model)));
+        owes.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
     }
 
     /// The trace's verdict once its last event is pushed: the states the run could be in are
@@ -687,6 +794,17 @@ impl Session {
         let Session { model, progress } = self;
         threads::on_session_stack(|| progress.behavior(model)).map_err(|no| no_stack(no, None))
     }
+}
+
+/// Where a session was, for [`Session::rewind`].
+#[derive(Debug, Clone)]
+pub struct Mark {
+    events: usize,
+    nodes: usize,
+    generated: u64,
+    most: usize,
+    states: Vec<u32>,
+    matched: usize,
 }
 
 /// The error of a session's call that found no stack to run on, at the event `at` for a push.
@@ -887,6 +1005,80 @@ impl Progress {
         }
         let (count, candidates) = (enabled.iter().filter(|&&e| e).count(), closure.len());
         Ok(Enabled { holds: Holds::of(count, candidates), enabled: count, candidates })
+    }
+
+    /// [`Session::owes`]. Each state the run could be in, F (those after the last event
+    /// closed under every hidden step), is one the system may have stopped in. From it only
+    /// the environment's hidden steps may still come, so it owes a step when one fairness of
+    /// its own actions is enabled in every state those reach, and owes none when they reach
+    /// a state where none is enabled (stopping there is fair). Otherwise it can't be told
+    /// here: different fairnesses in different states, which an environment's cycle may
+    /// each leave fair.
+    fn owes<'m>(&mut self, model: &'m Model, machines: &mut Machines<'m>) -> Result<Owes, Outcome> {
+        let error = |message: String| Outcome::Error {
+            message,
+            span: None,
+            at: None,
+            behavior: Vec::new(),
+        };
+        let obligations = model.owes.as_ref().map_err(|message| error(message.clone()))?;
+        let i = self.matched;
+        if i == 0 {
+            return Err(error("owes asks after the initial state: push it first".to_owned()));
+        }
+        let before = (self.nodes.len(), self.generated, self.most);
+        let Machines { heap, vm, checks } = machines;
+        let (events, lines) = (&self.events[..i], &self.lines[..i]);
+        let found = (|| {
+            let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
+            let closure = check.close(heap, vm, checks, i - 1, &self.states)?;
+            // Per state of F: the fairnesses enabled in every state the environment reaches
+            // from it, and whether one it reaches has none enabled.
+            let mut per = Vec::with_capacity(closure.len());
+            for &from in &closure {
+                let reach = if model.any_environment {
+                    let mut env = model.check_environment(events, lines, &mut self.nodes, 0, 0);
+                    env.close(heap, vm, checks, i - 1, &[from])?
+                } else {
+                    vec![from]
+                };
+                let mut every = vec![true; obligations.len()];
+                let mut free = false;
+                for &state in &reach {
+                    let slots = self.nodes.slots(state).to_vec();
+                    let enabled = owes::enabled(obligations, vm, heap, &slots)
+                        .map_err(|err| error(err.message))?;
+                    free |= !enabled.contains(&true);
+                    every.iter_mut().zip(&enabled).for_each(|(e, &on)| *e &= on);
+                }
+                per.push((every, free));
+            }
+            Ok(per)
+        })();
+        // Leave the session as it was.
+        let (nodes, generated, most) = before;
+        self.nodes.truncate(nodes);
+        (self.generated, self.most) = (generated, most);
+        let per = found?;
+        let candidates = per.len();
+        let owing = per.iter().filter(|(every, _)| every.contains(&true)).count();
+        let free = per.iter().filter(|(_, free)| *free).count();
+        let holds = if owing == candidates {
+            Holds::All
+        } else if free == candidates {
+            Holds::None
+        } else {
+            Holds::Some
+        };
+        // The fairnesses some state owes, in the model's order.
+        let obligations = (0..obligations.len())
+            .filter(|&k| per.iter().any(|(every, _)| every[k]))
+            .map(|k| Owed {
+                action: obligations[k].action.clone(),
+                args: obligations[k].args.clone(),
+            })
+            .collect();
+        Ok(Owes { holds, owing, candidates, obligations })
     }
 
     /// [`Session::finish`]: closes the states the run could be in after the last event under
