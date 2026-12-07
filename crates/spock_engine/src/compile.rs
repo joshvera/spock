@@ -408,6 +408,9 @@ pub(crate) fn compile(
     c.splits = false;
     let next = c.action_entry(model.next, true)?;
     let log = model.log.map(|id| c.log_entry(id)).transpose()?;
+    // Arms are the steps' decisions: the checks below (invariants, properties, constraints)
+    // compile none. A recursive function, compiled once below, has its arms whoever calls it.
+    let arms = c.arms.take();
     let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<Predicate>> {
         fns.iter()
             .map(|f| {
@@ -440,6 +443,7 @@ pub(crate) fn compile(
         let param = c.parametric(f, &[Src::Cur, Src::Next][..states], extra)?;
         params.insert(f, param);
     }
+    c.arms = arms;
     c.functions()?;
     c.code.resolve();
     // Every entry the search, the checks and the liveness check run.

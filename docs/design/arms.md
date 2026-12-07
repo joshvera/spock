@@ -13,7 +13,10 @@ decision, and whether some step the search (or the walk) computed took it.
 
 A decision is an `if` that isn't a `require` (whose `else` is `Stop`), or a `match`, in an
 action or in any function an action calls. An `if`'s arms are `then` (0) and `else` (1); a
-`match`'s are its arms by position. An `else if` is a decision of its own.
+`match`'s are its arms by position. An `else if` is a decision of its own. Decisions in the
+checks (invariants, step properties, constraints) are not arms: a walk doesn't evaluate them
+at each state, and a check's decision is not a step the model can take. A recursive function
+is compiled once for every caller, so its arms count whoever calls it.
 
 ## Mechanism
 

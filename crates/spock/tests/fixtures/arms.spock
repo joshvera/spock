@@ -1,7 +1,8 @@
 // `spock check --arms` (tests/arms.rs): a decision of each kind the compiler lowers, in an
 // action (`Step::If`, `Step::Match`) and in functions (`ExprKind::If`, `ExprKind::Match`),
 // one inlined in two places, one recursive, with an arm no reachable state takes in each of
-// `bump` and `never`, and a `require`, which is a guard and has no arms.
+// `bump` and `never`, and a `require`, which is a guard and has no arms. The invariant's
+// decision is a check's, not a step's, and has none either.
 
 type Kind = | Low | High
 
@@ -53,9 +54,14 @@ impl State {
     action next(self) -> State {
         any { self.step(), self.flip() }
     }
+
+    fn small(self) -> Bool {
+        if self.x > 2 { self.x == 3 } else { self.x < 3 }
+    }
 }
 
 model m {
     init = State::init;
     next = State::next;
+    invariants = [State::small];
 }

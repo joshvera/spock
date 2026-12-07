@@ -57,6 +57,7 @@ fn each_kind_of_decision_has_its_arms_and_a_require_has_none() {
         ("self.k#1", "taken"),
         ("x#0", "unreachable"),
         ("x#1", "taken"),
+        // Nothing of the invariant `small`'s `if`: a check, not a step.
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
