@@ -17,8 +17,8 @@ action or in any function an action calls. An `if`'s arms are `then` (0) and `el
 checks (invariants, step properties, constraints) are not arms: a walk doesn't evaluate them
 at each state, and a check's decision is not a step the model can take. Nor are `init`'s,
 which every run takes before its first step. A recursive function is compiled once for every
-caller, so its arms are listed, and count, whoever calls it: one that only an invariant or
-`init` calls has arms no step takes (known gap).
+caller: it has arms if a step calls it, directly or through other functions, and none if only
+checks and `init` do. Once it has arms, a check's call counts too.
 
 A decision on a model constant (`if FORWARD { .. }`) is not folded: its live arm is `taken`
 and its dead arm `unreachable`, the same status as a dead arm that depends on the state.

@@ -7,7 +7,10 @@
 //! and run first, so the rest of the code uses their values as literals. The state is never
 //! built as a value unless the code uses it as one: `self.f` reads the field.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use spock_ir::{
     ActionId, BinOp, Builtin, Domain, Expr, ExprKind, FnId, LocalId, PathStep, Pattern, Program,
@@ -488,6 +491,8 @@ struct Compiler<'p, 'h, 's> {
     /// Recursive functions with code, or code to come: their index in `code.functions`.
     fns: HashMap<FnId, u32>,
     pending: Vec<FnId>,
+    /// The subroutine functions a step calls, directly or through others: those with arms.
+    stepped: HashSet<FnId>,
     type_values: HashMap<Ty, Word>,
     masks: HashMap<Vec<u32>, u32>,
     /// The register that holds each constant word, in `code.consts`.
@@ -563,6 +568,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             consts: Vec::new(),
             fns: HashMap::new(),
             pending: Vec::new(),
+            stepped: HashSet::new(),
             type_values: HashMap::new(),
             masks: HashMap::new(),
             pool: HashMap::new(),
@@ -870,8 +876,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Compiles the subroutine functions called so far (recursive, or past `MAX_INLINED`),
     /// each into registers of its own.
     fn functions(&mut self) -> R<()> {
-        let p = self.p;
+        // With arms on, first the subroutines a step calls (`stepped`, which grows as they
+        // are compiled), with arms; then the rest, which only checks and `init` call, without.
+        while let Some(i) = self.pending.iter().rposition(|f| self.stepped.contains(f)) {
+            let f = self.pending.remove(i);
+            self.function(f)?;
+        }
+        let arms = self.arms.take();
         while let Some(f) = self.pending.pop() {
+            self.function(f)?;
+        }
+        self.arms = arms;
+        Ok(())
+    }
+
+    fn function(&mut self, f: FnId) -> R<()> {
+        let p = self.p;
+        {
             let func = &p.fns[f.index()];
             let index = self.fns[&f] as usize;
             let (regs, iters, builders) = (self.code.regs, self.code.iters, self.code.builders);
@@ -2127,6 +2148,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     /// The index of a subroutine function's code, which is compiled after the entries.
     fn function_index(&mut self, f: FnId) -> u32 {
+        if self.arms.is_some() {
+            self.stepped.insert(f);
+        }
         if let Some(i) = self.fns.get(&f) {
             return *i;
         }

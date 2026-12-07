@@ -24,6 +24,11 @@ fn depth(n: Int) -> Int {
     if n <= 0 { 0 } else { 1 + depth(n - 1) }
 }
 
+// Recursive, and only the invariant calls it: no arms.
+fn down(m: Int) -> Int {
+    if m < 1 { 0 } else { down(m - 1) }
+}
+
 fn never(x: Int) -> Int {
     match x {
         9 => 1,
@@ -60,7 +65,7 @@ impl State {
     }
 
     fn small(self) -> Bool {
-        if self.x > 2 { self.x == 3 } else { self.x < 3 }
+        if self.x > 2 { self.x == 3 } else { down(self.x) == 0 }
     }
 }
 
