@@ -487,15 +487,24 @@ impl Generator<'_> {
              \x20 unsupported: (reason: string): Applied => ({ kind: \"unsupported\", reason }),\n\
              } as const;\n\n\
              /**\n * The driver itself failed: a bug in the test or its setup, never a verdict on the system.\n\
-             \x20* Any rejection of a driver's promise aborts the run; this class names the usual one.\n */\n\
+             \x20* Any rejection of a driver's promise but `Unmodelled` aborts the run; this class names the\n\
+             \x20* usual one.\n */\n\
              export class DriverError extends Error {\n\
              \x20 override name = \"DriverError\";\n\
+             }\n\n\
+             /**\n * The system produced an output that the model's types exclude, so the driver can't observe\n\
+             \x20* it as model values: a message kind the model has no case for, an id outside its set. The\n\
+             \x20* run fails at the step that produced it, as a state outside its types fails `TypeOK`. Use\n\
+             \x20* it only for an output the model rules out; one it merely leaves out is a `DriverError`.\n */\n\
+             export class Unmodelled extends Error {\n\
+             \x20 override name = \"Unmodelled\";\n\
              }\n\n\
              /**\n * Build a fresh system in an initial state, take each step of `next`, and read the\n\
              \x20* state back through the implementation's own API, never from the model. A step resolves\n\
              \x20* once it is done: `took` means its effects show in `observe()` already, so a driver for an\n\
              \x20* asynchronous system waits before resolving. A refusal by the system resolves\n\
-             \x20* `Applied.refused(reason)`; a rejection is the driver's failure and aborts the run.\n\
+             \x20* `Applied.refused(reason)`; a rejection is the driver's failure and aborts the run, except an\n\
+             \x20* `Unmodelled` rejection, which fails it.\n\
              \x20* Adding an action to the model breaks the build until it's here.\n */\n\
              export interface Driver {\n\
              \x20 /**\n\

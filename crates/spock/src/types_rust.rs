@@ -309,24 +309,39 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
          \x20   /// not judged.\n\
          \x20   Unsupported(String),\n\
          }\n\n\
-         /// The driver itself failed: a bug in the test or its setup, never a verdict on the\n\
-         /// system. It aborts the run.\n\
+         /// Why a driver stopped a run. Neither is a refusal by the system, which is\n\
+         /// `Ok(Applied::Refused)`.\n\
          #[derive(Clone, Debug, PartialEq, Eq)]\n\
-         pub struct DriverError(pub String);\n\n\
+         pub enum DriverError {\n\
+         \x20   /// The driver itself failed: a bug in the test or its setup, never a verdict on the\n\
+         \x20   /// system. It aborts the run.\n\
+         \x20   Broken(String),\n\
+         \x20   /// The system produced an output that the model's types exclude, so the driver can't\n\
+         \x20   /// observe it as model values: a message kind the model has no case for, an id outside\n\
+         \x20   /// its set. The run fails at the step that produced it, as a state outside its types\n\
+         \x20   /// fails `TypeOK`. Use it only for an output the model rules out; one it merely leaves\n\
+         \x20   /// out (abstracts away) is `Broken` until the model covers it.\n\
+         \x20   Unmodelled(String),\n\
+         }\n\n\
          impl std::fmt::Display for DriverError {\n\
          \x20   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n\
-         \x20       f.write_str(&self.0)\n\
+         \x20       match self {\n\
+         \x20           DriverError::Broken(why) => f.write_str(why),\n\
+         \x20           DriverError::Unmodelled(what) => {\n\
+         \x20               write!(f, \"the system produced what the model's types exclude: {what}\")\n\
+         \x20           }\n\
+         \x20       }\n\
          \x20   }\n\
          }\n\n\
          impl std::error::Error for DriverError {}\n\n\
          impl From<String> for DriverError {\n\
          \x20   fn from(why: String) -> Self {\n\
-         \x20       DriverError(why)\n\
+         \x20       DriverError::Broken(why)\n\
          \x20   }\n\
          }\n\n\
          impl From<&str> for DriverError {\n\
          \x20   fn from(why: &str) -> Self {\n\
-         \x20       DriverError(why.to_string())\n\
+         \x20       DriverError::Broken(why.to_string())\n\
          \x20   }\n\
          }\n\n\
          /// What a test implements to drive the system under test from a model's behaviors: build\n\
@@ -335,7 +350,8 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
          ///\n\
          /// A step method returns once the step is done: `Took` means its effects show in `observe`\n\
          /// already, so a driver for an asynchronous system waits inside the method. An `Err` is the\n\
-         /// driver's failure and aborts the run; a refusal by the system is `Ok(Applied::Refused)`.\n\
+         /// driver's failure or an output the model's types exclude (`DriverError`); a refusal by the\n\
+         /// system is `Ok(Applied::Refused)`.\n\
          pub trait Driver: Sized {\n\
          \x20   /// A fresh system in `state`, an initial state of the model.\n\
          \x20   fn init(state: &State) -> Result<Self, DriverError>;\n",
