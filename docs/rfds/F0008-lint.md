@@ -10,7 +10,8 @@
   [RFD0016](RFD0016-test-generation.md) (fork: [extensions](F0001-fork-extensions.md)),
   [docs/exit-codes.md](../exit-codes.md)
 
-Code references are to `test-generation` at dfd2b5c.
+Code references are to `test-generation` at a81c7e7, the trunk commit this branch contains
+(checked at daadced, which adds no code to it).
 
 ## Summary
 
@@ -204,16 +205,20 @@ warnings: [ { code, message, location?: { file, line, column }, fix, verify } ]
 One entry per `spock_types::Warning` (`spock_types/src/lib.rs` L85-96), keeping its `fix`
 and `verify`. `message` and `location` come from the warning's `diagnostic`. The commands
 are those that call `load` or `load_abstract` and print JSON: `check` (plain, `--cover` and
-`--symbolic`, `main.rs` L295-299), `prove` (`prove.rs` L69), `trace` (`trace.rs` L150,
-L460), `walk` (`walk_cmd.rs` L42) and `reach` (`reach_cmd.rs` L101). `load_with` returns
-the warnings beside the program instead of dropping them. `walk` refuses a model with a
-symmetry (`walk_cmd.rs` L10), and today's only load warning, `symmetry-choose`, needs one,
-so `walk`'s `warnings` is always empty today. It carries the field anyway, so a later load
-warning reaches it without a second change.
+`--symbolic`, `main.rs` L295-299), `prove` (`prove.rs` L69), `trace` (`trace.rs` L152,
+L463), `walk` (`walk_cmd.rs` L42) and `reach` (`reach_cmd.rs` L101). `load_with` returns
+the warnings beside the program instead of dropping them. `walk` and `reach` both refuse a
+model with a symmetry (`spock_engine/src/walk.rs` L16), and today's only load warning,
+`symmetry-choose`, needs one. So on a walk or reach that runs, `warnings` is always empty
+today. Both load the model before they refuse it, and with `--json` print a refusal
+document, `{version, spec, model, refused}` (`walk_cmd.rs` L60-71, `reach_cmd.rs`
+L131-144, exit 150). That document carries `warnings` too, and there it holds the
+`symmetry-choose` entry. Step 2 has one test for that. The field is carried anyway on a
+walk or reach that runs, so a later load warning reaches it without a second change.
 
 - **Always present**, empty when there is nothing to say. So every golden of a report from
   a loaded model changes once, in the step that adds the field. Counted with `git ls-files`
-  at dfd2b5c, that is two sets in this repo and none in the testbed:
+  at daadced, that is two sets of goldens in this repo and none in the testbed:
   - the 7 check goldens in `crates/spock/tests/golden/` (`golden.rs`), all of them reports
     of a loaded model, the two runtime-error goldens included;
   - the 17 `.json` trace goldens in `crates/spock/tests/golden/trace/` (`trace_golden.rs`),
@@ -224,6 +229,9 @@ warning reaches it without a second change.
     xtask builds from its own records, which it reads as untyped JSON. They hold no spock
     report verbatim, so the field does not change them. This was checked by reading the tree
     at that ref and sampling the `inbox` goldens, not by running the job.
+  - `docs/rfds/f0004-example/taken/trace.json` is committed `spock trace --json` output and
+    `run.json` is the run record that points at it. No test compares them, so they do not
+    fail, but `trace.json` goes stale when `trace` gains `warnings`. Step 2 regenerates both.
 - **Built from the load, not from the report.** The cache keeps the `Report` (RFD0002), and
   the warnings are computed by lowering on every run, so a cache hit carries them too.
 - **The name.** Leo's `Report.unchecked` lists temporal properties the check did not get
@@ -292,6 +300,8 @@ nothing else to report: the status is `check_failed` or `inconclusive`. One comb
 remains: the check and the actions search complete, a dead action is found, and the guards
 search stops at the budget (`Covered::failure`, `cover.rs` L209-212). Then lint exits 19,
 `status` is `findings`, and `inconclusive` lists the guards search with `cause` `budget`.
+`Covered::failure` is also set by an error outside any goal (`cover.rs` L209-212); an error
+there is an engine failure: exit 150, `status: "error"`.
 
 A check that ends in a runtime error in the model exits 150 with `status: "check_failed"`
 (`report.rs` L184); 150 with `status: "error"` means the spec did not load, a flag is wrong,
@@ -313,7 +323,7 @@ With `--json`, lint prints a document on every exit, 150 included (`status: "err
 `message`, and `location` when the spec failed to load), as `check --json` does through
 `json::spec_error` (`main.rs` L300-305).
 
-Codes already taken on the trunk, from the code at dfd2b5c and
+Codes already taken on the trunk, from the code at a81c7e7 and
 [docs/exit-codes.md](../exit-codes.md):
 
 | Code | Taken by | Where |
@@ -452,7 +462,7 @@ no place to write it:
   (`spock_syntax/src/lexer.rs` L63-65, L80-81, L90, L217). A marker in a comment would also
   give free text a meaning.
 - Model settings are a closed list of 17 (`spock_types/src/lower.rs` L680-698). An unknown
-  key is an error (L4357).
+  key is an error (L4360).
 - The setting `expect` exists and means what `spock test` expects (`main.rs` L109-113).
 
 So suppression has two layers, and no new syntax.
@@ -485,16 +495,20 @@ diff a reviewer can read.
 
 Rule 1 accepts 20, and that leaves one way around the gate: lower the budget in the workflow
 file until the search stops before it finds the dead action, then re-bless a golden that
-holds an `inconclusive` entry. Two further rules close it. A golden may change from no
-`inconclusive` entry to one only in a commit that leaves the job's budget unchanged; an
-`inconclusive` entry records its `budget`, so `ci/lint_golden.sh --check` also fails when
-the job's budget no longer matches it. And a model the consumer knows completes is listed
-as such, and for it the job requires exit 0, not 0 or 20. The named consumer in step 5
+holds an `inconclusive` entry. One rule closes it, and one makes it visible. A model the
+consumer knows completes is listed as such in `ci/lint_golden.sh`'s model list, and for it
+the job requires exit 0, not 0 or 20. For any other model, `--write` refuses to add an
+`inconclusive` entry to a golden that had none unless it is given
+`--accept-inconclusive MODEL`, so accepting a stopped search is a typed act a reviewer sees,
+not a side effect of a re-bless. The byte comparison already fails when the job's budget and
+the golden's recorded `budget` differ; that catches a budget change with no re-bless, and
+nothing more. The named consumer in step 5
 lists both its models this way, so for it 20 fails.
 
 **How a golden is updated.** By a checked-in script with typed flags, `ci/lint_golden.sh`:
-`--check` runs lint on the listed models and compares; `--write` rewrites the goldens and
-refuses to write one that holds a `warning`. No environment variable is involved, and CI
+`--check` runs lint on the listed models and compares; `--write` rewrites the goldens,
+refuses to write one that holds a `warning`, and refuses a new `inconclusive` entry without
+`--accept-inconclusive MODEL`. No environment variable is involved, and CI
 only ever runs `--check`. The repo's existing golden test uses the variable `SPOCK_BLESS`
 (`crates/spock/tests/golden.rs` L43); that is a pre-existing, test-only exception and not a
 model for this one.
@@ -542,7 +556,7 @@ search completes under the census budget, lint's findings equal the goals of
 
 1. CI runs `spock lint --json` with the budget and worker count written in the workflow
    file on every model of every spec in `specs/` and `examples/`: 143 `.spock` files and
-   about 229 models at dfd2b5c (lines that open a `model`).
+   about 229 models at daadced (lines that open a `model`).
 2. It records, for each lint: models complete, models `check_failed`, and models stopped at
    the budget. 17 files set `expect`, so bug models are in the census on purpose; their
    `check_failed` status is recorded, and they count toward no lint's denominator. Nor do
@@ -604,7 +618,7 @@ The `warnings` field and the `Warning` change are announced to whoever owns chec
   checker's `warnings`.
 - Moving `--measure` to a bench removes a measured number an agent could read in one run.
 - Adding `warnings` changes 24 goldens once: the 7 check goldens and the 17 trace JSON
-  goldens.
+  goldens. The two committed `f0004-example` files are regenerated with them.
 - The census costs more than the lints themselves.
 
 ## Rationale and alternatives
@@ -667,10 +681,10 @@ and each test in a gate is written to fail before the change.
 | Step | What | Gate | Effort (estimate) |
 |---|---|---|---|
 | 1 | Mark `spock lint` experimental in its help text and docs/exit-codes.md. Move `--measure` to a bench target | A test that `--json` on every fixture has no `seconds` or `factor` and prints the same bytes twice; the help text test names "experimental" | 1 day |
-| 2 | `warnings` in the JSON of `check` (all modes), `prove`, `trace`, `walk` and `reach`, and in check's text; `load_with` returns the warnings | A `--json` golden on the `symmetry_choose` fixture, written to fail first; a cache-hit test that still carries the entry; in this commit, the 7 check goldens in `crates/spock/tests/golden/` and the 17 `.json` trace goldens in `crates/spock/tests/golden/trace/` updated, and no other file under either; the testbed's shrink goldens unchanged; the oracle's parity run unchanged | 2-3 days |
+| 2 | `warnings` in the JSON of `check` (all modes), `prove`, `trace`, `walk` and `reach`, and in check's text; `load_with` returns the warnings; `docs/rfds/f0004-example/taken/trace.json` and `run.json` regenerated | A `--json` golden on the `symmetry_choose` fixture, written to fail first; a cache-hit test that still carries the entry; a test that `walk --json` and `reach --json` on a symmetric model with a `symmetry-choose` warning print the refusal document with that entry in `warnings`; in this commit, the 7 check goldens in `crates/spock/tests/golden/` and the 17 `.json` trace goldens in `crates/spock/tests/golden/trace/` updated, and no other file under either; the testbed's shrink goldens unchanged; the oracle's parity run unchanged | 2-3 days |
 | 3 | Determinism: in-process coverage, loader bytes, typed results, goal ids moved to typed goals, the engine's stop reason, check's budget and workers, sort order, the version rule | The id test (same ids as today's JSON path on every corpus model); the parity test (action goals by name, guard goals by id); the 1-against-4 workers test; no `serde_json::Value` read in `lint_cmd.rs` | 4-6 days |
 | 4 | `Level` enum, `status` with `check_failed`, exits 19, 10-13, 20 and 150 with the two 150 statuses, `--no-search` removed, stable ids, `Warning.subject`, JSON v2, goldens per code and status; update `main.rs` help and docs/exit-codes.md | One golden and one exit test per status and per code, each failing first; one test for the dead-action-with-guards-stopped case (exit 19, one `inconclusive` entry); one for a runtime error in the model (exit 150, `check_failed`); one for a spec that does not load (exit 150, `error`) | 3-4 days |
-| 5 | The consumer: a `lint` job in `.github/workflows/testbeds.yml` that runs `ci/lint_golden.sh --check` with `bin/spock lint --json` on the conformance testbed's `testbed/specs/paxos/paxos.spock` with `--model three_acceptors` and `testbed/specs/multipaxos/multipaxos.spock` with `--model small` (at `TESTBED_REF`), the models the `verdicts` job checks, with `--max-distinct N` written in the job; both searches must complete, so the job requires exit 0, not 0 or 20, comparing with goldens under `.github/testbeds/lint/`, as the mutant tables compare with `.github/testbeds/<protocol>.expected`. The census job and triage table | The job's negative step: a committed seed, `.github/testbeds/lint/paxos_dead.patch`, applied to the testbed's `paxos.spock` (one action's guard made unsatisfiable), must make lint exit 19 and `--check` fail; it is added before the job is wired green. `--write` refuses a golden with a `warning` (a test) | 4-6 days |
+| 5 | The consumer: a `lint` job in `.github/workflows/testbeds.yml` that runs `ci/lint_golden.sh --check` with `bin/spock lint --json` on the conformance testbed's `testbed/specs/paxos/paxos.spock` with `--model three_acceptors` and `testbed/specs/multipaxos/multipaxos.spock` with `--model small` (at `TESTBED_REF`), the models the `verdicts` job checks, with `--max-distinct 2000000` written in the job. Measured at `TESTBED_REF` 86ed3da with `check --cover actions,guards`: `three_acceptors` has 3,921 distinct states and `small` has 1,300,711 (about 8 s), so today's lint default of 1,000,000 would stop `small`. The count is the model's own search; if the guards search needs more, the job's number is raised in the commit that wires it, with the measured count in a comment. Both searches must complete, so the job requires exit 0, not 0 or 20, comparing with goldens under `.github/testbeds/lint/`, as the mutant tables compare with `.github/testbeds/<protocol>.expected`. The census job and triage table | The job's negative step: a committed seed, `.github/testbeds/lint/paxos_dead.patch`, applied to the testbed's `paxos.spock` (one action's guard made unsatisfiable), must make lint exit 19 and `--check` fail; it is added before the job is wired green. `--write` refuses a golden with a `warning` (a test); `--write` refuses a new `inconclusive` entry without `--accept-inconclusive` (a test) | 4-6 days |
 | 6 | Graduate `dead-action` if it meets its gates, and drop "experimental" | The census counts in Graduation, and the parity test green on every completed model | 1 day, plus triage |
 
 Steps 1 to 5 total about three to four weeks and touch fork files, plus one additive field
@@ -711,15 +725,15 @@ trace lints cannot meet "2 protocols" in-repo, nor the evidence programme's "at 
 kills in each of 2 protocols" on implementation crates. They stay in `exp/` until a second
 logged protocol exists.
 
-**The trace lints' access to `f: _` against `..`.** Checked at dfd2b5c:
+**The trace lints' access to `f: _` against `..`.** Checked at daadced:
 
 - The AST keeps the difference. `PatternKind::Named { path, fields, rest }`
   (`spock_syntax/src/ast.rs` L444-448) lists each written field with its optional pattern,
   and `rest` is true when `..` was written (parser `spock_syntax/src/parser.rs` L1455-1475).
   `f: _` is a field entry whose pattern is `PatternKind::Wild` (parser L1419).
-- Lowering erases it. In `spock_types/src/lower.rs` the `Named` arm (L3646-3691) builds one
-  slot per constructor field. A written `f: _` lowers to `ir::Pattern::Wild` (L3573, via
-  L3664). A field left out under `..` gets `unwrap_or(ir::Pattern::Wild)` (L3689). Both end
+- Lowering erases it. In `spock_types/src/lower.rs` the `Named` arm (L3649-3694) builds one
+  slot per constructor field. A written `f: _` lowers to `ir::Pattern::Wild` (L3576, via
+  L3667). A field left out under `..` gets `unwrap_or(ir::Pattern::Wild)` (L3692). Both end
   as `ir::Pattern::Wild` in the same position of `ir::Pattern::Ctor`, and `ir::Pattern`
   carries no span (`spock_ir/src/lib.rs` L462-474).
 
@@ -732,7 +746,7 @@ not change. Returning per-arm field lists from lowering would change a public `s
 function; parsing the captured bytes again is a second snapshot. Both are rejected.
 
 This must answer RFD0001's rule. Lowering says "this pattern doesn't say field X; add it or
-`..`" (`lower.rs` L3680-3686), which makes `..` the language's explicit way to ignore
+`..`" (`lower.rs` L3683-3689), which makes `..` the language's explicit way to ignore
 fields, and the warning would say it is not explicit enough. The later RFD must argue why a
 log-mapping arm differs: elsewhere, a field dropped under `..` is a value the spec itself
 made, so nothing is lost; in a log mapping, the field is an observation of the
