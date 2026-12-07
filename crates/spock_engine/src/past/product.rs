@@ -26,7 +26,7 @@ pub(crate) struct Failure {
 /// Refuse settings for which checking all prefixes of this graph would not
 /// establish safety in the model. Call at setup even if Init yields no states.
 pub(crate) fn check_model(model: &Model) -> Result<(), Error> {
-    let why = match Needs::Past.check_refuses(model) {
+    let why = match Needs::Past.refused_by(model, true) {
         None => return Ok(()),
         Some(Setting::Symmetry | Setting::View) => {
             "symmetry and views can merge unequal user states"

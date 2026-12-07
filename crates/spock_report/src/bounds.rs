@@ -67,13 +67,20 @@ fn first_outside(program: &Program, behavior: &[Matched]) -> Result<Option<(Stri
         .iter()
         .map(|line| format!("{line}\n"))
         .collect();
-    let trace = spock_types::trace(&bounded, "<behavior>", &text).map_err(drop)?;
+    let Ok(trace) = spock_types::trace(&bounded, "<behavior>", &text) else {
+        debug_assert!(false, "a reported behavior reads back as a trace: {text}");
+        return Err(());
+    };
     let options = spock_engine::trace::Options::default();
     match spock_engine::validate(&bounded, &trace, &options).outcome {
         Outcome::InvariantViolated { name, at, .. }
         | Outcome::PropertyViolated { name, at, .. } => Ok(Some((name, at))),
         Outcome::Matches { .. } => Ok(None),
-        // A behavior of the model is one of the bounded model's: a bug, said nothing of.
-        Outcome::Diverges { .. } | Outcome::Error { .. } => Err(()),
+        // A behavior of the model is one of the bounded model's: a bug, which debug builds
+        // (the tests) stop on, and a release says nothing of bounds about.
+        outcome @ (Outcome::Diverges { .. } | Outcome::Error { .. }) => {
+            debug_assert!(false, "a reported behavior is one of the bounded model's: {outcome:?}");
+            Err(())
+        }
     }
 }

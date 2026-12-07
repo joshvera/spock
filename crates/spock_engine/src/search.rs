@@ -825,7 +825,9 @@ fn run(
                 return (report(0, 0, 0, outcome), false, None);
             }
         };
-    if !live.properties.is_empty() && Needs::Liveness.check_refuses(&program.model).is_some() {
+    let renames = compiled.symmetry.is_some();
+    if !live.properties.is_empty() && Needs::Liveness.refused_by(&program.model, renames).is_some()
+    {
         let message = "the engine doesn't check liveness under symmetry yet: checking it on the \
                        classes of states can miss violations under fairness (RFD0007)";
         let outcome = Outcome::Error {
@@ -837,13 +839,13 @@ fn run(
         return (report(0, 0, 0, outcome), false, None);
     }
     if !branch.formulas.is_empty()
-        && let Some(setting) = Needs::Branching.check_refuses(&program.model)
+        && let Some(setting) = Needs::Branching.refused_by(&program.model, renames)
     {
         let why = match setting {
             Setting::Symmetry => "symmetry",
             Setting::Fairness => "model fairness",
             Setting::Constraints => "state or step constraints",
-            Setting::View => "views",
+            Setting::View => unreachable!("a view doesn't stop branching properties"),
         };
         let err = Error::new(format!("the engine doesn't check branching properties with {why}"))
             .at(program.model.span);

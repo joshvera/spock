@@ -1,0 +1,11 @@
+// Symmetry on a model with no state fields renames nothing: `spock check` decides its
+// liveness, and a trace says so (tests/trace_unchecked.rs).
+type A;
+struct State { }
+impl State {
+    action init() -> State { State { } }
+    action stay(self) -> State { self }
+    fn yes(self) -> Bool { true }
+    fn live() -> Temporal { eventually(State::yes) }
+}
+model m { type A = {a1, a2}; init = State::init; next = State::stay; deadlock = false; properties = [State::live]; symmetry = [A]; }

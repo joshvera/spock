@@ -122,15 +122,28 @@ impl Needs {
         }
     }
 
+    /// The kinds `spock check` refuses in turn, the first refused stopping it: the order its
+    /// search tests them in (`search::run`).
+    pub const CHECK_ORDER: [Needs; 3] = [Needs::Past, Needs::Liveness, Needs::Branching];
+
+    /// The setting of `program`'s model `spock check` refuses a property of this kind with,
+    /// if any: [`Needs::refused_by`], where symmetry renames something when the state has
+    /// fields. (The search asks its compiled symmetry, which a state of no slots lacks: one of
+    /// maps over empty domains alone differs, and nothing checks such a state's liveness.)
+    pub fn check_refuses(self, program: &Program) -> Option<Setting> {
+        self.refused_by(&program.model, !program.state_fields().is_empty())
+    }
+
     /// The setting of `model` `spock check` refuses a property of this kind with, if any:
     /// the one rule these refusals follow, which the search reports in its errors (a random
-    /// model with any of them is an error of the spec, for trace too).
-    pub fn check_refuses(self, model: &Model) -> Option<Setting> {
+    /// model with any of them is an error of the spec, for trace too). `renames`: whether
+    /// the model's symmetry renames anything, which liveness needs to be refused.
+    pub(crate) fn refused_by(self, model: &Model, renames: bool) -> Option<Setting> {
         let symmetry = !model.symmetry.is_empty();
         let constraints = !model.constraints.is_empty() || !model.step_constraints.is_empty();
         let fairness = !model.fairness.is_empty();
         match self {
-            Needs::Liveness if symmetry => Some(Setting::Symmetry),
+            Needs::Liveness if symmetry && renames => Some(Setting::Symmetry),
             Needs::Liveness | Needs::Probability => None,
             Needs::Branching if symmetry => Some(Setting::Symmetry),
             Needs::Branching if fairness => Some(Setting::Fairness),
@@ -145,11 +158,13 @@ impl Needs {
     }
 }
 
-/// `unchecked`'s [`CheckRefuses`]: `spock check` refuses the whole model for the first
-/// property it refuses, so every property of the list is undecided then, not only that one.
-fn refused_by_check(unchecked: &mut [Unchecked], model: &Model) {
-    let first = unchecked.iter().find_map(|u| {
-        let setting = u.needs.check_refuses(model)?;
+/// `unchecked`'s [`CheckRefuses`]: `spock check` refuses the whole model for the first kind
+/// it refuses, in [`Needs::CHECK_ORDER`], so every property of the list is undecided then,
+/// not only that one. It names the first property of that kind.
+fn refused_by_check(unchecked: &mut [Unchecked], program: &Program) {
+    let first = Needs::CHECK_ORDER.iter().find_map(|&needs| {
+        let setting = needs.check_refuses(program)?;
+        let u = unchecked.iter().find(|u| u.needs == needs)?;
         Some(CheckRefuses { setting, property: u.name.clone() })
     });
     for u in unchecked {
@@ -338,7 +353,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live.fairness.push(fair);
         }
     }
-    refused_by_check(&mut unchecked, &program.model);
+    refused_by_check(&mut unchecked, program);
     Ok(Lowered {
         program: Cow::Owned(lowered),
         initial,

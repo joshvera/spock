@@ -274,3 +274,49 @@ fn the_bounds_note_names_a_constraint_only_when_it_cut_before_the_violation() {
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("if `spock check` fails on this model too"), "{stdout}");
 }
+
+/// `spock check MODEL --no-cache` on `spec`: its exit code and everything it printed.
+fn check(spec: &str, model: &str) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(ROOT)
+        .env("NO_COLOR", "1")
+        .args(["check", spec, "--model", model, "--no-cache"])
+        .output()
+        .expect("spock runs");
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    (out.status.code(), said.into_owned())
+}
+
+#[test]
+fn the_refusal_a_trace_names_is_the_one_spock_check_reports() {
+    let spec = "crates/spock/tests/fixtures/unchecked_refusals.spock";
+    let past_constraints = "cannot check pure-past safety: the graph omits successors cut by";
+    let cases = [
+        ("branching_past", "constraints", "State::hist", past_constraints),
+        ("branching_live", "symmetry", "State::live", "doesn't check liveness under symmetry"),
+        ("past_live_view", "view", "State::hist", "symmetry and views can merge"),
+        ("live_past", "constraints", "State::hist", past_constraints),
+    ];
+    let behavior = lines(&[json!({ "x": 0 }), json!({ "x": 1 })]);
+    for (model, setting, property, check_says) in cases {
+        let got = report(&spock(&[spec, "-", "--model", model, "--json"], &behavior));
+        let refuses = json!({ "setting": setting, "property": property });
+        let listed = got["unchecked"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{model}: {got}");
+        for u in listed {
+            assert_eq!(u["check_refuses"], refuses, "{model}: {got}");
+        }
+        let (code, said) = check(spec, model);
+        assert_ne!(code, Some(0), "{model}: {said}");
+        assert!(said.contains(check_says), "{model}: {said}");
+    }
+}
+
+#[test]
+fn symmetry_on_a_model_without_state_fields_refuses_nothing() {
+    let spec = "crates/spock/tests/fixtures/unchecked_stateless.spock";
+    let got = report(&spock(&[spec, "-", "--model", "m", "--json"], &lines(&[json!({})])));
+    assert_eq!(got["unchecked"], unchecked(&[("State::live", "liveness")]));
+    let (code, said) = check(spec, "m");
+    assert_eq!(code, Some(0), "{said}");
+}
