@@ -1,5 +1,5 @@
-//! `spock check --arms` and `spock walk --arms`: which arms of a model's decisions a search or
-//! a walk takes. The fixture has a decision of each kind the compiler lowers, in an action
+//! `spock check --arms`, `spock walk --arms` and `spock trace --arms`: which arms of a model's
+//! decisions a search, a walk or a trace's candidate steps take. The fixture has a decision of each kind the compiler lowers, in an action
 //! and in functions, inlined and recursive (`tests/fixtures/arms.spock`).
 
 use std::{collections::BTreeMap, process::Command};
@@ -123,4 +123,34 @@ fn a_walk_takes_a_subset_of_the_arms_the_search_takes() {
             assert_eq!(searched[arm], "taken", "{arm}");
         }
     }
+}
+
+#[test]
+fn a_trace_says_exactly_which_arms_no_candidate_step_took() {
+    // A walk's behavior, as a trace: three `step`s, so `k` stays `Low`.
+    let walked = spock(&["walk", SPEC, "--seed", "1", "--steps", "3"], false);
+    let lines: Vec<String> = walked["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            serde_json::json!({ "action": s["action"], "args": s["args"], "state": s["state"] })
+                .to_string()
+        })
+        .collect();
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("arms_trace.jsonl");
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let report = spock(&["trace", SPEC, path.to_str().unwrap(), "--arms"], false);
+    assert_eq!(report["outcome"]["kind"], "matches", "{report}");
+    let traced = statuses(&report);
+    let searched = statuses(&check(&[], false));
+    assert_eq!(traced.keys().collect::<Vec<_>>(), searched.keys().collect::<Vec<_>>());
+    for (arm, status) in &traced {
+        assert!(status == "taken" || status == "not_taken", "{arm}: {status}");
+        if status == "taken" {
+            assert_eq!(searched[arm], "taken", "{arm}");
+        }
+    }
+    // No state the run could be in has `k == High`, so no step went through that arm.
+    assert_eq!(traced["self.k#1"], "not_taken", "{report}");
 }

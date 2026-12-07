@@ -17,10 +17,13 @@
 //!   `spock check --cover actions`. Its implementation goes untested.
 //! - `redundant-guard` (note, `simplify`): a `require` that never alone refuses its action in
 //!   any reachable state, from `spock check --cover guards`, while the action is taken.
+//! - `dead-arm` (warning, `spec-bug`; note, `configuration`): an arm of a decision in `next`
+//!   that no reachable state takes ([`crate::lint_arms`]).
 //!
-//! The last two read the coverage report's goals (the schema of `spock check --cover ..
-//! --json`, with goal ids), from a search stopped at `--max-distinct` states. A search the
-//! budget stopped can't show an action or a guard unreachable, so it gives a note instead.
+//! The last three read the coverage report's goals (the schema of `spock check --cover ..
+//! --json`, with goal ids) or its arms (`--arms`), from a search stopped at `--max-distinct`
+//! states. A search the budget stopped can't show an action, a guard or an arm unreachable:
+//! for goals it gives a note instead, and an arm it didn't reach is never reported.
 
 use std::process::ExitCode;
 
@@ -46,7 +49,8 @@ pub struct LintArgs {
     /// at N distinct states, and compare the states found and the answers.
     #[arg(long, value_name = "N")]
     measure: Option<u64>,
-    /// Stop the coverage search for `dead-action` and `redundant-guard` at N distinct states.
+    /// Stop the coverage searches for `dead-action`, `redundant-guard` and `dead-arm` at N
+    /// distinct states.
     #[arg(long, value_name = "N", default_value_t = 1_000_000)]
     max_distinct: u64,
     /// Skip the coverage search: report only what reading the spec finds.
@@ -58,16 +62,16 @@ pub struct LintArgs {
 }
 
 /// One finding.
-struct Lint {
-    code: &'static str,
-    severity: &'static str,
-    class: &'static str,
-    message: String,
-    location: Option<Location>,
-    fix: String,
-    verify: String,
-    breaks: Vec<String>,
-    measured: Option<Value>,
+pub(crate) struct Lint {
+    pub(crate) code: &'static str,
+    pub(crate) severity: &'static str,
+    pub(crate) class: &'static str,
+    pub(crate) message: String,
+    pub(crate) location: Option<Location>,
+    pub(crate) fix: String,
+    pub(crate) verify: String,
+    pub(crate) breaks: Vec<String>,
+    pub(crate) measured: Option<Value>,
 }
 
 pub fn run(args: LintArgs) -> ExitCode {
@@ -94,6 +98,7 @@ pub fn run(args: LintArgs) -> ExitCode {
     }
     if !args.no_search {
         lints.extend(coverage_lints(spec, &program, args.max_distinct));
+        lints.extend(crate::lint_arms::lints(spec, &source, &program, args.max_distinct));
     }
     let model = program.model.name.clone();
     if args.json {
@@ -213,7 +218,8 @@ fn coverage_lints(spec: &str, program: &Program, budget: u64) -> Vec<Lint> {
             "coverage-incomplete",
             format!(
                 "the coverage search stopped at {distinct} distinct states, before every \
-                 state was explored, so it can't show an action or a guard unreachable"
+                 state was explored, so it can't show an action, a guard or an arm \
+                 unreachable"
             ),
             format!("rerun with a larger `--max-distinct`, above {budget}"),
         )];
