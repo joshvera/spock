@@ -291,6 +291,24 @@ struct Try {
     frames: usize,
 }
 
+/// A machine's buffers, without the code or the store it runs on: what [`Vm::spare`] keeps
+/// for [`Vm::reuse`]. It borrows nothing, so its owner can outlive the machine's borrows, as a
+/// trace session keeps it between calls that each borrow the session's model. It leaves out
+/// the loops, which point into the store, so it is `Send` as the session is.
+pub(crate) struct Spare {
+    regs: Vec<Word>,
+    epochs: Vec<u64>,
+    builders: Vec<Builder>,
+    stack: Vec<u32>,
+    running: Vec<u32>,
+    args: Vec<Word>,
+    next: Vec<Word>,
+    next_overflow: Overflow,
+    cur_overflow: Overflow,
+    notes: Vec<Noted>,
+    tries: Vec<Try>,
+}
+
 impl<'c, 's> Vm<'c, 's> {
     /// A machine for `code`, over states of `vars` words.
     pub fn new(code: &'c Code, vars: usize) -> Self {
@@ -316,6 +334,66 @@ impl<'c, 's> Vm<'c, 's> {
             fuel: u64::MAX,
             tries: Vec::new(),
             try_base: 0,
+        }
+    }
+
+    /// A machine for `code`, the code of the machine that left `spare`: as that machine was
+    /// between two runs, its fuel unbounded. A run doesn't depend on the machine's earlier
+    /// runs, which a search worker's machine relies on across its states, so it answers as
+    /// on [`Vm::new`]'s. Only buffers carry over: it allocates only its loops.
+    pub fn reuse(code: &'c Code, spare: Spare) -> Self {
+        let Spare {
+            regs,
+            epochs,
+            builders,
+            stack,
+            running,
+            args,
+            next,
+            next_overflow,
+            cur_overflow,
+            notes,
+            tries,
+        } = spare;
+        debug_assert_eq!(regs.len(), code.regs as usize, "a spare from another code");
+        Vm {
+            code,
+            regs,
+            iters: (0..code.iters).map(|_| Iter::empty()).collect(),
+            epochs,
+            builders,
+            stack,
+            frames: Vec::new(),
+            running,
+            args,
+            next,
+            next_overflow,
+            cur_overflow,
+            split: None,
+            notes,
+            fuel: u64::MAX,
+            tries,
+            try_base: 0,
+        }
+    }
+
+    /// The machine's buffers, for [`Vm::reuse`]. Between runs, as [`Vm::run`] leaves it:
+    /// no frames or `Try` regions are open. Its loops go: [`Vm::reuse`] makes them anew.
+    pub fn spare(self) -> Spare {
+        debug_assert!(self.frames.is_empty() && self.try_base == 0, "a machine mid-run");
+        debug_assert!(self.split.is_none(), "an init machine");
+        Spare {
+            regs: self.regs,
+            epochs: self.epochs,
+            builders: self.builders,
+            stack: self.stack,
+            running: self.running,
+            args: self.args,
+            next: self.next,
+            next_overflow: self.next_overflow,
+            cur_overflow: self.cur_overflow,
+            notes: self.notes,
+            tries: self.tries,
         }
     }
 

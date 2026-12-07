@@ -36,7 +36,7 @@ use crate::{
     search::{failing, panic_message},
     store::{FIRST_LOG2, Store},
     threads::{self, NoStack},
-    vm::{Emitted, Noted, Vm},
+    vm::{self, Emitted, Noted, Vm},
     word::Word,
 };
 
@@ -391,8 +391,7 @@ fn run(
         Ok(opened) => opened,
         Err(outcome) => return failure(started, outcome),
     };
-    // One heap and one pair of machines for the whole trace, where a session's `push` makes
-    // them for each event.
+    // One heap and one pair of machines for the whole trace, as a session's calls reuse.
     let mut machines = Machines::new(model);
     // Every event is read before any is matched: an event the check can't read is reported
     // whatever comes before it.
@@ -424,6 +423,17 @@ fn run(
 pub struct Session {
     model: Model,
     progress: Progress,
+    /// The buffers of the machines its last call ran, for its next.
+    spare: Spare,
+}
+
+/// A session's machines between its calls: their buffers, which borrow nothing, kept beside
+/// the model the machines borrow while a call runs. None before the first call, and after
+/// one that panicked.
+#[derive(Default)]
+struct Spare {
+    heap: Vec<Word>,
+    vms: Option<(vm::Spare, vm::Spare)>,
 }
 
 /// What a session checks events against: the model, compiled.
@@ -466,12 +476,25 @@ struct Machines<'m> {
 
 impl<'m> Machines<'m> {
     fn new(model: &'m Model) -> Machines<'m> {
+        Machines::reuse(model, Spare::default())
+    }
+
+    /// Machines for `model` on the buffers of `spare`, which machines for it left: where a
+    /// session's every call made new machines, only their loops are allocated.
+    fn reuse(model: &'m Model, spare: Spare) -> Machines<'m> {
         let (code, vars) = (&model.compiled.code, model.compiled.vars);
-        Machines {
-            heap: Heap::new(model.store.writer(0)),
-            vm: Vm::new(code, vars),
-            checks: Vm::new(code, vars),
-        }
+        let heap = Heap::reuse(model.store.writer(0), spare.heap);
+        let (vm, checks) = match spare.vms {
+            Some((vm, checks)) => (Vm::reuse(code, vm), Vm::reuse(code, checks)),
+            None => (Vm::new(code, vars), Vm::new(code, vars)),
+        };
+        Machines { heap, vm, checks }
+    }
+
+    /// The machines' buffers, for [`Machines::reuse`].
+    fn spare(self) -> Spare {
+        let Machines { heap, vm, checks } = self;
+        Spare { heap: heap.scratch(), vms: Some((vm.spare(), checks.spare())) }
     }
 }
 
@@ -517,7 +540,7 @@ impl Session {
     ) -> Result<Session, Outcome> {
         let opened = threads::on_session_stack(|| Session::open_here(program, options, backend));
         let (model, progress) = opened.unwrap_or_else(|no| Err(no_stack(no, None)))?;
-        Ok(Session { model, progress })
+        Ok(Session { model, progress, spare: Spare::default() })
     }
 
     /// [`Session::open_on`]'s model and progress, on the caller's stack.
@@ -610,13 +633,28 @@ impl Session {
     /// far and it: then the number of states the run could be in after it. Otherwise the
     /// report of why not, its `at` the event's index, and the session is as it was before.
     pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
-        let Session { model, progress } = self;
         let started = Instant::now();
         let pushed =
-            threads::on_session_stack(|| progress.push(model, &mut Machines::new(model), event));
+            self.on_stack(|progress, model, machines| progress.push(model, machines, event));
         pushed.unwrap_or_else(|no| {
-            let outcome = no_stack(no, Some(progress.events.len()));
-            Err(progress.report(started, outcome))
+            let outcome = no_stack(no, Some(self.progress.events.len()));
+            Err(self.progress.report(started, outcome))
+        })
+    }
+
+    /// Runs `f` on a big stack ([`threads::on_session_stack`]) with the session's progress,
+    /// model and machines: machines on the buffers of the last call's, whose buffers are kept
+    /// for the next. A panic in `f` loses them, and the next call makes new ones.
+    fn on_stack<R>(
+        &mut self,
+        f: impl for<'m> FnOnce(&mut Progress, &'m Model, &mut Machines<'m>) -> R,
+    ) -> Result<R, NoStack> {
+        let Session { model, progress, spare } = self;
+        threads::on_session_stack(|| {
+            let mut machines = Machines::reuse(model, std::mem::take(spare));
+            let result = f(progress, model, &mut machines);
+            *spare = machines.spare();
+            result
         })
     }
 
@@ -625,13 +663,12 @@ impl Session {
     /// copy of the system and threw away, a probe that is a branch off the run rather than a
     /// step of it (RFD0016): the run's own next event is then pushed as before.
     pub fn peek(&mut self, event: &Event) -> Result<usize, Report> {
-        let Session { model, progress } = self;
         let started = Instant::now();
         let peeked =
-            threads::on_session_stack(|| progress.peek(model, &mut Machines::new(model), event));
+            self.on_stack(|progress, model, machines| progress.peek(model, machines, event));
         peeked.unwrap_or_else(|no| {
-            let outcome = no_stack(no, Some(progress.events.len()));
-            Err(progress.report(started, outcome))
+            let outcome = no_stack(no, Some(self.progress.events.len()));
+            Err(self.progress.report(started, outcome))
         })
     }
 
@@ -651,10 +688,9 @@ impl Session {
     /// read (its `at` the event's index), a state of F breaks an invariant or a property
     /// (the prefix's own verdict), the spec fails, or there was no stack.
     pub fn enabled(&mut self, event: &Event) -> Result<Enabled, Outcome> {
-        let Session { model, progress } = self;
-        let at = progress.events.len();
+        let at = self.progress.events.len();
         let enabled =
-            threads::on_session_stack(|| progress.enabled(model, &mut Machines::new(model), event));
+            self.on_stack(|progress, model, machines| progress.enabled(model, machines, event));
         enabled.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
     }
 
@@ -664,14 +700,12 @@ impl Session {
     /// violation a hidden step after the last event reaches, at the last event; or an error.
     /// It leaves the session as it was, so more events may be pushed and it called again.
     pub fn finish(&mut self) -> Report {
-        let Session { model, progress } = self;
         let started = Instant::now();
-        let finished = threads::on_session_stack(|| {
-            progress.finish(model, &mut Machines::new(model), started)
-        });
+        let finished =
+            self.on_stack(|progress, model, machines| progress.finish(model, machines, started));
         finished.unwrap_or_else(|no| {
-            let at = progress.matched.checked_sub(1);
-            progress.report(started, no_stack(no, at))
+            let at = self.progress.matched.checked_sub(1);
+            self.progress.report(started, no_stack(no, at))
         })
     }
 
@@ -684,7 +718,7 @@ impl Session {
     /// the last, hidden steps included. Empty before the first event. An error only where
     /// there was no stack to find it on.
     pub fn behavior(&mut self) -> Result<Vec<Matched>, Outcome> {
-        let Session { model, progress } = self;
+        let Session { model, progress, .. } = self;
         threads::on_session_stack(|| progress.behavior(model)).map_err(|no| no_stack(no, None))
     }
 }
@@ -2449,6 +2483,15 @@ model m { init = State::init; next = State::tick; deadlock = false; }
     fn says_no_stack(outcome: &Outcome, at: Option<usize>) -> bool {
         let prefix = "can't map the 256 MiB stack a trace session's calls run on: ";
         matches!(outcome, Outcome::Error { message, at: a, .. } if message.starts_with(prefix) && *a == at)
+    }
+
+    /// A system may keep a session on any thread, so the machines' buffers it keeps between
+    /// calls ([`super::Spare`]) must not make it `!Send`: the loops, which point into the
+    /// store, stay out of them.
+    #[test]
+    fn a_session_may_move_between_threads() {
+        fn send<T: Send>() {}
+        send::<Session>();
     }
 
     #[test]
