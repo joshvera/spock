@@ -26,7 +26,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use spock_ir::{Logs, Place};
 
-use super::{Check, Machines, Model, Options, Outcome, Progress, Report, Session, Stop, failure};
+use super::{
+    Check, Enabled, Holds, Machines, Model, Options, Outcome, Progress, Report, Session, Stop,
+    failure,
+};
 use crate::{Backend, clock::Instant, search::panic_message, word::Word};
 
 /// How to search the orders of several logs.
@@ -56,6 +59,10 @@ pub struct LogsReport {
     /// How big the search was, when asked for ([`crate::validate_logs_stats`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<Stats>,
+    /// Each refused input of [`Logs::probes`] the search reached, by its index there, judged
+    /// in the states the run could be in at its cut (F0004), in the order reached.
+    #[serde(default)]
+    pub probes: Vec<(usize, Enabled)>,
 }
 
 /// How big a search of several logs was, and how much an ideal partial-order reduction could
@@ -123,12 +130,12 @@ pub(crate) fn validate_logs(
     let joined = crate::threads::on_big_stack(|| {
         run(program, logs, options, search, started, backend, stats)
     });
-    let (report, frontier, stats) = joined.unwrap_or_else(|panic| {
+    let (report, frontier, stats, probes) = joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
         let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
-        (failure(started, outcome), Vec::new(), None)
+        (failure(started, outcome), Vec::new(), None, Vec::new())
     });
-    LogsReport { report, places, frontier, stats }
+    LogsReport { report, places, frontier, stats, probes }
 }
 
 fn places(logs: &Logs) -> Vec<Place> {
@@ -236,6 +243,41 @@ impl Shape {
         self.starts.len() - 1
     }
 
+    /// Each refused input's index, the event index it is read as (after every log's events),
+    /// and its cut: its log matched through the event it follows, every other log done. It
+    /// is an error unless every event of every other log comes before that event, by the
+    /// edges: only then is its cut the one the run is at, whatever the order (F0004).
+    fn probes(&self, logs: &Logs) -> Result<Vec<Placed>, String> {
+        let total = *self.starts.last().expect("a start per log and one past the last");
+        let mut out = Vec::new();
+        for (j, probe) in logs.probes.iter().enumerate() {
+            let log = probe.log as usize;
+            let event = self.starts[log] + probe.after as usize;
+            for other in 0..self.logs() {
+                if other == log {
+                    continue;
+                }
+                // Every log's first event, the initial state, is matched before any step.
+                let before = self.required[event][other].max(1);
+                if before < self.len(other) {
+                    return Err(format!(
+                        "a refused input after event {} of {} must come after every event of every other log, and event {} of {} isn't before it",
+                        probe.after,
+                        name(logs, log),
+                        before + 1,
+                        name(logs, other)
+                    ));
+                }
+            }
+            let mut cut = vec![0u32; self.logs()];
+            for (other, c) in cut.iter_mut().enumerate() {
+                *c = if other == log { probe.after + 1 } else { self.len(other) };
+            }
+            out.push((j, total + j, cut.into()));
+        }
+        Ok(out)
+    }
+
     fn len(&self, log: usize) -> u32 {
         (self.starts[log + 1] - self.starts[log]) as u32
     }
@@ -282,48 +324,111 @@ fn run(
     started: Instant,
     backend: Backend,
     measure: bool,
-) -> (Report, Vec<Cut>, Option<Stats>) {
+) -> (Report, Vec<Cut>, Option<Stats>, Vec<Judged>) {
     let error = |message: String, at: Option<usize>| {
         failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
     };
     if logs.logs.is_empty() {
-        return (error("there are no logs".into(), None), Vec::new(), None);
+        return (error("there are no logs".into(), None), Vec::new(), None, Vec::new());
     }
     let shape = match Shape::of(logs) {
         Ok(shape) => shape,
-        Err(message) => return (error(message, None), Vec::new(), None),
+        Err(message) => return (error(message, None), Vec::new(), None, Vec::new()),
     };
+    let refused = match shape.probes(logs) {
+        Ok(refused) => refused,
+        Err(message) => return (error(message, None), Vec::new(), None, Vec::new()),
+    };
+    if !refused.is_empty() && search == Search::Depth {
+        let message = "refused inputs are judged breadth first".to_owned();
+        return (error(message, None), Vec::new(), None, Vec::new());
+    }
     let (model, progress) = &mut match Session::open_here(program, options, backend) {
         Ok(opened) => opened,
-        Err(outcome) => return (failure(started, outcome), Vec::new(), None),
+        Err(outcome) => return (failure(started, outcome), Vec::new(), None, Vec::new()),
     };
     let mut machines = Machines::new(model);
     for (i, place) in places(logs).into_iter().enumerate() {
         let event = &logs.logs[place.log as usize].trace.events[place.event as usize];
         if let Err(message) = progress.read_as(model, &mut machines.heap, event, place.event == 0) {
             let message = format!("{}: {message}", name(logs, place.log as usize));
-            return (error(message, Some(i)), Vec::new(), None);
+            return (error(message, Some(i)), Vec::new(), None, Vec::new());
+        }
+    }
+    // The refused inputs, read after every log's events: event `total + j` is probe `j`.
+    for probe in &logs.probes {
+        if let Err(message) = progress.read_as(model, &mut machines.heap, &probe.event, false) {
+            let message = format!("{}: {message}", name(logs, probe.log as usize));
+            return (error(message, None), Vec::new(), None, Vec::new());
+        }
+        if progress.lines.last().is_some_and(|l| l.action.is_none()) {
+            let message =
+                format!("{}: a refused input names an action", name(logs, probe.log as usize));
+            return (error(message, None), Vec::new(), None, Vec::new());
         }
     }
     let mut stats = Stats::default();
+    let mut judged = Vec::new();
     let (report, cuts) = match search {
         Search::Breadth => {
             let probe = if measure { Probe::Count } else { Probe::Off };
-            breadth(model, progress, &mut machines, &shape, started, probe, &mut stats)
+            let mut judge = Judge { refused: &refused, judged: &mut judged };
+            breadth(model, progress, &mut machines, &shape, started, probe, &mut stats, &mut judge)
         }
         Search::Depth => depth(model, progress, &mut machines, &shape, started, &mut stats),
     };
     if !measure {
-        return (report, cuts, None);
+        return (report, cuts, None, judged);
     }
     if search == Search::Breadth {
         // The same search again, reduced: only its size counts.
         let mut reduced = Stats::default();
         let probe = Probe::Reduce;
-        breadth(model, progress, &mut machines, &shape, started, probe, &mut reduced);
+        let mut none = Vec::new();
+        let mut judge = Judge { refused: &[], judged: &mut none };
+        breadth(model, progress, &mut machines, &shape, started, probe, &mut reduced, &mut judge);
         (stats.reduced_cuts, stats.reduced_pairs) = (reduced.cuts, reduced.pairs);
     }
-    (report, cuts, Some(stats))
+    (report, cuts, Some(stats), judged)
+}
+
+/// The refused inputs to judge in a breadth first search: each probe's index, the event it
+/// is read as, and the one cut it is judged at.
+struct Judge<'a> {
+    refused: &'a [(usize, usize, Box<[u32]>)],
+    judged: &'a mut Vec<(usize, Enabled)>,
+}
+
+impl Judge<'_> {
+    /// Judges every refused input whose cut is `cut`, in the states `states` there.
+    fn at<'m>(
+        &mut self,
+        check: &mut Check<'_, 'm>,
+        machines: &mut Machines<'m>,
+        cut: &[u32],
+        states: &[u32],
+    ) -> Result<(), Outcome> {
+        for (j, i, at) in self.refused.iter() {
+            if &at[..] != cut {
+                continue;
+            }
+            let Machines { heap, vm, checks } = machines;
+            // F: the states at the cut closed under hidden steps, as `Session::enabled`.
+            let last = if states.is_empty() { 0 } else { last_event(check, states[0]) };
+            let closure = check.close(heap, vm, checks, last, states)?;
+            let mut enabled = 0;
+            for &from in &closure {
+                match check.takes(heap, vm, *i, from) {
+                    Ok(true) => enabled += 1,
+                    Ok(false) => {}
+                    Err(stop) => return Err(check.stopped(*i, stop)),
+                }
+            }
+            let holds = Holds::of(enabled, closure.len());
+            self.judged.push((*j, Enabled { holds, enabled, candidates: closure.len() }));
+        }
+        Ok(())
+    }
 }
 
 /// Of the ready events at a cut, the first that commutes with every other from the states
@@ -419,9 +524,16 @@ fn plus(cut: &[u32], log: usize) -> Box<[u32]> {
     next
 }
 
+/// A refused input placed in the run: its index, the event index it is read as, and its cut.
+type Placed = (usize, usize, Box<[u32]>);
+
+/// A refused input's index and the judgement of it.
+type Judged = (usize, Enabled);
+
 /// A cut of the next layer: where it is in the layer, and the states it has.
 type Reached = (usize, rustc_hash::FxHashSet<Box<[Word]>>);
 
+#[allow(clippy::too_many_arguments)]
 fn breadth<'m>(
     model: &'m Model,
     progress: &mut Progress,
@@ -430,6 +542,7 @@ fn breadth<'m>(
     started: Instant,
     probe: Probe,
     stats: &mut Stats,
+    judge: &mut Judge,
 ) -> (Report, Vec<Cut>) {
     let (events, lines) = (&progress.events[..], &progress.lines[..]);
     let mut check = model.check(events, lines, &mut progress.nodes, 0, 0);
@@ -448,6 +561,11 @@ fn breadth<'m>(
     let mut layer: Vec<(Box<[u32]>, Vec<u32>)> = vec![(vec![1; shape.logs()].into(), initial)];
     let mut matched = shape.logs();
     loop {
+        for (cut, states) in &layer {
+            if let Err(outcome) = judge.at(&mut check, machines, cut, states) {
+                return (report(&check, matched, outcome), Vec::new());
+            }
+        }
         if let Some((_, states)) = layer.iter().find(|(cut, _)| shape.done(cut)) {
             let Machines { heap, vm, checks } = machines;
             if let Err(outcome) =

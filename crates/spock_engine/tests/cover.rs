@@ -191,6 +191,7 @@ fn concrete_witnesses_replay_under_symmetry() {
                         s.fields.iter().cloned().map(spock_ir::Seen::Is).collect(),
                     ),
                     line: i as u32 + 1,
+                    stutter: false,
                 })
                 .collect(),
             ..spock_ir::Trace::default()

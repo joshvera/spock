@@ -682,7 +682,11 @@ fn a_line_may_name_a_step_by_an_action_that_reached_it_through_tail_calls() {
     std::fs::write(d.path().join("t.jsonl"), wrong).unwrap();
     let run = spock(d.path(), &["trace", "store.spock", "t.jsonl"]);
     assert_eq!(run.code, 150, "{}{}", run.stdout, run.stderr);
-    assert!(run.stderr.contains("State::add takes 1 argument after `self`, but the line gives 2"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("State::add takes 1 argument after `self`, but the line gives 2"),
+        "{}",
+        run.stderr
+    );
     // remove's guard is add's opposite: removing a key not there diverges.
     let refused = r#"{"state":{"keys":[]}}
 {"action":"State::remove","args":["a"]}

@@ -1,0 +1,6 @@
+{"state": {"bal": {"A": 0, "B": 0}}}
+{"stutter": true, "state": {"bal": {"A": 2, "B": 1}}, "clock": {"a": 2, "b": 1}}
+{"refused": true, "action": "State::transfer", "args": ["B", "A", 2]}
+{"stutter": true, "state": {"bal": {"A": 2, "B": 1}}}
+{"refused": true, "action": "State::deposit", "args": ["A", 1]}
+{"stutter": true, "state": {"bal": {"A": 2, "B": 1}}}

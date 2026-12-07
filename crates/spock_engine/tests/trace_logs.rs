@@ -66,11 +66,16 @@ fn sees_x(x: Option<i64>) -> Seen {
 /// A log of process `p` (0, 1, 2): its initial state, then its steps, each `(read, x seen)`.
 fn log(program: &Program, p: usize, steps: &[(bool, Option<i64>)]) -> Log {
     let names = ["a", "b", "c"];
-    let mut events = vec![Event { action: None, state: sees_x(Some(0)), line: 1 }];
+    let mut events = vec![Event { action: None, state: sees_x(Some(0)), line: 1, stutter: false }];
     for (i, &(read, x)) in steps.iter().enumerate() {
         let name = format!("State::{}_{}", if read { "read" } else { "write" }, names[p]);
         let id = action(program, &name);
-        events.push(Event { action: Some((id, vec![])), state: sees_x(x), line: i as u32 + 2 });
+        events.push(Event {
+            action: Some((id, vec![])),
+            state: sees_x(x),
+            line: i as u32 + 2,
+            stutter: false,
+        });
     }
     Log { name: names[p].to_owned(), trace: Trace { events, ..Default::default() } }
 }
@@ -108,7 +113,7 @@ fn logs_whose_order_isnt_known_match_in_the_order_that_works() {
     let a = log(&program, 0, &[(true, Some(0)), (false, Some(1))]);
     let b = log(&program, 1, &[(true, Some(1)), (false, Some(2))]);
     for logs in [vec![b.clone(), a.clone()], vec![a.clone(), b.clone()]] {
-        let logs = Logs { logs, edges: vec![] };
+        let logs = Logs { logs, edges: vec![], probes: vec![] };
         let (bfs, dfs) = both(&program, &logs);
         for report in [&bfs, &dfs] {
             let order = order(report);
@@ -126,7 +131,7 @@ fn an_edge_that_rules_out_every_working_order_is_a_divergence() {
     let a = log(&program, 0, &[(true, Some(0)), (false, Some(1))]);
     let b = log(&program, 1, &[(true, Some(1)), (false, Some(2))]);
     // b's read must come before a's write: then b can't read 1.
-    let logs = Logs { logs: vec![a, b], edges: vec![edge((1, 1), (0, 2))] };
+    let logs = Logs { logs: vec![a, b], edges: vec![edge((1, 1), (0, 2))], probes: vec![] };
     let (bfs, dfs) = both(&program, &logs);
     for report in [&bfs, &dfs] {
         let Outcome::Diverges { .. } = &report.report.outcome else {
@@ -149,11 +154,11 @@ fn a_lost_update_is_rejected_whatever_the_order() {
     // it doesn't, in any order: past both reads, neither write can match.
     let a = log(&program, 0, &[(true, Some(0)), (false, Some(1))]);
     let b = log(&program, 1, &[(true, Some(0)), (false, Some(1))]);
-    let logs = Logs { logs: vec![a, b], edges: vec![] };
+    let logs = Logs { logs: vec![a, b], edges: vec![], probes: vec![] };
     assert_eq!(both(&program, &logs).0.report.matched, 6);
     let a = log(&program, 0, &[(true, None), (false, Some(2))]);
     let b = log(&program, 1, &[(true, None), (false, Some(2))]);
-    let logs = Logs { logs: vec![a, b], edges: vec![] };
+    let logs = Logs { logs: vec![a, b], edges: vec![], probes: vec![] };
     let (bfs, dfs) = both(&program, &logs);
     for report in [&bfs, &dfs] {
         assert!(matches!(report.report.outcome, Outcome::Diverges { .. }));
@@ -166,7 +171,11 @@ fn contradicting_edges_are_an_error() {
     let program = program();
     let a = log(&program, 0, &[(true, None), (false, None)]);
     let b = log(&program, 1, &[(true, None), (false, None)]);
-    let logs = Logs { logs: vec![a, b], edges: vec![edge((0, 2), (1, 1)), edge((1, 2), (0, 1))] };
+    let logs = Logs {
+        logs: vec![a, b],
+        edges: vec![edge((0, 2), (1, 1)), edge((1, 2), (0, 1))],
+        probes: vec![],
+    };
     let report = check(&program, &logs, Search::Breadth);
     let Outcome::Error { message, .. } = &report.report.outcome else {
         panic!("expected an error: {:?}", report.report.outcome)
@@ -186,7 +195,7 @@ fn one_log_gives_the_answer_one_trace_does() {
     for steps in cases {
         let one = log(&program, 0, &steps);
         let alone = validate(&program, &one.trace, &Options::default());
-        let logs = Logs { logs: vec![one], edges: vec![] };
+        let logs = Logs { logs: vec![one], edges: vec![], probes: vec![] };
         let (bfs, dfs) = both(&program, &logs);
         assert_eq!(bfs.report.matched, alone.matched);
         assert_eq!(bfs.report.outcome, alone.outcome);
@@ -340,7 +349,8 @@ fn the_answer_is_the_brute_force_one_on_random_logs() {
         for (p, steps) in seen.iter().enumerate() {
             let x0 = if rng.chance(90) { None } else { Some(rng.below(2) as i64) };
             init_x.push(x0);
-            let mut events = vec![Event { action: None, state: sees_x(x0), line: 1 }];
+            let mut events =
+                vec![Event { action: None, state: sees_x(x0), line: 1, stutter: false }];
             let mut these = vec![Ev { p, read: None, x: x0 }];
             for (i, &(read, x)) in steps.iter().enumerate() {
                 let x = if rng.chance(20) { x + rng.below(3) as i64 - 1 } else { x };
@@ -348,7 +358,7 @@ fn the_answer_is_the_brute_force_one_on_random_logs() {
                 let named = rng.chance(80);
                 let name = format!("State::{}_{}", if read { "read" } else { "write" }, names[p]);
                 let action = named.then(|| (action(&program, &name), vec![]));
-                events.push(Event { action, state: sees_x(x), line: i as u32 + 2 });
+                events.push(Event { action, state: sees_x(x), line: i as u32 + 2, stutter: false });
                 these.push(Ev { p, read: named.then_some(read), x });
             }
             logs.push(Log {
@@ -367,7 +377,7 @@ fn the_answer_is_the_brute_force_one_on_random_logs() {
             let te = 1 + rng.below(evs[tl].len() as u64 - 1) as u32;
             edges.push(edge((fl as u32, fe), (tl as u32, te)));
         }
-        let logs = Logs { logs, edges: edges.clone() };
+        let logs = Logs { logs, edges: edges.clone(), probes: vec![] };
         let (bfs, dfs) = both(&program, &logs);
         if let Outcome::Error { message, .. } = &bfs.report.outcome {
             assert!(message.contains("before itself"), "case {case}: {message}");
@@ -454,6 +464,7 @@ fn stats_count_the_cuts_and_bound_a_reduction() {
     let reads = Logs {
         logs: vec![log(&program, 0, &[(true, None)]), log(&program, 1, &[(true, None)])],
         edges: vec![],
+        probes: vec![],
     };
     let measured = validate_logs_stats(&program, &reads, &Options::default(), Search::Breadth);
     let plain = check(&program, &reads, Search::Breadth);
@@ -478,6 +489,7 @@ fn stats_count_the_cuts_and_bound_a_reduction() {
             log(&program, 1, &[(true, None), (false, None)]),
         ],
         edges: vec![],
+        probes: vec![],
     };
     let measured = validate_logs_stats(&program, &write, &Options::default(), Search::Breadth);
     let stats = measured.stats.expect("stats");

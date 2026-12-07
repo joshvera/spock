@@ -45,13 +45,14 @@ fn main() {
     };
     let puts: Vec<(u32, i64)> = (0..lines).map(|_| (random(3) as u32, random(10) as i64)).collect();
     for named in [true, false] {
-        let mut events = vec![Event { action: None, state: Seen::Unknown, line: 1 }];
+        let mut events =
+            vec![Event { action: None, state: Seen::Unknown, line: 1, stutter: false }];
         for (i, &(k, v)) in puts.iter().enumerate() {
             let at_key = Seen::Keys(vec![(Value::Atom(key, k), Seen::Is(Value::Int(v)))]);
             let state = Seen::Fields(vec![at_key, Seen::Is(Value::Int(i as i64 + 1))]);
             let args = vec![Seen::Is(Value::Atom(key, k)), Seen::Is(Value::Int(v))];
             let action = named.then_some((put, args));
-            events.push(Event { action, state, line: i as u32 + 2 });
+            events.push(Event { action, state, line: i as u32 + 2, stutter: false });
         }
         let trace = Trace { events, ..Default::default() };
         let started = Instant::now();

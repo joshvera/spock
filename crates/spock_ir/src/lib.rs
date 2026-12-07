@@ -35,7 +35,7 @@ mod value;
 pub use branching::{BranchFormula, BranchOp};
 pub use past::PastFormula;
 pub use probability::ProbabilityOp;
-pub use trace::{Edge, Event, Log, Logs, Order, Place, Seen, Trace};
+pub use trace::{Edge, Event, Log, LogProbe, Logs, Order, Place, Seen, Trace};
 pub use validate::Invalid;
 pub use value::{Value, abstract_atom, positional};
 
