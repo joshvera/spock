@@ -67,9 +67,10 @@ operator, LET and LAMBDA where it is applied and keeps TLC's semantics where Spo
   order. **CASE** takes the first true guard; no true guard and no OTHER is an error.
 - Strings and model values are constructors of one variant type per TLA+ type; tuples and
   records are structs; sequences index from 0 in Spock, so `s[i]` becomes `s[i - 1]`.
-- `Int`, `Nat`, `STRING` and `Seq(S)` can't be enumerated, by TLC or by Spock. They translate
-  as the right side of `\in`, as either side of `\intersect` (the other side is filtered), as
-  the right side of `\` and in `IsFiniteSet` (FALSE). Elsewhere they are an error, as in TLC.
+- `Int`, `Nat`, `STRING` and `Seq(S)` can't be enumerated, by TLC or by Spock. All four
+  translate as the right side of `\in`. `Int`, `Nat` and `STRING` also translate as either
+  side of `\intersect` (the other side is filtered), as the right side of `\`, and in
+  `IsFiniteSet` (FALSE). Elsewhere they are an error, as in TLC.
   As a set element (`{Int}`) they are refused (exit 1, unsupported): TLC holds `Int` as a
   value, but Spock's types aren't values and its sets are finite, so there is no port.
 - `^` with base 0, 1 or -1 is computed in closed form; any other base overflows by exponent 32.
