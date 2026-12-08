@@ -79,6 +79,8 @@ operator, LET and LAMBDA where it is applied and keeps TLC's semantics where Spo
   Spock's types aren't values and its sets and maps are finite, so there is no port.
 - `SUBSET S` with 20 or more elements in `S` is an error, as TLC refuses to build a set of
   more than 1,000,000 elements; `x \in SUBSET S` is tested as `x \subseteq S`, as in TLC.
+  `UNION SUBSET S` is `S`, an error from 17 elements on: TLC sums the members' sizes
+  (n * 2^(n-1)) against the same limit.
 - `^` with base 0, 1 or -1 is computed in closed form; any other base overflows by exponent 32.
 
 What the translator can't handle exits 1 (a crash in FuzzTLA's terms) with

@@ -439,6 +439,13 @@ class Translator:
             v = self.new_name("s")
             return f"{{ let {v} = {P(0)}; if {v}.len() >= 20 {{ {self.fail(t)} }} else {{ {v}.subsets() }} }}"
         if o == "SET_UNARY_UNION":
+            sub = a[0]
+            if sub["kind"] == "OperEx" and sub["oper"] == "SET_POWERSET":
+                # UNION SUBSET S is S. TLC builds it, summing its members' sizes with repeats
+                # (n * 2^(n-1)), and refuses more than 1,000,000: from 17 elements on.
+                v = self.new_name("s")
+                return (f"{{ let {v} = {self.paren(self.expr(sub['args'][0], env, ctx))}; "
+                        f"if {v}.len() >= 17 {{ {self.fail(t)} }} else {{ {v} }} }}")
             return f"{self.helper('union', t)}({X(0)})"
         if o == "SET_FILTER":
             dom = X(1)
@@ -972,10 +979,10 @@ class Translator:
                     f"else {{ if a == 0 || a == 1 {{ a }} else {{ if a == 0 - 1 {{ if b % 2 == 0 {{ 1 }} else {{ a }} }} "
                     f"else {{ {self.helper('mult', t)}(a, {name}(a, b - 1)) }} }} }} }}")
         if kind == "union":
-            # UNION of a set of sets, by removing the least element until none is left.
+            # UNION of a set of sets. A comprehension, not recursion, so a large set of sets
+            # does not overflow the call stack.
             et = self.sp(t[1])
-            return (f"fn {name}(ss: Set<Set<{et}>>) -> Set<{et}> {{ if ss.len() == 0 {{ {self.helper('empty_set', t)}() }} "
-                    f"else {{ let s = choose x in ss {{ true }}; s | {name}(ss - {{s}}) }} }}")
+            return f"fn {name}(ss: Set<Set<{et}>>) -> Set<{et}> {{ {{ e for s in ss, e in s }} }}"
         if kind == "subseq":
             et = self.sp(t[1])
             return (f"fn {name}(s: Seq<{et}>, m: Int, n: Int) -> Seq<{et}> {{ if n < m {{ {self.helper('empty_seq', t)}() }} "
