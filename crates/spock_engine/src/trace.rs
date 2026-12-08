@@ -1084,11 +1084,11 @@ impl Progress {
 
     /// [`Session::owes`]. Each state the run could be in, F (those after the last event
     /// closed under every hidden step), is one the system may have stopped in. From it only
-    /// the environment's hidden steps may still come, so it owes a step when one fairness of
-    /// its own actions is enabled in every state those reach, and owes none when they reach
-    /// a state where none is enabled (stopping there is fair). Otherwise it can't be told
-    /// here: different fairnesses in different states, which an environment's cycle may
-    /// each leave fair.
+    /// the environment's steps may still come: it owes iff no behavior of environment steps
+    /// and stutters from it meets the system's fairness (a fair-component search over the
+    /// environment's graph, [`owes::Graph::fair_exists`]). F is closed under the system's
+    /// hidden steps too, which over-approximates an idle system's states: sound, since it can
+    /// only add candidates that don't owe (F0009 §6).
     fn owes<'m>(&mut self, model: &'m Model, machines: &mut Machines<'m>) -> Result<Owes, Outcome> {
         let error = |message: String| Outcome::Error {
             message,
