@@ -520,6 +520,56 @@ impl Inner for PackedSeen {
     }
 }
 
+impl PackedSeen {
+    /// The entry of `state` packed onto the end of `buf`, as [`Seen::key`] gives it, from the
+    /// stored state `near`, whose words are `near_state`: only the slots that differ from it
+    /// are encoded.
+    ///
+    /// # Safety
+    ///
+    /// As [`Seen::state`].
+    #[inline]
+    unsafe fn key_near<'a>(
+        &self,
+        state: &'a [u32],
+        near: StateId,
+        near_state: &[u32],
+        buf: &'a mut Vec<u64>,
+    ) -> &'a [u32] {
+        let near_packed = as_u64(self.table.published(near));
+        if Codec::escaped(near_packed) {
+            return self.key(state, buf);
+        }
+        let at = buf.len();
+        buf.resize(at + self.codec.words(), 0);
+        self.codec.pack_near(as_u64(state), as_u64(near_state), near_packed, &mut buf[at..]);
+        as_u32(&buf[at..])
+    }
+}
+
+impl SeenSet {
+    /// [`Seen::key`] of `state`, a successor of the stored state `near`, whose words are
+    /// `near_state`: a packed set encodes only the slots in which they differ.
+    ///
+    /// # Safety
+    ///
+    /// As [`Seen::state`].
+    #[inline]
+    pub unsafe fn key_near<'a>(
+        &self,
+        state: &'a [u32],
+        near: StateId,
+        near_state: &[u32],
+        buf: &'a mut Vec<u64>,
+    ) -> &'a [u32] {
+        match self {
+            SeenSet::Plain(set) => set.key(state, buf),
+            // SAFETY: the caller's guarantee.
+            SeenSet::Packed(set) => unsafe { set.key_near(state, near, near_state, buf) },
+        }
+    }
+}
+
 impl Seen for PackedSeen {
     fn mode(&self) -> SeenMode {
         SeenMode::Packed

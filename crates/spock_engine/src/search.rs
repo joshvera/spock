@@ -2766,11 +2766,25 @@ impl Batch {
         Batch { width, entries, keys, key_words, found: Vec::with_capacity(BATCH) }
     }
 
-    /// Adds the successor `entry`, the `at`th, and returns its hash in `seen`.
-    fn push(&mut self, seen: &SeenSet, at: u32, entry: &[Word]) -> EntryHash {
+    /// Adds the successor `entry`, the `at`th of the stored state `parent`, whose words are
+    /// `cur`, and returns its hash in `seen`.
+    ///
+    /// # Safety
+    ///
+    /// `parent` came from `seen`.
+    unsafe fn push(
+        &mut self,
+        seen: &SeenSet,
+        at: u32,
+        entry: &[Word],
+        parent: StateId,
+        cur: &[Word],
+    ) -> EntryHash {
         debug_assert_eq!(entry.len(), self.width);
         let state = as_u32(entry);
-        let key = seen.key(state, &mut self.keys);
+        // A packed set's entry is its state alone (there is no symmetry), of `cur`'s width.
+        // SAFETY: the caller's guarantee.
+        let key = unsafe { seen.key_near(state, parent, as_u32(cur), &mut self.keys) };
         let hash = seen.hash(key, state);
         self.entries.extend_from_slice(entry);
         self.found.push((at, hash));
@@ -3038,7 +3052,8 @@ fn expand_level<'s>(
                 // Its slot starts loading now, and the batch looks it up after more
                 // successors are found.
                 let entry = look.keys.entry(compiled, heap, succ);
-                let hash = batch.push(seen, at, entry);
+                // SAFETY: frontier ids came from this set.
+                let hash = unsafe { batch.push(seen, at, entry, id, cur) };
                 seen.prefetch(hash);
                 if batch.is_full() {
                     stop = look.flush(heap, batch);
