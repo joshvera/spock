@@ -80,6 +80,11 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      # The reference reads the specs of its own day (`any`, before RFD0019's `exists`).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PERF_REFERENCE }}
+          path: reference-src
       - uses: actions/download-artifact@v4
         with:
           pattern: spock-*
@@ -89,7 +94,7 @@ jobs:
         run: |
           set -o pipefail
           python3 bench/perf/perf.py --models bench/perf/models.txt --workers 1,4 --repeats 3 \
-            --engine reference=bin/spock-reference/spock \
+            --engine reference=bin/spock-reference/spock --engine-root reference=reference-src \
             --engine head=bin/spock-head/spock \
             --engine head-unpacked=bin/spock-head/spock,SPOCK_PACK=0 \
             --out perf.json --table --check --gate head | tee perf.md
