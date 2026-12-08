@@ -27,9 +27,8 @@ pre-state's bits and the post-state, and read by no guard, makes the model's own
 set of pairs; conformance is unchanged, and the invariant is evaluated on the same pairs. So for
 any trace and any observation profile (full, partial fields, hidden actions), the verdict of a
 native monitor under the trace checker's existential rule equals the verdict `spock trace`
-already gives for the ghost invariant. Over 32 bug configurations of the order model in
-`history_idioms.spock`, the ghost invariant and the native property disagreed in 0 cases for
-each of the four operators.
+already gives for the ghost invariant. In `history_idioms.spock` the ghost invariant and the
+native property agree on every model, clean and buggy, for each of the four operators.
 
 **A conforming trace is a model behavior.** Under full observation, a trace-side safety check
 finds no implementation bug that conformance misses: a violation is a fact about the model.
@@ -56,9 +55,13 @@ Each idiom says when it is exact: the same verdict as the past property on every
 `history_idioms.spock` checks the native, ghost and step forms against each other with `spock
 test`.
 
-1. **"Entered only from": a step property.** `always(c ==> prev_distinct(c || P))`, with `c`
-   false initially, is the step property "a step that makes `c` true starts in `P`". Exact
-   always. Example: `s_pd`, a held order doesn't change.
+1. **`prev_distinct` of a state predicate: a step property.** `always(c ==> prev_distinct(P))`,
+   with `c` false initially, is the step property "every step that changes the state into a
+   `c` state starts in `P`": `!(self.changed(t) && t.c()) || self.P()`, where `changed`
+   compares every non-ghost field. Exact always. Example: `s_pd` for
+   `held ==> prev_distinct(not_held)`, a held order stays as it is while held. The pitfall is
+   dropping `t.c()`: a step that leaves `c` while changing the state is fine
+   (`unhold_ship_*`).
 2. **The state carries the evidence: a chain of step properties.** Write one "entered only
    from" per stage between the evidence and the trigger: Shipped only from Ready, Ready only
    from Signed (`s_ship_from_ready`, `s_ready_from_signed`). Exact iff no two histories with
@@ -68,7 +71,10 @@ test`.
    `once` when the evidence can be undone (a revision voids a signature). Say which one the
    requirement is.
 3. **Merged paths: one ghost field per operator.** Initial value and update from RFD0012's
-   table; operands read the post-state; every action ends with the update (`.ghost(self)`); no
+   table. At the initial state the bit is `P` for `once(P)` and `historically(P)`, `Q` for
+   `since(P, Q)` and false for `prev_distinct`, each evaluated on the initial state; copying
+   this model's constants instead silently misses bugs when an operand holds initially.
+   Operands read the post-state; every action ends with the update (`.ghost(self)`); no
    guard reads a ghost. Exact always for `once`, `historically` and `since`. In the example,
    `REVISE_READY` lets a Ready order go back to Open and then be cancelled: the ghost for
    `historically(not_ready)` catches it, and the step property "Cancelled only from a non-Ready
@@ -77,9 +83,9 @@ test`.
    ```
    fn ghost(self, p: State) -> State {          // self: post-state, old ghosts; p: pre-state
        Self { ..self,
-           g_once:  p.g_once || self.signed(),                          // init: false
-           g_hist:  p.g_hist && self.not_ready(),                       // init: true
-           g_since: self.signed() || (self.not_open() && p.g_since) }   // init: false
+           g_once:  p.g_once || self.signed(),                          // init: P(init)
+           g_hist:  p.g_hist && self.not_ready(),                       // init: P(init)
+           g_since: self.signed() || (self.not_open() && p.g_since) }   // init: Q(init)
    }
    fn i_since(self) -> Bool { !self.shipped() || self.g_since }        // an invariant
    ```
