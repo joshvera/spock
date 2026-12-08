@@ -1385,7 +1385,13 @@ fn variants(
                     let init_base = ctx.initial(base)?;
                     Some(simplify(&at_path(&init_base, path, program, value.ty)?))
                 });
-                let pinned = ctx.zip(old.as_ref()).and_then(|(ctx, old)| ctx.pinned(old));
+                // What the old value is a fact about: the place before this update. Keeping
+                // it exposes what an earlier path of the same update wrote there when the two
+                // can be the same place (`m.update(p, x).update(q, y)` at `p == q`), so a
+                // guard's fact about it says nothing of the kept value then.
+                let alone = updates[..i].iter().all(|(earlier, _)| disjoint(earlier, path));
+                let pinned =
+                    ctx.zip(old.as_ref()).and_then(|(ctx, old)| ctx.pinned(old)).filter(|_| alone);
                 // Where a guard pins the old value to the one written, keeping it writes the
                 // same: neither keep-old nor its once-set form can differ.
                 if prune() && pinned.is_some_and(|k| same_closed(k, value)) {
@@ -1407,7 +1413,7 @@ fn variants(
                 });
                 // Kept only once the path holds something other than its initial value.
                 if let (Some(old), Some(first)) = (old, first)
-                    && !(prune() && once_set_same(program, value, &first, pinned))
+                    && !(prune() && alone && once_set_same(program, value, &first, pinned))
                 {
                     let bool_ty = program.intern(spock_ir::Type::Bool);
                     let set = Expr {
@@ -1489,6 +1495,19 @@ fn variants(
         }
     }
     out
+}
+
+/// Whether `a` and `b`, two paths of one update, name different places in every state: at
+/// some step they take different fields or components, or index with different closed
+/// values. A path that is a prefix of the other, or a key computed from the state, may
+/// overlap.
+fn disjoint(a: &[PathStep], b: &[PathStep]) -> bool {
+    a.iter().zip(b).any(|steps| match steps {
+        (PathStep::Field(x), PathStep::Field(y)) => x != y,
+        (PathStep::Component(x), PathStep::Component(y)) => x != y,
+        (PathStep::Index(x), PathStep::Index(y)) => closed(x) && closed(y) && !same_closed(x, y),
+        _ => false,
+    })
 }
 
 /// Whether the initial value of `e`, a read of the state, is the value it has at the site:
@@ -1769,6 +1788,60 @@ mod tests {
         assert!(has(&goals, "keep-old", "0"), "{goals:?}");
         assert!(!has(&goals, "keep-old-when-set", "0"), "{goals:?}");
         assert!(has(&goals, "keep-old-when-set", "1"), "{goals:?}");
+    }
+
+    /// Keeping the old value at one path of an update exposes what an earlier path wrote
+    /// when the two are the same place, so neither a guard's pin nor the Boolean rule
+    /// says what the kept value is there: both goals stay unless the paths are disjoint.
+    #[test]
+    fn an_earlier_path_of_the_same_update_that_may_alias_keeps_the_goals() {
+        let aliased = goals(
+            r#"
+            struct State { m: Map<0..=1, 0..=2>, b: Map<0..=1, Bool> }
+            impl State {
+                action init() -> State {
+                    State { m: { k -> 0 for k: 0..=1 }, b: { k -> false for k: 0..=1 } }
+                }
+                action set(self, k: 0..=1) -> State { Self { ..self, m: self.m.update(k, 1) } }
+                action go(self, p: 0..=1, q: 0..=1) -> State {
+                    require self.m[q] == 1;
+                    Self { ..self, m: self.m.update(p, 2).update(q, 1) }
+                }
+                action flip(self, p: 0..=1, q: 0..=1) -> State {
+                    Self { ..self, b: self.b.update(p, false).update(q, true) }
+                }
+                action next(self) -> State {
+                    any {
+                        any k: 0..=1 { self.set(k) },
+                        any p: 0..=1 { any q: 0..=1 { any { self.go(p, q), self.flip(p, q) } } },
+                    }
+                }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        // go at p == q: keeping q's old 1 leaves p's 2. (set's 1 has no pin.)
+        let ones = |op: &str| aliased.iter().filter(|(o, t)| *o == op && t == "1").count();
+        assert_eq!(ones("keep-old"), 2, "{aliased:?}");
+        assert_eq!(ones("keep-old-when-set"), 2, "{aliased:?}");
+        // flip at p == q: keeping q's old value once set leaves p's false.
+        assert!(has(&aliased, "keep-old-when-set", "true"), "{aliased:?}");
+        let apart = goals(
+            r#"
+            struct State { c: Map<0..=1, Bool> }
+            impl State {
+                action init() -> State { State { c: { k -> false for k: 0..=1 } } }
+                action apart(self) -> State {
+                    Self { ..self, c: self.c.update(0, false).update(1, true) }
+                }
+                action next(self) -> State { self.apart() }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        // Different literal keys: once set, c[1] holds true.
+        assert!(!has(&apart, "keep-old-when-set", "true"), "{apart:?}");
+        assert!(has(&apart, "keep-old", "true"), "{apart:?}");
     }
 
     /// Each goal by what it replaces and how, with how many reached it and how many didn't.

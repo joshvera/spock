@@ -290,6 +290,11 @@ takes the input, whatever the bounds, is left out, as is one whose goal is anoth
 - `keep-old-when-set` where the value written is the initial value (its goal is
   `keep-old`'s), or a Boolean literal and the initial value the other one.
 
+The pin rules and the Boolean rule apply to a path of an update only where every earlier
+path of the same update names another place in every state (another field, or a different
+closed key). Otherwise keeping the old value exposes what the earlier path wrote, as in
+`m.update(p, 2).update(q, 1)` at `p == q`, and the goal stays (Dec 8, Fable review of PR 90).
+
 On the 160 complete models of `specs/` and `examples/` this leaves out 166 goals no
 state met and 80 once-set goals equal to their `keep-old`, of 3,590, and drops no goal a
 state met. What is left unreachable needs the model's reachable states to tell
