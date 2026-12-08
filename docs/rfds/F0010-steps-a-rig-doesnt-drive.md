@@ -436,6 +436,16 @@ variants for idle lines, binder fairness, partly logged lines and the budget. Re
   for it, pre-registered like amendment 1; Star's Durable Object alarms and QuePaxa's timers
   are the candidates F0004's research names. Josh chose on Dec 8 to merge with the narrowed
   claim and leave this as follow-up work.
+- **Trigger goals (follow-up work, Dec 8).** A goal family that reaches each binding's
+  trigger (`p` of `leads_to(p, q)`, or the enabling state of a fair system action) so that
+  the harness waits there. Closed for now: on both rigs arm W already kills every silent
+  mutant (job queue v2 3 of 3 not equivalent, mechanical 4 of 4; relay 2 of 2), and the
+  weak fairness both rigs owe is triggered in states the action witnesses already reach. The
+  one low rate, LostWakeup at 13 of 120, depends on the worker's timing, which no spec-state
+  goal chooses. Reopen with a rig for a spec whose trigger walks reach in under 30 of 100
+  runs (the fork's acp_nb, acp_sb, sync_td, async_td and huang) and a silent mutant arm W
+  misses; the third system above may be one. Evidence: the project report "Uncovered property
+  triggers", sections 5 and 7.
 
 ## 8. Open questions
 
