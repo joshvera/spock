@@ -802,6 +802,27 @@ impl Session {
         enabled.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
     }
 
+    /// [`Session::enabled`] of each of `events`, all asked of the same states: the closure is
+    /// worked out once, and each of its states runs `next` once for all of them. An error
+    /// where any of them would be one.
+    pub fn enabled_many(&mut self, events: &[Event]) -> Result<Vec<Enabled>, Outcome> {
+        let at = self.progress.events.len();
+        let enabled = self
+            .on_stack(|progress, model, machines| progress.enabled_many(model, machines, events));
+        enabled.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
+    }
+
+    /// [`Session::peek`] of each of `events`, probes tried from the same state, from one step
+    /// of the states the run could be in: `Some(n)` where it would be taken into `n` states,
+    /// `None` where not. `None` for all of them where that step stops, as on a state that
+    /// breaks an invariant, or a line can't be read: ask each with [`Session::peek`] then,
+    /// which also gives a refused one's report. The session is as it was after.
+    pub fn peek_many(&mut self, events: &[Event]) -> Option<Vec<Option<usize>>> {
+        self.on_stack(|progress, model, machines| progress.peek_many(model, machines, events))
+            .ok()
+            .flatten()
+    }
+
     /// The trace's verdict once its last event is pushed: the states the run could be in are
     /// closed under hidden steps and checked, as [`validate`] does after the last line
     /// (RFD0008, final closure). A match, with a behavior that matches every event; a
@@ -974,25 +995,43 @@ impl Progress {
         machines: &mut Machines<'m>,
         event: &Event,
     ) -> Result<Enabled, Outcome> {
+        let mut one = self.enabled_many(model, machines, std::slice::from_ref(event))?;
+        Ok(one.pop().expect("one event, one answer"))
+    }
+
+    /// [`Session::enabled_many`]: [`Progress::enabled`] of each of `events`, the closure
+    /// worked out once and each of its states stepped once for all of them.
+    fn enabled_many<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        events: &[Event],
+    ) -> Result<Vec<Enabled>, Outcome> {
         let i = self.matched;
         if i == 0 {
-            return Ok(Enabled { holds: Holds::None, enabled: 0, candidates: 0 });
+            let none = Enabled { holds: Holds::None, enabled: 0, candidates: 0 };
+            return Ok(vec![none; events.len()]);
         }
         let before = (self.events.len(), self.nodes.len(), self.generated, self.most);
-        if let Err(message) = self.read(model, &mut machines.heap, event) {
-            self.events.truncate(before.0);
-            self.lines.truncate(before.0);
-            return Err(Outcome::Error { message, span: None, at: Some(i), behavior: Vec::new() });
+        for event in events {
+            let read = self.read(model, &mut machines.heap, event);
+            let unnamed = read.is_ok() && self.lines[self.lines.len() - 1].action.is_none();
+            if read.is_err() || unnamed {
+                self.events.truncate(before.0);
+                self.lines.truncate(before.0);
+                let message = match read {
+                    Err(message) => message,
+                    Ok(()) => format!("line {}: a refused input names an action", event.line),
+                };
+                let outcome =
+                    Outcome::Error { message, span: None, at: Some(i), behavior: Vec::new() };
+                return Err(outcome);
+            }
         }
-        if self.lines[i].action.is_none() {
-            self.events.truncate(before.0);
-            self.lines.truncate(before.0);
-            let message = format!("line {}: a refused input names an action", event.line);
-            return Err(Outcome::Error { message, span: None, at: Some(i), behavior: Vec::new() });
-        }
+        let heads: Vec<usize> = (i..i + events.len()).collect();
         let Machines { heap, vm, checks } = machines;
-        let (events, lines) = (&self.events[..], &self.lines[..]);
-        let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
+        let (events_read, lines) = (&self.events[..], &self.lines[..]);
+        let mut check = model.check(events_read, lines, &mut self.nodes, self.generated, self.most);
         // The input may come after hidden steps the run took since the last event, so it is
         // also judged in the states those reach, as a refusal is judged after internal steps
         // [Tretmans]. In each a state counts only if the event's own step is enabled there: one
@@ -1000,7 +1039,7 @@ impl Progress {
         // closure starts with the states right after the last event.
         // A closure state that breaks an invariant makes the prefix a violation, as at the
         // end of a trace: the query is an error then.
-        let mut enabled = Vec::new();
+        let mut counts = vec![0; heads.len()];
         let mut stopped = None;
         let closure = match check.close(heap, vm, checks, i - 1, &self.states) {
             Ok(closure) => closure,
@@ -1010,8 +1049,12 @@ impl Progress {
             }
         };
         for &from in &closure {
-            match check.takes(heap, vm, checks, i, from) {
-                Ok(takes) => enabled.push(takes),
+            match check.takes_many(heap, vm, checks, &heads, from) {
+                Ok(takes) => {
+                    for (count, took) in counts.iter_mut().zip(takes) {
+                        *count += usize::from(took);
+                    }
+                }
                 Err(stop) => {
                     stopped = Some(check.stopped(i, stop));
                     break;
@@ -1019,16 +1062,65 @@ impl Progress {
             }
         }
         // Leave the session as it was.
-        let (events, nodes, generated, most) = before;
-        self.events.truncate(events);
-        self.lines.truncate(events);
+        let (events_len, nodes, generated, most) = before;
+        self.events.truncate(events_len);
+        self.lines.truncate(events_len);
         self.nodes.truncate(nodes);
         (self.generated, self.most) = (generated, most);
         if let Some(outcome) = stopped {
             return Err(outcome);
         }
-        let (count, candidates) = (enabled.iter().filter(|&&e| e).count(), closure.len());
-        Ok(Enabled { holds: Holds::of(count, candidates), enabled: count, candidates })
+        let candidates = closure.len();
+        Ok(counts
+            .into_iter()
+            .map(|count| Enabled {
+                holds: Holds::of(count, candidates),
+                enabled: count,
+                candidates,
+            })
+            .collect())
+    }
+
+    /// [`Session::peek_many`]: whether each of `events` would be taken, from one step of the
+    /// states the run could be in for all of them. `None` where that step stops (a state
+    /// breaks an invariant, the spec fails) or a line can't be read: each is then asked alone.
+    fn peek_many<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        events: &[Event],
+    ) -> Option<Vec<Option<usize>>> {
+        let i = self.matched;
+        if i == 0 || events.is_empty() {
+            return None;
+        }
+        let before = (self.events.len(), self.nodes.len(), self.generated, self.most);
+        let mut read = true;
+        for event in events {
+            if self.read(model, &mut machines.heap, event).is_err() {
+                read = false;
+                break;
+            }
+        }
+        let stepped = read.then(|| {
+            let heads: Vec<usize> = (i..i + events.len()).collect();
+            let Machines { heap, vm, checks } = machines;
+            let (events_read, lines) = (&self.events[..], &self.lines[..]);
+            let mut check =
+                model.check(events_read, lines, &mut self.nodes, self.generated, self.most);
+            check.step_many(heap, vm, checks, &heads, &self.states)
+        });
+        let (events_len, nodes, generated, most) = before;
+        self.events.truncate(events_len);
+        self.lines.truncate(events_len);
+        self.nodes.truncate(nodes);
+        (self.generated, self.most) = (generated, most);
+        match stepped {
+            Some(Ok((_, after))) => {
+                Some(after.iter().map(|a| (!a.is_empty()).then_some(a.len())).collect())
+            }
+            _ => None,
+        }
     }
 
     /// [`Session::finish`]: closes the states the run could be in after the last event under
@@ -2031,6 +2123,49 @@ impl<'s> Check<'_, 's> {
             found = m.named_by(site, &args, &cur, succ, overflow, *action, pats)
                 && m.sees(heap, checks, succ, overflow, line)?;
             Ok(!found)
+        });
+        if let Err(error) = run {
+            return Err(Stop::Spec { error, from: Some(from) });
+        }
+        Ok(found)
+    }
+
+    /// [`Check::takes`] for each of the events `heads`, from one run of `next` from `from`.
+    fn takes_many(
+        &mut self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
+        heads: &[usize],
+        from: u32,
+    ) -> Result<Vec<bool>, Stop> {
+        let m = &self.m;
+        let named: Vec<u32> =
+            heads.iter().filter_map(|&i| m.lines[i].action.as_ref().map(|(a, _)| *a)).collect();
+        let _aimed = Aimed::at(&m.compiled.code, m.gates, &named);
+        let cur: Vec<Word> = self.nodes.slots(from).to_vec();
+        let mut found = vec![false; heads.len()];
+        let (generated, mut args) = (&mut self.generated, Vec::new());
+        grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
+        let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
+            *generated += 1;
+            let site = m.site(emitted.site);
+            let mut decoded = false;
+            for (h, &i) in heads.iter().enumerate() {
+                let line = &m.lines[i];
+                let Some((action, pats)) = &line.action else { continue };
+                if found[h] || site.names().all(|(a, ..)| a != *action) {
+                    continue;
+                }
+                if !decoded {
+                    args_of(site, emitted.regs, &mut args);
+                    decoded = true;
+                }
+                let overflow = emitted.overflow;
+                found[h] = m.named_by(site, &args, &cur, succ, overflow, *action, pats)
+                    && m.sees(heap, checks, succ, overflow, line)?;
+            }
+            Ok(!found.iter().all(|&f| f))
         });
         if let Err(error) = run {
             return Err(Stop::Spec { error, from: Some(from) });

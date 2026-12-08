@@ -123,6 +123,49 @@ fn a_session_answers_each_line_as_trace_does_the_run_up_to_it() {
 }
 
 #[test]
+fn peeks_and_enableds_answer_each_line_as_peek_and_enabled_do() {
+    for seed in 0..4 {
+        let lines = walk(seed);
+        // From each state, every input the walk took anywhere, to the state it really
+        // reached and to the state before: some taken, most refused.
+        let inputs: Vec<Value> =
+            lines[1..].iter().map(|l| json!({"action": l["action"], "args": l["args"]})).collect();
+        let (mut single, mut batched) = (vec![], vec![]);
+        for (k, line) in lines.iter().enumerate() {
+            let push = json!({"push": line});
+            single.push(push.clone());
+            batched.push(push);
+            let Some(next) = lines.get(k + 1) else { break };
+            let mut probes = vec![];
+            for input in &inputs {
+                for state in [&next["state"], &line["state"]] {
+                    let mut probe = input.clone();
+                    probe["state"] = state.clone();
+                    probes.push(probe);
+                }
+            }
+            single.extend(probes.iter().map(|p| json!({"peek": p})));
+            single.extend(inputs.iter().map(|i| json!({"enabled": i})));
+            batched.push(json!({"peeks": probes}));
+            batched.push(json!({"enableds": inputs}));
+        }
+        let (single, batched) = (session(&single), session(&batched));
+        let mut want = single.iter();
+        for answer in &batched {
+            let list = match answer["outcome"]["kind"].as_str() {
+                Some("answers") => answer["answers"].as_array().expect("answers").clone(),
+                _ => vec![answer.clone()],
+            };
+            for got in &list {
+                let want = want.next().expect("as many answers");
+                assert_eq!(verdict(got), verdict(want), "seed {seed}");
+            }
+        }
+        assert!(want.next().is_none(), "seed {seed}: as many answers");
+    }
+}
+
+#[test]
 fn a_bad_request_is_an_error_and_changes_nothing() {
     let lines = walk(1);
     let answers = session(&[
