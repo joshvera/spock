@@ -56,6 +56,7 @@ fn the_fixture_shows_the_symmetry_hiding_a_violation() {
         Command::new(env!("CARGO_BIN_EXE_spock"))
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
             .args(["check", "crates/spock/tests/fixtures/symmetry_choose.spock", "--no-cache"])
+            .arg("--ignore-expect")
             .args(["--model", model])
             .output()
             .expect("spock runs")

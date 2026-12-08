@@ -44,11 +44,11 @@ impl State {
     }
     action quant_any(self) -> State {
         require self.k == 0;
-        any x in self.s { require any y in ((self.s - self.s) | {x * 2}) { y > 100 }; Self { ..self, k: 1, r: x % 10 } }
+        any x in self.s { require exists y in ((self.s - self.s) | {x * 2}) { y > 100 }; Self { ..self, k: 1, r: x % 10 } }
     }
     action quant_any_hi(self) -> State {
         require self.k == 0;
-        any x in self.s { require any y in ({x * 2} | {1}) { y > 150 }; Self { ..self, k: 1, r: x % 10 } }
+        any x in self.s { require exists y in ({x * 2} | {1}) { y > 150 }; Self { ..self, k: 1, r: x % 10 } }
     }
     action seq_tmp_elems(self) -> State {
         require self.k == 0;

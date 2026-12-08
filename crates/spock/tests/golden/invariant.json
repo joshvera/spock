@@ -11,12 +11,15 @@
       10,
       12
     ],
+    "expectation_matched": false,
+    "expected": "ok",
     "generated": 73,
     "model": "die_hard",
     "outcome": {
       "kind": "invariant",
       "name": "State::not_solved"
     },
+    "passed": false,
     "seen_set": "packed",
     "spec": "specs/die_hard.spock",
     "trace": [

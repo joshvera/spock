@@ -315,7 +315,10 @@ pub enum Value {
 `Value` mirrors the IR's literals, so the command prints a trace the way the source writes
 values. `Outcome::exit_code` gives TLC's exit codes: 0, 10 for a false assumption, 11 for a
 deadlock, 12 for an invariant, 13 for a step or temporal property and 150 for an error.
-The command owns printing and `--json` (RFD0003). A range violation is an invariant
+These are the actual outcome's codes: on main the suite commands grade the outcome against
+the model's `expect` by default and give these codes with `--ignore-expect`
+([RFD0021](RFD0021-unified-suites-and-proof-progress.md)). The command owns printing and
+`--json` (RFD0003). A range violation is an invariant
 violation named after the field and its type, `State.pc: 0..=2`.
 
 Modules: `word`, `store` and `order` (values); `rt` (operations on them); `types` (range
@@ -384,6 +387,13 @@ holds no range is never looked at. In a field with a slot per key, only the valu
 checked, since the keys are the key type's values. The checks run before the invariants, in
 field order, and a violation is reported as an invariant named `State.f: T`. A constant
 outside its range type is an error at its declaration, before anything runs.
+
+`Nat` ([RFD0018](RFD0018-natural-numbers.md)) is not a range and plans no state check: a
+`Nat` is never negative by construction. The front end puts a checked conversion,
+`Builtin::ToNat`, wherever an `Int` becomes a `Nat`; it compiles to `Op1::ToNat`, one shared
+runtime check in machine code and in the VM's loop. A negative value stops evaluation with
+an error at the expression, which no constraint hides. A `Nat` is an `i64` word like an `Int`,
+so a sum above the signed 64-bit maximum is an overflow error, not a bound of the type.
 
 Still to come in slice 4:
 

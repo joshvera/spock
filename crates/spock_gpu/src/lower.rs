@@ -61,12 +61,16 @@ const MAX_LOWER_NESTING: usize = 2_000;
 /// The corpus peaks at 115.
 const MAX_PEXPR_DEPTH: usize = 2_000;
 
-/// Combine associative short-circuiting PBinOp::And / PBinOp::Or terms into a balanced binary
-/// tree (O(log2 N) depth) while preserving exact left-to-right short-circuiting and error order.
+/// A narrow set must contain exactly one packed chunk; otherwise use the CPU backend.
+fn single_chunk(chunks: Vec<PExpr>) -> Result<PExpr, Ineligible> {
+    let [chunk] = <[PExpr; 1]>::try_from(chunks)
+        .map_err(|_| Ineligible::new("single-chunk set has the wrong number of chunks"))?;
+    Ok(chunk)
+}
+
+/// Combine associative short-circuiting terms into a balanced tree while preserving
+/// their left-to-right evaluation and error order.
 fn fold_balanced_bin(op: PBinOp, mut items: Vec<PExpr>, default: PExpr) -> PExpr {
-    if items.is_empty() {
-        return default;
-    }
     while items.len() > 1 {
         let mut next = Vec::with_capacity(items.len().div_ceil(2));
         let mut it = items.into_iter();
@@ -79,7 +83,7 @@ fn fold_balanced_bin(op: PBinOp, mut items: Vec<PExpr>, default: PExpr) -> PExpr
         }
         items = next;
     }
-    items.pop().unwrap()
+    items.pop().unwrap_or(default)
 }
 
 /// Which state buffer a scalar read targets.
@@ -531,6 +535,14 @@ pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
     Ok(())
 }
 
+/// The GPU declines every model that uses `Nat`, before lowering any of it.
+pub(crate) fn nat_eligibility(program: &Program) -> Result<(), Ineligible> {
+    if program.uses_nat() {
+        return Err(Ineligible::new(crate::layout::NAT_REQUIRES_CPU));
+    }
+    Ok(())
+}
+
 /// Checks eligibility and lowers `program` to a `PackedProgram` with `int_bits` signed width
 /// and `seq_cap` bounded-sequence capacity.
 pub fn lower(
@@ -542,6 +554,7 @@ pub fn lower(
     skip_liveness: bool,
 ) -> Result<PackedProgram, Ineligible> {
     bitvec_eligibility(program)?;
+    nat_eligibility(program)?;
     probability_eligibility(program)?;
     branching_eligibility(program)?;
     if !skip_liveness && !program.model.properties.is_empty() {
@@ -2665,7 +2678,7 @@ impl<'a> LowerCtx<'a> {
                         let out_possible: Vec<u64> =
                             src_possible.into_iter().zip(keep_mask).map(|(p, m)| p & m).collect();
                         if n_chunks == 1 {
-                            return Ok(Sym::Expr(out_chunks.into_iter().next().unwrap(), expr.ty));
+                            return Ok(Sym::Expr(single_chunk(out_chunks)?, expr.ty));
                         }
                         return Ok(Sym::WideSet {
                             elem_ty: *elem_ty,
@@ -2691,7 +2704,7 @@ impl<'a> LowerCtx<'a> {
                     &mut acc,
                 )?;
                 if n_chunks == 1 {
-                    Ok(Sym::Expr(acc.pop().unwrap(), expr.ty))
+                    Ok(Sym::Expr(single_chunk(acc)?, expr.ty))
                 } else {
                     let possible = chunks_possible_masks(&acc, out_dom.len());
                     Ok(Sym::WideSet {
@@ -2743,7 +2756,7 @@ impl<'a> LowerCtx<'a> {
                     self.or_singleton_into_chunks(&mut chunks, dom.len(), idx, None);
                 }
                 if n_chunks == 1 {
-                    Ok(Sym::Expr(chunks.pop().unwrap(), expr.ty))
+                    Ok(Sym::Expr(single_chunk(chunks)?, expr.ty))
                 } else {
                     let possible = chunks_possible_masks(&chunks, dom.len());
                     Ok(Sym::WideSet {
@@ -2967,9 +2980,12 @@ impl<'a> LowerCtx<'a> {
                             },
                         });
                     }
+                    // `items` isn't empty, so neither is the disjunction.
+                    let Some(acc) = acc else {
+                        return Err(Ineligible::new("nonempty membership has no comparison"));
+                    };
                     let kept: Vec<&Sym> = kept.iter().collect();
-                    let mut out =
-                        self.keep_errors(&kept, Sym::Expr(acc.unwrap(), expr.ty), expr.ty)?;
+                    let mut out = self.keep_errors(&kept, Sym::Expr(acc, expr.ty), expr.ty)?;
                     for (v, pe) in bound.into_iter().rev() {
                         out = self.bind_let(v, &pe, out, expr.ty)?;
                     }
@@ -3136,7 +3152,8 @@ impl<'a> LowerCtx<'a> {
                         }
                     });
                 }
-                self.bind_let(var, &se, chain.unwrap(), expr.ty)
+                let chain = chain.ok_or_else(|| Ineligible::new("match with no arms"))?;
+                self.bind_let(var, &se, chain, expr.ty)
             }
 
             ExprKind::Choose { local, domain, body } => {
@@ -3792,7 +3809,9 @@ impl<'a> LowerCtx<'a> {
                     }
                 });
             }
-            return Ok(Sym::Expr(acc.unwrap(), lhs_ty));
+            let acc =
+                acc.ok_or_else(|| Ineligible::new("nonempty membership has no comparison"))?;
+            return Ok(Sym::Expr(acc, lhs_ty));
         }
         if let Sym::SetElems { elems, .. } = rhs {
             if elems.is_empty() {
@@ -3808,15 +3827,18 @@ impl<'a> LowerCtx<'a> {
                     }
                 });
             }
-            return Ok(Sym::Expr(acc.unwrap(), lhs_ty));
+            let acc =
+                acc.ok_or_else(|| Ineligible::new("nonempty membership has no comparison"))?;
+            return Ok(Sym::Expr(acc, lhs_ty));
         }
         let (elem_ty, dom, chunks, _) = self.sym_as_set_chunks(rhs, rhs_ty, false)?;
         let idx = self.key_index_expr(&dom, elem_ty, lhs)?;
         if chunks.len() == 1 {
+            let chunk = single_chunk(chunks)?;
             return Ok(Sym::Expr(
                 PExpr::BitIn {
                     idx: Box::new(idx),
-                    set: Box::new(chunks.into_iter().next().unwrap()),
+                    set: Box::new(chunk),
                     domain_len: dom.len() as u32,
                 },
                 lhs_ty,
@@ -3903,6 +3925,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Sym, Ineligible> {
         match b {
             Builtin::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
+            Builtin::ToNat => Err(Ineligible::new(crate::layout::NAT_REQUIRES_CPU)),
             Builtin::Len => {
                 // Fold (lo..=hi).len() and (lo..hi).len() directly without materializing the range.
                 if let ExprKind::Builtin(rb @ (Builtin::RangeSet | Builtin::RangeSetExcl), rargs) =
@@ -4429,7 +4452,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                     return if n_chunks == 1 {
-                        Ok(Sym::Expr(chunks.pop().unwrap(), ret_ty))
+                        Ok(Sym::Expr(single_chunk(chunks)?, ret_ty))
                     } else {
                         Ok(Sym::WideSet {
                             elem_ty: *inner_elem_ty,
@@ -6233,18 +6256,18 @@ impl<'a> LowerCtx<'a> {
             return self.guard_sym(&in_bounds, &elems[*k as usize], elem_ty);
         }
         let idx_e = self.sym_to_expr(idx_sym)?;
-        if elems.is_empty() {
+        let Some((last, earlier)) = elems.split_last() else {
             return Ok(Sym::Expr(div_zero(), elem_ty));
-        }
+        };
         let ivar = self.alloc_var();
-        let mut chain = elems.last().unwrap().clone();
-        for i in (0..elems.len().saturating_sub(1)).rev() {
+        let mut chain = last.clone();
+        for (i, elem) in earlier.iter().enumerate().rev() {
             let cond = PExpr::Bin {
                 op: PBinOp::Eq,
                 lhs: Box::new(PExpr::Var(ivar)),
                 rhs: Box::new(PExpr::Int(i as i64)),
             };
-            chain = self.lower_if_sym(&cond, &elems[i], &chain, elem_ty)?;
+            chain = self.lower_if_sym(&cond, elem, &chain, elem_ty)?;
         }
         let in_bounds = PExpr::Bin {
             op: PBinOp::And,
@@ -6275,17 +6298,17 @@ impl<'a> LowerCtx<'a> {
         {
             return Ok(elems[*k as usize].clone());
         }
-        if elems.is_empty() {
+        let Some((last, earlier)) = elems.split_last() else {
             return Err(Ineligible::new("select from empty Seq"));
-        }
-        let mut chain = elems.last().unwrap().clone();
-        for i in (0..elems.len().saturating_sub(1)).rev() {
+        };
+        let mut chain = last.clone();
+        for (i, elem) in earlier.iter().enumerate().rev() {
             let cond = PExpr::Bin {
                 op: PBinOp::Eq,
                 lhs: Box::new(idx_e.clone()),
                 rhs: Box::new(PExpr::Int(i as i64)),
             };
-            chain = self.lower_if_sym(&cond, &elems[i], &chain, elem_ty)?;
+            chain = self.lower_if_sym(&cond, elem, &chain, elem_ty)?;
         }
         Ok(chain)
     }

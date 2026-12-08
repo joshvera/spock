@@ -236,7 +236,7 @@ fn recv_token(s: State, t: State, rcv: Node, q: Int, color: Color) -> Bool {
         && s.active == t.active
         && s.counter == t.counter
         && s.color == t.color
-        && any j in 0..t.inbox[rcv].len() { t.inbox[rcv][j] == Tok { q, color } }
+        && exists j in 0..t.inbox[rcv].len() { t.inbox[rcv][j] == Tok { q, color } }
 }
 
 impl State {

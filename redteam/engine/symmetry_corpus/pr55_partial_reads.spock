@@ -16,7 +16,7 @@ impl State {
         self
     }
     fn all_(self) -> Bool { self.m.len() == 0 || !(all p: P { self.m[p] == 0 }) }
-    fn any_(self) -> Bool { self.m.len() == 0 || any p: P { self.m[p] == 1 } }
+    fn any_(self) -> Bool { self.m.len() == 0 || exists p: P { self.m[p] == 1 } }
     fn choose_(self) -> Bool { self.m.len() == 0 || (choose p: P { self.m[p] == 1 }) in self.m.keys() }
     fn enabled_(self) -> Bool { self.m.len() == 0 || enabled(self.probe()) }
 }

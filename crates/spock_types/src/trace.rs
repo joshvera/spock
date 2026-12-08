@@ -583,6 +583,14 @@ impl<'p> Reader<'p> {
             (ExprKind::Hole, _) => Ok(Seen::Unknown),
             (ExprKind::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
             (ExprKind::Int(n), Type::Int | Type::Range { .. }) => whole(Value::Int(*n)),
+            (ExprKind::Int(n), Type::Nat) if *n >= 0 => whole(Value::Int(*n)),
+            (ExprKind::Unary { op: UnaryOp::Neg, operand }, Type::Nat) => {
+                if matches!(operand.kind, ExprKind::Int(0)) {
+                    whole(Value::Int(0))
+                } else {
+                    Err(expected("a negative number, and a Nat is never negative"))
+                }
+            }
             (ExprKind::BitVec(raw), Type::BitVec(width)) => {
                 let bits =
                     raw.parse::<BitVec>().map_err(|err| at.error(e.span, err.to_string()))?;
@@ -978,6 +986,11 @@ impl<'p> Reader<'p> {
             (J::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
             (J::Number(n), Type::Int | Type::Range { .. }) => match n.as_i64() {
                 Some(n) => whole(Value::Int(n)),
+                None => Err(expected()),
+            },
+            (J::Number(n), Type::Nat) => match n.as_i64() {
+                Some(n) if n >= 0 => whole(Value::Int(n)),
+                Some(n) => Err(format!("{path}: expected Nat, found {n}: a Nat is never negative")),
                 None => Err(expected()),
             },
             (J::String(name), Type::Def(id)) => match &program.def(*id).kind {

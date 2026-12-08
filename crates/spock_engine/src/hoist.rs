@@ -241,6 +241,7 @@ impl<'p> Hoist<'p> {
                     | Builtin::Slice
                     | Builtin::Min
                     | Builtin::Max
+                    | Builtin::ToNat
                     | Builtin::BitVec(_) => true,
                     // It catches only what is undefined: a limit inside it is still an error.
                     Builtin::Defined => true,

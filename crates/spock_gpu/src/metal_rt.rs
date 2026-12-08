@@ -358,11 +358,21 @@ fn compile_library_with_deadline(
     }
 }
 
-fn compile_pipelines_with_deadline(
+/// The radix-partitioned modes' scatter slices and their per-bucket counts, made the first
+/// time a level is big enough to need them.
+struct ScatterBuffers {
+    slots: Buffer,
+    bucket_counts: Buffer,
+}
+
+/// One pipeline for each of `kernel_names`, in their order.
+fn compile_pipelines_with_deadline<const N: usize>(
     msl: String,
-    kernel_names: &'static [&'static str],
-) -> Result<Vec<ComputePipelineState>, String> {
-    compile_library_with_deadline(msl, kernel_names).map(|(_, pipes)| pipes)
+    kernel_names: &'static [&'static str; N],
+) -> Result<[ComputePipelineState; N], String> {
+    let (_, pipes) = compile_library_with_deadline(msl, kernel_names)?;
+    <[ComputePipelineState; N]>::try_from(pipes)
+        .map_err(|pipes| format!("compiled {} pipelines for {N} kernels", pipes.len()))
 }
 
 fn lazy_pipeline<'a>(
@@ -372,16 +382,19 @@ fn lazy_pipeline<'a>(
     name: &str,
     compile_ms: &mut f64,
 ) -> Result<&'a ComputePipelineState, String> {
-    if slot.is_none() {
-        let t = Instant::now();
-        let f = lib.get_function(name, None).map_err(|e| format!("missing kernel {name}: {e}"))?;
-        let p = device
-            .new_compute_pipeline_state_with_function(&f)
-            .map_err(|e| format!("pipeline {name}: {e}"))?;
-        *compile_ms += t.elapsed().as_secs_f64() * 1000.0;
-        *slot = Some(p);
+    match slot {
+        Some(p) => Ok(p),
+        None => {
+            let t = Instant::now();
+            let f =
+                lib.get_function(name, None).map_err(|e| format!("missing kernel {name}: {e}"))?;
+            let p = device
+                .new_compute_pipeline_state_with_function(&f)
+                .map_err(|e| format!("pipeline {name}: {e}"))?;
+            *compile_ms += t.elapsed().as_secs_f64() * 1000.0;
+            Ok(slot.insert(p))
+        }
     }
-    Ok(slot.as_ref().unwrap())
 }
 
 pub fn run_metal(
@@ -445,7 +458,7 @@ pub fn run_metal(
             msl3,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
         )?;
-        let [p_expand, p_claim, p_commit, p_rehash] = pipes3.as_slice() else { unreachable!() };
+        let [p_expand, p_claim, p_commit, p_rehash] = &pipes3;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         return run_slab(
             &device,
@@ -489,7 +502,7 @@ pub fn run_metal(
             msl3,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
         )?;
-        let [p_expand, p_claim, p_commit, p_rehash] = pipes3.as_slice() else { unreachable!() };
+        let [p_expand, p_claim, p_commit, p_rehash] = &pipes3;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         run_slab(
             &device,
@@ -533,7 +546,7 @@ pub fn run_metal(
             msl_p,
             &["expand_frontier", "claim_candidates", "commit_winners", "rehash_table"],
         )?;
-        let [p_expand, p_claim, p_commit, p_rehash] = pipes_p.as_slice() else { unreachable!() };
+        let [p_expand, p_claim, p_commit, p_rehash] = &pipes_p;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         run_slab(
             &device,
@@ -586,8 +599,7 @@ fn run_quot32(
     let mut seen_table = try_alloc_zeroed_gpu(device, queue, table_cap * 4)?;
     let mut frontier_a = try_alloc_uninit(device, front_cap * 8)?;
     let mut frontier_b = try_alloc_uninit(device, front_cap * 8)?;
-    let mut scatter_buf: Option<Buffer> = None;
-    let mut bucket_counts_buf: Option<Buffer> = None;
+    let mut scatter_bufs: Option<ScatterBuffers> = None;
     let status_buf = try_alloc_zeroed(device, mem::size_of::<StatusWords>())?;
     let params_buf = try_alloc_zeroed(device, mem::size_of::<ParamsWords>())?;
     let indirect_buf = try_alloc_zeroed(device, 16)?;
@@ -659,7 +671,7 @@ fn run_quot32(
         )));
     }
 
-    let mut scatter_pipes: Option<(ComputePipelineState, ComputePipelineState)> = None;
+    let mut scatter_pipes: Option<[ComputePipelineState; 2]> = None;
     let mut p_rehash_slot: Option<ComputePipelineState> = None;
     let mut p_prep_slot: Option<ComputePipelineState> = None;
     let mut lazy_compile_ms: f64 = 0.0;
@@ -911,29 +923,32 @@ fn run_quot32(
         } else {
             // Radix-partitioned SLC-resident mode: scatter into P slices at ~6.1B/s, then
             // insert in partition-ordered TG waves keeping 1-2 4 MiB partitions hot in SLC!
-            if scatter_pipes.is_none() {
-                let ts = Instant::now();
-                let msl_sc = emit_msl_quot32_scatter(prog)?;
-                let pipes = compile_pipelines_with_deadline(
-                    msl_sc,
-                    &["expand_scatter", "insert_partitions"],
-                )?;
-                let mut it = pipes.into_iter();
-                let ps = it.next().unwrap();
-                let pi = it.next().unwrap();
-                lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
-                scatter_pipes = Some((ps, pi));
-            }
-            let (p_scatter, p_insert) = scatter_pipes.as_ref().unwrap();
+            let [p_scatter, p_insert] = match scatter_pipes {
+                Some(ref pipes) => pipes,
+                None => {
+                    let ts = Instant::now();
+                    let msl_sc = emit_msl_quot32_scatter(prog)?;
+                    let pipes = compile_pipelines_with_deadline(
+                        msl_sc,
+                        &["expand_scatter", "insert_partitions"],
+                    )?;
+                    lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                    &*scatter_pipes.insert(pipes)
+                }
+            };
             let insert_tg = (p_insert.max_total_threads_per_threadgroup() as usize).clamp(32, 256);
-            if scatter_buf.is_none() {
-                let tg = Instant::now();
-                scatter_buf = Some(try_alloc_uninit(device, SCATTER_TOTAL_SLOTS * 8)?);
-                bucket_counts_buf = Some(try_alloc_zeroed(device, 16384 * 64)?);
-                stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
-            }
-            let sbuf = scatter_buf.as_ref().unwrap();
-            let bcbuf = bucket_counts_buf.as_ref().unwrap();
+            let ScatterBuffers { slots: sbuf, bucket_counts: bcbuf } = match scatter_bufs {
+                Some(ref bufs) => bufs,
+                None => {
+                    let tg = Instant::now();
+                    let bufs = ScatterBuffers {
+                        slots: try_alloc_uninit(device, SCATTER_TOTAL_SLOTS * 8)?,
+                        bucket_counts: try_alloc_zeroed(device, 16384 * 64)?,
+                    };
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                    &*scatter_bufs.insert(bufs)
+                }
+            };
             let slice_cap = SCATTER_TOTAL_SLOTS / num_parts;
             let safe_gen_per_chunk = ((SCATTER_TOTAL_SLOTS as f64) * 0.72) as usize;
             let mut chunk_limit =
@@ -1107,8 +1122,7 @@ fn run_inline62(
     let mut winner_slots = try_alloc_uninit(device, win_cap * 4)?;
     let mut frontier_a = try_alloc_uninit(device, front_a_cap * 8)?;
     let mut frontier_b = try_alloc_uninit(device, front_b_cap * 8)?;
-    let mut scatter_buf: Option<Buffer> = None;
-    let mut bucket_counts_buf: Option<Buffer> = None;
+    let mut scatter_bufs: Option<ScatterBuffers> = None;
     let status_buf = try_alloc_zeroed(device, mem::size_of::<StatusWords>())?;
     let params_buf = try_alloc_zeroed(device, mem::size_of::<ParamsWords>())?;
 
@@ -1169,7 +1183,7 @@ fn run_inline62(
         )));
     }
 
-    let mut scatter_pipes: Option<(ComputePipelineState, ComputePipelineState)> = None;
+    let mut scatter_pipes: Option<[ComputePipelineState; 2]> = None;
     let mut p_rehash_slot: Option<ComputePipelineState> = None;
     let mut lazy_compile_ms: f64 = 0.0;
 
@@ -1360,30 +1374,33 @@ fn run_inline62(
             }
         } else {
             // Radix-Partitioned SLC-resident INLINE62 mode!
-            if scatter_pipes.is_none() {
-                let ts = Instant::now();
-                let msl_sc = emit_msl_inline62_scatter(prog)?;
-                let pipes = compile_pipelines_with_deadline(
-                    msl_sc,
-                    &["expand_scatter", "claim_partitions"],
-                )?;
-                let mut it = pipes.into_iter();
-                let ps = it.next().unwrap();
-                let pc = it.next().unwrap();
-                lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
-                scatter_pipes = Some((ps, pc));
-            }
-            let (p_scatter, p_claim_part) = scatter_pipes.as_ref().unwrap();
+            let [p_scatter, p_claim_part] = match scatter_pipes {
+                Some(ref pipes) => pipes,
+                None => {
+                    let ts = Instant::now();
+                    let msl_sc = emit_msl_inline62_scatter(prog)?;
+                    let pipes = compile_pipelines_with_deadline(
+                        msl_sc,
+                        &["expand_scatter", "claim_partitions"],
+                    )?;
+                    lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                    &*scatter_pipes.insert(pipes)
+                }
+            };
             let claim_tg =
                 (p_claim_part.max_total_threads_per_threadgroup() as usize).clamp(32, 256);
-            if scatter_buf.is_none() {
-                let tg = Instant::now();
-                scatter_buf = Some(try_alloc_uninit(device, SCATTER_TOTAL_SLOTS * 8)?);
-                bucket_counts_buf = Some(try_alloc_zeroed(device, 16384 * 64)?);
-                stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
-            }
-            let sbuf = scatter_buf.as_ref().unwrap();
-            let bcbuf = bucket_counts_buf.as_ref().unwrap();
+            let ScatterBuffers { slots: sbuf, bucket_counts: bcbuf } = match scatter_bufs {
+                Some(ref bufs) => bufs,
+                None => {
+                    let tg = Instant::now();
+                    let bufs = ScatterBuffers {
+                        slots: try_alloc_uninit(device, SCATTER_TOTAL_SLOTS * 8)?,
+                        bucket_counts: try_alloc_zeroed(device, 16384 * 64)?,
+                    };
+                    stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                    &*scatter_bufs.insert(bufs)
+                }
+            };
             let safe_gen_per_chunk = ((SCATTER_TOTAL_SLOTS as f64) * 0.72) as usize;
             let mut chunk_limit =
                 ((safe_gen_per_chunk as f64) / avg_fanout.max(1.0)).floor().max(1024.0) as usize;
@@ -2151,7 +2168,9 @@ fn run_slab(
             *pool_cap_pages = pages_in_pool;
             *pool_used_pages = 0;
         }
-        let pool = slab_pools.last().unwrap();
+        let Some(pool) = slab_pools.last() else {
+            return Err("no slab pool to place a page in".to_owned());
+        };
         let off_bytes = (*pool_used_pages) * page_bytes;
         *pool_used_pages += 1;
         let gpu_addr = pool.gpu_address() + off_bytes as u64;

@@ -15,6 +15,8 @@ import argparse, json, os, re, statistics, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slot
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common import raw_command, without_assessment
 
 # Times the command itself, the same way on both sides: the shim takes the clock after its own
 # start-up, so neither the slot's wait nor its wrapper's (python) start-ups are counted.
@@ -25,7 +27,8 @@ SHIM = ("import subprocess, sys, time\n"
         "sys.exit(p.returncode)\n")
 
 def run(cmd, cwd, timeout, gpu):
-    cmd = [sys.executable, "-c", SHIM] + list(cmd)
+    # Probe raw-mode support before the timing shim and the GPU resource wrapper.
+    cmd = [sys.executable, "-c", SHIM] + raw_command(list(cmd))
     if gpu:
         cmd = slot.wrap("cli_speed", timeout, cmd)
     try:
@@ -36,7 +39,7 @@ def run(cmd, cwd, timeout, gpu):
     m = re.search(r"cli_speed: cmd_ms=([0-9.]+)", p.stderr)
     wall = float(m.group(1)) / 1000.0 if m else None
     try:
-        d = json.loads(p.stdout)
+        d = without_assessment(json.loads(p.stdout))
         d.pop("seconds", None)
         return wall, json.dumps(d, sort_keys=True), note
     except ValueError:

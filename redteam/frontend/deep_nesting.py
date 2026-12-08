@@ -74,7 +74,7 @@ import argparse, os, re, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gpu"))
-from common import add_common_args, isolate_cache  # noqa: E402
+from common import add_common_args, isolate_cache, raw_command  # noqa: E402
 import slot  # noqa: E402  (the GPU runs hold the shared slot)
 
 HEAD = """struct State { x: 0..=1, k: 0..=1 }
@@ -324,6 +324,7 @@ def main():
             cells = []
             for name, args in cmds.items():
                 cmd = ["node", "-e", WASM_JS, a.wasm, path] if name == "wasm" else [a.spock, args[0], path] + args[1:]
+                cmd = raw_command(cmd)
                 if a.max_rss_mb:
                     cmd = [sys.executable, RSSCAP, str(a.max_rss_mb), str(a.timeout)] + cmd
                 if name == "gpu":

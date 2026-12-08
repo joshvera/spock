@@ -28,12 +28,12 @@ impl State {
 
     // 10 / (70 - 5) = 0: false for `> 0`, true for `== 0`. 10 / (13 - 5) = 1 and 10 / (8 - 5) = 3.
     fn wide_all(self) -> Bool { self.k == 0 || (all x in self.w { 10 / (x - 5) > 0 }) }
-    fn wide_any(self) -> Bool { self.k == 0 || (any x in self.w { 10 / (x - 5) == 0 }) }
+    fn wide_any(self) -> Bool { self.k == 0 || (exists x in self.w { 10 / (x - 5) == 0 }) }
     fn small_all(self) -> Bool { self.k == 0 || (all x in self.n { 10 / (x - 5) > 3 }) }
-    fn small_any(self) -> Bool { self.k == 0 || (any x in self.n { 10 / (x - 5) == 1 }) }
+    fn small_any(self) -> Bool { self.k == 0 || (exists x in self.n { 10 / (x - 5) == 1 }) }
     fn struct_all(self) -> Bool { self.k == 0 || (all x in self.p { 10 / (x.a - 5) > 3 }) }
-    fn struct_any(self) -> Bool { self.k == 0 || (any x in self.p { 10 / (x.a - 5) == 3 }) }
-    fn const_chunk(self) -> Bool { self.k == 0 || (any x in ({ y for y in self.w if y < 64 } | {70}) { 10 / (x - 5) == 0 }) }
+    fn struct_any(self) -> Bool { self.k == 0 || (exists x in self.p { 10 / (x.a - 5) == 3 }) }
+    fn const_chunk(self) -> Bool { self.k == 0 || (exists x in ({ y for y in self.w if y < 64 } | {70}) { 10 / (x - 5) == 0 }) }
 }
 
 model wide_all { init = State::init; next = State::step; invariants = [State::wide_all]; deadlock = false; }

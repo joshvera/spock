@@ -102,8 +102,10 @@ invokes `spock_engine`) up to depth `D` to reconstruct Spock's exact shortest co
 GPU acceleration targets safety checking (`invariants`, `step_properties`, `deadlock`, `terminal`,
 `constraints`, `step_constraints`). Models with temporal `properties`/`fairness`, `symmetry`,
 `view`, unbounded `Seq`, variable-domain nested maps, or non-constant recursive functions report
-their exact reason for ineligibility (and automatically fall back to Cranelift CPU unless
-`--gpu` is explicitly requested).
+their exact reason for ineligibility, and `spock check --gpu` then falls back to the Cranelift CPU
+engine, saying why on stderr. A program that uses `Nat` (RFD0018) is ineligible, even in
+safety-only mode and before any seed state is evaluated, and packed lowering refuses it on its
+own: `Nat requires the CPU check: the GPU has no Nat boundary check yet`.
 
 ### 5. Phased Implementation
 

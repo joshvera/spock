@@ -15,7 +15,10 @@ own tools in the same words.
   prints them.
 - **`show`:** values as spock literals, behaviors, paths such as `pc[a]`, and counts.
 - **`json`:** the same reports for programs, as `spock check --json`, `spock trace --json`
-  and `spock prove --json` print them, and as spock_wasm returns them.
+  and `spock prove --json` print them, and as spock_wasm returns them. The `*_assessed`
+  writers add a `json::Assessment` next to an actual check or proof report: the additive
+  `expected`, `expectation_matched` and `passed` fields the suite commands print on main
+  (RFD0021). They never change the actual report's fields.
 
 ```rust
 let program = spock_types::load(path, &source, Some("two_procs"))?;

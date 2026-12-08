@@ -9,12 +9,15 @@
       6,
       10
     ],
+    "expectation_matched": false,
+    "expected": "ok",
     "generated": 13,
     "model": "two_procs",
     "outcome": {
       "kind": "invariant",
       "name": "State::no_lost_update"
     },
+    "passed": false,
     "seen_set": "packed",
     "spec": "specs/lost_update.spock",
     "trace": [

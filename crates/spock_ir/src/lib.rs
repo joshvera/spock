@@ -104,8 +104,9 @@ pub struct Span {
     pub hi: u32,
 }
 
-/// A type. Every type but [`Type::Int`] and [`Type::Seq`] has finitely many values once the
-/// constants are known, and a [`Type::Set`] or [`Type::Map`] of finite types is finite too.
+/// A type. Every type but [`Type::Int`], [`Type::Nat`] and [`Type::Seq`] has finitely many
+/// values once the constants are known, and a [`Type::Set`] or [`Type::Map`] of finite types is
+/// finite too.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Bool,
@@ -118,6 +119,15 @@ pub enum Type {
         lo: ConstId,
         hi: ConstId,
     },
+    /// A natural number: an integer `>= 0`, with no upper bound in the language (RFD0018). Its
+    /// values are [`Value::Int`]s, and a `Nat` is an `Int` wherever an `Int` is expected.
+    ///
+    /// In a program from the front end no value of this type is negative: an `Int` becomes a
+    /// `Nat` only through [`Builtin::ToNat`], which fails on a negative integer, or as a literal
+    /// the front end saw is `>= 0`, or as `+`, `*`, `/` or `%` of two `Nat`s. A backend may rely
+    /// on it. `spock check` holds a `Nat` in 64 bits, as an `Int`, so one above `i64::MAX` is an
+    /// overflow error there; `spock prove` and `--symbolic` reason about every natural number.
+    Nat,
     /// A struct, a variant or an atom type of [`Program::types`].
     Def(TypeId),
     Set(Ty),
@@ -446,9 +456,12 @@ pub enum Builtin {
     Slice,
     /// `Seq<T> -> Set<T>`.
     Elements,
-    /// `Set<Int> -> Int`, an error if empty.
+    /// `Set<Int> -> Int`, an error if empty. Of a `Set<Nat>`, a `Nat`.
     Min,
     Max,
+    /// `Int -> Nat`: the same integer, an evaluation error if it is negative. The only way the
+    /// front end turns an `Int` it can't see is natural into a `Nat` (RFD0018).
+    ToNat,
     /// Arithmetic, order, bits or an explicit checked conversion on machine integers.
     BitVec(bitvec::BvOp),
     /// `Bool -> Bool`: the argument, or `false` where evaluating it is undefined (RFD0001's
@@ -756,14 +769,14 @@ impl Program {
         }
     }
 
-    /// Whether the values of `ty` can be listed, as a [`Domain::Type`] needs: it has no `Int`
-    /// or `Seq`, also inside sets, maps, tuples and named types, and no named type in it
+    /// Whether the values of `ty` can be listed, as a [`Domain::Type`] needs: it has no `Int`,
+    /// `Nat` or `Seq`, also inside sets, maps, tuples and named types, and no named type in it
     /// contains itself. Full bit-vector type enumeration is not implemented; use an explicit set.
     pub fn finite(&self, ty: Ty) -> bool {
         fn finite(p: &Program, ty: Ty, open: &mut Vec<TypeId>) -> bool {
             match p.ty(ty) {
                 Type::Bool | Type::Range { .. } => true,
-                Type::Int | Type::Seq(_) | Type::BitVec(_) => false,
+                Type::Int | Type::Nat | Type::Seq(_) | Type::BitVec(_) => false,
                 Type::Set(t) => finite(p, *t, open),
                 Type::Map(k, v) => finite(p, *k, open) && finite(p, *v, open),
                 Type::Tuple(items) => items.iter().all(|t| finite(p, *t, open)),
@@ -794,7 +807,7 @@ impl Program {
     pub fn ty_consts(&self, ty: Ty, f: &mut impl FnMut(ConstId)) {
         fn walk(p: &Program, ty: Ty, f: &mut impl FnMut(ConstId), seen: &mut Vec<TypeId>) {
             match p.ty(ty) {
-                Type::Bool | Type::Int | Type::BitVec(_) => {}
+                Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => {}
                 Type::Range { lo, hi } => {
                     f(*lo);
                     f(*hi);
@@ -864,6 +877,12 @@ impl Program {
             .map(|i| ActionId(i as u32))
     }
 
+    /// Whether a backend must support [`Type::Nat`]. Every `Nat` value, and every
+    /// [`Builtin::ToNat`], has the type, so the type table says.
+    pub fn uses_nat(&self) -> bool {
+        self.tys.contains(&Type::Nat)
+    }
+
     /// The [`Ty`] of `ty`, added if it is new.
     pub fn intern(&mut self, ty: Type) -> Ty {
         match self.tys.iter().position(|t| *t == ty) {
@@ -884,6 +903,7 @@ impl Program {
                 match program.ty(ty) {
                     Type::Bool => write!(f, "Bool"),
                     Type::Int => write!(f, "Int"),
+                    Type::Nat => write!(f, "Nat"),
                     Type::BitVec(ty) => write!(f, "{ty}"),
                     Type::Range { lo, hi } => write!(
                         f,

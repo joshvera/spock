@@ -55,7 +55,17 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 
 ## Coverage
 
-All 19 modules (`12,087` lines of pure Lean 4 + `TypedTLA.lean`, 92 `#print axioms` checks,
-zero `sorry`, zero Mathlib, zero custom axioms) mechanize the complete formal development
-of `paper/typed-tla.tex` end-to-end, including Prop. 8.5 (EPR decidability), the NNF
-LTL-to-Büchi tableau reduction, and named struct/variant lowering.
+All 20 modules plus the root audit module `TypedTLA.lean` (`12,087` lines of pure Lean 4,
+101 `#print axioms` checks, zero `sorry`, zero Mathlib, zero custom axioms) mechanize the
+complete formal development of `paper/typed-tla.tex` end-to-end, including Prop. 8.5 (EPR
+decidability), the NNF LTL-to-Büchi tableau reduction, and named struct/variant lowering.
+
+## Scope
+
+This is mathematical meta-theory of the calculus in `paper/typed-tla.tex`, which describes
+the v0.13.0 language. It does not verify the Rust checker, its compiled engine, its SMT
+encoding or an application implementation. Features added on main after v0.13.0 add no
+theorem here: `Nat` (RFD0018) is not modelled, and the Rust implementation's support for
+it is tested, not proved, as are `exists` and multi-arm `any` (RFD0019), rooted modules
+(RFD0020) and the suite commands (RFD0021). The Lean `Nat` in these files is Lean's own
+natural-number type, used in the proofs, not Spock's `Nat`.

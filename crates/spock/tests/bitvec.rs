@@ -7,7 +7,16 @@ const SPEC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/packet_sequ
 #[test]
 fn the_cli_reports_the_exact_packet_header_even_when_a_gpu_was_requested() {
     let out = Command::new(env!("CARGO_BIN_EXE_spock"))
-        .args(["check", SPEC, "--model", "no_reuse", "--gpu", "--no-cache", "--json"])
+        .args([
+            "check",
+            "--ignore-expect",
+            SPEC,
+            "--model",
+            "no_reuse",
+            "--gpu",
+            "--no-cache",
+            "--json",
+        ])
         .output()
         .unwrap();
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();

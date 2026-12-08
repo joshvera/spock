@@ -11,7 +11,7 @@ use std::{
     fmt,
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -260,7 +260,9 @@ impl<R: Clone + PartialEq + Serialize + DeserializeOwned> Cache<R> {
 
     /// What this run found so far, locked for one update.
     fn found(&self) -> MutexGuard<'_, (Vec<Entry<R>>, Generation)> {
-        self.found.lock().unwrap()
+        // A thread that panicked after finding a result left the list whole: each update is
+        // one push or one replacement.
+        self.found.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Adds this run's entry for a file read with `stat`, observed at the start of the run.

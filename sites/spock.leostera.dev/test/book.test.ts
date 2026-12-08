@@ -76,6 +76,10 @@ describe('The Little Checker — structure and routing', () => {
     expect(html).toContain('humans');
     expect(html).toContain('agents');
     expect(html).toContain('Contents');
+    // The draft follows main, and says which of its changes the latest release lacks.
+    expect(html).toContain('changes not in the published 0.13.0 release');
+    expect(html).toContain('href="https://github.com/leostera/spock/blob/main/docs/migration.md"');
+    expect(html).not.toContain('v0.12');
     for (const ch of CHAPTERS) {
       expect(html).toContain(`/book/${ch.slug}`);
       expect(html).toContain(ch.title);
@@ -166,6 +170,9 @@ describe('The Little Checker — executable verification against Spock main', ()
           }
           if (chk.command === 'check' || chk.command === 'prove') {
             args.push('--no-cache');
+            // Most checks assert actual engine verdicts, not a regression model's expect; graded
+            // ones assert what a reader's plain command reports and exits with.
+            if (!chk.graded) args.push('--ignore-expect');
           }
           if (chk.command === 'check') {
             args.push('--workers', '1');

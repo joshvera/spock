@@ -612,7 +612,7 @@ divergence as an error at the line, then each miss's reason, then the matched be
 `spock check` prints one, with `// line N` or `// hidden` on each state, so it reads back as
 a trace.
 
-**Exit codes.** One meaning each; 12 and 13 mean what they mean for `spock check`, and 150
+**Exit codes.** One meaning each; 12 and 13 mean what they mean for `spock check --ignore-expect`, and 150
 is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 
 | Code | `outcome.kind` | Meaning |
@@ -669,6 +669,7 @@ action, sees no state, and comes after the initial state; it is one trace's, sea
 breadth first, so `--log` and `--depth-first` refuse `--strict`. The engine's query is
 `Session::enabled`; the JSON report adds `strict`: each refusal's `line`, `action`, `args`,
 `enabled`, `candidates` and `verdict`, and the counts.
+A model's `expect` never grades a trace (RFD0021).
 
 ### The library
 
@@ -740,8 +741,10 @@ pub struct Rejected { pub line: Option<u32>, /* the reason */ }
   values of the types it reads them at, but `Event` is a public type, and `validate` and a
   session take any (the audit's P1-AG: such a value was looked up in the store as an entry
   it wasn't). An integer outside its range is still a state outside its types, the model's
-  to refuse. Behind that, the store panics on a word that names no entry, which a check
-  reports, instead of reading the memory its bits name.
+  to refuse. A negative integer at a `Nat` place, in a line, a nested value or an action's
+  argument, is refused when it is read, in a trace file and in a session's public events
+  alike ([RFD0018](RFD0018-natural-numbers.md)). Behind that, the store panics on a word
+  that names no entry, which a check reports, instead of reading the memory its bits name.
 
 ### Testing and validation
 

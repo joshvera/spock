@@ -251,7 +251,7 @@ class Gen:
         c = self.r.random()
         if c < 0.45:
             q = self.fresh()
-            return f"({self.pick(['all', 'any'])} {q} in {self.int_src(env, st)} {{ {self.bool_expr(d - 1, env + [(q, INT)], st)} }})"
+            return f"({self.pick(['all', 'exists'])} {q} in {self.int_src(env, st)} {{ {self.bool_expr(d - 1, env + [(q, INT)], st)} }})"
         if c < 0.60: return f"({self.small_int(env, st)} in {self.int_src(env, st)})"
         if c < 0.72: return f"({self.int_set_lit(env, st)} {self.pick(['==', '!=', '<='])} {self.int_set_lit(env, st)})"
         if c < 0.86:
@@ -474,7 +474,7 @@ class Gen:
                     body = f"(match x {{ Val(v) => v {self.pick(['==', '>', '<'])} {self.r.randint(0, 19)}, Nil => {self.pick(['true', 'false'])} }})"
                 else:
                     body = self.bool_expr(d - 1, env + [("x", e)], st)
-                return f"({self.pick(['all', 'any'])} x in {s} {{ {body} }})"
+                return f"({self.pick(['all', 'exists'])} x in {s} {{ {body} }})"
         if c < 0.76:
             maps = self.ref_fields(lambda ft: ft[0] == "map", st)
             if maps:
@@ -485,7 +485,7 @@ class Gen:
             sets = self.ref_fields(lambda ft: ft[0] == "set", st)
             if sets: return f"{self.pick(sets)[0]}.is_empty()"
         if c < 0.84:
-            return f"({self.pick(['all', 'any'])} n: Node {{ {self.bool_expr(d - 1, env + [('n', NODE)], st)} }})"
+            return f"({self.pick(['all', 'exists'])} n: Node {{ {self.bool_expr(d - 1, env + [('n', NODE)], st)} }})"
         if c < 0.88:
             maps = self.ref_fields(lambda ft: ft[0] == "map" and ft[2] == BOOL, st)
             if maps:
@@ -731,7 +731,7 @@ class Gen:
             out.append("    }")
             if self.chance(0.6):
                 if param:
-                    q = self.pick(["any", "all"])
+                    q = self.pick(["exists", "all"])
                     self.enabled_ok.append(f"({q} ne: Node {{ enabled(self.a{ai}(ne)) }})")
                 else:
                     self.enabled_ok.append(f"{self.pick(['', '!'])}enabled(self.a{ai}())")

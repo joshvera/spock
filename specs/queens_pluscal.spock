@@ -57,7 +57,7 @@ impl State {
             any queens in self.todo {
                 let row = queens.len();
                 let cols = {
-                    c for c: Col if !any i in 0..row { attacks(queens.push(c), i, row) }
+                    c for c: Col if !exists i in 0..row { attacks(queens.push(c), i, row) }
                 };
                 let exts = { queens.push(c) for c in cols };
                 if row == N - 1 {

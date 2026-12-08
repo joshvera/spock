@@ -142,7 +142,7 @@ export function paintCode(text: string): string {
 }
 
 const BOOK_KEYWORDS =
-  /\b(type|struct|impl|action|fn|model|let|require|any|all|in|if|else|match|for|self|Self|true|false)\b/g;
+  /\b(type|struct|impl|action|fn|model|let|require|any|all|exists|choose|as|in|if|else|match|for|self|Self|true|false)\b/g;
 
 /** The book's highlighter (`src/book/render.ts`); its classes are styled by `public/book.css`. */
 export function paint(text: string, look: 'terminal' | 'editor'): string {

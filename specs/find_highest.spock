@@ -9,7 +9,7 @@ const MAX_LENGTH: Int;
 
 const MAX_NAT: Int;
 
-type Nat = 0..=MAX_NAT;
+type Number = 0..=MAX_NAT;
 
 type Pc = | Lb | Done
 
@@ -23,15 +23,15 @@ fn max_nat_is_natural() -> Bool {
 }
 
 struct State {
-    f: Seq<Nat>,
+    f: Seq<Number>,
     h: Int,
     i: Int,
     pc: Pc,
 }
 
 // The sequences of length n.
-fn seqs(n: Int) -> Set<Seq<Nat>> {
-    if n == 0 { {[]} } else { { s.push(x) for s in seqs(n - 1), x: Nat } }
+fn seqs(n: Int) -> Set<Seq<Number>> {
+    if n == 0 { {[]} } else { { s.push(x) for s in seqs(n - 1), x: Number } }
 }
 
 fn max(a: Int, b: Int) -> Int {

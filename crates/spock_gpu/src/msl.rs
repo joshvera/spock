@@ -6,7 +6,7 @@
 //! - 4 wait-free, SIMT-deadlock-free 100%-exact-state BFS kernels (`expand_frontier`,
 //!   `claim_candidates`, `commit_winners`, `rehash_table`) using only 32-bit `atomic_uint` CAS.
 
-use std::fmt::Write;
+use crate::source::Source;
 
 use crate::{
     cuda::CUDA_PREAMBLE,
@@ -150,27 +150,28 @@ pub(crate) fn emit_body(
         ),
     };
 
-    let mut s = String::with_capacity(16 * 1024);
+    let mut s = Source::default();
+    s.reserve(16 * 1024);
     match target {
         CodegenTarget::Msl => {
-            writeln!(s, "#include <metal_stdlib>").unwrap();
-            writeln!(s, "using namespace metal;").unwrap();
-            writeln!(s).unwrap();
+            writeln!(s, "#include <metal_stdlib>");
+            writeln!(s, "using namespace metal;");
+            writeln!(s);
         }
         CodegenTarget::Cuda => {
             s.push_str(CUDA_PREAMBLE);
         }
     }
-    writeln!(s, "typedef {val_ty} Val;").unwrap();
-    writeln!(s, "typedef {uval_ty} UVal;").unwrap();
-    writeln!(s, "{q_const} uint STATE_WORDS = {w};").unwrap();
-    writeln!(s, "{q_const} uint NUM_ACTIONS = {num_actions};").unwrap();
-    writeln!(s, "{q_const} uint MASK_WORDS = {mask_words};").unwrap();
-    writeln!(s, "{q_const} bool CHECK_DEADLOCK = {};", prog.deadlock).unwrap();
-    writeln!(s, "{q_const} uint64_t STATE_MASK = {state_mask}ULL;").unwrap();
-    writeln!(s, "{q_const} uint BIJ_S1 = {bij_s1}u;").unwrap();
-    writeln!(s, "{q_const} uint BIJ_S2 = {bij_s2}u;").unwrap();
-    writeln!(s).unwrap();
+    writeln!(s, "typedef {val_ty} Val;");
+    writeln!(s, "typedef {uval_ty} UVal;");
+    writeln!(s, "{q_const} uint STATE_WORDS = {w};");
+    writeln!(s, "{q_const} uint NUM_ACTIONS = {num_actions};");
+    writeln!(s, "{q_const} uint MASK_WORDS = {mask_words};");
+    writeln!(s, "{q_const} bool CHECK_DEADLOCK = {};", prog.deadlock);
+    writeln!(s, "{q_const} uint64_t STATE_MASK = {state_mask}ULL;");
+    writeln!(s, "{q_const} uint BIJ_S1 = {bij_s1}u;");
+    writeln!(s, "{q_const} uint BIJ_S2 = {bij_s2}u;");
+    writeln!(s);
 
     // Fault flag bits inside kernel execution:
     //   1 = IntOverflow (unbounded Int exceeded int_bits -> host widens & retries)
@@ -179,17 +180,16 @@ pub(crate) fn emit_body(
     //   8  = SeqOverflow (BoundedSeq exceeded seq_cap -> host widens seq_cap & retries)
     //   16 = SetOob      (runtime set element outside GPU bitset domain -> host CPU fallback)
     //   32 = LoopBudget  (a runtime-bounded loop is wider than the per-thread budget -> CPU)
-    writeln!(s, "{q_const} uint FLAG_OVERFLOW     = 1u;").unwrap();
-    writeln!(s, "{q_const} uint FLAG_EVAL_ERR     = 2u;").unwrap();
-    writeln!(s, "{q_const} uint FLAG_RANGE_VIOL   = 4u;").unwrap();
-    writeln!(s, "{q_const} uint FLAG_SEQ_OVERFLOW = 8u;").unwrap();
-    writeln!(s, "{q_const} uint FLAG_SET_OOB      = 16u;").unwrap();
-    writeln!(s, "{q_const} uint FLAG_LOOP_BUDGET  = 32u;").unwrap();
+    writeln!(s, "{q_const} uint FLAG_OVERFLOW     = 1u;");
+    writeln!(s, "{q_const} uint FLAG_EVAL_ERR     = 2u;");
+    writeln!(s, "{q_const} uint FLAG_RANGE_VIOL   = 4u;");
+    writeln!(s, "{q_const} uint FLAG_SEQ_OVERFLOW = 8u;");
+    writeln!(s, "{q_const} uint FLAG_SET_OOB      = 16u;");
+    writeln!(s, "{q_const} uint FLAG_LOOP_BUDGET  = 32u;");
     writeln!(
         s,
         "\n{q_fn} uint fault_code_for(uint flags) {{\n    if (flags & FLAG_OVERFLOW) return 4u;\n    if (flags & FLAG_SEQ_OVERFLOW) return 8u;\n    if (flags & FLAG_SET_OOB) return 9u;\n    if (flags & FLAG_LOOP_BUDGET) return 10u;\n    return 5u;\n}}\n"
-    )
-    .unwrap();
+    );
     let atomic_u32 = match target {
         CodegenTarget::Msl => "atomic_uint",
         CodegenTarget::Cuda => "uint",
@@ -197,8 +197,7 @@ pub(crate) fn emit_body(
     writeln!(
         s,
         "struct Status {{\n    {atomic_u32} cand_count;\n    {atomic_u32} next_count;\n    {atomic_u32} gen_lo;\n    {atomic_u32} gen_hi;\n    {atomic_u32} fault_kind;\n    {atomic_u32} fault_id;\n    uint        batch_flen;\n    uint        _pad;\n}};\n"
-    )
-    .unwrap();
+    );
     s.push_str(
         r#"struct Params {
     uint frontier_len;
@@ -226,29 +225,29 @@ pub(crate) fn emit_body(
     // Generate constant-indexed `get_word` / `set_word` for `w <= 16` so LLVM's SROA keeps
     // `cur[STATE_WORDS]` and `next[STATE_WORDS]` 100% in GPU registers even when `ReadIndexed` /
     // `FieldWrite::Indexed` computes a dynamic bit offset (e.g. BoundedSeq push/index)!
-    writeln!(s, "\n{q_fn} uint get_word({q_thread}const uint* buf, uint wi) {{").unwrap();
+    writeln!(s, "\n{q_fn} uint get_word({q_thread}const uint* buf, uint wi) {{");
     if w <= 16 {
-        writeln!(s, "    switch (wi) {{").unwrap();
+        writeln!(s, "    switch (wi) {{");
         for i in 0..w {
-            writeln!(s, "        case {i}u: return buf[{i}];").unwrap();
+            writeln!(s, "        case {i}u: return buf[{i}];");
         }
-        writeln!(s, "        default: return 0u;\n    }}").unwrap();
+        writeln!(s, "        default: return 0u;\n    }}");
     } else {
-        writeln!(s, "    return buf[wi];").unwrap();
+        writeln!(s, "    return buf[wi];");
     }
-    writeln!(s, "}}\n").unwrap();
+    writeln!(s, "}}\n");
 
-    writeln!(s, "{q_fn} void set_word({q_thread}uint* buf, uint wi, uint v) {{").unwrap();
+    writeln!(s, "{q_fn} void set_word({q_thread}uint* buf, uint wi, uint v) {{");
     if w <= 16 {
-        writeln!(s, "    switch (wi) {{").unwrap();
+        writeln!(s, "    switch (wi) {{");
         for i in 0..w {
-            writeln!(s, "        case {i}u: buf[{i}] = v; return;").unwrap();
+            writeln!(s, "        case {i}u: buf[{i}] = v; return;");
         }
-        writeln!(s, "        default: return;\n    }}").unwrap();
+        writeln!(s, "        default: return;\n    }}");
     } else {
-        writeln!(s, "    buf[wi] = v;").unwrap();
+        writeln!(s, "    buf[wi] = v;");
     }
-    writeln!(s, "}}\n").unwrap();
+    writeln!(s, "}}\n");
 
     let common_helpers = r#"QFN uint read_bits(QTHR const uint* buf, uint bit_offset, uint width) {
     if (width == 0u) return 0u;
@@ -458,61 +457,60 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         writeln!(
             s,
             "{q_noinline} int check_step_props({q_thread}const uint* cur, {q_thread}const uint* next, {q_thread}uint& flags) {{"
-        )
-        .unwrap();
-        writeln!(s, "    bool _stutter = true;").unwrap();
-        writeln!(s, "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) {{ if (cur[_i] != next[_i]) {{ _stutter = false; break; }} }}").unwrap();
-        writeln!(s, "    if (_stutter) return -1;").unwrap();
+        );
+        writeln!(s, "    bool _stutter = true;");
+        writeln!(
+            s,
+            "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) {{ if (cur[_i] != next[_i]) {{ _stutter = false; break; }} }}"
+        );
+        writeln!(s, "    if (_stutter) return -1;");
         for (pi, (name, prop)) in prog.step_properties.iter().enumerate() {
             let mut eg = ExprGen::new(use_i32);
-            writeln!(s, "    {{ // step_prop {pi}: {name}").unwrap();
+            writeln!(s, "    {{ // step_prop {pi}: {name}");
             let v = eg.emit(&mut s, prop, true, "        ");
-            writeln!(s, "        if (flags != 0u) return -1;").unwrap();
-            writeln!(s, "        if ({v} == Val(0)) return {pi};").unwrap();
-            writeln!(s, "    }}").unwrap();
+            writeln!(s, "        if (flags != 0u) return -1;");
+            writeln!(s, "        if ({v} == Val(0)) return {pi};");
+            writeln!(s, "    }}");
         }
-        writeln!(s, "    return -1;\n}}\n").unwrap();
+        writeln!(s, "    return -1;\n}}\n");
     }
 
     // Emit check_invariants: pass uint2 by value for <= 64-bit states so LLVM never spills
     // `next[STATE_WORDS]` to thread stack memory across the noinline call boundary!
     if w <= 2 {
-        writeln!(s, "{q_noinline} int check_invariants_u2(uint2 _s, {q_thread}uint& flags) {{")
-            .unwrap();
-        writeln!(s, "    uint cur[STATE_WORDS];").unwrap();
-        writeln!(s, "    cur[0] = _s.x;").unwrap();
+        writeln!(s, "{q_noinline} int check_invariants_u2(uint2 _s, {q_thread}uint& flags) {{");
+        writeln!(s, "    uint cur[STATE_WORDS];");
+        writeln!(s, "    cur[0] = _s.x;");
         if w == 2 {
-            writeln!(s, "    cur[1] = _s.y;").unwrap();
+            writeln!(s, "    cur[1] = _s.y;");
         }
         for (ii, (name, inv)) in prog.invariants.iter().enumerate() {
             let mut eg = ExprGen::new(use_i32);
-            writeln!(s, "    {{ // invariant {ii}: {name}").unwrap();
+            writeln!(s, "    {{ // invariant {ii}: {name}");
             let v = eg.emit(&mut s, inv, false, "        ");
-            writeln!(s, "        if (flags != 0u) return -1;").unwrap();
-            writeln!(s, "        if ({v} == Val(0)) return {ii};").unwrap();
-            writeln!(s, "    }}").unwrap();
+            writeln!(s, "        if (flags != 0u) return -1;");
+            writeln!(s, "        if ({v} == Val(0)) return {ii};");
+            writeln!(s, "    }}");
         }
-        writeln!(s, "    return -1;\n}}\n").unwrap();
+        writeln!(s, "    return -1;\n}}\n");
         writeln!(
             s,
             "{q_fn} int check_invariants({q_thread}const uint* cur, {q_thread}uint& flags) {{ return check_invariants_u2(uint2(cur[0], (STATE_WORDS > 1u) ? cur[1] : 0u), flags); }}\n"
-        )
-        .unwrap();
+        );
     } else {
         writeln!(
             s,
             "{q_noinline} int check_invariants({q_thread}const uint* cur, {q_thread}uint& flags) {{"
-        )
-        .unwrap();
+        );
         for (ii, (name, inv)) in prog.invariants.iter().enumerate() {
             let mut eg = ExprGen::new(use_i32);
-            writeln!(s, "    {{ // invariant {ii}: {name}").unwrap();
+            writeln!(s, "    {{ // invariant {ii}: {name}");
             let v = eg.emit(&mut s, inv, false, "        ");
-            writeln!(s, "        if (flags != 0u) return -1;").unwrap();
-            writeln!(s, "        if ({v} == Val(0)) return {ii};").unwrap();
-            writeln!(s, "    }}").unwrap();
+            writeln!(s, "        if (flags != 0u) return -1;");
+            writeln!(s, "        if ({v} == Val(0)) return {ii};");
+            writeln!(s, "    }}");
         }
-        writeln!(s, "    return -1;\n}}\n").unwrap();
+        writeln!(s, "    return -1;\n}}\n");
     }
 
     // Emit check_constraints(cur, flags) -> bool.
@@ -520,17 +518,16 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         writeln!(
             s,
             "{q_fn} bool check_constraints({q_thread}const uint* cur, {q_thread}uint& flags) {{"
-        )
-        .unwrap();
+        );
         for c in &prog.constraints {
             let mut eg = ExprGen::new(use_i32);
-            writeln!(s, "    {{").unwrap();
+            writeln!(s, "    {{");
             let v = eg.emit(&mut s, c, false, "        ");
-            writeln!(s, "        if (flags != 0u) return false;").unwrap();
-            writeln!(s, "        if ({v} == Val(0)) return false;").unwrap();
-            writeln!(s, "    }}").unwrap();
+            writeln!(s, "        if (flags != 0u) return false;");
+            writeln!(s, "        if ({v} == Val(0)) return false;");
+            writeln!(s, "    }}");
         }
-        writeln!(s, "    return true;\n}}\n").unwrap();
+        writeln!(s, "    return true;\n}}\n");
     }
 
     // Emit check_step_constraints(cur, next, flags) -> bool.
@@ -538,31 +535,29 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         writeln!(
             s,
             "{q_fn} bool check_step_constraints({q_thread}const uint* cur, {q_thread}const uint* next, {q_thread}uint& flags) {{"
-        )
-        .unwrap();
+        );
         for sc in &prog.step_constraints {
             let mut eg = ExprGen::new(use_i32);
-            writeln!(s, "    {{").unwrap();
+            writeln!(s, "    {{");
             let v = eg.emit(&mut s, sc, true, "        ");
-            writeln!(s, "        if (flags != 0u) return false;").unwrap();
-            writeln!(s, "        if ({v} == Val(0)) return false;").unwrap();
-            writeln!(s, "    }}").unwrap();
+            writeln!(s, "        if (flags != 0u) return false;");
+            writeln!(s, "        if ({v} == Val(0)) return false;");
+            writeln!(s, "    }}");
         }
-        writeln!(s, "    return true;\n}}\n").unwrap();
+        writeln!(s, "    return true;\n}}\n");
     }
 
     // Emit check_terminal(cur, flags) -> bool.
-    writeln!(s, "{q_fn} bool check_terminal({q_thread}const uint* cur, {q_thread}uint& flags) {{")
-        .unwrap();
+    writeln!(s, "{q_fn} bool check_terminal({q_thread}const uint* cur, {q_thread}uint& flags) {{");
     if let Some(term) = &prog.terminal {
         let mut eg = ExprGen::new(use_i32);
         let v = eg.emit(&mut s, term, false, "    ");
-        writeln!(s, "    if (flags != 0u) return false;").unwrap();
-        writeln!(s, "    return {v} != Val(0);").unwrap();
+        writeln!(s, "    if (flags != 0u) return false;");
+        writeln!(s, "    return {v} != Val(0);");
     } else {
-        writeln!(s, "    return false;").unwrap();
+        writeln!(s, "    return false;");
     }
-    writeln!(s, "}}\n").unwrap();
+    writeln!(s, "}}\n");
 
     // Emit per-action fused guard + let + write functions `try_action_K`.
     // Eliminates `enabled_mask` + `mask[]` + `switch(k)` warp divergence AND enables `PreStep::Let`
@@ -585,8 +580,7 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
             s,
             "// action {ai}: {}\n{fn_attr} bool try_action_{ai}({q_thread}const uint* cur, {q_thread}uint* next, {q_thread}uint& flags, {q_thread}uint& range_id) {{",
             act.name
-        )
-        .unwrap();
+        );
         let pre_slice = if matches!(act.pre.last(), Some(PreStep::Guard(PExpr::Bool(false)))) {
             &act.pre[..act.pre.len() - 1]
         } else {
@@ -598,28 +592,33 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
                 PreStep::Guard(g) => {
                     let v = eg.emit(&mut s, g, false, "    ");
                     if !expr_is_pure(g, use_i32) {
-                        writeln!(s, "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}").unwrap();
+                        writeln!(
+                            s,
+                            "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
+                        );
                     }
-                    writeln!(s, "    if ({v} == Val(0)) return false;").unwrap();
+                    writeln!(s, "    if ({v} == Val(0)) return false;");
                 }
                 PreStep::Let { var, val } => {
                     let v = eg.emit(&mut s, val, false, "    ");
                     if !expr_is_pure(val, use_i32) {
-                        writeln!(s, "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}").unwrap();
+                        writeln!(
+                            s,
+                            "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
+                        );
                     }
-                    writeln!(s, "    Val _v{var} = {v};").unwrap();
+                    writeln!(s, "    Val _v{var} = {v};");
                     let r = value_range(val, &mut let_ranges);
                     let_ranges.push((*var, r));
                 }
             }
         }
         if is_dead_end {
-            writeln!(s, "    (void)next; (void)range_id;\n    return false;\n}}\n").unwrap();
+            writeln!(s, "    (void)next; (void)range_id;\n    return false;\n}}\n");
         } else {
-            writeln!(s, "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) next[_i] = cur[_i];")
-                .unwrap();
+            writeln!(s, "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) next[_i] = cur[_i];");
             emit_writes_msl(&mut s, &mut eg, prog, &act.writes, use_i32, "    ", &mut let_ranges);
-            writeln!(s, "    return true;\n}}\n").unwrap();
+            writeln!(s, "    return true;\n}}\n");
         }
         check_cap(&s, target)?;
     }
@@ -628,33 +627,49 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     writeln!(
         s,
         "{q_fn} bool post_action_check({q_thread}const uint* cur, {q_thread}const uint* next, {q_dev}Status* status, {q_thread}uint& flags, {q_thread}bool& aborted) {{"
-    )
-    .unwrap();
+    );
     if !prog.step_properties.is_empty() {
-        writeln!(s, "    int sp = check_step_props(cur, next, flags);").unwrap();
-        writeln!(s, "    if (flags != 0u) {{ record_fault(status, fault_code_for(flags), 0u); aborted = true; return false; }}").unwrap();
-        writeln!(s, "    if (sp >= 0) {{ record_fault(status, 2u, uint(sp)); aborted = true; return false; }}").unwrap();
+        writeln!(s, "    int sp = check_step_props(cur, next, flags);");
+        writeln!(
+            s,
+            "    if (flags != 0u) {{ record_fault(status, fault_code_for(flags), 0u); aborted = true; return false; }}"
+        );
+        writeln!(
+            s,
+            "    if (sp >= 0) {{ record_fault(status, 2u, uint(sp)); aborted = true; return false; }}"
+        );
     }
     if !prog.constraints.is_empty() || !prog.step_constraints.is_empty() {
-        writeln!(s, "    bool ok = true;").unwrap();
+        writeln!(s, "    bool ok = true;");
         if !prog.constraints.is_empty() {
-            writeln!(s, "    ok = check_constraints(next, flags);").unwrap();
-            writeln!(s, "    if (flags != 0u) {{ record_fault(status, fault_code_for(flags), 0u); aborted = true; return false; }}").unwrap();
+            writeln!(s, "    ok = check_constraints(next, flags);");
+            writeln!(
+                s,
+                "    if (flags != 0u) {{ record_fault(status, fault_code_for(flags), 0u); aborted = true; return false; }}"
+            );
         }
         if !prog.step_constraints.is_empty() {
-            writeln!(s, "    if (ok) {{ ok = check_step_constraints(cur, next, flags); if (flags != 0u) {{ record_fault(status, fault_code_for(flags), 0u); aborted = true; return false; }} }}").unwrap();
+            writeln!(
+                s,
+                "    if (ok) {{ ok = check_step_constraints(cur, next, flags); if (flags != 0u) {{ record_fault(status, fault_code_for(flags), 0u); aborted = true; return false; }} }}"
+            );
         }
-        writeln!(s, "    if (!ok) {{").unwrap();
-        writeln!(s, "        uint _inv_s[STATE_WORDS];").unwrap();
-        writeln!(s, "        for (uint _i = 0u; _i < STATE_WORDS; ++_i) _inv_s[_i] = next[_i];")
-            .unwrap();
-        writeln!(s, "        int inv = check_invariants(_inv_s, flags);").unwrap();
-        writeln!(s, "        if (flags != 0u) {{ record_fault(status, fault_code_for(flags), 0u); aborted = true; return false; }}").unwrap();
-        writeln!(s, "        if (inv >= 0) {{ record_fault(status, 1u, uint(inv)); aborted = true; return false; }}").unwrap();
-        writeln!(s, "        return false;").unwrap();
-        writeln!(s, "    }}").unwrap();
+        writeln!(s, "    if (!ok) {{");
+        writeln!(s, "        uint _inv_s[STATE_WORDS];");
+        writeln!(s, "        for (uint _i = 0u; _i < STATE_WORDS; ++_i) _inv_s[_i] = next[_i];");
+        writeln!(s, "        int inv = check_invariants(_inv_s, flags);");
+        writeln!(
+            s,
+            "        if (flags != 0u) {{ record_fault(status, fault_code_for(flags), 0u); aborted = true; return false; }}"
+        );
+        writeln!(
+            s,
+            "        if (inv >= 0) {{ record_fault(status, 1u, uint(inv)); aborted = true; return false; }}"
+        );
+        writeln!(s, "        return false;");
+        writeln!(s, "    }}");
     }
-    writeln!(s, "    return true;\n}}\n").unwrap();
+    writeln!(s, "    return true;\n}}\n");
 
     // Emit uniform loop+switch action runner parameterized over the backend Sink (P2-AO):
     // instantiates fault handling, `post_action_check`, and `sink.emit` ONCE instead of
@@ -663,110 +678,101 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     writeln!(
         s,
         "template <typename Sink>\n{q_fn} void run_actions({q_thread}const uint* cur, {q_dev}Status* status, {q_thread}uint& local_gen, {q_thread}Sink& sink) {{"
-    )
-    .unwrap();
-    writeln!(s, "    uint flags = 0u;").unwrap();
-    writeln!(s, "    bool aborted = false;").unwrap();
-    writeln!(s, "    uint next[STATE_WORDS];").unwrap();
+    );
+    writeln!(s, "    uint flags = 0u;");
+    writeln!(s, "    bool aborted = false;");
+    writeln!(s, "    uint next[STATE_WORDS];");
     let use_loop = (loop_switch && prog.actions.len() > 4) || outline_actions;
     if use_loop {
-        writeln!(s, "    #pragma clang loop unroll(disable)").unwrap();
+        writeln!(s, "    #pragma clang loop unroll(disable)");
         writeln!(
             s,
             "    for (uint _act = 0u; _act < {}u && !aborted; ++_act) {{",
             prog.actions.len()
-        )
-        .unwrap();
-        writeln!(s, "        uint range_id = 0u;").unwrap();
-        writeln!(s, "        bool _fired = false;").unwrap();
-        writeln!(s, "        switch (_act) {{").unwrap();
+        );
+        writeln!(s, "        uint range_id = 0u;");
+        writeln!(s, "        bool _fired = false;");
+        writeln!(s, "        switch (_act) {{");
         for ai in 0..prog.actions.len() {
             writeln!(
                 s,
                 "            case {ai}u: _fired = try_action_{ai}(cur, next, flags, range_id); break;"
-            )
-            .unwrap();
+            );
         }
-        writeln!(s, "        }}").unwrap();
-        writeln!(s, "        if (flags != 0u) {{").unwrap();
-        writeln!(s, "            if (flags & FLAG_OVERFLOW) record_fault(status, 4u, 0u);")
-            .unwrap();
+        writeln!(s, "        }}");
+        writeln!(s, "        if (flags != 0u) {{");
+        writeln!(s, "            if (flags & FLAG_OVERFLOW) record_fault(status, 4u, 0u);");
         writeln!(
             s,
             "            else if (flags & FLAG_SEQ_OVERFLOW) record_fault(status, 8u, 0u);"
-        )
-        .unwrap();
-        writeln!(s, "            else if (flags & FLAG_SET_OOB) record_fault(status, 9u, 0u);")
-            .unwrap();
+        );
+        writeln!(s, "            else if (flags & FLAG_SET_OOB) record_fault(status, 9u, 0u);");
         writeln!(
             s,
             "            else if (flags & FLAG_LOOP_BUDGET) record_fault(status, 10u, 0u);"
-        )
-        .unwrap();
-        writeln!(s, "            else if (flags & FLAG_RANGE_VIOL) record_fault(status, 1u, 0x80000000u | range_id);").unwrap();
-        writeln!(s, "            else record_fault(status, 5u, 0u);").unwrap();
-        writeln!(s, "            aborted = true;").unwrap();
-        writeln!(s, "        }} else if (_fired) {{").unwrap();
-        writeln!(s, "            local_gen += 1u;").unwrap();
-        writeln!(s, "            if (post_action_check(cur, next, status, flags, aborted)) {{")
-            .unwrap();
-        writeln!(s, "                sink.emit(next, flags, aborted);").unwrap();
-        writeln!(s, "            }}").unwrap();
-        writeln!(s, "        }}").unwrap();
-        writeln!(s, "    }}").unwrap();
+        );
+        writeln!(
+            s,
+            "            else if (flags & FLAG_RANGE_VIOL) record_fault(status, 1u, 0x80000000u | range_id);"
+        );
+        writeln!(s, "            else record_fault(status, 5u, 0u);");
+        writeln!(s, "            aborted = true;");
+        writeln!(s, "        }} else if (_fired) {{");
+        writeln!(s, "            local_gen += 1u;");
+        writeln!(s, "            if (post_action_check(cur, next, status, flags, aborted)) {{");
+        writeln!(s, "                sink.emit(next, flags, aborted);");
+        writeln!(s, "            }}");
+        writeln!(s, "        }}");
+        writeln!(s, "    }}");
     } else {
         for (ai, act) in prog.actions.iter().enumerate() {
             let is_dead_end = action_is_dead_end(act);
-            writeln!(s, "    if (!aborted) {{").unwrap();
-            writeln!(s, "        uint range_id = 0u;").unwrap();
-            writeln!(s, "        bool _fired = try_action_{ai}(cur, next, flags, range_id);")
-                .unwrap();
-            writeln!(s, "        if (flags != 0u) {{").unwrap();
-            writeln!(s, "            if (flags & FLAG_OVERFLOW) record_fault(status, 4u, 0u);")
-                .unwrap();
+            writeln!(s, "    if (!aborted) {{");
+            writeln!(s, "        uint range_id = 0u;");
+            writeln!(s, "        bool _fired = try_action_{ai}(cur, next, flags, range_id);");
+            writeln!(s, "        if (flags != 0u) {{");
+            writeln!(s, "            if (flags & FLAG_OVERFLOW) record_fault(status, 4u, 0u);");
             writeln!(
                 s,
                 "            else if (flags & FLAG_SEQ_OVERFLOW) record_fault(status, 8u, 0u);"
-            )
-            .unwrap();
-            writeln!(s, "            else if (flags & FLAG_SET_OOB) record_fault(status, 9u, 0u);")
-                .unwrap();
+            );
+            writeln!(s, "            else if (flags & FLAG_SET_OOB) record_fault(status, 9u, 0u);");
             writeln!(
                 s,
                 "            else if (flags & FLAG_LOOP_BUDGET) record_fault(status, 10u, 0u);"
-            )
-            .unwrap();
-            writeln!(s, "            else if (flags & FLAG_RANGE_VIOL) record_fault(status, 1u, 0x80000000u | range_id);").unwrap();
-            writeln!(s, "            else record_fault(status, 5u, 0u);").unwrap();
-            writeln!(s, "            aborted = true;").unwrap();
+            );
+            writeln!(
+                s,
+                "            else if (flags & FLAG_RANGE_VIOL) record_fault(status, 1u, 0x80000000u | range_id);"
+            );
+            writeln!(s, "            else record_fault(status, 5u, 0u);");
+            writeln!(s, "            aborted = true;");
             if is_dead_end {
-                writeln!(s, "        }}").unwrap();
-                writeln!(s, "        (void)_fired;").unwrap();
+                writeln!(s, "        }}");
+                writeln!(s, "        (void)_fired;");
             } else {
-                writeln!(s, "        }} else if (_fired) {{").unwrap();
-                writeln!(s, "            local_gen += 1u;").unwrap();
+                writeln!(s, "        }} else if (_fired) {{");
+                writeln!(s, "            local_gen += 1u;");
                 writeln!(
                     s,
                     "            if (post_action_check(cur, next, status, flags, aborted)) {{"
-                )
-                .unwrap();
-                writeln!(s, "                sink.emit(next, flags, aborted);").unwrap();
-                writeln!(s, "            }}").unwrap();
-                writeln!(s, "        }}").unwrap();
+                );
+                writeln!(s, "                sink.emit(next, flags, aborted);");
+                writeln!(s, "            }}");
+                writeln!(s, "        }}");
             }
-            writeln!(s, "    }}").unwrap();
+            writeln!(s, "    }}");
         }
     }
-    writeln!(s, "    sink.finish(flags, aborted);").unwrap();
-    writeln!(s, "    if (!aborted && local_gen == 0u && CHECK_DEADLOCK) {{").unwrap();
-    writeln!(s, "        bool term = check_terminal(cur, flags);").unwrap();
-    writeln!(s, "        if (flags != 0u) record_fault(status, fault_code_for(flags), 0u);")
-        .unwrap();
-    writeln!(s, "        else if (!term) record_fault(status, 3u, 0u);").unwrap();
-    writeln!(s, "    }}").unwrap();
-    writeln!(s, "}}\n").unwrap();
+    writeln!(s, "    sink.finish(flags, aborted);");
+    writeln!(s, "    if (!aborted && local_gen == 0u && CHECK_DEADLOCK) {{");
+    writeln!(s, "        bool term = check_terminal(cur, flags);");
+    writeln!(s, "        if (flags != 0u) record_fault(status, fault_code_for(flags), 0u);");
+    writeln!(s, "        else if (!term) record_fault(status, 3u, 0u);");
+    writeln!(s, "    }}");
+    writeln!(s, "}}\n");
 
-    within_cap(s, target)
+    within_cap(s.into_string(), target)
 }
 
 /// Emits the inline62 MSL explicitly (used as the rare fallback if QUOT32 overflows probe/frontier).
@@ -2363,7 +2369,7 @@ fn action_is_dead_end(act: &crate::lower::FlatAction) -> bool {
 
 /// Emits `writes`; `vars` holds the intervals of the `let`s in scope, for `write_in_range`.
 fn emit_writes_msl(
-    s: &mut String,
+    s: &mut Source,
     eg: &mut ExprGen,
     prog: &PackedProgram,
     writes: &[FieldWrite],
@@ -2392,8 +2398,7 @@ fn emit_writes_msl(
                     writeln!(
                         s,
                         "{ind}if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) range_id = {field_idx}u; return false; }}"
-                    )
-                    .unwrap();
+                    );
                 }
                 let off = format!("{bit_offset}u");
                 if write_in_range(*kind, value, vars) {
@@ -2401,7 +2406,7 @@ fn emit_writes_msl(
                 } else {
                     emit_write_scalar(s, "next", &off, *kind, &v, field_idx, ind);
                     if write_can_fail(*kind) {
-                        writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
+                        writeln!(s, "{ind}if (flags != 0u) return false;");
                     }
                 }
             }
@@ -2419,24 +2424,20 @@ fn emit_writes_msl(
                 writeln!(
                     s,
                     "{ind}if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) range_id = {field_idx}u; return false; }}"
-                )
-                .unwrap();
+                );
                 writeln!(
                     s,
                     "{ind}if ({iv} < Val(0) || {iv} >= Val({count})) {{ flags |= FLAG_RANGE_VIOL; range_id = {field_idx}u; return false; }}"
-                )
-                .unwrap();
+                );
                 let vv = eg.emit(s, value, false, ind);
                 writeln!(
                     s,
                     "{ind}if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) range_id = {field_idx}u; return false; }}"
-                )
-                .unwrap();
+                );
                 let off = eg.fresh("off");
-                writeln!(s, "{ind}uint {off} = {base_offset}u + uint({iv}) * {stride_bits}u;")
-                    .unwrap();
+                writeln!(s, "{ind}uint {off} = {base_offset}u + uint({iv}) * {stride_bits}u;");
                 let slot = if *is_partial {
-                    writeln!(s, "{ind}write_bits(next, {off}, 1u, 1u);").unwrap();
+                    writeln!(s, "{ind}write_bits(next, {off}, 1u, 1u);");
                     format!("({off} + 1u)")
                 } else {
                     off
@@ -2445,29 +2446,27 @@ fn emit_writes_msl(
                     emit_write_scalar_in_range(s, "next", &slot, *kind, &vv, ind);
                 } else {
                     emit_write_scalar(s, "next", &slot, *kind, &vv, field_idx, ind);
-                    writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
+                    writeln!(s, "{ind}if (flags != 0u) return false;");
                 }
             }
             FieldWrite::RemoveKey { base_offset, slot_bits, count, index } => {
                 let iv = eg.emit(s, index, false, ind);
-                writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
-                writeln!(s, "{ind}if ({iv} >= Val(0) && {iv} < Val({count})) {{").unwrap();
+                writeln!(s, "{ind}if (flags != 0u) return false;");
+                writeln!(s, "{ind}if ({iv} >= Val(0) && {iv} < Val({count})) {{");
                 let off = eg.fresh("off");
-                writeln!(s, "{ind}    uint {off} = {base_offset}u + uint({iv}) * {slot_bits}u;")
-                    .unwrap();
+                writeln!(s, "{ind}    uint {off} = {base_offset}u + uint({iv}) * {slot_bits}u;");
                 writeln!(
                     s,
                     "{ind}    for (uint _b = 0u; _b < {slot_bits}u; ++_b) write_bits(next, {off} + _b, 1u, 0u);"
-                )
-                .unwrap();
-                writeln!(s, "{ind}}}").unwrap();
+                );
+                writeln!(s, "{ind}}}");
             }
             FieldWrite::ZeroBits { bit_offset, width } => {
                 let mut off = *bit_offset;
                 let mut rem = *width;
                 while rem > 0 {
                     let chunk = rem.min(32);
-                    writeln!(s, "{ind}write_bits(next, {off}u, {chunk}u, 0u);").unwrap();
+                    writeln!(s, "{ind}write_bits(next, {off}u, {chunk}u, 0u);");
                     off += chunk;
                     rem -= chunk;
                 }
@@ -2475,19 +2474,19 @@ fn emit_writes_msl(
             FieldWrite::Cond { cond, then, otherwise } => {
                 let cv = eg.emit(s, cond, false, ind);
                 if !expr_is_pure(cond, use_i32) {
-                    writeln!(s, "{ind}if (flags != 0u) return false;").unwrap();
+                    writeln!(s, "{ind}if (flags != 0u) return false;");
                 }
                 let inner = format!("{ind}    ");
                 let scope = vars.len();
-                writeln!(s, "{ind}if ({cv} != Val(0)) {{").unwrap();
+                writeln!(s, "{ind}if ({cv} != Val(0)) {{");
                 emit_writes_msl(s, eg, prog, then, use_i32, &inner, vars);
                 vars.truncate(scope);
                 if !otherwise.is_empty() {
-                    writeln!(s, "{ind}}} else {{").unwrap();
+                    writeln!(s, "{ind}}} else {{");
                     emit_writes_msl(s, eg, prog, otherwise, use_i32, &inner, vars);
                     vars.truncate(scope);
                 }
-                writeln!(s, "{ind}}}").unwrap();
+                writeln!(s, "{ind}}}");
             }
             FieldWrite::Let { var, val, .. } => {
                 // The checks of the scalar write it stands in for.
@@ -2496,10 +2495,9 @@ fn emit_writes_msl(
                     writeln!(
                         s,
                         "{ind}if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) range_id = {field_idx}u; return false; }}"
-                    )
-                    .unwrap();
+                    );
                 }
-                writeln!(s, "{ind}Val _v{var} = {v};").unwrap();
+                writeln!(s, "{ind}Val _v{var} = {v};");
                 let r = value_range(val, vars);
                 vars.push((*var, r));
             }
@@ -2537,7 +2535,7 @@ fn write_in_range(kind: ScalarKind, value: &PExpr, vars: &mut VarRanges) -> bool
 
 /// `emit_write_scalar` for a value `write_in_range` proved fits `kind`.
 fn emit_write_scalar_in_range(
-    out: &mut String,
+    out: &mut Source,
     buf: &str,
     off_expr: &str,
     kind: ScalarKind,
@@ -2547,13 +2545,13 @@ fn emit_write_scalar_in_range(
     let bits = match kind {
         ScalarKind::Range { lo, bits, .. } => {
             let v = format!("uint({val_expr} - Val({lo}))");
-            writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});").unwrap();
+            writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});");
             return;
         }
         ScalarKind::SignedInt { bits } => {
             let bias = 1i64 << (bits - 1);
             let v = format!("uint({val_expr} + Val({bias}))");
-            writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});").unwrap();
+            writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});");
             return;
         }
         ScalarKind::UnsignedInt { bits } | ScalarKind::Enum { bits, .. } => bits,
@@ -2561,7 +2559,7 @@ fn emit_write_scalar_in_range(
             unreachable!("write_in_range accepts only checked kinds")
         }
     };
-    writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, uint({val_expr}));").unwrap();
+    writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, uint({val_expr}));");
 }
 
 fn write_can_fail(kind: ScalarKind) -> bool {
@@ -2638,7 +2636,7 @@ impl ExprGen {
         format!("_{prefix}{id}")
     }
 
-    fn emit(&mut self, out: &mut String, expr: &PExpr, has_next: bool, ind: &str) -> String {
+    fn emit(&mut self, out: &mut Source, expr: &PExpr, has_next: bool, ind: &str) -> String {
         match expr {
             PExpr::Bool(b) => {
                 if *b {
@@ -2683,21 +2681,22 @@ impl ExprGen {
                     StateRef::Cur => "cur",
                     StateRef::Next => "next",
                 };
-                writeln!(out, "{ind}Val {dst} = Val(0);").unwrap();
-                writeln!(out, "{ind}if (flags == 0u) {{").unwrap();
+                writeln!(out, "{ind}Val {dst} = Val(0);");
+                writeln!(out, "{ind}if (flags == 0u) {{");
                 writeln!(
                     out,
                     "{ind}    if ({iv} < Val(0) || {iv} >= Val({count})) {{ flags |= FLAG_EVAL_ERR; }} else {{"
-                )
-                .unwrap();
+                );
                 let off = self.fresh("off");
                 writeln!(
                     out,
                     "{ind}        uint {off} = {base_offset}u + uint({iv}) * {stride_bits}u;"
-                )
-                .unwrap();
+                );
                 if *is_partial {
-                    writeln!(out, "{ind}        if (read_bits({buf}, {off}, 1u) == 0u) {{ flags |= FLAG_EVAL_ERR; }} else {{").unwrap();
+                    writeln!(
+                        out,
+                        "{ind}        if (read_bits({buf}, {off}, 1u) == 0u) {{ flags |= FLAG_EVAL_ERR; }} else {{"
+                    );
                     emit_read_scalar_assign(
                         out,
                         &dst,
@@ -2706,12 +2705,12 @@ impl ExprGen {
                         *kind,
                         &format!("{ind}            "),
                     );
-                    writeln!(out, "{ind}        }}").unwrap();
+                    writeln!(out, "{ind}        }}");
                 } else {
                     emit_read_scalar_assign(out, &dst, buf, &off, *kind, &format!("{ind}        "));
                 }
-                writeln!(out, "{ind}    }}").unwrap();
-                writeln!(out, "{ind}}}").unwrap();
+                writeln!(out, "{ind}    }}");
+                writeln!(out, "{ind}}}");
                 dst
             }
             PExpr::HasKey { which, base_offset, slot_bits, count, index } => {
@@ -2724,8 +2723,7 @@ impl ExprGen {
                 writeln!(
                     out,
                     "{ind}Val {dst} = ({iv} >= Val(0) && {iv} < Val({count}) && read_bits({buf}, {base_offset}u + uint({iv}) * {slot_bits}u, 1u) != 0u) ? Val(1) : Val(0);"
-                )
-                .unwrap();
+                );
                 dst
             }
             PExpr::MapLen { which, base_offset, slot_bits, count } => {
@@ -2734,27 +2732,26 @@ impl ExprGen {
                     StateRef::Cur => "cur",
                     StateRef::Next => "next",
                 };
-                writeln!(out, "{ind}Val {dst} = Val(0);").unwrap();
+                writeln!(out, "{ind}Val {dst} = Val(0);");
                 writeln!(
                     out,
                     "{ind}for (uint _k = 0u; _k < {count}u; ++_k) {{ if (read_bits({buf}, {base_offset}u + _k * {slot_bits}u, 1u) != 0u) {dst} += Val(1); }}"
-                )
-                .unwrap();
+                );
                 dst
             }
             PExpr::Not(inner) => {
                 let v = self.emit(out, inner, has_next, ind);
                 let dst = self.fresh("n");
-                writeln!(out, "{ind}Val {dst} = ({v} == Val(0)) ? Val(1) : Val(0);").unwrap();
+                writeln!(out, "{ind}Val {dst} = ({v} == Val(0)) ? Val(1) : Val(0);");
                 dst
             }
             PExpr::Neg(inner) => {
                 let v = self.emit(out, inner, has_next, ind);
                 let dst = self.fresh("ng");
                 if self.use_i32 {
-                    writeln!(out, "{ind}Val {dst} = -{v};").unwrap();
+                    writeln!(out, "{ind}Val {dst} = -{v};");
                 } else {
-                    writeln!(out, "{ind}Val {dst} = safe_neg({v}, flags);").unwrap();
+                    writeln!(out, "{ind}Val {dst} = safe_neg({v}, flags);");
                 }
                 dst
             }
@@ -2768,8 +2765,7 @@ impl ExprGen {
                     writeln!(
                         out,
                         "{ind}Val {dst} = ({l} != Val(0) && {r} != Val(0)) ? Val(1) : Val(0);"
-                    )
-                    .unwrap();
+                    );
                     dst
                 }
                 PBinOp::Or
@@ -2781,8 +2777,7 @@ impl ExprGen {
                     writeln!(
                         out,
                         "{ind}Val {dst} = ({l} != Val(0) || {r} != Val(0)) ? Val(1) : Val(0);"
-                    )
-                    .unwrap();
+                    );
                     dst
                 }
                 PBinOp::Implies
@@ -2794,38 +2789,37 @@ impl ExprGen {
                     writeln!(
                         out,
                         "{ind}Val {dst} = ({l} == Val(0) || {r} != Val(0)) ? Val(1) : Val(0);"
-                    )
-                    .unwrap();
+                    );
                     dst
                 }
                 PBinOp::And => {
                     let l = self.emit(out, lhs, has_next, ind);
                     let dst = self.fresh("and");
-                    writeln!(out, "{ind}Val {dst} = Val(0);").unwrap();
-                    writeln!(out, "{ind}if (flags == 0u && {l} != Val(0)) {{").unwrap();
+                    writeln!(out, "{ind}Val {dst} = Val(0);");
+                    writeln!(out, "{ind}if (flags == 0u && {l} != Val(0)) {{");
                     let r = self.emit(out, rhs, has_next, &format!("{ind}    "));
-                    writeln!(out, "{ind}    {dst} = ({r} != Val(0)) ? Val(1) : Val(0);").unwrap();
-                    writeln!(out, "{ind}}}").unwrap();
+                    writeln!(out, "{ind}    {dst} = ({r} != Val(0)) ? Val(1) : Val(0);");
+                    writeln!(out, "{ind}}}");
                     dst
                 }
                 PBinOp::Or => {
                     let l = self.emit(out, lhs, has_next, ind);
                     let dst = self.fresh("or");
-                    writeln!(out, "{ind}Val {dst} = Val(1);").unwrap();
-                    writeln!(out, "{ind}if (flags == 0u && {l} == Val(0)) {{").unwrap();
+                    writeln!(out, "{ind}Val {dst} = Val(1);");
+                    writeln!(out, "{ind}if (flags == 0u && {l} == Val(0)) {{");
                     let r = self.emit(out, rhs, has_next, &format!("{ind}    "));
-                    writeln!(out, "{ind}    {dst} = ({r} != Val(0)) ? Val(1) : Val(0);").unwrap();
-                    writeln!(out, "{ind}}}").unwrap();
+                    writeln!(out, "{ind}    {dst} = ({r} != Val(0)) ? Val(1) : Val(0);");
+                    writeln!(out, "{ind}}}");
                     dst
                 }
                 PBinOp::Implies => {
                     let l = self.emit(out, lhs, has_next, ind);
                     let dst = self.fresh("imp");
-                    writeln!(out, "{ind}Val {dst} = Val(1);").unwrap();
-                    writeln!(out, "{ind}if (flags == 0u && {l} != Val(0)) {{").unwrap();
+                    writeln!(out, "{ind}Val {dst} = Val(1);");
+                    writeln!(out, "{ind}if (flags == 0u && {l} != Val(0)) {{");
                     let r = self.emit(out, rhs, has_next, &format!("{ind}    "));
-                    writeln!(out, "{ind}    {dst} = ({r} != Val(0)) ? Val(1) : Val(0);").unwrap();
-                    writeln!(out, "{ind}}}").unwrap();
+                    writeln!(out, "{ind}    {dst} = ({r} != Val(0)) ? Val(1) : Val(0);");
+                    writeln!(out, "{ind}}}");
                     dst
                 }
                 _ => {
@@ -2870,14 +2864,14 @@ impl ExprGen {
                         }
                         PBinOp::And | PBinOp::Or | PBinOp::Implies => unreachable!(),
                     };
-                    writeln!(out, "{ind}Val {dst} = {rhs_expr};").unwrap();
+                    writeln!(out, "{ind}Val {dst} = {rhs_expr};");
                     dst
                 }
             },
             PExpr::BitLen(inner) => {
                 let v = self.emit(out, inner, has_next, ind);
                 let dst = self.fresh("bl");
-                writeln!(out, "{ind}Val {dst} = popcount_val(UVal({v}));").unwrap();
+                writeln!(out, "{ind}Val {dst} = popcount_val(UVal({v}));");
                 dst
             }
             PExpr::BitIn { idx, set, domain_len } => {
@@ -2887,34 +2881,31 @@ impl ExprGen {
                 writeln!(
                     out,
                     "{ind}Val {dst} = ({iv} >= Val(0) && {iv} < Val({domain_len}) && ((UVal({sv}) >> uint({iv})) & UVal(1)) != UVal(0)) ? Val(1) : Val(0);"
-                )
-                .unwrap();
+                );
                 dst
             }
             PExpr::BitSingleton { idx, domain_len } => {
                 let iv = self.emit(out, idx, has_next, ind);
                 let dst = self.fresh("bs");
-                writeln!(out, "{ind}Val {dst} = Val(0);").unwrap();
+                writeln!(out, "{ind}Val {dst} = Val(0);");
                 writeln!(
                     out,
                     "{ind}if (flags == 0u) {{ if ({iv} < Val(0) || {iv} >= Val({domain_len})) {{ flags |= FLAG_SET_OOB; }} else {{ {dst} = Val(UVal(1) << uint({iv})); }} }}"
-                )
-                .unwrap();
+                );
                 dst
             }
             PExpr::BitRange { lo, hi, domain_lo, domain_len } => {
                 let lv = self.emit(out, lo, has_next, ind);
                 let hv = self.emit(out, hi, has_next, ind);
                 let dst = self.fresh("br");
-                writeln!(out, "{ind}UVal {dst}_u = UVal(0);").unwrap();
-                writeln!(out, "{ind}for (Val _x = {lv}; _x <= {hv}; ++_x) {{").unwrap();
+                writeln!(out, "{ind}UVal {dst}_u = UVal(0);");
+                writeln!(out, "{ind}for (Val _x = {lv}; _x <= {hv}; ++_x) {{");
                 writeln!(
                     out,
                     "{ind}    Val _ix = _x - Val({domain_lo}); if (_ix >= Val(0) && _ix < Val({domain_len})) {dst}_u |= (UVal(1) << uint(_ix));"
-                )
-                .unwrap();
-                writeln!(out, "{ind}}}").unwrap();
-                writeln!(out, "{ind}Val {dst} = Val({dst}_u);").unwrap();
+                );
+                writeln!(out, "{ind}}}");
+                writeln!(out, "{ind}Val {dst} = Val({dst}_u);");
                 dst
             }
             PExpr::If { cond, then, otherwise } => {
@@ -2926,31 +2917,31 @@ impl ExprGen {
                     let tv = self.emit(out, then, has_next, ind);
                     let ov = self.emit(out, otherwise, has_next, ind);
                     let dst = self.fresh("if");
-                    writeln!(out, "{ind}Val {dst} = ({cv} != Val(0)) ? {tv} : {ov};").unwrap();
+                    writeln!(out, "{ind}Val {dst} = ({cv} != Val(0)) ? {tv} : {ov};");
                     return dst;
                 }
                 let cv = self.emit(out, cond, has_next, ind);
                 let dst = self.fresh("if");
-                writeln!(out, "{ind}Val {dst} = Val(0);").unwrap();
-                writeln!(out, "{ind}if (flags == 0u) {{").unwrap();
-                writeln!(out, "{ind}    if ({cv} != Val(0)) {{").unwrap();
+                writeln!(out, "{ind}Val {dst} = Val(0);");
+                writeln!(out, "{ind}if (flags == 0u) {{");
+                writeln!(out, "{ind}    if ({cv} != Val(0)) {{");
                 let tv = self.emit(out, then, has_next, &format!("{ind}        "));
-                writeln!(out, "{ind}        {dst} = {tv};").unwrap();
-                writeln!(out, "{ind}    }} else {{").unwrap();
+                writeln!(out, "{ind}        {dst} = {tv};");
+                writeln!(out, "{ind}    }} else {{");
                 let ov = self.emit(out, otherwise, has_next, &format!("{ind}        "));
-                writeln!(out, "{ind}        {dst} = {ov};").unwrap();
-                writeln!(out, "{ind}    }}").unwrap();
-                writeln!(out, "{ind}}}").unwrap();
+                writeln!(out, "{ind}        {dst} = {ov};");
+                writeln!(out, "{ind}    }}");
+                writeln!(out, "{ind}}}");
                 dst
             }
             PExpr::Let { var, val, body } => {
                 let vv = self.emit(out, val, has_next, ind);
                 let dst = self.fresh("let");
-                writeln!(out, "{ind}Val {dst} = Val(0);").unwrap();
-                writeln!(out, "{ind}{{ Val _v{var} = {vv};").unwrap();
+                writeln!(out, "{ind}Val {dst} = Val(0);");
+                writeln!(out, "{ind}{{ Val _v{var} = {vv};");
                 let bv = self.emit(out, body, has_next, &format!("{ind}    "));
-                writeln!(out, "{ind}    {dst} = {bv};").unwrap();
-                writeln!(out, "{ind}}}").unwrap();
+                writeln!(out, "{ind}    {dst} = {bv};");
+                writeln!(out, "{ind}}}");
                 dst
             }
             PExpr::QuantRange { exists, var, lo, hi, body } => {
@@ -2960,8 +2951,8 @@ impl ExprGen {
                 let init_val = if *exists { "Val(0)" } else { "Val(1)" };
                 let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
                 let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
-                writeln!(out, "{ind}Val {dst} = {init_val};").unwrap();
-                writeln!(out, "{ind}if (flags == 0u && {lv} <= {hv}) {{").unwrap();
+                writeln!(out, "{ind}Val {dst} = {init_val};");
+                writeln!(out, "{ind}if (flags == 0u && {lv} <= {hv}) {{");
                 if crate::lower::quant_range_is_dynamic(lo, hi) {
                     // Runtime bounds: a span over the per-thread budget faults to the CPU
                     // instead of running one thread for minutes (P1-W). `lo <= hi` here, so
@@ -2970,42 +2961,39 @@ impl ExprGen {
                     writeln!(
                         out,
                         "{ind}    if (UVal({hv}) - UVal({lv}) >= UVal({max})) flags |= FLAG_LOOP_BUDGET;"
-                    )
-                    .unwrap();
+                    );
                 }
-                writeln!(out, "{ind}    Val _v{var} = {lv};").unwrap();
-                writeln!(out, "{ind}    for (;flags == 0u;) {{").unwrap();
+                writeln!(out, "{ind}    Val _v{var} = {lv};");
+                writeln!(out, "{ind}    for (;flags == 0u;) {{");
                 let bv = self.emit(out, body, has_next, &format!("{ind}        "));
-                writeln!(out, "{ind}        if (flags != 0u) break;").unwrap();
-                writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}")
-                    .unwrap();
-                writeln!(out, "{ind}        if (_v{var} == {hv}) break;").unwrap();
-                writeln!(out, "{ind}        _v{var} += Val(1);").unwrap();
-                writeln!(out, "{ind}    }}").unwrap();
-                writeln!(out, "{ind}}}").unwrap();
+                writeln!(out, "{ind}        if (flags != 0u) break;");
+                writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}");
+                writeln!(out, "{ind}        if (_v{var} == {hv}) break;");
+                writeln!(out, "{ind}        _v{var} += Val(1);");
+                writeln!(out, "{ind}    }}");
+                writeln!(out, "{ind}}}");
                 dst
             }
             PExpr::PackBits { parts } => {
                 let dst = self.fresh("pk");
-                writeln!(out, "{ind}uint {dst}_u = 0u;").unwrap();
+                writeln!(out, "{ind}uint {dst}_u = 0u;");
                 for (off, kind, pe) in parts {
                     let v = self.emit(out, pe, has_next, ind);
                     let bits = kind.bits();
                     let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
-                    writeln!(out, "{ind}if (flags == 0u) {{").unwrap();
+                    writeln!(out, "{ind}if (flags == 0u) {{");
                     match kind {
                         ScalarKind::Bool => {
                             writeln!(
                                 out,
                                 "{ind}    {dst}_u |= (({v} != Val(0) ? 1u : 0u) << {off}u);"
-                            )
-                            .unwrap();
+                            );
                         }
                         ScalarKind::Range { lo, hi, .. } => {
                             writeln!(
                                 out,
                                 "{ind}    if ({v} < Val({lo}) || {v} > Val({hi})) {{ flags |= FLAG_RANGE_VIOL; }} else {{ {dst}_u |= ((uint({v} - Val({lo})) & {mask}u) << {off}u); }}"
-                            ).unwrap();
+                            );
                         }
                         ScalarKind::SignedInt { bits } => {
                             let lo = -(1i64 << (bits - 1));
@@ -3014,25 +3002,24 @@ impl ExprGen {
                             writeln!(
                                 out,
                                 "{ind}    if ({v} < Val({lo}) || {v} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ {dst}_u |= ((uint({v} + Val({bias})) & {mask}u) << {off}u); }}"
-                            ).unwrap();
+                            );
                         }
                         ScalarKind::UnsignedInt { bits } => {
                             let hi = (1i64 << bits) - 1;
                             writeln!(
                                 out,
                                 "{ind}    if ({v} < Val(0) || {v} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ {dst}_u |= ((uint({v}) & {mask}u) << {off}u); }}"
-                            ).unwrap();
+                            );
                         }
                         ScalarKind::Enum { .. }
                         | ScalarKind::RawBits { .. }
                         | ScalarKind::BitSet64 { .. } => {
-                            writeln!(out, "{ind}    {dst}_u |= ((uint({v}) & {mask}u) << {off}u);")
-                                .unwrap();
+                            writeln!(out, "{ind}    {dst}_u |= ((uint({v}) & {mask}u) << {off}u);");
                         }
                     }
-                    writeln!(out, "{ind}}}").unwrap();
+                    writeln!(out, "{ind}}}");
                 }
-                writeln!(out, "{ind}Val {dst} = Val({dst}_u);").unwrap();
+                writeln!(out, "{ind}Val {dst} = Val({dst}_u);");
                 dst
             }
             PExpr::ExtractBits { val, bit_offset, kind } => {
@@ -3053,26 +3040,31 @@ impl ExprGen {
                         format!("(Val({raw}) - Val({bias}))")
                     }
                 };
-                writeln!(out, "{ind}Val {dst} = {expr_str};").unwrap();
+                writeln!(out, "{ind}Val {dst} = {expr_str};");
                 dst
             }
             PExpr::BitExtremum { is_max, set, domain_lo } => {
                 let sv = self.emit(out, set, has_next, ind);
                 let dst = self.fresh("bx");
-                writeln!(out, "{ind}Val {dst} = Val(0);").unwrap();
-                writeln!(out, "{ind}uint64_t {dst}_u = uint64_t({sv});").unwrap();
-                writeln!(out, "{ind}if ({dst}_u == 0ULL) {{ flags |= FLAG_EVAL_ERR; }} else {{")
-                    .unwrap();
+                writeln!(out, "{ind}Val {dst} = Val(0);");
+                writeln!(out, "{ind}uint64_t {dst}_u = uint64_t({sv});");
+                writeln!(out, "{ind}if ({dst}_u == 0ULL) {{ flags |= FLAG_EVAL_ERR; }} else {{");
                 if *is_max {
-                    writeln!(out, "{ind}    uint _hi = uint({dst}_u >> 32u);").unwrap();
-                    writeln!(out, "{ind}    uint _idx = (_hi != 0u) ? (63u - clz(_hi)) : (31u - clz(uint({dst}_u)));").unwrap();
-                    writeln!(out, "{ind}    {dst} = Val({domain_lo}) + Val(_idx);").unwrap();
+                    writeln!(out, "{ind}    uint _hi = uint({dst}_u >> 32u);");
+                    writeln!(
+                        out,
+                        "{ind}    uint _idx = (_hi != 0u) ? (63u - clz(_hi)) : (31u - clz(uint({dst}_u)));"
+                    );
+                    writeln!(out, "{ind}    {dst} = Val({domain_lo}) + Val(_idx);");
                 } else {
-                    writeln!(out, "{ind}    uint _lo = uint({dst}_u);").unwrap();
-                    writeln!(out, "{ind}    uint _idx = (_lo != 0u) ? ctz(_lo) : (32u + ctz(uint({dst}_u >> 32u)));").unwrap();
-                    writeln!(out, "{ind}    {dst} = Val({domain_lo}) + Val(_idx);").unwrap();
+                    writeln!(out, "{ind}    uint _lo = uint({dst}_u);");
+                    writeln!(
+                        out,
+                        "{ind}    uint _idx = (_lo != 0u) ? ctz(_lo) : (32u + ctz(uint({dst}_u >> 32u)));"
+                    );
+                    writeln!(out, "{ind}    {dst} = Val({domain_lo}) + Val(_idx);");
                 }
-                writeln!(out, "{ind}}}").unwrap();
+                writeln!(out, "{ind}}}");
                 dst
             }
             PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body }
@@ -3088,29 +3080,31 @@ impl ExprGen {
                 let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
                 let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
                 let ws = wv.iter().map(|v| format!("uint64_t({v})")).collect::<Vec<_>>().join(", ");
-                writeln!(out, "{ind}Val {dst} = {init_val};").unwrap();
-                writeln!(out, "{ind}uint64_t {dst}_w[{n}] = {{{ws}}};").unwrap();
-                writeln!(out, "{ind}for (uint {dst}_k = 0u; {dst}_k < {n}u && flags == 0u && {dst} == {init_val}; ++{dst}_k) {{").unwrap();
-                writeln!(out, "{ind}    uint64_t {dst}_s = {dst}_w[{dst}_k];").unwrap();
+                writeln!(out, "{ind}Val {dst} = {init_val};");
+                writeln!(out, "{ind}uint64_t {dst}_w[{n}] = {{{ws}}};");
+                writeln!(
+                    out,
+                    "{ind}for (uint {dst}_k = 0u; {dst}_k < {n}u && flags == 0u && {dst} == {init_val}; ++{dst}_k) {{"
+                );
+                writeln!(out, "{ind}    uint64_t {dst}_s = {dst}_w[{dst}_k];");
                 // The CUDA preamble is header-free (no `min`), so the last word's length is
                 // folded here.
                 let last = *domain_len as usize - 64 * (n - 1);
-                writeln!(out, "{ind}    uint {dst}_n = ({dst}_k + 1u < {n}u) ? 64u : {last}u;")
-                    .unwrap();
-                writeln!(out, "{ind}    for (uint {dst}_i = 0u; {dst}_i < {dst}_n && flags == 0u; ++{dst}_i) {{").unwrap();
-                writeln!(out, "{ind}        if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;")
-                    .unwrap();
+                writeln!(out, "{ind}    uint {dst}_n = ({dst}_k + 1u < {n}u) ? 64u : {last}u;");
+                writeln!(
+                    out,
+                    "{ind}    for (uint {dst}_i = 0u; {dst}_i < {dst}_n && flags == 0u; ++{dst}_i) {{"
+                );
+                writeln!(out, "{ind}        if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;");
                 writeln!(
                     out,
                     "{ind}        Val _v{var} = Val({domain_lo}) + Val(64u * {dst}_k + {dst}_i);"
-                )
-                .unwrap();
+                );
                 let bv = self.emit(out, body, has_next, &format!("{ind}        "));
-                writeln!(out, "{ind}        if (flags != 0u) break;").unwrap();
-                writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}")
-                    .unwrap();
-                writeln!(out, "{ind}    }}").unwrap();
-                writeln!(out, "{ind}}}").unwrap();
+                writeln!(out, "{ind}        if (flags != 0u) break;");
+                writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}");
+                writeln!(out, "{ind}    }}");
+                writeln!(out, "{ind}}}");
                 dst
             }
             PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body } => {
@@ -3119,32 +3113,31 @@ impl ExprGen {
                 let init_val = if *exists { "Val(0)" } else { "Val(1)" };
                 let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
                 let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
-                writeln!(out, "{ind}Val {dst} = {init_val};").unwrap();
-                writeln!(out, "{ind}uint64_t {dst}_s = uint64_t({sv});").unwrap();
-                writeln!(out, "{ind}for (uint {dst}_i = 0u; {dst}_i < {domain_len}u && flags == 0u; ++{dst}_i) {{").unwrap();
-                writeln!(out, "{ind}    if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;")
-                    .unwrap();
-                writeln!(out, "{ind}    Val _v{var} = Val({domain_lo}) + Val({dst}_i);").unwrap();
+                writeln!(out, "{ind}Val {dst} = {init_val};");
+                writeln!(out, "{ind}uint64_t {dst}_s = uint64_t({sv});");
+                writeln!(
+                    out,
+                    "{ind}for (uint {dst}_i = 0u; {dst}_i < {domain_len}u && flags == 0u; ++{dst}_i) {{"
+                );
+                writeln!(out, "{ind}    if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;");
+                writeln!(out, "{ind}    Val _v{var} = Val({domain_lo}) + Val({dst}_i);");
                 let bv = self.emit(out, body, has_next, &format!("{ind}    "));
-                writeln!(out, "{ind}    if (flags != 0u) break;").unwrap();
-                writeln!(out, "{ind}    if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}")
-                    .unwrap();
-                writeln!(out, "{ind}}}").unwrap();
+                writeln!(out, "{ind}    if (flags != 0u) break;");
+                writeln!(out, "{ind}    if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}");
+                writeln!(out, "{ind}}}");
                 dst
             }
             PExpr::CheckSeqCap { len, cap } => {
                 let lv = self.emit(out, len, has_next, ind);
                 let dst = self.fresh("sc");
-                writeln!(out, "{ind}Val {dst} = {lv};").unwrap();
-                writeln!(out, "{ind}if (flags == 0u) {{").unwrap();
-                writeln!(out, "{ind}    if ({dst} < Val(0)) {{ flags |= FLAG_EVAL_ERR; }}")
-                    .unwrap();
+                writeln!(out, "{ind}Val {dst} = {lv};");
+                writeln!(out, "{ind}if (flags == 0u) {{");
+                writeln!(out, "{ind}    if ({dst} < Val(0)) {{ flags |= FLAG_EVAL_ERR; }}");
                 writeln!(
                     out,
                     "{ind}    else if ({dst} > Val({cap})) {{ flags |= FLAG_SEQ_OVERFLOW; }}"
-                )
-                .unwrap();
-                writeln!(out, "{ind}}}").unwrap();
+                );
+                writeln!(out, "{ind}}}");
                 dst
             }
         }
@@ -3152,19 +3145,19 @@ impl ExprGen {
 }
 
 fn emit_read_scalar(
-    out: &mut String,
+    out: &mut Source,
     dst: &str,
     buf: &str,
     off_expr: &str,
     kind: ScalarKind,
     ind: &str,
 ) {
-    writeln!(out, "{ind}Val {dst};").unwrap();
+    writeln!(out, "{ind}Val {dst};");
     emit_read_scalar_assign(out, dst, buf, off_expr, kind, ind);
 }
 
 fn emit_read_scalar_assign(
-    out: &mut String,
+    out: &mut Source,
     dst: &str,
     buf: &str,
     off_expr: &str,
@@ -3173,31 +3166,29 @@ fn emit_read_scalar_assign(
 ) {
     match kind {
         ScalarKind::Bool => {
-            writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, 1u));").unwrap();
+            writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, 1u));");
         }
         ScalarKind::Range { lo, bits, .. } => {
-            writeln!(out, "{ind}{dst} = Val({lo}) + Val(read_bits({buf}, {off_expr}, {bits}u));")
-                .unwrap();
+            writeln!(out, "{ind}{dst} = Val({lo}) + Val(read_bits({buf}, {off_expr}, {bits}u));");
         }
         ScalarKind::SignedInt { bits } => {
             let bias = 1i64 << (bits - 1);
-            writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u)) - Val({bias});")
-                .unwrap();
+            writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u)) - Val({bias});");
         }
         ScalarKind::UnsignedInt { bits } => {
-            writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u));").unwrap();
+            writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u));");
         }
         ScalarKind::Enum { bits, .. } | ScalarKind::RawBits { bits } => {
-            writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u));").unwrap();
+            writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u));");
         }
         ScalarKind::BitSet64 { bits } => {
-            writeln!(out, "{ind}{dst} = Val(read_bitset64({buf}, {off_expr}, {bits}u));").unwrap();
+            writeln!(out, "{ind}{dst} = Val(read_bitset64({buf}, {off_expr}, {bits}u));");
         }
     }
 }
 
 fn emit_write_scalar(
-    out: &mut String,
+    out: &mut Source,
     buf: &str,
     off_expr: &str,
     kind: ScalarKind,
@@ -3210,46 +3201,39 @@ fn emit_write_scalar(
             writeln!(
                 out,
                 "{ind}write_bits({buf}, {off_expr}, 1u, ({val_expr} != Val(0)) ? 1u : 0u);"
-            )
-            .unwrap();
+            );
         }
         ScalarKind::Range { lo, hi, bits } => {
             writeln!(
                 out,
                 "{ind}if ({val_expr} < Val({lo}) || {val_expr} > Val({hi})) {{ flags |= FLAG_RANGE_VIOL; range_id = {field_idx}u; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr} - Val({lo}))); }}"
-            )
-            .unwrap();
+            );
         }
         ScalarKind::SignedInt { bits } => {
             let bias = 1i64 << (bits - 1);
             writeln!(
                 out,
                 "{ind}if ({val_expr} < Val(-{bias}) || {val_expr} >= Val({bias})) {{ flags |= FLAG_OVERFLOW; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr} + Val({bias}))); }}"
-            )
-            .unwrap();
+            );
         }
         ScalarKind::UnsignedInt { bits } => {
             let limit = 1i64 << bits;
             writeln!(
                 out,
                 "{ind}if ({val_expr} < Val(0) || {val_expr} >= Val({limit})) {{ flags |= FLAG_OVERFLOW; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr})); }}"
-            )
-            .unwrap();
+            );
         }
         ScalarKind::Enum { count, bits } => {
             writeln!(
                 out,
                 "{ind}if ({val_expr} < Val(0) || {val_expr} >= Val({count})) {{ flags |= FLAG_RANGE_VIOL; range_id = {field_idx}u; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr})); }}"
-            )
-            .unwrap();
+            );
         }
         ScalarKind::RawBits { bits } => {
-            writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, uint({val_expr}));")
-                .unwrap();
+            writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, uint({val_expr}));");
         }
         ScalarKind::BitSet64 { bits } => {
-            writeln!(out, "{ind}write_bitset64({buf}, {off_expr}, {bits}u, int64_t({val_expr}));")
-                .unwrap();
+            writeln!(out, "{ind}write_bitset64({buf}, {off_expr}, {bits}u, int64_t({val_expr}));");
         }
     }
 }

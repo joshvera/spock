@@ -198,7 +198,7 @@ fn well_typed_constructs_lower() {
     ok(
         "impl State {
             fn somebody_busy() -> Temporal {
-                always(eventually(|s: State| any p: Proc { s.pc[p] != Idle }))
+                always(eventually(|s: State| exists p: Proc { s.pc[p] != Idle }))
             }
         }",
         "properties = [State::somebody_busy];",
@@ -712,10 +712,11 @@ model m { type Node = {a}; init = State::init; next = State::next; }";
         "this file uses a file as counter twice; name one `as` another"
     );
     let (message, file) = error(&format!("type Node;\nuse nowhere;\n{tail}"));
-    assert!(message.starts_with("can't read "), "{message}");
+    assert!(message.starts_with("`use nowhere` names "), "{message}");
+    assert!(message.contains("nowhere.spock, which can't be read: "), "{message}");
     assert_eq!(file, None);
     let (message, file) = error(&format!("type Node;\nuse loop_a;\n{tail}"));
-    assert!(message.contains("uses itself"), "{message}");
+    assert_eq!(message, "`use loop_a` closes a cycle: loop_a -> loop_b -> loop_a");
     assert!(file.unwrap().ends_with("loop_b.spock"));
     // An error in a used file says which file.
     let (message, file) = error(&format!("type Node;\nuse broken;\n{tail}"));
@@ -1352,36 +1353,46 @@ fn deep_type_alias_chain_and_limit() {
 }
 
 #[test]
-fn load_all_with_reads_used_files_from_memory() {
+fn load_entry_reads_used_files_from_memory() {
     use std::collections::HashMap;
     struct MemFiles(HashMap<&'static str, &'static str>);
     impl spock_types::Files for MemFiles {
         fn read(&self, path: &str) -> Result<String, String> {
             self.0.get(path).map(|s| (*s).to_owned()).ok_or_else(|| "not given".into())
         }
+        fn identity(
+            &self,
+            path: &str,
+        ) -> Result<spock_types::FileIdentity, spock_types::FileIdentityError> {
+            Ok(spock_types::FileIdentity::lexical(path))
+        }
     }
+    let load = |a: &str, files: &MemFiles| {
+        let root = spock_types::SourceRoot::infer("mem/a.spock");
+        let entry = spock_types::Entry { path: "mem/a.spock", source: a, root: &root, files };
+        spock_types::load_entry(entry, None, spock_types::Constants::Bound)
+            .map(|loaded| loaded.program)
+    };
 
     let c = "const LIMIT: Int = 2;\n";
     let b = "use c;\nstruct State { x: 0..=c::LIMIT }\nimpl State {\n    action init() -> State { State { x: 0 } }\n    action next(self) -> State { if self.x < c::LIMIT { Self { x: self.x + 1 } } else { self } }\n}\n";
     let a = "use b;\nmodel m { init = b::State::init; next = b::State::next; }\n";
     let files = MemFiles(HashMap::from([("mem/b.spock", b), ("mem/c.spock", c)]));
 
-    let program = spock_types::load_all_with("mem/a.spock", a, None, &files)
-        .expect("transitive in-memory use loads cleanly");
+    let program = load(a, &files).expect("transitive in-memory use loads cleanly");
     assert_eq!(program.validate(), Ok(()));
     assert!(program.files.iter().any(|f| f == "mem/b.spock"));
     assert!(program.files.iter().any(|f| f == "mem/c.spock"));
 
     // Missing file produces the expected diagnostic pointing at the using file.
     let empty = MemFiles(HashMap::new());
-    let errs = spock_types::load_all_with("mem/a.spock", a, None, &empty)
-        .expect_err("missing used file fails");
-    assert_eq!(errs[0].message, "can't read mem/b.spock: not given");
+    let errs = load(a, &empty).expect_err("missing used file fails");
+    assert_eq!(errs[0].message, "`use b` names mem/b.spock, which can't be read: not given");
 
     // Cycle detection still catches mutual use.
     let cyc = MemFiles(HashMap::from([("mem/b.spock", "use a;\n")]));
-    let errs = spock_types::load_all_with("mem/a.spock", a, None, &cyc).expect_err("cycle fails");
-    assert!(errs[0].message.contains("uses itself"), "{}", errs[0].message);
+    let errs = load(a, &cyc).expect_err("cycle fails");
+    assert_eq!(errs[0].message, "`use a` closes a cycle: a -> b -> a");
 }
 
 #[test]

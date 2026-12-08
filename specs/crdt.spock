@@ -90,7 +90,7 @@ impl State {
 
     // [\E n, o \in Node : Gossip(n, o)]_vars: the step is a gossip, or changes nothing.
     fn gossips(self, next: State) -> Bool {
-        next == self || any n: Node, o: Node { steps_to(self.gossip(n, o), next) }
+        next == self || exists n: Node, o: Node { steps_to(self.gossip(n, o), next) }
     }
 
     // From some point on, every step is a gossip.

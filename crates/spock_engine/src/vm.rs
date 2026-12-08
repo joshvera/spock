@@ -1126,6 +1126,7 @@ fn op1(heap: &mut Heap, op: Op1, a: Word) -> Result<Word> {
         Op1::Min => heap.min(a)?,
         Op1::Max => heap.max(a)?,
         Op1::CtorOf => heap.ctor_of(a),
+        Op1::ToNat => heap.to_nat(a)?,
     })
 }
 

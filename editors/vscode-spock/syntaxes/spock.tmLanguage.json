@@ -1,0 +1,136 @@
+{
+  "name": "Spock",
+  "scopeName": "source.spock",
+  "patterns": [
+    {
+      "include": "#line-comment"
+    },
+    {
+      "include": "#block-comment"
+    },
+    {
+      "match": "\\b(fn|action)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.declaration.spock"
+        },
+        "2": {
+          "name": "entity.name.function.spock"
+        }
+      }
+    },
+    {
+      "match": "\\b(struct|type|impl)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.declaration.spock"
+        },
+        "2": {
+          "name": "entity.name.type.spock"
+        }
+      }
+    },
+    {
+      "match": "\\b(model|spec)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.declaration.spock"
+        },
+        "2": {
+          "name": "entity.name.namespace.spock"
+        }
+      }
+    },
+    {
+      "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.declaration.spock"
+        },
+        "2": {
+          "name": "entity.name.constant.spock"
+        }
+      }
+    },
+    {
+      "match": "\\b(use)\\s+([A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.declaration.spock"
+        },
+        "2": {
+          "name": "entity.name.namespace.spock"
+        }
+      }
+    },
+    {
+      "name": "keyword.declaration.spock",
+      "match": "\\b(?:action|const|fn|impl|model|spec|struct|type|use)\\b"
+    },
+    {
+      "name": "keyword.control.spock",
+      "match": "\\b(?:all|any|as|choose|else|exists|for|if|in|let|match|require)\\b"
+    },
+    {
+      "name": "variable.language.spock",
+      "match": "\\b(?:self)\\b"
+    },
+    {
+      "name": "constant.language.boolean.spock",
+      "match": "\\b(?:true|false)\\b"
+    },
+    {
+      "name": "support.type.spock",
+      "match": "\\b(?:Bool|Int|Nat|Set|Map|Seq|Option|Temporal|Fairness|Self|i8|i16|i32|i64|u8|u16|u32|u64)\\b"
+    },
+    {
+      "name": "constant.other.constructor.spock",
+      "match": "\\b(?:Some|None)\\b"
+    },
+    {
+      "name": "variable.other.property.spock",
+      "match": "\\b(?:init|next|assumptions|invariants|inductive|step_properties|constraints|step_constraints|properties|fairness|symmetry|view|deadlock|terminal|hidden|expect)\\b(?=\\s*=(?!=|>))"
+    },
+    {
+      "name": "support.function.spock",
+      "match": "\\b(?:always|eventually|leads_to|weakly_fair|strongly_fair|enabled|steps_to|maps|one_of|possibly|possibly_fair|inevitably|within|once|historically|previously|weak_previously|prev_distinct|since|almost_surely)\\b(?=\\s*\\()"
+    },
+    {
+      "name": "entity.name.function.spock",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b(?=\\s*\\()"
+    },
+    {
+      "name": "constant.numeric.integer.spock",
+      "match": "(?<![A-Za-z0-9_])[0-9][0-9_]*(?:[iu](?:8|16|32|64))?(?![A-Za-z0-9_])"
+    },
+    {
+      "name": "keyword.operator.spock",
+      "match": "(?:\\.\\.=|==>|::|\\.\\.|->|=>|==|!=|<=|>=|&&|\\|\\||\\+\\+|<|>|=|!|\\||&|\\^|\\+|-|\\*|/|%)"
+    },
+    {
+      "name": "punctuation.separator.spock",
+      "match": "[{}()\\[\\],;:.]"
+    },
+    {
+      "name": "variable.language.wildcard.spock",
+      "match": "\\b_\\b"
+    }
+  ],
+  "repository": {
+    "line-comment": {
+      "name": "comment.line.double-slash.spock",
+      "begin": "//",
+      "end": "$"
+    },
+    "block-comment": {
+      "name": "comment.block.spock",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        {
+          "include": "#block-comment"
+        }
+      ]
+    }
+  }
+}

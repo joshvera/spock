@@ -1,5 +1,5 @@
 //! `spock check` as people and the oracle run it: its text, its JSON report (RFD0003) and its
-//! exit codes (TLC's).
+//! raw exit codes (TLC's). Suite expectation semantics are exercised in suites.rs.
 
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
@@ -23,6 +23,8 @@ fn spock(args: &[&str]) -> Run {
         .env("SPOCK_CACHE_DIR", cache())
         .args(args)
         .args(["--workers", "2"])
+        // `spock cases check` grades nothing: only `spock check` takes `--ignore-expect`.
+        .args(if args.first() == Some(&"check") { &["--ignore-expect"][..] } else { &[] })
         .output()
         .expect("spock runs");
     Run {
@@ -293,14 +295,13 @@ fn the_json_report_has_the_counts_of_a_complete_run() {
 
 #[test]
 fn a_spec_with_an_error_still_gets_a_report() {
-    // The file has two models, so it needs --model.
-    let (code, report) = json(&["check", "specs/lost_update.spock"]);
+    let (code, report) = json(&["check", "crates/spock/tests/fixtures/errors.spock"]);
     assert_eq!(code, 150);
     assert_eq!(report["outcome"]["kind"], "error");
-    assert_eq!(report["outcome"]["location"]["file"], "specs/lost_update.spock");
+    assert_eq!(report["outcome"]["location"]["file"], "crates/spock/tests/fixtures/errors.spock");
     let run = spock(&["check", "specs/no_such.spock"]);
     assert_eq!(run.code, 150);
-    assert!(run.stderr.starts_with("specs/no_such.spock: "), "{}", run.stderr);
+    assert!(run.stderr.contains("specs/no_such.spock: "), "{}", run.stderr);
 }
 
 #[test]

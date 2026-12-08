@@ -5,6 +5,6 @@ struct State { a: 0..=9, b: 0..=9, r: 0..=9, k: 0..=3 }
 impl State {
     action init() -> State { State { a: 0, b: 7, r: 0, k: 0 } }
     action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
-    fn inv(self) -> Bool { self.k == 0 || (any x in {self.b, self.a} { 10 / x == 1 }) }
+    fn inv(self) -> Bool { self.k == 0 || (exists x in {self.b, self.a} { 10 / x == 1 }) }
 }
 model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

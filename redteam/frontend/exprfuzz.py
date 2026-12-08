@@ -7,6 +7,10 @@ that differ stay in OUT. 1,500 seeds: no difference across 2414e02 (cac121d / 9a
 ae6e8a9 (9ab35b0 / 65d6a1a).
 usage: exprfuzz.py LO HI OLD NEW [--out DIR]"""
 import json, os, random, subprocess, sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common import raw_command, without_assessment
+
 lo, hi, OLD, NEW = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
 OUT = sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else "exprfuzz_out"
 def I(r, d):
@@ -53,10 +57,13 @@ impl State {{
 model m {{ init = State::init; next = State::next; invariants = [State::inv]; deadlock = false; }}
 """
 def run(b, f, *a):
-    p = subprocess.run([b, "check", f, "--no-cache", *a], capture_output=True, text=True, timeout=60)
+    cmd = [b, "check", f, "--no-cache", *a]
+    if "--ir" not in a:
+        cmd = raw_command(cmd)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if "--json" in a:
         try:
-            d = json.loads(p.stdout); d.pop("seconds", None); return json.dumps(d, sort_keys=True)
+            d = without_assessment(json.loads(p.stdout)); d.pop("seconds", None); return json.dumps(d, sort_keys=True)
         except ValueError:
             return f"rc={p.returncode} {p.stderr[-200:]}"
     return f"{p.returncode}\n{p.stdout}{p.stderr}"

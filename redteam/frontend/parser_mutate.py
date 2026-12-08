@@ -17,7 +17,7 @@ isolate_cache()
 S = A.spock
 OUT = out_dir("parser_mutate", A.out)
 files=sorted(glob.glob(os.path.join(A.corpus, "*.spock")))
-TOK=["{","}","(",")","[","]",",",";","::","..","..=","->","=>","==>","|","&","+","-","*","/","%","!","_","0","9223372036854775807","self","Self","any","all","choose","let","require","match","if","else","fn","action","model","..base;","State","Int","Set<Int>","Map<Int, Int>","x","None","Some(","true","in","for","enabled(","always(","eventually(","|s: State|","..self","\"","'","/*","*/","//","\n","é","🖖"]
+TOK=["{","}","(",")","[","]",",",";","::","..","..=","->","=>","==>","|","&","+","-","*","/","%","!","_","0","9223372036854775807","self","Self","any","exists","all","choose","let","require","match","if","else","fn","action","model","..base;","State","Int","Set<Int>","Map<Int, Int>","x","None","Some(","true","in","for","enabled(","always(","eventually(","|s: State|","..self","\"","'","/*","*/","//","\n","é","🖖"]
 rng=random.Random(A.seed)
 n=A.count
 for i in range(n):

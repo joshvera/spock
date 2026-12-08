@@ -70,7 +70,8 @@ export function playground(): string {
     <div class="pane-head"><p id="status"><span id="say" role="status" aria-live="polite">Loading spock…</span> <span id="clock" aria-hidden="true"></span></p><button id="cancel" class="quiet" type="button" hidden>Cancel <kbd>Esc</kbd></button></div>
     <pre id="output" tabindex="0"><span class="d"><span id="version">spock</span> runs here as WebAssembly, in your browser: the spec is not sent anywhere.
 Check runs the model you pick, as \`spock check --model\` does, and stops at the number of
-distinct states you pick. Esc cancels a check.</span><noscript>
+distinct states you pick. It reports what the check finds and doesn't grade the model's
+\`expect\`. Esc cancels a check.</span><noscript>
 The playground needs JavaScript, to run spock's WebAssembly build.</noscript></pre>
   </section>
 </main>

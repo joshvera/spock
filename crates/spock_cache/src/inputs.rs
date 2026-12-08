@@ -251,12 +251,20 @@ impl Recorder {
             self.unusable("not UTF-8", path);
             return false;
         }
-        self.seen.lock().unwrap().insert((look, path.to_path_buf()))
+        // A thread that panicked while recording leaves the recording unusable, not the run.
+        let Ok(mut seen) = self.seen.lock() else {
+            self.unusable("a recording thread panicked", path);
+            return false;
+        };
+        seen.insert((look, path.to_path_buf()))
     }
 
     /// Adds `input` to the recording.
     fn push(&self, input: Input) {
-        self.inputs.lock().unwrap().push(input);
+        match self.inputs.lock() {
+            Ok(mut inputs) => inputs.push(input),
+            Err(_) => self.unusable("a recording thread panicked", &input.path),
+        }
     }
 
     /// Records a directory, `stat`-ed now: call before it's listed.
@@ -347,15 +355,13 @@ impl Recorder {
         }
     }
 
-    /// Returns the inputs, or `None` if something couldn't be recorded.
-    ///
-    /// # Panics
-    /// If a thread recording panicked.
+    /// Returns the inputs, or `None` if something couldn't be recorded, as when a thread
+    /// recording panicked.
     pub fn finish(self) -> Option<Inputs> {
         if self.unusable.into_inner() {
             return None;
         }
-        let mut inputs = self.inputs.into_inner().unwrap();
+        let mut inputs = self.inputs.into_inner().ok()?;
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
         Some(Inputs(inputs))
     }
@@ -651,5 +657,26 @@ mod tests {
         assert_eq!(Recorder::reported(started, &files, &[]), None);
         let before = Timestamp::now() + std::time::Duration::from_secs(5);
         assert!(Recorder::reported(before, &files, &[]).is_some_and(|i| i.0.len() == 1));
+    }
+    #[test]
+    fn poisoned_recording_locks_do_not_change_file_reads_or_create_cache_inputs() {
+        for poison_seen in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config");
+            fs::write(&file, "real bytes").unwrap();
+            let recorder = Recorder::new(Timestamp::now());
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if poison_seen {
+                    let _guard = recorder.seen.lock().unwrap();
+                    panic!("a recording worker failed");
+                } else {
+                    let _guard = recorder.inputs.lock().unwrap();
+                    panic!("a recording worker failed");
+                }
+            }));
+            assert!(caught.is_err());
+            assert_eq!(recorder.read(&file).unwrap(), b"real bytes");
+            assert!(recorder.finish().is_none());
+        }
     }
 }

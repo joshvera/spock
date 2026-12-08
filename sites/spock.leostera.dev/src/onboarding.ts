@@ -8,6 +8,8 @@ import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource }
 export const ORIGIN = 'https://spock.leostera.dev';
 
 export const INSTALL_GUIDE_PATH = '/install.md';
+/** The user-facing guide from the latest release to Spock main's unreleased changes. */
+export const MIGRATION_GUIDE = 'https://github.com/leostera/spock/blob/main/docs/migration.md';
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}${INSTALL_GUIDE_PATH} to set up spock in this project.`;
 
 export const onboarding = `# spock: statically typed, natively compiled model checking and proofs
@@ -144,26 +146,31 @@ destructive operations, or unbounded work. Ask separately when those are needed.
 
 ## Workflow in a project
 
-1. Put specs in \`specs/<protocol>.spock\` with concrete models for \`spock check\` and abstract
+1. Put specs in \`spec/<protocol>.spock\` with concrete models for \`spock check\` and abstract
    (open \`type\`/\`const\`) models for \`spock prove\`, with \`expect = ok;\` or
    \`expect = invariant(State::foo);\` expectations.
 2. Run every spec and model in one command:
 
 \`\`\`sh
-spock test specs/
+spock test spec/
 \`\`\`
 
    \`spock test\` runs concrete models through the compiled model checker and abstract models
-   through \`spock prove\`, caching unchanged results automatically.
+   through \`spock prove\`, caching unchanged results automatically. Passing \`spec/\`
+   explicitly also works with releases that do not default to \`./spec\`. Consult the
+   installed \`spock skill\` before relying on bare commands.
 
 3. Check a single model on CPU, GPU (Metal on macOS / CUDA on Linux), or symbolically:
 
 \`\`\`sh
-spock check specs/protocol.spock --model small
-spock check --gpu specs/protocol.spock --model large
-spock prove specs/protocol.spock --model any_n --triage-depth 6
-spock check specs/protocol.spock --model any_n --symbolic --depth 8
+spock check spec/protocol.spock --model small
+spock check --gpu spec/protocol.spock --model large
+spock prove spec/protocol.spock --model any_n --triage-depth 6
+spock check spec/protocol.spock --model any_n --symbolic --depth 8
 \`\`\`
+
+   With 0.13.0 these exit with the actual outcome's code. A binary built from main grades
+   them against each model's \`expect\` instead; see the unreleased changes below.
 
 4. Instrument the real implementation, then connect its logs to the test plugin.
 
@@ -200,8 +207,56 @@ console.info({ action: "cancel", args: [], state: { free: stock.free, held: stoc
 
 ## Keep verifying
 
-Run \`spock test specs/\` whenever a protocol, state machine, or implementation changes. If a
+Run \`spock test spec/\` whenever a protocol, state machine, or implementation changes. If a
 trace diverges from the spec, fix the code or update and re-prove the spec first—never weaken
 an invariant to hide a bug. When a modeled action or field changes, update its instrumentation
 and trace test in the same change. Add this rule to the project's \`AGENTS.md\`.
+
+## Unreleased: Spock main after ${EXAMPLES_VERSION}
+
+Everything above works with the published ${EXAMPLES_VERSION} release. Spock's main branch has
+changes that no release contains yet. Use them only with a binary built from main whose
+\`spock skill\` describes them, or in a project that explicitly targets a main checkout. The
+[migration guide](${MIGRATION_GUIDE}) covers moving existing specs.
+
+- **\`exists\` and \`any\`.** \`exists x: T { .. }\` is the Boolean "there is" quantifier. \`any\`
+  only chooses steps in actions; main rejects it in a \`Bool\` expression. One binder can list
+  several arms: \`any p: Proc { self.a(p), self.b(p) }\` takes either step for each \`p\`, from
+  the same state. ${EXAMPLES_VERSION} has no \`exists\` and writes the Boolean question with \`any\`.
+- **\`Nat\`.** \`0, 1, 2, …\`, including zero. \`+\`, \`*\`, \`/\` and \`%\` of two naturals give a
+  \`Nat\`; subtraction and negation give an \`Int\`. An \`Int\` crossing into a \`Nat\` (or
+  \`.to_nat()\`) is checked: a negative value is an error, never clamped or wrapped.
+  \`spock check\` keeps a \`Nat\` in a checked signed 64-bit integer, so overflow is an error;
+  \`spock prove\` and \`--symbolic\` treat it as unbounded. Enumerate a finite range or set, not
+  all of \`Nat\`. \`spock check --gpu\` declines specs that use \`Nat\`, which then need the CPU check.
+- **Rooted \`use\`.** \`use lib/ledger;\` reads \`lib/ledger.spock\` under one source root for the
+  whole check, whichever file the \`use\` is in: \`--root DIR\` if given, else the entry file's
+  nearest ancestor directory named \`spec\`, else the entry file's own directory. Items take
+  the last segment's prefix, \`ledger::Account\`, or an alias: \`use lib/ledger as l;\`.
+  Absolute paths, \`..\`, symlinks that escape the root and import cycles are errors; shared
+  dependencies are fine. In ${EXAMPLES_VERSION}, \`use name;\` reads \`name.spock\` next to the importing file.
+- **One suite for \`check\`, \`prove\` and \`test\`.** Each takes files or directories (by
+  default \`./spec\`, recursively, as bare \`spock\` does), an exact \`--model NAME\` across
+  files, a substring \`--filter\`, and one total \`--workers N\` budget (else \`SPOCK_WORKERS\`,
+  else one per core). Each model is graded against its \`expect\`, \`ok\` by default. Exit 0
+  means every model matched and 1 that one gave an unexpected answer; \`check\` and \`prove\`
+  exit 15 for unknown or incomplete solver work and 150 for errors or an empty selection.
+  Unknown and unchecked results, errors, and proofs with no obligations never match.
+  - Full output prints every report, including counterexamples a model expects.
+    \`--quiet\` prints \`.\` or \`E\` per model, then the unexpected details and a summary.
+  - \`--ignore-expect\` gives raw actual-outcome exits (12 for a violated invariant, and so
+    on), for debugging and oracle comparisons.
+  - \`spock check --json\` and \`spock prove --json\` print one report per model as JSON lines,
+    with \`expected\`, \`expectation_matched\` and \`passed\`. \`spock test --json\` keeps its
+    version-1 aggregate document.
+  - In ${EXAMPLES_VERSION}, \`check\` and \`prove\` exit with the raw outcome codes and bare \`spock\`
+    tests the current directory.
+- **Proof progress.** \`spock prove\` shows each model's phase and elapsed time on stderr and,
+  once its obligations are planned, how many have finished. It counts obligations, never
+  states; \`--quiet\` and \`--json\` turn it off. A counterexample to induction may start in an
+  unreachable state. It never matches \`expect = invariant(..)\`, even when triage reaches its
+  pre-state (\`spock prove\` exits 15): that expectation needs a reachable violation, which
+  \`spock check\` shows on a finite model.
+- **\`spock fmt\`** formats specs (by default \`./spec\`); \`spock fmt --check\` exits 1 if any
+  would change.
 `;

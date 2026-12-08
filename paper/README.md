@@ -8,6 +8,20 @@ Two companion single-column LaTeX papers, revised for the latest released artifa
 2. **`spock.tex` → `spock.pdf`** (<https://spock.leostera.dev/paper.pdf>)
    *Spock: Statically Typed Temporal Logic of Actions with Native Compilation, Automatic Proofs, and Trace Conformance* — companion systems & tutorial paper (language ergonomics, Cranelift JIT exact-state engine, pure-Rust EPR/CDCL/RUP + Z3/cvc5 prover, Rust/TypeScript trace collectors, oracle parity, benchmarks, and 16 rounds of independent adversarial differential auditing).
 
+## Compatibility with main
+
+The papers, their examples and their PDFs describe v0.13.0 and are not revised for unreleased
+changes on main. There, a Boolean existential is written `exists` and `any` only chooses steps
+([RFD0019](../docs/rfds/RFD0019-choice-and-existentials.md)); `Nat` is a reserved, unbounded
+nonnegative type, so a user alias named `Nat` must be renamed
+([RFD0018](../docs/rfds/RFD0018-natural-numbers.md)); `use` names a module path from one
+source root ([RFD0020](../docs/rfds/RFD0020-rooted-modules.md)); and `check`, `prove` and
+`test` share discovery and grade `expect`, with `--ignore-expect` for the actual-outcome
+exit codes the papers quote
+([RFD0021](../docs/rfds/RFD0021-unified-suites-and-proof-progress.md)). See the
+[migration guide](../docs/migration.md). The Lean mechanization adds no theorem for these
+changes ([formal/TypedTLA](../formal/TypedTLA/README.md#scope)).
+
 ## Citing this work
 
 If you use Spock, Typed TLA, or the Lean 4 mechanization in research, talks, benchmarks, or derivative tools, please cite the relevant paper below (also available via GitHub's **Cite this repository** button in [`CITATION.cff`](../CITATION.cff)):

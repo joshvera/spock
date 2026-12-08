@@ -140,7 +140,7 @@ impl State {
     }
 
     fn decided(self, v: Pc) -> Bool {
-        any p in CORR { self.pc[p] == v }
+        exists p in CORR { self.pc[p] == v }
     }
 
     fn lemma3_0(self) -> Bool {

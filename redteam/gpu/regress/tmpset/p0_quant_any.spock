@@ -7,7 +7,7 @@ impl State {
     action step(self) -> State {
         require self.k == 0;
         any x in self.s {
-            require any y in ((self.s - self.s) | {x * 2}) { y > 100 };
+            require exists y in ((self.s - self.s) | {x * 2}) { y > 100 };
             Self { ..self, k: 1, r: x % 10 }
         }
     }

@@ -367,7 +367,7 @@ impl State {
     action init() -> State { State { s: {0, 1} } }
     action init_any() -> State { any c in NODES.subsets() { require c.len() == 2; State { s: c } } }
     action next(self) -> State { self }
-    fn has_seven(self) -> Bool { any c in self.s.subsets() { 7 in c } }
+    fn has_seven(self) -> Bool { exists c in self.s.subsets() { 7 in c } }
     fn ok(self) -> Bool { true }
 }
 model m { init = State::init; next = State::next; invariants = [State::has_seven]; }
@@ -633,7 +633,7 @@ impl State {
         Self { ..self, on: true }
     }
     fn total(self) -> Bool {
-        { x for x: Node if any y: Node { (x, y) in self.r } } == { n for n: Node }
+        { x for x: Node if exists y: Node { (x, y) in self.r } } == { n for n: Node }
     }
     fn irreflexive(self) -> Bool { all p in self.r { p.0 != p.1 } }
     fn asymmetric(self) -> Bool { all p in self.r { !((p.1, p.0) in self.r) } }
@@ -656,7 +656,7 @@ impl State {
         Self { ..self, on: true }
     }
     fn total(self) -> Bool {
-        let succ = { x for x: Node if any y: Node { (x, y) in self.r } };
+        let succ = { x for x: Node if exists y: Node { (x, y) in self.r } };
         all n: Node { n in succ }
     }
     fn irreflexive(self) -> Bool { all p in self.r { p.0 != p.1 } }
@@ -677,7 +677,7 @@ impl State {
         } } }
     }
     action turn_on(self) -> State {
-        require covers({ x for x: Node if any y: Node { (x, y) in self.r } });
+        require covers({ x for x: Node if exists y: Node { (x, y) in self.r } });
         require all p in self.r { p.0 != p.1 && !((p.1, p.0) in self.r) };
         Self { ..self, on: true }
     }
@@ -696,7 +696,7 @@ impl State {
         } } }
     }
     action turn_on(self) -> State {
-        require all x in { a for a: Node if !(any y: Node { (a, y) in self.r }) } { false };
+        require all x in { a for a: Node if !(exists y: Node { (a, y) in self.r }) } { false };
         require all p in self.r { p.0 != p.1 && !((p.1, p.0) in self.r) };
         Self { ..self, on: true }
     }
@@ -745,7 +745,7 @@ fn differential_epr_soundness_against_explicit_engine_sizes_1_to_4() {
         (
             "State { r: Set<(Node, Node)>, bad: Bool }",
             "any x: Node { any y: Node { any z: Node { require x != y && y != z && x != z; State { r: {(x, y), (y, z)}, bad: false } } } }",
-            "require any a: Node { any b: Node { (a, b) in self.r && b in { p.0 for p in self.r } && a != b } }; Self { ..self, bad: true }",
+            "require exists a: Node { exists b: Node { (a, b) in self.r && b in { p.0 for p in self.r } && a != b } }; Self { ..self, bad: true }",
             "!self.bad",
             false,
         ),
@@ -830,7 +830,7 @@ struct State { s: Set<Node>, o: Option<Node> }
 impl State {
     action init() -> State { State { s: { n for n: Node }, o: Some(A) } }
     action next(self) -> State { self }
-    fn two(self) -> Bool { any v in self.s { self.s != {v} } }
+    fn two(self) -> Bool { exists v in self.s { self.s != {v} } }
 }
 model every { init = State::init; next = State::next; deadlock = false; invariants = [State::two]; }
 "#;
@@ -1064,7 +1064,7 @@ struct State { a: Int, b: Int, c: Int, s: Set<Int>, t: Set<Int>, q: Seq<Int>, r:
 impl State {
     action init() -> State { State { a: 10, b: 100, c: 2, s: (0..0), t: (0..0), q: [(-1), 6], r: [4, 1], m: {4 -> 0} } }
     action next(self) -> State { self }
-    fn e(self) -> Bool { ((any v27 in ({ 100 for v26 in {(-1), 5, 6} }) { ({ v29 for v29 in self.s } != (if (v27 == self.c) { self.s } else { { self.b for v30 in self.t } })) })) == false }
+    fn e(self) -> Bool { ((exists v27 in ({ 100 for v26 in {(-1), 5, 6} }) { ({ v29 for v29 in self.s } != (if (v27 == self.c) { self.s } else { { self.b for v30 in self.t } })) })) == false }
 }
 model t { init = State::init; next = State::next; deadlock = false; invariants = [State::e]; }
 "#;
@@ -1752,7 +1752,7 @@ model fine { const DUP = 2; const RM = 1; const SL = 2; init = State::init; next
     let p2m = r#"
 const AS: Int;
 const AL: Int;
-const K1: Bool = any x in {0, 1} { x == 0 || 10 / (x - AS) > 0 };
+const K1: Bool = exists x in {0, 1} { x == 0 || 10 / (x - AS) > 0 };
 const K2: Bool = all x in {0, 1} { x != 0 && 10 / (x - AL) > 0 };
 struct State { x: Int }
 impl State {
@@ -1913,9 +1913,9 @@ impl State {
             && self.s == {0, 1}
     }
     fn sc_all(self) -> Bool {
-        (any x in self.t { x.0 == 0 || 10 / x.1 > 0 })
-            && (any x in self.p { x.a == 0 || 10 / x.b > 0 })
-            && (any x in self.o { match x { Opt::None => true, Opt::Some(v) => 10 / v > 0 } })
+        (exists x in self.t { x.0 == 0 || 10 / x.1 > 0 })
+            && (exists x in self.p { x.a == 0 || 10 / x.b > 0 })
+            && (exists x in self.o { match x { Opt::None => true, Opt::Some(v) => 10 / v > 0 } })
             && (choose x in self.s { x == 0 || 10 / (x - 1) > 0 }) == 0
     }
 }
@@ -2011,12 +2011,12 @@ struct State { sq: Seq<Int> }
 impl State {
     action init() -> State { State { sq: [7, 8] } }
     action stay(self) -> State { self }
-    fn dep_ok(self) -> Bool { any x in {0, 1}, y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } }
-    fn dep_dom_ok(self) -> Bool { any x in {0, 1}, y in {10 / (1 - x)} { true } }
+    fn dep_ok(self) -> Bool { exists x in {0, 1}, y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } }
+    fn dep_dom_ok(self) -> Bool { exists x in {0, 1}, y in {10 / (1 - x)} { true } }
     fn dep_dom_all(self) -> Bool { all x in {0, 1}, y in {10 / (1 - x)} { false } }
-    fn dep_miss(self) -> Bool { any x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } }
+    fn dep_miss(self) -> Bool { exists x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } }
     fn dep_miss_all(self) -> Bool { all x in {0, 1}, y in {x * 10} { !(x == 0 && y == 10) && (self.sq[2 * x + 1] > 0 || x == 1) } }
-    fn dep_kind(self) -> Bool { any x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 } }
+    fn dep_kind(self) -> Bool { exists x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 } }
 }
 model dep_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_ok]; }
 model dep_dom_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_dom_ok]; }

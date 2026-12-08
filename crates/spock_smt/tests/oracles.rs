@@ -371,7 +371,7 @@ fn seeded_differential_fuzzer_epr_z3_symbolic_and_engine() {
     let inv_exprs = [
         "A in self.s",
         "!self.flag",
-        "any v in self.s { self.s != {v} }",
+        "exists v in self.s { self.s != {v} }",
         "all p in self.r { p.0 != p.1 }",
         "self.s <= { n for n: Node }",
         "self.o == None || self.o == Some(A)",

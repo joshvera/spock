@@ -64,12 +64,12 @@ impl State {
     }
 
     fn can_commit(self) -> Bool {
-        all r: RM { self.rm_state[r] == Prepared } || any r: RM { self.rm_state[r] == Committed }
+        all r: RM { self.rm_state[r] == Prepared } || exists r: RM { self.rm_state[r] == Committed }
     }
 
     fn can_abort(self) -> Bool {
-        any r: RM { self.rm_state[r] in {Aborted, Failed} }
-            && !any r: RM { self.rm_state[r] == Committed }
+        exists r: RM { self.rm_state[r] in {Aborted, Failed} }
+            && !exists r: RM { self.rm_state[r] == Committed }
     }
 
     // A resource manager.
@@ -89,7 +89,7 @@ impl State {
                     require self.rm_state[r] == Working || self.tm_state == Abort;
                     Self { ..self, rm_state: self.rm_state.update(r, Aborted) }
                 },
-                if RM_MAY_FAIL && !any q: RM { self.rm_state[q] == Failed } {
+                if RM_MAY_FAIL && !exists q: RM { self.rm_state[q] == Failed } {
                     Self { ..self, rm_state: self.rm_state.update(r, Failed) }
                 } else {
                     self
