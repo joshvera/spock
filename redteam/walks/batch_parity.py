@@ -6,7 +6,7 @@ For each SPEC:MODEL, runs `spock check --cover F --walk-seed S` once per seed an
 walk (without `seconds`). Prints both wall times.
 
 Usage: python3 -I redteam/walks/batch_parity.py SPOCK SPEC:MODEL... [--seeds A..B]
-       [--steps N] [--weight ACTION=N]... [--families guards,writes,conditions]
+       [--steps N] [--weight ACTION=N]... [--families guards,writes]
 """
 import json
 import os
@@ -28,14 +28,12 @@ def reached(cov):
     ids = [a["id"] for a in cov.get("actions", [])]
     for fam in ("guards", "writes"):
         ids += [g["id"] for g in cov.get(fam) or [] if g.get("status") == "reached"]
-    for d in cov.get("conditions") or []:
-        ids += [r["id"] for r in d.get("rows", []) if r.get("status") == "reached"]
     return sorted(ids)
 
 
 def main():
     argv = sys.argv[1:]
-    opts = {"--seeds": "0..20", "--steps": "60", "--families": "guards,writes,conditions"}
+    opts = {"--seeds": "0..20", "--steps": "60", "--families": "guards,writes"}
     weights = []
     rest = []
     i = 0

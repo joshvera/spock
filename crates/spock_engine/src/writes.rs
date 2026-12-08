@@ -5,7 +5,7 @@
 //! and the input puts the implementation where a bug of that shape would write a different
 //! value, and `spock trace` judges the state it does write.
 //!
-//! Guard coverage (`--cover guards`, `--cover conditions`) never asks for such a state. A new
+//! Guard coverage (`--cover guards`) never asks for such a state. A new
 //! leader that re-proposes the lowest-ballot vote instead of the highest passes every guard
 //! goal, because no guard goal needs two votes in different ballots with different values.
 //!

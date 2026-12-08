@@ -82,7 +82,7 @@ env:
   # 9ae3b42 is 34f1f12 with the specs moved to RFD0019's `exists`, and af0021e is 90bc423
   # with the same move (testbed branches claude/project-thread-2mekg9).
   TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
-  RAFT_TESTBED_REF: af0021ec3552ced9a9db29ea1d51dc84e9be5402
+  RAFT_TESTBED_REF: 0666b53bcb0805251c6e94928ff9968fc2b2b89b
   # The testbed before that move, in the syntax b8f68b3 reads: the verdicts job runs the
   # baseline on it and the candidate on TESTBED_REF.
   TESTBED_BASELINE_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
@@ -402,7 +402,7 @@ jobs:
           paxos=testbed/specs/paxos/paxos.spock:three_acceptors
           multipaxos=testbed/specs/multipaxos/multipaxos.spock:small
           sensor=spock/examples/sensor_trace.spock:hidden_samples
-          for cover in actions guards conditions writes actions,guards,conditions,writes; do
+          for cover in actions guards writes actions,guards,writes; do
             extra="$paxos $sensor"
             case "$cover" in *writes*) ;; *) extra="$extra $multipaxos" ;; esac
             echo "### --cover $cover" >> "$GITHUB_STEP_SUMMARY"

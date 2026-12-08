@@ -119,10 +119,6 @@ enum Cover {
     /// Every action of `next`, and each of its guards (`require`s, a conjunction's parts
     /// apart): a state where that guard alone disables an input (RFD0016).
     Guards,
-    /// Every action of `next`, and each `require` with `||`: N+1 rows of its conditions'
-    /// values (Robin's Rule), each with a state where the conditions take them, so each
-    /// condition is shown to decide the require alone (RFD0016).
-    Conditions,
     /// Every action of `next`, and each plausible wrong version of what it writes (a bound
     /// off by one, max for min, a condition or update left out): a state where the action
     /// takes an input and the wrong version would write something else (RFD0016).
@@ -402,7 +398,12 @@ fn check_one(args: CheckArgs) -> ExitCode {
         max_distinct: args.max_distinct,
         expected_distinct: None,
     };
-    let loaded = load_with(spec, suite.model.as_deref(), suite.root.as_deref(), spock_types::Constants::Bound);
+    let loaded = load_with(
+        spec,
+        suite.model.as_deref(),
+        suite.root.as_deref(),
+        spock_types::Constants::Bound,
+    );
     let (source, program) = match loaded {
         Ok(loaded) => loaded,
         Err(not) => {
@@ -524,7 +525,6 @@ fn check_cover(
             .map(|f| match f {
                 Family::Actions => "action",
                 Family::Guards => "guard",
-                Family::Conditions => "condition",
                 Family::Writes => "write",
             })
             .collect();
@@ -573,7 +573,6 @@ fn families(cover: &[Cover]) -> Vec<spock_engine::cover::Family> {
         .map(|c| match c {
             Cover::Actions => Family::Actions,
             Cover::Guards => Family::Guards,
-            Cover::Conditions => Family::Conditions,
             Cover::Writes => Family::Writes,
         })
         .collect();
@@ -591,7 +590,6 @@ fn cover_value(
     cover_seconds: f64,
 ) -> Result<serde_json::Value, String> {
     let (spec, program) = (sources.spec, sources.program);
-    let text_of = |span| require_text(sources, span);
     let location = || match &report.outcome {
         Outcome::Error { span: Some(span), .. } => span_location(sources, *span),
         _ => None,
@@ -619,11 +617,6 @@ fn cover_value(
                 .collect();
             let text = json::requires_report(spec, program, report, actions, &entries, None);
             cov.insert("guards".into(), family(text, "guards"));
-        }
-        if let Some(decisions) = &c.conditions {
-            let text =
-                json::conditions_report(spec, program, report, actions, decisions, &text_of, None);
-            cov.insert("conditions".into(), family(text, "conditions"));
         }
         if let Some(writes) = &c.writes {
             let entries: Vec<json::WriteEntry<'_>> = writes
@@ -663,16 +656,12 @@ fn cover_text(
 ) -> String {
     use std::fmt::Write as _;
     let program = sources.program;
-    let text_of = |span| require_text(sources, span);
     let mut text = spock_report::check(sources, report);
     // A search that refused the model has nothing to say about goals.
     if let Some(c) = covered {
         text.push_str(&coverage_text(program, &c.actions));
         if let Some(guards) = &c.guards {
             text.push_str(&requires_text(sources, program, guards));
-        }
-        if let Some(decisions) = &c.conditions {
-            text.push_str(&conditions_text(program, decisions, &text_of));
         }
         if let Some(writes) = &c.writes {
             text.push_str(&writes_text(sources, program, writes));
@@ -698,7 +687,6 @@ fn family_key(f: spock_engine::cover::Family) -> &'static str {
     match f {
         Family::Actions => "actions",
         Family::Guards => "guards",
-        Family::Conditions => "conditions",
         Family::Writes => "writes",
     }
 }
@@ -709,13 +697,6 @@ fn count_status(coverage: &serde_json::Value, status: &str) -> usize {
     let goals = ["guards", "writes"]
         .iter()
         .flat_map(|k| coverage[*k].as_array().into_iter().flatten())
-        .chain(
-            coverage["conditions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|d| d["rows"].as_array().into_iter().flatten()),
-        )
         .filter(|g| g["status"] == status)
         .count();
     let actions = if status == "budget_exhausted" {
@@ -855,120 +836,6 @@ fn requires_text(
     text
 }
 
-/// `--cover conditions` for a terminal: each require with `||`, its rows, and each
-/// condition's pair.
-fn conditions_text(
-    program: &Program,
-    decisions: &[spock_engine::conditions::Decision],
-    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
-) -> String {
-    use spock_engine::conditions::{Form, RowKind};
-    use std::fmt::Write as _;
-    let one_line =
-        |s: Option<String>| s.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut text = String::new();
-    let conds: usize = decisions.iter().map(|d| d.conditions.len()).sum();
-    let paired: usize = decisions.iter().map(|d| d.pairs.iter().flatten().count()).sum();
-    let unmet: usize = decisions.iter().map(|d| d.unmet.len()).sum();
-    let _ = writeln!(
-        text,
-        "conditions: {paired} of {conds} conditions in {} decisions have a pair; \
-         {unmet} MUMCUT points unreached",
-        decisions.len()
-    );
-    // A search the budget stopped says nothing about what it didn't reach.
-    if let Some(d) = decisions.iter().find(|d| !d.complete) {
-        let _ = writeln!(
-            text,
-            "  (the budget stopped the search: what it didn't reach has no witness of {} \
-             inputs or fewer, and may be reachable)",
-            d.depth
-        );
-    }
-    for d in decisions {
-        let name = &program.actions[d.action.index()].name;
-        let form = match d.form {
-            Form::UniqueCause => "",
-            Form::Masking => " (masking)",
-        };
-        let part = d.part.map(|p| format!(" part {p}")).unwrap_or_default();
-        let within = match d.within {
-            Some(q) => {
-                let q = one_line(text_of(q));
-                let q = if q.len() > 60 {
-                    let mut end = 57;
-                    while !q.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    format!("{}...", &q[..end])
-                } else {
-                    q
-                };
-                format!(", in some binding of `{q}`")
-            }
-            None => String::new(),
-        };
-        let _ = writeln!(
-            text,
-            "  {name} require {}{part}{within} ({}){form}:",
-            d.index,
-            one_line(text_of(d.span))
-        );
-        for (c, span) in d.conditions.iter().enumerate() {
-            let pair = match d.pairs[c] {
-                Some((a, b)) => format!("rows {} and {}", a + 1, b + 1),
-                None if d.complete => "no reachable pair".to_string(),
-                None => "no pair within the budget".to_string(),
-            };
-            let label = d.labels[c].as_deref().map(|l| format!("{l} ")).unwrap_or_default();
-            let _ = writeln!(text, "    c{} {label}{}: {pair}", c + 1, one_line(text_of(*span)));
-        }
-        for (r, row) in d.rows.iter().enumerate() {
-            let values: String = row
-                .values
-                .iter()
-                .map(|v| match v {
-                    Some(true) => 'T',
-                    Some(false) => 'F',
-                    None => '-',
-                })
-                .collect();
-            let reach = match &row.witness {
-                Some((trace, probe)) => {
-                    let args: Vec<String> =
-                        probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
-                    format!(
-                        "{} steps, then {name}({}) {}",
-                        trace.len().saturating_sub(1),
-                        args.join(", "),
-                        if row.outcome { "taken" } else { "refused" }
-                    )
-                }
-                None => spock_engine::Status::of(false, d.complete, d.constrained, d.depth)
-                    .missed("unreachable"),
-            };
-            let kind = match row.kind {
-                RowKind::Planned => "",
-                RowKind::Replacement => " (replacement)",
-                RowKind::Mumcut => " (MUMCUT)",
-            };
-            let _ = writeln!(
-                text,
-                "    row {} {values} -> {}{kind}: {reach}",
-                r + 1,
-                if row.value { 'T' } else { 'F' },
-            );
-        }
-        for point in &d.unmet {
-            let _ = writeln!(text, "    unreached: {point}");
-        }
-        for point in &d.not_reached {
-            let _ = writeln!(text, "    not reached within the budget: {point}");
-        }
-    }
-    text
-}
-
 /// The goals a cap kept out, as `coverage.truncated` in `--json`.
 fn truncated_json(
     program: &Program,
@@ -981,10 +848,6 @@ fn truncated_json(
         .map(|t| match t {
             Truncated::Writes { action, cap, left_out } => serde_json::json!({
                 "family": "writes", "action": name(*action), "cap": cap, "left_out": left_out,
-            }),
-            Truncated::Rows { action, index, part, conditions, cap } => serde_json::json!({
-                "family": "conditions", "action": name(*action), "require": index,
-                "part": part, "conditions": conditions, "cap": cap,
             }),
         })
         .collect()
@@ -999,11 +862,6 @@ fn truncated_text(program: &Program, t: &spock_engine::cover::Truncated) -> Stri
             "note: {} has more wrong writes than the cap of {cap}: {left_out} more are not goals",
             name(*action)
         ),
-        Truncated::Rows { action, index, conditions, cap, .. } => format!(
-            "note: {} require {index} has {conditions} conditions, over the cap of {cap} for \
-             searching every row: only its N+1 rows and MUMCUT's points are goals",
-            name(*action)
-        ),
     }
 }
 
@@ -1012,7 +870,6 @@ fn require_text(sources: &Sources, span: spock_ir::Span) -> Option<String> {
     let (_, source) = sources.source(span)?;
     source.get(span.lo as usize..span.hi as usize).map(str::to_string)
 }
-
 
 /// Where `span` is in the spec or a file it uses, for a report.
 fn span_location(sources: &Sources, span: spock_ir::Span) -> Option<json::Location> {

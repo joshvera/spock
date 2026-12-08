@@ -151,7 +151,7 @@ pub enum Out {
 }
 
 /// The ids of the goals a coverage report gives as reached, in its order: every action it
-/// lists (a walk's are the ones it took), then each guard, condition row and write whose
+/// lists (a walk's are the ones it took), then each guard and write whose
 /// status is `reached`.
 fn reached(coverage: &serde_json::Value) -> Vec<serde_json::Value> {
     let entries = |key: &str| coverage[key].as_array().cloned().unwrap_or_default();
@@ -159,10 +159,6 @@ fn reached(coverage: &serde_json::Value) -> Vec<serde_json::Value> {
         entries("actions").iter().map(|a| a["id"].clone()).collect();
     let is_reached = |g: &&serde_json::Value| g["status"] == "reached";
     ids.extend(entries("guards").iter().filter(is_reached).map(|g| g["id"].clone()));
-    for d in entries("conditions") {
-        let rows = d["rows"].as_array().cloned().unwrap_or_default();
-        ids.extend(rows.iter().filter(is_reached).map(|r| r["id"].clone()));
-    }
     ids.extend(entries("writes").iter().filter(is_reached).map(|g| g["id"].clone()));
     ids
 }
@@ -176,10 +172,7 @@ fn without_witnesses(covered: &mut Covered) {
     };
     covered.actions.witnesses.iter_mut().for_each(|(_, trace)| last(trace));
     let goals = covered.guards.iter_mut().flatten().map(|g| &mut g.witness);
-    let rows = covered.conditions.iter_mut().flatten().flat_map(|d| &mut d.rows);
-    let goals = goals
-        .chain(rows.map(|r| &mut r.witness))
-        .chain(covered.writes.iter_mut().flatten().map(|g| &mut g.witness));
+    let goals = goals.chain(covered.writes.iter_mut().flatten().map(|g| &mut g.witness));
     goals.flatten().for_each(|(prefix, _)| last(prefix));
 }
 
