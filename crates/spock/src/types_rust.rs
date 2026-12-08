@@ -789,8 +789,13 @@ fn type_names(program: &Program) -> Vec<String> {
         .types
         .iter()
         .map(|def| {
-            let parts: Vec<String> = def
-                .name
+            // A derived-field mirror (F0012, `Raft'`) is named apart from its struct, which
+            // keeps its own name.
+            let (base, mirror) = match def.name.strip_suffix('\'') {
+                Some(b) => (b, true),
+                None => (def.name.as_str(), false),
+            };
+            let parts: Vec<String> = base
                 .split("::")
                 .map(|part| {
                     let clean: String = part
@@ -800,7 +805,7 @@ fn type_names(program: &Program) -> Vec<String> {
                     pascal(clean.trim_matches('_'))
                 })
                 .collect();
-            let name = parts.join("_");
+            let name = parts.join("_") + if mirror { "Observed" } else { "" };
             if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
                 format!("T{name}")
             } else {

@@ -145,6 +145,16 @@ fn driver_types_carry_derived_fields_as_optional() {
         ),
         "{rust}"
     );
+    // The mirror types a trace observes derived fields through (`Raft'`) take no driver
+    // struct's name: each struct keeps its own, as in a spec without derived fields.
+    for name in [
+        "pub type State = State_;",
+        "pub struct State_ {",
+        "pub struct Raft {",
+        "pub struct Prog {",
+    ] {
+        assert!(rust.contains(name), "{name} in {rust}");
+    }
 }
 
 #[test]
