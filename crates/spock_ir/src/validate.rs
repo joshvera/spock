@@ -105,10 +105,26 @@ impl<'p> Validator<'p> {
         Ok(())
     }
 
+    /// `ToNat` takes one integer and gives a `Nat`: it is how a value becomes a `Nat`, so a
+    /// program that gave it another shape would break what [`Type::Nat`] promises.
+    fn to_nat(&self, args: &[Expr], result: Ty, span: Span) -> Result {
+        let integer = |ty: Ty| {
+            matches!(self.program.tys.get(ty.index()), Some(Type::Int | Type::Range { .. }))
+        };
+        match args {
+            [arg]
+                if integer(arg.ty) && self.program.tys.get(result.index()) == Some(&Type::Nat) =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid(span, "ToNat takes one Int and gives a Nat")),
+        }
+    }
+
     fn type_ids(&self, ty: &Type) -> Result {
         let span = Span::default();
         match ty {
-            Type::Bool | Type::Int | Type::BitVec(_) => Ok(()),
+            Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => Ok(()),
             Type::Range { lo, hi } => {
                 self.const_id(*lo, span)?;
                 self.const_id(*hi, span).map(drop)
@@ -477,6 +493,11 @@ impl<'p> Validator<'p> {
             }
             ExprKind::Builtin(crate::Builtin::BitVec(op), args) => {
                 op.check_types(self.program, args, expr.ty).map_err(|why| invalid(span, why))?;
+                todo.extend(args.iter().rev());
+                Ok(())
+            }
+            ExprKind::Builtin(crate::Builtin::ToNat, args) => {
+                self.to_nat(args, expr.ty, span)?;
                 todo.extend(args.iter().rev());
                 Ok(())
             }
@@ -851,7 +872,7 @@ fn collect_ty_consts(p: &Program, ty: Ty, seen: &mut [bool], mut f: impl FnMut(C
         }
         seen[t.index()] = true;
         match p.ty(t) {
-            Type::Bool | Type::Int | Type::BitVec(_) => {}
+            Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => {}
             Type::Range { lo, hi } => {
                 f(*lo);
                 f(*hi);

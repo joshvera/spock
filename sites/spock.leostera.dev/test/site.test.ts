@@ -4,8 +4,18 @@ import { resolve } from 'node:path';
 import { OUT, render } from '../scripts/examples.ts';
 import { EXAMPLES } from '../src/try/examples.ts';
 import { handle } from '../src/worker.ts';
+import { paint } from '../src/sessions.ts';
 
 describe('spock.leostera.dev worker', () => {
+  test('book and playground color exists without matching identifier prefixes', () => {
+    expect(paint('exists n: 0..=2 { n == 1 }', 'editor')).toContain('<span class="k">exists</span>');
+    const source = readFileSync(resolve(import.meta.dir, '../public/try/play.js'), 'utf8');
+    const pattern = source.match(/const KEYWORDS =\n\s*\/(.+)\/g;/)?.[1];
+    expect(pattern).toBeDefined();
+    const keywords = new RegExp(pattern!, 'g');
+    expect('exists'.match(keywords)).toEqual(['exists']);
+    expect('exists_in_name'.match(keywords)).toBeNull();
+  });
   test('serves landing page HTML with strict CSP', async () => {
     const res = handle(new Request('https://spock.leostera.dev/'));
     expect(res).not.toBeNull();
@@ -17,6 +27,8 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('src="/spock.svg"');
     expect(html).toContain('176/176');
     expect(html).toContain('179/179');
+    expect(html).toContain('historical transcript');
+    expect(html).toContain('historical figures do not validate a newer main build');
     expect(html).toContain('href="/book"');
     expect(html).toContain('href="/install.md">install.md</a>');
     expect(html).toContain('data-copy="Fetch and follow the instructions at https://spock.leostera.dev/install.md to set up spock in this project."');
@@ -44,6 +56,59 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).toContain('install.sh | sh');
     expect(txt).toContain('spock-cli@latest');
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
+  });
+
+  test('project onboarding uses spec/ and keeps explicit paths for released CLIs', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
+    const workflow = guide.slice(guide.indexOf('## Workflow in a project'));
+    expect(workflow).toContain('spec/<protocol>.spock');
+    for (const command of [
+      'spock test spec/',
+      'spock check spec/protocol.spock --model small',
+      'spock check --gpu spec/protocol.spock --model large',
+      'spock prove spec/protocol.spock --model any_n --triage-depth 6',
+      'spock check spec/protocol.spock --model any_n --symbolic --depth 8',
+    ]) expect(workflow).toContain(command);
+    expect(workflow).not.toContain('specs/');
+    expect(workflow).toContain('releases that do not default to `./spec`');
+    expect(workflow).toContain('installed `spock skill` before relying on bare commands');
+  });
+
+  test('the install guide keeps released setup separate from unreleased main changes', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
+    const heading = '## Unreleased: Spock main after 0.13.0';
+    const unreleased = guide.indexOf(heading);
+    expect(unreleased).toBeGreaterThan(guide.indexOf('## Keep verifying'));
+    const released = guide.slice(0, unreleased);
+    for (const mainOnly of ['exists', 'Nat', '--ignore-expect', '--quiet', '--root', 'spock fmt']) {
+      expect(released).not.toContain(mainOnly);
+    }
+    expect(released).toContain('With 0.13.0 these exit with the actual outcome\'s code.');
+    const section = guide.slice(unreleased).replace(/\s+/g, ' ');
+    for (const fact of [
+      'Everything above works with the published 0.13.0 release.',
+      'https://github.com/leostera/spock/blob/main/docs/migration.md',
+      '`exists x: T { .. }` is the Boolean "there is" quantifier.',
+      'main rejects it in a `Bool` expression',
+      '`any p: Proc { self.a(p), self.b(p) }` takes either step for each `p`',
+      '0.13.0 has no `exists`',
+      'including zero',
+      'a negative value is an error, never clamped or wrapped',
+      'checked signed 64-bit integer, so overflow is an error',
+      '`spock prove` and `--symbolic` treat it as unbounded',
+      '`--root DIR` if given, else the entry file\'s nearest ancestor directory named `spec`, else the entry file\'s own directory',
+      'import cycles are errors',
+      'one total `--workers N` budget',
+      'Each model is graded against its `expect`, `ok` by default.',
+      '`--quiet` prints `.` or `E` per model',
+      '`--ignore-expect` gives raw actual-outcome exits',
+      'one report per model as JSON lines, with `expected`, `expectation_matched` and `passed`',
+      '`spock test --json` keeps its version-1 aggregate document',
+      'It counts obligations, never states',
+      'It never matches `expect = invariant(..)`, even when triage reaches its pre-state',
+    ]) expect(section).toContain(fact);
+    // No release after 0.13.0 is named before it exists.
+    expect(guide).not.toMatch(/\b0\.1[4-9]\.\d|\b1\.0\.0\b/);
   });
 
   test('setup asks before starting a spec-driven bug hunt and preserves proof boundaries', async () => {

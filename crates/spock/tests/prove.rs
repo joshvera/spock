@@ -40,13 +40,13 @@ model m {
 "#,
     );
 
-    let out = spock().args(["prove", &spec]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &spec]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("m: proved "), "stdout: {stdout}");
     assert!(stdout.contains('🖖'), "stdout: {stdout}");
 
-    let out = spock().args(["prove", &spec, "--json"]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &spec, "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["outcome"]["kind"], "proved");
@@ -78,7 +78,7 @@ model m {
 "#,
     );
 
-    let out = spock().args(["prove", &spec]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &spec]).output().unwrap();
     assert_eq!(out.status.code(), Some(12));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("doesn't preserve State::x_nonneg"), "stdout: {stdout}");
@@ -88,7 +88,7 @@ model m {
     assert!(!stdout.contains("1  State::init"), "CTI pre-state is not initial:\n{stdout}");
     assert!(stdout.contains("— Spock"), "stdout: {stdout}");
 
-    let out = spock().args(["prove", &spec, "--json"]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &spec, "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(12));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["outcome"]["kind"], "failed");
@@ -121,15 +121,20 @@ model m {
 "#,
     );
 
-    let out = spock().args(["check", &bad, "--symbolic", "--depth", "5"]).output().unwrap();
+    let out = spock()
+        .args(["check", "--ignore-expect", &bad, "--symbolic", "--depth", "5"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(12));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("invariant State::below_three is violated"), "stdout: {stdout}");
     assert!(stdout.contains("4 states"), "stdout: {stdout}");
     assert!(stdout.contains("— Spock"), "stdout: {stdout}");
 
-    let out =
-        spock().args(["check", &bad, "--symbolic", "--depth", "5", "--json"]).output().unwrap();
+    let out = spock()
+        .args(["check", "--ignore-expect", &bad, "--symbolic", "--depth", "5", "--json"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(12));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["mode"], "symbolic");
@@ -137,7 +142,10 @@ model m {
     assert_eq!(v["trace"].as_array().unwrap().len(), 4);
 
     // Within depth 2, x reaches at most 2 < 3 so symbolic check passes.
-    let out = spock().args(["check", &bad, "--symbolic", "--depth", "2"]).output().unwrap();
+    let out = spock()
+        .args(["check", "--ignore-expect", &bad, "--symbolic", "--depth", "2"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("ok, symbolic up to depth 2"), "stdout: {stdout}");
@@ -209,7 +217,8 @@ model unbounded {
 "#,
     );
 
-    let out = spock().args(["prove", &spec, "--model", "unbounded"]).output().unwrap();
+    let out =
+        spock().args(["prove", "--ignore-expect", &spec, "--model", "unbounded"]).output().unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -221,11 +230,11 @@ model unbounded {
     assert!(stdout.contains("unbounded: proved "), "stdout: {stdout}");
     assert!(stdout.contains('🖖'), "stdout: {stdout}");
 
-    // Finite `spock check` on the same unbound proof model gives the sharp two-way error.
-    let chk = spock().args(["check", &spec, "--model", "unbounded"]).output().unwrap();
-    assert_eq!(chk.status.code(), Some(150));
-    let stderr = String::from_utf8(chk.stderr).unwrap();
-    assert!(stderr.contains("spock prove"), "stderr: {stderr}");
+    // The shared suite automatically proves an abstract model with applicable obligations.
+    let chk =
+        spock().args(["check", "--ignore-expect", &spec, "--model", "unbounded"]).output().unwrap();
+    assert_eq!(chk.status.code(), Some(0), "{}", String::from_utf8_lossy(&chk.stderr));
+    assert!(String::from_utf8_lossy(&chk.stdout).contains("unbounded: proved "));
 }
 
 #[test]
@@ -254,7 +263,7 @@ model m {
 "#,
     );
 
-    let out = spock().args(["prove", &spec]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &spec]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
@@ -262,13 +271,15 @@ model m {
         "stdout: {stdout}"
     );
 
-    let out = spock().args(["prove", &spec, "--json"]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &spec, "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["unchecked"], serde_json::json!(["deadlock", "State::reaches_five"]));
 
-    let out =
-        spock().args(["check", &spec, "--symbolic", "--depth", "2", "--json"]).output().unwrap();
+    let out = spock()
+        .args(["check", "--ignore-expect", &spec, "--symbolic", "--depth", "2", "--json"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["unchecked"], serde_json::json!(["deadlock", "State::reaches_five"]));
@@ -298,7 +309,7 @@ model m {
 }
 "#,
     );
-    let out = spock().args(["prove", &split]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &split]).output().unwrap();
     assert_eq!(out.status.code(), Some(12));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("--> "), "expected source span for split conjunct:\n{stdout}");
@@ -322,7 +333,7 @@ model m {
 }
 "#,
     );
-    let out = spock().args(["prove", &liveness_only]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &liveness_only]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("nothing to prove (0 obligations"), "stdout:\n{stdout}");
@@ -361,7 +372,7 @@ model m {
 }
 "#,
     );
-    let out = spock().args(["prove", &vacuous]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &vacuous]).output().unwrap();
     assert_eq!(
         out.status.code(),
         Some(10),
@@ -398,22 +409,24 @@ model m {
 }
 "#,
     );
-    let out = spock().args(["prove", &weak]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &weak]).output().unwrap();
     assert_eq!(out.status.code(), Some(12));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains("triage: pre-state is unreachable within 6 steps (strengthen `inductive`)"),
         "stdout:\n{stdout}"
     );
-    let out_json = spock().args(["prove", &weak, "--json"]).output().unwrap();
+    let out_json = spock().args(["prove", "--ignore-expect", &weak, "--json"]).output().unwrap();
     assert_eq!(out_json.status.code(), Some(12));
     let v: Value = serde_json::from_slice(&out_json.stdout).unwrap();
     assert_eq!(v["failures"][0]["reachability"]["kind"], "unreachable");
     assert_eq!(v["failures"][0]["reachability"]["depth"], 6);
 
     // `--triage-depth 0` skips triage cleanly.
-    let out_no_triage =
-        spock().args(["prove", &weak, "--triage-depth", "0", "--json"]).output().unwrap();
+    let out_no_triage = spock()
+        .args(["prove", "--ignore-expect", &weak, "--triage-depth", "0", "--json"])
+        .output()
+        .unwrap();
     assert_eq!(out_no_triage.status.code(), Some(12));
     let v_off: Value = serde_json::from_slice(&out_no_triage.stdout).unwrap();
     assert!(v_off["failures"][0].get("reachability").is_none());
@@ -437,14 +450,14 @@ model m {
 }
 "#,
     );
-    let out = spock().args(["prove", &bug]).output().unwrap();
+    let out = spock().args(["prove", "--ignore-expect", &bug]).output().unwrap();
     assert_eq!(out.status.code(), Some(12));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains("triage: pre-state is reachable in 1 step (real bug):"),
         "stdout:\n{stdout}"
     );
-    let out_json = spock().args(["prove", &bug, "--json"]).output().unwrap();
+    let out_json = spock().args(["prove", "--ignore-expect", &bug, "--json"]).output().unwrap();
     assert_eq!(out_json.status.code(), Some(12));
     let v: Value = serde_json::from_slice(&out_json.stdout).unwrap();
     assert_eq!(v["failures"][0]["reachability"]["kind"], "reachable");

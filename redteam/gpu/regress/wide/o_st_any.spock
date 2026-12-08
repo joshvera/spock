@@ -7,6 +7,6 @@ impl State {
     action next(self) -> State { require self.k == 0; Self { s: self.s | {P { a: 9, b: true }}, k: 1, v: 5 } }
     action again(self) -> State { require self.k == 1; Self { ..self, k: 1 } }
     action step(self) -> State { any { self.next(), self.again() } }
-    fn inv(self) -> Bool { self.k == 0 || (any x in self.s { 10 / (x.a - 5) == 3 }) }
+    fn inv(self) -> Bool { self.k == 0 || (exists x in self.s { 10 / (x.a - 5) == 3 }) }
 }
 model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

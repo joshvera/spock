@@ -7,7 +7,7 @@ impl State {
     action next(self) -> State { any { self.incx(), any d in 1..=2 { self.incy(d) } } }
     // Every step is an incx step, or an incy(1) step: a step by incy(2) breaks it.
     fn only_small(self, next: State) -> Bool { steps_to(self.incx(), next) || steps_to(self.incy(1), next) }
-    fn any_step(self, next: State) -> Bool { steps_to(self.incx(), next) || (any d in 1..=2 { steps_to(self.incy(d), next) }) }
+    fn any_step(self, next: State) -> Bool { steps_to(self.incx(), next) || (exists d in 1..=2 { steps_to(self.incy(d), next) }) }
 }
 
 model small { init = State::init; next = State::next; step_properties = [State::only_small]; deadlock = false; }

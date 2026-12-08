@@ -94,7 +94,7 @@ fn collect_ty_consts(p: &Program, ty: ir::Ty, seen: &mut [bool], mut f: impl FnM
         }
         seen[t.index()] = true;
         match p.ty(t) {
-            ir::Type::Bool | ir::Type::Int | ir::Type::BitVec(_) => {}
+            ir::Type::Bool | ir::Type::Int | ir::Type::Nat | ir::Type::BitVec(_) => {}
             ir::Type::Range { lo, hi } => {
                 f(*lo);
                 f(*hi);

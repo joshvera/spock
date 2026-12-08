@@ -276,7 +276,7 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
     };
     match program.ty(ty) {
         Type::Bool => Value::Bool(w == Word::TRUE),
-        Type::Int | Type::Range { .. } => Value::Int(int_of(store, w)),
+        Type::Int | Type::Nat | Type::Range { .. } => Value::Int(int_of(store, w)),
         Type::BitVec(_) => Value::BitVec(crate::bitvec::read(store, w)),
         Type::Def(id) => match &program.def(*id).kind {
             TypeDefKind::Atoms(_) | TypeDefKind::Abstract => Value::Atom(*id, w.index()),

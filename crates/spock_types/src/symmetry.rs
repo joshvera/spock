@@ -81,7 +81,11 @@ impl<'a> Mentions<'a> {
                 continue;
             }
             match &self.program.tys[ty.index()] {
-                ir::Type::Bool | ir::Type::Int | ir::Type::Range { .. } | ir::Type::BitVec(_) => {}
+                ir::Type::Bool
+                | ir::Type::Int
+                | ir::Type::Nat
+                | ir::Type::Range { .. }
+                | ir::Type::BitVec(_) => {}
                 ir::Type::Set(t) | ir::Type::Seq(t) => todo.push(*t),
                 ir::Type::Map(k, v) => {
                     todo.push(*k);

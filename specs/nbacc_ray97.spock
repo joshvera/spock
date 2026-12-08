@@ -53,7 +53,7 @@ impl State {
 
     // Abort on a suspicion, or on a NO among the messages p had before this step.
     action sent_abort(self, p: Proc, before: Set<Msg>) -> State {
-        require self.fd[p] || any q: Proc { NoFrom(q) in before };
+        require self.fd[p] || exists q: Proc { NoFrom(q) in before };
         Self { ..self, pc: self.pc.update(p, Abort) }
     }
 

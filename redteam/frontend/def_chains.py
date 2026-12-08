@@ -19,7 +19,7 @@ Kinds (a _v suffix makes the invariant fail, so the counterexample's deep values
   consts        const C0: Int = C1 + 1; ..       consts_fn   const C0: Int = inc(C1); ..
   fns(_v)       fn f0(v: Int) -> Int { f1(v) } ..  (a call chain the engine inlines)
   fns_rec       the same chain closed into one cycle: recursive, so called and not inlined
-  binders       any v0 in 0..=0, v1 in 0..=0, .. { .. }, one quantifier with n binders
+  binders       exists v0 in 0..=0, v1 in 0..=0, .. { .. }, one quantifier with n binders
   and wide ones: match_wide (n arms), update_wide (n fields updated at once), tuple_wide (a
   tuple of n), invs_wide (n invariants), any_wide (n branches of a step's any).
 
@@ -58,7 +58,7 @@ import argparse, json, os, re, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import add_common_args, isolate_cache  # noqa: E402
+from common import add_common_args, isolate_cache, raw_command  # noqa: E402
 from deep_nesting import WASM_JS, RSSCAP  # noqa: E402
 
 KINDS = ("aliases,setalias,optalias,optalias_v,structs,structs_v,variants,variants_v,"
@@ -132,7 +132,7 @@ def spec(kind, n):
         state(out, "", "", "Self { ..self, x: 1 - self.x }", "f0(self.x) <= " + ("-1" if viol else "1"))
     elif k == "binders":
         bs = ", ".join(f"v{i} in 0..=0" for i in range(n))
-        state(out, "", "", "Self { ..self, x: 1 - self.x }", f"any {bs} {{ self.x <= {'0' if viol else '1'} }}")
+        state(out, "", "", "Self { ..self, x: 1 - self.x }", f"exists {bs} {{ self.x <= {'0' if viol else '1'} }}")
     elif k == "match_wide":
         arms = ", ".join(f"{i} => true" for i in range(n))
         state(out, ", y: 0..=100000000", ", y: 0", "Self { ..self, x: 1 - self.x }",
@@ -195,7 +195,7 @@ def cell(cmd, timeout, viol):
 def trace_back(spock, path, out_dir, timeout):
     """check --json's counterexample, fed back to `spock trace`: viol when it matches the failure."""
     try:
-        p = subprocess.run([spock, "check", "--json", "--no-cache", path], capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(raw_command([spock, "check", "--json", "--no-cache", path]), capture_output=True, text=True, timeout=timeout)
         r = json.loads(p.stdout)
     except (subprocess.TimeoutExpired, ValueError):
         return "rc?"
@@ -245,6 +245,7 @@ def main():
             cells = []
             for name, args in cmds.items():
                 cmd = ["node", "-e", WASM_JS, a.wasm, path] if name == "wasm" else [a.spock, args[0], path] + args[1:]
+                cmd = raw_command(cmd)
                 if a.max_rss_mb:
                     cmd = [sys.executable, RSSCAP, str(a.max_rss_mb), str(a.timeout)] + cmd
                 c, _ = cell(cmd, a.timeout + 30, viol)

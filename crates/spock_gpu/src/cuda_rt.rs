@@ -143,7 +143,7 @@ impl CudaApi {
         }
         macro_rules! sym {
             ($name:literal) => {{
-                let cname = CString::new($name).unwrap();
+                let cname = CString::new($name).map_err(|e| e.to_string())?;
                 // SAFETY: `handle` is a valid `dlopen` handle and `cname` is NUL-terminated.
                 let p = unsafe { dlsym(handle, cname.as_ptr()) };
                 if p.is_null() {
@@ -463,7 +463,7 @@ struct CudaMod<'a> {
 
 impl CudaMod<'_> {
     fn func(&self, name: &str) -> Result<CuFunction, String> {
-        let cname = CString::new(name).unwrap();
+        let cname = CString::new(name).map_err(|e| format!("kernel name {name:?}: {e}"))?;
         let mut f: CuFunction = ptr::null_mut();
         // SAFETY: `self.module` is a live `CUmodule` and `cname` is NUL-terminated.
         self.api.check(
@@ -1207,16 +1207,18 @@ fn run_quot32(
             let lg = (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
             (lg, st.next_count as usize)
         } else {
-            if scatter_mod.is_none() {
-                let ts = Instant::now();
-                let src_sc = emit_cuda_quot32_scatter(prog)?;
-                let (m, _, _, _) = compile_and_load(ctx, &src_sc, compile_budget)?;
-                let fs = m.func("expand_scatter")?;
-                let fi = m.func("insert_partitions")?;
-                lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
-                scatter_mod = Some((m, fs, fi));
-            }
-            let (_, f_scatter, f_insert) = scatter_mod.as_ref().unwrap();
+            let (_, f_scatter, f_insert) = match scatter_mod {
+                Some(ref loaded) => loaded,
+                None => {
+                    let ts = Instant::now();
+                    let src_sc = emit_cuda_quot32_scatter(prog)?;
+                    let (m, _, _, _) = compile_and_load(ctx, &src_sc, compile_budget)?;
+                    let fs = m.func("expand_scatter")?;
+                    let fi = m.func("insert_partitions")?;
+                    lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                    &*scatter_mod.insert((m, fs, fi))
+                }
+            };
             if scatter_buf.is_none() {
                 let tg = Instant::now();
                 scatter_slots =
@@ -1227,8 +1229,10 @@ fn run_quot32(
                 }
                 stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
             }
-            let sbuf = scatter_buf.as_ref().unwrap();
-            let bcbuf = bucket_counts_buf.as_ref().unwrap();
+            let (Some(sbuf), Some(bcbuf)) = (scatter_buf.as_ref(), bucket_counts_buf.as_ref())
+            else {
+                return Err("the scatter buffers were not allocated".to_owned());
+            };
             let slice_cap = scatter_slots / num_parts;
             let safe_gen_per_chunk = ((scatter_slots as f64) * 0.72) as usize;
             let mut chunk_limit =
@@ -1636,16 +1640,18 @@ fn run_inline63(
             let lg = (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
             (lg, st.next_count as usize)
         } else {
-            if scatter_mod.is_none() {
-                let ts = Instant::now();
-                let src_sc = emit_cuda_inline63_scatter(prog)?;
-                let (m, _, _, _) = compile_and_load(ctx, &src_sc, compile_budget)?;
-                let fs = m.func("expand_scatter_i63")?;
-                let fi = m.func("insert_partitions_i63")?;
-                lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
-                scatter_mod = Some((m, fs, fi));
-            }
-            let (_, f_scatter, f_insert) = scatter_mod.as_ref().unwrap();
+            let (_, f_scatter, f_insert) = match scatter_mod {
+                Some(ref loaded) => loaded,
+                None => {
+                    let ts = Instant::now();
+                    let src_sc = emit_cuda_inline63_scatter(prog)?;
+                    let (m, _, _, _) = compile_and_load(ctx, &src_sc, compile_budget)?;
+                    let fs = m.func("expand_scatter_i63")?;
+                    let fi = m.func("insert_partitions_i63")?;
+                    lazy_compile_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                    &*scatter_mod.insert((m, fs, fi))
+                }
+            };
             if scatter_buf.is_none() {
                 let tg = Instant::now();
                 scatter_slots =
@@ -1656,8 +1662,10 @@ fn run_inline63(
                 }
                 stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
             }
-            let sbuf = scatter_buf.as_ref().unwrap();
-            let bcbuf = bucket_counts_buf.as_ref().unwrap();
+            let (Some(sbuf), Some(bcbuf)) = (scatter_buf.as_ref(), bucket_counts_buf.as_ref())
+            else {
+                return Err("the scatter buffers were not allocated".to_owned());
+            };
             let slice_cap = scatter_slots / num_parts;
             let safe_gen_per_chunk = ((scatter_slots as f64) * 0.72) as usize;
             let mut chunk_limit =

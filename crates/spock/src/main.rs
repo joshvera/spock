@@ -1,38 +1,24 @@
-//! The `spock` command.
-//!
-//! `spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json]` checks a model
-//! of a `.spock` file with the compiled engine (RFD0001, RFD0004), and prints what it found:
-//! for people, or as RFD0003's JSON report. `--ir` prints the model's IR instead, for working on
-//! the engine. The exit codes are TLC's: 0 when nothing is violated, 10 a false assumption, 11
-//! a deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
-//!
-//! `spock trace X.spock RUN [--model NAME] [--json]` checks a trace of a system's run against
-//! the model (RFD0008): whether some behavior of the model matches it, and if none does, the
-//! first state of the trace no behavior explains, and why. It exits 0 when one matches, 14
-//! when none does, and 150 for an error in the spec or the trace, or while checking it.
-//!
-//! `spock test [PATHS...]` checks every model in the given `.spock` files and directories in
-//! parallel, comparing each outcome against its `expect` setting (default `ok`). It exits 0
-//! when every model matches, 1 when any fails, and 150 when no models can be run.
-//!
-//! `spock skill` prints spock's skill for coding agents, `SKILL.md`: how to write, check and
-//! trace specs, with when to use them.
-//!
-//! A check is answered from the cache when the same build checked the same model with the same
-//! options before (RFD0002): the output and exit code are the same, and a line on stderr says
-//! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
-//! it from the user's cache directory.
+//! The `spock` command. `check`, `prove`, `test` and bare `spock` run the same model suite
+//! (RFD0021): recursive `./spec` discovery or explicit paths, selection, one worker budget,
+//! and typed expectation assessment. `--ignore-expect` gives raw actual-outcome exits.
+//! `check`/`prove --json` keep each engine's actual report as JSON lines; `test --json` keeps
+//! the version-1 aggregate contract. `trace` never grades conformance by model expectations.
 
 mod arms;
 mod cases;
 mod cover_walks;
+mod fmt_cmd;
 mod generate;
 mod inputs;
 mod lint_arms;
 mod lint_cmd;
 mod lint_guard;
+mod proof_progress;
 mod prove;
 mod reach_cmd;
+mod source;
+mod specs;
+mod suite;
 mod test_cmd;
 mod trace;
 mod types_cmd;
@@ -42,7 +28,6 @@ mod walk_cmd;
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser as _;
-use spock_check::Cache;
 use spock_engine::{Options, Outcome};
 use spock_ir::Program;
 use spock_report::{Sources, json};
@@ -56,7 +41,7 @@ const SKILL: &str = include_str!("../SKILL.md");
 
 /// 🖖 Spock: a modern, statically typed, natively compiled model checking and proof language.
 ///
-/// With no subcommand, runs `spock test` across `.spock` files in the current directory
+/// With no subcommand, runs `spock test` across `.spock` files under `./spec`
 /// (or any paths and test options passed directly, as `spock`, `spock specs/`, or
 /// `spock --filter foo`).
 #[derive(clap::Parser)]
@@ -70,21 +55,19 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Check a model of a `.spock` file.
+    /// Check every selected model against its expectation; defaults to recursive ./spec.
     ///
-    /// The exit code is TLC's: 0 when nothing is violated, 10 a false assumption, 11 a
-    /// deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
-    /// A check is answered from the cache when the same build checked the same model with the
-    /// same options before (RFD0002). With `--symbolic`, runs bounded symbolic model checking
-    /// via SMT up to `--depth` steps (RFD0009).
+    /// --ignore-expect gives raw actual-outcome exits. --symbolic runs bounded symbolic
+    /// checking via SMT; eligible abstract models are automatically proved otherwise.
     Check(CheckArgs),
-    /// Prove a model's invariants by induction using an external SMT solver (RFD0009).
+    /// Format .spock files; without paths, recursively format ./spec.
     ///
-    /// Splits initiation, consecution (per action and conjunct), safety, and step properties
-    /// into independent SMT queries in parallel, decoding failures into concrete two-state
-    /// counterexamples to induction. Exits 0 when proved, 10 on false or contradictory
-    /// assumptions, 12 on an invariant/inductive failure, 13 on a step-property failure, 15 on
-    /// unknown/timeout, and 150 on an error.
+    /// Use --check for CI, or - to format stdin to stdout. Invalid source is never written.
+    Fmt(fmt_cmd::Args),
+    /// Prove every selected model by induction; defaults to recursive ./spec.
+    ///
+    /// Reports actual obligations, CTIs and unchecked requirements, and assesses each model's
+    /// expectation. --ignore-expect preserves raw proof outcome exits.
     Prove(prove::ProveArgs),
     /// Check a trace of a system's run against a model of a `.spock` file (RFD0008).
     ///
@@ -148,33 +131,33 @@ enum Cover {
 
 #[derive(clap::Args)]
 struct CheckArgs {
-    /// The `.spock` file.
-    spec: String,
-    /// The model to check, which a file with one model needn't name.
-    #[arg(long, value_name = "NAME")]
-    model: Option<String>,
-    /// Search with N threads [default: one per core].
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
-    workers: Option<u64>,
+    #[command(flatten)]
+    suite: suite::SuiteArgs,
     /// Stop with an error once N distinct states are found.
     #[arg(long, value_name = "N")]
     max_distinct: Option<u64>,
-    /// Print the report as JSON (RFD0003).
-    #[arg(long)]
-    json: bool,
-    /// Print the model's IR instead of checking it.
-    #[arg(long)]
+    /// Print the selected models' IR instead of checking them.
+    #[arg(long, conflicts_with_all = ["json", "quiet"])]
     ir: bool,
-    /// Check without the cache.
-    #[arg(long)]
-    no_cache: bool,
-    /// Keep the cache in DIR [default: $SPOCK_CACHE_DIR, else the user's cache directory].
-    #[arg(long, value_name = "DIR")]
-    cache_dir: Option<PathBuf>,
     /// Run GPU-accelerated bit-packed exact-state model checking when eligible (RFD0010),
     /// falling back to the CPU engine otherwise.
     #[arg(long, conflicts_with = "symbolic")]
     gpu: bool,
+    /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
+    #[arg(long)]
+    symbolic: bool,
+    /// Maximum step depth for `--symbolic` [default: 10].
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    depth: usize,
+    /// SMT solver for `--symbolic` (`z3` or `cvc5`).
+    #[arg(long, value_enum, default_value_t = prove::SolverArg::Z3)]
+    solver: prove::SolverArg,
+    /// Per-query solver timeout in seconds for `--symbolic` [default: 30].
+    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    timeout: u64,
+    /// Print the SMT-LIB2 transcript when running `--symbolic`.
+    #[arg(long)]
+    dump_smt: bool,
     /// After a check that passes, find a shortest behavior ending in a step of each action of
     /// `next`, and list the actions no reachable state takes: inputs for implementation tests
     /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Under a symmetry each
@@ -240,21 +223,6 @@ struct CheckArgs {
     /// The walk's action weights, `ACTION=N`, with `--walk-seed` (as `spock walk --weight`).
     #[arg(long = "walk-weight", value_name = "ACTION=N", requires = "walks")]
     walk_weights: Vec<String>,
-    /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
-    #[arg(long)]
-    symbolic: bool,
-    /// Maximum step depth for `--symbolic` [default: 10].
-    #[arg(long, value_name = "N", default_value_t = 10)]
-    depth: usize,
-    /// SMT solver for `--symbolic` (`z3` or `cvc5`).
-    #[arg(long, value_enum, default_value_t = prove::SolverArg::Z3)]
-    solver: prove::SolverArg,
-    /// Per-query solver timeout in seconds for `--symbolic` [default: 30].
-    #[arg(long, value_name = "SECS", default_value_t = 30)]
-    timeout: u64,
-    /// Print the SMT-LIB2 transcript when running `--symbolic`.
-    #[arg(long)]
-    dump_smt: bool,
     /// Also report each arm of the model's decisions (an `if` that isn't a `require`, a
     /// `match`, in actions and in the functions they call) and whether a reachable state's
     /// step takes it. Runs without the cache. A report of reach, not a test goal.
@@ -266,6 +234,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Check(args)) => check(args),
+        Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Prove(args)) => prove::run(args),
         Some(Command::Trace(args)) => trace::run(args),
         Some(Command::Types(args)) => types_cmd::run(args),
@@ -291,15 +260,28 @@ struct NotLoaded {
     location: Option<json::Location>,
 }
 
-/// The spec at `spec`, and its `model` (or its only model) as a program.
+/// The spec at `spec`, and its `model` (or its only model) as a program, with the root
+/// inferred from `spec` (RFD0020).
 fn load(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
-    load_with(spec, model, false).map(|(source, program, _)| (source, program))
+    load_with(spec, model, None, spock_types::Constants::Bound)
 }
 
-/// As [`load`], allowing unbound `type T;` and `const C: Ty;` for `spock prove` and
-/// `spock check --symbolic`.
-fn load_abstract(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
-    load_with(spec, model, true).map(|(source, program, _)| (source, program))
+/// Single-model tools use the same fixed import-root policy as suites (RFD0020).
+fn load_with_root(
+    spec: &str,
+    model: Option<&str>,
+    root: Option<&std::path::Path>,
+) -> Result<(String, Program), NotLoaded> {
+    load_with(spec, model, root, spock_types::Constants::Bound)
+}
+
+/// Prints a loaded model's warnings (a `symmetry` the code may break) to stderr.
+fn print_warnings(warnings: &[spock_types::Warning], spec: &str, source: &str) {
+    let color = in_color(&std::io::stderr());
+    for warning in warnings {
+        let one = std::slice::from_ref(&warning.diagnostic);
+        eprint!("{}", spock_report::diagnostics(one, spec, source, color));
+    }
 }
 
 /// The `warnings` of a JSON report (F0008, `warnings` in the checker's JSON): what the model
@@ -330,27 +312,43 @@ fn warnings_json(spec: &str, source: &str, warnings: &[spock_types::Warning]) ->
 fn load_with(
     spec: &str,
     model: Option<&str>,
-    allow_abstract: bool,
-) -> Result<(String, Program, Vec<spock_types::Warning>), NotLoaded> {
+    root: Option<&std::path::Path>,
+    constants: spock_types::Constants,
+) -> Result<(String, Program), NotLoaded> {
     let source = std::fs::read_to_string(spec).map_err(|err| NotLoaded {
         text: format!("{spec}: {err}\n"),
         message: err.to_string(),
         location: None,
     })?;
-    let diagnostics = match spock_types::load_warned(spec, &source, model, allow_abstract) {
-        Ok((program, warnings)) => {
-            let color = in_color(&std::io::stderr());
-            for warning in &warnings {
-                let one = std::slice::from_ref(&warning.diagnostic);
-                eprint!("{}", spock_report::diagnostics(one, spec, &source, color));
-            }
-            return Ok((source, program, warnings));
+    let root = match root {
+        Some(dir) => spock_types::SourceRoot::new(dir),
+        None => spock_types::SourceRoot::infer_on_disk(spec).map_err(|error| NotLoaded {
+            text: format!("{spec}: {error}\n"),
+            message: error.to_string(),
+            location: None,
+        })?,
+    };
+    let loaded = spock_types::load_entry(
+        spock_types::Entry { path: spec, source: &source, root: &root, files: &spock_report::Disk },
+        model,
+        constants,
+    );
+    let diagnostics = match loaded {
+        Ok(loaded) => {
+            print_warnings(&loaded.warnings, spec, &source);
+            return Ok((source, loaded.program));
         }
         Err(diagnostics) => diagnostics,
     };
     let text = spock_report::diagnostics(&diagnostics, spec, &source, in_color(&std::io::stderr()));
     // A report has one outcome, the first error; the text has every one.
-    let first = &diagnostics[0];
+    let Some(first) = diagnostics.first() else {
+        return Err(NotLoaded {
+            text: format!("{spec}: model loading failed without a diagnostic\n"),
+            message: "model loading failed without a diagnostic".to_owned(),
+            location: None,
+        });
+    };
     let location = Some(match &first.file {
         Some(path) if path != spec => {
             location(path, &std::fs::read_to_string(path).unwrap_or_default(), first.span)
@@ -361,41 +359,62 @@ fn load_with(
 }
 
 fn check(args: CheckArgs) -> ExitCode {
+    if !args.cover.is_empty() || args.arms {
+        return check_one(args);
+    }
+    if args.ir {
+        return suite::inspect(args.suite, args.symbolic);
+    }
+    let engine = if args.symbolic {
+        suite::run::Engine::Symbolic(suite::run::SymbolicSettings {
+            solver: args.solver.into(),
+            depth: args.depth,
+            timeout: std::time::Duration::from_secs(args.timeout),
+            dump_smt: args.dump_smt,
+        })
+    } else {
+        suite::run::Engine::Explicit {
+            gpu: args.gpu,
+            max_distinct: args.max_distinct,
+            proof: suite::run::ProofSettings::default(),
+        }
+    };
+    suite::execute(args.suite, engine, suite::CommandKind::Check)
+}
+
+/// `spock check --cover` and `--arms`: one model of one file, with raw exit codes. These
+/// modes report coverage, not an answer to grade against `expect` (RFD0021 suites don't run
+/// them).
+fn check_one(args: CheckArgs) -> ExitCode {
+    let suite = args.suite;
+    let [spec] = suite.paths.as_slice() else {
+        eprintln!("spock check: --cover and --arms check one .spock file");
+        return ExitCode::from(SPEC_ERROR);
+    };
+    let Some(spec) = spec.to_str() else {
+        eprintln!("spock check: the path isn't UTF-8");
+        return ExitCode::from(SPEC_ERROR);
+    };
     let defaults = Options::default();
     let options = Options {
-        workers: args.workers.map_or(defaults.workers, |n| n as usize),
+        workers: suite.workers.map_or(defaults.workers, |n| n as usize),
         progress: true,
         max_distinct: args.max_distinct,
         expected_distinct: None,
     };
-    let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
-    let spec = args.spec.as_str();
-    let loaded = load_with(spec, args.model.as_deref(), args.symbolic);
-    let (source, program, warnings) = match loaded {
+    let loaded = load_with(spec, suite.model.as_deref(), suite.root.as_deref(), spock_types::Constants::Bound);
+    let (source, program) = match loaded {
         Ok(loaded) => loaded,
         Err(not) => {
-            if args.json {
+            if suite.json {
                 let json =
-                    json::spec_error(spec, args.model.as_deref(), &not.message, not.location);
+                    json::spec_error(spec, suite.model.as_deref(), &not.message, not.location);
                 println!("{json}");
             }
             eprint!("{}", not.text);
             return ExitCode::from(SPEC_ERROR);
         }
     };
-    if args.ir {
-        println!("{program:#?}");
-        return ExitCode::SUCCESS;
-    }
-    if args.symbolic {
-        let options = spock_smt::SymbolicOptions {
-            solver: args.solver.into(),
-            depth: args.depth,
-            timeout: std::time::Duration::from_secs(args.timeout),
-            dump_smt: args.dump_smt,
-        };
-        return prove::run_symbolic(spec, &source, &program, options, args.json);
-    }
     if !args.cover.is_empty() {
         let cases = args.cases.as_deref();
         if args.walk_brief && args.walk_seed.is_some() {
@@ -418,34 +437,16 @@ fn check(args: CheckArgs) -> ExitCode {
         };
         if let Some(walks) = walks {
             let cover = families(&args.cover);
-            let out = match (args.json, args.walk_brief) {
+            let out = match (suite.json, args.walk_brief) {
                 (_, true) => cover_walks::Out::Brief,
                 (true, false) => cover_walks::Out::Json,
                 (false, false) => cover_walks::Out::Text,
             };
             return cover_walks::run(spec, &source, &program, &options, &cover, &walks, out);
         }
-        return check_cover(spec, &source, &program, &options, &args.cover, cases, args.json);
+        return check_cover(spec, &source, &program, &options, &args.cover, cases, suite.json);
     }
-    if args.arms {
-        return check_arms(spec, &source, &program, &options, args.json);
-    }
-    let cache = cache.as_deref().and_then(Cache::open);
-    let report = run_check(&program, &options, cache.as_ref(), args.gpu);
-    let color = in_color(&std::io::stdout());
-    let sources =
-        Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
-    if args.json {
-        let location = match &report.outcome {
-            Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
-            _ => None,
-        };
-        let warnings = warnings_json(spec, &source, &warnings);
-        println!("{}", json::report_warned(spec, &program, &report, location, &warnings));
-    } else {
-        print!("{}", spock_report::check(&sources, &report));
-    }
-    ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+    check_arms(spec, &source, &program, &options, suite.json)
 }
 
 /// `spock check --arms`: the model's answer, and which arms of its decisions the search took.
@@ -1012,54 +1013,6 @@ fn require_text(sources: &Sources, span: spock_ir::Span) -> Option<String> {
     source.get(span.lo as usize..span.hi as usize).map(str::to_string)
 }
 
-fn gpu_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Metal GPU"
-    } else if cfg!(target_os = "linux") {
-        "CUDA GPU"
-    } else {
-        "GPU"
-    }
-}
-
-fn run_check(
-    program: &Program,
-    options: &Options,
-    cache: Option<&Cache>,
-    gpu: bool,
-) -> spock_engine::Report {
-    if gpu {
-        let label = gpu_label();
-        match spock_gpu::check(program, options, spock_gpu::Backend::Auto) {
-            Ok(spock_gpu::GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu }) => {
-                let words = if stats.state_words == 1 { "word" } else { "words" };
-                if replayed_on_cpu {
-                    eprintln!(
-                        "spock: checked on {label} ({} {words}, {}b ints; replayed on CPU)",
-                        stats.state_words, int_bits
-                    );
-                } else {
-                    eprintln!(
-                        "spock: checked on {label} ({} {words}, {}b ints, jit {:.1} ms, bfs {:.1} ms)",
-                        stats.state_words, int_bits, stats.compile_ms, stats.bfs_ms
-                    );
-                }
-                return report;
-            }
-            Ok(spock_gpu::GpuCheckResult::Ineligible(why)) => {
-                eprintln!("spock: GPU ineligible ({why}); falling back to CPU engine");
-            }
-            Err(err) => {
-                eprintln!("spock: GPU unavailable ({err}); falling back to CPU engine");
-            }
-        }
-    }
-    let checked = spock_check::check(program, options, cache);
-    if let Some(note) = checked.source.note() {
-        eprintln!("spock: {note}");
-    }
-    checked.report
-}
 
 /// Where `span` is in the spec or a file it uses, for a report.
 fn span_location(sources: &Sources, span: spock_ir::Span) -> Option<json::Location> {

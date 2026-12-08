@@ -62,7 +62,13 @@ fn counter_spec_itself_holds() {
 ```
 
 Relative spec paths like `"specs/counter.spock"` resolve from the current directory or walk
-up from `CARGO_MANIFEST_DIR` to the Cargo workspace root automatically.
+up from `CARGO_MANIFEST_DIR` to the Cargo workspace root automatically. On main, a spec's
+`use`s are read from the source root inferred from that path, as `spock check` infers it
+without `--root`: its nearest `spec` ancestor, else its directory (RFD0020).
+
+`assert_model_ok` asserts that the explicit-state check's actual outcome is ok. It doesn't
+read the model's `expect` or prove abstract models; check bug models and suites with
+`spock check` or `spock test`, which grade `expect` (RFD0021).
 
 To compose with an existing `tracing_subscriber` pipeline or translate existing domain
 events and span fields without adding `target: "spock"` calls, use `spock_trace::tracing::Layer`:

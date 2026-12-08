@@ -14,7 +14,7 @@ impl State {
         Self { ..self, on: true }
     }
     fn total(self) -> Bool {
-        let succ = { x for x: Node if any y: Node { (x, y) in self.r } }; all n: Node { n in succ }
+        let succ = { x for x: Node if exists y: Node { (x, y) in self.r } }; all n: Node { n in succ }
     }
     fn irreflexive(self) -> Bool { all p in self.r { p.0 != p.1 } }
     fn asymmetric(self) -> Bool { all p in self.r { !((p.1, p.0) in self.r) } }

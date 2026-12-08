@@ -236,7 +236,7 @@ output.addEventListener('click', (event) => {
 // ── The editor ──────────────────────────────────────────────────────────────────────────────
 
 const KEYWORDS =
-  /\b(use|const|type|enum|struct|impl|fn|action|spec|model|let|require|any|all|in|if|else|match|for|self|Self|true|false|via)\b/g;
+  /\b(use|const|type|enum|struct|impl|fn|action|spec|model|let|require|any|all|exists|choose|as|in|if|else|match|for|self|Self|true|false|via)\b/g;
 
 /** The line spock pointed at, marked until the spec changes. */
 let marked = null;

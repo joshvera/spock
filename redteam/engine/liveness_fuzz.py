@@ -14,7 +14,7 @@ import random, sys, subprocess, json, os
 import argparse, concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import add_common_args, isolate_cache, out_dir
+from common import add_common_args, isolate_cache, out_dir, raw_command
 
 S = None
 OUT = None
@@ -87,7 +87,7 @@ def gen(seed):
 
 def verdict(binary, path, m):
     try:
-        p = subprocess.run([binary, "check", path, "--model", m, "--no-cache", "--json", "--workers", "2"], capture_output=True, text=True, timeout=20)
+        p = subprocess.run(raw_command([binary, "check", path, "--model", m, "--no-cache", "--json", "--workers", "2"]), capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired:
         return "TIMEOUT"
     try:

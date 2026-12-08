@@ -14,9 +14,9 @@ import re
 
 # --- lexing, as crates/spock_syntax/src/lexer.rs does -------------------------------------
 
-KEYWORDS = {"action", "all", "any", "as", "choose", "const", "else", "false", "fn", "for",
-            "if", "impl", "in", "let", "match", "model", "require", "self", "spec", "struct",
-            "true", "type", "use"}
+KEYWORDS = {"action", "all", "any", "as", "choose", "const", "else", "exists", "false", "fn",
+            "for", "if", "impl", "in", "let", "match", "model", "require", "self", "spec",
+            "struct", "true", "type", "use"}
 ITEM_KEYWORDS = {"use", "const", "type", "struct", "impl", "fn", "action", "spec", "model"}
 PUNCTS = sorted(["{", "}", "(", ")", "[", "]", "<", ">", ",", ";", ":", "::", ".", "..", "..=",
                  "->", "=>", "==>", "==", "!=", "<=", ">=", "=", "!", "&&", "||", "|", "&",
@@ -387,7 +387,7 @@ def decls(closure):
             "globals": globals_, "dup_ctors": dup}
 
 
-BINDER_KEYWORDS = {"all", "any", "choose", "for", "random"}
+BINDER_KEYWORDS = {"all", "any", "choose", "exists", "for", "random"}
 OPERAND_END = {")", "]", "}", ">"}  # `>` ends a type: `any s: Set<R> { .. }`
 
 

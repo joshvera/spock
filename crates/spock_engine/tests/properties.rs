@@ -29,7 +29,7 @@ fn spec(init: &str, step: &str, model: &str) -> Report {
             fn always_small() -> Temporal {{ always(State::small) }}
             fn always_up() -> Temporal {{ always(State::up) }}
             fn not_two_or_three() -> Temporal {{ all i in 2..=3 {{ always(|s: State| s.x != i) }} }}
-            fn at_most_two() -> Temporal {{ always(any i in 0..=2 {{ |s: State| s.x == i }}) }}
+            fn at_most_two() -> Temporal {{ always(exists i in 0..=2 {{ |s: State| s.x == i }}) }}
             fn small_and_done() -> Temporal {{
                 always(State::small) && eventually(|s: State| s.x == 4)
             }}
@@ -221,9 +221,9 @@ fn a_formula_means_what_its_operators_mean() {
         ("always(State::small && !State::is_one)", vec![0, 1]),
         ("always(State::odd ==> State::is_one)", vec![0, 1, 2, 3]),
         ("always(all i in 3..=4 { |s: State| s.x != i })", vec![0, 1, 2, 3]),
-        ("always(any i in 0..=1 { |s: State| s.x == i })", vec![0, 1, 2]),
+        ("always(exists i in 0..=1 { |s: State| s.x == i })", vec![0, 1, 2]),
         // A binder's domain may name an earlier binder.
-        ("all n in 3..=3 { always(any j in 0..n { |s: State| s.x == j }) }", vec![0, 1, 2, 3]),
+        ("all n in 3..=3 { always(exists j in 0..n { |s: State| s.x == j }) }", vec![0, 1, 2, 3]),
     ];
     for (formula, expected) in cases {
         assert_eq!(first_failure(formula), expected, "{formula}");

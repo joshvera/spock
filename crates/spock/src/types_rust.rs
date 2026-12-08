@@ -629,7 +629,8 @@ impl Gen<'_> {
         let program = self.program;
         Ok(match program.ty(ty) {
             Type::Bool => "bool".into(),
-            Type::Int | Type::Range { .. } => "i64".into(),
+            // A `Nat` is an `Int` the engine holds in 64 bits and never negative (RFD0018).
+            Type::Int | Type::Nat | Type::Range { .. } => "i64".into(),
             Type::BitVec(_) => {
                 self.uses_bitvec = true;
                 "BitVec".into()

@@ -24,7 +24,7 @@ impl State {
     action n_choose(self) -> State { any { self.step(), self.choose_big() } }
     action n_bind(self) -> State { any { self.step(), self.bind_big() } }
     fn all_1e6(self) -> Bool { all i in 0..=1000000 { i >= 0 } }
-    fn any_30k(self) -> Bool { any i in 0..=30000 { i == self.x + 30000 } }
+    fn any_30k(self) -> Bool { exists i in 0..=30000 { i == self.x + 30000 } }
 }
 model all_1e6 { init = State::init; next = State::step; invariants = [State::all_1e6]; deadlock = false; }
 model any_30k { init = State::init; next = State::step; invariants = [State::any_30k]; deadlock = false; }

@@ -172,7 +172,7 @@ export function landing(): string {
 <main>
   <section class="results" aria-labelledby="walkthrough">
     <h2 id="walkthrough">From a draft spec to a proof</h2>
-    <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is verbatim output from spock ${WALKTHROUGH_VERSION}. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
+    <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is a historical transcript from spock ${WALKTHROUGH_VERSION}, not a fresh main run. Main also grades model expectations and adds summaries; <a href="https://github.com/leostera/spock/blob/main/docs/migration.md">see the migration guide</a> for raw exits and new syntax. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
     ${walkthrough()}
   </section>
 
@@ -182,7 +182,7 @@ export function landing(): string {
     <h2 id="speed">Every state, exactly, fast</h2>
     <p>Models compile to native code with Cranelift, and states are stored whole rather than as hashes, so two states never collide. <code>--gpu</code> runs the same search on Apple Silicon through Metal or on NVIDIA GPUs through CUDA, and falls back to the CPU for anything it cannot take.</p>
     ${compareCard()}
-    <p>Verdicts and distinct-state counts match TLC on 176/176 models, and every release reruns 179/179 models against the previous baseline.</p>
+    <p>Recorded corpus runs include 176/176 TLC comparisons and 179/179 comparisons against an earlier Spock baseline. These historical figures do not validate a newer main build or replace its release checks.</p>
   </section>
 
   <section class="results" aria-labelledby="traces">

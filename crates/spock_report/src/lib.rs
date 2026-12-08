@@ -246,6 +246,13 @@ mod tests {
         fn read(&self, path: &str) -> Result<String, String> {
             self.0.get(path).map(|s| (*s).to_owned()).ok_or_else(|| format!("missing {path}"))
         }
+
+        fn identity(
+            &self,
+            path: &str,
+        ) -> Result<spock_syntax::FileIdentity, spock_syntax::FileIdentityError> {
+            Ok(spock_syntax::FileIdentity::lexical(path))
+        }
     }
 
     #[test]

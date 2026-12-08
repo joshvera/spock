@@ -131,11 +131,11 @@ impl State {
     }
 
     fn agreement(self) -> Bool {
-        !any i: Proc, j: Proc { self.pc[i] == Commit && self.pc[j] == Abort }
+        !exists i: Proc, j: Proc { self.pc[i] == Commit && self.pc[j] == Abort }
     }
 
     fn some_no(self) -> Bool {
-        any i: Proc { self.pc[i] == No }
+        exists i: Proc { self.pc[i] == No }
     }
 
     fn none_committed(self) -> Bool {

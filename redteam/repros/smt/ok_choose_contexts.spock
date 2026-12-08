@@ -9,7 +9,7 @@ impl State {
     fn via_and(self) -> Bool { !(3 in self.s) || (choose y in self.s { y >= 3 }) == 3 }
     fn via_match(self) -> Bool { (match self.o { Some(v) => choose y in self.s { y >= v }, None => 0 }) >= 0 }
     fn via_action(self) -> Bool { self.k >= 0 }
-    fn via_exists(self) -> Bool { any x in self.s { (choose y in self.s { y >= x }) == x } }
+    fn via_exists(self) -> Bool { exists x in self.s { (choose y in self.s { y >= x }) == x } }
     fn via_let(self) -> Bool { all x in self.s { let m = choose y in self.s { y >= x }; m >= x } }
     fn via_nested(self) -> Bool { all x in self.s { all z in self.s { (choose y in self.s { y >= x && y >= z }) >= x } } }
 }

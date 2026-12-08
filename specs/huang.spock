@@ -52,7 +52,7 @@ fn half(p: Rational) -> Rational {
 }
 
 fn is_dyadic_rational(r: Rational) -> Bool {
-    any i in 0..=r.den { pow2(i) == r.den }
+    exists i in 0..=r.den { pow2(i) == r.den }
 }
 
 fn pow2(i: Int) -> Int {

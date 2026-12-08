@@ -6,7 +6,7 @@ impl State {
     action a0(self) -> State { any v1: Node { any v2: Node { Self { ..self, t: self.t } } } }
     action a1(self) -> State { Self { ..self, b: !self.b } }
     action next(self) -> State { any { self.a0(), self.a1() } }
-    fn inv0(self) -> Bool { ({ v4 for v4: Node if any v5 in self.s { self.b } } != { v6.0 for v6 in self.r if v6.1 == A }) }
+    fn inv0(self) -> Bool { ({ v4 for v4: Node if exists v5 in self.s { self.b } } != { v6.0 for v6 in self.r if v6.1 == A }) }
 }
 model every { init = State::init; next = State::next; deadlock = false; invariants = [State::inv0]; }
 model size1 { type Node = {n1}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0]; }

@@ -180,7 +180,7 @@ impl Mentions {
 
     pub(crate) fn ty(&self, program: &Program, ty: Ty) -> bool {
         match program.ty(ty) {
-            Type::Bool | Type::Int | Type::Range { .. } | Type::BitVec(_) => false,
+            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } | Type::BitVec(_) => false,
             Type::Def(id) => self.defs[id.index()],
             Type::Set(t) | Type::Seq(t) => self.ty(program, *t),
             Type::Map(k, v) => self.ty(program, *k) || self.ty(program, *v),

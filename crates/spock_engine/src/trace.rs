@@ -1243,7 +1243,8 @@ impl Reader<'_, '_, '_> {
 ///
 /// Not whether an integer is within its range, or a map's key within its key type: a state
 /// with one that isn't is outside its types, which is the model's to say, and its word is
-/// still an integer's.
+/// still an integer's. A `Nat` is different: no `Nat` is ever negative, which the engine relies
+/// on (RFD0018), so a negative one doesn't fit.
 fn fits(program: &Program, value: &Value, ty: Ty) -> bool {
     let all = |values: &[Value], fields: &[spock_ir::Field]| {
         values.len() == fields.len()
@@ -1252,6 +1253,7 @@ fn fits(program: &Program, value: &Value, ty: Ty) -> bool {
     match (value, program.ty(ty)) {
         (Value::Bool(_), Type::Bool) => true,
         (Value::Int(_), Type::Int | Type::Range { .. }) => true,
+        (Value::Int(n), Type::Nat) => *n >= 0,
         (Value::BitVec(v), Type::BitVec(ty)) => v.ty() == *ty,
         (Value::Atom(of, i), Type::Def(id)) => {
             of == id

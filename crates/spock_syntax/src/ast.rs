@@ -59,13 +59,13 @@ impl Item {
     }
 }
 
-/// `use consensus { type Value = Value; }` or `use paxos as small { const N = 1; }`: the items
-/// of another file of the same directory, named `consensus::X`, with the types and constants
-/// it leaves to a model given in terms of this file's.
+/// `use consensus { type Value = Value; }` or `use lib/paxos as small { const N = 1; }`: the
+/// items of another file under the source root (RFD0020), named `consensus::X`, with the types
+/// and constants it leaves to a model given in terms of this file's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UseItem {
-    /// The file, without `.spock`.
-    pub file: Ident,
+    /// The used module's path from the root, without `.spock`.
+    pub module: ModulePath,
     /// `as small`, if written.
     pub alias: Option<Ident>,
     pub givens: Vec<Given>,
@@ -73,9 +73,34 @@ pub struct UseItem {
 }
 
 impl UseItem {
-    /// The name the file's items are qualified with: the alias, or the file's name.
+    /// The name the module's items are qualified with: the alias, or the module's file name
+    /// (`a` for `use lib/a;`).
     pub fn name(&self) -> &Ident {
-        self.alias.as_ref().unwrap_or(&self.file)
+        self.alias.as_ref().unwrap_or(&self.module.file)
+    }
+}
+
+/// `consensus` or `lib/paxos`: identifiers separated by `/`, naming `lib/paxos.spock` under
+/// the source root. The grammar has no way to write `..` or a leading `/`, so a module path
+/// never leaves the root lexically (RFD0020).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModulePath {
+    /// The directories under the root, outermost first: `lib` of `lib/paxos`.
+    pub dirs: Vec<Ident>,
+    /// The file's name, without `.spock`: `paxos` of `lib/paxos`.
+    pub file: Ident,
+    pub span: Span,
+}
+
+impl ModulePath {
+    /// The segments, outermost first, the file's name last.
+    pub fn segments(&self) -> impl Iterator<Item = &Ident> {
+        self.dirs.iter().chain(std::iter::once(&self.file))
+    }
+
+    /// The path as written: `lib/paxos`.
+    pub fn text(&self) -> String {
+        self.segments().map(|s| s.text.as_str()).collect::<Vec<_>>().join("/")
     }
 }
 
@@ -352,14 +377,19 @@ pub enum ExprKind {
         changes: u32,
         body: Block,
     },
-    /// `all binders { body }`, `any binders { body }`, `choose binder { body }`.
+    /// `all binders { body }`, `exists binders { body }`, `choose binder { body }`.
     Quant {
         quant: Quant,
         binders: Vec<Binder>,
         body: Block,
     },
-    /// `any { a, b }`: every branch's successors.
-    AnyOf(Vec<Expr>),
+    /// `any { a, b }`, `any x: X { a(x), b(x) }` or `any x: X { let y = f(x); step }`: a
+    /// nondeterministic choice of steps, for every binding of the binders (none in the first
+    /// form) and every arm, all from the same state.
+    Any {
+        binders: Vec<Binder>,
+        body: AnyBody,
+    },
     /// `random x in set { state }`: one draw with a pure outcome per element.
     Random {
         name: Ident,
@@ -379,10 +409,22 @@ pub struct Arg {
     pub value: Expr,
 }
 
+/// What an `any` chooses between, inside its braces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnyBody {
+    /// `a, b`: each arm is a step, or a block `{ ..; step }` of its own. An `any` without
+    /// binders always has arms, at least one.
+    Arms(Vec<Expr>),
+    /// `let y = f(x); step`, or a single step: the braces are the block's. Only an `any` with
+    /// binders has one.
+    Block(Block),
+}
+
+/// A Boolean quantifier, or `choose`. Nondeterministic choice is [`ExprKind::Any`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quant {
     All,
-    Any,
+    Exists,
     Choose,
 }
 
@@ -583,8 +625,15 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
         | ExprKind::Path(_)
         | ExprKind::SelfValue
         | ExprKind::Hole => {}
-        ExprKind::Tuple(v) | ExprKind::Set(v) | ExprKind::Seq(v) | ExprKind::AnyOf(v) => {
+        ExprKind::Tuple(v) | ExprKind::Set(v) | ExprKind::Seq(v) => {
             push_exprs(work, v);
+        }
+        ExprKind::Any { binders, body } => {
+            push_binders(work, binders);
+            match body {
+                AnyBody::Arms(arms) => push_exprs(work, arms),
+                AnyBody::Block(block) => push_block(work, block),
+            }
         }
         ExprKind::SetOf { value, binders, filter } => {
             push_expr(work, *value);

@@ -105,7 +105,7 @@ impl State {
             | { self.claimed_sequence[w] for w: Writer };
         choose max in candidates {
             self.is_published(max)
-                ==> !any w: Writer {
+                ==> !exists w: Writer {
                     self.claimed_sequence[w] == max + 1
                         && self.is_published(self.claimed_sequence[w])
                 }

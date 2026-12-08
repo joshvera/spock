@@ -477,7 +477,7 @@ class Translator:
             dom = X(1)
             x, env2 = self.bind(a[0], env)
             body = self.expr(a[2], env2, ctx)
-            kw = {"EXISTS3": "any", "FORALL3": "all", "CHOOSE3": "choose"}[o]
+            kw = {"EXISTS3": "exists", "FORALL3": "all", "CHOOSE3": "choose"}[o]
             return f"({kw} {x} in {self.paren(dom)} {{ {body} }})"
         # functions, records, tuples, sequences
         if o == "FUN_CTOR":

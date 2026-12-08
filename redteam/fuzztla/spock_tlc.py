@@ -68,7 +68,7 @@ def check(out, text):
         os.makedirs(keep, exist_ok=True)
         h = hashlib.sha256(text.encode()).hexdigest()[:16]
         shutil.copy(out, os.path.join(keep, h + ".spock"))
-    proc = subprocess.run([spock_binary(), "check", out, "--json", "--workers", "1"],
+    proc = subprocess.run([spock_binary(), "check", out, "--json", "--workers", "1", "--ignore-expect"],
                           capture_output=True, text=True, preexec_fn=limit_memory)
     try:
         return json.loads(proc.stdout), proc.returncode

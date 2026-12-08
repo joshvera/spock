@@ -1,7 +1,7 @@
 //! `spock trace`: a trace of a system's run, checked against a model (RFD0008), and what the
 //! check found, for people or as RFD0003's JSON report.
 
-use std::{io::Read as _, process::ExitCode};
+use std::{io::Read as _, path::PathBuf, process::ExitCode};
 
 use spock_ir::{Program, Trace};
 
@@ -11,7 +11,7 @@ use spock_report::{
     json::{ProbeJudged, Strict, TraceCoverage},
 };
 
-use crate::{SPEC_ERROR, in_color, load, location};
+use crate::{SPEC_ERROR, in_color, load, load_with_root, location};
 
 mod session;
 
@@ -111,6 +111,9 @@ pub struct TraceArgs {
     /// The model to check the trace against, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
+    /// Resolve every `use` from DIR instead of the entry's inferred source root.
+    #[arg(long, value_name = "DIR")]
+    root: Option<PathBuf>,
     /// Stop with an error when the run could be in more than N states at one of the trace's
     /// [default: 1000000].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
@@ -177,7 +180,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
         eprint!("{text}");
         ExitCode::from(SPEC_ERROR)
     };
-    let (source, program) = match load(spec, model) {
+    let (source, program) = match load_with_root(spec, model, args.root.as_deref()) {
         Ok(loaded) => loaded,
         Err(not) => return cannot(&not.message, not.location, &not.text),
     };

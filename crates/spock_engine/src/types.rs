@@ -213,7 +213,7 @@ fn field_types(def: &TypeDef) -> Box<dyn Iterator<Item = Ty> + '_> {
 /// Whether a value of `ty` can hold a range, given which named types can.
 fn holds_range(program: &Program, ty: Ty, holds: &[bool]) -> bool {
     match program.ty(ty) {
-        Type::Bool | Type::Int | Type::BitVec(_) => false,
+        Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => false,
         Type::Range { .. } => true,
         Type::Def(id) => holds[id.index()],
         Type::Set(t) | Type::Seq(t) => holds_range(program, *t, holds),
@@ -233,7 +233,9 @@ impl<B: Fn(ConstId) -> i64> Planner<'_, B> {
     /// What to check in a value of `ty`, if anything.
     fn plan(&self, ty: Ty) -> Option<Plan> {
         match self.program.ty(ty) {
-            Type::Bool | Type::Int | Type::BitVec(_) => None,
+            // A `Nat` is never negative by construction (`Builtin::ToNat`), so there's nothing
+            // to check on a state.
+            Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => None,
             Type::Range { lo, hi } => Some(Plan::Range((self.bound)(*lo), (self.bound)(*hi))),
             Type::Def(id) => self.holds[id.index()].then_some(Plan::Def(*id)),
             Type::Set(t) | Type::Seq(t) => self.plan(*t).map(|p| Plan::Elements(Box::new(p))),

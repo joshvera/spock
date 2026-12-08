@@ -159,7 +159,7 @@ fn collect_observed_paths(
 }
 
 /// Where an error is: a file, and a 1-based line and column.
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Location {
     pub file: String,
     pub line: usize,
@@ -172,6 +172,20 @@ impl Location {
         let (line, column) = spock_syntax::line_col(source, lo);
         Location { file: path.to_owned(), line, column }
     }
+}
+
+/// How a suite graded one model's actual report: what the model's `expect` asked for, whether
+/// the actual outcome met it, and whether the case passed under the run's grading (RFD0021).
+/// It is written next to the actual report's fields and never changes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Assessment {
+    /// The model's expectation, as `expect = ..;` writes it; null when the model didn't load.
+    pub expected: Option<String>,
+    /// Whether the actual outcome is a complete answer that meets `expected`.
+    pub expectation_matched: bool,
+    /// Whether the case passed: `expectation_matched`, or with `--ignore-expect`, a successful
+    /// actual outcome.
+    pub passed: bool,
 }
 
 #[derive(Serialize)]
@@ -204,6 +218,8 @@ struct Json<'a> {
     /// The action and arguments of that step, unless it is a stutter.
     #[serde(skip_serializing_if = "Option::is_none")]
     back_step: Option<BackStep<'a>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    assessment: Option<&'a Assessment>,
     /// What the model may get wrong without failing to load (F0008): on reports that carry
     /// it, always present.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,7 +262,20 @@ pub fn report(
     report: &Report,
     location: Option<Location>,
 ) -> String {
-    reported(spec, program, report, location, None)
+    reported(spec, program, report, location, None, None)
+}
+
+/// [`report`], with how a suite graded it written next to the actual outcome, and the
+/// `warnings` the model loaded with (F0008, `warnings` in the checker's JSON).
+pub fn report_assessed(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+    warnings: Option<&serde_json::Value>,
+) -> String {
+    reported(spec, program, report, location, assessment, warnings)
 }
 
 /// [`report`], with the `warnings` the model loaded with (F0008, `warnings` in the checker's
@@ -258,7 +287,7 @@ pub fn report_warned(
     location: Option<Location>,
     warnings: &serde_json::Value,
 ) -> String {
-    reported(spec, program, report, location, Some(warnings))
+    reported(spec, program, report, location, None, Some(warnings))
 }
 
 fn reported(
@@ -266,6 +295,7 @@ fn reported(
     program: &Program,
     report: &Report,
     location: Option<Location>,
+    assessment: Option<&Assessment>,
     warnings: Option<&serde_json::Value>,
 ) -> String {
     let outcome = match &report.outcome {
@@ -311,6 +341,7 @@ fn reported(
         },
         back_to,
         back_step,
+        assessment,
         warnings,
     };
     to_string(&json)
@@ -625,6 +656,17 @@ pub fn spec_error(
     message: &str,
     location: Option<Location>,
 ) -> String {
+    spec_error_assessed(spec, model, message, location, None)
+}
+
+/// [`spec_error`], with how a suite graded it.
+pub fn spec_error_assessed(
+    spec: &str,
+    model: Option<&str>,
+    message: &str,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+) -> String {
     let json = Json {
         version: 1,
         spec,
@@ -641,6 +683,7 @@ pub fn spec_error(
         trace_kind: None,
         back_to: None,
         back_step: None,
+        assessment,
         warnings: None,
     };
     to_string(&json)
@@ -681,6 +724,17 @@ pub fn symbolic_report(
     report: &SymbolicReport,
     location: Option<Location>,
 ) -> String {
+    symbolic_report_assessed(spec, program, report, location, None)
+}
+
+/// [`symbolic_report`], with how a suite graded it.
+pub fn symbolic_report_assessed(
+    spec: &str,
+    program: &Program,
+    report: &SymbolicReport,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+) -> String {
     #[derive(Serialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
     enum SymKind<'a> {
@@ -702,6 +756,8 @@ pub fn symbolic_report(
         seconds: f64,
         unchecked: Vec<String>,
         trace: Vec<Step<'a>>,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        assessment: Option<&'a Assessment>,
     }
     let (outcome, states): (SymKind<'_>, Vec<State>) = match &report.outcome {
         SymbolicOutcome::Ok => (SymKind::Ok, Vec::new()),
@@ -730,6 +786,7 @@ pub fn symbolic_report(
         seconds: report.elapsed.as_secs_f64(),
         unchecked: crate::smt_unchecked(program),
         trace,
+        assessment,
     })
 }
 
@@ -758,6 +815,8 @@ struct ProveJson<'a> {
     failures: Vec<JsonFailure<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unknowns: Vec<JsonUnknown<'a>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    assessment: Option<&'a Assessment>,
 }
 
 #[derive(Serialize)]
@@ -820,6 +879,17 @@ pub fn prove_error(
     message: &str,
     location: Option<Location>,
 ) -> String {
+    prove_error_assessed(spec, model, message, location, None)
+}
+
+/// [`prove_error`], with how a suite graded it.
+pub fn prove_error_assessed(
+    spec: &str,
+    model: Option<&str>,
+    message: &str,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+) -> String {
     to_string(&ProveJson {
         version: 1,
         spec,
@@ -833,6 +903,7 @@ pub fn prove_error(
         unchecked: Vec::new(),
         failures: Vec::new(),
         unknowns: Vec::new(),
+        assessment,
     })
 }
 
@@ -843,6 +914,18 @@ pub fn prove_report(
     report: &ProveReport,
     triage: &[Option<CtiReachability>],
     location: Option<Location>,
+) -> String {
+    prove_report_assessed(spec, program, report, triage, location, None)
+}
+
+/// [`prove_report`], with how a suite graded it.
+pub fn prove_report_assessed(
+    spec: &str,
+    program: &Program,
+    report: &ProveReport,
+    triage: &[Option<CtiReachability>],
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
 ) -> String {
     fn map_unknowns(us: &[UnknownObligation]) -> Vec<JsonUnknown<'_>> {
         us.iter()
@@ -916,6 +999,7 @@ pub fn prove_report(
         unchecked: crate::smt_unchecked(program),
         failures,
         unknowns,
+        assessment,
     })
 }
 

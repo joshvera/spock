@@ -111,10 +111,10 @@ impl State {
     // With phase 1b messages from a majority, the leader proposes the value of the highest
     // vote among them, or Aborted when none of them has voted.
     action phase2a(self, bal: Ballot, rm: RM) -> State {
-        require !any m in self.phase2a { m.bal == bal && m.ins == rm };
+        require !exists m in self.phase2a { m.bal == bal && m.ins == rm };
         any ms in MAJORITIES {
             let mset = { m for m in self.phase1b if m.ins == rm && m.mbal == bal && m.acc in ms };
-            require all acc in ms { any m in mset { m.acc == acc } };
+            require all acc in ms { exists m in mset { m.acc == acc } };
             let maxbal = { m.bal for m in mset }.max();
             // Votes in one ballot are for one value, so any vote in maxbal will do.
             let val = match (choose m in mset { m.bal == maxbal }).val {
@@ -132,7 +132,7 @@ impl State {
                 Self { ..self, decisions: self.decisions | {Commit} }
             },
             {
-                require any rm: RM { self.decided(rm, Value::Aborted) };
+                require exists rm: RM { self.decided(rm, Value::Aborted) };
                 Self { ..self, decisions: self.decisions | {Abort} }
             },
         }
@@ -196,7 +196,7 @@ impl State {
 
     // Some majority voted for v in one ballot of rm's instance.
     fn decided(self, rm: RM, v: Value) -> Bool {
-        any b: Ballot, ms in MAJORITIES {
+        exists b: Ballot, ms in MAJORITIES {
             all acc in ms { Phase2b { acc, ins: rm, bal: b, val: v } in self.phase2b }
         }
     }

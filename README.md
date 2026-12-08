@@ -42,14 +42,17 @@ run the whole loop against SQLite, RxJS and lru-cache.
 
 - **Every state, not a sample.** spock explores every state your model can reach and stores
   each one exactly, on the CPU and the GPU. A pass means no reachable state breaks the
-  property, not that a thousand random runs didn't.
+  property, not that a thousand random runs didn't. Suite pass/fail separately compares
+  that actual answer with the model's declared `expect`, so an expected bug can pass CI.
 - **The shortest path to each bug,** showing only what each step changed.
 - **Proofs for every size.** `spock prove` checks inductive invariants for any number of
-  processes or values, and tells you whether a failure is a real bug or an invariant that
-  needs strengthening.
-- **The same answers as TLC** on 180 models from the TLA+ examples.
-- **A defined meaning.** The semantics of the language and its temporal operators are
-  mechanized in Lean 4, in [`formal/TypedTLA`](formal/TypedTLA/).
+  processes or values. A failed inductive obligation produces a CTI; bounded reachability
+  triage may exhibit a real bug, or leave its reachability unresolved.
+- **A separate TLC parity oracle** compares actual verdicts and states against the
+  translated TLA+ examples; historical corpus results are not a fresh release-wide proof.
+- **A defined meaning.** Core semantics and temporal operators are mechanized in Lean 4,
+  in [`formal/TypedTLA`](formal/TypedTLA/). That meta-theory is not a verification of the
+  Rust checker or a theorem about every newer surface feature.
 
 spock is exact about the model you wrote, and `spock trace` about the runs you logged.
 
@@ -71,6 +74,7 @@ $ mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.
 |---|---|---|
 | Can anything bad happen? | `invariants = [State::safe]` | [Museum capacity](examples/museum_capacity.spock) |
 | Does every step keep its promise? | `step_properties = [..]` | [Seat reservations](examples/seat_reservations.spock) |
+| Can stock ever become negative? | `Nat`, checked Int boundaries | [Natural stock](examples/natural_stock.spock) |
 | Does it hold for every size? | `inductive = [..]`, `spock prove` | [Stock ledger](examples/stock_ledger.spock) |
 | Does it always finish? | `eventually(P)` with `fairness` | [Tide ferry](examples/tide_ferry.spock) |
 | From every state, is there still a way back? | `always(possibly(P))` | [Recovery routes](examples/recovery_routes.spock) |
@@ -84,21 +88,61 @@ Each example pairs a model that holds with one that is supposed to fail.
 
 ## Fast enough for every commit
 
-Specs compile to machine code and use every core, about 10 times faster than TLC on the same
-cores, or run exactly on Apple and NVIDIA GPUs. An unchanged check answers from the cache.
+Specs compile to machine code, share a configurable worker budget, or run exactly on Apple
+and NVIDIA GPUs when eligible. See the [benchmarks](bench/README.md) for named historical
+builds, workloads and measurement limits; those numbers are not a new-release speed claim. An unchanged check answers from the cache.
 `spock test` checks every model in CI against what it expects, including models that must
 fail. It runs from Cargo or npm, in Vitest, in the browser and in Cloudflare Workers.
 
+On main, `check`, `prove` and `test` share recursive discovery under `./spec`, explicit
+files/directories, `--model`, `--filter`, and one total `--workers` budget. All grade each
+model's `expect`; full output shows expected counterexamples too. Use `--quiet` for dots/E
+and unexpected details, or `--ignore-expect` for raw actual-outcome exits. Check/prove JSON
+stays actual-report JSONL with additive assessment fields; test keeps its aggregate format.
+Proof progress shows real phases and obligation counts on stderr, without inventing states
+or treating unknown/unchecked work as proved. Published 0.13.0 still has the older separate
+command behavior.
+
+Main also adds `Nat` (nonnegative, unbounded in SMT; CPU overflow is an error), Boolean
+`exists` distinct from nondeterministic `any`, and rooted `use lib/module` imports. Imports
+resolve from one containing `spec` root, otherwise the entry directory, or `--root DIR`;
+cycles and root escapes are rejected. These changes are not yet in published 0.13.0.
+
+On main, `spock fmt` formats every `.spock` file under `./spec`, including helper libraries.
+Use `spock fmt spec/ examples/foo.spock` for explicit paths, `spock fmt --check` in CI
+(exit 1 when formatting differs), or `spock fmt -` for stdin-to-stdout editor integration.
+It preserves comments and meaning; invalid syntax prevents batch writes. Formatting is
+not a model check. This command is not yet in the published 0.13.0 release.
+
 ## Install
 
-```console
-$ cargo install --locked spock-cli    # or: npm install -D spock-cli
-$ git clone https://github.com/leostera/spock && cd spock
-$ spock test examples/
+For the published **0.13.0** CLI, keep its examples at the same tag:
+
+```sh
+cargo install --locked spock-cli --version 0.13.0
+# npm alternative: npm install -D spock-cli@0.13.0
+git clone --branch v0.13.0 https://github.com/leostera/spock && cd spock
+spock test examples/
 ```
+
+For **unreleased main**, build the matching checkout instead of mixing new specs with an
+older installed binary:
+
+```sh
+git clone https://github.com/leostera/spock && cd spock
+cargo gc build --release -p spock-cli
+./target/release/spock check examples/natural_stock.spock
+./target/release/spock prove examples/natural_stock.spock --model two_units
+```
+
+The repository uses the `cargo gc` build wrapper. Nothing here publishes a new release.
+See [moving from 0.13.0 to main](docs/migration.md) before upgrading syntax or automation.
 
 ## Go deeper
 
+- [Migration guide](docs/migration.md) covers `exists`/`any`, `Nat`, rooted imports,
+  suite exits, JSON and formatter behavior on unreleased main.
+- [Editor support](editors/README.md) adds Spock syntax highlighting to Neovim and VS Code.
 - [The book (draft)](https://spock.leostera.dev/book) teaches spock from the first spec.
 - [The examples](examples/README.md) each ask one question about a system.
 - [The language guide](docs/rfds/RFD0001-spock-language.md#guide-level-explanation) covers

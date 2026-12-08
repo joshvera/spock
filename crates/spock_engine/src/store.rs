@@ -361,7 +361,8 @@ impl Drop for Store {
                 tests::READ.set(tests::READ.get() + 1);
                 let base = *cell.get_mut();
                 if !base.is_null() {
-                    let layout = Layout::array::<u64>(*size.get_mut()).unwrap();
+                    let layout = Layout::array::<u64>(*size.get_mut())
+                        .expect("`alloc_chunk` allocated this many words, so their layout fits");
                     // SAFETY: `alloc_chunk` allocated `base` with this layout.
                     unsafe { dealloc(base.cast(), layout) };
                 }

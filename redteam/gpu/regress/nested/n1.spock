@@ -13,8 +13,8 @@ impl State {
         }
     }
     fn const_in(self) -> Bool { !(R { p: P { a: 1, b: false }, d: 1 } in self.s) }
-    fn any_eq(self) -> Bool { !(any x in self.s { x == R { p: P { a: 1, b: false }, d: 1 } }) }
-    fn any_field(self) -> Bool { !(any x in self.s { x.p.a == 1 && !x.p.b && x.d == 1 }) }
+    fn any_eq(self) -> Bool { !(exists x in self.s { x == R { p: P { a: 1, b: false }, d: 1 } }) }
+    fn any_field(self) -> Bool { !(exists x in self.s { x.p.a == 1 && !x.p.b && x.d == 1 }) }
     fn runtime_in(self) -> Bool { !(R { p: P { a: self.i, b: self.j }, d: self.i } in self.s) || self.s.len() > 0 }
     fn size(self) -> Bool { self.s.len() < 2 }
     fn other(self) -> Bool { !(R { p: P { a: 2, b: true }, d: 0 } in self.s) }

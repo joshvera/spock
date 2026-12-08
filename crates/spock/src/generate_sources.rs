@@ -1,6 +1,6 @@
 //! Invocation-local source capture: IR, snippets and identity share the exact bytes.
 use spock_ir::Program;
-use spock_syntax::Files;
+use spock_syntax::{Disk, FileIdentity, FileIdentityError, Files, SourceRoot};
 use std::{cell::RefCell, collections::BTreeMap};
 
 #[derive(Default)]
@@ -15,17 +15,23 @@ impl Files for Snapshot {
         self.0.borrow_mut().insert(path.to_owned(), source.clone());
         Ok(source)
     }
+
+    fn identity(&self, path: &str) -> Result<FileIdentity, FileIdentityError> {
+        Disk.identity(path)
+    }
 }
 
 pub(super) fn load_snapshot(
     path: &str,
+    root: &SourceRoot,
     model: Option<&str>,
 ) -> Result<(Program, BTreeMap<String, String>), String> {
     let snapshot = Snapshot::default();
     let source = snapshot.read(path)?;
-    let program = spock_types::load_all_with(path, &source, model, &snapshot)
+    let entry = spock_types::Entry { path, source: &source, root, files: &snapshot };
+    let loaded = spock_types::load_entry(entry, model, spock_types::Constants::Bound)
         .map_err(|errors| spock_report::diagnostics(&errors, path, &source, false))?;
-    Ok((program, snapshot.0.into_inner()))
+    Ok((loaded.program, snapshot.0.into_inner()))
 }
 
 #[cfg(test)]

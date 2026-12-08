@@ -1,0 +1,12 @@
+% A Worker's config turns off its workers.dev and preview URLs: `workersDev: false`, `previewUrls: false`.
+%
+% The agent guide, Cloudflare Workers security: never enable or rely on a `workers_dev`
+% URL, and disable preview URLs. Either one serves the Worker on a public hostname outside
+% the custom domain and its Access policy. Leaving the key out takes the platform's default,
+% so the rule asks for the explicit `false`.
+setting("workersDev"). setting("previewUrls").
+worker(W, File, Line) :-
+  ts:property(_, "worker", W), ts:expr(W, _, "object", _, File, Line),
+  matchesRegex(File, "(^|/)cloudflare[.]config[.][cm]?[jt]s$").
+off(W, Key) :- ts:property(W, Key, V), ts:expr(V, _, "boolean", "false", _, _).
+worker(W, File, Line), setting(Key), !off(W, Key)

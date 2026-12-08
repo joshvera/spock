@@ -1,7 +1,7 @@
 //! Translation of `spock_ir::Program` into typed SMT-LIB2 declarations, predicates, and
 //! branch transitions (RFD0009).
 
-use std::fmt::Write as _;
+use crate::source::Source;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use spock_ir::{
@@ -35,16 +35,15 @@ impl Skolem {
         Skolem { name, args: Vec::new(), ret: sort }
     }
 
-    pub fn declare(&self, out: &mut String) {
+    pub fn declare(&self, out: &mut Source) {
         self.declare_as(&self.name, out);
     }
 
-    pub fn declare_as(&self, renamed: &str, out: &mut String) {
+    pub fn declare_as(&self, renamed: &str, out: &mut Source) {
         if self.args.is_empty() {
-            writeln!(out, "(declare-const {renamed} {})", self.ret).unwrap();
+            writeln!(out, "(declare-const {renamed} {})", self.ret);
         } else {
-            writeln!(out, "(declare-fun {renamed} ({}) {})", self.args.join(" "), self.ret)
-                .unwrap();
+            writeln!(out, "(declare-fun {renamed} ({}) {})", self.args.join(" "), self.ret);
         }
     }
 }
@@ -137,6 +136,8 @@ pub struct Encoded<'p> {
     pub program: &'p Program,
     /// Preamble declaring sorts, datatypes, helper functions, constants, and `TypeOK`.
     pub preamble: String,
+    /// The `State` struct's type, which every action reads and writes.
+    pub state_ty: Ty,
     /// SMT sort of the `State` struct.
     pub state_sort: String,
     /// Constant integer values known statically (used for small finite `.len()`).
@@ -184,7 +185,9 @@ impl Encoded<'_> {
         match &self.program.tys[ty.index()] {
             spock_ir::Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             spock_ir::Type::Bool => "Bool".to_owned(),
-            spock_ir::Type::Int | spock_ir::Type::Range { .. } => "Int".to_owned(),
+            spock_ir::Type::Int | spock_ir::Type::Nat | spock_ir::Type::Range { .. } => {
+                "Int".to_owned()
+            }
             spock_ir::Type::Def(id) => format!("T_{}", id.0),
             spock_ir::Type::Tuple(_) => format!("Tup_{}", self.canonical_tys[ty.index()].0),
             spock_ir::Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
@@ -255,9 +258,9 @@ impl Encoded<'_> {
         let mut out = smt.to_owned();
         for &id in &self.abstract_sorts {
             let needle = format!("(declare-sort T_{id} 0)");
-            let mut ctors = String::new();
+            let mut ctors = Source::default();
             for a in 0..card {
-                write!(ctors, "(T_{id}_a{a})").unwrap();
+                write!(ctors, "(T_{id}_a{a})");
             }
             let repl = format!("(declare-datatypes ((T_{id} 0)) (({ctors})))");
             out = out.replace(&needle, &repl);
@@ -311,7 +314,7 @@ pub(crate) fn probability_eligibility(program: &Program) -> Result<(), EncodeErr
 struct Encoder<'p> {
     p: &'p Program,
     standard_smt: bool,
-    preamble: String,
+    preamble: Source,
     const_ints: FxHashMap<ConstId, i64>,
     canonical_tys: Vec<Ty>,
     opt_tys: FxHashSet<Ty>,
@@ -351,7 +354,7 @@ fn erase_ty(p: &Program, ty: Ty) -> ErasedTy {
     match &p.tys[ty.index()] {
         Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
         Type::Bool => ErasedTy::Bool,
-        Type::Int | Type::Range { .. } => ErasedTy::Int,
+        Type::Int | Type::Nat | Type::Range { .. } => ErasedTy::Int,
         Type::Def(id) => ErasedTy::Def(*id),
         Type::Set(e) => ErasedTy::Set(Box::new(erase_ty(p, *e))),
         Type::Map(k, v) => ErasedTy::Map(Box::new(erase_ty(p, *k)), Box::new(erase_ty(p, *v))),
@@ -378,7 +381,7 @@ impl<'p> Encoder<'p> {
         Encoder {
             p,
             standard_smt,
-            preamble: String::new(),
+            preamble: Source::default(),
             const_ints: FxHashMap::default(),
             canonical_tys,
             opt_tys: FxHashSet::default(),
@@ -443,7 +446,7 @@ impl<'p> Encoder<'p> {
         // Emit non-recursive pure functions that don't require extra Skolem axioms.
         self.emit_functions()?;
 
-        let state_ty = self.state_ty();
+        let state_ty = self.state_ty()?;
         let state_sort = self.sort(state_ty);
         let state_typeok = self.ty_needs_typeok(state_ty);
 
@@ -464,7 +467,7 @@ impl<'p> Encoder<'p> {
                 sk.declare(&mut self.preamble);
             }
             for ax in axioms {
-                writeln!(self.preamble, "(assert {ax})").unwrap();
+                writeln!(self.preamble, "(assert {ax})");
             }
             let preamble_end = self.preamble.len();
             for ev in eval_checks {
@@ -561,7 +564,8 @@ impl<'p> Encoder<'p> {
 
         Ok(Encoded {
             program: self.p,
-            preamble: self.preamble,
+            preamble: self.preamble.into_string(),
+            state_ty,
             state_sort,
             const_ints: self.const_ints,
             const_checks: self.const_checks,
@@ -583,20 +587,22 @@ impl<'p> Encoder<'p> {
         })
     }
 
-    fn state_ty(&self) -> Ty {
+    fn state_ty(&self) -> Result<Ty, EncodeError> {
         self.p
             .tys
             .iter()
             .position(|t| *t == Type::Def(self.p.state))
             .map(|i| Ty(i as u32))
-            .expect("state type in Program::tys")
+            .ok_or_else(|| {
+                EncodeError::new("the model's state type is never used", Some(self.p.model.span))
+            })
     }
 
     pub(crate) fn sort(&self, ty: Ty) -> String {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             Type::Bool => "Bool".to_owned(),
-            Type::Int | Type::Range { .. } => "Int".to_owned(),
+            Type::Int | Type::Nat | Type::Range { .. } => "Int".to_owned(),
             Type::Def(id) => format!("T_{}", id.0),
             Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
             Type::Map(k, v) => format!("(Array {} Opt_{})", self.sort(*k), self.canon(*v).0),
@@ -615,14 +621,14 @@ impl<'p> Encoder<'p> {
                             Some(def.span),
                         ));
                     }
-                    write!(self.preamble, "(declare-datatypes ((T_{i} 0)) ((").unwrap();
+                    write!(self.preamble, "(declare-datatypes ((T_{i} 0)) ((");
                     for a in 0..names.len() {
-                        write!(self.preamble, "(T_{i}_a{a})").unwrap();
+                        write!(self.preamble, "(T_{i}_a{a})");
                     }
-                    writeln!(self.preamble, ")))\n").unwrap();
+                    writeln!(self.preamble, ")))\n");
                 }
                 TypeDefKind::Abstract => {
-                    writeln!(self.preamble, "(declare-sort T_{i} 0)\n").unwrap();
+                    writeln!(self.preamble, "(declare-sort T_{i} 0)\n");
                 }
                 TypeDefKind::Struct(_) | TypeDefKind::Variant(_) => {}
             }
@@ -701,28 +707,22 @@ impl<'p> Encoder<'p> {
             stack: &mut Vec<DtNode>,
             sccs: &mut Vec<Vec<DtNode>>,
         ) {
-            indices.insert(v, *index);
-            lowlink.insert(v, *index);
+            let v_index = *index;
+            let mut lowest = v_index;
+            indices.insert(v, v_index);
             *index += 1;
             stack.push(v);
             on_stack.insert(v);
             for w in deps(v) {
                 if !indices.contains_key(&w) {
                     strongconnect(w, deps, index, indices, lowlink, on_stack, stack, sccs);
-                    let lw = lowlink[&w];
-                    let lv = lowlink.get_mut(&v).unwrap();
-                    if lw < *lv {
-                        *lv = lw;
-                    }
+                    lowest = lowest.min(lowlink[&w]);
                 } else if on_stack.contains(&w) {
-                    let iw = indices[&w];
-                    let lv = lowlink.get_mut(&v).unwrap();
-                    if iw < *lv {
-                        *lv = iw;
-                    }
+                    lowest = lowest.min(indices[&w]);
                 }
             }
-            if lowlink[&v] == indices[&v] {
+            lowlink.insert(v, lowest);
+            if lowest == v_index {
                 let mut scc = Vec::new();
                 while let Some(w) = stack.pop() {
                     on_stack.remove(&w);
@@ -751,69 +751,66 @@ impl<'p> Encoder<'p> {
         }
 
         for scc in sccs {
-            write!(self.preamble, "(declare-datatypes (").unwrap();
+            write!(self.preamble, "(declare-datatypes (");
             for &n in &scc {
                 match n {
-                    DtNode::Def(id) => write!(self.preamble, "(T_{} 0)", id.0).unwrap(),
-                    DtNode::Tuple(ty) => write!(self.preamble, "(Tup_{} 0)", ty.0).unwrap(),
-                    DtNode::Opt(v) => write!(self.preamble, "(Opt_{} 0)", v.0).unwrap(),
+                    DtNode::Def(id) => write!(self.preamble, "(T_{} 0)", id.0),
+                    DtNode::Tuple(ty) => write!(self.preamble, "(Tup_{} 0)", ty.0),
+                    DtNode::Opt(v) => write!(self.preamble, "(Opt_{} 0)", v.0),
                 }
             }
-            write!(self.preamble, ") (").unwrap();
+            write!(self.preamble, ") (");
             for &n in &scc {
                 match n {
                     DtNode::Def(id) => match &self.p.types[id.index()].kind {
                         TypeDefKind::Struct(fields) => {
                             if fields.is_empty() {
-                                write!(self.preamble, "((mk_T_{}))", id.0).unwrap();
+                                write!(self.preamble, "((mk_T_{}))", id.0);
                             } else {
-                                write!(self.preamble, "((mk_T_{}", id.0).unwrap();
+                                write!(self.preamble, "((mk_T_{}", id.0);
                                 for (fi, f) in fields.iter().enumerate() {
                                     write!(
                                         self.preamble,
                                         " (T_{}_f{fi} {})",
                                         id.0,
                                         self.sort(f.ty)
-                                    )
-                                    .unwrap();
+                                    );
                                 }
-                                write!(self.preamble, "))").unwrap();
+                                write!(self.preamble, "))");
                             }
                         }
                         TypeDefKind::Variant(ctors) => {
-                            write!(self.preamble, "(").unwrap();
+                            write!(self.preamble, "(");
                             for (ci, c) in ctors.iter().enumerate() {
                                 if c.fields.is_empty() {
-                                    write!(self.preamble, "(T_{}_c{ci})", id.0).unwrap();
+                                    write!(self.preamble, "(T_{}_c{ci})", id.0);
                                 } else {
-                                    write!(self.preamble, "(T_{}_c{ci}", id.0).unwrap();
+                                    write!(self.preamble, "(T_{}_c{ci}", id.0);
                                     for (fi, f) in c.fields.iter().enumerate() {
                                         write!(
                                             self.preamble,
                                             " (T_{}_c{ci}_f{fi} {})",
                                             id.0,
                                             self.sort(f.ty)
-                                        )
-                                        .unwrap();
+                                        );
                                     }
-                                    write!(self.preamble, ")").unwrap();
+                                    write!(self.preamble, ")");
                                 }
                             }
-                            write!(self.preamble, ")").unwrap();
+                            write!(self.preamble, ")");
                         }
                         TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
                     },
                     DtNode::Tuple(ty) => {
                         let Type::Tuple(elems) = &self.p.tys[ty.index()] else { unreachable!() };
                         if elems.is_empty() {
-                            write!(self.preamble, "((mk_Tup_{}))", ty.0).unwrap();
+                            write!(self.preamble, "((mk_Tup_{}))", ty.0);
                         } else {
-                            write!(self.preamble, "((mk_Tup_{}", ty.0).unwrap();
+                            write!(self.preamble, "((mk_Tup_{}", ty.0);
                             for (i, &e) in elems.iter().enumerate() {
-                                write!(self.preamble, " (tup_{}_{i} {})", ty.0, self.sort(e))
-                                    .unwrap();
+                                write!(self.preamble, " (tup_{}_{i} {})", ty.0, self.sort(e));
                             }
-                            write!(self.preamble, "))").unwrap();
+                            write!(self.preamble, "))");
                         }
                     }
                     DtNode::Opt(v) => {
@@ -822,12 +819,11 @@ impl<'p> Encoder<'p> {
                             self.preamble,
                             "((OptNone_{0}) (OptSome_{0} (opt_val_{0} {vs})))",
                             v.0
-                        )
-                        .unwrap();
+                        );
                     }
                 }
             }
-            writeln!(self.preamble, "))").unwrap();
+            writeln!(self.preamble, "))");
         }
         Ok(())
     }
@@ -835,7 +831,7 @@ impl<'p> Encoder<'p> {
     fn collect_dt_deps(&self, ty: Ty, out: &mut Vec<DtNode>) {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => {}
-            Type::Bool | Type::Int | Type::Range { .. } => {}
+            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } => {}
             Type::Def(id) => {
                 if matches!(
                     self.p.types[id.index()].kind,
@@ -886,7 +882,7 @@ impl<'p> Encoder<'p> {
     fn declare_consts(&mut self) {
         for i in 0..self.p.consts.len() {
             let sort = self.sort(self.p.consts[i].ty);
-            writeln!(self.preamble, "(declare-const c_{i} {sort})").unwrap();
+            writeln!(self.preamble, "(declare-const c_{i} {sort})");
         }
     }
 
@@ -909,9 +905,9 @@ impl<'p> Encoder<'p> {
                     sk.declare(&mut self.preamble);
                 }
                 for ax in axioms {
-                    writeln!(self.preamble, "(assert {ax})").unwrap();
+                    writeln!(self.preamble, "(assert {ax})");
                 }
-                writeln!(self.preamble, "(assert (= c_{i} {val}))").unwrap();
+                writeln!(self.preamble, "(assert (= c_{i} {val}))");
                 let preamble_end = self.preamble.len();
                 for ev in eval_checks {
                     self.const_checks.push(ConstCheck {
@@ -947,7 +943,7 @@ impl<'p> Encoder<'p> {
                     });
                 }
             } else if self.ty_needs_typeok(c.ty) {
-                writeln!(self.preamble, "(assert (typeok_{} c_{i}))", c.ty.0).unwrap();
+                writeln!(self.preamble, "(assert (typeok_{} c_{i}))", c.ty.0);
             }
         }
         Ok(())
@@ -965,7 +961,8 @@ impl<'p> Encoder<'p> {
                 }
                 let need = match &self.p.tys[i] {
                     Type::Bool | Type::Int | Type::BitVec(_) => false,
-                    Type::Range { .. } => true,
+                    // A `Nat` has no upper bound here: only `0 <= x` (RFD0018).
+                    Type::Range { .. } | Type::Nat => true,
                     Type::Set(e) | Type::Seq(e) => flags[e.index()],
                     Type::Map(k, v) => flags[k.index()] || flags[v.index()],
                     Type::Tuple(es) => es.iter().any(|e| flags[e.index()]),
@@ -1052,11 +1049,11 @@ impl<'p> Encoder<'p> {
                 TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
             },
             Type::BitVec(_) => return Err(bitvec_error(None)),
-            Type::Bool | Type::Int | Type::Range { .. } => {}
+            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } => {}
         }
         let sort = self.sort(ty);
         let body = self.typeok_expr(ty, "x");
-        writeln!(self.preamble, "(define-fun typeok_{} ((x {sort})) Bool {body})", ty.0).unwrap();
+        writeln!(self.preamble, "(define-fun typeok_{} ((x {sort})) Bool {body})", ty.0);
         visiting[ty.index()] = false;
         emitted[ty.index()] = true;
         Ok(())
@@ -1066,6 +1063,7 @@ impl<'p> Encoder<'p> {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
             Type::Bool | Type::Int => "true".to_owned(),
+            Type::Nat => format!("(<= 0 {var})"),
             Type::Range { lo, hi } => format!("(and (<= c_{} {var}) (<= {var} c_{}))", lo.0, hi.0),
             Type::Set(e) => {
                 if !self.ty_needs_typeok(*e) {
@@ -1225,8 +1223,7 @@ impl<'p> Encoder<'p> {
                         "(forall ((__k {ks})) (= ((_ is OptSome_{cv}) (select {accessor} __k)) {in_k}))"
                     )
                 };
-                writeln!(self.preamble, "(define-fun {fn_name} ((s {state_sort})) Bool {body})")
-                    .unwrap();
+                writeln!(self.preamble, "(define-fun {fn_name} ((s {state_sort})) Bool {body})");
                 out.push((fi, field.name.clone(), fn_name));
 
                 if let Type::Map(k2, v2) = &self.p.tys[v.index()] {
@@ -1280,8 +1277,7 @@ impl<'p> Encoder<'p> {
                     writeln!(
                         self.preamble,
                         "(define-fun {fn2_name} ((s {state_sort})) Bool {inner_body})"
-                    )
-                    .unwrap();
+                    );
                     out.push((fi, field.name.clone(), fn2_name));
                 }
             }
@@ -1316,11 +1312,11 @@ impl<'p> Encoder<'p> {
             self.try_emit_fn(callee, visited)?;
         }
         let mut env = FxHashMap::default();
-        let mut params = String::new();
+        let mut params = Source::default();
         for i in 0..f.params {
             let pname = format!("p_{i}");
             let psort = self.sort(f.locals[i as usize].ty);
-            write!(params, "({pname} {psort}) ").unwrap();
+            write!(params, "({pname} {psort}) ");
             env.insert(LocalId(i), pname);
         }
         let ret_sort = self.sort(f.ret);
@@ -1336,7 +1332,7 @@ impl<'p> Encoder<'p> {
             }
             _ => return Ok(()),
         };
-        writeln!(self.preamble, "(define-fun fn_{} ({params}) {ret_sort} {body})", fid.0).unwrap();
+        writeln!(self.preamble, "(define-fun fn_{} ({params}) {ret_sort} {body})", fid.0);
         self.fn_defined.insert(fid);
         Ok(())
     }
@@ -2009,12 +2005,12 @@ impl<'p> Encoder<'p> {
                     alts.push(c.clone());
                     alt_bindings.push((c, b));
                 }
-                if let Some((_, first)) = alt_bindings.first() {
-                    for &lid in first.keys() {
-                        let mut acc = alt_bindings.last().unwrap().1[&lid].clone();
-                        for (c, b) in alt_bindings[..alt_bindings.len() - 1].iter().rev() {
-                            acc = format!("(ite {c} {} {acc})", b[&lid]);
-                        }
+                if let Some(((_, last), earlier)) = alt_bindings.split_last() {
+                    // Every alternative binds the same names.
+                    for (&lid, last) in last {
+                        let acc = earlier.iter().rev().fold(last.clone(), |acc, (c, b)| {
+                            format!("(ite {c} {} {acc})", b[&lid])
+                        });
                         bindings.insert(lid, acc);
                     }
                 }
@@ -2040,7 +2036,7 @@ impl<'p> Encoder<'p> {
     fn enumerate_elements(&self, ty: Ty, limit: usize, allow_range: bool) -> Option<Vec<String>> {
         match &self.p.tys[ty.index()] {
             Type::Bool => Some(vec!["false".to_owned(), "true".to_owned()]),
-            Type::Int | Type::BitVec(_) | Type::Seq(_) => None,
+            Type::Int | Type::Nat | Type::BitVec(_) | Type::Seq(_) => None,
             Type::Range { lo, hi } => {
                 if !allow_range {
                     return None;
@@ -2202,7 +2198,7 @@ impl<'p> Encoder<'p> {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => None,
             Type::Bool => Some(format!("(and (not {a}) {b})")),
-            Type::Int | Type::Range { .. } => Some(format!("(< {a} {b})")),
+            Type::Int | Type::Nat | Type::Range { .. } => Some(format!("(< {a} {b})")),
             Type::Tuple(es) => {
                 let ct = self.canon(ty).0;
                 let fields: Vec<(Ty, String, String)> = es
@@ -3321,7 +3317,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     });
                 }
                 self.scope.pop();
-                Ok(format!("(let (({sname} {scr})) {})", acc.unwrap()))
+                let acc =
+                    acc.ok_or_else(|| EncodeError::new("a match with no arms", Some(e.span)))?;
+                Ok(format!("(let (({sname} {scr})) {acc})"))
             }
             ExprKind::Let { local, value, body } => {
                 let val_typeok = self.expr_within_ty(value, self.locals[local.index()].ty);
@@ -3428,8 +3426,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let v = self.expr(el)?;
                     units.push(format!("(seq.unit {v})"));
                 }
-                if units.len() == 1 {
-                    Ok(units.pop().unwrap())
+                if units.len() == 1
+                    && let Some(unit) = units.pop()
+                {
+                    Ok(unit)
                 } else {
                     Ok(format!("(seq.++ {})", units.join(" ")))
                 }
@@ -3679,11 +3679,17 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                             bindings.join(" "),
                             smt_or(&preds)
                         ));
-                        let mut acc = vals.last().unwrap().0.clone();
-                        for i in (0..vals.len() - 1).rev() {
-                            acc = format!("(ite {} {} {acc})", wins[i], vals[i].0);
+                        // `lit_elems` isn't empty, so neither is `vals`.
+                        if let Some(((last, _), earlier)) = vals.split_last() {
+                            let acc = earlier
+                                .iter()
+                                .zip(&wins)
+                                .rev()
+                                .fold(last.clone(), |acc, ((v, _), win)| {
+                                    format!("(ite {win} {v} {acc})")
+                                });
+                            return Ok(format!("(let ({}) {acc})", bindings.join(" ")));
                         }
-                        return Ok(format!("(let ({}) {acc})", bindings.join(" ")));
                     }
                 }
 
@@ -3746,18 +3752,27 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         conds.push(cond);
                     }
                     self.emit_choose_defined(smt_or(&conds));
-                    let mut acc = elems.last().unwrap().clone();
-                    for i in (0..elems.len() - 1).rev() {
-                        acc = format!("(ite {} {} {acc})", conds[i], elems[i]);
+                    // `elems` isn't empty: an empty domain returned above.
+                    if let Some((last, earlier)) = elems.split_last() {
+                        let acc = earlier
+                            .iter()
+                            .zip(&conds)
+                            .rev()
+                            .fold(last.clone(), |acc, (el, cond)| {
+                                format!("(ite {cond} {el} {acc})")
+                            });
+                        return Ok(acc);
                     }
-                    return Ok(acc);
                 }
 
                 // Case C: unbounded/out-of-range integer `choose` — pin the exact least witness
                 // via `(forall o. cond(o) => ch <= o)`. Any other non-enumerable type cannot pin
                 // the least witness deterministically and is refused cleanly instead of picking an
                 // arbitrary witness (which would cause spurious violations in `--symbolic`).
-                if !matches!(self.enc.p.tys[lty.index()], Type::Int | Type::Range { .. }) {
+                if !matches!(
+                    self.enc.p.tys[lty.index()],
+                    Type::Int | Type::Nat | Type::Range { .. }
+                ) {
                     return Err(EncodeError::new(
                         "choose over this type or domain is not supported in SMT yet",
                         Some(e.span),
@@ -4386,6 +4401,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let cv = self.enc.canon(vt).0;
                 Ok(format!("((_ is OptSome_{cv}) (select {m} {k}))"))
             }
+            Builtin::ToNat => {
+                let n = self.expr(&args[0])?;
+                self.emit_eval_check("negative Nat", format!("(<= 0 {n})"));
+                Ok(n)
+            }
             Builtin::Remove => {
                 let m = self.expr(&args[0])?;
                 let k = self.expr(&args[1])?;
@@ -4550,15 +4570,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 // contain only in-range elements (e.g. a `State` field like `self.towers[to]`).
                 if self.expr_is_typeok(target)
                     && let Some(elems) = self.enc.domain_type_elements(et, 64)
-                    && !elems.is_empty()
                 {
                     let ordered: Vec<String> =
                         if b == Builtin::Min { elems } else { elems.into_iter().rev().collect() };
-                    let mut chain = ordered.last().unwrap().clone();
-                    for el in ordered[..ordered.len() - 1].iter().rev() {
-                        chain = format!("(ite (select {set} {el}) {el} {chain})");
+                    if let Some((last, earlier)) = ordered.split_last() {
+                        let chain = earlier.iter().rev().fold(last.clone(), |chain, el| {
+                            format!("(ite (select {set} {el}) {el} {chain})")
+                        });
+                        return Ok(chain);
                     }
-                    return Ok(chain);
                 }
                 let m = self
                     .emit_skolem(if b == Builtin::Min { "min" } else { "max" }, "Int".to_owned());
@@ -5602,6 +5622,7 @@ fn expr_within_ty_in(
     match &e.kind {
         ExprKind::Int(n) => match &p.tys[dst.index()] {
             Type::Int => true,
+            Type::Nat => *n >= 0,
             Type::Range { lo, hi } => matches!(
                 (const_ints.get(lo), const_ints.get(hi)),
                 (Some(&a), Some(&b)) if a <= *n && *n <= b
@@ -5738,7 +5759,11 @@ fn ty_within(p: &Program, const_ints: &FxHashMap<ConstId, i64>, src: Ty, dst: Ty
     }
     match (&p.tys[src.index()], &p.tys[dst.index()]) {
         (Type::Bool, Type::Bool) | (Type::Int, Type::Int) => true,
-        (Type::Range { .. }, Type::Int) => true,
+        (Type::Range { .. } | Type::Nat, Type::Int) => true,
+        // Every `Nat`-typed term is `>= 0` (RFD0018): `ToNat` checks the only way in.
+        (Type::Nat, Type::Nat) => true,
+        (Type::Range { lo, .. }, Type::Nat) => const_ints.get(lo).is_some_and(|&lo| lo >= 0),
+        (Type::Int, Type::Nat) | (Type::Nat, Type::Range { .. }) => false,
         (Type::Range { lo: a, hi: b }, Type::Range { lo: c, hi: d }) => {
             if a == c && b == d {
                 return true;
@@ -6358,7 +6383,9 @@ fn ty_abstract_arity(
     visiting: &mut FxHashSet<usize>,
 ) -> SortArity {
     match &p.tys[ty.index()] {
-        Type::Bool | Type::Int | Type::BitVec(_) | Type::Range { .. } => SortArity::Finite(0),
+        Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) | Type::Range { .. } => {
+            SortArity::Finite(0)
+        }
         Type::Def(tid) => type_def_abstract_arity(p, tid.index(), target_id, visiting),
         Type::Tuple(elems) => {
             let mut acc = SortArity::Finite(0);
@@ -6827,7 +6854,7 @@ struct State { r: Set<(Node, Node)> }
 impl State {
     action init() -> State { State { r: {} } }
     action next(self) -> State { self }
-    fn every_has_peer(self) -> Bool { all a: Node { any b: Node { (a, b) in self.r } } }
+    fn every_has_peer(self) -> Bool { all a: Node { exists b: Node { (a, b) in self.r } } }
 }
 model every { init = State::init; next = State::next; deadlock = false; invariants = [State::every_has_peer]; }
 "#;

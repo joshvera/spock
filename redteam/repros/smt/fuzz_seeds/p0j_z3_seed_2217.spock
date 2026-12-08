@@ -3,11 +3,11 @@ const A: Node;
 struct State { s: Set<Node>, b: Bool, r: Set<(Node, Node)>, m: Map<Node, Bool>, o: Option<Node>, t: Set<Node> }
 impl State {
     action init() -> State { State { s: { n for n: Node }, b: false, r: {(A, A)}, m: { n -> false for n: Node }, o: None, t: {A} } }
-    action a0(self) -> State { require (any v1 in self.r { v1.0 != v1.1 } || ({A} == self.s)); Self { ..self, b: false, t: {A} } }
+    action a0(self) -> State { require (exists v1 in self.r { v1.0 != v1.1 } || ({A} == self.s)); Self { ..self, b: false, t: {A} } }
     action a1(self) -> State { any v2: Node { any v3: Node { require all v4: Node { (self.s == self.t) }; Self { ..self, r: self.r - {(v2, v3)} } } } }
     action next(self) -> State { any { self.a0(), self.a1() } }
     fn inv0(self) -> Bool { !((((self.s - self.s) <= self.t) && ((A, A) in self.r ==> self.b))) }
-    fn inv1(self) -> Bool { (all v5 in (self.t & {A}) { !(v5 == A) } ==> (any v6 in (self.s - self.s) { (v6, v6) in self.r } && (self.b || self.o == Some(A)))) }
+    fn inv1(self) -> Bool { (all v5 in (self.t & {A}) { !(v5 == A) } ==> (exists v6 in (self.s - self.s) { (v6, v6) in self.r } && (self.b || self.o == Some(A)))) }
 }
 model every { init = State::init; next = State::next; deadlock = false; invariants = [State::inv0, State::inv1]; }
 model size1 { type Node = {n1}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::inv0, State::inv1]; }

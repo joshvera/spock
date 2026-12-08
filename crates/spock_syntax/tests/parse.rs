@@ -95,7 +95,18 @@ fn sexp(e: &Expr) -> String {
             binders.iter().map(binder).collect::<Vec<_>>().join(" "),
             block(body)
         ),
-        ExprKind::AnyOf(branches) => format!("(any-of {})", list(branches)),
+        ExprKind::Any { binders, body } => {
+            let binders: Vec<String> = binders.iter().map(binder).collect();
+            let body = match body {
+                AnyBody::Arms(arms) => format!("(arms {})", list(arms)),
+                AnyBody::Block(b) => block(b),
+            };
+            if binders.is_empty() {
+                format!("(any {body})")
+            } else {
+                format!("(any {} {body})", binders.join(" "))
+            }
+        }
         ExprKind::Closure { params, body } => format!("(closure {} {})", params.len(), sexp(body)),
     }
 }
@@ -234,15 +245,75 @@ fn struct_literals_and_their_restriction() {
     // After `if`, `{` starts the block, as in Rust.
     assert_eq!(shape("if x == y { a } else { b }"), "(if (== x y) {a} {b})");
     assert_eq!(shape("all p in procs { ok(p) }"), "(All [p in procs] {(call ok p)})");
-    assert_eq!(shape("any p: Proc { self.step(p) }"), "(Any [p: type] {(.step self p)})");
+    assert_eq!(shape("exists p in procs { ok(p) }"), "(Exists [p in procs] {(call ok p)})");
+    assert_eq!(shape("any p: Proc { self.step(p) }"), "(any [p: type] {(.step self p)})");
     assert_eq!(shape("choose x in s { x > 0 }"), "(Choose [x in s] {(> x 0)})");
+}
+
+#[test]
+fn any_chooses_steps_with_or_without_binders() {
+    assert_eq!(shape("any { self.a(), self.b() }"), "(any (arms (.a self ) (.b self )))");
+    assert_eq!(shape("any { self.a() }"), "(any (arms (.a self )))");
+    assert_eq!(
+        shape("any p: Proc { self.read(p), self.write(p) }"),
+        "(any [p: type] (arms (.read self p) (.write self p)))"
+    );
+    assert_eq!(
+        shape("any p: Proc, q in s { self.a(p), { require ok; self.b(q) }, }"),
+        "(any [p: type] [q in s] (arms (.a self p) {1 stmts; (.b self q)}))"
+    );
+    // One step, or statements and a step, is the `any`'s block, as before arms existed.
+    assert_eq!(shape("any p: Proc { self.a(p) }"), "(any [p: type] {(.a self p)})");
+    assert_eq!(
+        shape("any p: Proc { let q = p; self.a(q) }"),
+        "(any [p: type] {1 stmts; (.a self q)})"
+    );
+    // A brace first is a block arm, as after `=>`.
+    assert_eq!(
+        shape("any p: Proc { { require ok; self.a(p) } }"),
+        "(any [p: type] {{1 stmts; (.a self p)}})"
+    );
+    // The nested spelling stays legal, and keeps its shape.
+    assert_eq!(
+        shape("any p: Proc { any { self.read(p), self.write(p) } }"),
+        "(any [p: type] {(any (arms (.read self p) (.write self p)))})"
+    );
+}
+
+#[test]
+fn exists_is_a_boolean_quantifier_and_any_is_not_one() {
+    assert_eq!(shape("exists x: X { p(x) }"), "(Exists [x: type] {(call p x)})");
+    assert_eq!(
+        shape("all x in s { exists y in t { x == y } }"),
+        "(All [x in s] {(Exists [y in t] {(== x y)})})"
+    );
+    // `exists` is a keyword now, so it isn't a name.
+    assert_eq!(
+        error("fn exists() -> Bool { true }"),
+        "expected a name, found the keyword `exists`"
+    );
+    assert_eq!(error("fn f() -> Bool { exists { true } }"), "expected a pattern, found `{`");
+    assert_eq!(error("action a(self) -> S { any { } }"), "`any { }` needs a branch");
+    assert_eq!(error("action a(self) -> S { any p: P { } }"), "a block ends with its value");
+    assert_eq!(
+        error("action a(self) -> S { any p: P { self.a(p); } }"),
+        "only `let` and `require` end with `;`: a block ends with its value"
+    );
+    assert_eq!(
+        error("action a(self) -> S { any p: P { self.a(p) self.b(p) } }"),
+        "expected `,` or `}`, found `self`"
+    );
+    assert_eq!(
+        error("action a(self) -> S { any p: P { let q = p; self.a(q), self.b(q) } }"),
+        "expected `}`, found `,`"
+    );
 }
 
 #[test]
 fn steps_updates_closures_and_calls() {
     assert_eq!(
         shape("any { self.a(), { require ok; self } }"),
-        "(any-of (.a self ) {1 stmts; self})"
+        "(any (arms (.a self ) {1 stmts; self}))"
     );
     assert_eq!(shape("{ require let Some(x) = m; let y = x; y }"), "{2 stmts; y}");
     assert_eq!(shape("|s: State| s.x > 0"), "(closure 1 (> (. s x) 0))");

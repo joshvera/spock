@@ -4,6 +4,6 @@ struct State { a: 0..=3, k: 0..=1 }
 impl State {
     action init() -> State { State { a: 0, k: 0 } }
     action step(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
-    fn inv(self) -> Bool { self.k == 0 || (any q in {4, 1, -1} { 10 / (q + 1) >= 0 }) }
+    fn inv(self) -> Bool { self.k == 0 || (exists q in {4, 1, -1} { 10 / (q + 1) >= 0 }) }
 }
 model m { init = State::init; next = State::step; invariants = [State::inv]; deadlock = false; }

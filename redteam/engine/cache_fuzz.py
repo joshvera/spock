@@ -163,15 +163,18 @@ def uses(corpus_dir, spec):
 # ---------------------------------------------------------------------------------------
 # Runs
 
-def normalize(stdout, as_json):
-    """stdout without what differs between equal runs: times, and whether it was cached."""
+def normalize(stdout, as_json, unordered=False):
+    """stdout without what differs between equal runs: times, and whether it was cached.
+    With `unordered`, its lines as a sorted multiset: `spock test` prints each model as it
+    finishes (RFD0021), so with several models the order differs between equal runs."""
     if as_json:
         try:
             return json.dumps(strip(json.loads(stdout)), sort_keys=True)
         except ValueError:
             pass
     stdout = re.sub(r"\b\d+(\.\d+)? ?[mµn]?s\b", "T", stdout)
-    return stdout.replace(", cached)", ")")
+    stdout = stdout.replace(", cached)", ")")
+    return "\n".join(sorted(stdout.split("\n"))) if unordered else stdout
 
 
 def strip(value):
@@ -256,7 +259,7 @@ class Seed:
             self.finding("P1 PANIC", step, cmd, err.strip()[-300:])
         if config.mode.startswith("cover:") and hit:
             self.finding("P1 COVER-CACHED", step, cmd, err.strip()[-200:])
-        return code, normalize(out, config.json), hit
+        return code, normalize(out, config.json, unordered=config.mode == "test"), hit
 
     def compare(self, step, config=None):
         config = config or self.config

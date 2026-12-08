@@ -13,6 +13,9 @@ Run from the repository root, on a quiet machine; copy the binaries to ~/.cache/
 import argparse, json, os, statistics, subprocess, sys, time
 
 RT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # redteam/
+sys.path.insert(0, RT)
+from common import raw_command
+
 DEFAULT = [f"{RT}/perf/narrow_branchy.spock:m", f"{RT}/perf/wide_branchy.spock:m",
            f"{RT}/gpu/models/chain20000.spock:m", "specs/inner_serial.spock:mc"]
 
@@ -31,10 +34,10 @@ def main():
         for r in range(a.rounds):
             k = r % len(a.bins)
             for b in a.bins[k:] + a.bins[:k]:
+                cmd = raw_command([b, "check", f, "--model", m, "--no-cache", "--json",
+                                   "--workers", str(a.workers)])
                 t = time.perf_counter()
-                p = subprocess.run([b, "check", f, "--model", m, "--no-cache", "--json",
-                                    "--workers", str(a.workers)],
-                                   capture_output=True, text=True, timeout=a.timeout)
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout)
                 w = time.perf_counter() - t
                 try:
                     d = json.loads(p.stdout)

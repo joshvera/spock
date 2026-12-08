@@ -6,25 +6,37 @@
 //! - [`check_symbolic`]: bounded symbolic model checking up to `depth` steps (Apalache's niche).
 //! - [`prove`]: automatic inductive-invariant proofs split per `(action, conjunct)` in parallel,
 //!   with decoded two-state counterexamples to induction (TLAPS's common case).
+//! - [`prove_with_progress`] and [`triage_failure_ctis_with_progress`]: the same, reporting
+//!   typed live progress (phases, the obligation plan, each obligation's outcome, triage depths)
+//!   to a caller's observer.
 
 mod cache;
 mod cdcl;
 mod decode;
 mod encode;
 mod epr;
+mod evidence;
+mod progress;
 mod prove;
 mod sexp;
 mod solver;
+mod source;
 mod stack;
 mod symbolic;
 
 pub use decode::DecodedState;
 pub use encode::EncodeError;
+pub use evidence::{CtiReachability, ObligationKind};
+pub use progress::{
+    ObligationId, ObligationOutcome, ObligationPlan, ProofSource, ProveEvent, ProveObserver,
+    ProvePhase, TriageEvent, TriageObserver, TriageVerdict,
+};
 pub use prove::{
-    Cti, Failure, ObligationKind, ProveOptions, ProveOutcome, ProveReport, UnknownObligation, prove,
+    Cti, Failure, ProveOptions, ProveOutcome, ProveReport, UnknownObligation, prove,
+    prove_with_progress,
 };
 pub use solver::{Solver, z3_gives_up_on_arrays, z3_version};
 pub use symbolic::{
-    CtiReachability, SymbolicOptions, SymbolicOutcome, SymbolicReport, TriageOptions,
-    check_symbolic, triage_cti_reachability, triage_failure_ctis,
+    SymbolicOptions, SymbolicOutcome, SymbolicReport, TriageOptions, check_symbolic,
+    triage_cti_reachability, triage_failure_ctis, triage_failure_ctis_with_progress,
 };

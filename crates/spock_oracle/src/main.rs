@@ -30,6 +30,7 @@
 mod answer;
 mod everystate;
 mod parity;
+mod raw;
 mod smt;
 mod tla;
 mod tlc;
@@ -528,6 +529,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 fn run_spock(spock: &Path, workers: usize, pair: &Pair) -> Answer {
     let output = std::process::Command::new(spock)
         .arg("check")
+        .args(raw::args(spock))
         .arg(&pair.spock)
         .args(["--model", &pair.model, "--json", "--workers"])
         .arg(workers.to_string())

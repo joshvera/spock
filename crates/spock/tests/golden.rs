@@ -47,7 +47,7 @@ fn check_json_matches_the_golden_files() {
             .current_dir(root)
             .arg("check")
             .args(*args)
-            .args(["--json", "--no-cache", "--workers", "1"])
+            .args(["--json", "--no-cache", "--workers", "1", "--ignore-expect"])
             .output()
             .expect("spock runs");
         let mut report: Value = serde_json::from_slice(&out.stdout)

@@ -24,7 +24,7 @@ impl State {
     action init() -> State { State { f0: B, f1: 2, f2: {0, 2}, f3: (1, true), pad0: 723960538, pad1: 436618107, pad2: 844769875, pad3: 276282609, pad4: 414 } }
     action a0(self) -> State {
         require !(self.f1 != self.f1);
-        require (any x in self.f2 { (all n: Node { false }) });
+        require (exists x in self.f2 { (all n: Node { false }) });
         Self { ..self, f0: self.f0 }
     }
     action a1(self, n: Node) -> State {

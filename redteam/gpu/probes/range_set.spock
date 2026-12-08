@@ -25,7 +25,7 @@ impl State {
     action step_r_set_ops(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo..=self.hi) & (0..=10)).len() } }
     fn inv_r_set_ops(self) -> Bool { true }
     action step_r_sum_all(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
-    fn inv_r_sum_all(self) -> Bool { all i in self.lo..=self.hi { i >= self.lo && i <= self.hi } && !(any i in self.lo..self.hi { i == self.hi }) }
+    fn inv_r_sum_all(self) -> Bool { all i in self.lo..=self.hi { i >= self.lo && i <= self.hi } && !(exists i in self.lo..self.hi { i == self.hi }) }
     action step_r_union_len(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo..=self.hi) | (self.hi..=self.hi + 5)).len() % 60 } }
     fn inv_r_union_len(self) -> Bool { true }
     action step_r_wide_span(self) -> State { require self.k == 0; Self { ..self, k: 1, r: ((self.lo - 8)..=(self.hi + 15)).len() } }

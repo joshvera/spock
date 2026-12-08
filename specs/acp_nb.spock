@@ -118,7 +118,7 @@ impl State {
                 }
             },
             {
-                require any j: Participant { c.vote[j] == Some(No) };
+                require exists j: Participant { c.vote[j] == Some(No) };
                 Self {
                     ..self,
                     coordinator: Coordinator { ..self.coordinator, decision: Some(Abort) },
@@ -311,15 +311,15 @@ impl State {
 
     // A participant decides commit only if every participant voted yes.
     fn ac2(self) -> Bool {
-        any i: Participant { self.participant[i].decision == Some(Commit) }
+        exists i: Participant { self.participant[i].decision == Some(Commit) }
             ==> all j: Participant { self.participant[j].vote == Yes }
     }
 
     // A participant decides abort only if a participant voted no, or someone crashed.
     fn ac3_1(self) -> Bool {
-        any i: Participant { self.participant[i].decision == Some(Abort) }
-            ==> any j: Participant { self.participant[j].vote == No }
-                || any j: Participant { self.participant[j].faulty }
+        exists i: Participant { self.participant[i].decision == Some(Abort) }
+            ==> exists j: Participant { self.participant[j].vote == No }
+                || exists j: Participant { self.participant[j].faulty }
                 || self.coordinator.faulty
     }
 
@@ -337,7 +337,7 @@ impl State {
     fn ac3_2() -> Temporal {
         eventually(|s: State| (
             all i: Participant { s.participant[i].decision != None }
-                || any j: Participant { s.participant[j].faulty }
+                || exists j: Participant { s.participant[j].faulty }
                 || s.coordinator.faulty
         ))
     }
@@ -378,17 +378,17 @@ impl State {
 
     // AbortImpliesNoVote, invalid: a participant decides abort only if a participant voted no.
     fn abort_implies_no_vote(self) -> Bool {
-        any i: Participant { self.participant[i].decision == Some(Abort) }
-            ==> any j: Participant { self.participant[j].vote == No }
+        exists i: Participant { self.participant[i].decision == Some(Abort) }
+            ==> exists j: Participant { self.participant[j].vote == No }
     }
 
     // StrongerAC3_1, invalid here: a participant decides abort only if a participant voted
     // no, or a participant crashed and the coordinator decided abort, or the coordinator
     // crashed undecided.
     fn stronger_ac3_1(self) -> Bool {
-        any i: Participant { self.participant[i].decision == Some(Abort) }
-            ==> any j: Participant { self.participant[j].vote == No }
-                || any j: Participant { self.participant[j].faulty }
+        exists i: Participant { self.participant[i].decision == Some(Abort) }
+            ==> exists j: Participant { self.participant[j].vote == No }
+                || exists j: Participant { self.participant[j].faulty }
                     && self.coordinator.decision == Some(Abort)
                 || self.coordinator.faulty && self.coordinator.decision == None
     }

@@ -26,6 +26,14 @@ building a proof assistant:
    (strong mathematical induction, cardinality/pigeonhole arguments, complex liveness) is
    exported as a Lean 4 file rather than rebuilding a tactic language inside spock.
 
+Implementation status: step 2 is implemented: `spock prove`, `spock check --symbolic`,
+abstract types and constants in proof models, `inductive = [..]`, CTIs, vacuity checks and
+CTI triage. Steps 1 and 3 remain proposals: there is no `where`, `requires`, `ensures`,
+contract outcome or `spock export --lean`, and the sections below that describe them are
+not a description of the checker. Suite selection, `expect` grading, exit codes and proof
+progress follow [RFD0021](RFD0021-unified-suites-and-proof-progress.md), and `Nat` follows
+[RFD0018](RFD0018-natural-numbers.md); both are on main and unreleased.
+
 ## Motivation
 
 Finite explicit-state checking finds most protocol bugs in milliseconds, and spock checks
@@ -114,8 +122,9 @@ Note the distinction between `require` and `requires`:
 - `require cond;` inside an `action` is a **step guard**. When it is false, that step is
   simply not enabled.
 - `requires cond` on a `fn` is a **contract**. Calling the function with arguments where
-  `cond` is false is a **bug** — `spock check` stops with exit 12 showing the trace, call,
-  and arguments, and `spock prove` proves it never happens for any reachable state.
+  `cond` is false is a **bug** — `spock check` stops with a violation (actual exit 12)
+  showing the trace, call, and arguments, and `spock prove` proves it never happens for
+  any reachable state.
 
 During `spock check`, type `where` predicates run alongside range checks on every constant,
 initial state, and successor state, and `requires`/`ensures` run at function entry and
@@ -229,7 +238,8 @@ local inside `ensures` rather than a keyword; `inductive` appears as a model nam
      `spock_ir::Function`, keeping `Program::validate` exact.
    - Checked in `spock_engine`: compiled as checks at function entry and exit; a failure
      returns `Outcome::ContractViolated` (exit 12) naming the function, clause span, and
-     argument/return values (`expect = contract[(fn)];` in `spock test`).
+     argument/return values (`expect = contract[(fn)];` in a model's `expect`, graded by the
+     suite commands of RFD0021).
    - In `spock_smt`: for every function `f(x)` with contracts, emit a contract obligation
      `assumptions /\ TypeOK(x) /\ requires(x) => ensures(x, body(x))`, and at every call
      site emit `call_guard => requires(arg)`.
@@ -255,6 +265,7 @@ external SMT-LIB2 solver (`z3 -in`, or `cvc5 --lang smt2 --incremental`) over pi
 |---|---|---|
 | `Bool` | `Bool` | `true` |
 | `Int` | `Int` | `true` |
+| `Nat` (RFD0018) | `Int` | `(<= 0 x)`, no upper bound |
 | `lo..=hi` | `Int` | `(and (<= lo x) (<= x hi))` |
 | `type T;` (unbound) | `(declare-sort T 0)` | `true` (nonempty by SMT-LIB) |
 | `type T = {a, b};` | `(declare-datatypes ((T 0)) (((a) (b))))` | `true` |
@@ -330,7 +341,9 @@ counters, watermarks, and logical clocks (`clock' = clock + 1`) therefore do not
 induction with spurious `i64::MAX` overflow counterexamples, while explicit-state
 `spock check` still enforces 64-bit signed overflow per RFD0001. Concrete `const`
 definitions still check 64-bit overflow, and division/remainder by zero remain
-well-definedness checks everywhere.
+well-definedness checks everywhere. `Nat` is likewise unbounded here, with a nonnegative type
+predicate; each `Int`-to-`Nat` conversion is a `negative Nat` well-definedness obligation,
+not a hypothesis added to `next` ([RFD0018](RFD0018-natural-numbers.md)).
 
 #### Decidability and `unknown` diagnostics
 
@@ -344,6 +357,15 @@ nonlinear integer arithmetic, no `.len()` on unbounded sets, no recursive functi
   and suggests bounding the domain, adding an assumption, or exporting to Lean 4.
 
 #### Exit codes for `spock prove`
+
+On main, [RFD0021](RFD0021-unified-suites-and-proof-progress.md) supersedes the default
+CLI policy with shared expectation-graded suites: 0/matched, 1/unexpected semantic answer,
+15/incomplete and 150/error. Multiple models/files use one worker budget. Full output
+shows live, model-scoped phases and actual obligation counts on stderr; quiet and JSON
+suppress progress. A CTI is not a reachable bug without independent reachability evidence.
+
+The table below is the actual-outcome interface, retained by `--ignore-expect` for debuggers
+and oracles; it is not permission to call unknown/unchecked or empty proof scope complete.
 
 | Code | Meaning |
 |---|---|
@@ -418,8 +440,9 @@ nonlinear integer arithmetic, no `.len()` on unbounded sets, no recursive functi
 ## Drawbacks
 
 - **External solver dependency for `prove` and `--symbolic`.** Users need `z3` (or `cvc5`)
-  installed on `PATH`. Ordinary `spock check`, `spock test`, and `spock trace` remain
-  100% self-contained with zero external dependencies.
+  installed on `PATH`. Ordinary `spock check`, `spock test`, and `spock trace` of concrete
+  models remain self-contained with zero external dependencies; a suite command that routes
+  an eligible abstract model to proof may need the solver too.
 - **SMT unpredictability outside EPR.** Unbounded cardinality (`.len()`), nonlinear
   arithmetic, and quantifier cycles can yield `unknown` or slow down. Clear diagnostics and
   per-VC splitting/timeouts mitigate this, but cannot eliminate undecidability.

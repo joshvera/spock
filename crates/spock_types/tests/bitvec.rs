@@ -28,7 +28,7 @@ const SOURCE: &str = r#"
     fn matches(x: i8) -> Bool {
         match x { -128i8 => true, 127i8 => true, _ => false }
     }
-    fn finite_values(x: u8) -> Bool { any y in {1u8, 2u8} { x == y } }
+    fn finite_values(x: u8) -> Bool { exists y in {1u8, 2u8} { x == y } }
     fn to_u8(s: State) -> State { s }
     impl State { fn to_u8(self) -> Bool { true } }
     fn user_method(s: State) -> Bool { s.to_u8() }
@@ -109,7 +109,7 @@ fn rejects_out_of_range_mixed_width_and_implicit_conversions() {
         ("x << 1u8", "x << 1i8", "expected u8"),
         ("-128i8 =>", "128u8 =>", "expected i8"),
         ("x.to_u8().to_i64().to_int()", "x.to_u8()", "expected Int"),
-        ("any y in {1u8, 2u8}", "any y: u8", "cannot enumerate the full fixed-width type"),
+        ("exists y in {1u8, 2u8}", "exists y: u8", "cannot enumerate the full fixed-width type"),
         ("0u8 }", "0 }", "expected u8"),
     ] {
         let source = SOURCE.replace(old, new);

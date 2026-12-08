@@ -4,7 +4,7 @@ const SQ: Seq<0..=9> = [1, 2, 3];
 struct State { s: Set<0..=20>, k: 0..=1 }
 impl State {
     action init() -> State { State { s: {5, 17}, k: 0 } }
-    action next(self) -> State { require self.k == 0 && !(any x in self.s { 10 / (x - 5) == 0 }); Self { s: self.s | {19}, k: 1 } }
+    action next(self) -> State { require self.k == 0 && !(exists x in self.s { 10 / (x - 5) == 0 }); Self { s: self.s | {19}, k: 1 } }
     action again(self) -> State { require self.k == 1; Self { s: self.s, k: 1 } }
     action step(self) -> State { any { self.next(), self.again() } }
     fn inv(self) -> Bool { true }

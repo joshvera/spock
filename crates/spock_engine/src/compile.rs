@@ -2056,6 +2056,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Builtin::Elements => self.op1(Op1::Elements, arg(0)),
             Builtin::Min => self.op1(Op1::Min, arg(0)),
             Builtin::Max => self.op1(Op1::Max, arg(0)),
+            Builtin::ToNat => self.op1(Op1::ToNat, arg(0)),
             Builtin::BitVec(op) => {
                 let dst = self.reg();
                 self.emit(Inst::BitVec { op, dst, a: arg(0), b: regs.get(1).copied() });
@@ -2534,7 +2535,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.error(format!("{} can't be enumerated; use an explicit set", p.show(ty)))
                 );
             }
-            Type::Int | Type::Seq(_) => {
+            Type::Int | Type::Nat | Type::Seq(_) => {
                 return Err(self.error(format!(
                     "{} has infinitely many values, so it can't be enumerated",
                     p.show(ty)

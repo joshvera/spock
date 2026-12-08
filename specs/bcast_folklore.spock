@@ -114,7 +114,7 @@ impl State {
     }
 
     fn some_corr_ac(self) -> Bool {
-        any p in self.corr { self.pc[p] == AC }
+        exists p in self.corr { self.pc[p] == AC }
     }
 
     fn unforg_ltl() -> Temporal {
@@ -131,7 +131,7 @@ impl State {
 
     // An echo a correct process sent, every correct process eventually always has.
     fn reliable_chan() -> Temporal {
-        always(any sndr: Proc {
+        always(exists sndr: Proc {
             (|s: State| sndr in s.sent)
                 ==> eventually(always(|s: State| all p in s.corr { sndr in s.rcvd[p] }))
         })

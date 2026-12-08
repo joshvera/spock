@@ -17,6 +17,8 @@ import argparse, json, os, re, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import slot  # noqa: E402
+sys.path.insert(0, os.path.join(HERE, ".."))
+from common import raw_command, without_assessment  # noqa: E402
 
 RSSCAP = os.path.join(HERE, "rsscap.py")
 RSS_LINE = re.compile(r"rsscap: rc=(-?\d+) peak_mb=(\d+) secs=([\d.]+) killed=(\w+)")
@@ -28,7 +30,7 @@ def models_of(path):
 
 def report(out):
     try:
-        d = json.loads(out)
+        d = without_assessment(json.loads(out))
     except ValueError:
         return None
     d.pop("seconds", None)
@@ -53,7 +55,7 @@ def main():
             print(f"capped_diff: skipping {path}: GPU-UNSAFE-ON-METAL (pass --force)", file=sys.stderr)
             continue
         for m in names.split(",") if names else models_of(path):
-            base = [a.spock, "check", path, "--model", m, "--json", "--no-cache"]
+            base = raw_command([a.spock, "check", path, "--model", m, "--json", "--no-cache"])
             t = time.perf_counter()
             try:
                 cpu = subprocess.run(base, capture_output=True, text=True, timeout=a.cpu_timeout)

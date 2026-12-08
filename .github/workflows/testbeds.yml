@@ -79,11 +79,16 @@ env:
   BASELINE_REF: b8f68b359413164983c49b827f05b132a0475509
   # The testbeds' commits, pinned so a testbed push can't change this branch's result.
   # Bump them in the commit that needs a newer testbed.
-  TESTBED_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
-  RAFT_TESTBED_REF: 90bc4234a7c6166a7f3d28401a00d18e059c4759
+  # 9ae3b42 is 34f1f12 with the specs moved to RFD0019's `exists`, and af0021e is 90bc423
+  # with the same move (testbed branches claude/project-thread-2mekg9).
+  TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
+  RAFT_TESTBED_REF: af0021ec3552ced9a9db29ea1d51dc84e9be5402
+  # The testbed before that move, in the syntax b8f68b3 reads: the verdicts job runs the
+  # baseline on it and the candidate on TESTBED_REF.
+  TESTBED_BASELINE_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
   # The shrinker's golden lengths need the testbed's typed shrinker (testbed PR 14).
   # Fold into TESTBED_REF once that is past it.
-  SHRINK_TESTBED_REF: 2300350dc292012a73cc58c53c3ded4c8173a49a
+  SHRINK_TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
 
 jobs:
   build:
@@ -361,6 +366,16 @@ jobs:
           repository: joshvera/conformance-testbed
           ref: ${{ env.TESTBED_REF }}
           path: testbed
+      # The specs as b8f68b3 reads them (before RFD0018/0019): the baseline checks these.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE_REF }}
+          path: baseline-src
+      - uses: actions/checkout@v4
+        with:
+          repository: joshvera/conformance-testbed
+          ref: ${{ env.TESTBED_BASELINE_REF }}
+          path: testbed-old
       - uses: actions/download-artifact@v4
         with:
           name: spock
@@ -375,6 +390,7 @@ jobs:
           python3 spock/redteam/perf/verdict_diff.py baseline/spock bin/spock \
             --root spock --workers 1,4 \
             --newer-than-baseline spock/redteam/perf/newer-than-baseline.txt \
+            --baseline-sub spock/=baseline-src/ testbed/=testbed-old/ \
             --extra testbed/specs/paxos/paxos.spock:three_acceptors \
                     testbed/specs/multipaxos/multipaxos.spock:small \
             | tee -a "$GITHUB_STEP_SUMMARY"

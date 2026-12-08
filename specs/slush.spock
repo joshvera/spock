@@ -88,11 +88,11 @@ struct State {
 }
 
 fn loop_host(l: Loop) -> Node {
-    choose n: Node { any h in HOSTS { h.0 == n && h.1 == l } }
+    choose n: Node { exists h in HOSTS { h.0 == n && h.1 == l } }
 }
 
 fn query_host(q: Query) -> Node {
-    choose n: Node { any h in HOSTS { h.0 == n && h.2 == q } }
+    choose n: Node { exists h in HOSTS { h.0 == n && h.2 == q } }
 }
 
 impl State {
@@ -197,7 +197,7 @@ impl State {
         require self.loop_pc[l] == TallyQueryReplies;
         let pending = self.pending_replies(l);
         let sample = self.sample_set[l];
-        require all q in sample { any m in pending { m.src == q } };
+        require all q in sample { exists m in pending { m.src == q } };
         let red = { m for m in pending if m.src in sample && m.color == Some(Red) }.len();
         let blue = { m for m in pending if m.src in sample && m.color == Some(Blue) }.len();
         let host = loop_host(l);
@@ -229,7 +229,7 @@ impl State {
 
     action client_request_loop(self) -> State {
         require self.client_pc == ClientRequestLoop;
-        if any n: Node { self.pick[n] == None } {
+        if exists n: Node { self.pick[n] == None } {
             Self { ..self, client_pc: AssignColorToNode }
         } else {
             Self { ..self, client_pc: ClientPc::Done }

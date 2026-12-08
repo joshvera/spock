@@ -19,7 +19,7 @@ impl State {
     fn union(self) -> Bool { self.k == 0 || (choose q in ({3} | {1}) { true }) != 1 }
     fn diff(self) -> Bool { self.k == 0 || (choose q in ({3, 2, 1} - {2}) { true }) != 1 }
     fn not_one(self) -> Bool { self.a != 1 }
-    fn any_err(self) -> Bool { self.k == 0 || (any q in {4, 1, -1} { 10 / (q + 1) >= 0 }) }
+    fn any_err(self) -> Bool { self.k == 0 || (exists q in {4, 1, -1} { 10 / (q + 1) >= 0 }) }
 }
 model enum_lit { init = State::init; next = State::step; invariants = [State::enum_lit]; deadlock = false; }
 model int_lit { init = State::init; next = State::step; invariants = [State::int_lit]; deadlock = false; }

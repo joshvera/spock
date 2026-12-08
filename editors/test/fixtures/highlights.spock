@@ -1,0 +1,28 @@
+// require false model: line comment
+/* outer λ model
+   /* inner λ require */ still outer true
+*/
+use lib/queue as q;
+const CAPACITY: Int = 2;
+const INITIAL: Nat = 0;
+type Visitor;
+struct State { inside: Set<Visitor>, ticks: u64 }
+impl State {
+    action init() -> State { State { inside: {}, ticks: 0u64 } }
+    action enter(self, who: Visitor) -> State {
+        require self.inside.len() < CAPACITY;
+        require !(who in self.inside);
+        Self { ..self, inside: self.inside | {who}, ticks: self.ticks.wrapping_add(1u64) }
+    }
+    action next(self) -> State { any who: Visitor { self.enter(who) } }
+    fn fits(self) -> Bool { self.inside.len() <= CAPACITY }
+    fn safe() -> Temporal { always(State::fits) }
+}
+model small {
+    type Visitor = {alice, bob};
+    init = State::init;
+    next = State::next;
+    invariants = [State::fits];
+    deadlock = false;
+    expect = ok;
+}
