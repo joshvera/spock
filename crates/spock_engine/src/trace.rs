@@ -16,9 +16,12 @@ use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
+use spock_ir::{
+    Action, ActionId, Event, Giver, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind,
+};
 
 mod logs;
+mod owes;
 
 pub use crate::properties::{CheckRefuses, Needs, Setting, Unchecked};
 pub(crate) use logs::validate_logs;
@@ -83,6 +86,47 @@ pub struct Enabled {
     /// The states the run could be in: those right after the last event and every state
     /// hidden steps reach from them.
     pub candidates: usize,
+}
+
+/// What the last line pushed before [`Session::owes`] saw (F0010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Last {
+    /// A step or an observation of a system that may still have moved unseen: the states it
+    /// could be in are the last line's, closed under every hidden step.
+    Line,
+    /// The system idle, as a rig that certifies it saw it: the last line's states, not closed
+    /// under the system's hidden steps, since an idle system takes none (F0010 §3.3). The
+    /// environment's steps are still searched from each. Only after an unnamed line (no
+    /// action, not a log line), the observation of the idle system: after a step, the system
+    /// may have moved unseen before it went idle, so `owes` refuses it there.
+    Idle,
+}
+
+/// What a system that gives no sign of life owes the model, as a test that waits for it asks
+/// (F0010): the system's own fair actions enabled in the states the run could be in, those
+/// right after the last event closed under hidden steps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Owes {
+    /// `All` when every state the run could be in owes a step, so a system that stays put
+    /// from here breaks the model's fairness whichever state it is in; `None` when from every
+    /// one the environment may reach a state where staying put is fair; `Some` otherwise,
+    /// including when a state is undecided.
+    pub holds: Holds,
+    /// The states the run could be in that owe a step: no behavior of the environment's steps
+    /// from it meets the system's fairness.
+    pub owing: usize,
+    /// The states whose environment graph passes the search's budget: neither owing nor not.
+    pub undecided: usize,
+    pub candidates: usize,
+    /// The fairnesses some state owes, in the model's order.
+    pub obligations: Vec<Owed>,
+}
+
+/// A fairness of the system's own actions, for one combination of its binders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Owed {
+    pub action: String,
+    pub args: Vec<Value>,
 }
 
 impl Holds {
@@ -489,6 +533,12 @@ struct Model {
     /// The model's `log` action, by index: an event naming it is a line of the system's log.
     log: Option<u32>,
     max_states: usize,
+    /// The fairnesses of the system's own actions (F0010), or why the model can't say.
+    owes: Result<Vec<owes::Obligation>, String>,
+    /// Whether each action is a hidden one of the environment's, by index (F0010): the steps
+    /// that may still come while the system stays put.
+    environment: Vec<bool>,
+    any_environment: bool,
 }
 
 /// Which binds of `next` a step that events name can come from: each `Gate`'s
@@ -617,7 +667,81 @@ impl Model {
         };
         Check { m, nodes, generated, most }
     }
+
+    /// The environment's steps from `c` (F0010), with the obligations each state enables and
+    /// each step takes, or `None` past [`OWES_STATES`] states: then `owes` can't decide there.
+    fn environment_graph<'s>(
+        &'s self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        obligations: &[owes::Obligation],
+        c: &[Word],
+    ) -> Result<Option<owes::Graph>, Outcome> {
+        let error = |message: String| Outcome::Error {
+            message,
+            span: None,
+            at: None,
+            behavior: Vec::new(),
+        };
+        let mut index = FxHashMap::<Box<[Word]>, usize>::default();
+        let mut states: Vec<Box<[Word]>> = vec![Box::from(c)];
+        index.insert(Box::from(c), 0);
+        let mut graph = owes::Graph { enabled: Vec::new(), steps: Vec::new() };
+        let mut at = 0;
+        while at < states.len() {
+            let cur = states[at].clone();
+            at += 1;
+            let enabled =
+                owes::enabled(obligations, vm, heap, &cur).map_err(|e| error(e.message))?;
+            graph.enabled.push(enabled);
+            let mut to: Vec<Box<[Word]>> = Vec::new();
+            if self.any_environment {
+                grow(&self.store).map_err(|e| error(e.message))?;
+                let environment = &self.environment;
+                let sites = &self.compiled.code.sites;
+                let mut whole = true;
+                let run = vm.run(heap, &self.compiled.next, &cur, &mut |_, succ, emitted| {
+                    let site = &sites[emitted.site as usize];
+                    if environment[site.action as usize] && succ != &cur[..] {
+                        whole &= emitted.overflow.is_none();
+                        if !to.iter().any(|t| t[..] == *succ) {
+                            to.push(Box::from(succ));
+                        }
+                    }
+                    Ok(true)
+                });
+                run.map_err(|e| error(e.message))?;
+                // A state outside its types isn't all in its slots: don't judge it.
+                if !whole {
+                    return Ok(None);
+                }
+            }
+            let mut steps = Vec::with_capacity(to.len());
+            for t in to {
+                let taken =
+                    owes::taken(obligations, vm, heap, &cur, &t).map_err(|e| error(e.message))?;
+                let id = match index.get(&t) {
+                    Some(&id) => id,
+                    None => {
+                        if states.len() == OWES_STATES {
+                            return Ok(None);
+                        }
+                        index.insert(t.clone(), states.len());
+                        states.push(t);
+                        states.len() - 1
+                    }
+                };
+                steps.push((id, taken));
+            }
+            graph.steps.push(steps);
+        }
+        Ok(Some(graph))
+    }
 }
+
+/// The most states the environment may reach from one state the run could be in before
+/// `owes` stops looking there and says nothing is owed (F0010).
+const OWES_STATES: usize = 10_000;
 
 impl Session {
     /// A session for `program`'s model, with no events yet, or why there can't be one: the
@@ -675,16 +799,16 @@ impl Session {
                 ));
             }
         }
-        let (program, initial) = (lowered.program.into_owned(), lowered.initial);
+        let (mut program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
         // A trace that sees derived fields (F0012) compares them with the state's observed
-        // value, which `observe` computes.
-        let observe: Vec<_> = program.derived.iter().map(|d| (d.observe, 1, 0)).collect();
-        let compiled =
-            match compile(&program, &initial, &observe, &mut heap, backend, false, gated()) {
-                Ok(compiled) => compiled,
-                Err(err) => return Err(error(err.message, err.span)),
-            };
+        // value, which `observe` computes; `owes` adds the system's fairness (F0010).
+        let mut fns: Vec<_> = program.derived.iter().map(|d| (d.observe, 1, 0)).collect();
+        let owed = owes::lower(&mut program, &mut fns);
+        let compiled = match compile(&program, &initial, &fns, &mut heap, backend, false, gated()) {
+            Ok(compiled) => compiled,
+            Err(err) => return Err(error(err.message, err.span)),
+        };
         // The actions that name a step: those `next` reaches through calls on `self` in tail
         // position, the innermost and each on the way to it. An event, or `hidden`, naming
         // another would match no step.
@@ -695,7 +819,10 @@ impl Session {
             }
         }
         let mut hidden = vec![false; program.actions.len()];
-        for action in &program.model.hidden {
+        for action in (0..program.actions.len()).map(|i| ActionId(i as u32)) {
+            if !program.model.role(action).hidden() {
+                continue;
+            }
             if !steps[action.index()] {
                 let name = &program.actions[action.index()].name;
                 let message = format!("hidden lists {name}, which {NAMES_NO_STEP}");
@@ -718,14 +845,34 @@ impl Session {
                 }
             }
         }
-        drop((vm, heap));
+        drop(vm);
+        let owes =
+            owed.and_then(|owed| owes::obligations(owed, &program, &compiled, &store, &mut heap));
+        drop(heap);
         let any_hidden = hidden.contains(&true);
+        let mut environment = vec![false; program.actions.len()];
+        for (i, role) in environment.iter_mut().enumerate() {
+            *role = program.model.role(ActionId(i as u32)).giver == Giver::Environment;
+        }
+        let any_environment = environment.contains(&true);
         let gates = Gates::of(&compiled.code, &hidden);
         let max_states = options.max_states;
         let progress = Progress::new(compiled.vars);
         let log = program.model.log.map(|id| id.0);
-        let model =
-            Model { program, store, compiled, steps, hidden, any_hidden, gates, log, max_states };
+        let model = Model {
+            program,
+            store,
+            compiled,
+            steps,
+            hidden,
+            any_hidden,
+            gates,
+            log,
+            max_states,
+            owes,
+            environment,
+            any_environment,
+        };
         Ok((model, progress))
     }
 
@@ -772,6 +919,32 @@ impl Session {
         })
     }
 
+    /// Where the session is now, for [`Session::rewind`]: a driver that tries a branch of
+    /// several events on a copy of its system (waiting for its own steps, F0010) marks the
+    /// run first and rewinds to it after.
+    pub fn mark(&self) -> Mark {
+        let p = &self.progress;
+        Mark {
+            events: p.events.len(),
+            nodes: p.nodes.len(),
+            generated: p.generated,
+            most: p.most,
+            states: p.states.clone(),
+            matched: p.matched,
+        }
+    }
+
+    /// Forgets the events pushed since `mark`, a mark of this session taken since its last
+    /// reset with no event forgotten since: the session is as it was then.
+    pub fn rewind(&mut self, mark: Mark) {
+        let p = &mut self.progress;
+        p.events.truncate(mark.events);
+        p.lines.truncate(mark.events);
+        p.nodes.truncate(mark.nodes);
+        (p.generated, p.most) = (mark.generated, mark.most);
+        (p.states, p.matched) = (mark.states, mark.matched);
+    }
+
     /// Forgets every event pushed, keeping the compiled model: the session is as
     /// [`Session::open`] made it, for the next run. Values the events saw stay interned, so a
     /// session that runs for long grows: [`Session::interned`] says by how much, and a caller
@@ -802,6 +975,17 @@ impl Session {
         enabled.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
     }
 
+    /// What the system owes if it stays put from here (F0010, [`Owes`]): for a test whose
+    /// system certifies it has nothing left to do with no input. It changes nothing. An error
+    /// before the first event, where the model has no `inputs` or a fairness mixes the
+    /// system's actions with others, where a state the hidden steps reach breaks an
+    /// invariant (the prefix's own verdict), or where there was no stack.
+    pub fn owes(&mut self, last: Last) -> Result<Owes, Outcome> {
+        let at = self.progress.events.len();
+        let owes = self.on_stack(|progress, model, machines| progress.owes(model, machines, last));
+        owes.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
+    }
+
     /// The trace's verdict once its last event is pushed: the states the run could be in are
     /// closed under hidden steps and checked, as [`validate`] does after the last line
     /// (RFD0008, final closure). A match, with a behavior that matches every event; a
@@ -829,6 +1013,17 @@ impl Session {
         let Session { model, progress, .. } = self;
         threads::on_session_stack(|| progress.behavior(model)).map_err(|no| no_stack(no, None))
     }
+}
+
+/// Where a session was, for [`Session::rewind`].
+#[derive(Debug, Clone)]
+pub struct Mark {
+    events: usize,
+    nodes: usize,
+    generated: u64,
+    most: usize,
+    states: Vec<u32>,
+    matched: usize,
 }
 
 /// The error of a session's call that found no stack to run on, at the event `at` for a push.
@@ -1029,6 +1224,83 @@ impl Progress {
         }
         let (count, candidates) = (enabled.iter().filter(|&&e| e).count(), closure.len());
         Ok(Enabled { holds: Holds::of(count, candidates), enabled: count, candidates })
+    }
+
+    /// [`Session::owes`]. Each state the run could be in, F, is one the system may have
+    /// stopped in: the last event's states, closed under every hidden step after a
+    /// [`Last::Line`] and not after a [`Last::Idle`]. From it only the environment's steps
+    /// may still come: it owes iff no behavior of environment steps and stutters from it
+    /// meets the system's fairness (a fair-component search over the environment's graph,
+    /// [`owes::Graph::fair_exists`]).
+    fn owes<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        last: Last,
+    ) -> Result<Owes, Outcome> {
+        let error = |message: String| Outcome::Error {
+            message,
+            span: None,
+            at: None,
+            behavior: Vec::new(),
+        };
+        let obligations = model.owes.as_ref().map_err(|message| error(message.clone()))?;
+        let i = self.matched;
+        if i == 0 {
+            return Err(error("owes asks after the initial state: push it first".to_owned()));
+        }
+        let unnamed = |line: &Line| line.action.is_none() && line.mapped.is_none();
+        if last == Last::Idle && !unnamed(&self.lines[i - 1]) {
+            let message = "owes \"idle\" asks after an unnamed line that saw the system idle";
+            return Err(error(message.to_owned()));
+        }
+        let before = (self.nodes.len(), self.generated, self.most);
+        let Machines { heap, vm, checks } = machines;
+        let (events, lines) = (&self.events[..i], &self.lines[..i]);
+        let found = (|| {
+            let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
+            let closure = match last {
+                Last::Line => check.close(heap, vm, checks, i - 1, &self.states)?,
+                Last::Idle => self.states.clone(),
+            };
+            // Per state of F: whether the system owes a step there, and the fairnesses enabled
+            // in it, as the obligations it leaves unmet by staying put.
+            let mut per = Vec::with_capacity(closure.len());
+            for &from in &closure {
+                let c = self.nodes.slots(from).to_vec();
+                let graph = model.environment_graph(heap, vm, obligations, &c)?;
+                // Past the budget, c is undecided: not owing, and not settled either.
+                let owing = graph.as_ref().map(|g| !g.fair_exists(&owes::strong(obligations)));
+                let at_c =
+                    owes::enabled(obligations, vm, heap, &c).map_err(|e| error(e.message))?;
+                per.push((owing, at_c));
+            }
+            Ok(per)
+        })();
+        // Leave the session as it was.
+        let (nodes, generated, most) = before;
+        self.nodes.truncate(nodes);
+        (self.generated, self.most) = (generated, most);
+        let per = found?;
+        let candidates = per.len();
+        let owing = per.iter().filter(|(owing, _)| *owing == Some(true)).count();
+        let undecided = per.iter().filter(|(owing, _)| owing.is_none()).count();
+        let holds = if owing == candidates {
+            Holds::All
+        } else if owing == 0 && undecided == 0 {
+            Holds::None
+        } else {
+            Holds::Some
+        };
+        // The fairnesses an owing state leaves unmet by staying put, in the model's order.
+        let obligations = (0..obligations.len())
+            .filter(|&k| per.iter().any(|(owing, at_c)| *owing == Some(true) && at_c[k]))
+            .map(|k| Owed {
+                action: obligations[k].action.clone(),
+                args: obligations[k].args.clone(),
+            })
+            .collect();
+        Ok(Owes { holds, owing, undecided, candidates, obligations })
     }
 
     /// [`Session::finish`]: closes the states the run could be in after the last event under

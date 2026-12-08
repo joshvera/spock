@@ -8,7 +8,7 @@ use std::{
     fmt::Write as _,
 };
 
-use spock_ir::{Action, Program, Ty, Type, TypeDefKind, TypeId, positional};
+use spock_ir::{Action, ActionId, Program, Ty, Type, TypeDefKind, TypeId, positional};
 
 /// Rust's strict and reserved keywords, which need `r#` as identifiers.
 const KEYWORDS: &[&str] = &[
@@ -71,7 +71,7 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         .iter()
         .enumerate()
         .filter(|(i, action)| {
-            !program.model.hidden.iter().any(|h| h.index() == *i)
+            program.model.role(ActionId(*i as u32)).input()
                 && step_names.contains(&action.name)
                 && action.locals.first().is_some_and(|local| {
                     local.name == "self" && program.ty(local.ty) == &Type::Def(program.state)
@@ -296,6 +296,18 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         omitted.join(", ")
     )
     .unwrap();
+    // Only a model with `inputs` has own steps (F0011); a driver for any other is unchanged.
+    let own = crate::types_cmd::own(program);
+    if !own.is_empty() {
+        let own: Vec<String> = own.iter().map(|name| quote(name)).collect();
+        writeln!(
+            out,
+            "/// The system's own steps (F0011): no input gives one, a test waits for it.\n\
+             pub const OWN: &[&str] = &[{}];\n",
+            own.join(", ")
+        )
+        .unwrap();
+    }
 
     // The driver.
     out.push_str(

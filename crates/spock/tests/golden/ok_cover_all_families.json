@@ -226,6 +226,16 @@
         }
       ],
       "hidden": [],
+      "roles": {
+        "State::read": {
+          "giver": "test",
+          "seen": "logged"
+        },
+        "State::write": {
+          "giver": "test",
+          "seen": "logged"
+        }
+      },
       "searches": 2,
       "truncated": [],
       "unreachable": [],

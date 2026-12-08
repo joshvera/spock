@@ -19,8 +19,22 @@
 //!   pushed, with the coverage gates asked for and the properties a trace doesn't decide
 //!   (`unchecked`, and `--require-all-properties`). The session goes on.
 //! - `{"reset": true}`: forgets the lines pushed, for the next run on the same model.
+//! - `{"owes": true}`: what the system owes if it stays put from here (F0010), for a model
+//!   with `inputs`: `holds` is `all` when every state the run could be in (closed under
+//!   hidden steps) owes a step of the system's, `none` when none does, and `some` otherwise;
+//!   `obligations` are the fairnesses an owing state enables, and `owing` and `candidates`
+//!   count the states, `undecided` those past the search's budget (which make `holds` `some`).
+//!   `{"owes": "idle"}` asks the same of a system the last line, an unnamed one, saw idle: its
+//!   states are not closed under the system's hidden steps, as it takes none; after a named
+//!   line it is an error.
+//! - `{"mark": true}` and `{"rewind": true}`: remember where the run is, and go back to the
+//!   last mark not rewound to, forgetting the lines pushed since: a branch of several lines
+//!   tried on a copy of the system, as a wait for its own steps.
+//! - `{"roles": true}`: each step action's role (F0011), by name, `{"giver": "test" |
+//!   "system" | "environment", "seen": "logged" | "hidden"}`: which a driver gives, and which
+//!   it waits for.
 //!
-//! The answers `took`, `enabled` and `reset` are `{"outcome": {"kind": .., ..}}`; the rest
+//! The answers `took`, `enabled`, `owes`, `mark`, `rewind`, `roles` and `reset` are `{"outcome": {"kind": .., ..}}`; the rest
 //! are trace reports, whose `outcome.kind` says what they are. A request the session can't
 //! read is answered with an `error` and changes nothing. Lines are numbered from 1 by the
 //! order pushed, the line a request asks about the next.
@@ -31,7 +45,7 @@ use std::{
 };
 
 use serde_json::{Value as Json, json};
-use spock_engine::trace::{Holds, Options, Report, Session, Unchecked};
+use spock_engine::trace::{Holds, Last, Mark, Options, Report, Session, Unchecked};
 use spock_ir::{Event, Program, Trace};
 use spock_report::{json, json::TraceCoverage};
 
@@ -72,6 +86,7 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
                 opened: 0,
                 failed: false,
                 events: Vec::new(),
+                marks: Vec::new(),
                 unchecked: Vec::new(),
             };
             println!("{}", run.report(&report, &[]));
@@ -89,6 +104,7 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
         opened,
         failed: false,
         events: Vec::new(),
+        marks: Vec::new(),
         unchecked,
     };
     let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
@@ -119,6 +135,8 @@ struct Run<'a> {
     /// growing, so `reset` opens a new one.
     failed: bool,
     events: Vec<Event>,
+    /// The marks not yet rewound to, the last on top, with how many events there were.
+    marks: Vec<(Mark, usize)>,
     /// The model's properties a trace doesn't decide.
     unchecked: Vec<Unchecked>,
 }
@@ -131,16 +149,31 @@ enum Op {
     Enabled,
     Finish,
     Reset,
+    /// What the system owes, after a line that saw it move or saw it idle.
+    Owes(Last),
+    Mark,
+    Rewind,
+    /// Each step action's role (F0011).
+    Roles,
 }
 
 impl Op {
-    const ALL: [(&str, Op); 5] = [
+    const ALL: [(&str, Op); 9] = [
         ("push", Op::Push),
         ("peek", Op::Peek),
         ("enabled", Op::Enabled),
         ("finish", Op::Finish),
         ("reset", Op::Reset),
+        ("owes", Op::Owes(Last::Line)),
+        ("mark", Op::Mark),
+        ("rewind", Op::Rewind),
+        ("roles", Op::Roles),
     ];
+
+    /// The requests, for an error that lists them.
+    fn names() -> String {
+        Op::ALL.map(|(name, _)| name).join(", ")
+    }
 }
 
 impl Run<'_> {
@@ -182,6 +215,7 @@ impl Run<'_> {
     fn reopen(&mut self) {
         self.session = None;
         self.events.clear();
+        self.marks.clear();
         self.failed = false;
         if let Ok(session) = Session::open(self.program, &self.options) {
             self.opened = session.interned();
@@ -197,12 +231,19 @@ impl Run<'_> {
                 .map_err(|e| format!("a request is a JSON object: {e}"))?;
         let mut keys = object.iter();
         let (Some((key, value)), None) = (keys.next(), keys.next()) else {
-            return Err("a request has one key: push, peek, enabled, finish or reset".into());
+            return Err(format!("a request has one key: {}", Op::names()));
         };
         let Some(&(_, op)) = Op::ALL.iter().find(|(name, _)| name == key) else {
-            return Err(format!("no request {key}: push, peek, enabled, finish or reset"));
+            return Err(format!("no request {key}: {}", Op::names()));
         };
-        if matches!(op, Op::Finish | Op::Reset) {
+        if op == Op::Owes(Last::Line) {
+            return match value.get() {
+                "true" => Ok((op, None)),
+                "\"idle\"" => Ok((Op::Owes(Last::Idle), None)),
+                other => Err(format!("owes is true or \"idle\", not {other}")),
+            };
+        }
+        if matches!(op, Op::Finish | Op::Reset | Op::Mark | Op::Rewind | Op::Roles) {
             return Ok((op, None));
         }
         let first = self.events.is_empty();
@@ -240,20 +281,13 @@ impl Run<'_> {
                 }
             }
             (Op::Enabled, Some(event)) => match session.enabled(event) {
-                Ok(enabled) => {
-                    let holds = match enabled.holds {
-                        Holds::All => "all",
-                        Holds::Some => "some",
-                        Holds::None => "none",
-                    };
-                    outcome(json!({
-                        "kind": "enabled",
-                        "line": event.line,
-                        "holds": holds,
-                        "enabled": enabled.enabled,
-                        "candidates": enabled.candidates,
-                    }))
-                }
+                Ok(enabled) => outcome(json!({
+                    "kind": "enabled",
+                    "line": event.line,
+                    "holds": holds(enabled.holds),
+                    "enabled": enabled.enabled,
+                    "candidates": enabled.candidates,
+                })),
                 Err(outcome) => {
                     let report = Report {
                         matched: session.matched(),
@@ -279,8 +313,44 @@ impl Run<'_> {
                 } else {
                     session.reset();
                     self.events.clear();
+                    self.marks.clear();
                 }
                 outcome(json!({"kind": "reset"}))
+            }
+            (Op::Owes(last), _) => match session.owes(last) {
+                Ok(owes) => outcome(json!({
+                    "kind": "owes",
+                    "holds": holds(owes.holds),
+                    "owing": owes.owing,
+                    "undecided": owes.undecided,
+                    "candidates": owes.candidates,
+                    "obligations": owes.obligations,
+                })),
+                Err(outcome) => {
+                    let report = Report {
+                        matched: session.matched(),
+                        most: 0,
+                        generated: 0,
+                        elapsed: std::time::Duration::ZERO,
+                        outcome,
+                    };
+                    self.report(&report, &self.lines())
+                }
+            },
+            (Op::Mark, _) => {
+                self.marks.push((session.mark(), self.events.len()));
+                outcome(json!({"kind": "mark", "line": self.events.len()}))
+            }
+            (Op::Rewind, _) => match self.marks.pop() {
+                Some((mark, events)) => {
+                    session.rewind(mark);
+                    self.events.truncate(events);
+                    outcome(json!({"kind": "rewind", "line": events}))
+                }
+                None => outcome(json!({"kind": "error", "message": "rewind needs a mark"})),
+            },
+            (Op::Roles, _) => {
+                outcome(json!({"kind": "roles", "roles": json::roles_json(self.program)}))
             }
             (Op::Push | Op::Peek | Op::Enabled, None) => unreachable!("read gives it a line"),
         }
@@ -312,6 +382,15 @@ impl Run<'_> {
             None,
             &self.unchecked,
         )
+    }
+}
+
+/// How a `holds` reads in an answer.
+fn holds(holds: Holds) -> &'static str {
+    match holds {
+        Holds::All => "all",
+        Holds::Some => "some",
+        Holds::None => "none",
     }
 }
 

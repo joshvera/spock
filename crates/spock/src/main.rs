@@ -45,7 +45,11 @@ const SKILL: &str = include_str!("../SKILL.md");
 /// (or any paths and test options passed directly, as `spock`, `spock specs/`, or
 /// `spock --filter foo`).
 #[derive(clap::Parser)]
-#[command(name = "spock", version, args_conflicts_with_subcommands = true)]
+#[command(
+    name = "spock",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SPOCK_COMMIT"), ")"),
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

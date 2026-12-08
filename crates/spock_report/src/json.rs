@@ -10,7 +10,7 @@ use spock_engine::{
     Ending, Outcome, Report, State, Value,
     trace::{self, Difference, Matched, Miss, Why},
 };
-use spock_ir::{Field, Program, Seen, Trace, Ty, Type, TypeDefKind, positional};
+use spock_ir::{ActionId, Field, Program, Role, Seen, Trace, Ty, Type, TypeDefKind, positional};
 use spock_smt::{
     CtiReachability, DecodedState, Failure, ObligationKind, ProveOutcome, ProveReport,
     SymbolicOutcome, SymbolicReport, UnknownObligation,
@@ -353,6 +353,24 @@ fn reported(
     to_string(&json)
 }
 
+/// Each step action's role (F0011), with its name, in declaration order.
+pub fn roles(program: &Program) -> Vec<(String, Role)> {
+    let steps = spock_engine::trace::step_actions(program);
+    program
+        .actions
+        .iter()
+        .enumerate()
+        .filter(|(_, action)| steps.contains(&action.name))
+        .map(|(i, action)| (action.name.clone(), program.model.role(ActionId(i as u32))))
+        .collect()
+}
+
+/// [`roles`] as JSON, by name: `{"State::send": {"giver": "test", "seen": "logged"}}`.
+pub fn roles_json(program: &Program) -> serde_json::Value {
+    let roles = roles(program).into_iter();
+    roles.map(|(name, role)| (name, serde_json::to_value(role).expect("a role is JSON"))).collect()
+}
+
 /// The report of `spock check --cover actions --json`: [`report`]'s, with a `coverage` object
 /// when the check passed: for each action of `next`, a shortest behavior whose last step takes
 /// it, in the trace's format, the actions no reachable state takes (RFD0008, slice 4), and the
@@ -389,13 +407,15 @@ pub fn coverage_report(
         };
         // The model's hidden actions (RFD0008): steps a trace never names. A tool that reads
         // a match as "the model enables this here" is exact only when this is empty.
-        let hidden: Vec<String> = program.model.hidden.iter().map(|id| name(*id)).collect();
+        let hidden: Vec<String> =
+            roles(program).into_iter().filter(|(_, r)| r.hidden()).map(|(name, _)| name).collect();
         map.insert(
             "coverage".into(),
             serde_json::json!({
                 "complete": coverage.complete,
                 "constrained": coverage.constrained,
                 "hidden": hidden,
+                "roles": roles_json(program),
                 "actions": actions,
                 "unreachable": unreachable,
                 "unreachable_within_constraints": within,
