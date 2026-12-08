@@ -1,0 +1,66 @@
+// A history requirement per element, with an event as its reset. See
+// docs/rfds/F0009-past-properties-and-traces.md (idioms 4 and 5).
+//
+// "Each item ships only if it was signed since the last reprice." Past operators take only
+// closed state predicates, so neither the binder over items nor the reprice event can appear
+// inside `once(..)` or `since(..)`. A ghost map can: `sign` sets an item's bit, `reprice`
+// clears every bit, and a step property reads the bit at the ship step.
+type Stage = | Open | Signed | Ready | Shipped
+const N: Int;
+const STALE_SIG: Bool;   // bug: reprice keeps signatures
+type Item = 0..N;
+
+struct State {
+    stage: Map<Item, Stage>, price: Int,
+    fresh_sig: Map<Item, Bool>,   // ghost: i was signed since the last reprice
+}
+
+impl State {
+    action init() -> State {
+        State { stage: { i -> Open for i: Item }, price: 0, fresh_sig: { i -> false for i: Item } }
+    }
+    action sign(self, i: Item) -> State {
+        require self.stage[i] == Open;
+        Self { ..self, stage: self.stage.update(i, Signed),
+               fresh_sig: self.fresh_sig.update(i, true) }
+    }
+    action queue(self, i: Item) -> State {
+        require self.stage[i] == Signed;
+        Self { ..self, stage: self.stage.update(i, Ready) }
+    }
+    action ship(self, i: Item) -> State {
+        require self.stage[i] == Ready;
+        Self { ..self, stage: self.stage.update(i, Shipped) }
+    }
+    action reprice(self) -> State {
+        require self.price < 2;
+        Self { ..self, price: self.price + 1,
+               stage: if STALE_SIG { self.stage } else {
+                   { i -> if self.stage[i] == Shipped { Shipped } else { Open } for i: Item }
+               },
+               fresh_sig: { i -> false for i: Item } }
+    }
+    action next(self) -> State {
+        any {
+            any i: Item { self.sign(i) },
+            any i: Item { self.queue(i) },
+            any i: Item { self.ship(i) },
+            self.reprice(),
+        }
+    }
+    fn shipped(self, i: Item) -> Bool { self.stage[i] == Shipped }
+    // The event trigger (a ship step) reads the ghost.
+    fn ship_needs_fresh_sig(self, t: State) -> Bool {
+        all i: Item { !(!self.shipped(i) && t.shipped(i)) || self.fresh_sig[i] }
+    }
+}
+
+model clean {
+    const N = 2; const STALE_SIG = false;
+    init = State::init; next = State::next; deadlock = false;
+    step_properties = [State::ship_needs_fresh_sig];
+}
+model stale {
+    ..clean; const STALE_SIG = true;
+    expect = step_property(State::ship_needs_fresh_sig);
+}

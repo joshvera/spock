@@ -329,6 +329,9 @@ To check a history, write `always(State::shipped ==> once(State::signed))`. The 
 must have happened on the very path that shipped the item. `since(P, Q)` starts at Q;
 `previously(P)` is initially false and counts even a stutter, while `prev_distinct(P)`
 reads the preceding different state run. See `specs/shipping_history.spock`.
+`spock trace` doesn't check past properties: to check a history on traces, or per element,
+or with constraints, write it as a ghost field and an invariant or step property instead
+(F0009, `specs/history_idioms.spock`).
 
 For a finite random choice, write `random x in SET { STATE_EXPR }` in a direct arm of
 `next`. A scheduler picks an arm of `any`; it does not pick the outcome of a draw.
