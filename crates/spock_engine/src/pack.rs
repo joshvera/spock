@@ -601,9 +601,8 @@ pub(crate) mod tests {
             let near = state_of(&a);
             let other = state_of(&b);
             // A state sharing some of `near`'s slots, as a successor shares its parent's.
-            let state: Vec<Word> = (0..7)
-                .map(|i| if mix >> i & 1 == 0 { near[i] } else { other[i] })
-                .collect();
+            let state: Vec<Word> =
+                (0..7).map(|i| if mix >> i & 1 == 0 { near[i] } else { other[i] }).collect();
             let raw = |s: &[Word]| s.iter().map(|w| w.raw()).collect::<Vec<u64>>();
             let mut near_packed = vec![0; codec.words()];
             if !codec.pack(&raw(&near), &mut near_packed) {

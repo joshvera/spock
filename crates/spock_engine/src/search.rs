@@ -788,21 +788,6 @@ fn seen_set(
     }
 }
 
-#[cfg(test)]
-mod hint_tests {
-    use super::{FIRST_LOG2, MAX_HINTED_LOG2, first_seen_log2};
-
-    #[test]
-    fn a_hint_starts_the_seen_set_at_most_half_full() {
-        assert_eq!(first_seen_log2(None), FIRST_LOG2);
-        assert_eq!(first_seen_log2(Some(10)), FIRST_LOG2, "never below the default");
-        // 7,866,982 states (Boulanger) need 2^24 slots to stay at most half full.
-        assert_eq!(first_seen_log2(Some(7_866_982)), 24);
-        assert_eq!(first_seen_log2(Some(1 << 23)), 24, "exactly half full is room enough");
-        assert_eq!(first_seen_log2(Some(u64::MAX)), MAX_HINTED_LOG2);
-    }
-}
-
 /// The most slots a hint starts a seen set with: 2^30, 8 GiB of slots, room for 2^29 states.
 /// A bigger search grows past it as it would without the hint.
 const MAX_HINTED_LOG2: u32 = 30;
@@ -3110,5 +3095,20 @@ fn expand_level<'s>(
                 shared.grow.requested.store(true, Ordering::Release);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::{FIRST_LOG2, MAX_HINTED_LOG2, first_seen_log2};
+
+    #[test]
+    fn a_hint_starts_the_seen_set_at_most_half_full() {
+        assert_eq!(first_seen_log2(None), FIRST_LOG2);
+        assert_eq!(first_seen_log2(Some(10)), FIRST_LOG2, "never below the default");
+        // 7,866,982 states (Boulanger) need 2^24 slots to stay at most half full.
+        assert_eq!(first_seen_log2(Some(7_866_982)), 24);
+        assert_eq!(first_seen_log2(Some(1 << 23)), 24, "exactly half full is room enough");
+        assert_eq!(first_seen_log2(Some(u64::MAX)), MAX_HINTED_LOG2);
     }
 }
