@@ -89,12 +89,6 @@ pub struct TraceArgs {
     /// --max-inconclusive).
     #[arg(long)]
     strict: bool,
-    /// Also report each arm of the model's decisions (`if`s that aren't `require`s,
-    /// `match`es), and whether a step the check computed took it. The check computes `next`
-    /// from every state the run could be in, so `not_taken` is exact (no step from any of
-    /// them took it) and `taken` over-approximates the steps of a matching behavior.
-    #[arg(long, conflicts_with_all = ["log", "strict", "session"])]
-    arms: bool,
     /// Check a run a line at a time, as a driver walks it: read requests on stdin, one JSON
     /// object per line (`push`, `peek`, `enabled`, `finish`, `reset`), and answer each with
     /// a line of JSON on stdout. The model is compiled once, and a `peek` judges a probe
@@ -211,18 +205,13 @@ pub fn run(args: TraceArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options = Options {
-        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
-        ..defaults
-    };
-    let (report, strict, arms) = if args.strict {
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let (report, strict) = if args.strict {
         let (report, strict) = strict_check(&program, &trace, &probes, &options);
-        (report, Some(Strict { max_inconclusive: args.max_inconclusive, ..strict }), None)
-    } else if args.arms {
-        let (report, arms) = spock_engine::validate_arms(&program, &trace, &options);
-        (report, None, Some(arms))
+        (report, Some(Strict { max_inconclusive: args.max_inconclusive, ..strict }))
     } else {
-        (spock_engine::validate(&program, &trace, &options), None, None)
+        (spock_engine::validate(&program, &trace, &options), None)
     };
     let coverage = TraceCoverage::of(&program, &trace, report.outcome.behavior());
     let unchecked = spock_engine::trace::unchecked(&program);
@@ -232,7 +221,6 @@ pub fn run(args: TraceArgs) -> ExitCode {
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
     let file = TraceFile { path, text: &text, trace: &trace };
-    let arms = arms.map(|a| crate::arms::entries(&sources, &a, crate::arms::Untaken::NotTaken));
     if args.json {
         let location = match &report.outcome {
             Outcome::Error { span: Some(span), .. } => crate::span_location(&sources, *span),
@@ -256,15 +244,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
             strict.as_ref(),
             &unchecked,
         );
-        match arms {
-            Some(arms) => {
-                let mut out: serde_json::Value =
-                    serde_json::from_str(&out).expect("the trace report is JSON");
-                out["arms"] = arms.into();
-                println!("{out}");
-            }
-            None => println!("{out}"),
-        }
+        println!("{out}");
     } else {
         let refused = strict.as_ref().and_then(|st| st.failed.map(|i| &st.probes[i]));
         match (refused, &report.outcome) {
@@ -277,9 +257,6 @@ pub fn run(args: TraceArgs) -> ExitCode {
         }
         if let Some(strict) = &strict {
             print!("{}", strict_text(strict));
-        }
-        if let Some(arms) = &arms {
-            print!("{}", crate::arms::text(arms));
         }
         print!("{}", gate_text(&coverage_errors));
     }
@@ -587,10 +564,8 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     let warnings: Vec<_> = unmatched.iter().map(|u| u.diagnostic.clone()).collect();
     eprint!("{}", render(&warnings));
     let defaults = Options::default();
-    let options = Options {
-        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
-        ..defaults
-    };
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let search = if args.depth_first { Search::Depth } else { Search::Breadth };
     let report = spock_engine::validate_logs(&program, &logs, &options, search);
     let unchecked = spock_engine::trace::unchecked(&program);
