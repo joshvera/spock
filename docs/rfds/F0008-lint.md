@@ -529,6 +529,8 @@ findings (it changes the language); `--list-suppressions` (nothing to list).
 | `redundant-guard` | `exp/` | `note` | Its own fix text says "or keep it as documentation" (L334), which admits effective false positives. Corpus hits are not verified or triaged |
 | `symmetry-undeclared` | `exp/`, or a `note` that never gates | `note` | Does not check the constants. Fires when a `_sym` sibling already exists |
 | `dead-arm` (Dec 7 2026, `lint_arms.rs`) | `exp/` | `warning` (`spec-bug`) when no model of the file takes the arm; `note` (`configuration`) when another model takes it or the decision reads only constants | From `spock check --arms` (`docs/design/arms.md`), only after a complete search; the file's other models are searched within the same budget. The constant test is by name. Found arms no model takes on lsm (`in_l0`) and admit (`after_ok`/`after_fail` on `Open`); none on raft-rs, whose searches don't complete |
+| `unreachable-goal` (rejected Dec 8 2026) | none | none | A goal `check --cover` reports unreachable after a complete search. Not built: see "`unreachable-goal`: rejected" under Graduation |
+| `vacuous-property` (proposed Dec 7 2026) | `exp/` | `note` | A property whose trigger (the antecedent of an implication in an invariant, read with reflexive bindings, or `p` of `leads_to(p, q)`) no reachable state meets. Would be a `--cover triggers` family that lint reads. Intent form: a model that leaves the property out. No finding on the 11 testbed eval protocols; on the corpus, Flash's `sh_wb_progress` trigger is unreachable in model `live`; design in the report "Uncovered property triggers" |
 | `coverage-incomplete`, `coverage-unavailable` | Dropped as codes | | Run statuses, not findings. They become `inconclusive` (20) and `check_failed` (check's code) |
 | `trace-choice-unlogged` | Dropped | | A heuristic that is true of correct specs too |
 | Shape heuristics, domain-size estimates, constraint advice, dead-message inference | Dropped | | Heuristic, or they hide bugs. Estimates also break lint's own rule, "reported only as measured, never estimated" (L6-8) |
@@ -590,6 +592,26 @@ and nothing more: meeting the floor by exactly the findings that set it is repor
 
 The census record is regenerated only by `ci/lint_census.sh --write`, run by a person and
 committed; it has no bless path in CI.
+
+**`unreachable-goal`: rejected (Dec 8 2026).** A staged rule (a `note` now, a per-kind
+`warning` after a census with soundness, precision and floor bars) was written on Dec 7 and
+withdrawn on Dec 8 by Josh's decision, after the census and an adversarial review
+(project reports "Unreachable-goal census" and its "(Fable adversarial review)", spock
+`aecf6c7`). The census reported no wrong finding (the review counts 9 guard findings that
+a sibling model reaches and should not have been listed, so 47 guards, not 56), and every
+kind failed the floor. Most of the signal already has a code: `dead-action` fires on 5 of 5
+unreachable action goals and `redundant-guard` on 48 of 56 unreachable guard goals. But
+`redundant-guard` at `aecf6c7` gave wrong advice: 7 of 11 sampled guards it called
+redundant are load-bearing (branch selectors inside `any`, filters on an `any` binder), and
+deleting `tcommit`'s `can_commit()` breaks an invariant. The review's fix, adopted in
+PR 90, is to delete each candidate and recheck, reporting it only if the answer and the
+state counts are unchanged. What remains after the two shipped codes is 8 guard goals and
+9 condition rows, none rated useful, and 443 write goals with no intent form. Guard and
+condition goals under an `any` binder that some binding always satisfies are unreachable by
+F0001's definition and carry no signal. Unreachable goals stay visible in `check --cover`
+output. Revisit only if a mechanical triage (delete-and-recheck, widen-and-rerun) finds at
+least 10 real guard or condition findings over 3 files, or an unreachable goal names an
+implementation mutant that a wider model kills.
 
 **Consumer.** A lint that claims no bug kills needs a named consumer and a negative test
 that failed first; see step 5.
