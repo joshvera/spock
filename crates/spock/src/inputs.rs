@@ -320,8 +320,7 @@ impl Bound<'_> {
     fn call(&mut self, id: ActionId, args: &[Expr], env: &Env) {
         let callee = &self.program.actions[id.index()];
         let skip = usize::from(callee.locals.first().is_some_and(|l| l.name == "self"));
-        let fixed: Vec<Option<Vec<Value>>> =
-            args.iter().map(|a| self.eval(a, env)).collect();
+        let fixed: Vec<Option<Vec<Value>>> = args.iter().map(|a| self.eval(a, env)).collect();
         let args: Args = fixed.iter().skip(skip).cloned().collect();
         match self.out.get_mut(&callee.name) {
             None => {
