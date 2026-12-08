@@ -17,6 +17,6 @@ spock_engine = { workspace = true }
 spock_ir = { workspace = true }
 spock_smt = { workspace = true }
 spock_syntax = { workspace = true }
+spock_types = { workspace = true }
 
 [dev-dependencies]
-spock_types = { workspace = true }

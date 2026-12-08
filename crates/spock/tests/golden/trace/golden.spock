@@ -23,6 +23,16 @@ impl State {
     }
 
     fn small(self) -> Bool { self.x < 3 }
+    fn done(self) -> Bool { self.x == 4 }
+    fn low(self) -> Bool { self.x < 2 }
+    fn moved(self) -> Bool { self.y > 0 }
+    fn started(self) -> Bool { self.x == 0 && self.y == 0 }
+
+    // The `props` model's properties: a trace checks the safety part of the first and
+    // lists the rest as unchecked.
+    fn finishes() -> Temporal { always(|s: State| s.x <= 4) && eventually(State::done) }
+    fn moved_from_start() -> Temporal { always(State::moved ==> once(State::started)) }
+    fn can_finish() -> Temporal { possibly(State::done) }
     fn steady(self, next: State) -> Bool { next.y <= self.y + 1 }
 }
 
@@ -37,6 +47,23 @@ model checked {
     ..m;
     invariants = [State::small];
     step_properties = [State::steady];
+}
+
+model props {
+    ..checked;
+    properties = [State::finishes, State::moved_from_start, State::can_finish];
+}
+
+// `props` without invariants, for --strict.
+model m_props {
+    ..m;
+    properties = [State::finishes, State::moved_from_start, State::can_finish];
+}
+
+// `spock check` bounds `checked` here: a run past x = 1 left what it explored.
+model bounded {
+    ..checked;
+    constraints = [State::low];
 }
 
 model mapped {

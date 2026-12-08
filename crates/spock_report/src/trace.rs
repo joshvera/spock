@@ -2,12 +2,87 @@
 
 use spock_engine::{
     State, Value,
-    trace::{Cut, Difference, LogsReport, Matched, Miss, Outcome, Part, Report, Why},
+    trace::{Cut, Difference, LogsReport, Matched, Miss, Outcome, Part, Report, Unchecked, Why},
 };
 use spock_ir::{Place, Program, Seen, Trace};
 use spock_syntax::{Diagnostic, Span};
 
-use crate::{Sources, quote, render, show};
+use crate::{Sources, bounds::Bounds, quote, render, show};
+
+/// What follows a trace check's summary: what a violation means for the model's bounds, and
+/// the properties the check didn't decide. `line` says where an event is in the trace.
+fn after_summary(
+    sources: &Sources,
+    outcome: &Outcome,
+    unchecked: &[Unchecked],
+    line: impl Fn(usize) -> String,
+) -> String {
+    let palette = crate::style::Palette(sources.color);
+    let mut out = String::new();
+    if let Some(bounds) = Bounds::of(sources.program, outcome) {
+        let behavior = match outcome {
+            Outcome::InvariantViolated { behavior, .. }
+            | Outcome::PropertyViolated { behavior, .. } => behavior.as_slice(),
+            _ => &[],
+        };
+        out += &palette.paint(crate::style::MUTED, bounds_note(&bounds, behavior, line));
+    }
+    if !unchecked.is_empty() {
+        out += &palette.paint(crate::style::WARNING, unchecked_note(unchecked));
+    }
+    out
+}
+
+/// What a violation on a run that matches means: where `spock check` passes, the run left
+/// the bounds it explored, which `bounds` says where it can (RFD0008, what a trace checks).
+fn bounds_note(bounds: &Bounds, behavior: &[Matched], line: impl Fn(usize) -> String) -> String {
+    let first = "note: where `spock check` passes on this model,";
+    let finding = "That is a finding about the model first: widen the bound, or fix the \
+                   property outside it";
+    match (&bounds.constraint, bounds.state) {
+        (Some(name), Some(state)) => {
+            let at = match behavior.get(state).and_then(|m| m.event) {
+                Some(event) => format!("state {} of the behavior ({})", state + 1, line(event)),
+                None => format!("state {} of the behavior (a hidden step)", state + 1),
+            };
+            format!(
+                "{first} it never explored this run: {at} breaks the constraint {name}. \
+                 {finding}\n"
+            )
+        }
+        _ => format!(
+            "note: if `spock check` fails on this model too, this is the same finding. If it \
+             passes, the run left the bounds it explored: constants smaller than this run's, \
+             symmetry over atoms the spec doesn't treat alike, or a search that stopped early. \
+             {finding}\n"
+        ),
+    }
+}
+
+/// The warning that lists the properties a trace doesn't decide, and whether `spock check`
+/// does on this model: it refuses the whole model for one property it can't check there.
+fn unchecked_note(unchecked: &[Unchecked]) -> String {
+    let names = unchecked_names(unchecked);
+    match unchecked.first().and_then(|u| u.check_refuses.as_ref()) {
+        None => format!(
+            "warning: a trace doesn't decide {names}; `spock check` does, on the whole \
+             reachable graph\n"
+        ),
+        Some(refuses) => format!(
+            "warning: nothing decides {names} on this model: a trace doesn't, and `spock \
+             check` refuses the model, for {} with {}\n",
+            refuses.property,
+            refuses.setting.code()
+        ),
+    }
+}
+
+/// `p (liveness), q (past)`: `unchecked` for a gate's error.
+pub fn unchecked_names(unchecked: &[Unchecked]) -> String {
+    let names: Vec<String> =
+        unchecked.iter().map(|u| format!("{} ({})", u.name, u.needs.name())).collect();
+    names.join(", ")
+}
 
 /// A trace, and the file it was read from: its path, as the report names it, and its text.
 pub struct TraceFile<'a> {
@@ -41,8 +116,13 @@ impl TraceFile<'_> {
 /// The report of checking `file`'s trace against `sources`' model, for people: nothing but
 /// a summary when a behavior matches it, and otherwise where and why none does, with a
 /// behavior that matches the trace up to there.
-pub fn trace(sources: &Sources, file: &TraceFile, report: &Report) -> String {
-    Run { sources, file }.report(report)
+pub fn trace(
+    sources: &Sources,
+    file: &TraceFile,
+    report: &Report,
+    unchecked: &[Unchecked],
+) -> String {
+    Run { sources, file }.report(report, unchecked)
 }
 
 /// A trace being checked, and the spec it is checked against.
@@ -66,7 +146,7 @@ impl Run<'_> {
         render(&diagnostic, self.file.path, self.file.text, self.sources.color)
     }
 
-    fn report(&self, report: &Report) -> String {
+    fn report(&self, report: &Report, unchecked: &[Unchecked]) -> String {
         let program = self.program();
         let model = &program.model.name;
         let mut out = match &report.outcome {
@@ -121,6 +201,8 @@ impl Run<'_> {
             }
         };
         out += &self.summary(report);
+        let line = |event: usize| format!("line {}", self.line(event));
+        out += &after_summary(self.sources, &report.outcome, unchecked, line);
         if let Some(q) = quote::for_trace(model, &report.outcome) {
             out += &q;
         }
@@ -427,8 +509,13 @@ pub struct LogFile<'a> {
 
 /// The report of checking several logs of one run against `sources`' model, for people: the
 /// order a matching behavior takes them in, or where every order stops and why.
-pub fn logs(sources: &Sources, logs: &[LogFile], report: &LogsReport) -> String {
-    Logs { sources, logs, places: &report.places }.report(report)
+pub fn logs(
+    sources: &Sources,
+    logs: &[LogFile],
+    report: &LogsReport,
+    unchecked: &[Unchecked],
+) -> String {
+    Logs { sources, logs, places: &report.places }.report(report, unchecked)
 }
 
 struct Logs<'a> {
@@ -455,7 +542,7 @@ impl Logs<'_> {
         format!("{} line {}", log.name, run.line(event))
     }
 
-    fn report(&self, report: &LogsReport) -> String {
+    fn report(&self, report: &LogsReport, unchecked: &[Unchecked]) -> String {
         let model = &self.program().model.name;
         let r = &report.report;
         let mut out = match &r.outcome {
@@ -543,7 +630,7 @@ impl Logs<'_> {
             show::count(r.generated),
             show::seconds(r.elapsed)
         );
-        out
+        out + &after_summary(self.sources, &r.outcome, unchecked, |event| self.place(event))
     }
 
     /// Where every order stops: each cut, with what each log has left.

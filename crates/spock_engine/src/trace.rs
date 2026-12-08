@@ -20,6 +20,7 @@ use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, T
 
 mod logs;
 
+pub use crate::properties::{CheckRefuses, Needs, Setting, Unchecked};
 pub(crate) use logs::validate_logs;
 pub use logs::{Cut, LogsReport, Search, Stats};
 
@@ -372,6 +373,15 @@ pub fn step_actions(program: &Program) -> Vec<String> {
     ids.into_iter().map(|id| program.actions[id.index()].name.clone()).collect()
 }
 
+/// The properties of `program`'s model a trace check doesn't decide, in the order the model
+/// lists them: liveness, branching, past and probability properties (RFD0008, what a trace
+/// checks). The check still checks the safety parts of a liveness property, and every
+/// invariant and step property; these need the whole reachable graph, which only `spock
+/// check` builds. None when the properties can't be lowered: the check is then an error.
+pub fn unchecked(program: &Program) -> Vec<Unchecked> {
+    properties::lower(program).map(|lowered| lowered.unchecked).unwrap_or_default()
+}
+
 /// Checks `trace` against `program`'s model: whether some behavior of the model matches it.
 pub(crate) fn validate(
     program: &Program,
@@ -589,15 +599,9 @@ impl Session {
             at: None,
             behavior: Vec::new(),
         };
-        if program
-            .probability_model()
-            .map_err(|message| error(message, Some(program.model.span)))?
-        {
-            return Err(error(
-                "trace checking does not support random models; run `spock check` instead".into(),
-                Some(program.model.span),
-            ));
-        }
+        // A random model's draws are choices like any other here; its probability questions
+        // are among the properties [`unchecked`] lists.
+        program.probability_model().map_err(|message| error(message, Some(program.model.span)))?;
         // A system that keeps many sessions may have no memory left for a new one's store:
         // that is an error, as no stack is.
         #[cfg(not(test))]
@@ -606,19 +610,6 @@ impl Session {
         let log2 = tests::FIRST_LOG2.get().unwrap_or(SESSION_FIRST_LOG2);
         let store = Store::try_new(log2, 1).map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
-        if !lowered.branch.formulas.is_empty() {
-            return Err(error(
-                "trace checking does not check branching properties; run `spock check` instead"
-                    .into(),
-                Some(program.model.span),
-            ));
-        }
-        if lowered.past.plan.is_some() {
-            return Err(error(
-                "trace checking does not check past properties; run `spock check` instead".into(),
-                Some(program.model.span),
-            ));
-        }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
         let compiled =

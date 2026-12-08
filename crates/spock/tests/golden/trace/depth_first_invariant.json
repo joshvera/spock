@@ -45,12 +45,17 @@
   "outcome": {
     "kind": "invariant",
     "line": 4,
-    "name": "State::small"
+    "name": "State::small",
+    "outside_bounds": {
+      "constraint": null,
+      "state": null
+    }
   },
   "search": "depth_first",
   "seconds": 0.0,
   "spec": "golden.spock",
   "states": 4,
   "trace": "invariant.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }
