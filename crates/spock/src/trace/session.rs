@@ -225,8 +225,10 @@ impl Run<'_> {
 
     /// The request's op, and its line for those that take one.
     fn read(&self, request: &str) -> Result<(Op, Option<Event>), String> {
-        let object: serde_json::Map<String, Json> = serde_json::from_str(request)
-            .map_err(|e| format!("a request is a JSON object: {e}"))?;
+        // The line stays text: `trace_line` reads it, so it is parsed once.
+        let object: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(request)
+                .map_err(|e| format!("a request is a JSON object: {e}"))?;
         let mut keys = object.iter();
         let (Some((key, value)), None) = (keys.next(), keys.next()) else {
             return Err(format!("a request has one key: {}", Op::names()));
@@ -235,9 +237,9 @@ impl Run<'_> {
             return Err(format!("no request {key}: {}", Op::names()));
         };
         if op == Op::Owes(Last::Line) {
-            return match value {
-                Json::Bool(true) => Ok((op, None)),
-                Json::String(idle) if idle == "idle" => Ok((Op::Owes(Last::Idle), None)),
+            return match value.get() {
+                "true" => Ok((op, None)),
+                "\"idle\"" => Ok((Op::Owes(Last::Idle), None)),
                 other => Err(format!("owes is true or \"idle\", not {other}")),
             };
         }
@@ -249,7 +251,7 @@ impl Run<'_> {
             return Err("enabled asks after the initial state: push it first".into());
         }
         let number = self.events.len() as u32 + 1;
-        let event = spock_types::trace_line(self.program, &value.to_string(), number, first)
+        let event = spock_types::trace_line(self.program, value.get(), number, first)
             .map_err(|d| format!("line {number}: {}", d.message))?;
         Ok((op, Some(event)))
     }

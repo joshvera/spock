@@ -514,7 +514,7 @@ a behavior that matches lines 1 to 2, 2 states:
   2  State::take(w1)  // line 2
        todo = {1, 2}
        status[w1] = Busy(0)
-finishes: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, 10 generated in 0.00 s)
+finishes: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, 9 generated in 0.00 s)
 warning: a trace doesn't decide State::all_done (liveness); `spock check` does, on the whole reachable graph
 🖖 "Speculation is unnecessary when the facts contradict the model." — Spock
 ```
