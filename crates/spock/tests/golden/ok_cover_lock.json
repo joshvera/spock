@@ -148,6 +148,12 @@
         }
       ],
       "hidden": [],
+      "roles": {
+        "State::step": {
+          "giver": "test",
+          "seen": "logged"
+        }
+      },
       "searches": 2,
       "truncated": [],
       "unreachable": [],

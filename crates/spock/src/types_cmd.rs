@@ -6,11 +6,20 @@ use std::{
     process::ExitCode,
 };
 
-use spock_ir::{Action, Program, Ty, Type, TypeDefKind, TypeId, positional};
+use spock_ir::{Action, ActionId, Program, Ty, Type, TypeDefKind, TypeId, positional};
 
 use std::fmt::Write as _;
 
 use crate::{SPEC_ERROR, load_with_root, source::Source};
+
+/// The names of the system's own steps (F0011): logged step actions of the system's.
+pub(crate) fn own(program: &Program) -> Vec<String> {
+    spock_report::json::roles(program)
+        .into_iter()
+        .filter(|(_, role)| role.own())
+        .map(|(name, _)| name)
+        .collect()
+}
 
 /// Clap's exit code for a misused flag.
 const USAGE: u8 = 2;
@@ -137,21 +146,18 @@ fn generate(program: &Program, driver: bool, lanes: bool) -> Result<String, Stri
     );
     writeln!(out, "export type State = {state};\nexport type StateObservation = {observation};\n");
     let mut steps = Vec::new();
-    let mut driven = Vec::new();
+    let mut inputs = Vec::new();
     out.push_str("export interface ActionArgs {\n");
     for action in state_actions.iter().copied() {
         let is_init = std::ptr::eq(action, init);
-        let hidden = program
-            .model
-            .hidden
-            .iter()
-            .any(|id| std::ptr::eq(action, &program.actions[id.index()]));
-        if !is_init && (hidden || !step_names.contains(&action.name)) {
+        let id = program.actions.iter().position(|a| std::ptr::eq(action, a));
+        let input = id.is_some_and(|i| program.model.role(ActionId(i as u32)).input());
+        if !is_init && (!input || !step_names.contains(&action.name)) {
             continue;
         }
         let args = g.arguments(action)?;
         if !is_init {
-            driven.push(action);
+            inputs.push(action);
         }
         for label in labels(action, &state_actions) {
             writeln!(out, "  readonly {label}: {args};");
@@ -163,6 +169,17 @@ fn generate(program: &Program, driver: bool, lanes: bool) -> Result<String, Stri
     out.push_str("}\n\n");
     writeln!(out, "export type InitAction = {};", labels(init, &state_actions).join(" | "));
     writeln!(out, "export type StepAction = {};", union(&steps));
+    // Only a model with `inputs` has own steps (F0011); a driver for any other is unchanged.
+    let own: Vec<String> =
+        own(program).iter().map(|name| serde_json::to_string(name).expect("JSON")).collect();
+    if !own.is_empty() {
+        writeln!(
+            out,
+            "/** The system's own steps (F0011): no input gives one, a test waits for it. */\n\
+             export const OWN: readonly string[] = [{}];",
+            own.join(", ")
+        );
+    }
     out.push_str(
         "export type ActionName = InitAction | StepAction;\n\n\
          type Unnamed = { readonly action?: null; readonly args?: readonly [] | null };\n\
@@ -177,7 +194,7 @@ fn generate(program: &Program, driver: bool, lanes: bool) -> Result<String, Stri
          export type TraceEvent = InitEvent | StepEvent;\n\n",
     );
     if driver {
-        g.driver(&mut out, &driven, &state_actions, lanes)?;
+        g.driver(&mut out, &inputs, &state_actions, lanes)?;
     }
     while let Some((id, shape)) = g.pending.pop_first() {
         if g.emitted.insert((id, shape)) {

@@ -435,3 +435,33 @@ fn serves_models_with_properties_a_trace_does_not_decide() {
         assert!(!out.stdout.is_empty(), "{lang}");
     }
 }
+
+/// A driver gives the test's inputs and lists the system's own steps, which it waits for
+/// (F0011); a hidden step is neither.
+#[test]
+fn a_driver_gives_inputs_and_lists_own_steps() {
+    let spec_text = r#"
+        struct State { sent: Bool, got: Bool, lost: Bool }
+        impl State {
+            action init() -> State { State { sent: false, got: false, lost: false } }
+            action send(self) -> State { require !self.sent; Self { ..self, sent: true } }
+            action reply(self) -> State { require self.sent && !self.got; Self { ..self, got: true } }
+            action lose(self) -> State { require self.sent; Self { ..self, lost: true } }
+            action next(self) -> State { any { self.send(), self.reply(), self.lose() } }
+        }
+        model m {
+            init = State::init; next = State::next;
+            hidden = [State::lose]; inputs = [State::send];
+        }
+    "#;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("own.spock");
+    std::fs::write(&spec, spec_text).unwrap();
+    let rust = success(run(&["types"], &spec, &["--lang", "rust"]));
+    assert!(rust.contains(r#"pub const OWN: &[&str] = &["State::reply"];"#), "{rust}");
+    assert!(rust.contains("fn send("), "{rust}");
+    assert!(!rust.contains("fn reply(") && !rust.contains("fn lose("), "{rust}");
+    let ts = success(run(&["types"], &spec, &["--lang", "ts", "--driver"]));
+    assert!(ts.contains(r#"export const OWN: readonly string[] = ["State::reply"];"#), "{ts}");
+    assert!(!ts.contains("readonly \"State::reply\":"), "{ts}");
+}

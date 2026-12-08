@@ -460,23 +460,20 @@ fn generate(args: &Args) -> Result<Generated, String> {
     }
     let Searched { model_check, failures, failed } =
         search_inventory(&context, args, &families, &mut inventory)?;
+    // A step a driver can neither give nor wait for (F0011): a hidden one.
+    let hidden: Vec<String> = spock_report::json::roles(&program)
+        .into_iter()
+        .filter(|(_, role)| role.hidden())
+        .map(|(name, _)| name)
+        .collect();
     for candidate in &mut inventory {
         let hidden_prefix = match &candidate.search {
-            Search::Reached { replay } => replay.prefix.iter().any(|input| {
-                program
-                    .model
-                    .hidden
-                    .iter()
-                    .any(|id| program.actions[id.index()].name == input.action)
-            }),
+            Search::Reached { replay } => {
+                replay.prefix.iter().any(|input| hidden.contains(&input.action))
+            }
             _ => false,
         };
-        if program
-            .model
-            .hidden
-            .iter()
-            .any(|id| program.actions[id.index()].name == candidate.action)
-        {
+        if hidden.contains(&candidate.action) {
             candidate.search = Search::Unsupported { reason: "hidden_action" };
             candidate.facts["drivable"] = false.into();
         } else if hidden_prefix {
@@ -541,8 +538,8 @@ fn generate(args: &Args) -> Result<Generated, String> {
         "replay_semantics": "existential_model_witness",
         "probe_scope": "self_method_bindings_in_next",
         "unsupported_probe_actions": unsupported_actions,
-        "hidden_actions": program.model.hidden.iter().map(|a| &program.actions[a.index()].name).collect::<Vec<_>>(),
-        "strict_refusal": if program.model.hidden.is_empty() {"requires_complete_observations_and_unique_model_state"}
+        "hidden_actions": hidden, "roles": spock_report::json::roles_json(&program),
+        "strict_refusal": if hidden.is_empty() {"requires_complete_observations_and_unique_model_state"}
             else {"unsupported_hidden_actions"},
         "actions": actions, "observation_fields": observations,
         "constants": program.consts.iter().map(|c| json!({"name": c.name,

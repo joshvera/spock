@@ -727,6 +727,8 @@ const SETTINGS: &[&str] = &[
     "deadlock",
     "terminal",
     "hidden",
+    "inputs",
+    "environment",
     "log",
     "expect",
 ];
@@ -4390,6 +4392,19 @@ impl<'a> Lowerer<'a> {
     /// The actions `next` reaches that a system doesn't log (RFD0008): each an action of the
     /// state, once, that `next` takes steps of, directly or through other actions.
     fn hidden(&self, value: &Expr, init: ActionId, next: ActionId, state: Ty) -> R<Vec<ActionId>> {
+        self.actions_of(value, "hidden", init, next, state)
+    }
+
+    /// The actions a model setting lists, `hidden`, `inputs` or `environment`: each an action
+    /// of the state, once, that `next` takes steps of, directly or through other actions.
+    fn actions_of(
+        &self,
+        value: &Expr,
+        key: &str,
+        init: ActionId,
+        next: ActionId,
+        state: Ty,
+    ) -> R<Vec<ActionId>> {
         let actions = &self.program.actions;
         let mut reached = vec![false; actions.len()];
         let mut todo = vec![next];
@@ -4403,22 +4418,24 @@ impl<'a> Lowerer<'a> {
         let mut ids = Vec::new();
         for e in self.list(value) {
             if !matches!(e.kind, ExprKind::Path(_)) {
-                return err(e.span, "hidden lists actions: `hidden = [State::lose]`");
+                return err(e.span, format!("{key} lists actions: `{key} = [State::lose]`"));
             }
-            let (name, callable) = self.callable(e, "hidden")?;
+            let (name, callable) = self.callable(e, key)?;
             let Callable::Action { id, params, ret } = callable else {
-                return err(e.span, format!("{name} isn't an action, and hidden lists actions"));
+                return err(e.span, format!("{name} isn't an action, and {key} lists actions"));
             };
             let problem = if id == init {
-                Some(format!("{name} makes initial states, so it is no step to hide"))
+                Some(format!("{name} makes initial states, so it is no step for {key}"))
             } else if id == next {
-                Some(format!("{name} is next; hidden lists actions next takes steps of"))
+                Some(format!("{name} is next; {key} lists actions next takes steps of"))
             } else if params.first() != Some(&state) || ret != state {
-                Some(format!("{name} must take `self` and return the state to be hidden"))
+                Some(format!("{name} must take `self` and return the state, as {key} lists steps"))
             } else if !reached[id.index()] {
-                Some(format!("next never takes a step of {name}, so hiding it hides nothing"))
+                Some(format!(
+                    "next never takes a step of {name}, so listing it in {key} says nothing"
+                ))
             } else if ids.contains(&id) {
-                Some(format!("{name} is hidden twice"))
+                Some(format!("{key} lists {name} twice"))
             } else {
                 None
             };
@@ -4660,6 +4677,36 @@ impl<'a> Lowerer<'a> {
         m.next = next;
         if let Some(value) = settings.get("hidden") {
             m.hidden = self.hidden(value, init, next, ret)?;
+        }
+        if let Some(value) = settings.get("inputs") {
+            let inputs = self.actions_of(value, "inputs", init, next, ret)?;
+            if let Some(&id) = inputs.iter().find(|id| m.hidden.contains(id)) {
+                let name = &self.program.actions[id.index()].name;
+                return err(
+                    value.span,
+                    format!("{name} is hidden, and inputs lists what a test gives and sees"),
+                );
+            }
+            m.inputs = Some(inputs);
+        }
+        if let Some(value) = settings.get("environment") {
+            if m.inputs.is_none() {
+                return err(
+                    value.span,
+                    "environment says whose hidden steps are the environment's, and needs inputs: `inputs = [State::submit]`",
+                );
+            }
+            let environment = self.actions_of(value, "environment", init, next, ret)?;
+            if let Some(&id) = environment.iter().find(|id| !m.hidden.contains(id)) {
+                let name = &self.program.actions[id.index()].name;
+                return err(
+                    value.span,
+                    format!(
+                        "{name} isn't hidden, and environment lists hidden actions; a test gives the environment's other steps, so list them in inputs"
+                    ),
+                );
+            }
+            m.environment = Some(environment);
         }
         if let Some(value) = settings.get("log") {
             m.log = Some(self.log_action(value, init, next, ret)?);
