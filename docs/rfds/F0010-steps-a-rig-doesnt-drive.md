@@ -45,8 +45,11 @@ Implemented in this slice:
    unsound answers, and 0 incomplete after `owes` became a fair-component search); a lossy
    request/reply rig with hidden network and server steps; and every single-statement mutant of
    the job queue and the relay, labelled beforehand by exhaustive exploration against a hand
-   oracle. 6 of 6 silent mutants were killed as quiescent and 0 of 20 equivalent ones; 3 of the
-   relay's 5 bars were met.
+   oracle. After two adversarial reviews and a pre-registered amendment: `owes` gave 0 unsound
+   answers in every variant tested (idle lines, binder fairness, partly logged lines, the
+   budget); the harness killed 8 of 8 silent mutants as quiescent and 0 of 16 equivalent ones.
+   The 8 are only 4 distinct behaviours, below the registered 8, so the evidence supports
+   soundness and these four bug classes, not high recall in general.
 
 Proposed, not built: `must_move` for rigs that can only say "nothing came in time", background
 driven actions during a wait, unnamed wait lines, ownership by action instance, free-running
@@ -130,10 +133,12 @@ inside, strong fairness by a step of it inside or no state where it is enabled, 
 component is searched again without those states; every state may stutter, so each is a
 component too. An environment step counts as a step of a fair action when it is one (the same
 transition under two names), so an environment cycle of such steps meets that fairness. Past
-10,000 states, or at a state outside its types, c does not owe.
+10,000 states, or at a state outside its types, c is **undecided**.
 
-`holds` is **All** when every c owes, **None** when none does, and **Some** otherwise. `Owes`
-also carries `owing`, `candidates`, and `obligations`: each Φ_sys condition (action name and
+`holds` is **All** when every c owes, **None** when none owes and none is undecided, and
+**Some** otherwise. `Last::Idle` is refused unless the last line is unnamed: after a step the
+system may have moved unseen before going idle. `Owes` also carries `owing`, `undecided`,
+`candidates`, and `obligations`: each Φ_sys condition (action name and
 binder values, expanded over finite binder domains) enabled at some owing c itself, which a
 system that stays at c leaves unmet.
 
@@ -354,20 +359,6 @@ one state, all inconclusive (bar: frontier above one on at least 30%, inconclusi
 `deliver` included, so a state with the request in the inbox came back after the rig logged
 the inbox empty. `Last::Idle` (§3.1) fixed it.
 
-**Amendment 1** (pre-registered in the same file after a 4.5/5 re-review). `owes` after an idle
-line; the relay retransmits at most twice; seeds made distinct; three more mutant operators
-(never-match an `if let`, boundary flip, delete a bare `return;`/`break;`); `owes_diff`
-variants for idle lines, binder fairness, partly logged lines and the budget. Results:
-
-- `owes_diff`, 2,000 models per variant: 0 unsound answers in each; 500 of 500 oracle checks
-  agree in each; past the budget `owes` never said `All`.
-- Clean relay, 1,000 runs: 0 failures, 8.9% of waits inconclusive (21.6% before).
-- With the inbox logged, the mutant whose server never takes from its inbox goes from only
-  inconclusive to killed in every run, 18 of them as quiescent.
-- 47 mechanical mutants: 8 of 8 silent killed as quiescent, 0 of 16 equivalent killed. The 8
-  are 4 distinct behaviours (no wakeup, no worker, no timer, no retry), below the bar of 8: the
-  recall claim rests on 4, a 95% lower bound of 39.8%.
-
 **Mechanical mutants.** Every single-statement deletion and guard negation of the job queue
 (25) and the relay (19), switched at run time by id and recording whether their site ran
 (reach). Labels came first, by exhaustive exploration (all input sequences up to 6, 10 seeds)
@@ -382,9 +373,28 @@ equivalent.
 
 Every relay quiescent kill came on a frontier of more than one state. W0 killed no silent
 mutant. No run killed a mutant whose site it did not reach; 5 equivalent job-queue mutants and
-1 relay mutant were never reached. The relay's unsurvived unsafe mutant drops delivered
+1 relay mutant were never reached. The relay's one unsafe mutant W did not kill drops delivered
 requests, which the model cannot tell from loss. The v2 bugs of §5.2 now report reach too:
 StopsEarly's deviation runs in 98 of 120 runs and is never killed, a delay the model allows.
+
+**Amendment 1** (pre-registered in the same file after a 4.5/5 re-review). `owes` after an idle
+line; the relay retransmits at most twice; seeds made distinct; three more mutant operators
+(never-match an `if let`, boundary flip, delete a bare `return;`/`break;`); `owes_diff`
+variants for idle lines, binder fairness, partly logged lines and the budget. Results:
+
+- `owes_diff`, 2,000 models per variant: 0 unsound answers in each; 500 of 500 oracle checks
+  agree in each. Past the budget `owes` first said `None` where the truth was `All` on about a
+  quarter of the budget models; a candidate past the budget is now undecided, and all 2,000
+  answer `Some`.
+- Clean relay, 1,000 runs: 0 failures, 8.9% of waits inconclusive (21.6% before; the drop is
+  the two-retransmission relay and the distinct seeds, not `Last::Idle`).
+- With the inbox logged, the mutant whose server never takes from its inbox goes from only
+  inconclusive to killed in every run, 18 of them as quiescent: the never-match operator and
+  the logged inbox, not `Last::Idle`. A control with the old frontier gives the same verdicts
+  on every line; `Last::Idle` turns inconclusive waits into settled ones in the inbox arm.
+- 47 mechanical mutants: 8 of 8 silent killed as quiescent, 0 of 16 equivalent killed. The 8
+  are 4 distinct behaviours (no wakeup, no worker, no timer, no retry), below the bar of 8: the
+  recall claim rests on 4, a 95% lower bound of 39.8%.
 
 ## 6. What it misses
 
@@ -396,9 +406,9 @@ StopsEarly's deviation runs in 98 of 120 runs and is never killed, a delay the m
   applies: log more. On the relay, 8.9% of clean waits stay inconclusive.
 - **An unnamed line may follow any step.** RFD0008's unnamed line lets the system have taken a
   visible step too, so an idle line's frontier can be wider than "hidden steps only" (188 of
-  8,164 idle queries in `owes_diff`): `All` and `None` get rarer, never wrong.
-- **Environment cycles past the budget.** `owes` gives up past 10,000 environment states from
-  a candidate and calls it not owing.
+  the 2,000 idle-line queries in `owes_diff`): `All` and `None` get rarer, never wrong.
+- **Environment graphs past the budget.** `owes` gives up past 10,000 environment states from
+  a candidate and calls it undecided: inconclusive, never a failure or settled.
 - **Responses that need the environment to act first** (a raft election needs driven ticks).
 - **Wall-clock rigs** get `Elapsed` and inconclusive answers at best.
 - **Interleavings of own steps with inputs.** Held mode releases own steps only during waits.
