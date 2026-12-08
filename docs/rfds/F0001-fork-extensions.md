@@ -146,7 +146,9 @@ probe; the test fails because no behavior of the model has the step `phase1b(a1,
 The action search (built in 1060a8a as `--cover actions`): for each step action, a shortest
 behavior whose last step takes it, in the order TLC would find it; actions no behavior takes
 are listed as unreachable. Every `--cover` run does this search, and reports the unreachable
-actions; since Dec 8 it reports no action goals, no action witnesses and no action cases (below). Under a symmetry the search keeps, for each key, a real successor of a real
+actions and each action's witness (`coverage.actions`: the default walk's goal-path weights read
+them, testbed eval/RULE.md items 3 and 11); since Dec 8 these are no goals, with no ids and no
+cases (below). Under a symmetry the search keeps, for each key, a real successor of a real
 parent, so every witness is a behavior of the model, with its atoms; and a goal can't name an
 atom of a symmetric type, so a goal no kept state reaches is reached by no state. State and
 step constraints only prune: witnesses stay behaviors of the model, but a goal they leave
@@ -203,8 +205,9 @@ so the model's states don't change.
 - action goals (`--cover actions`: a goal, witness and case file per action) were removed
   (Dec 8): in the eval's addendum (testbed RULE.md item 18) they failed question B without
   the hints target (detection delay 1.63 against a bar of 2.28). `--cover actions` exits 2;
-  the action search stays, since the guards' partners, the model's answer, the
-  `coverage.unreachable` list and the `dead-action` lint run on it. The family is kept on
+  the action search and its witnesses (`coverage.actions`) stay, since the guards' partners,
+  the model's answer, the `coverage.unreachable` list, the `dead-action` lint and the default
+  walk's goal-path weights use them. The family is kept on
   the branch `exp/actions`, and returns only on new evidence.
 - an action that `next` reaches only through another's tail call (a PlusCal port's labels,
   which a `process` action calls) has guards too: a trace names the step by that innermost

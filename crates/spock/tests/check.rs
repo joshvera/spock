@@ -452,8 +452,8 @@ fn check_gpu_matches_cpu_and_falls_back_when_ineligible() {
 }
 
 /// Action goals left the trunk (eval addendum, Dec 8; branch exp/actions): `--cover actions`
-/// is a usage error, and a coverage report lists no action goals, only the actions no
-/// reachable state takes.
+/// is a usage error. A coverage report still lists each action's shortest witness (the
+/// default walk's goal-path weights read them), but no case or goal id names an action.
 #[test]
 fn cover_actions_is_not_a_family() {
     let run = spock(&["check", "specs/lock.spock", "--cover", "actions"]);
@@ -463,7 +463,9 @@ fn cover_actions_is_not_a_family() {
         json(&["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "guards"]);
     assert_eq!(code, 0, "{report}");
     let coverage = &report["coverage"];
-    assert!(coverage.get("actions").is_none(), "{report}");
+    let actions = coverage["actions"].as_array().expect("action witnesses");
+    assert_eq!(actions.len(), 4, "{report}");
+    assert!(actions.iter().all(|a| a.get("id").is_none()), "{report}");
     assert_eq!(coverage["unreachable"], json!([]));
     assert_eq!(coverage["hidden"], json!([]));
 }

@@ -2,6 +2,119 @@
   "exit": 0,
   "report": {
     "coverage": {
+      "actions": [
+        {
+          "action": "State::read",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "pc": [
+                  [
+                    "a",
+                    "Read"
+                  ]
+                ],
+                "reg": [
+                  [
+                    "a",
+                    0
+                  ]
+                ],
+                "x": 0
+              }
+            },
+            {
+              "action": "State::read",
+              "args": [
+                "a"
+              ],
+              "state": {
+                "pc": [
+                  [
+                    "a",
+                    "Write"
+                  ]
+                ],
+                "reg": [
+                  [
+                    "a",
+                    0
+                  ]
+                ],
+                "x": 0
+              }
+            }
+          ]
+        },
+        {
+          "action": "State::write",
+          "trace": [
+            {
+              "action": null,
+              "args": [],
+              "state": {
+                "pc": [
+                  [
+                    "a",
+                    "Read"
+                  ]
+                ],
+                "reg": [
+                  [
+                    "a",
+                    0
+                  ]
+                ],
+                "x": 0
+              }
+            },
+            {
+              "action": "State::read",
+              "args": [
+                "a"
+              ],
+              "state": {
+                "pc": [
+                  [
+                    "a",
+                    "Write"
+                  ]
+                ],
+                "reg": [
+                  [
+                    "a",
+                    0
+                  ]
+                ],
+                "x": 0
+              }
+            },
+            {
+              "action": "State::write",
+              "args": [
+                "a"
+              ],
+              "state": {
+                "pc": [
+                  [
+                    "a",
+                    "Done"
+                  ]
+                ],
+                "reg": [
+                  [
+                    "a",
+                    0
+                  ]
+                ],
+                "x": 1
+              }
+            }
+          ]
+        }
+      ],
       "budget_exhausted": [],
       "complete": true,
       "constrained": false,
