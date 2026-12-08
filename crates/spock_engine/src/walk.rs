@@ -78,6 +78,9 @@ pub enum Stopped {
     Limit,
     /// It reached a state with no step but stutters.
     NoMoves,
+    /// The last state it took breaks an invariant or its types, or the step to it breaks a
+    /// step property: the walk's outcome says which.
+    Violated,
 }
 
 impl Stopped {
@@ -86,6 +89,7 @@ impl Stopped {
         match self {
             Stopped::Limit => "limit",
             Stopped::NoMoves => "no_moves",
+            Stopped::Violated => "violated",
         }
     }
 }

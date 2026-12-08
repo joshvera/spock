@@ -273,7 +273,9 @@ pub type EachWalk<'a> = dyn Fn(usize, Report, Option<Covered>, &crate::walk::Wal
 /// `each` gets every walk as it ends, in order: its index in `walks`, the report and coverage
 /// a run of that walk alone gives (no coverage when the walk was refused or has no state),
 /// and the walk. A walk's answer doesn't depend on the others in the batch. The report
-/// returned is the run's: the initial states' answer, or what stopped the run.
+/// returned is the run's: the initial states' answer, or what stopped the run. Each walk's
+/// report is a check of the states it took: an invariant, a type or a step property the walk
+/// breaks is its outcome, and the walk stops there.
 ///
 /// Without `witnesses`, each witness is only its last state (and the goal's step): every
 /// goal's status is the same, and a walk doesn't copy its prefix once per goal it reached.
@@ -286,7 +288,13 @@ pub fn cover_by_walks(
     each: &EachWalk<'_>,
 ) -> Report {
     let goals: Vec<Family> = families.iter().copied().filter(|f| *f != Family::Actions).collect();
-    let augmented = augment(program, &goals);
+    let mut augmented = augment(program, &goals);
+    // A walk takes only the model's own steps (`pick_below`), so the states it passes are
+    // the model's and their checks apply: the walk checks them as the search would. Goal
+    // steps are only noted, never taken, so no goal state is checked.
+    let model = &mut augmented.program.model;
+    model.invariants.clone_from(&program.model.invariants);
+    model.step_properties.clone_from(&program.model.step_properties);
     let base = augmented.base;
     let picking: Vec<crate::walk::Walk> = walks
         .iter()

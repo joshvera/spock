@@ -1093,9 +1093,10 @@ fn run(
 }
 
 /// A walk's outcome: it ran, or why it couldn't (an internal error, as a refusal is one).
-fn walk_outcome(walked: Result<(), String>) -> Outcome {
+fn walk_outcome(walked: Result<Option<Outcome>, String>) -> Outcome {
     match walked {
-        Ok(()) => Outcome::Ok,
+        Ok(None) => Outcome::Ok,
+        Ok(Some(violated)) => violated,
         Err(message) => {
             Outcome::Error { message, span: None, trace: Vec::new(), kind: ErrorKind::Internal }
         }
@@ -2153,8 +2154,11 @@ impl<'a> Search<'a, '_> {
         Ok((outcome, depth))
     }
 
-    /// [`Mode::Walk`]: the walk, left in `walk.found`.
-    fn walked(&mut self, walk: &crate::walk::Walk) -> Result<(), String> {
+    /// [`Mode::Walk`]: the walk, left in `walk.found`. Each state it takes is checked as the
+    /// search checks a new state (types, invariants, then the step properties of the step
+    /// to it): the first that fails stops the walk, which ends at that state, and is the
+    /// walk's outcome.
+    fn walked(&mut self, walk: &crate::walk::Walk) -> Result<Option<Outcome>, String> {
         use crate::walk::{Refused, Stopped, Walked};
         let shared = self.shared;
         let compiled = shared.compiled;
@@ -2179,6 +2183,7 @@ impl<'a> Search<'a, '_> {
         let mut trace = vec![self.values(init)];
         let mut ambiguous = Vec::new();
         let mut stopped = Stopped::Limit;
+        let mut violation = None;
         // SAFETY: every id here came from this set. A packed set unpacks it.
         let got = unsafe { shared.seen.state(init) };
         let mut cur = as_words(&got)[..vars].to_vec();
@@ -2279,7 +2284,31 @@ impl<'a> Search<'a, '_> {
             }
             let fields = self.fields(next);
             trace.push(State { action: Some(action), args: args.clone(), fields });
-            cur = next.clone();
+            let next = next.clone();
+            // The initial state was checked with the others; each state the walk takes is
+            // checked here, so a walk never passes over a state the model rules out.
+            let changed = changes(compiled, &next, Some(&cur));
+            let broken = violated(&mut self.walk, &mut self.heap, compiled, &next, Some(&cur), changed)
+                .map_err(|err| err.message)?;
+            if let Some(v) = broken {
+                violation = Some(v.outcome(trace.clone()));
+            } else if let Some(name) = failing(
+                &mut self.walk,
+                &mut self.heap,
+                &compiled.step_properties,
+                &cur,
+                Some(&next),
+                Fields::ALL,
+            )
+            .map_err(|err| err.message)?
+            {
+                violation = Some(Outcome::PropertyViolated { name, trace: trace.clone() });
+            }
+            cur = next;
+            if violation.is_some() {
+                stopped = Stopped::Violated;
+                break;
+            }
         }
         // The last state's goals, when the step limit ended the walk before looking there.
         if walk.pick_below.is_some() && stopped == Stopped::Limit {
@@ -2288,7 +2317,7 @@ impl<'a> Search<'a, '_> {
         }
         *walk.found.lock().expect("the walk") =
             Walked { trace, stopped, ambiguous, refused: None, goals, offered };
-        Ok(())
+        Ok(violation)
     }
 
     /// The slots of `parent`'s `k`th successor.
