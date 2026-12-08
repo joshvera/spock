@@ -12,10 +12,17 @@ on:
 
 concurrency:
   group: codegen-${{ github.ref }}
-  cancel-in-progress: true
+  # A pull request's new push replaces its old run; a push to the trunk runs to the end,
+  # so every trunk commit has a result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: never
+
+# bash with pipefail: a step that pipes a check into `tee` fails when the check does.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   compile:

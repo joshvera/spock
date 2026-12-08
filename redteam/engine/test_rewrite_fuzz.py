@@ -108,6 +108,15 @@ class Rules(unittest.TestCase):
         keys = {code.t(i) for i in R.model_key_positions(code)}
         self.assertEqual(keys, {"init", "next"})
 
+    def test_a_model_named_as_the_spec_item_it_uses_ends(self):
+        # `model main { spec = main; }` names itself through the spec item: following it
+        # recursed without end and crashed nightly run 185 (Dec 8 review).
+        code = R.Code("spec main { init = State::init; next = State::next; }\n"
+                      "model main { spec = main; deadlock = false; }")
+        self.assertEqual(set(R.model_settings(code, "main")), {"init", "next"})
+        cyclic = R.Code("model a { ..b; init = State::init; }\nmodel b { ..a; next = State::next; }")
+        self.assertEqual(set(R.model_settings(cyclic, "a")), {"init", "next"})
+
 
 def ctx(model="m"):
     return {"reserved": R.reserved(ROOT), "keys": KEYS, "model": model}
