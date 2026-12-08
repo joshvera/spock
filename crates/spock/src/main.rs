@@ -23,6 +23,7 @@ mod test_cmd;
 mod trace;
 mod types_cmd;
 mod types_rust;
+mod w60;
 mod walk_cmd;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -45,7 +46,11 @@ const SKILL: &str = include_str!("../SKILL.md");
 /// (or any paths and test options passed directly, as `spock`, `spock specs/`, or
 /// `spock --filter foo`).
 #[derive(clap::Parser)]
-#[command(name = "spock", version, args_conflicts_with_subcommands = true)]
+#[command(
+    name = "spock",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SPOCK_COMMIT"), ")"),
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -117,11 +122,15 @@ enum Cover {
     /// Every action of `next`.
     Actions,
     /// Every action of `next`, and each of its guards (`require`s, a conjunction's parts
-    /// apart): a state where that guard alone disables an input (RFD0016).
+    /// apart): a state where that guard alone disables an input (RFD0016). Unproven: the
+    /// testbed eval (3c and its addendum) had too few targets to show its witnesses find bugs
+    /// sooner than walks.
     Guards,
     /// Every action of `next`, and each plausible wrong version of what it writes (a bound
     /// off by one, max for min, a condition or update left out): a state where the action
-    /// takes an input and the wrong version would write something else (RFD0016).
+    /// takes an input and the wrong version would write something else (RFD0016). The
+    /// testbed eval's addendum found its witnesses find bugs sooner than walks; which wrong
+    /// versions matter, one operator at a time, is unproven.
     Writes,
 }
 

@@ -91,6 +91,9 @@ env:
   SHRINK_TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
   # flint (Ataraxy-Labs/flint main, Dec 8 2026), the gate job's build tool.
   FLINT_REF: e68e3673b69486d32b3b265d0ca20d8edafbaf18
+  # `spock walk`'s default is W60's derived weights; the pinned testbeds' harness walks
+  # (shrinker seeds, golden pins) are uniform walks, which its SPOCK_WALK_ARGS hook keeps.
+  SPOCK_WALK_ARGS: --uniform
 
 jobs:
   build:
