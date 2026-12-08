@@ -2,12 +2,24 @@
 
 use std::process::Command;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn lint(args: &[&str]) -> (i32, Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_spock"))
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .args(["lint", "--json"])
+        .args(args)
+        .output()
+        .expect("spock runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    (output.status.code().unwrap_or(-1), report)
+}
+
+/// `spock ARGS`'s JSON report, from the repository's root.
+fn spock_json(args: &[&str]) -> (i32, Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .args(args)
         .output()
         .expect("spock runs");
@@ -106,6 +118,48 @@ fn a_guard_another_implies_is_redundant() {
         .find(|l| l["code"] == "redundant-guard")
         .unwrap_or_else(|| panic!("{report}"));
     assert!(guard["message"].as_str().unwrap().starts_with("`i != 0` never alone refuses"));
+    // Deleting it was checked to change nothing.
+    let m = &guard["measured"];
+    assert_eq!(m["models"]["six"]["answer"], "ok", "{m}");
+    assert!(m["models"]["six"]["distinct"].as_u64().unwrap() > 0, "{m}");
+    assert_eq!(m["unchecked"], json!([]), "{m}");
+}
+
+#[test]
+fn a_guard_another_model_needs_isnt_redundant() {
+    // `self.n < 3` never alone refuses `inc` in `small`, whose `MAX` stops it first, but
+    // `big` needs it for `low`; each model's other require changes its own states.
+    for model in ["small", "big"] {
+        let (_, report) =
+            lint(&["crates/spock/tests/fixtures/lint_models.spock", "--model", model]);
+        let codes: Vec<&str> =
+            report["lints"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+        assert!(!codes.contains(&"redundant-guard"), "{model}: {report}");
+    }
+}
+
+#[test]
+fn a_guard_that_filters_an_any_choice_isnt_redundant() {
+    // Its unique-cause goal is unreachable, as some choice always passes it, but deleting
+    // it adds steps, as Paxos's value rule in `accept` would.
+    let (code, report) = lint(&["crates/spock/tests/fixtures/lint_choice.spock"]);
+    assert_eq!(code, 0, "{report}");
+    let codes: Vec<&str> =
+        report["lints"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+    assert!(!codes.contains(&"redundant-guard"), "{report}");
+    let (_, check) = spock_json(&[
+        "check",
+        "crates/spock/tests/fixtures/lint_choice.spock",
+        "--cover",
+        "guards",
+        "--json",
+    ]);
+    let unreachable = check["coverage"]["guards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["action"] == "State::step" && g["status"] == "unreachable");
+    assert!(unreachable, "the candidate is there: {check}");
 }
 
 #[test]

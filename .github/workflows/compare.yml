@@ -1,0 +1,123 @@
+# Cross-checker comparison: this branch's spock against upstream spock (leostera/spock) and
+# WarpSpec (praveenperera/warpspec), on the perf job's 14 models (bench/perf/models.txt) at
+# 1 and 4 workers, medians of 3 with the engines taking turns run by run on one runner.
+# WarpSpec checks the tlaplus/Examples spec and cfg that specs/pairs.json pairs with each
+# port: cold (`--no-cache`: generate, compile and search, as `spock check --no-cache`
+# compiles every run) and warm (its model cache filled by the warm-up).
+#
+# Nothing is gated on time or memory (`--gate ''`); the job fails only when a run fails or
+# an engine's verdict, distinct states or depth differ from upstream's. Results go to the
+# run's summary and the `compare-runs` artifact; bench/perf/results/ keeps the dated write-ups.
+# It runs on dispatch, and on a pull request that changes this file, with the defaults below.
+name: Compare checkers
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: leostera/spock commit or branch (default main)
+      warpspec_ref:
+        description: praveenperera/warpspec commit or branch (default WARPSPEC_REF)
+  pull_request:
+    branches: [test-generation]
+    paths:
+      - .github/workflows/compare.yml
+
+concurrency:
+  group: compare-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  EXAMPLES_SHA: efba04f0a2b0bafea3959d7564c0a3d4019b1cea
+  WARPSPEC_REF: 58bd5d7148d51e269677994a773db91470b5f1fa
+
+jobs:
+  spock:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        build: [fork, upstream]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.build == 'upstream' && 'leostera/spock' || github.repository }}
+          ref: ${{ matrix.build == 'upstream' && (inputs.upstream_ref || 'main') || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: compare-${{ matrix.build }}
+      - run: cargo build --release --locked -p spock-cli
+      - run: git rev-parse HEAD > target/release/COMMIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.build }}
+          path: |
+            target/release/spock
+            target/release/COMMIT
+          retention-days: 7
+
+  warpspec:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: praveenperera/warpspec
+          ref: ${{ inputs.warpspec_ref || env.WARPSPEC_REF }}
+      # WarpSpec uses library features stabilized after Spock's 1.97.
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: compare-warpspec
+      - run: cargo build --release --locked -p warpspec -p tla-gpu-gen
+      - run: git rev-parse HEAD > target/release/COMMIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-warpspec
+          path: |
+            target/release/warpspec
+            target/release/tla-gpu-gen
+            target/release/COMMIT
+          retention-days: 7
+
+  compare:
+    needs: [spock, warpspec]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tlaplus/Examples
+          ref: ${{ env.EXAMPLES_SHA }}
+          path: examples
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bin
+      - run: chmod +x bin/*/spock bin/bin-warpspec/warpspec bin/bin-warpspec/tla-gpu-gen
+      - name: Time the checkers
+        run: |
+          set -o pipefail
+          for b in fork upstream warpspec; do echo "- $b: $(cat bin/bin-$b/COMMIT)"; done | tee commits.md
+          python3 bench/perf/perf.py --models bench/perf/models.txt --workers 1,4 --repeats 3 \
+            --examples examples \
+            --engine upstream=bin/bin-upstream/spock \
+            --engine fork=bin/bin-fork/spock \
+            --engine warpspec=warpspec:bin/bin-warpspec/warpspec \
+            --engine warpspec-warm=warpspec:bin/bin-warpspec/warpspec,WARPSPEC_CACHE_DIR=$RUNNER_TEMP/warpspec \
+            --out compare.json --table --check --gate '' | tee compare.md
+      - if: always() && hashFiles('compare.md') != ''
+        run: |
+          { echo "## spock fork vs upstream vs WarpSpec"; cat commits.md compare.md; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always() && hashFiles('compare.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: compare-runs
+          path: |
+            compare.json
+            commits.md

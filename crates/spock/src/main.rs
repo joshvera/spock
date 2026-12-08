@@ -12,6 +12,7 @@ mod generate;
 mod inputs;
 mod lint_arms;
 mod lint_cmd;
+mod lint_guard;
 mod proof_progress;
 mod prove;
 mod reach_cmd;
