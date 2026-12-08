@@ -548,22 +548,80 @@ impl Model {
         Check { m, nodes, generated, most }
     }
 
-    /// [`Model::check`], with only the environment's hidden steps hidden: what may still
-    /// happen while the system stays put (F0009).
-    fn check_environment<'a, 's: 'a>(
+    /// The environment's steps from `c` (F0009), with the obligations each state enables and
+    /// each step takes, or `None` past [`OWES_STATES`] states: then nothing is owed there.
+    fn environment_graph<'s>(
         &'s self,
-        events: &'a [u32],
-        lines: &'a [Line],
-        nodes: &'a mut Nodes,
-        generated: u64,
-        most: usize,
-    ) -> Check<'a, 's> {
-        let mut check = self.check(events, lines, nodes, generated, most);
-        check.m.hidden = &self.environment;
-        check.m.any_hidden = self.any_environment;
-        check
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        obligations: &[owes::Obligation],
+        c: &[Word],
+    ) -> Result<Option<owes::Graph>, Outcome> {
+        let error = |message: String| Outcome::Error {
+            message,
+            span: None,
+            at: None,
+            behavior: Vec::new(),
+        };
+        let mut index = FxHashMap::<Box<[Word]>, usize>::default();
+        let mut states: Vec<Box<[Word]>> = vec![Box::from(c)];
+        index.insert(Box::from(c), 0);
+        let mut graph = owes::Graph { enabled: Vec::new(), steps: Vec::new() };
+        let mut at = 0;
+        while at < states.len() {
+            let cur = states[at].clone();
+            at += 1;
+            let enabled =
+                owes::enabled(obligations, vm, heap, &cur).map_err(|e| error(e.message))?;
+            graph.enabled.push(enabled);
+            let mut to = Vec::new();
+            if self.any_environment {
+                grow(&self.store);
+                let environment = &self.environment;
+                let sites = &self.compiled.code.sites;
+                let mut whole = true;
+                let run = vm.run(heap, &self.compiled.next, &cur, &mut |_, succ, emitted| {
+                    let site = &sites[emitted.site as usize];
+                    if environment[site.action as usize] && succ != &cur[..] {
+                        whole &= emitted.overflow.is_none();
+                        if !to.iter().any(|t: &Box<[Word]>| t[..] == *succ) {
+                            to.push(Box::from(succ));
+                        }
+                    }
+                    Ok(true)
+                });
+                run.map_err(|e| error(e.message))?;
+                // A state outside its types isn't all in its slots: don't judge it.
+                if !whole {
+                    return Ok(None);
+                }
+            }
+            let mut steps = Vec::with_capacity(to.len());
+            for t in to {
+                let taken =
+                    owes::taken(obligations, vm, heap, &cur, &t).map_err(|e| error(e.message))?;
+                let id = match index.get(&t) {
+                    Some(&id) => id,
+                    None => {
+                        if states.len() == OWES_STATES {
+                            return Ok(None);
+                        }
+                        index.insert(t.clone(), states.len());
+                        states.push(t);
+                        states.len() - 1
+                    }
+                };
+                steps.push((id, taken));
+            }
+            graph.steps.push(steps);
+        }
+        Ok(Some(graph))
     }
 }
+
+/// The most states the environment may reach from one state the run could be in before
+/// `owes` stops looking there and says nothing is owed (F0009).
+const OWES_STATES: usize = 10_000;
 
 impl Session {
     /// A session for `program`'s model, with no events yet, or why there can't be one: the
@@ -1049,44 +1107,15 @@ impl Progress {
         let found = (|| {
             let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
             let closure = check.close(heap, vm, checks, i - 1, &self.states)?;
-            // Per state of F: the fairnesses enabled in every state the environment reaches
-            // from it, and whether one it reaches has none enabled.
+            // Per state of F: whether the system owes a step there, and the fairnesses enabled
+            // in it, as the obligations it leaves unmet by staying put.
             let mut per = Vec::with_capacity(closure.len());
             for &from in &closure {
-                let mut close = |nodes: &mut Nodes, from: u32| {
-                    let mut env = model.check_environment(events, lines, nodes, 0, 0);
-                    env.close(heap, vm, checks, i - 1, &[from])
-                };
-                let reach =
-                    if model.any_environment { close(&mut self.nodes, from)? } else { vec![from] };
-                // An environment step may be a step of a fair own action too, so a cycle of
-                // them may discharge the fairness while the system stays put: with a cycle,
-                // owing needs a fair-cycle search this doesn't do, so the state isn't owing.
-                let cyclic = reach.len() > 1 && {
-                    let slots = |nodes: &Nodes, n: u32| nodes.slots(n).to_vec();
-                    let mut reaches = Vec::with_capacity(reach.len());
-                    for &state in &reach {
-                        let to = close(&mut self.nodes, state)?;
-                        let to: FxHashSet<Vec<Word>> =
-                            to.iter().map(|&t| slots(&self.nodes, t)).collect();
-                        reaches.push((slots(&self.nodes, state), to));
-                    }
-                    reaches.iter().enumerate().any(|(a, (sa, ta))| {
-                        reaches.iter().enumerate().any(|(b, (sb, tb))| {
-                            a != b && sa != sb && ta.contains(sb) && tb.contains(sa)
-                        })
-                    })
-                };
-                let mut every = vec![!cyclic; obligations.len()];
-                let mut free = false;
-                for &state in &reach {
-                    let slots = self.nodes.slots(state).to_vec();
-                    let enabled = owes::enabled(obligations, vm, heap, &slots)
-                        .map_err(|err| error(err.message))?;
-                    free |= !enabled.contains(&true);
-                    every.iter_mut().zip(&enabled).for_each(|(e, &on)| *e &= on);
-                }
-                per.push((every, free));
+                let c = self.nodes.slots(from).to_vec();
+                let graph = model.environment_graph(heap, vm, obligations, &c)?;
+                let owing = graph.as_ref().is_some_and(|g| !g.fair_exists(&owes::strong(obligations)));
+                let at_c = owes::enabled(obligations, vm, heap, &c).map_err(|e| error(e.message))?;
+                per.push((owing, at_c));
             }
             Ok(per)
         })();
@@ -1096,18 +1125,17 @@ impl Progress {
         (self.generated, self.most) = (generated, most);
         let per = found?;
         let candidates = per.len();
-        let owing = per.iter().filter(|(every, _)| every.contains(&true)).count();
-        let free = per.iter().filter(|(_, free)| *free).count();
+        let owing = per.iter().filter(|(owing, _)| *owing).count();
         let holds = if owing == candidates {
             Holds::All
-        } else if free == candidates {
+        } else if owing == 0 {
             Holds::None
         } else {
             Holds::Some
         };
-        // The fairnesses some state owes, in the model's order.
+        // The fairnesses an owing state leaves unmet by staying put, in the model's order.
         let obligations = (0..obligations.len())
-            .filter(|&k| per.iter().any(|(every, _)| every[k]))
+            .filter(|&k| per.iter().any(|(owing, at_c)| *owing && at_c[k]))
             .map(|k| Owed {
                 action: obligations[k].action.clone(),
                 args: obligations[k].args.clone(),

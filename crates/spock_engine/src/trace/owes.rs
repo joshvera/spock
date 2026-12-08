@@ -130,8 +130,11 @@ fn reached(program: &Program, action: ActionId) -> FxHashSet<ActionId> {
 pub(super) struct Obligation {
     pub action: String,
     pub args: Vec<Value>,
+    strong: bool,
     /// `fn(self, binders..) -> Bool`: whether the action has a step that changes the state.
     enabled: Param,
+    /// `fn(self, next, binders..) -> Bool`: whether the step to `next` is such a step.
+    taken: Param,
     words: Vec<Word>,
 }
 
@@ -152,14 +155,140 @@ pub(super) fn obligations<'s>(
         let mut all = Vec::new();
         combinations(&f.binders, &mut vec![Word::FALSE; f.locals], &mut env, &mut all)
             .map_err(|e| e.message)?;
-        let enabled = compiled.params.get(&f.enabled).expect("a fairness is compiled").clone();
+        let param = |id| compiled.params.get(id).expect("a fairness is compiled").clone();
+        let (enabled, taken) = (param(&f.enabled), param(&f.taken));
         for words in all {
             let args = words.iter().zip(&tys).map(|(w, ty)| decode(program, store, *w, *ty));
-            let args = args.collect();
-            out.push(Obligation { action: action.clone(), args, enabled: enabled.clone(), words });
+            out.push(Obligation {
+                action: action.clone(),
+                args: args.collect(),
+                strong: f.strong,
+                enabled: enabled.clone(),
+                taken: taken.clone(),
+                words,
+            });
         }
     }
     Ok(out)
+}
+
+/// Which of `obligations` are taken by the step from `cur` to `next`, by index.
+pub(super) fn taken<'s>(
+    obligations: &[Obligation],
+    vm: &mut Vm<'_, 's>,
+    heap: &mut Heap<'s>,
+    cur: &[Word],
+    next: &[Word],
+) -> Result<Vec<bool>, crate::rt::Error> {
+    obligations
+        .iter()
+        .map(|o| {
+            let value = vm.value_with(heap, &o.taken, &o.words, cur, Some(next))?;
+            Ok(heap.as_bool(value))
+        })
+        .collect()
+}
+
+/// The environment's steps from one state, as the fair-component search sees them: each
+/// state's enabled obligations, and each step's taken ones.
+pub(super) struct Graph {
+    pub enabled: Vec<Vec<bool>>,
+    /// From each state: the states it steps to, and which obligations each step takes.
+    pub steps: Vec<Vec<(usize, Vec<bool>)>>,
+}
+
+impl Graph {
+    /// Whether some behavior that stays in the graph forever, stuttering or stepping, meets
+    /// every obligation: weak fairness by a state where it isn't enabled or a step of it in a
+    /// component it stays in, strong by a step of it there or no state where it's enabled,
+    /// else the component is searched again without the states where it is (Emerson and Lei,
+    /// RFD0006's rule). Every state may stutter, so each is a component of its own too.
+    pub fn fair_exists(&self, strong: &[bool]) -> bool {
+        let mut todo = self.components(&vec![true; self.enabled.len()]);
+        while let Some(comp) = todo.pop() {
+            let inside = {
+                let mut inside = vec![false; self.enabled.len()];
+                comp.iter().for_each(|&s| inside[s] = true);
+                inside
+            };
+            let taken = |k: usize| {
+                comp.iter().any(|&s| self.steps[s].iter().any(|(t, by)| inside[*t] && by[k]))
+            };
+            let on = |k: usize| comp.iter().any(|&s| self.enabled[s][k]);
+            let off = |k: usize| comp.iter().any(|&s| !self.enabled[s][k]);
+            let weak_met = (0..strong.len()).filter(|&k| !strong[k]).all(|k| off(k) || taken(k));
+            if !weak_met {
+                continue;
+            }
+            match (0..strong.len()).find(|&k| strong[k] && !taken(k) && on(k)) {
+                None => return true,
+                Some(k) => {
+                    let mut rest = inside;
+                    comp.iter().filter(|&&s| self.enabled[s][k]).for_each(|&s| rest[s] = false);
+                    todo.extend(self.components(&rest));
+                }
+            }
+        }
+        false
+    }
+
+    /// The strongly connected components of the states `within` (Tarjan, iterative).
+    fn components(&self, within: &[bool]) -> Vec<Vec<usize>> {
+        let n = self.enabled.len();
+        let (mut index, mut low) = (vec![usize::MAX; n], vec![0; n]);
+        let (mut on, mut stack, mut out, mut next) = (vec![false; n], Vec::new(), Vec::new(), 0);
+        for root in (0..n).filter(|&v| within[v]) {
+            if index[root] != usize::MAX {
+                continue;
+            }
+            let mut calls = vec![(root, 0)];
+            index[root] = next;
+            low[root] = next;
+            next += 1;
+            stack.push(root);
+            on[root] = true;
+            while let Some(&(v, i)) = calls.last() {
+                if let Some(&(w, _)) = self.steps[v].get(i) {
+                    calls.last_mut().expect("a call").1 += 1;
+                    if !within[w] {
+                        continue;
+                    }
+                    if index[w] == usize::MAX {
+                        index[w] = next;
+                        low[w] = next;
+                        next += 1;
+                        stack.push(w);
+                        on[w] = true;
+                        calls.push((w, 0));
+                    } else if on[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                    continue;
+                }
+                calls.pop();
+                if let Some(&(parent, _)) = calls.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    out.push(comp);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Whether each of `obligations` is strong.
+pub(super) fn strong(obligations: &[Obligation]) -> Vec<bool> {
+    obligations.iter().map(|o| o.strong).collect()
 }
 
 /// Which of `obligations` are enabled in the state `slots`, by index.

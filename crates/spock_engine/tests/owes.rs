@@ -223,6 +223,8 @@ model flip {
     deadlock = false;
 }
 model chain { ..flip; fairness = [weakly_fair(|s: S| s.act())]; }
+// The environment flips `x` forever, which is no step of `act`.
+model spin { ..flip; hidden = [S::flip]; fairness = [weakly_fair(|s: S| s.act())]; }
 model chain_internal { ..chain; environment = []; }
 model wrapped {
     init = S::init;
@@ -245,9 +247,13 @@ fn after_go(model: &str) -> Owes {
 }
 
 #[test]
-fn an_environment_cycle_never_makes_the_system_owe() {
+fn an_environment_step_that_is_a_fair_step_meets_its_fairness() {
     // `flip` forever is a `tick` step forever: WF(tick) holds while the system stays put.
-    assert_ne!(after_go("flip").holds, Holds::All);
+    assert_eq!(after_go("flip").holds, Holds::None);
+    // A cycle of the environment's that takes no step of `act` leaves it owed.
+    let owed = after_go("spin");
+    assert_eq!((owed.holds, owed.candidates), (Holds::All, 2));
+    assert_eq!(names(&owed), ["S::act"]);
 }
 
 #[test]
