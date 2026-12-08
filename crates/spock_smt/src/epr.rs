@@ -49,6 +49,7 @@ pub(crate) fn try_prove(program: &Program, check_vacuity: bool) -> EprStatus {
     // Temporal properties (liveness/refinement lowering) fall back to SMT for now.
     if !program.model.properties.is_empty()
         || crate::encode::bitvec_eligibility(program).is_err()
+        || crate::encode::fold_eligibility(program).is_err()
         || crate::encode::probability_eligibility(program).is_err()
     {
         return EprStatus::Fallback;
@@ -184,6 +185,8 @@ fn collect_conjuncts<'a>(
 fn expr_has_index(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Index(_, _) => true,
+        // Declined by `fold_eligibility`.
+        ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => true,
         ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::BitVec(_)
@@ -283,7 +286,7 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             return false;
         }
         match &e.kind {
-            ExprKind::BitVec(_) => false,
+            ExprKind::BitVec(_) | ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => false,
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::Atom(..)
@@ -727,6 +730,7 @@ fn step_in_epr(program: &Program, step: &Step) -> bool {
 
 fn domain_in_epr(program: &Program, dom: &Domain) -> bool {
     match dom {
+        Domain::Seq(_) => false,
         Domain::Type(ty) => ty_in_epr(program, *ty, false, &mut FxHashSet::default()),
         Domain::Set(e) => expr_in_epr(program, e),
     }
@@ -747,6 +751,7 @@ fn expr_in_epr(program: &Program, e: &Expr) -> bool {
         return false;
     }
     match &e.kind {
+        ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => false,
         ExprKind::Bool(_) | ExprKind::Atom(_, _) | ExprKind::Const(_) | ExprKind::Local(_) => true,
         ExprKind::Int(_)
         | ExprKind::BitVec(_)
@@ -1189,6 +1194,7 @@ fn count_expr_bounds(
             let mut next_under_univ = under_univ;
             for (_, dom) in binders {
                 let binder_ty = match dom {
+                    Domain::Seq(_) => return false,
                     Domain::Type(ty) => *ty,
                     Domain::Set(se) => match program.tys[se.ty.index()] {
                         Type::Set(et) => et,
@@ -1279,6 +1285,7 @@ fn count_expr_bounds(
             if !is_identity {
                 for (_, d) in binders {
                     let binder_ty = match d {
+                        Domain::Seq(_) => return false,
                         Domain::Type(ty) => *ty,
                         Domain::Set(se) => match program.tys[se.ty.index()] {
                             Type::Set(et) => et,
@@ -1331,6 +1338,10 @@ fn count_expr_bounds_both(
 
 fn domain_has_abstract(program: &Program, dom: &Domain) -> bool {
     match dom {
+        Domain::Seq(e) => match program.tys[e.ty.index()] {
+            Type::Seq(et) => ty_contains_abstract(program, et),
+            _ => false,
+        },
         Domain::Type(ty) => ty_contains_abstract(program, *ty),
         Domain::Set(e) => match program.tys[e.ty.index()] {
             Type::Set(et) => ty_contains_abstract(program, et),
@@ -2134,6 +2145,7 @@ impl<'a> EprCtx<'a> {
                 let Type::Map(key_ty, val_ty) = self.p.tys[e.ty.index()] else { return None };
                 let keys = self.ground_keys(key_ty)?;
                 let dom_bits: Vec<Lit> = match domain.as_ref() {
+                    Domain::Seq(_) => return None,
                     Domain::Type(_) => keys.iter().map(|gk| gk.active).collect(),
                     Domain::Set(se) => {
                         let Val::Set { bits, .. } = self.eval(se, env)? else { return None };
@@ -2203,6 +2215,7 @@ impl<'a> EprCtx<'a> {
             return self.eval(body, env);
         };
         let (keys, dom_guards): (Vec<GroundKey>, Vec<Lit>) = match dom {
+            Domain::Seq(_) => return None,
             Domain::Type(ty) => {
                 let ks = self.ground_keys(*ty)?;
                 let gs = ks.iter().map(|gk| gk.active).collect();
@@ -2242,6 +2255,7 @@ impl<'a> EprCtx<'a> {
     ) -> Option<()> {
         if let Some(((lid, dom), rest)) = binders.split_first() {
             let (keys, dom_guards): (Vec<GroundKey>, Vec<Lit>) = match dom {
+                Domain::Seq(_) => return None,
                 Domain::Type(ty) => {
                     let ks = self.ground_keys(*ty)?;
                     let gs = ks.iter().map(|gk| gk.active).collect();

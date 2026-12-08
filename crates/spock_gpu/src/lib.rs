@@ -138,6 +138,9 @@ pub fn check_with_options(
     if let Err(why) = lower::nat_eligibility(program) {
         return Ok(GpuCheckResult::Ineligible(why));
     }
+    if let Err(why) = lower::fold_eligibility(program) {
+        return Ok(GpuCheckResult::Ineligible(why));
+    }
     if let Err(why) = lower::probability_eligibility(program) {
         return Ok(GpuCheckResult::Ineligible(why));
     }

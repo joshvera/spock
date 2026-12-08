@@ -39,6 +39,12 @@ fn sexp(e: &Expr) -> String {
                 pairs.iter().map(|(k, v)| format!("{} {}", sexp(k), sexp(v))).collect();
             format!("(map {})", pairs.join(" "))
         }
+        ExprKind::SeqOf { value, binders, filter } => format!(
+            "(seq-of {} {}{})",
+            sexp(value),
+            binders.iter().map(binder).collect::<Vec<_>>().join(" "),
+            filter.as_ref().map_or(String::new(), |f| format!(" if {}", sexp(f)))
+        ),
         ExprKind::SetOf { value, binders, filter } => format!(
             "(set-of {} {}{})",
             sexp(value),
@@ -444,4 +450,25 @@ fn deep_types_and_patterns_return_a_diagnostic() {
     // Parenthesized range bounds inside tuples still parse cleanly.
     let paren_range = "struct S { x: ((N - 1)..=N, 0..=(N - 1)) }";
     assert!(parse(paren_range).is_ok());
+}
+
+#[test]
+fn sequence_comprehensions_and_sums_parse() {
+    assert_eq!(shape("[x + 1 for x in s if x > 0]"), "(seq-of (+ x 1) [x in s] if (> x 0))");
+    assert_eq!(shape("sum x in s { x * 2 }"), "(Sum [x in s] {(* x 2)})");
+    assert_eq!(shape("sum p: Node { 1 }"), "(Sum [p: type] {1})");
+    // `sum` is a keyword only before a binder: a function named `sum` still parses.
+    assert_eq!(shape("sum(a, b)"), "(call sum a b)");
+    assert!(parse("fn sum(a: Int, b: Int) -> Int { a + b }").is_ok());
+}
+
+#[test]
+fn a_derived_field_parses_as_a_method_of_its_struct() {
+    let file = parse("struct R { a: Int, twice: Int = 2 * self.a, b: Bool }").unwrap();
+    let [Item::Struct(s)] = &file.items[..] else { panic!("{:?}", file.items) };
+    let stored: Vec<_> = s.fields.iter().map(|f| f.name.text.as_str()).collect();
+    assert_eq!(stored, ["a", "b"]);
+    let [twice] = &s.derived[..] else { panic!("{:?}", s.derived) };
+    assert_eq!(twice.name.text, "twice");
+    assert!(twice.self_param.is_some());
 }

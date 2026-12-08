@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::{ActionId, Value};
 
 /// What a trace saw of a value. What it leaves out is unknown: any value matches it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Seen {
     /// Nothing: any value.
+    #[default]
     Unknown,
     /// All of it.
     Is(Value),
@@ -23,6 +24,16 @@ pub enum Seen {
     Items(Vec<(u32, Seen)>),
 }
 
+impl Seen {
+    pub fn unknown() -> Seen {
+        Seen::Unknown
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Seen::Unknown)
+    }
+}
+
 /// One state of a trace: what the system saw after one step of its run, or of its start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -32,6 +43,10 @@ pub struct Event {
     pub action: Option<(ActionId, Vec<Seen>)>,
     /// What it saw of the state: [`Seen::Fields`] of the state struct, or [`Seen::Unknown`].
     pub state: Seen,
+    /// What it saw of the state's derived fields (F0012): a [`Seen`] of the state's observed
+    /// type ([`crate::Derived::observed`]), or [`Seen::Unknown`].
+    #[serde(default = "Seen::unknown", skip_serializing_if = "Seen::is_unknown")]
+    pub derived: Seen,
     /// The 1-based line of the trace the event starts at, for errors.
     pub line: u32,
     /// The line matches only a stutter (`{"stutter": true, ..}`, F0004): the state before

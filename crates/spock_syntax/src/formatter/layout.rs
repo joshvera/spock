@@ -269,7 +269,15 @@ impl<'a> Annotator<'a> {
             Item::Type(t) => self.type_definition(&t.def)?,
             Item::Struct(s) => {
                 self.brace(s.span, Group::Rows)?;
-                self.work.extend(s.fields.iter().map(|f| Visit::Type(&f.ty)));
+                // Stored and derived fields (F0012), in the order they are written.
+                let mut parts: Vec<(u32, Visit)> =
+                    s.fields.iter().map(|f| (f.span.lo, Visit::Type(&f.ty))).collect();
+                for d in &s.derived {
+                    parts.push((d.span.lo, Visit::Type(&d.ret)));
+                    parts.push((d.body.span.lo, Visit::Expr(&d.body.tail)));
+                }
+                parts.sort_by_key(|(lo, _)| *lo);
+                self.work.extend(parts.into_iter().map(|(_, v)| v));
             }
             Item::Impl(i) => {
                 self.brace(i.span, Group::Block)?;
@@ -407,6 +415,11 @@ impl<'a> Annotator<'a> {
             }
             ExprKind::SetOf { value, binders, filter } => {
                 self.set_comprehension(e.span, value, binders, filter.as_deref())?
+            }
+            ExprKind::SeqOf { value, binders, filter } => {
+                self.work.push(Visit::Expr(value));
+                self.binders(binders);
+                self.work.extend(filter.as_deref().map(Visit::Expr));
             }
             ExprKind::MapOf { key, value, binders } => {
                 self.brace(e.span, Group::Tight)?;

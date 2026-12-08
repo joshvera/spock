@@ -1,0 +1,3 @@
+{"action": "State::init", "state": {"node": {"0": {"lead": false, "check_quorum": true, "prs": {"0": {"buf": 1}, "1": {"buf": 1}}, "in_lease": false, "inflight": 16}, "1": {"lead": false, "check_quorum": true, "prs": {"0": {"buf": 1}, "1": {"buf": 1}}, "in_lease": false, "inflight": 16}}, "total": 32}}
+{"action": "State::elect", "args": [1], "state": {"node[1].in_lease": true}}
+{"action": "State::grow", "args": [0, 1], "state": {"node[0].inflight": 24, "total": 40}}

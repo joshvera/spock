@@ -1175,14 +1175,18 @@ fn collect_expr_ints(e: &spock_ir::Expr, out: &mut Vec<i64>) {
             }
             collect_expr_ints(body, out);
         }
-        ExprKind::SetOf { binders, filter, value } => {
-            for (_, d) in binders {
-                if let Domain::Set(s) = d {
-                    collect_expr_ints(s, out);
-                }
+        ExprKind::SetOf { binders, filter, value } | ExprKind::SeqOf { binders, filter, value } => {
+            for s in binders.iter().filter_map(|(_, d)| d.expr()) {
+                collect_expr_ints(s, out);
             }
             if let Some(f) = filter {
                 collect_expr_ints(f, out);
+            }
+            collect_expr_ints(value, out);
+        }
+        ExprKind::SumOf { binders, value } => {
+            for s in binders.iter().filter_map(|(_, d)| d.expr()) {
+                collect_expr_ints(s, out);
             }
             collect_expr_ints(value, out);
         }

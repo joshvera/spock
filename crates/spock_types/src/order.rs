@@ -284,11 +284,15 @@ fn expr_inner(e: &mut Expr, new: &[ConstId]) {
             binders.iter_mut().for_each(|(_, d)| domain(d, new));
             expr(body, new);
         }
-        ExprKind::SetOf { binders, filter, value } => {
+        ExprKind::SetOf { binders, filter, value } | ExprKind::SeqOf { binders, filter, value } => {
             binders.iter_mut().for_each(|(_, d)| domain(d, new));
             if let Some(filter) = filter {
                 expr(filter, new);
             }
+            expr(value, new);
+        }
+        ExprKind::SumOf { binders, value } => {
+            binders.iter_mut().for_each(|(_, d)| domain(d, new));
             expr(value, new);
         }
         ExprKind::Choose { domain: d, body: value, .. }
@@ -300,7 +304,7 @@ fn expr_inner(e: &mut Expr, new: &[ConstId]) {
 }
 
 fn domain(d: &mut Domain, new: &[ConstId]) {
-    if let Domain::Set(set) = d {
+    if let Some(set) = d.expr_mut() {
         expr(set, new);
     }
 }
