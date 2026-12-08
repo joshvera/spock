@@ -23,8 +23,10 @@
 //!   with `driven`: `holds` is `all` when every state the run could be in (closed under
 //!   hidden steps) owes a step of the system's, `none` when none does, and `some` otherwise;
 //!   `obligations` are the fairnesses an owing state enables, and `owing` and `candidates`
-//!   count the states. `{"owes": "idle"}` asks the same of a system the last line saw idle:
-//!   its states are not closed under the system's hidden steps, as it takes none.
+//!   count the states, `undecided` those past the search's budget (which make `holds` `some`).
+//!   `{"owes": "idle"}` asks the same of a system the last line, an unnamed one, saw idle: its
+//!   states are not closed under the system's hidden steps, as it takes none; after a named
+//!   line it is an error.
 //! - `{"mark": true}` and `{"rewind": true}`: remember where the run is, and go back to the
 //!   last mark not rewound to, forgetting the lines pushed since: a branch of several lines
 //!   tried on a copy of the system, as a wait for its own steps.
@@ -253,6 +255,7 @@ impl Run<'_> {
                     "kind": "owes",
                     "holds": holds(owes.holds),
                     "owing": owes.owing,
+                    "undecided": owes.undecided,
                     "candidates": owes.candidates,
                     "obligations": owes.obligations,
                 })),

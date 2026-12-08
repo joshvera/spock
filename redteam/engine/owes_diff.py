@@ -30,7 +30,9 @@ the property `eventually(false)`, is violated iff the oracle finds a fair behavi
   asked as `{"owes": "idle"}`: the oracle's candidates are that line's states, not closed
   under hidden steps (an idle system takes none of its own);
 - budget: an extra field n in 0..=10200 that e1 increments, so the environment's graph from a
-  candidate passes `owes`' 10,000-state budget: spock must not answer `all` there. Every line
+  candidate passes `owes`' 10,000-state budget: spock must answer `some` there, with the
+  candidate `undecided` (neither `all`, which would be unsound, nor `none`, which would settle
+  a wait the search couldn't decide). Every line
   logs every field and only the final unnamed line is asked (`{"owes": "idle"}`), so the
   candidates stay few while each one's graph is past the budget.
 
@@ -337,7 +339,8 @@ def one(seed, spock, check, variant="base"):
                 return rec
             rec["queries"].append({"line": len(lines), "spock": owed.get("holds"),
                                    "candidates": owed.get("candidates"), "F": None,
-                                   "idle": True, "owing": None})
+                                   "idle": True, "owing": None,
+                                   "undecided": owed.get("undecided")})
             return rec
         for k, line in enumerate(lines):
             took, owed = answers[2 * k]["outcome"], answers[2 * k + 1]["outcome"]
@@ -371,7 +374,9 @@ def verdict(q):
     if q["owing"] is None:
         if q["spock"] == "all":
             return "BUDGET-ALL"
-        return "ok" if q["spock"] in ("some", "none") else "ERROR"
+        if q["spock"] == "none":
+            return "BUDGET-NONE"
+        return "ok" if q["spock"] == "some" and q["undecided"] else "ERROR"
     every, none = q["owing"] == q["F"], q["owing"] == 0
     if q["spock"] == "all" and not every:
         return "UNSOUND-ALL"

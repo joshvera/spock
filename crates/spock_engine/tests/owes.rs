@@ -353,3 +353,50 @@ fn an_idle_line_stops_the_systems_hidden_steps() {
     assert_eq!((line.holds, line.owing, line.candidates), (Holds::Some, 1, 3), "{line:?}");
     assert_eq!(names(&line), ["Rpc::reply"]);
 }
+
+/// `{"owes": "idle"}` after a named line would skip the hidden steps the system may have taken
+/// after it: refused.
+#[test]
+fn idle_is_refused_after_a_named_line() {
+    let program = load(LOSSY, "lossy");
+    let mut s = session(&program);
+    push(&mut s, &program, r#"{"action":"Rpc::init","args":[],"state":{"sent":false,"arrived":false,"replied":false}}"#);
+    push(&mut s, &program, r#"{"action":"Rpc::request","args":[],"state":{"sent":true,"arrived":false,"replied":false}}"#);
+    let refused = s.owes(Last::Idle);
+    assert!(
+        matches!(&refused, Err(Outcome::Error { message, .. }) if message.contains("unnamed")),
+        "{refused:?}"
+    );
+}
+
+/// A counter the environment may keep raising, past the search's budget, while the system owes
+/// `work`: undecided, so `some`, never `none` (nor `all`).
+const COUNTER: &str = r#"
+struct C { n: 0..=10200, worked: Bool }
+impl C {
+    action init() -> C { C { n: 0, worked: false } }
+    action poke(self) -> C { self }
+    action tick(self) -> C { require self.n < 10200; C { ..self, n: self.n + 1 } }
+    action work(self) -> C { require !self.worked; C { ..self, worked: true } }
+    action next(self) -> C { any { self.poke(), self.tick(), self.work() } }
+}
+model counter {
+    init = C::init;
+    next = C::next;
+    hidden = [C::tick];
+    environment = [C::tick];
+    driven = [C::poke];
+    fairness = [weakly_fair(|s: C| s.work())];
+    deadlock = false;
+}
+"#;
+
+#[test]
+fn past_the_budget_a_state_is_undecided() {
+    let program = load(COUNTER, "counter");
+    let mut s = session(&program);
+    push(&mut s, &program, r#"{"action":"C::init","args":[],"state":{"n":0,"worked":false}}"#);
+    push(&mut s, &program, r#"{"action":null,"args":[],"state":{"n":0,"worked":false}}"#);
+    let o = s.owes(Last::Idle).unwrap_or_else(|o| panic!("{o:?}"));
+    assert_eq!((o.holds, o.owing, o.undecided, o.candidates), (Holds::Some, 0, 1, 1), "{o:?}");
+}

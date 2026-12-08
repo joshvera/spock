@@ -97,7 +97,9 @@ pub enum Last {
     Line,
     /// The system idle, as a rig that certifies it saw it: the last line's states, not closed
     /// under the system's hidden steps, since an idle system takes none (F0010 §3.3). The
-    /// environment's steps are still searched from each.
+    /// environment's steps are still searched from each. Only after an unnamed line (no
+    /// action, not a log line), the observation of the idle system: after a step, the system
+    /// may have moved unseen before it went idle, so `owes` refuses it there.
     Idle,
 }
 
@@ -108,11 +110,14 @@ pub enum Last {
 pub struct Owes {
     /// `All` when every state the run could be in owes a step, so a system that stays put
     /// from here breaks the model's fairness whichever state it is in; `None` when from every
-    /// one the environment may reach a state where staying put is fair; `Some` otherwise.
+    /// one the environment may reach a state where staying put is fair; `Some` otherwise,
+    /// including when a state is undecided.
     pub holds: Holds,
-    /// The states the run could be in that owe a step: one fairness of the system's own
-    /// actions is enabled in every state the environment's hidden steps reach from it.
+    /// The states the run could be in that owe a step: no behavior of the environment's steps
+    /// from it meets the system's fairness.
     pub owing: usize,
+    /// The states whose environment graph passes the search's budget: neither owing nor not.
+    pub undecided: usize,
     pub candidates: usize,
     /// The fairnesses some state owes, in the model's order.
     pub obligations: Vec<Owed>,
@@ -611,7 +616,7 @@ impl Model {
     }
 
     /// The environment's steps from `c` (F0010), with the obligations each state enables and
-    /// each step takes, or `None` past [`OWES_STATES`] states: then nothing is owed there.
+    /// each step takes, or `None` past [`OWES_STATES`] states: then `owes` can't decide there.
     fn environment_graph<'s>(
         &'s self,
         heap: &mut Heap<'s>,
@@ -1163,6 +1168,11 @@ impl Progress {
         if i == 0 {
             return Err(error("owes asks after the initial state: push it first".to_owned()));
         }
+        let unnamed = |line: &Line| line.action.is_none() && line.mapped.is_none();
+        if last == Last::Idle && !unnamed(&self.lines[i - 1]) {
+            let message = "owes \"idle\" asks after an unnamed line that saw the system idle";
+            return Err(error(message.to_owned()));
+        }
         let before = (self.nodes.len(), self.generated, self.most);
         let Machines { heap, vm, checks } = machines;
         let (events, lines) = (&self.events[..i], &self.lines[..i]);
@@ -1178,7 +1188,8 @@ impl Progress {
             for &from in &closure {
                 let c = self.nodes.slots(from).to_vec();
                 let graph = model.environment_graph(heap, vm, obligations, &c)?;
-                let owing = graph.as_ref().is_some_and(|g| !g.fair_exists(&owes::strong(obligations)));
+                // Past the budget, c is undecided: not owing, and not settled either.
+                let owing = graph.as_ref().map(|g| !g.fair_exists(&owes::strong(obligations)));
                 let at_c = owes::enabled(obligations, vm, heap, &c).map_err(|e| error(e.message))?;
                 per.push((owing, at_c));
             }
@@ -1190,23 +1201,24 @@ impl Progress {
         (self.generated, self.most) = (generated, most);
         let per = found?;
         let candidates = per.len();
-        let owing = per.iter().filter(|(owing, _)| *owing).count();
+        let owing = per.iter().filter(|(owing, _)| *owing == Some(true)).count();
+        let undecided = per.iter().filter(|(owing, _)| owing.is_none()).count();
         let holds = if owing == candidates {
             Holds::All
-        } else if owing == 0 {
+        } else if owing == 0 && undecided == 0 {
             Holds::None
         } else {
             Holds::Some
         };
         // The fairnesses an owing state leaves unmet by staying put, in the model's order.
         let obligations = (0..obligations.len())
-            .filter(|&k| per.iter().any(|(owing, at_c)| *owing && at_c[k]))
+            .filter(|&k| per.iter().any(|(owing, at_c)| *owing == Some(true) && at_c[k]))
             .map(|k| Owed {
                 action: obligations[k].action.clone(),
                 args: obligations[k].args.clone(),
             })
             .collect();
-        Ok(Owes { holds, owing, candidates, obligations })
+        Ok(Owes { holds, owing, undecided, candidates, obligations })
     }
 
     /// [`Session::finish`]: closes the states the run could be in after the last event under
