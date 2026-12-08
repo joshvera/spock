@@ -79,15 +79,19 @@ env:
   BASELINE_REF: b8f68b359413164983c49b827f05b132a0475509
   # The testbeds' commits, pinned so a testbed push can't change this branch's result.
   # Bump them in the commit that needs a newer testbed.
-  # 9009181 and 45ba2bb are the testbeds' main with action goals gone (conformance-testbed
-  # PR 36, raft-vote-testbed PR 11): `--cover actions` left this branch on Dec 8.
-  TESTBED_REF: 9009181538b0e2e4c6a50502954a68d21bf5abd0
-  RAFT_TESTBED_REF: 45ba2bbb78cbc92db593aaec42d3a1f61d93ec80
+  # 0e0d136 and 65c9b3b are the testbeds' main with action goals gone (conformance-testbed
+  # PR 36, raft-vote-testbed PR 11; `--cover actions` left this branch on Dec 8) and
+  # uniform harness walks (conformance-testbed PR 37).
+  TESTBED_REF: 0e0d1361b6c1a54cdae054bbac6af09c517af8f9
+  RAFT_TESTBED_REF: 65c9b3b6d5533bb141c40ecfe697b210b8f969ec
   # The testbed before that move, in the syntax b8f68b3 reads: the verdicts job runs the
   # baseline on it and the candidate on TESTBED_REF.
   TESTBED_BASELINE_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
   # The shrinker's golden lengths need the testbed's typed shrinker (testbed PR 14).
-  SHRINK_TESTBED_REF: 9009181538b0e2e4c6a50502954a68d21bf5abd0
+  SHRINK_TESTBED_REF: 0e0d1361b6c1a54cdae054bbac6af09c517af8f9
+  # `spock walk`'s default is W60's derived weights; the pinned testbeds' harness walks
+  # (shrinker seeds, golden pins) are uniform walks, which its SPOCK_WALK_ARGS hook keeps.
+  SPOCK_WALK_ARGS: --uniform
 
 jobs:
   build:

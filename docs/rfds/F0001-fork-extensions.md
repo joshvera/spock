@@ -407,6 +407,25 @@ session on the same model instead, recompiling it; the answers are the same
 store, answers an error and the session starts over the same way; the process keeps
 serving.
 
+**Only the binds a line can match (implemented).** A line that names an action matches only
+steps that action names, or hidden ones before it, yet the check generated every step of
+`next` from each state and threw the rest away: a peek on raft-rs paid for the 70 other
+inputs of the state. A trace check now compiles `next` with every bind behind a gate
+(`Inst::Gate`, as walks gate goals) and, while it matches lines that each name an action,
+closes the gates whose steps neither carry one of those names nor are hidden (`Gates`,
+`Aimed` in `trace.rs`); `enabled` expressions compile ungated. Answers are the same (8,751
+raft-rs session requests compared); a report's `generated` counts fewer steps, and a spec
+error in a branch no line can match is no longer reached. `SPOCK_GATES=0` turns it off.
+
+**A state's probes in one request (implemented).** A driver probes every input from each
+state, and still paid a request and a run of `next` per probe. `peeks` and `enableds` take a
+list of lines and answer each as `peek` and `enabled` would, in order. The engine steps all
+the peeks as heads of one `step_many`, aimed at the union of their actions
+(`Session::peek_many`), and judges all the inputs by one gated pass over the run's states
+(`Session::enabled_many`, `Check::takes_many`). A refused peek is asked again alone, for its
+report. On 13,995 captured raft-rs requests, grouped into 543, every answer was the same and
+the session's time fell from 3.25 s to 1.95 s (`tests/trace_session.rs` compares the two).
+
 ### Generation
 
 Each goal is reached by a shortest behavior, from the engine's breadth-first search, which
@@ -522,8 +541,13 @@ action named `close`, a type named `Result`, a field named `crate`.
 `Action::all()` and `Action.all()` list every input over the arguments' finite
 domains: booleans, ranges (with bounds the engine evaluates, as `spock check` does), atoms, and structs,
 variants, options, tuples, sets and maps of those, written as the trace writes them. An
-action with an `Int`, sequence or fixed-width argument, or with more than 10,000 inputs,
-is left out and named, with the reason, in `OMITTED` (`Action.omitted`).
+`Int` or sequence argument takes the values `next` binds it to where `next` fixes them:
+`any c in 0..=MAX_CTX { self.read(n, c) }` lists `read`'s `c` as `0..=MAX_CTX`, a literal
+argument its value, through the actions `next` calls and arithmetic on constants and
+binders, as the union over the call sites. An action with such an argument that some call
+site reads from the state (`any m in self.net { self.deliver(m) }`), a fixed-width
+argument, or more than 10,000 inputs, is left out and named, with the reason, in `OMITTED`
+(`Action.omitted`).
 
 Tests run `spock check --cover ... --json` once and `spock trace` per run and probe, as
 the testbed does; an in-process driver is future work. The testbed runs the same tiers in

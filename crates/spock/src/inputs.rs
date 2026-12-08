@@ -1,8 +1,15 @@
 //! Every input of a model's step actions over their finite domains, for a test to probe from
 //! each state it reaches (RFD0016's `Action::all()`): an action's arguments after `self`, each
-//! listed from its type, as the trace's JSON writes them.
+//! listed from its type, as the trace's JSON writes them. An argument whose type has no finite
+//! list, as `Int`, takes the values `next` binds it to instead, when `next` fixes them
+//! (`any c in 0..=MAX { self.read(c) }`, a literal), and not from the state.
 
-use spock_ir::{BinOp, ConstId, ExprKind, Program, Ty, Type, TypeDefKind, UnOp, Value};
+use std::collections::HashMap;
+
+use spock_ir::{
+    ActionId, BinOp, Builtin, ConstId, Domain, Expr, ExprKind, LocalId, Program, Step, Ty, Type,
+    TypeDefKind, UnOp, Value,
+};
 
 /// The most values one argument's type, or one action's inputs, may list.
 pub const MAX_INPUTS: usize = 10_000;
@@ -24,13 +31,25 @@ pub fn constants(program: &Program) -> Option<Vec<Value>> {
 }
 
 /// The values of each of `params`, in the trace's JSON, or why the action has no finite list
-/// of inputs: an `Int` or sequence argument, a range bound the engine didn't evaluate and
-/// that isn't a literal, or more than [`MAX_INPUTS`] inputs.
-pub fn domains(program: &Program, consts: Option<&[Value]>, params: &[Ty]) -> Domains {
+/// of inputs: an `Int` or sequence argument that `next` doesn't bind to a fixed list
+/// (`bound`, from [`bound`]), a range bound the engine didn't evaluate and that isn't a
+/// literal, or more than [`MAX_INPUTS`] inputs.
+pub fn domains(
+    program: &Program,
+    consts: Option<&[Value]>,
+    params: &[Ty],
+    bound: Option<&Args>,
+) -> Domains {
     let mut total: usize = 1;
     let mut out = Vec::new();
-    for ty in params {
-        let values = values(program, consts, *ty, &mut Vec::new())?;
+    for (i, ty) in params.iter().enumerate() {
+        let values = match values(program, consts, *ty, &mut Vec::new()) {
+            Ok(values) => values,
+            Err(why) => match bound.and_then(|b| b.get(i)).and_then(Option::as_ref) {
+                Some(values) => values.clone(),
+                None => return Err(why),
+            },
+        };
         total = total.saturating_mul(values.len());
         if total > MAX_INPUTS {
             return Err(format!("more than {MAX_INPUTS} inputs"));
@@ -212,4 +231,229 @@ fn const_int(program: &Program, consts: Option<&[Value]>, id: ConstId) -> Result
         .as_ref()
         .and_then(|e| eval(program, e, 0))
         .ok_or_else(|| format!("the range bound {} has no value", c.name))
+}
+
+/// Per argument after `self`, the values `next`'s call sites pass it, or `None` where a call
+/// site passes one it doesn't fix (read from the state, computed from one).
+pub type Args = Vec<Option<Vec<Value>>>;
+
+/// Each action's [`Args`], by name, over every call `next` makes in tail position, through the
+/// actions it calls: `any c in 0..=MAX_CTX { self.read(n, c) }` binds `read`'s `c` to
+/// `0..=MAX_CTX`, `self.assign(n, 1)` its argument to 1. An argument is fixed when every call
+/// site fixes it; its values are their union.
+pub fn bound(program: &Program, consts: Option<&[Value]>) -> HashMap<String, Args> {
+    let mut walk = Bound { program, consts, out: HashMap::new(), open: Vec::new() };
+    let next = program.model.next;
+    let mut env = Env::new();
+    walk.action(next, &mut env);
+    walk.out
+}
+
+/// What each local of the action being walked is fixed to; a local not in it isn't fixed.
+type Env = HashMap<LocalId, Vec<Value>>;
+
+struct Bound<'a> {
+    program: &'a Program,
+    consts: Option<&'a [Value]>,
+    out: HashMap<String, Args>,
+    /// The actions being walked, so a call back into one stops.
+    open: Vec<ActionId>,
+}
+
+impl Bound<'_> {
+    fn action(&mut self, id: ActionId, env: &mut Env) {
+        if self.open.contains(&id) {
+            return;
+        }
+        self.open.push(id);
+        let body = &self.program.actions[id.index()].body;
+        self.step(body, env);
+        self.open.pop();
+    }
+
+    fn step(&mut self, step: &Step, env: &mut Env) {
+        match step {
+            Step::Yield(_) | Step::Stop | Step::Random { .. } => {}
+            Step::Let { local, value, then } => {
+                let fixed = self.eval(value, env);
+                self.with(*local, fixed, then, env);
+            }
+            Step::OneOf { local, domain, then } => {
+                let fixed = self.domain(domain, env);
+                self.with(*local, fixed, then, env);
+            }
+            Step::Any(branches) => branches.iter().for_each(|b| self.step(b, env)),
+            Step::If { then, otherwise, .. } => {
+                self.step(then, env);
+                self.step(otherwise, env);
+            }
+            // A pattern's locals aren't fixed: they are new, so they aren't in `env`.
+            Step::Match { arms, .. } => arms.iter().for_each(|(_, body)| self.step(body, env)),
+            Step::Bind { local, action, args, then } => {
+                let tail = matches!(
+                    then.as_ref(),
+                    Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if l == local
+                );
+                if tail {
+                    self.call(*action, args, env);
+                }
+                self.step(then, env);
+            }
+        }
+    }
+
+    /// Walks `then` with `local` fixed to `fixed` (or not fixed), as it was after.
+    fn with(&mut self, local: LocalId, fixed: Option<Vec<Value>>, then: &Step, env: &mut Env) {
+        let before = match fixed {
+            Some(values) => env.insert(local, values),
+            None => env.remove(&local),
+        };
+        self.step(then, env);
+        match before {
+            Some(values) => env.insert(local, values),
+            None => env.remove(&local),
+        };
+    }
+
+    /// Records a call's arguments after `self`, then walks the callee with its parameters fixed
+    /// as they are here.
+    fn call(&mut self, id: ActionId, args: &[Expr], env: &Env) {
+        let callee = &self.program.actions[id.index()];
+        let skip = usize::from(callee.locals.first().is_some_and(|l| l.name == "self"));
+        let fixed: Vec<Option<Vec<Value>>> = args.iter().map(|a| self.eval(a, env)).collect();
+        let args: Args = fixed.iter().skip(skip).cloned().collect();
+        match self.out.get_mut(&callee.name) {
+            None => {
+                self.out.insert(callee.name.clone(), args);
+            }
+            Some(seen) => {
+                for (s, a) in seen.iter_mut().zip(args) {
+                    *s = match (s.take(), a) {
+                        (Some(mut s), Some(a)) => {
+                            for v in a {
+                                if !s.contains(&v) {
+                                    s.push(v);
+                                }
+                            }
+                            (s.len() <= MAX_INPUTS).then_some(s)
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
+        let mut inner = Env::new();
+        for (i, values) in fixed.into_iter().enumerate() {
+            if let Some(values) = values {
+                inner.insert(LocalId(i as u32), values);
+            }
+        }
+        self.action(id, &mut inner);
+    }
+
+    fn domain(&self, domain: &Domain, env: &Env) -> Option<Vec<Value>> {
+        match domain {
+            Domain::Type(ty) => values(self.program, self.consts, *ty, &mut Vec::new()).ok(),
+            Domain::Set(e) => match &e.kind {
+                ExprKind::Set(items) => {
+                    let mut out: Vec<Value> = Vec::new();
+                    for item in items {
+                        for v in self.eval(item, env)? {
+                            if !out.contains(&v) {
+                                out.push(v);
+                            }
+                        }
+                    }
+                    Some(out)
+                }
+                ExprKind::Builtin(b @ (Builtin::RangeSet | Builtin::RangeSetExcl), ab) => {
+                    let [lo, hi] = ab.as_slice() else { return None };
+                    let (lo, hi) = (self.int(lo, env)?, self.int(hi, env)?);
+                    let hi = if *b == Builtin::RangeSet { hi } else { hi.checked_sub(1)? };
+                    if hi >= lo && hi.checked_sub(lo)? >= MAX_INPUTS as i64 {
+                        return None;
+                    }
+                    Some((lo..=hi).map(Value::Int).collect())
+                }
+                _ => None,
+            },
+            // Only `sum` and sequence comprehensions range over one, never a step's binder.
+            Domain::Seq(_) => None,
+        }
+    }
+
+    /// An expression's one fixed integer value.
+    fn int(&self, e: &Expr, env: &Env) -> Option<i64> {
+        match self.eval(e, env)?.as_slice() {
+            [Value::Int(n)] => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The values an expression may have where `env` holds, or `None` if it depends on
+    /// anything else.
+    fn eval(&self, e: &Expr, env: &Env) -> Option<Vec<Value>> {
+        let all = |items: &[Expr]| -> Option<Vec<Vec<Value>>> {
+            let lists = items.iter().map(|i| self.eval(i, env)).collect::<Option<Vec<_>>>()?;
+            let mut out: Vec<Vec<Value>> = vec![Vec::new()];
+            for list in lists {
+                if out.len().saturating_mul(list.len()) > MAX_INPUTS {
+                    return None;
+                }
+                out = out
+                    .iter()
+                    .flat_map(|p| {
+                        list.iter().map(move |v| {
+                            let mut p = p.clone();
+                            p.push(v.clone());
+                            p
+                        })
+                    })
+                    .collect();
+            }
+            Some(out)
+        };
+        Some(match &e.kind {
+            ExprKind::Bool(b) => vec![Value::Bool(*b)],
+            ExprKind::Int(n) => vec![Value::Int(*n)],
+            ExprKind::Atom(t, i) => vec![Value::Atom(*t, *i)],
+            ExprKind::Const(c) => match self.consts.and_then(|c2| c2.get(c.index())) {
+                Some(v) => vec![v.clone()],
+                None => vec![Value::Int(const_int(self.program, None, *c).ok()?)],
+            },
+            ExprKind::Local(l) => env.get(l)?.clone(),
+            ExprKind::Unary(op, a) => self
+                .eval(a, env)?
+                .into_iter()
+                .map(|v| match (op, v) {
+                    (UnOp::Neg, Value::Int(n)) => n.checked_neg().map(Value::Int),
+                    (UnOp::Not, Value::Bool(b)) => Some(Value::Bool(!b)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            ExprKind::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b) => {
+                let mut out = Vec::new();
+                for pair in all(&[a.as_ref().clone(), b.as_ref().clone()])? {
+                    let [Value::Int(x), Value::Int(y)] = pair.as_slice() else { return None };
+                    let v = Value::Int(match op {
+                        BinOp::Add => x.checked_add(*y)?,
+                        BinOp::Sub => x.checked_sub(*y)?,
+                        _ => x.checked_mul(*y)?,
+                    });
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+                out
+            }
+            ExprKind::Tuple(items) => all(items)?.into_iter().map(Value::Tuple).collect(),
+            ExprKind::Struct(t, items) => {
+                all(items)?.into_iter().map(|vs| Value::Struct(*t, vs)).collect()
+            }
+            ExprKind::Ctor(t, i, items) => {
+                all(items)?.into_iter().map(|vs| Value::Ctor(*t, *i, vs)).collect()
+            }
+            _ => return None,
+        })
+    }
 }

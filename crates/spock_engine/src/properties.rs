@@ -464,7 +464,11 @@ fn domain_function(
 }
 
 /// Adds the predicates and domains of `fairness`.
-fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, usize)>) -> Fair {
+pub(crate) fn fair(
+    program: &mut Program,
+    fairness: &Fairness,
+    fns: &mut Vec<(FnId, usize, usize)>,
+) -> Fair {
     let span = fairness.span;
     let state = program.intern(Type::Def(program.state));
     let bool = program.intern(Type::Bool);

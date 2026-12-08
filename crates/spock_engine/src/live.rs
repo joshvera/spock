@@ -367,7 +367,7 @@ fn domain(env: &mut Env, f: FnId, args: &[Word]) -> Result<Vec<Word>, Error> {
 }
 
 /// Every combination of the values of `binders`, each in `args`.
-fn combinations(
+pub(crate) fn combinations(
     binders: &[(spock_ir::LocalId, FnId)],
     args: &mut Vec<Word>,
     env: &mut Env,

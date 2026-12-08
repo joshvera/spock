@@ -8,7 +8,7 @@ use std::{
     fmt::Write as _,
 };
 
-use spock_ir::{Action, Program, Ty, Type, TypeDefKind, TypeId, positional};
+use spock_ir::{Action, ActionId, Program, Ty, Type, TypeDefKind, TypeId, positional};
 
 /// Rust's strict and reserved keywords, which need `r#` as identifiers.
 const KEYWORDS: &[&str] = &[
@@ -71,7 +71,7 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         .iter()
         .enumerate()
         .filter(|(i, action)| {
-            !program.model.hidden.iter().any(|h| h.index() == *i)
+            program.model.role(ActionId(*i as u32)).input()
                 && step_names.contains(&action.name)
                 && action.locals.first().is_some_and(|local| {
                     local.name == "self" && program.ty(local.ty) == &Type::Def(program.state)
@@ -270,13 +270,14 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
          \x20   }\n}\n\n",
     );
     let consts = crate::inputs::constants(program);
+    let bound = crate::inputs::bound(program, consts.as_deref());
     let mut listed = Vec::new();
     let mut omitted = Vec::new();
     for action in &steps {
         let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
         let tys: Vec<_> =
             action.locals[skip..action.params as usize].iter().map(|l| l.ty).collect();
-        match crate::inputs::domains(program, consts.as_deref(), &tys) {
+        match crate::inputs::domains(program, consts.as_deref(), &tys, bound.get(&action.name)) {
             Ok(domains) => listed.push(serde_json::json!([action.name, domains])),
             Err(why) => omitted.push(format!("({}, {})", quote(&action.name), quote(&why))),
         }
@@ -295,6 +296,18 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         omitted.join(", ")
     )
     .unwrap();
+    // Only a model with `inputs` has own steps (F0011); a driver for any other is unchanged.
+    let own = crate::types_cmd::own(program);
+    if !own.is_empty() {
+        let own: Vec<String> = own.iter().map(|name| quote(name)).collect();
+        writeln!(
+            out,
+            "/// The system's own steps (F0011): no input gives one, a test waits for it.\n\
+             pub const OWN: &[&str] = &[{}];\n",
+            own.join(", ")
+        )
+        .unwrap();
+    }
 
     // The driver.
     out.push_str(
@@ -788,8 +801,13 @@ fn type_names(program: &Program) -> Vec<String> {
         .types
         .iter()
         .map(|def| {
-            let parts: Vec<String> = def
-                .name
+            // A derived-field mirror (F0012, `Raft'`) is named apart from its struct, which
+            // keeps its own name.
+            let (base, mirror) = match def.name.strip_suffix('\'') {
+                Some(b) => (b, true),
+                None => (def.name.as_str(), false),
+            };
+            let parts: Vec<String> = base
                 .split("::")
                 .map(|part| {
                     let clean: String = part
@@ -799,7 +817,7 @@ fn type_names(program: &Program) -> Vec<String> {
                     pascal(clean.trim_matches('_'))
                 })
                 .collect();
-            let name = parts.join("_");
+            let name = parts.join("_") + if mirror { "Observed" } else { "" };
             if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
                 format!("T{name}")
             } else {
