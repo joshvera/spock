@@ -313,6 +313,8 @@ jobs:
           name: spock
           path: bin
       - run: chmod +x bin/spock
+      - name: The fuzzer's own tests
+        run: python3 -m unittest redteam/engine/test_cache_fuzz.py
       - name: The cache never changes an answer (seeds 0-299)
         run: |
           python3 redteam/engine/cache_fuzz.py 0 300 --jobs 4 --spock bin/spock \

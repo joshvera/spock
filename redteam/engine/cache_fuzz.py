@@ -262,7 +262,10 @@ class Seed:
         return code, normalize(out, config.json, unordered=config.mode == "test"), hit
 
     def compare(self, step, config=None):
-        config = config or self.config
+        # The three runs take one copy: in a PARALLEL step the other compare's timeout caps
+        # self.config while this one runs, and a cap taken between them compared an uncapped
+        # deadlock (exit 11) with a capped budget stop (20) as a P0 (seed 1172563).
+        config = (config or self.config).copy()
         first = self.run(config, True, step)
         if first[0] == "timeout":
             # An edit made the model too big: cap it from here on, and skip this step.
