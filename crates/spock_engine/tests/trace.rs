@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use spock_engine::{
-    State, Value,
+    Backend, State, Value,
     trace::{Difference, Matched, Miss, Options, Outcome, Report, Select, Session, Why},
     validate,
 };
@@ -1800,4 +1800,149 @@ fn a_session_says_whether_an_input_is_enabled_in_the_states_the_run_could_be_in(
     assert_eq!(session.matched(), 3);
     assert_eq!(session.push(&events[3]).map_err(answer), fresh.push(&events[3]).map_err(answer));
     assert_eq!(session.behavior().expect("a stack"), fresh.behavior().expect("a stack"));
+}
+
+/// A spec whose steps fail at `x == 3`, three calls deep inside a comprehension, while the
+/// next state is half built: `deep(3, 0)` divides by zero.
+const FAILS_DEEP: &str = r#"
+type K = 0..=1;
+
+fn deep(n: Int, d: Int) -> Int {
+    if n == 0 { 10 / d } else { n + { i for i: K if i + deep(n - 1, d) > 0 }.len() }
+}
+
+struct State {
+    x: Int,
+    m: Map<K, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0, m: { k -> 0 for k: K } }
+    }
+
+    action step(self, k: K) -> State {
+        require self.x < 6;
+        Self { ..self, m: self.m.update(k, self.x + 1), x: self.x + deep(3, 3 - self.x) / 100 + 1 }
+    }
+
+    action back(self) -> State {
+        require self.x == 3;
+        Self { ..self, x: 4 }
+    }
+
+    action next(self) -> State {
+        any { any k: K { self.step(k) }, self.back() }
+    }
+}
+
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+
+/// A session keeps its machines between calls, where a call used to make new ones. A call
+/// that fails part way through a run leaves them mid-loop and mid-build, which `validate`,
+/// stopping at its first error, never goes on from: every call after one still answers as
+/// a session that makes the call on new machines does, on both backends.
+#[test]
+fn a_session_answers_after_an_error_as_new_machines_do() {
+    const INIT: &str = r#"{"state": {"x": 0, "m": [[0, 0], [1, 0]]}}"#;
+    let calls: &[(&str, &str)] = &[
+        ("push", INIT),
+        (
+            "push",
+            r#"{"action": "State::step", "args": [0], "state": {"x": 1, "m": [[0, 1], [1, 0]]}}"#,
+        ),
+        (
+            "enabled",
+            r#"{"action": "State::step", "args": [1], "state": {"x": 2, "m": [[0, 1], [1, 2]]}}"#,
+        ),
+        (
+            "peek",
+            r#"{"action": "State::step", "args": [1], "state": {"x": 2, "m": [[0, 1], [1, 2]]}}"#,
+        ),
+        (
+            "push",
+            r#"{"action": "State::step", "args": [1], "state": {"x": 2, "m": [[0, 1], [1, 2]]}}"#,
+        ),
+        (
+            "push",
+            r#"{"action": "State::step", "args": [0], "state": {"x": 3, "m": [[0, 3], [1, 2]]}}"#,
+        ),
+        ("finish", ""),
+        // From x = 3, every step fails.
+        (
+            "enabled",
+            r#"{"action": "State::step", "args": [1], "state": {"x": 4, "m": [[0, 3], [1, 4]]}}"#,
+        ),
+        (
+            "peek",
+            r#"{"action": "State::step", "args": [1], "state": {"x": 4, "m": [[0, 3], [1, 4]]}}"#,
+        ),
+        ("push", r#"{"action": "State::back", "state": {"x": 4, "m": [[0, 3], [1, 2]]}}"#),
+        ("finish", ""),
+        (
+            "enabled",
+            r#"{"action": "State::step", "args": [0], "state": {"x": 4, "m": [[0, 4], [1, 2]]}}"#,
+        ),
+    ];
+    let program = load(FAILS_DEEP, "m");
+    // The event `line` reads as after `pushed`: an event's line is where it is in the trace.
+    let event = |pushed: &[&str], line: &str| {
+        let mut text = pushed.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line);
+        read(&program, &text).events.pop().expect("the event")
+    };
+    for backend in [Backend::Vm, Backend::MachineCode] {
+        let open = || Session::open_on(&program, &Options::default(), backend).expect("a session");
+        // A session on new machines, with `pushed` pushed.
+        let new = |pushed: &[&str]| {
+            let mut session = open();
+            for (i, line) in pushed.iter().enumerate() {
+                session.push(&event(&pushed[..i], line)).expect("it took it before");
+            }
+            session
+        };
+        let mut session = open();
+        let mut failed = 0;
+        for round in 0..2 {
+            let mut pushed: Vec<&str> = Vec::new();
+            for (i, &(call, line)) in calls.iter().enumerate() {
+                let at = format!("{backend:?}, round {round}, call {i} ({call})");
+                let errs = |outcome: &Outcome| matches!(outcome, Outcome::Error { .. });
+                match call {
+                    "push" | "peek" => {
+                        let e = event(&pushed, line);
+                        let (ours, theirs) = if call == "push" {
+                            (session.push(&e), new(&pushed).push(&e))
+                        } else {
+                            (session.peek(&e), new(&pushed).peek(&e))
+                        };
+                        let (ours, theirs) = (ours.map_err(answer), theirs.map_err(answer));
+                        failed += usize::from(matches!(&ours, Err((.., o)) if errs(o)));
+                        assert_eq!(ours, theirs, "{at}");
+                        if call == "push" && ours.is_ok() {
+                            pushed.push(line);
+                        }
+                    }
+                    "enabled" => {
+                        let e = event(&pushed, line);
+                        let (ours, theirs) = (session.enabled(&e), new(&pushed).enabled(&e));
+                        failed += usize::from(matches!(&ours, Err(o) if errs(o)));
+                        assert_eq!(ours, theirs, "{at}");
+                    }
+                    _ => {
+                        let (ours, theirs) =
+                            (answer(session.finish()), answer(new(&pushed).finish()));
+                        assert_eq!(ours, theirs, "{at}");
+                    }
+                }
+                assert_eq!(session.matched(), pushed.len(), "{at}");
+            }
+            session.reset();
+        }
+        assert!(failed >= 4, "{backend:?}: only {failed} calls failed");
+    }
 }

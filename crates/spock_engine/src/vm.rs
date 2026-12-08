@@ -338,9 +338,12 @@ impl<'c, 's> Vm<'c, 's> {
     }
 
     /// A machine for `code`, the code of the machine that left `spare`: as that machine was
-    /// between two runs, its fuel unbounded. A run doesn't depend on the machine's earlier
-    /// runs, which a search worker's machine relies on across its states, so it answers as
-    /// on [`Vm::new`]'s. Only buffers carry over: it allocates only its loops.
+    /// between two runs, its fuel unbounded. A run reads nothing an earlier run left: `run`
+    /// restores the stacks and `Try` regions on every exit, an error's too, a loop's cache
+    /// is good only for its epoch, which only grows, and the rest is written before it is
+    /// read. So it answers as [`Vm::new`]'s does; a trace session's tests check that, after
+    /// runs that failed part way too. Only buffers carry over; its loops are made anew,
+    /// zeroed, which is most of what it costs.
     pub fn reuse(code: &'c Code, spare: Spare) -> Self {
         let Spare {
             regs,
