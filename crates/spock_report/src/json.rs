@@ -204,6 +204,10 @@ struct Json<'a> {
     /// The action and arguments of that step, unless it is a stutter.
     #[serde(skip_serializing_if = "Option::is_none")]
     back_step: Option<BackStep<'a>>,
+    /// What the model may get wrong without failing to load (F0008): on reports that carry
+    /// it, always present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<&'a serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -241,6 +245,28 @@ pub fn report(
     program: &Program,
     report: &Report,
     location: Option<Location>,
+) -> String {
+    reported(spec, program, report, location, None)
+}
+
+/// [`report`], with the `warnings` the model loaded with (F0008, `warnings` in the checker's
+/// JSON), after every other field.
+pub fn report_warned(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    location: Option<Location>,
+    warnings: &serde_json::Value,
+) -> String {
+    reported(spec, program, report, location, Some(warnings))
+}
+
+fn reported(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    location: Option<Location>,
+    warnings: Option<&serde_json::Value>,
 ) -> String {
     let outcome = match &report.outcome {
         Outcome::Ok => Kind::Ok,
@@ -285,6 +311,7 @@ pub fn report(
         },
         back_to,
         back_step,
+        warnings,
     };
     to_string(&json)
 }
@@ -614,6 +641,7 @@ pub fn spec_error(
         trace_kind: None,
         back_to: None,
         back_step: None,
+        warnings: None,
     };
     to_string(&json)
 }

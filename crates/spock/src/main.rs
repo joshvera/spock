@@ -293,20 +293,45 @@ struct NotLoaded {
 
 /// The spec at `spec`, and its `model` (or its only model) as a program.
 fn load(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
-    load_with(spec, model, false)
+    load_with(spec, model, false).map(|(source, program, _)| (source, program))
 }
 
 /// As [`load`], allowing unbound `type T;` and `const C: Ty;` for `spock prove` and
 /// `spock check --symbolic`.
 fn load_abstract(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
-    load_with(spec, model, true)
+    load_with(spec, model, true).map(|(source, program, _)| (source, program))
+}
+
+/// The `warnings` of a JSON report (F0008, `warnings` in the checker's JSON): what the model
+/// may get wrong without failing to load, such as a `choose` that may break its symmetry.
+/// The answer beside them may be wrong because of them; the exit code doesn't change.
+fn warnings_json(spec: &str, source: &str, warnings: &[spock_types::Warning]) -> serde_json::Value {
+    warnings
+        .iter()
+        .map(|w| {
+            let d = &w.diagnostic;
+            let at = match &d.file {
+                Some(path) if path != spec => {
+                    location(path, &std::fs::read_to_string(path).unwrap_or_default(), d.span)
+                }
+                _ => location(spec, source, d.span),
+            };
+            serde_json::json!({
+                "code": w.code,
+                "message": d.message,
+                "location": at,
+                "fix": w.fix,
+                "verify": w.verify,
+            })
+        })
+        .collect()
 }
 
 fn load_with(
     spec: &str,
     model: Option<&str>,
     allow_abstract: bool,
-) -> Result<(String, Program), NotLoaded> {
+) -> Result<(String, Program, Vec<spock_types::Warning>), NotLoaded> {
     let source = std::fs::read_to_string(spec).map_err(|err| NotLoaded {
         text: format!("{spec}: {err}\n"),
         message: err.to_string(),
@@ -319,7 +344,7 @@ fn load_with(
                 let one = std::slice::from_ref(&warning.diagnostic);
                 eprint!("{}", spock_report::diagnostics(one, spec, &source, color));
             }
-            return Ok((source, program));
+            return Ok((source, program, warnings));
         }
         Err(diagnostics) => diagnostics,
     };
@@ -345,12 +370,8 @@ fn check(args: CheckArgs) -> ExitCode {
     };
     let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
     let spec = args.spec.as_str();
-    let loaded = if args.symbolic {
-        load_abstract(spec, args.model.as_deref())
-    } else {
-        load(spec, args.model.as_deref())
-    };
-    let (source, program) = match loaded {
+    let loaded = load_with(spec, args.model.as_deref(), args.symbolic);
+    let (source, program, warnings) = match loaded {
         Ok(loaded) => loaded,
         Err(not) => {
             if args.json {
@@ -419,7 +440,8 @@ fn check(args: CheckArgs) -> ExitCode {
             Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
             _ => None,
         };
-        println!("{}", json::report(spec, &program, &report, location));
+        let warnings = warnings_json(spec, &source, &warnings);
+        println!("{}", json::report_warned(spec, &program, &report, location, &warnings));
     } else {
         print!("{}", spock_report::check(&sources, &report));
     }
