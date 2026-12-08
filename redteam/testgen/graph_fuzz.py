@@ -360,7 +360,7 @@ class Oracle:
 
     def owners(self):
         """Every action with requires of its own, and the plain actions and movers a step
-        can be named by (`--cover actions` names them)."""
+        can be named by (`coverage.actions` gives each a witness)."""
         named = sorted({p[0] for p in self.paths})
         owners = sorted({o for p in self.paths for o, _, _ in p[2] if o} | set(named))
         return named, owners
