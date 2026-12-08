@@ -43,7 +43,8 @@ pub(crate) enum NotRunCause {
 /// An engine's actual report.
 pub(crate) enum Answer {
     /// Explicit-state search, on the CPU or the GPU, maybe from the cache.
-    Checked { report: Report, cached: bool },
+    /// `warnings` are the model's load warnings (F0008), for the JSON report.
+    Checked { report: Report, cached: bool, warnings: Vec<spock_types::Warning> },
     /// Bounded symbolic search, and what it doesn't check.
     Symbolic { report: SymbolicReport, unchecked: Vec<String> },
     /// An inductive proof, with what it doesn't check and any reachability triage of its CTIs.

@@ -17,18 +17,23 @@ use crate::{
 /// How an error's message starts when the engine itself failed (a panic), rather than the model.
 pub(crate) const ENGINE_FAILED: &str = "the engine failed";
 
+#[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub workers: usize,
     /// Print a line to stderr after each level that took the search past another second.
     pub progress: bool,
     /// Stop with an error once this many distinct states are found.
     pub max_distinct: Option<u64>,
+    /// About how many distinct states the search will find, as an earlier check of the model
+    /// found: the seen set starts with room for them, instead of growing to it. Only a hint:
+    /// it changes no answer.
+    pub expected_distinct: Option<u64>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        Self { workers, progress: false, max_distinct: None }
+        Self { workers, progress: false, max_distinct: None, expected_distinct: None }
     }
 }
 

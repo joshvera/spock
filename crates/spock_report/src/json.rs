@@ -220,6 +220,10 @@ struct Json<'a> {
     back_step: Option<BackStep<'a>>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     assessment: Option<&'a Assessment>,
+    /// What the model may get wrong without failing to load (F0008): on reports that carry
+    /// it, always present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<&'a serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -258,16 +262,41 @@ pub fn report(
     report: &Report,
     location: Option<Location>,
 ) -> String {
-    report_assessed(spec, program, report, location, None)
+    reported(spec, program, report, location, None, None)
 }
 
-/// [`report`], with how a suite graded it written next to the actual outcome.
+/// [`report`], with how a suite graded it written next to the actual outcome, and the
+/// `warnings` the model loaded with (F0008, `warnings` in the checker's JSON).
 pub fn report_assessed(
     spec: &str,
     program: &Program,
     report: &Report,
     location: Option<Location>,
     assessment: Option<&Assessment>,
+    warnings: Option<&serde_json::Value>,
+) -> String {
+    reported(spec, program, report, location, assessment, warnings)
+}
+
+/// [`report`], with the `warnings` the model loaded with (F0008, `warnings` in the checker's
+/// JSON), after every other field.
+pub fn report_warned(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    location: Option<Location>,
+    warnings: &serde_json::Value,
+) -> String {
+    reported(spec, program, report, location, None, Some(warnings))
+}
+
+fn reported(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+    warnings: Option<&serde_json::Value>,
 ) -> String {
     let outcome = match &report.outcome {
         Outcome::Ok => Kind::Ok,
@@ -313,6 +342,7 @@ pub fn report_assessed(
         back_to,
         back_step,
         assessment,
+        warnings,
     };
     to_string(&json)
 }
@@ -654,6 +684,7 @@ pub fn spec_error_assessed(
         back_to: None,
         back_step: None,
         assessment,
+        warnings: None,
     };
     to_string(&json)
 }

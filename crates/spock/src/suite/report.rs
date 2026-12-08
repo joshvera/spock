@@ -256,14 +256,22 @@ fn actual_json(case: &Case, run: &CaseRun, presentation: Presentation) -> String
         Actual::Answered { program, answer, .. } => {
             let sources = sources(case, program);
             match answer {
-                Answer::Checked { report, .. } => {
+                Answer::Checked { report, warnings, .. } => {
                     let location = match &report.outcome {
                         spock_engine::Outcome::Error { span: Some(span), .. } => {
                             crate::span_location(&sources, *span)
                         }
                         _ => None,
                     };
-                    json::report_assessed(&case.spec, program, report, location, assessment)
+                    let warnings = crate::warnings_json(&case.spec, &case.source, warnings);
+                    json::report_assessed(
+                        &case.spec,
+                        program,
+                        report,
+                        location,
+                        assessment,
+                        Some(&warnings),
+                    )
                 }
                 Answer::Symbolic { report, .. } => {
                     let location = match &report.outcome {
@@ -345,7 +353,7 @@ fn aggregate_case(case: &Case, run: &CaseRun, grading: Grading) -> JsonCase {
     };
     if let Actual::Answered { answer, .. } = &run.actual {
         match answer {
-            Answer::Checked { report, cached } => {
+            Answer::Checked { report, cached, .. } => {
                 row.distinct = report.distinct;
                 row.generated = report.generated;
                 row.depth = report.depth;

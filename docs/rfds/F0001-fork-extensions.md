@@ -523,8 +523,9 @@ optional `close()` tears the system down after a run, as Rust's `close` does. Wi
 `--driver` the output stays declarations only, as before.
 
 Both languages refuse a model no driver can serve (no `init` and `next`, or a random model,
-whose draws no driver chooses); a branching or past property doesn't matter, since `spock
-trace` lists it as `unchecked` and checks the rest. They refuse two model names that become one name in
+whose draws no driver chooses); a liveness property doesn't matter, since `spock trace` lists
+it as `unchecked` and checks the rest. (`spock trace` refuses a model with a branching or past
+property, RFD0008.) They refuse two model names that become one name in
 the generated code (`foo_bar` and `fooBar` in Rust) instead of emitting code that doesn't
 compile. Names the generated code uses itself are avoided: a parameter named `driver`, an
 action named `close`, a type named `Result`, a field named `crate`.

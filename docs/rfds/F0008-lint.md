@@ -196,6 +196,11 @@ answer may be wrong, the checker's report must say so first.
 
 ### `warnings` in the checker's JSON
 
+*Built for plain `spock check --json` (Dec 8): `warnings` is always present there, and
+`tests/check.rs` pins the `symmetry-choose` entry on `redteam/engine/symmetry_corpus/c2_choose_ties.spock`,
+whose `sym` model says ok where `plain` finds the violation. The other commands below don't
+carry it yet.*
+
 Every `--json` report whose answer comes from a model loaded through `load_with`
 (`main.rs` L253) gains one field, `warnings`:
 

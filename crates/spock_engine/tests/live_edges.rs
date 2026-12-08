@@ -91,7 +91,12 @@ fn reports(kept: Option<&str>) -> Vec<Report> {
         }
     }
     let dir = format!("{}/../../specs", env!("CARGO_MANIFEST_DIR"));
-    let options = Options { workers: 1, progress: false, max_distinct: Some(100_000) };
+    let options = Options {
+        workers: 1,
+        progress: false,
+        max_distinct: Some(100_000),
+        expected_distinct: None,
+    };
     let next = Mutex::new(0);
     let out: Mutex<Vec<Option<Report>>> = Mutex::new(MODELS.iter().map(|_| None).collect());
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);

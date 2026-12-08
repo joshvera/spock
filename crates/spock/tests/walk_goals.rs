@@ -224,3 +224,36 @@ fn gating_reached_goals_changes_no_walk() {
     assert_eq!(gated.len(), 16);
     assert_eq!(gated, ungated);
 }
+
+/// A walk checks every state it takes as a check would: an invariant it breaks, at the initial
+/// state or later, or a step property, is its outcome (exit 12 or 13), never `ok` (Dec 8
+/// review: `--walk-seed` walked a program whose checks were cleared).
+#[test]
+fn a_walk_that_breaks_a_check_says_so() {
+    let spec = "crates/spock/tests/fixtures/walk_violated.spock";
+    for (model, kind, name, code) in [
+        ("later", "invariant", "State::small", 12),
+        ("initial", "invariant", "State::start", 12),
+        ("stepped", "step_property", "State::steady", 13),
+    ] {
+        // `stepped` takes `jump` at x = 2 on some seed: find one, then check it alone.
+        let found = (0..64u64).find_map(|seed| {
+            let (got, report) = alone(spec, seed, &["--model", model]);
+            (report["outcome"]["kind"] != "ok").then_some((seed, got, report))
+        });
+        let (seed, got, report) = found.unwrap_or_else(|| panic!("{model}: every walk passed"));
+        assert_eq!(got, code, "{model}: {report}");
+        assert_eq!(report["outcome"]["kind"], kind, "{model}: {report}");
+        assert_eq!(report["outcome"]["name"], name, "{model}: {report}");
+        let s = seed.to_string();
+        let (got, batch) = spock(
+            &["--cover", FAMILIES, "--walk-seeds", &format!("{s}..={s}"), "--model", model, spec],
+            None,
+        );
+        assert_eq!(got, code, "{model}");
+        assert_eq!(timeless(batch[0].clone()), report, "{model}: batch and alone differ");
+    }
+    let (_, report) = alone(spec, 0, &["--model", "later"]);
+    assert_eq!(report["walk"]["stopped"], "violated", "{report}");
+    assert_eq!(report["walk"]["taken"], 5, "the walk ends at the state that breaks it");
+}

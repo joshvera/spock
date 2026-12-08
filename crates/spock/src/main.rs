@@ -284,6 +284,31 @@ fn print_warnings(warnings: &[spock_types::Warning], spec: &str, source: &str) {
     }
 }
 
+/// The `warnings` of a JSON report (F0008, `warnings` in the checker's JSON): what the model
+/// may get wrong without failing to load, such as a `choose` that may break its symmetry.
+/// The answer beside them may be wrong because of them; the exit code doesn't change.
+fn warnings_json(spec: &str, source: &str, warnings: &[spock_types::Warning]) -> serde_json::Value {
+    warnings
+        .iter()
+        .map(|w| {
+            let d = &w.diagnostic;
+            let at = match &d.file {
+                Some(path) if path != spec => {
+                    location(path, &std::fs::read_to_string(path).unwrap_or_default(), d.span)
+                }
+                _ => location(spec, source, d.span),
+            };
+            serde_json::json!({
+                "code": w.code,
+                "message": d.message,
+                "location": at,
+                "fix": w.fix,
+                "verify": w.verify,
+            })
+        })
+        .collect()
+}
+
 fn load_with(
     spec: &str,
     model: Option<&str>,
@@ -375,6 +400,7 @@ fn check_one(args: CheckArgs) -> ExitCode {
         workers: suite.workers.map_or(defaults.workers, |n| n as usize),
         progress: true,
         max_distinct: args.max_distinct,
+        expected_distinct: None,
     };
     let loaded = load_with(spec, suite.model.as_deref(), suite.root.as_deref(), spock_types::Constants::Bound);
     let (source, program) = match loaded {

@@ -253,6 +253,7 @@ fn run_case(
                 workers: workers.get(),
                 progress: config.engine_progress,
                 max_distinct: *max_distinct,
+                expected_distinct: None,
             };
             explicit(loaded, &options, cache, *gpu)
         }
@@ -279,12 +280,12 @@ fn explicit(loaded: Loaded, options: &Options, cache: Option<&Cache>, gpu: bool)
             (checked.report, matches!(checked.source, Source::Cache { .. }))
         }
     };
-    let Loaded { program, expect, .. } = loaded;
+    let Loaded { program, expect, warnings } = loaded;
     CaseRun {
         actual: Actual::Answered {
             program: Box::new(program),
             expect,
-            answer: Answer::Checked { report, cached },
+            answer: Answer::Checked { report, cached, warnings },
         },
         notes,
     }

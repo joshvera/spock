@@ -1848,7 +1848,12 @@ mod tests {
     /// Each goal by what it replaces and how, with how many reached it and how many didn't.
     fn statuses(program: &Program) -> HashMap<(String, &'static str, String, Span), (u32, u32)> {
         use crate::cover::{Family, cover};
-        let options = crate::Options { workers: 1, progress: false, max_distinct: Some(500_000) };
+        let options = crate::Options {
+            workers: 1,
+            progress: false,
+            max_distinct: Some(500_000),
+            expected_distinct: None,
+        };
         let (_, covered) = cover(program, &options, &[Family::Actions, Family::Writes]);
         let covered = covered.expect("the model passes");
         assert!(covered.actions.complete, "a complete search");

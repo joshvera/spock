@@ -59,7 +59,7 @@
   "most": 1,
   "outcome": {
     "errors": [
-      "properties not decided by a trace: State::finishes (liveness), State::moved_from_start (past), State::can_finish (branching)"
+      "properties not decided by a trace: State::finishes (liveness)"
     ],
     "kind": "gate_failed"
   },
@@ -73,16 +73,6 @@
       "check_refuses": null,
       "name": "State::finishes",
       "needs": "liveness"
-    },
-    {
-      "check_refuses": null,
-      "name": "State::moved_from_start",
-      "needs": "past"
-    },
-    {
-      "check_refuses": null,
-      "name": "State::can_finish",
-      "needs": "branching"
     }
   ],
   "version": 3

@@ -394,17 +394,19 @@ doesn't decide the rest, which needs the whole reachable graph only `spock check
   the model, not something a run tests: a system that never responds conforms on every
   run. Parts such as `!eventually(p)` or `always(a) ==> always(b)` are listed here too,
   though a run could refute some: listing is conservative.
-- **branching** properties (RFD0012): about the behaviors from a state. A branching
-  property is listed whole: a safety-looking conjunct such as `always(p)` in
-  `always(p) && possibly(q)` isn't checked either. Write it as a separate property to have
-  a trace check it.
-- **past** properties (RFD0012). A finite run could decide `once`, `historically`, `since`
-  and `prev_distinct`; monitoring them along the trace's candidate states is future work.
 - **probability** properties of a random model. A draw is a choice like any other here, so
   the run is checked against the steps the draws allow.
 
+A model with a **branching** property (RFD0012) or a **past** property is refused (exit 150),
+not listed. A run can refute both: one state breaking `always(p)` in `always(p) &&
+possibly(q)`, or a run reaching `Shipped` without `once(Signed)`, and the check monitors
+neither. Listing them as unchecked passed such runs as matches (Dec 8 review, which found it
+on `specs/shipping_history.spock`'s `missing_signoff`), so the refusal stays until the check
+carries a past monitor with each candidate state. F0009's ghost-field idioms write a past
+property as an invariant a trace does check.
+
 Each such property is listed in the report's `unchecked`, as `{name, needs,
-check_refuses}`, `needs` one of `liveness`, `branching`, `past` and `probability`, in the
+check_refuses}`, `needs` one of `liveness` and `probability` (`branching` and `past` name a model's refusal), in the
 JSON report, in the text report (a warning after the summary), in a session's `finish`
 answer, and in the `spock_trace` library's `Matched::unchecked`. A property whose safety
 parts are checked and whose liveness part isn't is listed too. `check_refuses` is null when
@@ -427,8 +429,8 @@ can't fully check. It applies in every mode, `--log`, `--depth-first` and `--ses
 included, since it depends on the model only. Like every gate it is judged only on a run
 that matches and whose refusals (`--strict`) pass: a violation, a divergence or an
 inconclusive refusal keeps its own exit code and kind, and no gate error is printed. Before
-version 3 of the report a model with branching, past or probability properties was an error
-(exit 150), and liveness parts were dropped silently.
+version 3 of the report a model with a probability property was an error (exit 150), and
+liveness parts were dropped silently; branching and past properties are still refused.
 
 **A violation is first a finding about the model.** A run that conforms to a model whose
 `spock check` passed, within the same bounds, can't violate a checked invariant or step

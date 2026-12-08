@@ -139,6 +139,8 @@ pub fn run(args: WalkArgs) -> ExitCode {
         let why = match walked.stopped {
             spock_engine::walk::Stopped::Limit => "the step limit",
             spock_engine::walk::Stopped::NoMoves => "a state with no move",
+            // A violation is the outcome, reported above.
+            spock_engine::walk::Stopped::Violated => "a violation",
         };
         println!("walk seed {}: {taken} steps, stopped at {why}", args.seed);
         if let Some(arms) = &arms {
