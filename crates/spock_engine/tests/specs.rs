@@ -20,7 +20,12 @@ fn check_port(file: &str, model: &str) -> Report {
     let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let program = spock_types::load(&path, &source, Some(model))
         .unwrap_or_else(|d| panic!("{}", d.render(&path, &source)));
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(1_000_000) };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: Some(1_000_000),
+        expected_distinct: None,
+    };
     let one = check(&program, &options(1));
     let four = check(&program, &options(4));
     let summary = |r: &Report| (r.distinct, r.generated, r.depth, r.outcome.clone());

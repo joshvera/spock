@@ -703,7 +703,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         .collect();
 
     let vars = compiled.vars;
-    let seen = seen_set(program, &compiled, &store, workers);
+    let seen = seen_set(program, &compiled, &store, workers, options.expected_distinct);
     let shared = Shared {
         workers,
         program,
@@ -769,16 +769,51 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
 
 /// The seen set of a search without a symmetry, by `workers` workers: one that packs its
 /// states when the state's types let it pack them into fewer words (`crate::pack`), unless
-/// `SPOCK_PACK=0`.
-fn seen_set(program: &Program, compiled: &Compiled, store: &Store, workers: usize) -> SeenSet {
+/// `SPOCK_PACK=0`. It starts with room for `expected` states, when given.
+fn seen_set(
+    program: &Program,
+    compiled: &Compiled,
+    store: &Store,
+    workers: usize,
+    expected: Option<u64>,
+) -> SeenSet {
     let width = 2 * compiled.vars.max(1);
     let codec = crate::seen::packing_allowed()
         .then(|| Codec::new(program, &compiled.code.layout, store, &compiled.consts, workers + 1))
         .flatten();
+    let log2 = first_seen_log2(expected);
     match codec {
-        Some(codec) => PackedSeen::new(width, codec, FIRST_LOG2, workers + 1).into(),
-        None => PlainSeen::new(width, FIRST_LOG2, workers + 1).into(),
+        Some(codec) => PackedSeen::new(width, codec, log2, workers + 1).into(),
+        None => PlainSeen::new(width, log2, workers + 1).into(),
     }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::{FIRST_LOG2, MAX_HINTED_LOG2, first_seen_log2};
+
+    #[test]
+    fn a_hint_starts_the_seen_set_at_most_half_full() {
+        assert_eq!(first_seen_log2(None), FIRST_LOG2);
+        assert_eq!(first_seen_log2(Some(10)), FIRST_LOG2, "never below the default");
+        // 7,866,982 states (Boulanger) need 2^24 slots to stay at most half full.
+        assert_eq!(first_seen_log2(Some(7_866_982)), 24);
+        assert_eq!(first_seen_log2(Some(1 << 23)), 24, "exactly half full is room enough");
+        assert_eq!(first_seen_log2(Some(u64::MAX)), MAX_HINTED_LOG2);
+    }
+}
+
+/// The most slots a hint starts a seen set with: 2^30, 8 GiB of slots, room for 2^29 states.
+/// A bigger search grows past it as it would without the hint.
+const MAX_HINTED_LOG2: u32 = 30;
+
+/// The log2 of the slots a seen set starts with, for about `expected` states: the fewest at
+/// which they fill at most half of it, so it need not grow (`Shared::needs_growth`),
+/// and never fewer than `FIRST_LOG2`.
+fn first_seen_log2(expected: Option<u64>) -> u32 {
+    let Some(expected) = expected else { return FIRST_LOG2 };
+    let wanted = expected.saturating_mul(2).checked_next_power_of_two().unwrap_or(1 << 63);
+    wanted.trailing_zeros().clamp(FIRST_LOG2, MAX_HINTED_LOG2.max(FIRST_LOG2))
 }
 
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
@@ -913,7 +948,7 @@ fn run(
     // Under a symmetry, an entry is the state and then its key, of the same width.
     let seen = match &compiled.symmetry {
         Some(_) => PlainSeen::keyed(4 * vars, 2 * vars, 20, workers + 1).into(),
-        None => seen_set(program, &compiled, &store, workers),
+        None => seen_set(program, &compiled, &store, workers, options.expected_distinct),
     };
     let shared = Shared {
         workers,

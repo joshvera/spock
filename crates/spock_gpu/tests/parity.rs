@@ -1081,7 +1081,12 @@ fn corpus_census() {
             }
             // Seed initial states only (fast!) and attempt lowering with skip_liveness=true
             // to test pure safety GPU eligibility.
-            let opts = Options { workers: 4, progress: false, max_distinct: Some(50_000) };
+            let opts = Options {
+                workers: 4,
+                progress: false,
+                max_distinct: Some(50_000),
+                expected_distinct: None,
+            };
             let seed = spock_engine::seed(&prog, &opts);
             let (consts, init_states, _init_gen) = match seed {
                 spock_engine::Seed::Done(_) => continue,

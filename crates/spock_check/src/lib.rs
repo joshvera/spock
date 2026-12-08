@@ -7,10 +7,16 @@
 //! the seen set the search used. The worker count isn't in it: the engine reports the
 //! same with any number of workers, violations included (RFD0004).
 //!
+//! It also remembers how many distinct states the last check of each spec file's model found,
+//! by file and model name, whatever changed in them since: a check that misses starts its seen
+//! set with room for that many (`Options::expected_distinct`), instead of growing to it. Editing
+//! a spec misses the report, but rarely changes the size of the model much.
+//!
 //! The cache never changes an answer: anything missing, corrupt or unreadable is a miss, and
 //! anything unwritable is skipped.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
@@ -27,6 +33,11 @@ const FORMAT: &str = "v1";
 const BUILDS: &str = "builds";
 /// Where reports are kept, by key.
 const STORE: &str = "store";
+/// Where the distinct-state counts of the last check of each model are kept, by
+/// [`HintKey`].
+const HINTS: &str = "hints";
+/// The most models whose counts are kept: past it, the file starts over.
+const MAX_HINTS: usize = 4096;
 /// How long reports are kept. A generation is one check that found something new, so a sweep of
 /// the paired models is 150 of them, and this keeps a few builds' sweeps. Reports are small (the
 /// 150 models' take 36 KB), and the store is read whole on every check: the size cap bounds that.
@@ -73,6 +84,43 @@ impl Cache {
         if store.commit(generation, RETENTION) {
             self.dir.write(STORE, &store);
         }
+    }
+}
+
+/// What a hint is kept by: the spec file and the model, not their contents, so that it
+/// outlives an edit.
+#[derive(Serialize)]
+struct HintKey<'a> {
+    file: Option<&'a str>,
+    model: &'a str,
+}
+
+impl Cache {
+    fn hint_key(program: &Program) -> Option<String> {
+        let key =
+            HintKey { file: program.files.first().map(String::as_str), model: &program.model.name };
+        Digest::try_of(&key).map(|digest| digest.to_string())
+    }
+
+    /// How many distinct states the last check of `program`'s model found, if one was kept.
+    pub fn expected_distinct(&self, program: &Program) -> Option<u64> {
+        let hints: BTreeMap<String, u64> = self.dir.read(HINTS)?;
+        hints.get(&Cache::hint_key(program)?).copied()
+    }
+
+    /// Keeps `distinct` as the count of `program`'s model, unless it is already kept.
+    fn keep_hint(&self, program: &Program, distinct: u64) {
+        let Some(key) = Cache::hint_key(program) else { return };
+        let _guard = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hints: BTreeMap<String, u64> = self.dir.read(HINTS).unwrap_or_default();
+        if hints.get(&key) == Some(&distinct) {
+            return;
+        }
+        if hints.len() >= MAX_HINTS {
+            hints.clear();
+        }
+        hints.insert(key, distinct);
+        self.dir.write(HINTS, &hints);
     }
 }
 
@@ -147,11 +195,16 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
         return Checked { report: kept.report, source: Source::Cache { when: kept.when } };
     }
     drop(store);
-    let report = spock_engine::check(program, options);
+    let hinted = Options {
+        expected_distinct: options.expected_distinct.or_else(|| cache.expected_distinct(program)),
+        ..*options
+    };
+    let report = spock_engine::check(program, &hinted);
     // A failure of the engine is a bug in spock, not an answer about the model.
     if report.outcome.is_engine_failure() {
         return Checked { report, source: Source::Checked };
     }
+    cache.keep_hint(program, report.distinct);
     let kept = Kept { report, when: SystemTime::now() };
     if let Ok(bytes) = postcard::to_stdvec(&kept) {
         cache.commit(&Generation { used: Vec::new(), added: vec![(key, bytes.into())] });

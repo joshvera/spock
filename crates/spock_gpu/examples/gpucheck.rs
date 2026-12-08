@@ -149,7 +149,7 @@ fn main() {
     if drop_step_props {
         program.model.step_properties.clear();
     }
-    let opts = Options { workers, progress: false, max_distinct };
+    let opts = Options { workers, progress: false, max_distinct, expected_distinct: None };
     let mname = program.model.name.clone();
     let head = format!(
         "\"file\":{},\"model\":{}{}{}",

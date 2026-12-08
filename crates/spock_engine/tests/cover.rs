@@ -11,7 +11,12 @@ use common::load;
 
 fn cover(program: &Program) -> (Report, Option<Coverage>) {
     assert_eq!(program.validate(), Ok(()));
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(100_000) };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: Some(100_000),
+        expected_distinct: None,
+    };
     let (one, one_cov) = cover_actions(program, &options(1));
     let checked = spock_engine::check(program, &options(1));
     assert_eq!(one.outcome, checked.outcome);
@@ -119,7 +124,12 @@ fn arguments_are_the_ones_the_step_was_named_with() {
 fn a_budget_stop_retains_reached_goals_but_never_calls_the_rest_unreachable() {
     let program = load(COUNTER, "m");
     for max in [0, 1, 2] {
-        let opts = Options { workers: 1, progress: false, max_distinct: Some(max) };
+        let opts = Options {
+            workers: 1,
+            progress: false,
+            max_distinct: Some(max),
+            expected_distinct: None,
+        };
         let (report, coverage) = cover_actions(&program, &opts);
         assert!(matches!(report.outcome, Outcome::Error { .. }));
         let coverage = coverage.expect("partial coverage on the explicit state limit");

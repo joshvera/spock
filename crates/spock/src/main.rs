@@ -340,6 +340,7 @@ fn check(args: CheckArgs) -> ExitCode {
         workers: args.workers.map_or(defaults.workers, |n| n as usize),
         progress: true,
         max_distinct: args.max_distinct,
+        expected_distinct: None,
     };
     let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
     let spec = args.spec.as_str();

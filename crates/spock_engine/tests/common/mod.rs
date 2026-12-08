@@ -276,7 +276,12 @@ pub fn check_capped(program: &Program, max_distinct: u64) -> Report {
 
 /// [`check_capped`] of a program `validate` may reject: for what the engine does with one.
 pub fn check_unvalidated(program: &Program, max_distinct: u64) -> Report {
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(max_distinct) };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: Some(max_distinct),
+        expected_distinct: None,
+    };
     let one = check(program, &options(1));
     let four = check(program, &options(4));
     let summary = |r: &Report| (r.distinct, r.generated, r.depth, r.outcome.clone());

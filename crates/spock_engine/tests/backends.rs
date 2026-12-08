@@ -72,7 +72,12 @@ fn machine_code_and_the_loop_agree_on_the_models_in_specs() {
         }
     }
     assert_eq!(skipped, SLOW.len(), "a model in SLOW isn't in specs/");
-    let options = Options { workers: 1, progress: false, max_distinct: Some(MAX_DISTINCT) };
+    let options = Options {
+        workers: 1,
+        progress: false,
+        max_distinct: Some(MAX_DISTINCT),
+        expected_distinct: None,
+    };
     let next = Mutex::new(0);
     let (compared, differences) = (Mutex::new(0), Mutex::new(Vec::new()));
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
