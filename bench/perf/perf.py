@@ -79,8 +79,8 @@ def parse_models(path, root, examples=None):
             if not line:
                 continue
             name, spec, model, *args = shlex.split(line)
-            entry = {"name": name, "spec": os.path.join(root, spec), "model": model,
-                     "args": args}
+            entry = {"name": name, "spec": os.path.join(root, spec), "rel": spec,
+                     "model": model, "args": args}
             if examples:
                 pair = pairs.get((spec, model))
                 if pair is None:
@@ -169,9 +169,16 @@ def warpspec_detail(report):
     return {"backend": report.get("cpu_backend"), "search_s": timings.get("search_s")}
 
 
+def spec_for(engine, model):
+    """The model's spec under the engine's own root (`--engine-root`), or the shared one: an
+    older engine reads specs in the syntax of its day."""
+    root = engine.get("root")
+    return os.path.join(root, model["rel"]) if root else model["spec"]
+
+
 def spock_command(engine, model, workers):
     return [engine["bin"], "check", "--json", "--no-cache", "--workers", str(workers),
-            "--model", model["model"], *model["args"], model["spec"]]
+            "--model", model["model"], *model["args"], spec_for(engine, model)]
 
 
 def warpspec_command(engine, model, workers):
@@ -355,6 +362,8 @@ def main():
     ap.add_argument("--models", required=True, help="the models file")
     ap.add_argument("--root", default=None,
                     help="what SPEC paths are relative to (default: the repository)")
+    ap.add_argument("--engine-root", action="append", default=[], metavar="NAME=DIR",
+                    help="read the models' specs under DIR for engine NAME (its own syntax)")
     ap.add_argument("--examples", default=None,
                     help="a tlaplus/Examples checkout, for engines that check the TLA+ "
                          "spec a model was ported from")
@@ -387,6 +396,12 @@ def main():
     engines = args.engine
     if len({e["name"] for e in engines}) != len(engines):
         raise SystemExit("engine names must differ")
+    by_name = {e["name"]: e for e in engines}
+    for text in args.engine_root:
+        name, eq, d = text.partition("=")
+        if not eq or name not in by_name:
+            raise SystemExit(f"--engine-root wants NAME=DIR for a named engine, got {text!r}")
+        by_name[name]["root"] = os.path.abspath(d)
     if args.gate and set(args.gate) - {e["name"] for e in engines[1:]}:
         raise SystemExit(f"--gate names no compared engine: {args.gate}")
     if args.load:

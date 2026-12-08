@@ -81,3 +81,16 @@ class Kinds(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EngineRoot(unittest.TestCase):
+    MODEL = {"name": "m", "spec": "/shared/specs/a.spock", "rel": "specs/a.spock",
+             "model": "x", "args": []}
+
+    def test_an_engine_without_a_root_reads_the_shared_spec(self):
+        engine = {"name": "old", "bin": "/b", "env": {}}
+        self.assertEqual(perf.spock_command(engine, self.MODEL, 1)[-1], "/shared/specs/a.spock")
+
+    def test_an_engine_root_reroots_the_spec(self):
+        engine = {"name": "head", "bin": "/b", "env": {}, "root": "/new"}
+        self.assertEqual(perf.spock_command(engine, self.MODEL, 1)[-1], "/new/specs/a.spock")

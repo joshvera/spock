@@ -39,7 +39,10 @@ env:
   PERF_REFERENCE: 57f8864a97ce1e9918b8f8bc5d35ececd4b6bf48
   COVER_REFERENCE: 7572a2d9ef1ce582ea612ed56ab44caab9806f19
   COVER_AFTER: 804f40d693b44eaf5f0406ee91fa2504a0c3b997
+  # The cover references read the testbed in their day's syntax (`any` as a Boolean
+  # quantifier); this branch reads RFD0019's `exists`, so head gets the testbed's main.
   TESTBED_SHA: 0e502bf7cf64b90f6812fb2d34ac2ec003a5cdd7
+  TESTBED_HEAD_SHA: 9009181538b0e2e4c6a50502954a68d21bf5abd0
 
 jobs:
   build:
@@ -112,6 +115,11 @@ jobs:
           repository: joshvera/conformance-testbed
           ref: ${{ env.TESTBED_SHA }}
           path: testbed
+      - uses: actions/checkout@v4
+        with:
+          repository: joshvera/conformance-testbed
+          ref: ${{ env.TESTBED_HEAD_SHA }}
+          path: testbed-head
       - uses: actions/download-artifact@v4
         with:
           pattern: spock-*
@@ -124,7 +132,7 @@ jobs:
             --root testbed --workers 1,4 --repeats 3 \
             --engine before-804f40d=bin/spock-cover-reference/spock \
             --engine 804f40d=bin/spock-cover-after/spock \
-            --engine head=bin/spock-head/spock \
+            --engine head=bin/spock-head/spock --engine-root head=testbed-head \
             --answer-keys outcome,distinct,generated,depth \
             --out cover.json --table --check | tee cover.md
       - if: always() && hashFiles('cover.md') != ''
