@@ -23,6 +23,7 @@
     "spec": "crates/spock/tests/fixtures/causes.spock",
     "trace": [],
     "unchecked": [],
-    "version": 1
+    "version": 1,
+    "warnings": []
   }
 }

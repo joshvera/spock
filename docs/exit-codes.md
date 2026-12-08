@@ -9,8 +9,8 @@ without reading the output. `--json` says the same in `outcome.kind`, and an err
 | 0 | all | The check holds; the trace matches | `ok`, `matches` |
 | 10 | check | An assumption is false | `assumption` |
 | 11 | check | Deadlock | `deadlock` |
-| 12 | check, trace | An invariant is violated. For trace, on a model whose check passes, the run left the checked bounds (constraints, constants, an incomplete search): a finding about the model first (RFD0008, What a trace checks) | `invariant` |
-| 13 | check, trace | A step or temporal property is violated | `step_property`, `property` |
+| 12 | check, trace, walk | An invariant is violated (`walk` and `check --walk-seed(s)`: at a state the walk took). For trace, on a model whose check passes, the run left the checked bounds (constraints, constants, an incomplete search): a finding about the model first (RFD0008, What a trace checks) | `invariant` |
+| 13 | check, trace, walk | A step or temporal property is violated (walks: a step property, on a step the walk took) | `step_property`, `property` |
 | 14 | trace | The run diverges from the spec | `diverges` |
 | 15 | prove | Unknown: the solver couldn't decide | `unknown` |
 | 16 | trace | A `--require-*` gate failed; `--require-all-properties`: the model has properties a trace doesn't decide (`unchecked`) | `gate_failed` |
