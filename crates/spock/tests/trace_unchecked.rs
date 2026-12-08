@@ -187,7 +187,10 @@ fn the_warning_says_when_spock_check_refuses_the_property_too() {
     assert_eq!(out.status.code(), Some(0));
     let unchecked = &report(&out)["unchecked"][0];
     assert_eq!(unchecked["needs"], "liveness");
-    assert_eq!(unchecked["check_refuses"], json!({ "setting": "symmetry", "property": "State::live" }));
+    assert_eq!(
+        unchecked["check_refuses"],
+        json!({ "setting": "symmetry", "property": "State::live" })
+    );
 
     let text = spock(&[FIXTURE, "-", "--model", "live_sym"], &counting());
     let stdout = String::from_utf8_lossy(&text.stdout);

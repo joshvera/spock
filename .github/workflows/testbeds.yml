@@ -20,9 +20,9 @@
 #                    --no-cache prints, across edits of specs and used files, flags,
 #                    worktrees and a corrupted cache (RFD0002) (~4 min)
 #   rewrite-fuzz     redteam/engine/rewrite_fuzz.py: two meaning-preserving rewrites of each
-#                    corpus model (458 seeds, offset by the run number so each push draws
-#                    new ones) keep verdicts, counts, goals, cases and IR; its unit tests
-#                    (~4 min)
+#                    corpus model (seeds 0-457, fixed, so a push fails only on what it
+#                    changed; long-rewrite draws fresh ones nightly) keep verdicts, counts,
+#                    goals, cases and IR; its unit tests (~4 min)
 #   verdicts         same verdicts and state counts as b8f68b3 (before the perf work) on
 #                    the 14 bench models and the testbeds' models; every --cover mode with
 #                    packed seen sets off, each mode alone and all together
@@ -63,7 +63,9 @@ on:
 
 concurrency:
   group: testbeds-${{ github.ref }}-${{ inputs.long && 'long' || 'quick' }}
-  cancel-in-progress: true
+  # A pull request's new push replaces its old run; a push to the trunk runs to the end,
+  # so every trunk commit has a result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Explicit bash runs every step with -eo pipefail, so a failure piped into tee fails it.
 defaults:
@@ -338,7 +340,7 @@ jobs:
         run: SPOCK=bin/spock python3 -m unittest redteam/engine/test_rewrite_fuzz.py
       - name: Two rewrites of each corpus model
         run: |
-          python3 redteam/engine/rewrite_fuzz.py 0 458 --offset $(( ${{ github.run_number }} * 458 )) \
+          python3 redteam/engine/rewrite_fuzz.py 0 458 --offset 0 \
             --jobs 4 --spock bin/spock --out rewrite | tee rewrite.txt
       - if: always() && hashFiles('rewrite.txt') != ''
         run: |

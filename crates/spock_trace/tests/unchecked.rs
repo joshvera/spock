@@ -5,8 +5,7 @@ use serde_json::json;
 use spock_trace::{Coverage, CoverageSuite, Trace, check};
 
 const SPEC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/shipping_history.spock");
-const LIVE: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../spock/tests/fixtures/unchecked.spock");
+const LIVE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../spock/tests/fixtures/unchecked.spock");
 
 /// A run that skips sign-off: it refutes the model's past property on its own.
 fn skips_signoff() -> Trace {
