@@ -2798,6 +2798,11 @@ impl<'s> Look<'_, '_, '_, 's> {
     /// Looks at the batch's successors in order, until one stops the search, and empties it.
     fn flush(&mut self, heap: &mut Heap<'s>, batch: &mut Batch) -> Option<Stop> {
         let mut stop = None;
+        // Their slots were prefetched as they were found; now the entries those name, so
+        // that comparing them, for the many seen before, overlaps too.
+        for &(_, hash) in &batch.found {
+            self.shared.seen.prefetch_entry(hash);
+        }
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
             let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];
             let event = match self.look(heap, at, entry, batch.key(i), hash) {
