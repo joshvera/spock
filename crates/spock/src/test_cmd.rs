@@ -123,7 +123,12 @@ pub fn run(args: TestArgs) -> ExitCode {
         args.workers.map_or_else(|| Options::default().workers, |n| n as usize).max(1);
     let jobs = tasks.len().min(total_workers);
     let per_model = (total_workers / jobs).max(1);
-    let options = Options { workers: per_model, progress: false, max_distinct: args.max_distinct };
+    let options = Options {
+        workers: per_model,
+        progress: false,
+        max_distinct: args.max_distinct,
+        expected_distinct: None,
+    };
     let no_cache = args.no_cache;
     let cache_dir = args.cache_dir.clone();
     let cache_path = if no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };

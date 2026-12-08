@@ -317,7 +317,12 @@ const CHOICE: &str = "type Proc;
 /// the same class: every report must be the one-worker report.
 fn check_racing(program: &Program) -> Report {
     use spock_engine::{Options, check};
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(100_000) };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: Some(100_000),
+        expected_distinct: None,
+    };
     let one = check(program, &options(1));
     let summary = |r: &Report| (r.distinct, r.generated, r.depth, r.outcome.clone());
     for workers in [2, 4, 8, 12] {

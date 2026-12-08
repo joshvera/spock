@@ -30,7 +30,12 @@ fn wrapped(source: &str, model: &str) -> Program {
 
 /// The report of both backends, with 1 and 4 workers, which must agree.
 fn check(program: &Program) -> Report {
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(10_000) };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: Some(10_000),
+        expected_distinct: None,
+    };
     let reports: Vec<Report> = [Backend::MachineCode, Backend::Vm]
         .into_iter()
         .flat_map(|b| [1, 4].map(|w| check_on(program, &options(w), b)))

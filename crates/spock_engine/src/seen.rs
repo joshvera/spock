@@ -217,6 +217,13 @@ pub trait Seen: Inner + Sync {
         self.table().prefetch(hash.0);
     }
 
+    /// Loads the entry the slot `hash` starts at names into the cache, when its tag matches:
+    /// the second miss of a lookup that finds a state seen before. After [`Seen::prefetch`].
+    #[inline(always)]
+    fn prefetch_entry(&self, hash: EntryHash) {
+        self.table().prefetch_entry(hash.0);
+    }
+
     /// Bytes an entry takes in the arenas.
     fn entry_bytes(&self) -> usize {
         4 * self.table().stride
@@ -513,6 +520,56 @@ impl Inner for PackedSeen {
     }
 }
 
+impl PackedSeen {
+    /// The entry of `state` packed onto the end of `buf`, as [`Seen::key`] gives it, from the
+    /// stored state `near`, whose words are `near_state`: only the slots that differ from it
+    /// are encoded.
+    ///
+    /// # Safety
+    ///
+    /// As [`Seen::state`].
+    #[inline]
+    unsafe fn key_near<'a>(
+        &self,
+        state: &'a [u32],
+        near: StateId,
+        near_state: &[u32],
+        buf: &'a mut Vec<u64>,
+    ) -> &'a [u32] {
+        let near_packed = as_u64(self.table.published(near));
+        if Codec::escaped(near_packed) {
+            return self.key(state, buf);
+        }
+        let at = buf.len();
+        buf.resize(at + self.codec.words(), 0);
+        self.codec.pack_near(as_u64(state), as_u64(near_state), near_packed, &mut buf[at..]);
+        as_u32(&buf[at..])
+    }
+}
+
+impl SeenSet {
+    /// [`Seen::key`] of `state`, a successor of the stored state `near`, whose words are
+    /// `near_state`: a packed set encodes only the slots in which they differ.
+    ///
+    /// # Safety
+    ///
+    /// As [`Seen::state`].
+    #[inline]
+    pub unsafe fn key_near<'a>(
+        &self,
+        state: &'a [u32],
+        near: StateId,
+        near_state: &[u32],
+        buf: &'a mut Vec<u64>,
+    ) -> &'a [u32] {
+        match self {
+            SeenSet::Plain(set) => set.key(state, buf),
+            // SAFETY: the caller's guarantee.
+            SeenSet::Packed(set) => unsafe { set.key_near(state, near, near_state, buf) },
+        }
+    }
+}
+
 impl Seen for PackedSeen {
     fn mode(&self) -> SeenMode {
         SeenMode::Packed
@@ -682,6 +739,24 @@ mod raw {
     use super::StateId;
     use crate::store::{REHASH_RUN, in_parallel, put_rehashed, zeroed_slots};
 
+    /// Asks the CPU to load the cache line at `at`. A prefetch reads nothing and can't fault,
+    /// so `at` may be any address.
+    #[inline(always)]
+    fn prefetch(at: *const u8) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: as above.
+        unsafe {
+            std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: as above; SSE is part of x86-64.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at.cast());
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let _ = at;
+    }
+
     /// States per arena chunk: fewer in wasm, where a chunk's memory is taken whole when it
     /// is made (RFD0011).
     const CHUNK: usize = if cfg!(target_family = "wasm") { 1 << 12 } else { 1 << 16 };
@@ -780,14 +855,25 @@ mod raw {
         #[inline(always)]
         pub fn prefetch(&self, hash: u64) {
             let (slots, mask) = self.slots();
-            let slot = &slots[hash as usize & mask];
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: a prefetch reads nothing and can't fault.
-            unsafe {
-                std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) slot as *const AtomicU64, options(nostack, preserves_flags, readonly));
+            prefetch(&slots[hash as usize & mask] as *const AtomicU64 as *const u8);
+        }
+
+        /// Loads into the cache the entry the slot `hash` starts probing at names, when its
+        /// tag is `hash`'s: the entry a lookup of a state seen before compares. Call it after
+        /// [`Table::prefetch`] has had time to bring in the slot.
+        #[inline(always)]
+        pub fn prefetch_entry(&self, hash: u64) {
+            let (slots, mask) = self.slots();
+            let slot = slots[hash as usize & mask].load(Ordering::Relaxed);
+            if slot == 0 || slot >> TAG_SHIFT != (hash >> TAG_SHIFT) | 1 {
+                return;
             }
-            #[cfg(not(target_arch = "aarch64"))]
-            let _ = slot;
+            let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
+            let (chunk, offset) = (id.index() / CHUNK, id.index() % CHUNK);
+            let base = self.arenas[id.worker()].chunks[chunk].load(Ordering::Relaxed);
+            if !base.is_null() {
+                prefetch(base.wrapping_add(offset * self.stride) as *const u8);
+            }
         }
 
         /// Writes the entry `key` and its mark as `id`, the next of its worker's arena,

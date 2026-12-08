@@ -304,8 +304,12 @@ fn search_inventory(
     let mut failures = Vec::new();
     let mut failed = false;
     if args.search || args.test.is_some() {
-        let options =
-            Options { workers: 1, progress: false, max_distinct: Some(args.max_distinct) };
+        let options = Options {
+            workers: 1,
+            progress: false,
+            max_distinct: Some(args.max_distinct),
+            expected_distinct: None,
+        };
         // As upstream: probes aren't searched under step constraints. `check --cover` searches
         // guard goals there (F0005), which stays fork-only until proposed upstream.
         let stepped = !program.model.step_constraints.is_empty();
