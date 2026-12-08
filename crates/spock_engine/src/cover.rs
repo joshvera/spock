@@ -274,10 +274,14 @@ pub type EachWalk<'a> = dyn Fn(usize, Report, Option<Covered>, &crate::walk::Wal
 /// a run of that walk alone gives (no coverage when the walk was refused or has no state),
 /// and the walk. A walk's answer doesn't depend on the others in the batch. The report
 /// returned is the run's: the initial states' answer, or what stopped the run.
+///
+/// Without `witnesses`, each witness is only its last state (and the goal's step): every
+/// goal's status is the same, and a walk doesn't copy its prefix once per goal it reached.
 pub fn cover_by_walks(
     program: &Program,
     options: &Options,
     families: &[Family],
+    witnesses: bool,
     walks: &[crate::walk::Walk],
     each: &EachWalk<'_>,
 ) -> Report {
@@ -295,13 +299,15 @@ pub fn cover_by_walks(
         })
         .collect();
     let names = crate::trace::step_actions(program);
+    // Where a witness ending at state `at` starts.
+    let from = |at: usize| if witnesses { 0 } else { at };
     let covered = |walked: &crate::walk::Walked| {
         let mut witnesses: Vec<(ActionId, Vec<State>)> = Vec::new();
         for (i, st) in walked.trace.iter().enumerate().skip(1) {
             if let Some(a) = st.action
                 && !witnesses.iter().any(|(w, _)| *w == a)
             {
-                witnesses.push((a, walked.trace[..=i].to_vec()));
+                witnesses.push((a, walked.trace[from(i)..=i].to_vec()));
             }
         }
         let actions = Coverage {
@@ -317,7 +323,7 @@ pub fn cover_by_walks(
         };
         let mut found = actions.clone();
         for (goal, at, step) in &walked.goals {
-            let mut trace = walked.trace[..=*at].to_vec();
+            let mut trace = walked.trace[from(*at)..=*at].to_vec();
             trace.push(step.clone());
             found.witnesses.push((*goal, trace));
         }

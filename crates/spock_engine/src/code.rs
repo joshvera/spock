@@ -343,6 +343,12 @@ pub(crate) enum Inst {
     Hit {
         arm: u32,
     },
+    /// Jumps past a goal action's bind once `Code::gates[gate]` is closed: a walk has seen
+    /// every step the bind can make ([`crate::walk::Walk::pick_below`]).
+    Gate {
+        gate: u32,
+        to: Label,
+    },
 }
 
 impl Inst {
@@ -400,6 +406,7 @@ impl Inst {
             | Inst::Try { .. }
             | Inst::EndTry
             | Inst::Hit { .. }
+            | Inst::Gate { .. }
             | Inst::Cached { .. } => None,
             Inst::Cache { .. } => unreachable!("Inst::writes takes Cache's two registers"),
         }
@@ -407,7 +414,10 @@ impl Inst {
 
     fn labels(&mut self) -> Option<&mut Label> {
         match self {
-            Inst::Jump { to } | Inst::Test { to, .. } | Inst::Call { to } => Some(to),
+            Inst::Jump { to }
+            | Inst::Test { to, .. }
+            | Inst::Call { to }
+            | Inst::Gate { to, .. } => Some(to),
             Inst::IterNext { done, .. } => Some(done),
             Inst::Cached { to, .. } => Some(to),
             Inst::Split { skip, .. } => Some(skip),
@@ -509,6 +519,12 @@ pub(crate) struct Code {
     /// on any worker, only from false to true.
     pub arms: Vec<crate::report::Arm>,
     pub hits: Vec<std::sync::atomic::AtomicBool>,
+    /// With goals gated (a cover's walks): each `Gate`'s goal binds, as the actions of the
+    /// steps they can make, and whether it is closed. A walk closes a gate once it has noted
+    /// every one of those actions, and opens them all again before its next walk. Machine
+    /// code only reads the flags.
+    pub gates: Vec<Vec<u32>>,
+    pub closed: Vec<std::sync::atomic::AtomicBool>,
     pub args: Vec<Reg>,
     pub functions: Vec<FnCode>,
     /// Where each field of the state lives.

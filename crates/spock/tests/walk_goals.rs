@@ -200,3 +200,27 @@ fn a_brief_line_lists_the_goals_the_full_report_gives_as_reached() {
         assert!(got.len() > 1);
     }
 }
+
+#[test]
+fn gating_reached_goals_changes_no_walk() {
+    // A walk skips a goal's bind once it has seen every step the bind makes (`Inst::Gate`);
+    // `SPOCK_GATES=0` evaluates every goal at every state, as a walk did before.
+    let run = |gates: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .env("SPOCK_GATES", gates)
+            .args(["check", "--json", "--no-cache", "--cover", FAMILIES])
+            .args(["--walk-seeds", "40..56", "specs/two_phase.spock"])
+            .output()
+            .expect("spock runs");
+        assert!(output.status.success());
+        let lines: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|l| timeless(serde_json::from_str(l).expect("a JSON line")))
+            .collect();
+        lines
+    };
+    let (gated, ungated) = (run("1"), run("0"));
+    assert_eq!(gated.len(), 16);
+    assert_eq!(gated, ungated);
+}

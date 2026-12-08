@@ -680,7 +680,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         unchecked: unchecked.clone(),
         search: None,
     };
-    let compiled = match compile(program, initial, &[], &mut heap, backend, false) {
+    let compiled = match compile(program, initial, &[], &mut heap, backend, false, None) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome = Outcome::Error {
@@ -838,18 +838,27 @@ fn run(
     let mut fns = live.fns.clone();
     fns.extend(probability.iter().map(|&(_, _, f)| (f, 1, 0)));
     fns.extend(branch.predicates.iter().chain(&past.predicates).map(|&(f, _)| (f, 1, 0)));
-    let mut compiled = match compile(program, initial, &fns, &mut heap, backend, arms.is_some()) {
-        Ok(compiled) => compiled,
-        Err(err) => {
-            let outcome = Outcome::Error {
-                message: err.message,
-                span: err.span,
-                trace: Vec::new(),
-                kind: err.kind,
-            };
-            return (report(0, 0, 0, outcome), false, None);
+    // A cover's walks gate its goals: a walk skips a goal it has already seen. `SPOCK_GATES=0`
+    // turns that off, so a test can show it changes no answer.
+    let gates = match mode {
+        Mode::Walks(batch) if !std::env::var_os("SPOCK_GATES").is_some_and(|v| v == "0") => {
+            batch.walks.first().and_then(|w| w.pick_below)
         }
+        _ => None,
     };
+    let mut compiled =
+        match compile(program, initial, &fns, &mut heap, backend, arms.is_some(), gates) {
+            Ok(compiled) => compiled,
+            Err(err) => {
+                let outcome = Outcome::Error {
+                    message: err.message,
+                    span: err.span,
+                    trace: Vec::new(),
+                    kind: err.kind,
+                };
+                return (report(0, 0, 0, outcome), false, None);
+            }
+        };
     if let Some(outcome) = assumptions(&compiled, &mut heap) {
         return (report(0, 0, 0, outcome), false, None);
     }
@@ -2164,7 +2173,24 @@ impl<'a> Search<'a, '_> {
         let noted = std::cell::RefCell::new(vec![false; shared.program.actions.len()]);
         let keep = |a: ActionId| pickable(&a) || !noted.borrow()[a.index()];
         // The unpicked actions with a successor here, each noted at its first state.
+        // A goal's gate closes once every step its bind can make is noted: later states skip
+        // it (`Inst::Gate`). Every gate opens again for this walk.
+        let code = &shared.compiled.code;
+        code.closed.iter().for_each(|c| c.store(false, Ordering::Relaxed));
+        let close_gates = || {
+            let noted = noted.borrow();
+            for (gate, actions) in code.gates.iter().enumerate() {
+                let closed = &code.closed[gate];
+                if !actions.is_empty()
+                    && !closed.load(Ordering::Relaxed)
+                    && actions.iter().all(|&a| noted[a as usize])
+                {
+                    closed.store(true, Ordering::Relaxed);
+                }
+            }
+        };
         let mut note = |this: &mut Self, at: usize, succs: &[Successor]| {
+            let before = goals.len();
             for (action, args, slots) in succs {
                 if !pickable(action) && !goals.iter().any(|(a, _, _)| a == action) {
                     noted.borrow_mut()[action.index()] = true;
@@ -2175,6 +2201,9 @@ impl<'a> Search<'a, '_> {
                         State { action: Some(*action), args: args.clone(), fields },
                     ));
                 }
+            }
+            if goals.len() > before {
+                close_gates();
             }
         };
         for _ in 0..walk.steps {

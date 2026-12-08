@@ -907,6 +907,11 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::Try { handler, site } => self.try_start(handler.0 as usize, site),
                 Inst::EndTry => self.try_end(),
                 Inst::Hit { arm } => self.hit(arm),
+                Inst::Gate { gate, to } => {
+                    if self.code.closed[gate as usize].load(std::sync::atomic::Ordering::Relaxed) {
+                        pc = to.0 as usize;
+                    }
+                }
                 Inst::IterStart { it, src } => {
                     self.epochs[it as usize] += 1;
                     let words = heap.store.words(self.regs[src as usize]);

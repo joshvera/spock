@@ -9,6 +9,7 @@ Usage: python3 -I redteam/walks/batch_parity.py SPOCK SPEC:MODEL... [--seeds A..
        [--steps N] [--weight ACTION=N]... [--families guards,writes,conditions]
 """
 import json
+import os
 import subprocess
 import sys
 import time
@@ -66,6 +67,15 @@ def main():
         )
         brief_s = time.time() - start
         brief = [json.loads(l) for l in out_b.stdout.decode().splitlines()]
+        out_u = subprocess.run(
+            [*base, "--walk-seeds", f"{a}..{b}", "--walk-brief", spec],
+            capture_output=True,
+            env={**os.environ, "SPOCK_GATES": "0"},
+        )
+        ungated = [json.loads(l) for l in out_u.stdout.decode().splitlines()]
+        gate_differ = [a + k for k, (x, y) in enumerate(zip(brief, ungated)) if x != y]
+        if len(brief) != len(ungated):
+            gate_differ.append(f"{len(ungated)} ungated lines for {len(brief)}")
         brief_differ = [
             a + k
             for k, (x, y) in enumerate(zip(batch, brief))
@@ -86,13 +96,14 @@ def main():
         if len(batch) != len(alone):
             differ.append(f"{len(batch)} lines for {len(alone)} seeds")
         codes = {c for c, _ in alone} | {out.returncode}
-        failed += bool(differ) + bool(brief_differ)
+        failed += bool(differ) + bool(brief_differ) + bool(gate_differ)
         print(
             f"{t}: {b - a} walks; batch {batch_s:.2f} s, brief {brief_s:.2f} s, "
             f"one call per walk {alone_s:.2f} s "
             f"({alone_s / max(batch_s, 1e-9):.0f}x); exit codes {sorted(codes)}; "
             f"{'differ at ' + str(differ[:5]) if differ else 'identical'}; brief "
-            f"{'differs at ' + str(brief_differ[:5]) if brief_differ else 'agrees'}"
+            f"{'differs at ' + str(brief_differ[:5]) if brief_differ else 'agrees'}; ungated "
+            f"{'differs at ' + str(gate_differ[:5]) if gate_differ else 'agrees'}"
         )
     sys.exit(1 if failed else 0)
 
