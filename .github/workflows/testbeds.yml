@@ -492,8 +492,15 @@ jobs:
         with:
           name: spock-baseline
           path: baseline
+      # The specs as b8f68b3 reads them (before RFD0018/0019): the baseline checks these.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE_REF }}
+          path: baseline-src
       - run: chmod +x bin/spock baseline/spock
-      - run: target/release/spock_oracle --spock bin/spock --baseline baseline/spock | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: |
+          target/release/spock_oracle --spock bin/spock --baseline baseline/spock \
+            --baseline-root baseline-src | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
         with:
           repository: joshvera/conformance-testbed

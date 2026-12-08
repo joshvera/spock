@@ -53,14 +53,11 @@ pub struct Options {
     /// The most states the run may be in at an event. Past it the check stops with an error:
     /// the trace says too little to tell the states apart.
     pub max_states: usize,
-    /// Compile the arms of the model's decisions (`docs/design/arms.md`), for
-    /// [`crate::validate_arms`].
-    pub arms: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_states: 1_000_000, arms: false }
+        Options { max_states: 1_000_000 }
     }
 }
 
@@ -391,7 +388,7 @@ pub(crate) fn validate(
     trace: &Trace,
     options: &Options,
     backend: Backend,
-) -> (Report, Arms) {
+) -> Report {
     let started = Instant::now();
     // As the search does: deep recursion in a spec needs a big stack, and a panic is a bug
     // in the engine, reported as an error.
@@ -399,14 +396,9 @@ pub(crate) fn validate(
     joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
         let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
-        (failure(started, outcome), Vec::new())
+        failure(started, outcome)
     })
 }
-
-/// Each arm of the model's decisions, and whether a step the check computed took it. The
-/// check computes `next` from every state the run could be in, so `true` over-approximates
-/// "a step of a behavior matching the trace took it"; `false` is exact: no candidate step did.
-pub type Arms = Vec<(crate::report::Arm, bool)>;
 
 fn failure(started: Instant, outcome: Outcome) -> Report {
     Report { matched: 0, most: 0, generated: 0, elapsed: started.elapsed(), outcome }
@@ -418,19 +410,18 @@ fn run(
     options: &Options,
     started: Instant,
     backend: Backend,
-) -> (Report, Arms) {
+) -> Report {
     if trace.events.is_empty() {
         let message = "the trace has no events".into();
         let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
-        return (failure(started, outcome), Vec::new());
+        return failure(started, outcome);
     }
     // `validate` runs this on a big stack already.
     let (model, progress) = &mut match Session::open_here(program, options, backend) {
         Ok(opened) => opened,
-        Err(outcome) => return (failure(started, outcome), Vec::new()),
+        Err(outcome) => return failure(started, outcome),
     };
-    let report = matched(trace, model, progress, started);
-    (report, if options.arms { model.compiled.code.arm_hits() } else { Vec::new() })
+    matched(trace, model, progress, started)
 }
 
 /// [`run`]'s check of the events, on the opened model.
@@ -637,11 +628,11 @@ impl Session {
         // A trace that sees derived fields (F0012) compares them with the state's observed
         // value, which `observe` computes.
         let observe: Vec<_> = program.derived.iter().map(|d| (d.observe, 1, 0)).collect();
-        let compiled =
-            match compile(&program, &initial, &observe, &mut heap, backend, options.arms, None) {
-                Ok(compiled) => compiled,
-                Err(err) => return Err(error(err.message, err.span)),
-            };
+        let compiled = match compile(&program, &initial, &observe, &mut heap, backend, false, None)
+        {
+            Ok(compiled) => compiled,
+            Err(err) => return Err(error(err.message, err.span)),
+        };
         // The actions that name a step: those `next` reaches through calls on `self` in tail
         // position, the innermost and each on the way to it. An event, or `hidden`, naming
         // another would match no step.
