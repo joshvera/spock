@@ -74,9 +74,11 @@ pub fn run(args: WalkArgs) -> ExitCode {
     // One worker: a walk explores one behavior, and only the initial states are searched.
     let options = Options { workers: 1, progress: false, ..Options::default() };
     let mut derived = None;
-    let weights = if args.weights.is_empty() && !args.uniform {
-        // The default walk: W60's weights for the model (eval 3c's A verdict). A model the
-        // calibration walks can't take falls back to uniform picks, and says so.
+    let derive = args.weights.is_empty() && !args.uniform && (args.steps > 0 || args.show_weights);
+    let weights = if derive {
+        // The default walk: W60's weights for the model (eval 3c's A verdict); a walk of no
+        // steps needs none. A model the calibration walks can't take falls back to uniform
+        // picks, and says so.
         let cal = Options { progress: false, ..Options::default() };
         match crate::w60::derive(&program, &cal) {
             Ok(d) => {
@@ -101,7 +103,7 @@ pub fn run(args: WalkArgs) -> ExitCode {
     let weights_json = match &derived {
         Some(Ok(d)) => crate::w60::json(&program, d),
         Some(Err(why)) => serde_json::json!({"scheme": "uniform", "fallback": why}),
-        None if args.uniform => serde_json::json!({"scheme": "uniform"}),
+        None if args.uniform || args.weights.is_empty() => serde_json::json!({"scheme": "uniform"}),
         None => {
             let name = |id: spock_ir::ActionId| program.actions[id.index()].name.clone();
             let w: serde_json::Map<String, serde_json::Value> =
