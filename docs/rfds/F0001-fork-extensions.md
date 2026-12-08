@@ -420,6 +420,14 @@ session per process and resets it between runs. The session reads JSON lines wit
 `action`, `args` and `state` only: a log of the system's own lines (`{"line": ..}`) is
 checked whole.
 
+`reset` keeps the values the runs interned, so a session that ran for long grew without
+bound (4.9 GiB after 20,000 runs, Dec 8 review). Past `--session-values N` values interned
+since it opened (default 2^20), or after a request ran out of memory, `reset` opens a new
+session on the same model instead, recompiling it; the answers are the same
+(`tests/trace_session.rs`). A request that panics, such as no memory for a chunk of the
+store, answers an error and the session starts over the same way; the process keeps
+serving.
+
 ### Generation
 
 Each goal is reached by a shortest behavior, from the engine's breadth-first search, which

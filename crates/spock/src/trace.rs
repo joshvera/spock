@@ -101,6 +101,10 @@ pub struct TraceArgs {
     /// without replaying the run before it. The coverage gates apply at `finish`.
     #[arg(long, conflicts_with_all = ["trace", "log", "strict", "depth_first"])]
     session: bool,
+    /// With --session, how many values its runs may intern before a `reset` opens a new
+    /// session, recompiling the model, to release them: `reset` alone keeps them.
+    #[arg(long, value_name = "N", default_value_t = 1 << 20, requires = "session")]
+    session_values: usize,
     /// With --strict, how many refusals may be inconclusive before the check fails.
     #[arg(long, value_name = "N", default_value_t = 0, requires = "strict")]
     max_inconclusive: usize,
