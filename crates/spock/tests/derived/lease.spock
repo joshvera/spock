@@ -1,0 +1,48 @@
+type Node = 0..2;
+
+struct Prog { buf: Int }
+
+struct Raft {
+    lead: Bool,
+    check_quorum: Bool,
+    prs: Map<Node, Prog>,
+    in_lease: Bool = self.lead && self.check_quorum,
+    inflight: Int = 8 * sum p in self.prs.keys() { self.prs[p].buf },
+}
+
+struct State {
+    node: Map<Node, Raft>,
+    total: Int = sum n in self.node.keys() { self.node[n].inflight },
+}
+
+impl State {
+    action init() -> State {
+        State { node: { n -> Raft { lead: false, check_quorum: true, prs: { p -> Prog { buf: 1 } for p: Node } } for n: Node } }
+    }
+
+    action elect(self, n: Node) -> State {
+        require !self.node[n].lead;
+        Self { ..self, node: self.node.update(n, Raft { ..self.node[n], lead: true }) }
+    }
+
+    action grow(self, n: Node, p: Node) -> State {
+        require self.node[n].inflight < 32;
+        let r = self.node[n];
+        Self { ..self, node: self.node.update(n, Raft { ..r, prs: r.prs.update(p, Prog { buf: r.prs[p].buf * 2 }) }) }
+    }
+
+    action next(self) -> State {
+        any n: Node, p: Node { self.elect(n), self.grow(n, p) }
+    }
+
+    fn lease_is_lead(self) -> Bool {
+        all n: Node { self.node[n].in_lease == self.node[n].lead }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::lease_is_lead];
+}

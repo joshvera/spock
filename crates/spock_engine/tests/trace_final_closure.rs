@@ -59,10 +59,22 @@ type Line = (Option<&'static str>, Option<i64>, Option<i64>);
 
 /// A trace of the initial state, then `lines`.
 fn trace(program: &Program, lines: &[Line]) -> Trace {
-    let mut events = vec![Event { action: None, state: sees(None, None), line: 1, stutter: false }];
+    let mut events = vec![Event {
+        action: None,
+        state: sees(None, None),
+        line: 1,
+        stutter: false,
+        derived: Seen::Unknown,
+    }];
     for (i, &(name, x, y)) in lines.iter().enumerate() {
         let action = name.map(|n| (action(program, &format!("State::{n}")), vec![]));
-        events.push(Event { action, state: sees(x, y), line: i as u32 + 2, stutter: false });
+        events.push(Event {
+            action,
+            state: sees(x, y),
+            line: i as u32 + 2,
+            stutter: false,
+            derived: Seen::Unknown,
+        });
     }
     Trace { events, ..Default::default() }
 }

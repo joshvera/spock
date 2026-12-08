@@ -40,6 +40,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
 
 mod bitvec;
 mod branching;
+mod derived;
 mod history;
 mod make;
 mod nat;
@@ -177,6 +178,7 @@ fn lower_files(
         closures: 0,
         steps_to: HashMap::new(),
         depth: 0,
+        derived: Vec::new(),
     };
     lowerer.run()?;
     let program = &mut lowerer.program;
@@ -587,6 +589,8 @@ struct Lowerer<'a> {
     steps_to: HashMap<ActionId, ActionId>,
     /// Current expression/step recursion depth, bounded by `MAX_EXPR_DEPTH`.
     depth: usize,
+    /// The structs' derived fields (F0011), until they go into [`ir::Derived`].
+    derived: Vec<ir::DerivedField>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -801,6 +805,7 @@ impl<'a> Lowerer<'a> {
         self.define_types().map_err(one)?;
         // A constant's value may call functions, so their signatures come first.
         self.declare_callables().map_err(one)?;
+        self.declare_derived().map_err(one)?;
         self.declare_specs().map_err(one)?;
         let mut errors = self.define_consts();
         errors.extend(self.define_callables());
@@ -813,6 +818,7 @@ impl<'a> Lowerer<'a> {
             return Err(errors);
         }
         self.in_unit(0, |this| this.lower_model()).map_err(one)?;
+        self.observe_derived().map_err(one)?;
         self.mark_recursion().map_err(one)
     }
 
@@ -1826,6 +1832,8 @@ impl<'a> Lowerer<'a> {
             match item {
                 Item::Fn(f) => out.push((None, f)),
                 Item::Impl(i) => out.extend(i.items.iter().map(|f| (Some(&i.ty), f))),
+                // A derived field is a method (F0011).
+                Item::Struct(s) => out.extend(s.derived.iter().map(|f| (Some(&s.name), f))),
                 _ => {}
             }
         }
@@ -2160,6 +2168,31 @@ impl<'a> Lowerer<'a> {
                 b.leave();
                 result
             }
+            ExprKind::SeqOf { value, binders, filter } => {
+                b.enter();
+                let result = (|| {
+                    let Bound { binders, parts } = self.binders_over(b, binders, true)?;
+                    let filter = match filter {
+                        Some(f) => {
+                            let bool_ty = self.bool_ty();
+                            Some(Box::new(with_lets(
+                                parts.clone(),
+                                self.expr(b, f, Some(bool_ty))?,
+                            )))
+                        }
+                        None => None,
+                    };
+                    let elem = self.elem_want(want, |t| match t {
+                        Type::Seq(t) => Some(*t),
+                        _ => None,
+                    });
+                    let value = with_lets(parts, self.expr(b, value, elem)?);
+                    let ty = self.intern(Type::Seq(value.ty));
+                    Ok(self.mk(K::SeqOf { binders, filter, value: Box::new(value) }, ty, span))
+                })();
+                b.leave();
+                result
+            }
             ExprKind::MapOf { key, value, binders } => {
                 self.map_of(b, key, value, binders, want, span)
             }
@@ -2172,10 +2205,15 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Field { base, field } => {
                 let base = self.expr(b, base, None)?;
-                let Some((_, fields)) = self.struct_fields(base.ty) else {
+                let Some((owner, fields)) = self.struct_fields(base.ty) else {
                     return err(field.span, format!("a {} has no fields", self.show(base.ty)));
                 };
                 let Some(index) = fields.iter().position(|f| f.name == field.text) else {
+                    // A derived field is a call of its method (F0011).
+                    if let Some(d) = self.derived_field(owner, &field.text) {
+                        let (fun, ty) = (d.fun, d.ty);
+                        return Ok(self.mk(K::Call(fun, vec![base]), ty, span));
+                    }
                     return err(
                         field.span,
                         format!("{} has no field {}", self.show(base.ty), field.text),
@@ -2293,6 +2331,36 @@ impl<'a> Lowerer<'a> {
                 Ok(self.mk(K::Match { scrutinee: Box::new(scrutinee), arms: lowered }, ty, span))
             }
             ExprKind::Block(block) => self.block(b, block, want),
+            ExprKind::Quant { quant: Quant::Sum, binders, body } => {
+                b.enter();
+                let result = (|| {
+                    let Bound { binders, parts } = self.binders_over(b, binders, true)?;
+                    let value = with_lets(parts, self.block(b, body, None)?);
+                    if !self.is_int(value.ty) {
+                        return err(
+                            body.span,
+                            format!(
+                                "`sum` adds an `Int` or a `Nat`, not a {}{}",
+                                self.show(value.ty),
+                                if matches!(self.program.ty(value.ty), Type::BitVec(_)) {
+                                    "; convert it with `.to_int()`"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        );
+                    }
+                    // A sum of `Nat`s is a `Nat`; of anything else, an `Int`, as `+` is.
+                    let ty = if matches!(self.program.ty(value.ty), Type::Nat) {
+                        value.ty
+                    } else {
+                        self.int_ty()
+                    };
+                    Ok(self.mk(K::SumOf { binders, value: Box::new(value) }, ty, span))
+                })();
+                b.leave();
+                result
+            }
             ExprKind::Quant { quant, binders, body } => {
                 b.enter();
                 let result = (|| {
@@ -2309,6 +2377,7 @@ impl<'a> Lowerer<'a> {
                                 span,
                             ))
                         }
+                        Quant::Sum => unreachable!("lowered above"),
                         Quant::All | Quant::Exists => Ok(self.mk(
                             K::Quant {
                                 exists: *quant == Quant::Exists,
@@ -2580,6 +2649,13 @@ impl<'a> Lowerer<'a> {
             let mut order = Vec::new();
             for (field, value) in fields {
                 let Some(i) = decls.iter().position(|d| d.name == field.text) else {
+                    if self.derived_field(id, &field.text).is_some() {
+                        let message = format!(
+                            "{} is derived from {}'s other fields, so a struct doesn't give it",
+                            field.text, name.text
+                        );
+                        return err(field.span, message);
+                    }
                     return err(field.span, format!("{} has no field {}", name.text, field.text));
                 };
                 if given[i].is_some() {
@@ -3520,23 +3596,51 @@ impl<'a> Lowerer<'a> {
         set: &Expr,
         elem_want: Option<Ty>,
     ) -> R<(ir::Domain, Ty)> {
+        self.value_domain(b, set, elem_want, false)
+    }
+
+    /// `x in e`: the elements of a set, or with `seq`, also of a sequence, in order (F0011).
+    fn value_domain(
+        &mut self,
+        b: &mut Body,
+        set: &Expr,
+        elem_want: Option<Ty>,
+        seq: bool,
+    ) -> R<(ir::Domain, Ty)> {
         let set_want = elem_want.map(|t| self.intern(Type::Set(t)));
         let span = set.span;
-        let set = self.expr(b, set, set_want)?;
-        let Type::Set(elem) = *self.program.ty(set.ty) else {
-            return err(span, format!("`in` takes a set, not a {}", self.show(set.ty)));
-        };
-        Ok((ir::Domain::Set(set), elem))
+        let set = self.expr(b, set, if seq { None } else { set_want })?;
+        match *self.program.ty(set.ty) {
+            Type::Set(elem) => Ok((ir::Domain::Set(set), elem)),
+            Type::Seq(elem) if seq => Ok((ir::Domain::Seq(set), elem)),
+            Type::Seq(_) => err(
+                span,
+                format!(
+                    "`in` takes a set here, not a {}; only `sum` and `[.. for ..]` go through \
+                     a sequence's elements (use `s.elements()` for its set)",
+                    self.show(set.ty)
+                ),
+            ),
+            _ => err(span, format!("`in` takes a set, not a {}", self.show(set.ty))),
+        }
     }
 
     /// Binders, each in scope for the next: call inside `enter` and `leave`. A binder that
     /// takes a tuple apart, `(a, b) in s`, binds the whole tuple, and the `let`s of its parts
     /// go around what the binders scope.
     fn binders(&mut self, b: &mut Body, binders: &[ast::Binder]) -> R<Bound> {
+        self.binders_over(b, binders, false)
+    }
+
+    /// [`Self::binders`], where with `seq` a binder may also go through a sequence's elements.
+    fn binders_over(&mut self, b: &mut Body, binders: &[ast::Binder], seq: bool) -> R<Bound> {
         let mut out = Bound { binders: Vec::new(), parts: Vec::new() };
         for binder in binders {
-            let (domain, ty) = self.domain(b, &binder.domain)?;
-            if let ir::Domain::Set(set) = &domain
+            let (domain, ty) = match &binder.domain {
+                ast::Domain::In(set) => self.value_domain(b, set, None, seq)?,
+                other => self.domain(b, other)?,
+            };
+            if let Some(set) = domain.expr()
                 && out.parts.iter().any(|(part, _)| mentions(set, *part))
             {
                 return err(
@@ -5536,7 +5640,7 @@ fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
         ExprKind::Tuple(items) | ExprKind::Set(items) | ExprKind::Seq(items) => {
             items.iter().for_each(walk)
         }
-        ExprKind::SetOf { value, binders, filter } => {
+        ExprKind::SetOf { value, binders, filter } | ExprKind::SeqOf { value, binders, filter } => {
             walk(value);
             binders.iter().for_each(|bi| binder_names(bi, out));
             if let Some(f) = filter {
@@ -5725,7 +5829,7 @@ fn strip_expr_spans_inner(e: &mut ir::Expr) {
         }
         ir::ExprKind::Quant { binders, body, .. } => {
             for (_, d) in binders {
-                if let ir::Domain::Set(s) = d {
+                if let Some(s) = d.expr_mut() {
                     strip_expr_spans(s);
                 }
             }
@@ -5733,19 +5837,28 @@ fn strip_expr_spans_inner(e: &mut ir::Expr) {
         }
         ir::ExprKind::Choose { domain, body, .. }
         | ir::ExprKind::MapOf { domain, value: body, .. } => {
-            if let ir::Domain::Set(s) = domain.as_mut() {
+            if let Some(s) = domain.expr_mut() {
                 strip_expr_spans(s);
             }
             strip_expr_spans(body);
         }
-        ir::ExprKind::SetOf { binders, filter, value } => {
+        ir::ExprKind::SetOf { binders, filter, value }
+        | ir::ExprKind::SeqOf { binders, filter, value } => {
             for (_, d) in binders {
-                if let ir::Domain::Set(s) = d {
+                if let Some(s) = d.expr_mut() {
                     strip_expr_spans(s);
                 }
             }
             if let Some(f) = filter {
                 strip_expr_spans(f);
+            }
+            strip_expr_spans(value);
+        }
+        ir::ExprKind::SumOf { binders, value } => {
+            for (_, d) in binders {
+                if let Some(s) = d.expr_mut() {
+                    strip_expr_spans(s);
+                }
             }
             strip_expr_spans(value);
         }

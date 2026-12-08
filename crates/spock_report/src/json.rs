@@ -50,9 +50,15 @@ impl TraceCoverage {
         let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
         if let Some(ty_idx) = state_ty {
             let state_ty = Ty(ty_idx as u32);
+            // Derived fields (F0011) are observed over the state's observed type, whose fields
+            // have the state's names.
+            let derived = program.derived.as_ref().and_then(|d| d.observed(state_ty));
             let matched = behavior.iter().filter_map(|step| trace.events.get(step.event?));
             for ev in matched {
                 collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
+                if let Some(derived) = derived {
+                    collect_observed_paths(program, derived, "", &ev.derived, &mut observed);
+                }
             }
         }
         let missing_fields =

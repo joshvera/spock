@@ -418,7 +418,7 @@ impl Judge<'_> {
             let closure = check.close(heap, vm, checks, last, states)?;
             let mut enabled = 0;
             for &from in &closure {
-                match check.takes(heap, vm, *i, from) {
+                match check.takes(heap, vm, checks, *i, from) {
                     Ok(true) => enabled += 1,
                     Ok(false) => {}
                     Err(stop) => return Err(check.stopped(*i, stop)),

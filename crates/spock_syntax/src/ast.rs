@@ -169,6 +169,9 @@ pub enum Payload {
 pub struct StructItem {
     pub name: Ident,
     pub fields: Vec<FieldDecl>,
+    /// Derived fields, `name: T = value`, in order (F0011): each is a method `fn name(self) ->
+    /// T { value }` of the struct, never stored, that a trace or a driver observes as a field.
+    pub derived: Vec<FnItem>,
     pub span: Span,
 }
 
@@ -315,6 +318,13 @@ pub enum ExprKind {
     },
     /// `[a, b]`.
     Seq(Vec<Expr>),
+    /// `[ value for binders if filter ]`: a sequence, in the order the binders visit their
+    /// domains, a sequence's elements in order (F0011).
+    SeqOf {
+        value: Box<Expr>,
+        binders: Vec<Binder>,
+        filter: Option<Box<Expr>>,
+    },
     /// `S { f: e, g, ..base }`, a struct or a constructor with named fields. A field without a
     /// value is the local of the same name.
     Struct {
@@ -377,7 +387,8 @@ pub enum ExprKind {
         changes: u32,
         body: Block,
     },
-    /// `all binders { body }`, `exists binders { body }`, `choose binder { body }`.
+    /// `all binders { body }`, `exists binders { body }`, `choose binder { body }`, and
+    /// `sum binders { body }` (F0011).
     Quant {
         quant: Quant,
         binders: Vec<Binder>,
@@ -420,12 +431,15 @@ pub enum AnyBody {
     Block(Block),
 }
 
-/// A Boolean quantifier, or `choose`. Nondeterministic choice is [`ExprKind::Any`].
+/// A Boolean quantifier, `choose`, or `sum`. Nondeterministic choice is [`ExprKind::Any`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quant {
     All,
     Exists,
     Choose,
+    /// `sum x in s { e }`: the sum of `e` over every binding, equal values each counted
+    /// (F0011). `sum` is a keyword only before a binder, so `fn sum(..)` still parses.
+    Sum,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -635,7 +649,7 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
                 AnyBody::Block(block) => push_block(work, block),
             }
         }
-        ExprKind::SetOf { value, binders, filter } => {
+        ExprKind::SetOf { value, binders, filter } | ExprKind::SeqOf { value, binders, filter } => {
             push_expr(work, *value);
             push_binders(work, binders);
             push_opt_expr(work, filter);

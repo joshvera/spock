@@ -402,7 +402,12 @@ fn check_one(args: CheckArgs) -> ExitCode {
         max_distinct: args.max_distinct,
         expected_distinct: None,
     };
-    let loaded = load_with(spec, suite.model.as_deref(), suite.root.as_deref(), spock_types::Constants::Bound);
+    let loaded = load_with(
+        spec,
+        suite.model.as_deref(),
+        suite.root.as_deref(),
+        spock_types::Constants::Bound,
+    );
     let (source, program) = match loaded {
         Ok(loaded) => loaded,
         Err(not) => {
@@ -1012,7 +1017,6 @@ fn require_text(sources: &Sources, span: spock_ir::Span) -> Option<String> {
     let (_, source) = sources.source(span)?;
     source.get(span.lo as usize..span.hi as usize).map(str::to_string)
 }
-
 
 /// Where `span` is in the spec or a file it uses, for a report.
 fn span_location(sources: &Sources, span: spock_ir::Span) -> Option<json::Location> {

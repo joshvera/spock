@@ -255,7 +255,7 @@ impl<'p> Validator<'p> {
 
     fn domain(&self, domain: &Domain, span: Span, scope: &Scope) -> Result {
         match domain {
-            Domain::Set(set) => self.expr(set, scope),
+            Domain::Set(set) | Domain::Seq(set) => self.expr(set, scope),
             Domain::Type(ty) => {
                 self.ty(*ty, span)?;
                 if self.program.finite(*ty) {
@@ -464,7 +464,7 @@ impl<'p> Validator<'p> {
         todo: &mut Vec<&'a Expr>,
     ) -> Result {
         match d {
-            Domain::Set(set) => {
+            Domain::Set(set) | Domain::Seq(set) => {
                 todo.push(set);
                 Ok(())
             }
@@ -629,11 +629,20 @@ impl<'p> Validator<'p> {
                 todo.push(body);
                 self.push_domain(domain, span, scope, todo)
             }
-            ExprKind::SetOf { binders, filter, value } => {
+            ExprKind::SetOf { binders, filter, value }
+            | ExprKind::SeqOf { binders, filter, value } => {
                 todo.push(value);
                 if let Some(filter) = filter {
                     todo.push(filter);
                 }
+                for (local, domain) in binders.iter().rev() {
+                    self.local(*local, span, scope)?;
+                    self.push_domain(domain, span, scope, todo)?;
+                }
+                Ok(())
+            }
+            ExprKind::SumOf { binders, value } => {
+                todo.push(value);
                 for (local, domain) in binders.iter().rev() {
                     self.local(*local, span, scope)?;
                     self.push_domain(domain, span, scope, todo)?;

@@ -138,6 +138,7 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         .unwrap();
         writeln!(out, "    pub {}: Option<{ty}>,", ident(&snake(&field.name))).unwrap();
     }
+    g.derived_fields(&mut out, program.state)?;
     out.push_str("}\n\n");
     if lanes {
         shown_section(&mut out, &mut g, fields)?;
@@ -671,6 +672,23 @@ impl Gen<'_> {
         })
     }
 
+    /// The derived fields (F0011) of the struct `owner`, each optional: never stored, a test
+    /// may observe one or leave it `None`, which the trace checker ignores.
+    fn derived_fields(&mut self, out: &mut String, owner: TypeId) -> Result<(), String> {
+        let program = self.program;
+        for field in program.derived.iter().flat_map(|d| d.of(owner)) {
+            let ty = self.ty(field.ty)?;
+            writeln!(
+                out,
+                "    #[serde(rename = {}, default, skip_serializing_if = \"Option::is_none\")]\n    pub {}: Option<{ty}>,",
+                quote(&field.name),
+                ident(&snake(&field.name))
+            )
+            .unwrap();
+        }
+        Ok(())
+    }
+
     fn definition(&mut self, out: &mut String, id: TypeId) -> Result<(), String> {
         let program = self.program;
         let def = program.def(id);
@@ -695,6 +713,7 @@ impl Gen<'_> {
                     )
                     .unwrap();
                 }
+                self.derived_fields(out, id)?;
                 out.push_str("}\n\n");
             }
             TypeDefKind::Atoms(atoms) => {

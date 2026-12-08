@@ -644,9 +644,10 @@ fn relabel(e: &mut Expr, to: &impl Fn(LocalId) -> LocalId) {
         ExprKind::Let { local, .. }
         | ExprKind::Choose { local, .. }
         | ExprKind::MapOf { local, .. } => bump(local),
-        ExprKind::Quant { binders, .. } | ExprKind::SetOf { binders, .. } => {
-            binders.iter_mut().for_each(|(l, _)| bump(l))
-        }
+        ExprKind::Quant { binders, .. }
+        | ExprKind::SetOf { binders, .. }
+        | ExprKind::SeqOf { binders, .. }
+        | ExprKind::SumOf { binders, .. } => binders.iter_mut().for_each(|(l, _)| bump(l)),
         ExprKind::Match { arms, .. } => arms.iter_mut().for_each(|(p, _)| relabel_pattern(p, to)),
         _ => {}
     }
@@ -1453,6 +1454,20 @@ fn variants(
             span: filter.span,
             with: "left out".into(),
         }),
+        ExprKind::SeqOf { binders, filter: Some(filter), value } => out.push(Variant {
+            expr: Expr {
+                kind: ExprKind::SeqOf {
+                    binders: binders.clone(),
+                    filter: None,
+                    value: value.clone(),
+                },
+                ty: e.ty,
+                span: e.span,
+            },
+            op: Op::DropFilter,
+            span: filter.span,
+            with: "left out".into(),
+        }),
         _ => {}
     }
     // Each part's wrong versions, in place, under what the branch it's in pins.
@@ -1535,10 +1550,7 @@ fn once_set_same(program: &Program, value: &Expr, first: &Expr, pinned: Option<&
 /// The expressions directly in `e`, in order.
 fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
     fn domain(d: &mut Domain) -> Option<&mut Expr> {
-        match d {
-            Domain::Set(e) => Some(e),
-            Domain::Type(_) => None,
-        }
+        d.expr_mut()
     }
     match &mut e.kind {
         ExprKind::Bool(_)
@@ -1588,12 +1600,18 @@ fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
             out.push(body);
             out
         }
-        ExprKind::SetOf { binders, filter, value } => {
+        ExprKind::SetOf { binders, filter, value } | ExprKind::SeqOf { binders, filter, value } => {
             let mut out: Vec<&mut Expr> =
                 binders.iter_mut().filter_map(|(_, d)| domain(d)).collect();
             if let Some(f) = filter {
                 out.push(f);
             }
+            out.push(value);
+            out
+        }
+        ExprKind::SumOf { binders, value } => {
+            let mut out: Vec<&mut Expr> =
+                binders.iter_mut().filter_map(|(_, d)| domain(d)).collect();
             out.push(value);
             out
         }

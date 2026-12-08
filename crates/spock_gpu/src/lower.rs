@@ -419,6 +419,7 @@ pub fn infer_total_map_fields(
 fn program_may_shrink_maps(program: &Program) -> bool {
     fn expr_may_shrink(e: &Expr) -> bool {
         match &e.kind {
+            ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => true,
             ExprKind::Builtin(Builtin::Remove, _) => true,
             ExprKind::Map(_) => true,
             ExprKind::MapOf { domain, value, .. } => {
@@ -535,6 +536,15 @@ pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
     Ok(())
 }
 
+/// The GPU declines every model with a sequence comprehension or a `sum`, before lowering any
+/// of it.
+pub(crate) fn fold_eligibility(program: &Program) -> Result<(), Ineligible> {
+    if program.uses_folds() {
+        return Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU));
+    }
+    Ok(())
+}
+
 /// The GPU declines every model that uses `Nat`, before lowering any of it.
 pub(crate) fn nat_eligibility(program: &Program) -> Result<(), Ineligible> {
     if program.uses_nat() {
@@ -555,6 +565,7 @@ pub fn lower(
 ) -> Result<PackedProgram, Ineligible> {
     bitvec_eligibility(program)?;
     nat_eligibility(program)?;
+    fold_eligibility(program)?;
     probability_eligibility(program)?;
     branching_eligibility(program)?;
     if !skip_liveness && !program.model.properties.is_empty() {
@@ -1471,6 +1482,7 @@ impl<'a> LowerCtx<'a> {
                 res
             }
             Step::OneOf { local, domain, then } => match domain {
+                Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
                 Domain::Type(ty) => {
                     let dom = finite_domain(self.program, self.consts, *ty, 64)?;
                     for val in dom {
@@ -2395,6 +2407,9 @@ impl<'a> LowerCtx<'a> {
         depth: usize,
     ) -> Result<Sym, Ineligible> {
         match &expr.kind {
+            ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => {
+                Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU))
+            }
             ExprKind::Bool(b) => Ok(Sym::Const(Value::Bool(*b))),
             ExprKind::Int(n) => Ok(Sym::Const(Value::Int(*n))),
             ExprKind::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
@@ -2595,6 +2610,9 @@ impl<'a> LowerCtx<'a> {
                     return Err(Ineligible::new("MapOf expr without Map type"));
                 };
                 let keys = match domain.as_ref() {
+                    Domain::Seq(_) => {
+                        return Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU));
+                    }
                     Domain::Type(ty) => finite_domain(self.program, self.consts, *ty, 64)?,
                     Domain::Set(se) => match self.lower_expr(se, env, depth)? {
                         Sym::Const(Value::Set(vs)) => vs,
@@ -3160,6 +3178,9 @@ impl<'a> LowerCtx<'a> {
                 // Supports both <= 64-bit sets and WideSet (<= 512 bits) with dead-bit pruning!
                 type ChooseSource = (Vec<Value>, Option<Vec<(u32, PExpr)>>, Option<Vec<u64>>);
                 let (vals, chunk_vars, possible): ChooseSource = match domain.as_ref() {
+                    Domain::Seq(_) => {
+                        return Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU));
+                    }
                     Domain::Type(ty) => (
                         finite_domain(self.program, self.consts, *ty, MAX_BITSET_ELEMS)?,
                         None,
@@ -4609,6 +4630,7 @@ impl<'a> LowerCtx<'a> {
         // lower it once instead of once per element (P1-V). Errors are the body's, as on the CPU.
         let binder_unused = !expr_mentions_local(body, *local)
             && !rest.iter().any(|(_, d)| match d {
+                Domain::Seq(e) => expr_mentions_local(e, *local),
                 Domain::Set(e) => expr_mentions_local(e, *local),
                 Domain::Type(_) => false,
             });
@@ -4621,6 +4643,7 @@ impl<'a> LowerCtx<'a> {
             this.sym_to_expr(&s)
         };
         match dom {
+            Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
             Domain::Type(ty) => {
                 let vals = finite_domain(self.program, self.consts, *ty, 64)?;
                 if binder_unused {
@@ -6764,6 +6787,7 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         };
         match dom {
+            Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
             Domain::Type(ty) => {
                 let vals = finite_domain(self.program, self.consts, *ty, MAX_BITSET_ELEMS)?;
                 for v in vals {
@@ -6940,6 +6964,7 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         };
         match dom {
+            Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
             Domain::Type(ty) => {
                 for v in finite_domain(self.program, self.consts, *ty, 64)? {
                     let mut env2 = env.to_vec();
@@ -7111,6 +7136,7 @@ impl<'a> LowerCtx<'a> {
                 res
             }
             Step::OneOf { local, domain, then } => match domain {
+                Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
                 Domain::Type(ty) => {
                     for v in finite_domain(self.program, self.consts, *ty, 64)? {
                         let mut env2 = env.to_vec();
@@ -7496,6 +7522,7 @@ pub fn program_prefers_unsigned3(program: &Program, init_states: &[Vec<Value>]) 
     }
     fn expr_has_neg_or_sub(e: &Expr) -> bool {
         match &e.kind {
+            ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => true,
             ExprKind::Int(n) => *n < 0,
             ExprKind::BitVec(_) => true,
             ExprKind::Unary(UnOp::Neg, _) | ExprKind::Binary(BinOp::Sub, _, _) => true,

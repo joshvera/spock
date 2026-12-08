@@ -54,6 +54,48 @@ pub struct Program {
     /// The struct every state is a value of.
     pub state: TypeId,
     pub model: Model,
+    /// The structs' derived fields and how a trace observes them (F0011), when any struct
+    /// the state holds has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived: Option<Derived>,
+}
+
+/// Derived fields (F0011): `name: T = value` in a struct is a function of the struct, never
+/// stored, that a system's trace or a driver observes like a field.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Derived {
+    /// Every derived field, by struct, in the order each struct declares them.
+    pub fields: Vec<DerivedField>,
+    /// `fn(self: State) -> O`: the derived fields of a state, at the places the state holds
+    /// them. `O` is the state's observed type.
+    pub observe: FnId,
+    /// Each type that holds a derived field, and its observed type: a struct with derived fields,
+    /// or with fields that hold one, is observed as a struct of its own (named `S'`) with those
+    /// fields, the stored ones by their observed type, in declared order, then the derived
+    /// ones; a map or a sequence of those, as a map or a sequence of their observed type.
+    pub observed: Vec<(Ty, Ty)>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DerivedField {
+    pub owner: TypeId,
+    pub name: String,
+    pub ty: Ty,
+    /// `fn(self: owner) -> ty`.
+    pub fun: FnId,
+    pub span: Span,
+}
+
+impl Derived {
+    /// The observed type of `ty`, if it holds a derived field.
+    pub fn observed(&self, ty: Ty) -> Option<Ty> {
+        self.observed.iter().find(|(t, _)| *t == ty).map(|(_, o)| *o)
+    }
+
+    /// The derived fields of the struct `owner`, in declared order.
+    pub fn of(&self, owner: TypeId) -> impl Iterator<Item = &DerivedField> {
+        self.fields.iter().filter(move |f| f.owner == owner)
+    }
 }
 
 macro_rules! id {
@@ -286,6 +328,26 @@ pub enum Domain {
     Set(Expr),
     /// Every value of a finite type: `all p: Proc { .. }`.
     Type(Ty),
+    /// The elements of a sequence, in order, an element that occurs twice twice: `sum x in s`
+    /// and `[v for x in s]` (F0011). Only those two take one.
+    Seq(Expr),
+}
+
+impl Domain {
+    /// The set or the sequence a binder ranges over, for a domain that is a value.
+    pub fn expr(&self) -> Option<&Expr> {
+        match self {
+            Domain::Set(e) | Domain::Seq(e) => Some(e),
+            Domain::Type(_) => None,
+        }
+    }
+
+    pub fn expr_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Domain::Set(e) | Domain::Seq(e) => Some(e),
+            Domain::Type(_) => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -364,6 +426,21 @@ pub enum ExprKind {
     SetOf {
         binders: Vec<(LocalId, Domain)>,
         filter: Option<Box<Expr>>,
+        value: Box<Expr>,
+    },
+    /// `[ value for binders if filter ]`: `value` for every combination for which `filter`
+    /// holds, in the order the binders visit them, the first binder outermost (F0011). A set
+    /// domain is visited in spock's value order.
+    SeqOf {
+        binders: Vec<(LocalId, Domain)>,
+        filter: Option<Box<Expr>>,
+        value: Box<Expr>,
+    },
+    /// `sum binders { value }`: the sum of `value`, an `Int` or a `Nat`, over every combination
+    /// of the binders; 0 when there is none (F0011). Equal values each count, unlike a sum over
+    /// a set comprehension. Overflow is an error, as with `+`.
+    SumOf {
+        binders: Vec<(LocalId, Domain)>,
         value: Box<Expr>,
     },
     /// `{ local -> value for local in domain }`: the map from each element to its value.
@@ -671,8 +748,8 @@ impl Expr {
     /// Calls `f` on each expression directly inside this one, in order.
     fn children<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
         fn domain<'a>(d: &'a Domain, f: &mut dyn FnMut(&'a Expr)) {
-            if let Domain::Set(set) = d {
-                f(set);
+            if let Some(e) = d.expr() {
+                f(e);
             }
         }
         match &self.kind {
@@ -727,11 +804,16 @@ impl Expr {
                 binders.iter().for_each(|(_, d)| domain(d, f));
                 f(body);
             }
-            ExprKind::SetOf { binders, filter, value } => {
+            ExprKind::SetOf { binders, filter, value }
+            | ExprKind::SeqOf { binders, filter, value } => {
                 binders.iter().for_each(|(_, d)| domain(d, f));
                 if let Some(filter) = filter {
                     f(filter);
                 }
+                f(value);
+            }
+            ExprKind::SumOf { binders, value } => {
+                binders.iter().for_each(|(_, d)| domain(d, f));
                 f(value);
             }
             ExprKind::Choose { domain: d, body: value, .. }
@@ -753,6 +835,24 @@ impl Expr {
 }
 
 impl Program {
+    /// Whether some expression is a sequence comprehension or a `sum` (F0011), which the
+    /// SMT and GPU backends decline.
+    pub fn uses_folds(&self) -> bool {
+        let is_fold = |e: &Expr| matches!(e.kind, ExprKind::SeqOf { .. } | ExprKind::SumOf { .. });
+        let fold = |e: &Expr| {
+            let mut found = false;
+            e.visit(&mut |e| found |= is_fold(e));
+            found
+        };
+        self.consts.iter().filter_map(|c| c.value.as_ref()).any(fold)
+            || self.fns.iter().any(|f| fold(&f.body))
+            || self.actions.iter().any(|a| {
+                let mut found = false;
+                a.body.visit(&mut |e| found |= is_fold(e), &mut |_| {});
+                found
+            })
+    }
+
     pub fn ty(&self, ty: Ty) -> &Type {
         &self.tys[ty.index()]
     }
@@ -944,8 +1044,9 @@ enum DropItem {
 }
 
 fn push_domain(work: &mut Vec<DropItem>, domain: Domain) {
-    if let Domain::Set(set) = domain {
-        work.push(DropItem::Expr(set));
+    match domain {
+        Domain::Set(e) | Domain::Seq(e) => work.push(DropItem::Expr(e)),
+        Domain::Type(_) => {}
     }
 }
 
@@ -1013,12 +1114,18 @@ fn drain_ir_expr(work: &mut Vec<DropItem>, kind: ExprKind) {
             }
             work.push(DropItem::Expr(*body));
         }
-        ExprKind::SetOf { binders, filter, value } => {
+        ExprKind::SetOf { binders, filter, value } | ExprKind::SeqOf { binders, filter, value } => {
             for (_, d) in binders {
                 push_domain(work, d);
             }
             if let Some(filter) = filter {
                 work.push(DropItem::Expr(*filter));
+            }
+            work.push(DropItem::Expr(*value));
+        }
+        ExprKind::SumOf { binders, value } => {
+            for (_, d) in binders {
+                push_domain(work, d);
             }
             work.push(DropItem::Expr(*value));
         }
