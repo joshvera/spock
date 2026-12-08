@@ -112,3 +112,37 @@ fn a_model_with_constraints_is_refused() {
     assert_eq!(code, 150, "{report}");
     assert_eq!(report["refused"]["kind"], "constraints");
 }
+
+/// The default walk is W60 (eval 3c's A verdict): weights derived from calibration walks.
+/// On two_phase goal path wins, as in the testbed eval's reach table (min 25 of 100 walks
+/// against uniform's 0).
+#[test]
+fn the_default_walk_uses_w60_weights() {
+    let (code, shown) = walk(&["--show-weights"]);
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(shown["scheme"], "goal_path", "{shown}");
+    assert_eq!(shown["scores"]["goal_path"]["min"], 25, "{shown}");
+    assert_eq!(shown["scores"]["uniform"]["min"], 0, "{shown}");
+    assert_eq!(shown["weights"]["State::rm_prepare"], 12, "{shown}");
+    let (_, default) = walk(&["--seed", "5"]);
+    assert_eq!(default["steps"], 60);
+    assert_eq!(default["weights"], shown, "the walk reports the weights it used");
+    let (_, uniform) = walk(&["--seed", "5", "--uniform"]);
+    assert_eq!(uniform["weights"]["scheme"], "uniform");
+    let (_, given) = walk(&["--seed", "5", "--weight", "rm_prepare=3"]);
+    assert_eq!(given["weights"]["scheme"], "given");
+    assert_eq!(given["weights"]["weights"]["State::rm_prepare"], 3);
+    let weighted: Vec<(String, u64)> = shown["weights"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(a, w)| (a.clone(), w.as_u64().unwrap()))
+        .collect();
+    let mut args = vec!["--seed".to_string(), "5".to_string()];
+    for (a, w) in &weighted {
+        args.extend(["--weight".to_string(), format!("{a}={w}")]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (_, same) = walk(&args);
+    assert_eq!(same["trace"], default["trace"], "the shown weights give the default walk");
+}
