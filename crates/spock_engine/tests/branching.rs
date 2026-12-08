@@ -151,15 +151,17 @@ fn linear_liveness_retains_arbitrary_stuttering() {
 }
 
 #[test]
-fn trace_matching_does_not_claim_branching_properties() {
-    // A trace check opens on the model and lists what it doesn't decide, rather than refuse.
+fn trace_matching_refuses_to_claim_branching_properties() {
+    // A run can refute a branching property's `always` part and the trace check doesn't
+    // monitor them, so it refuses the model rather than list them and pass (RFD0008).
     let p = load(SOURCE, "base");
     let result = spock_engine::trace::Session::open_on(
         &p,
         &spock_engine::trace::Options::default(),
         Backend::Vm,
     );
-    assert!(result.is_ok());
+    assert!(matches!(result, Err(spock_engine::trace::Outcome::Error { message, .. })
+        if message.contains("does not check branching properties")));
     let unchecked = spock_engine::trace::unchecked(&p);
     let names: Vec<&str> = unchecked.iter().map(|u| u.name.as_str()).collect();
     assert_eq!(names, ["State::recovery", "State::two", "State::linear"]);

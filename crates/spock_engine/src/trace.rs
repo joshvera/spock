@@ -610,6 +610,20 @@ impl Session {
         let log2 = tests::FIRST_LOG2.get().unwrap_or(SESSION_FIRST_LOG2);
         let store = Store::try_new(log2, 1).map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
+        // A finite run can refute a past property (`always` of `once`, `since`, ...) and the
+        // `always` parts of a branching one, but this check doesn't monitor them yet. Passing
+        // the run with the property listed as unchecked would call a refuted run a match, so
+        // these stay refused (RFD0008, what a trace checks).
+        for (needs, kind) in [(Needs::Past, "past"), (Needs::Branching, "branching")] {
+            if lowered.unchecked.iter().any(|u| u.needs == needs) {
+                return Err(error(
+                    format!(
+                        "trace checking does not check {kind} properties; run `spock check` instead"
+                    ),
+                    Some(program.model.span),
+                ));
+            }
+        }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
         let compiled =
