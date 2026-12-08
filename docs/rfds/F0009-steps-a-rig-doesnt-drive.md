@@ -9,9 +9,9 @@
   [extensions](F0001-fork-extensions.md)), [F0004](F0004-concurrent-drivers.md) (whose Future
   possibilities defer "Steps a rig doesn't drive" to its own RFD)
 
-Code references are to `test-generation` at 8abb309 plus this branch's commits 5bf75e1 and
-b64ed03, and to conformance-testbed branch `claude/project-thread-sa8h4a` at 62f7732 (harness
-and the job-queue rig). No TLC, Apalache or generic checker is involved.
+Code references are to this branch at 221b648 (`test-generation` merged in), and to
+conformance-testbed branch `claude/project-thread-sa8h4a` at 2a6eab4 (harness, the job-queue and
+relay rigs, `eval/quiescence`). No TLC, Apalache or generic checker is involved.
 
 ## Summary
 
@@ -39,8 +39,14 @@ Implemented in this slice:
    below its bar (1 of 4 silent mutants). After the harness change that analysis found, a
    second blind set killed 3 of 4 with no clean failure in 1,000 runs. The second agent wrote
    the same three bug shapes as the first, so this shows the harness catches those shapes, not
-   others; and the rig has no hidden actions, so the environment half of the design is tested
-   only by engine unit tests.
+   others.
+5. A second evaluation, pre-registered in the testbed's `eval/quiescence/PREREG.md` (§5.3):
+   `owes` checked against an independent fair-component oracle on 10,000 random models (0
+   unsound answers, and 0 incomplete after `owes` became a fair-component search); a lossy
+   request/reply rig with hidden network and server steps; and every single-statement mutant of
+   the job queue and the relay, labelled beforehand by exhaustive exploration against a hand
+   oracle. 6 of 6 silent mutants were killed as quiescent and 0 of 20 equivalent ones; 3 of the
+   relay's 5 bars were met.
 
 Proposed, not built: `must_move` for rigs that can only say "nothing came in time", background
 driven actions during a wait, unnamed wait lines, ownership by action instance, free-running
@@ -130,7 +136,8 @@ system that stays at c leaves unmet.
 
 The first version of this slice owed only where one condition was enabled in every state of
 the environment's closure and the closure had no cycle; `redteam/engine/owes_diff.py` (§5.3)
-found that sound but missing 31% of the states that owe, and the search above replaced it.
+found that sound but incomplete on 30.7% of the queries where every state owes, and the
+search above replaced it.
 
 A model without `driven`, or with mixed-owner fairness, makes `owes` an error, not an answer.
 
@@ -202,8 +209,18 @@ Waits at the run's own states are never skipped as seen: states the model cannot
 may differ in what the system has armed. Waits after probes follow the probes' own dedup.
 
 Each wait marks the session, pushes each `Stepped` line (a line no behavior takes fails as
-usual), and stops on `Idle` (ask `owes`), `Elapsed` (counted, never a failure), `Unsupported`,
+usual), and stops on `Idle`, `Elapsed` (counted, never a failure), `Unsupported`,
 or 64 own steps ("busy", counted). Then it rewinds, on every path.
+
+On `Idle` the harness first pushes an unnamed line, `{"action": null, "args": [],
+"state": observed}`: what the idle system shows, a stutter or hidden steps of no action in
+particular. It narrows the frontier to the states that agree with the idle observation before
+`owes` is asked; a frontier with no such state fails the run as a wrong idle state. Then it asks
+`owes`.
+
+A rig that logs only some of the model's fields says so (`Target::fields` returns
+`Fields::Logged`, default `Fields::Every`), and the harness then omits
+`--require-all-fields`. The relay rig (§5.3) logs the client and not the network.
 
 A copy that took own steps is thrown away. A copy that was idle without a step is **kept**:
 the model cannot tell it from the system before the wait, and a real system sits there
@@ -305,6 +322,50 @@ run had seen the same observed state, so kills depended on sharing the seen set 
 13, 85 and 64 kills per run and 13, 81 and 64 with the seen set shared; the clean check fails
 0 of 1,000 runs over 20,701 waits (`specs/jobs/PREREG.md`).
 
+### 5.3 Second evaluation: oracle, hidden steps, mechanical mutants
+
+Pre-registered in the testbed's `eval/quiescence/PREREG.md` (c702c0c) before any code for it,
+after the review graded §5.2 4/5 and listed six items. Results there, summarized here.
+
+**Provenance.** `spock --version` prints the commit it was built from
+(`crates/spock/build.rs`), and every result line records it.
+
+**`owes` against an oracle.** `redteam/engine/owes_diff.py` generates random models (driven,
+two hidden environment, two own and one hidden internal action; random weak or strong
+fairness, sometimes over a closure) and random traces, and compares `owes` after each line
+with a Python Emerson–Lei fair-SCC oracle over the environment-only graph. A sample of the
+oracle's answers is checked against spock's own liveness checker on a derived model. Over
+10,000 models and 30,581 queries: 0 unsound `All` or `None`, 500 of 500 oracle checks agree.
+The earlier rule (§3.1) was incomplete on 30.7% of the queries where every candidate owes; the
+fair-component search that replaced it is complete within its budget on the same queries.
+
+**A rig with hidden steps.** `specs/relay/relay.spock`: the client's `send` is driven, the
+network's `lose` is hidden environment, the server's `deliver` is hidden and the system's,
+`reply` and `retransmit` (once) are own; weak fairness per request over the system's steps.
+The rig logs the client's fields only, so after a send the run may be in flight, lost or
+received. Over 1,000 clean runs: 0 failures; 21.6% of idle waits had a frontier of more than
+one state, all inconclusive (bar: frontier above one on at least 30%, inconclusive at most
+25%). A second mode that also logs the server's inbox changed no count: the server empties its
+inbox before going idle, so the idle uncertainty is all in the unlogged network.
+
+**Mechanical mutants.** Every single-statement deletion and guard negation of the job queue
+(25) and the relay (19), switched at run time by id and recording whether their site ran
+(reach). Labels came first, by exhaustive exploration (all input sequences up to 6, 10 seeds)
+against a hand reference with no harness or spock: 6 silent, 2 busy, 1 crash, 15 unsafe, 20
+equivalent.
+
+| | job queue | relay |
+|---|---|---|
+| silent, killed as quiescent | 4 of 4 | 2 of 2 |
+| equivalent, killed | 0 of 12 | 0 of 8 |
+| unsafe, killed (any kind) | 8 of 8 | 6 of 7 |
+
+Every relay quiescent kill came on a frontier of more than one state. W0 killed no silent
+mutant. No run killed a mutant whose site it did not reach; 5 equivalent job-queue mutants and
+1 relay mutant were never reached. The relay's unsurvived unsafe mutant drops delivered
+requests, which the model cannot tell from loss. The v2 bugs of §5.2 now report reach too:
+StopsEarly's deviation runs in 98 of 120 runs and is never killed, a delay the model allows.
+
 ## 6. What it misses
 
 - **Livelock.** Any own step discharges the wait, so a job that fails forever passes as busy.
@@ -312,7 +373,10 @@ run had seen the same observed state, so kills depended on sharing the seen set 
   subset.
 - **Delays the model allows.** S3, both times.
 - **Obligations behind hidden choices** come out `Some`, inconclusive. RFD0008's remedy
-  applies: log more.
+  applies: log more. On the relay, 21.6% of clean idle waits were inconclusive, all for a
+  request the run cannot tell in flight from lost (§5.3).
+- **Environment cycles past the budget.** `owes` gives up past 10,000 environment states from
+  a candidate and calls it not owing.
 - **Responses that need the environment to act first** (a raft election needs driven ticks).
 - **Wall-clock rigs** get `Elapsed` and inconclusive answers at best.
 - **Interleavings of own steps with inputs.** Held mode releases own steps only during waits.
@@ -332,8 +396,6 @@ run had seen the same observed state, so kills depended on sharing the seen set 
 - **Free mode**: own steps at any time, through F0004 lanes joined to the system's log.
 - **`Waited` generated by `spock types --driver`**, as `Applied` and `DriverError` are.
 - **The Typed TLA lemma** for §3.3, on top of `frontier_sound_and_complete`.
-- **A rig with hidden environment and system steps**, so that the frontier, `Some` and the
-  inconclusive rate are measured, not only unit-tested.
 - **A real target.** No rig outside the job queue has own actions. Star's Durable Object alarms
   and QuePaxa's timers are the candidates F0004's research names.
 
