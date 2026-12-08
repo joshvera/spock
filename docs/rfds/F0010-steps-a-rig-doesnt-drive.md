@@ -117,9 +117,12 @@ specs with fairness write a fairness of `next`.
 
 ### 3.1 `Session::owes`
 
-`Session::owes() -> Result<Owes, Outcome>` (`crates/spock_engine/src/trace.rs`) answers
-for the run so far. Let F be the frontier: the states the run could be in after its last line,
-closed under hidden steps (RFD0008). For each c in F, take the graph of environment steps from
+`Session::owes(last: Last) -> Result<Owes, Outcome>` (`crates/spock_engine/src/trace.rs`)
+answers for the run so far. Let F be the frontier: the states the run could be in after its
+last line, closed under hidden steps (RFD0008) after `Last::Line`, and not after `Last::Idle`,
+which says the last line saw the system idle: an idle system takes no step of its own, hidden
+or not (§3.3), so closing again would add states the observation excluded. `spock trace
+--session` asks them as `{"owes": true}` and `{"owes": "idle"}`. For each c in F, take the graph of environment steps from
 c. c **owes** iff no behavior that stays in that graph, taking environment steps or stuttering
 forever, meets every condition of Φ_sys. That is RFD0006's fair-component search (Emerson and
 Lei): weak fairness is met in a component by a state where it isn't enabled or a step of it
@@ -216,7 +219,8 @@ On `Idle` the harness first pushes an unnamed line, `{"action": null, "args": []
 "state": observed}`: what the idle system shows, a stutter or hidden steps of no action in
 particular. It narrows the frontier to the states that agree with the idle observation before
 `owes` is asked; a frontier with no such state fails the run as a wrong idle state. Then it asks
-`owes`.
+`owes` with `Last::Idle`. After `Elapsed` it asks with `Last::Line`: the system may still be
+moving unseen.
 
 A rig that logs only some of the model's fields says so (`Target::fields` returns
 `Fields::Logged`, default `Fields::Every`), and the harness then omits
@@ -341,15 +345,28 @@ fair-component search that replaced it is complete within its budget on the same
 
 **A rig with hidden steps.** `specs/relay/relay.spock`: the client's `send` is driven, the
 network's `lose` is hidden environment, the server's `deliver` is hidden and the system's,
-`reply` and `retransmit` (once) are own; weak fairness per request over the system's steps.
+`reply` and `retransmit` are own; weak fairness per request over the system's steps.
 The rig logs the client's fields only, so after a send the run may be in flight, lost or
 received. Over 1,000 clean runs: 0 failures; 21.6% of idle waits had a frontier of more than
 one state, all inconclusive (bar: frontier above one on at least 30%, inconclusive at most
 25%). A second mode that also logs the server's inbox changed no count. The review found why:
-`owes` closes the frontier under every hidden step after the idle line, the system's
-`deliver` included, so a state with the request in the inbox comes back after the rig logged
-the inbox empty, and it is the candidate that owes. An idle system takes no hidden step of its
-own (§3.3), so closing under environment steps only would be exact; not yet done (§6).
+`owes` then closed the frontier under every hidden step after the idle line, the system's
+`deliver` included, so a state with the request in the inbox came back after the rig logged
+the inbox empty. `Last::Idle` (§3.1) fixed it.
+
+**Amendment 1** (pre-registered in the same file after a 4.5/5 re-review). `owes` after an idle
+line; the relay retransmits at most twice; seeds made distinct; three more mutant operators
+(never-match an `if let`, boundary flip, delete a bare `return;`/`break;`); `owes_diff`
+variants for idle lines, binder fairness, partly logged lines and the budget. Results:
+
+- `owes_diff`, 2,000 models per variant: 0 unsound answers in each; 500 of 500 oracle checks
+  agree in each; past the budget `owes` never said `All`.
+- Clean relay, 1,000 runs: 0 failures, 8.9% of waits inconclusive (21.6% before).
+- With the inbox logged, the mutant whose server never takes from its inbox goes from only
+  inconclusive to killed in every run, 18 of them as quiescent.
+- 47 mechanical mutants: 8 of 8 silent killed as quiescent, 0 of 16 equivalent killed. The 8
+  are 4 distinct behaviours (no wakeup, no worker, no timer, no retry), below the bar of 8: the
+  recall claim rests on 4, a 95% lower bound of 39.8%.
 
 **Mechanical mutants.** Every single-statement deletion and guard negation of the job queue
 (25) and the relay (19), switched at run time by id and recording whether their site ran
@@ -376,9 +393,11 @@ StopsEarly's deviation runs in 98 of 120 runs and is never killed, a delay the m
   subset.
 - **Delays the model allows.** S3, both times.
 - **Obligations behind hidden choices** come out `Some`, inconclusive. RFD0008's remedy
-  applies: log more, except for state behind the system's own hidden steps: after an idle
-  line, `owes` still closes the frontier under them, so logging that state does not narrow it
-  (§5.3). Sound (it only adds candidates), but part of the relay's 21.6% inconclusive rate.
+  applies: log more. On the relay, 8.9% of clean waits stay inconclusive, all for a request
+  the log can't tell in flight from lost.
+- **An unnamed line may follow any step.** RFD0008's unnamed line lets the system have taken a
+  visible step too, so an idle line's frontier can be wider than "hidden steps only" (188 of
+  8,164 idle queries in `owes_diff`): `All` and `None` get rarer, never wrong.
 - **Environment cycles past the budget.** `owes` gives up past 10,000 environment states from
   a candidate and calls it not owing.
 - **Responses that need the environment to act first** (a raft election needs driven ticks).
