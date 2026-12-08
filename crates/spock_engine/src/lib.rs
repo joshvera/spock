@@ -2,7 +2,6 @@
 //! register bytecode over machine words, and checks it breadth first on every core, with one
 //! lock-free set of the states seen so far.
 
-pub mod conditions;
 pub mod cover;
 pub mod hash;
 pub mod probability;

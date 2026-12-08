@@ -521,11 +521,10 @@ fn generate(args: &Args) -> Result<Generated, String> {
     let truncated: Vec<Value> = plan
         .truncated
         .iter()
-        .filter_map(|t| match t {
-            Truncated::Writes { action, left_out, .. } => Some(json!({
+        .map(|t| match t {
+            Truncated::Writes { action, left_out, .. } => json!({
                 "action": program.actions[action.index()].name, "criterion": "writes",
-                "omitted": left_out})),
-            Truncated::Rows { .. } => None,
+                "omitted": left_out}),
         })
         .collect();
     let text = text(&program.model.name, &inventory, &truncated);

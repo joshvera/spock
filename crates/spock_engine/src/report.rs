@@ -85,8 +85,7 @@ pub struct SearchStats {
     pub distinct_by_depth: Vec<u64>,
 }
 
-/// What a `--cover` search found for one goal: an action, a guard, a row of conditions or a
-/// MUMCUT point (RFD0016). One type, so no criterion can call a goal unreachable after a
+/// What a `--cover` search found for one goal: an action, a guard or a write (RFD0016). One type, so no criterion can call a goal unreachable after a
 /// search the budget stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {

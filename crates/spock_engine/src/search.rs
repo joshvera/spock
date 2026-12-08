@@ -2288,8 +2288,9 @@ impl<'a> Search<'a, '_> {
             // The initial state was checked with the others; each state the walk takes is
             // checked here, so a walk never passes over a state the model rules out.
             let changed = changes(compiled, &next, Some(&cur));
-            let broken = violated(&mut self.walk, &mut self.heap, compiled, &next, Some(&cur), changed)
-                .map_err(|err| err.message)?;
+            let broken =
+                violated(&mut self.walk, &mut self.heap, compiled, &next, Some(&cur), changed)
+                    .map_err(|err| err.message)?;
             if let Some(v) = broken {
                 violation = Some(v.outcome(trace.clone()));
             } else if let Some(name) = failing(

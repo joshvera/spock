@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-const FAMILIES: &str = "guards,writes,conditions";
+const FAMILIES: &str = "guards,writes";
 
 fn spock(args: &[&str], stdin: Option<&str>) -> (i32, Vec<Value>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_spock"))
@@ -180,16 +180,6 @@ fn a_brief_line_lists_the_goals_the_full_report_gives_as_reached() {
                     .iter()
                     .filter(|g| g["status"] == "reached")
                     .map(|g| g["id"].clone()),
-            );
-        }
-        for d in cov["conditions"].as_array().unwrap() {
-            want.extend(
-                d["rows"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|r| r["status"] == "reached")
-                    .map(|r| r["id"].clone()),
             );
         }
         let mut got = b["reached"].as_array().unwrap().clone();
