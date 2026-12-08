@@ -408,6 +408,15 @@ closes the gates whose steps neither carry one of those names nor are hidden (`G
 raft-rs session requests compared); a report's `generated` counts fewer steps, and a spec
 error in a branch no line can match is no longer reached. `SPOCK_GATES=0` turns it off.
 
+**A state's probes in one request (implemented).** A driver probes every input from each
+state, and still paid a request and a run of `next` per probe. `peeks` and `enableds` take a
+list of lines and answer each as `peek` and `enabled` would, in order. The engine steps all
+the peeks as heads of one `step_many`, aimed at the union of their actions
+(`Session::peek_many`), and judges all the inputs by one gated pass over the run's states
+(`Session::enabled_many`, `Check::takes_many`). A refused peek is asked again alone, for its
+report. On 13,995 captured raft-rs requests, grouped into 543, every answer was the same and
+the session's time fell from 3.25 s to 1.95 s (`tests/trace_session.rs` compares the two).
+
 ### Generation
 
 Each goal is reached by a shortest behavior, from the engine's breadth-first search, which

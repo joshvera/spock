@@ -15,6 +15,10 @@
 //! - `{"enabled": LINE}`: whether the model enables the input LINE names (`action`, `args`)
 //!   in the states the run could be in, as `--strict` judges a refused one: `holds` is `all`,
 //!   `some` or `none`.
+//! - `{"peeks": [LINE, ..]}` and `{"enableds": [LINE, ..]}`: each line's `peek` or `enabled`
+//!   answer, in order, as `{"outcome": {"kind": "answers"}, "answers": [..]}`. The lines are
+//!   probes tried from the same state: the engine steps them together, one run of the model's
+//!   next for all of them, rather than one run each.
 //! - `{"finish": true}`: the run's verdict, the report `spock trace --json` gives of the lines
 //!   pushed, with the coverage gates asked for and the properties a trace doesn't decide
 //!   (`unchecked`, and `--require-all-properties`). The session goes on.
@@ -34,7 +38,8 @@
 //!   "system" | "environment", "seen": "logged" | "hidden"}`: which a driver gives, and which
 //!   it waits for.
 //!
-//! The answers `took`, `enabled`, `owes`, `mark`, `rewind`, `roles` and `reset` are `{"outcome": {"kind": .., ..}}`; the rest
+//! The answers `took`, `enabled`, `answers`, `owes`, `mark`, `rewind`, `roles` and `reset` are
+//! `{"outcome": {"kind": .., ..}}`; the rest
 //! are trace reports, whose `outcome.kind` says what they are. A request the session can't
 //! read is answered with an `error` and changes nothing. Lines are numbered from 1 by the
 //! order pushed, the line a request asks about the next.
@@ -155,10 +160,14 @@ enum Op {
     Rewind,
     /// Each step action's role (F0011).
     Roles,
+    /// `peek` of each line of a list, probes tried from the same state.
+    Peeks,
+    /// `enabled` of each line of a list.
+    Enableds,
 }
 
 impl Op {
-    const ALL: [(&str, Op); 9] = [
+    const ALL: [(&str, Op); 11] = [
         ("push", Op::Push),
         ("peek", Op::Peek),
         ("enabled", Op::Enabled),
@@ -168,6 +177,8 @@ impl Op {
         ("mark", Op::Mark),
         ("rewind", Op::Rewind),
         ("roles", Op::Roles),
+        ("peeks", Op::Peeks),
+        ("enableds", Op::Enableds),
     ];
 
     /// The requests, for an error that lists them.
@@ -176,14 +187,24 @@ impl Op {
     }
 }
 
+/// What a request names: none, one line, or a list of them (`peeks`, `enableds`).
+enum Lines {
+    None,
+    One(Event),
+    Many(Vec<Event>),
+}
+
 impl Run<'_> {
     /// The answer to one request, a line of JSON.
     fn answer(&mut self, request: &str) -> String {
         match self.read(request) {
-            Ok((op, line)) => {
-                let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.ask(op, line.as_ref())
-                }));
+            Ok((op, lines)) => {
+                let asked =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match lines {
+                        Lines::None => self.ask(op, None),
+                        Lines::One(line) => self.ask(op, Some(&line)),
+                        Lines::Many(lines) => self.ask_many(op, &lines),
+                    }));
                 match asked {
                     Ok(answer) => {
                         if answer.contains("out of memory") {
@@ -223,8 +244,8 @@ impl Run<'_> {
         }
     }
 
-    /// The request's op, and its line for those that take one.
-    fn read(&self, request: &str) -> Result<(Op, Option<Event>), String> {
+    /// The request's op, and its line or lines for those that take them.
+    fn read(&self, request: &str) -> Result<(Op, Lines), String> {
         // The line stays text: `trace_line` reads it, so it is parsed once.
         let object: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
             serde_json::from_str(request)
@@ -238,22 +259,65 @@ impl Run<'_> {
         };
         if op == Op::Owes(Last::Line) {
             return match value.get() {
-                "true" => Ok((op, None)),
-                "\"idle\"" => Ok((Op::Owes(Last::Idle), None)),
+                "true" => Ok((op, Lines::None)),
+                "\"idle\"" => Ok((Op::Owes(Last::Idle), Lines::None)),
                 other => Err(format!("owes is true or \"idle\", not {other}")),
             };
         }
         if matches!(op, Op::Finish | Op::Reset | Op::Mark | Op::Rewind | Op::Roles) {
-            return Ok((op, None));
+            return Ok((op, Lines::None));
         }
         let first = self.events.is_empty();
-        if op == Op::Enabled && first {
-            return Err("enabled asks after the initial state: push it first".into());
+        if matches!(op, Op::Enabled | Op::Peeks | Op::Enableds) && first {
+            return Err(format!("{key} asks after the initial state: push it first"));
         }
         let number = self.events.len() as u32 + 1;
-        let event = spock_types::trace_line(self.program, value.get(), number, first)
-            .map_err(|d| format!("line {number}: {}", d.message))?;
-        Ok((op, Some(event)))
+        let line = |text: &str| {
+            spock_types::trace_line(self.program, text, number, first)
+                .map_err(|d| format!("line {number}: {}", d.message))
+        };
+        if matches!(op, Op::Peeks | Op::Enableds) {
+            let texts: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(value.get())
+                .map_err(|e| format!("{key} takes a list of lines: {e}"))?;
+            let events = texts.iter().map(|t| line(t.get())).collect::<Result<_, _>>()?;
+            return Ok((op, Lines::Many(events)));
+        }
+        Ok((op, Lines::One(line(value.get())?)))
+    }
+
+    /// The answer to `peeks` or `enableds`: `{"outcome": {"kind": "answers"}, "answers":
+    /// [..]}`, each answer the one `peek` or `enabled` gives of that line. The session asks
+    /// the engine of them together, and each one alone only where that can't say (a peek
+    /// refused, which needs its report, or a step that stops).
+    fn ask_many(&mut self, op: Op, lines: &[Event]) -> String {
+        let Some(session) = self.session.as_mut() else {
+            let message = "the session couldn't open again after it failed";
+            return outcome(json!({"kind": "error", "message": message}));
+        };
+        let answers: Vec<String> = match op {
+            Op::Peeks => {
+                let took = session.peek_many(lines);
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(k, event)| match took.as_ref().and_then(|t| t[k]) {
+                        Some(states) => {
+                            outcome(json!({"kind": "took", "line": event.line, "states": states}))
+                        }
+                        None => self.ask(Op::Peek, Some(event)),
+                    })
+                    .collect()
+            }
+            _ => match session.enabled_many(lines) {
+                Ok(enabled) => lines
+                    .iter()
+                    .zip(enabled)
+                    .map(|(event, enabled)| enabled_answer(event, &enabled))
+                    .collect(),
+                Err(_) => lines.iter().map(|event| self.ask(Op::Enabled, Some(event))).collect(),
+            },
+        };
+        format!("{{\"outcome\":{{\"kind\":\"answers\"}},\"answers\":[{}]}}", answers.join(","))
     }
 
     fn ask(&mut self, op: Op, line: Option<&Event>) -> String {
@@ -281,13 +345,7 @@ impl Run<'_> {
                 }
             }
             (Op::Enabled, Some(event)) => match session.enabled(event) {
-                Ok(enabled) => outcome(json!({
-                    "kind": "enabled",
-                    "line": event.line,
-                    "holds": holds(enabled.holds),
-                    "enabled": enabled.enabled,
-                    "candidates": enabled.candidates,
-                })),
+                Ok(enabled) => enabled_answer(event, &enabled),
                 Err(outcome) => {
                     let report = Report {
                         matched: session.matched(),
@@ -353,6 +411,7 @@ impl Run<'_> {
                 outcome(json!({"kind": "roles", "roles": json::roles_json(self.program)}))
             }
             (Op::Push | Op::Peek | Op::Enabled, None) => unreachable!("read gives it a line"),
+            (Op::Peeks | Op::Enableds, _) => unreachable!("ask_many answers them"),
         }
     }
 
@@ -397,4 +456,15 @@ fn holds(holds: Holds) -> &'static str {
 /// An answer that is only an outcome.
 fn outcome(outcome: Json) -> String {
     json!({"outcome": outcome}).to_string()
+}
+
+/// `enabled`'s answer for `event`.
+fn enabled_answer(event: &Event, enabled: &spock_engine::trace::Enabled) -> String {
+    outcome(json!({
+        "kind": "enabled",
+        "line": event.line,
+        "holds": holds(enabled.holds),
+        "enabled": enabled.enabled,
+        "candidates": enabled.candidates,
+    }))
 }
