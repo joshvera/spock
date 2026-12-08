@@ -225,6 +225,17 @@ impl<'s> Heap<'s> {
         Heap { store: writer.store(), writer, scratch: Vec::new() }
     }
 
+    /// [`Heap::new`], with the scratch buffer of an earlier heap: [`Heap::scratch`].
+    pub fn reuse(writer: StoreWriter<'s>, scratch: Vec<Word>) -> Heap<'s> {
+        Heap { store: writer.store(), writer, scratch }
+    }
+
+    /// The heap's scratch buffer, for [`Heap::reuse`]; its writer goes, and the next one on
+    /// its arena starts where it left off.
+    pub fn scratch(self) -> Vec<Word> {
+        self.scratch
+    }
+
     pub fn cmp(&self, a: Word, b: Word) -> Ordering {
         cmp(self.store, a, b)
     }
