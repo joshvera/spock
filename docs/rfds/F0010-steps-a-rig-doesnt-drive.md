@@ -393,8 +393,7 @@ StopsEarly's deviation runs in 98 of 120 runs and is never killed, a delay the m
   subset.
 - **Delays the model allows.** S3, both times.
 - **Obligations behind hidden choices** come out `Some`, inconclusive. RFD0008's remedy
-  applies: log more. On the relay, 8.9% of clean waits stay inconclusive, all for a request
-  the log can't tell in flight from lost.
+  applies: log more. On the relay, 8.9% of clean waits stay inconclusive.
 - **An unnamed line may follow any step.** RFD0008's unnamed line lets the system have taken a
   visible step too, so an idle line's frontier can be wider than "hidden steps only" (188 of
   8,164 idle queries in `owes_diff`): `All` and `None` get rarer, never wrong.
