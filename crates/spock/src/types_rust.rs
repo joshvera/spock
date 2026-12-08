@@ -269,13 +269,14 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
          \x20   }\n}\n\n",
     );
     let consts = crate::inputs::constants(program);
+    let bound = crate::inputs::bound(program, consts.as_deref());
     let mut listed = Vec::new();
     let mut omitted = Vec::new();
     for action in &steps {
         let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
         let tys: Vec<_> =
             action.locals[skip..action.params as usize].iter().map(|l| l.ty).collect();
-        match crate::inputs::domains(program, consts.as_deref(), &tys) {
+        match crate::inputs::domains(program, consts.as_deref(), &tys, bound.get(&action.name)) {
             Ok(domains) => listed.push(serde_json::json!([action.name, domains])),
             Err(why) => omitted.push(format!("({}, {})", quote(&action.name), quote(&why))),
         }
