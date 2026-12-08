@@ -574,7 +574,7 @@ impl Model {
             let enabled =
                 owes::enabled(obligations, vm, heap, &cur).map_err(|e| error(e.message))?;
             graph.enabled.push(enabled);
-            let mut to = Vec::new();
+            let mut to: Vec<Box<[Word]>> = Vec::new();
             if self.any_environment {
                 grow(&self.store);
                 let environment = &self.environment;
@@ -584,7 +584,7 @@ impl Model {
                     let site = &sites[emitted.site as usize];
                     if environment[site.action as usize] && succ != &cur[..] {
                         whole &= emitted.overflow.is_none();
-                        if !to.iter().any(|t: &Box<[Word]>| t[..] == *succ) {
+                        if !to.iter().any(|t| t[..] == *succ) {
                             to.push(Box::from(succ));
                         }
                     }
