@@ -25,6 +25,7 @@
 
 mod arms;
 mod cases;
+mod cover_walks;
 mod generate;
 mod inputs;
 mod lint_arms;
@@ -199,13 +200,44 @@ struct CheckArgs {
     /// state space: a goal is reached when the walk passes a state where it holds. Nothing
     /// is complete, so a goal the walk misses is `budget_exhausted`. Goal ids are the
     /// search's. Measures how often walks reach what covers aim at (eval 3c's reach gate).
-    #[arg(long, value_name = "SEED", requires = "cover")]
+    /// The JSON report adds `walk`: what each step was offered and took.
+    #[arg(long, value_name = "SEED", requires = "cover", group = "walks")]
     walk_seed: Option<u64>,
+    /// `--walk-seed` for many seeds in one run, `A..B` (B left out) or `A..=B`: the goals
+    /// are generated and compiled once, then each walk is taken. Prints one JSON line per
+    /// seed, in order, each the report `--walk-seed` gives for that seed alone (`seconds`
+    /// aside: a walk's own time, the first's with the goals' generation). Needs `--json`.
+    #[arg(
+        long,
+        value_name = "A..B",
+        value_parser = cover_walks::parse_seeds,
+        requires_all = ["cover", "json"],
+        group = "walks",
+        conflicts_with = "cases"
+    )]
+    walk_seeds: Option<cover_walks::Seeds>,
+    /// As `--walk-seeds`, with each walk read from FILE (`-` for stdin), one JSON object a
+    /// line: `{"seed": S, "steps": N, "weights": {"ACTION": N}}`, where `steps` and `weights`
+    /// default to `--walk-steps` and `--walk-weight`. For walks with weights of their own.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires_all = ["cover", "json"],
+        group = "walks",
+        conflicts_with = "cases"
+    )]
+    walk_plans: Option<PathBuf>,
+    /// With `--walk-seeds` or `--walk-plans`, print each walk's line without witnesses:
+    /// `{"seed", "outcome", "reached": [goal ids], "walk"}`, `reached` being the ids of the
+    /// goals the full report gives as reached (an action's when the walk takes it), in its
+    /// order. Its lines are about a hundredth the size of the full report's.
+    #[arg(long, requires = "walks")]
+    walk_brief: bool,
     /// The walk's most steps, with `--walk-seed`.
-    #[arg(long, value_name = "N", default_value_t = 60, requires = "walk_seed")]
+    #[arg(long, value_name = "N", default_value_t = 60, requires = "walks")]
     walk_steps: u32,
     /// The walk's action weights, `ACTION=N`, with `--walk-seed` (as `spock walk --weight`).
-    #[arg(long = "walk-weight", value_name = "ACTION=N", requires = "walk_seed")]
+    #[arg(long = "walk-weight", value_name = "ACTION=N", requires = "walks")]
     walk_weights: Vec<String>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
     #[arg(long)]
@@ -343,31 +375,34 @@ fn check(args: CheckArgs) -> ExitCode {
     }
     if !args.cover.is_empty() {
         let cases = args.cases.as_deref();
-        let walk = match args.walk_seed {
-            None => None,
-            Some(seed) => match walk_cmd::parse_weights(&program, &args.walk_weights) {
-                Ok(weights) => Some(spock_engine::walk::Walk {
-                    seed,
-                    steps: args.walk_steps,
-                    weights,
-                    ..Default::default()
-                }),
-                Err(message) => {
-                    eprintln!("spock check: {message}");
-                    return ExitCode::from(SPEC_ERROR);
-                }
-            },
+        if args.walk_brief && args.walk_seed.is_some() {
+            eprintln!("spock check: --walk-brief is for --walk-seeds and --walk-plans");
+            return ExitCode::from(SPEC_ERROR);
+        }
+        let plan = cover_walks::Plan {
+            seed: args.walk_seed,
+            seeds: args.walk_seeds,
+            plans: args.walk_plans,
+            steps: args.walk_steps,
+            weights: args.walk_weights,
         };
-        return check_cover(
-            spec,
-            &source,
-            &program,
-            &options,
-            &args.cover,
-            cases,
-            args.json,
-            walk.as_ref(),
-        );
+        let walks = match plan.walks(&program) {
+            Ok(walks) => walks,
+            Err(message) => {
+                eprintln!("spock check: {message}");
+                return ExitCode::from(SPEC_ERROR);
+            }
+        };
+        if let Some(walks) = walks {
+            let cover = families(&args.cover);
+            let out = match (args.json, args.walk_brief) {
+                (_, true) => cover_walks::Out::Brief,
+                (true, false) => cover_walks::Out::Json,
+                (false, false) => cover_walks::Out::Text,
+            };
+            return cover_walks::run(spec, &source, &program, &options, &cover, &walks, out);
+        }
+        return check_cover(spec, &source, &program, &options, &args.cover, cases, args.json);
     }
     if args.arms {
         return check_arms(spec, &source, &program, &options, args.json);
@@ -427,7 +462,6 @@ fn check_arms(
 
 /// `spock check --cover`: the model's answer, then every family asked for, from one search
 /// of their goals together (RFD0016).
-#[allow(clippy::too_many_arguments)]
 fn check_cover(
     spec: &str,
     source: &str,
@@ -436,25 +470,11 @@ fn check_cover(
     cover: &[Cover],
     cases: Option<&std::path::Path>,
     json_out: bool,
-    walk: Option<&spock_engine::walk::Walk>,
 ) -> ExitCode {
     use spock_engine::cover::Family;
-    let mut families: Vec<Family> = cover
-        .iter()
-        .flat_map(|c| match c {
-            Cover::Actions => vec![Family::Actions],
-            Cover::Guards => vec![Family::Guards],
-            Cover::Conditions => vec![Family::Conditions],
-            Cover::Writes => vec![Family::Writes],
-        })
-        .collect();
-    families.sort();
-    families.dedup();
+    let families = families(cover);
     let started = std::time::Instant::now();
-    let searched = match walk {
-        Some(w) => spock_engine::cover::cover_by_walk(program, options, &families, w),
-        None => spock_engine::cover::cover(program, options, &families),
-    };
+    let searched = spock_engine::cover::cover(program, options, &families);
     let (report, covered) = match searched {
         // The goals' search failed: report it, as a failed check, with no coverage.
         (_, Some(spock_engine::cover::Covered { failure: Some(failed), .. })) => (failed, None),
@@ -464,68 +484,13 @@ fn check_cover(
     let cover_seconds = started.elapsed().as_secs_f64();
     let color = in_color(&std::io::stdout());
     let sources = Sources { spec, source, program, files: &spock_report::Disk, color };
-    let text_of = |span| require_text(&sources, span);
-    let location = || match &report.outcome {
-        Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
-        _ => None,
+    let mut value = match cover_value(&sources, &report, covered.as_ref(), cover_seconds) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::from(SPEC_ERROR);
+        }
     };
-    let actions = covered.as_ref().map(|c| &c.actions);
-    let mut value: serde_json::Value =
-        serde_json::from_str(&json::coverage_report(spec, program, &report, actions, location()))
-            .expect("a report is JSON");
-    if let (Some(c), Some(cov)) =
-        (&covered, value.get_mut("coverage").and_then(|c| c.as_object_mut()))
-    {
-        // Each family's goals, as its own report gives them.
-        let family = |text: String, key: &str| -> serde_json::Value {
-            let v: serde_json::Value = serde_json::from_str(&text).expect("a report is JSON");
-            v["coverage"][key].clone()
-        };
-        if let Some(guards) = &c.guards {
-            let entries: Vec<json::RequireEntry<'_>> = guards
-                .iter()
-                .map(|goal| json::RequireEntry {
-                    goal,
-                    text: require_text(&sources, goal.span),
-                    location: span_location(&sources, goal.span),
-                })
-                .collect();
-            let text = json::requires_report(spec, program, &report, actions, &entries, None);
-            cov.insert("guards".into(), family(text, "guards"));
-        }
-        if let Some(decisions) = &c.conditions {
-            let text =
-                json::conditions_report(spec, program, &report, actions, decisions, &text_of, None);
-            cov.insert("conditions".into(), family(text, "conditions"));
-        }
-        if let Some(writes) = &c.writes {
-            let entries: Vec<json::WriteEntry<'_>> = writes
-                .iter()
-                .map(|goal| json::WriteEntry {
-                    goal,
-                    text: require_text(&sources, goal.span),
-                    location: span_location(&sources, goal.span),
-                })
-                .collect();
-            let text = json::writes_report(spec, program, &report, actions, &entries, None);
-            cov.insert("writes".into(), family(text, "writes"));
-        }
-        cov.insert("searches".into(), c.searches.into());
-        cov.insert("seconds".into(), cover_seconds.into());
-        cov.insert("truncated".into(), truncated_json(program, &c.truncated));
-        let unsupported: Vec<serde_json::Value> = c
-            .unsupported
-            .iter()
-            .map(|(f, why)| serde_json::json!({"family": family_key(*f), "reason": why.as_str()}))
-            .collect();
-        cov.insert("unsupported".into(), unsupported.into());
-    }
-    if let Some(cov) = value.get_mut("coverage").filter(|c| c.is_object())
-        && let Err(message) = cases::add_ids(&program.model.name, cov)
-    {
-        eprintln!("error: {message}");
-        return ExitCode::from(SPEC_ERROR);
-    }
     let mut written = None;
     if let (Some(dir), Some(c)) = (cases, &covered) {
         // Every run covers the actions.
@@ -559,30 +524,7 @@ fn check_cover(
         }
         println!("{}", serde_json::to_string(&value).expect("a report is JSON"));
     } else {
-        print!("{}", spock_report::check(&sources, &report));
-        // A search that refused the model has nothing to say about goals.
-        if let Some(c) = &covered {
-            print!("{}", coverage_text(program, &c.actions));
-            if let Some(guards) = &c.guards {
-                print!("{}", requires_text(&sources, program, guards));
-            }
-            if let Some(decisions) = &c.conditions {
-                print!("{}", conditions_text(program, decisions, &text_of));
-            }
-            if let Some(writes) = &c.writes {
-                print!("{}", writes_text(&sources, program, writes));
-            }
-            for t in &c.truncated {
-                println!("{}", truncated_text(program, t));
-            }
-            for (f, _) in &c.unsupported {
-                println!(
-                    "coverage: {} unsupported under step constraints: a taken input's step \
-                     isn't checked against them yet (F0005)",
-                    family_key(*f)
-                );
-            }
-        }
+        print!("{}", cover_text(&sources, &report, covered.as_ref()));
     }
     if let Some(w) = written.as_ref().filter(|w| !w.conflicts.is_empty()) {
         eprintln!(
@@ -596,6 +538,133 @@ fn check_cover(
         return ExitCode::from(cases::CASE_CONFLICT);
     }
     ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+}
+
+/// The families `--cover` asks for, in order, each once.
+fn families(cover: &[Cover]) -> Vec<spock_engine::cover::Family> {
+    use spock_engine::cover::Family;
+    let mut families: Vec<Family> = cover
+        .iter()
+        .map(|c| match c {
+            Cover::Actions => Family::Actions,
+            Cover::Guards => Family::Guards,
+            Cover::Conditions => Family::Conditions,
+            Cover::Writes => Family::Writes,
+        })
+        .collect();
+    families.sort();
+    families.dedup();
+    families
+}
+
+/// The JSON report of `spock check --cover`: the model's answer, then each family's goals,
+/// with goal ids. `seconds`: every search the coverage took.
+fn cover_value(
+    sources: &Sources<'_>,
+    report: &spock_engine::Report,
+    covered: Option<&spock_engine::cover::Covered>,
+    cover_seconds: f64,
+) -> Result<serde_json::Value, String> {
+    let (spec, program) = (sources.spec, sources.program);
+    let text_of = |span| require_text(sources, span);
+    let location = || match &report.outcome {
+        Outcome::Error { span: Some(span), .. } => span_location(sources, *span),
+        _ => None,
+    };
+    let actions = covered.map(|c| &c.actions);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&json::coverage_report(spec, program, report, actions, location()))
+            .expect("a report is JSON");
+    if let (Some(c), Some(cov)) =
+        (covered, value.get_mut("coverage").and_then(|c| c.as_object_mut()))
+    {
+        // Each family's goals, as its own report gives them.
+        let family = |text: String, key: &str| -> serde_json::Value {
+            let v: serde_json::Value = serde_json::from_str(&text).expect("a report is JSON");
+            v["coverage"][key].clone()
+        };
+        if let Some(guards) = &c.guards {
+            let entries: Vec<json::RequireEntry<'_>> = guards
+                .iter()
+                .map(|goal| json::RequireEntry {
+                    goal,
+                    text: require_text(sources, goal.span),
+                    location: span_location(sources, goal.span),
+                })
+                .collect();
+            let text = json::requires_report(spec, program, report, actions, &entries, None);
+            cov.insert("guards".into(), family(text, "guards"));
+        }
+        if let Some(decisions) = &c.conditions {
+            let text =
+                json::conditions_report(spec, program, report, actions, decisions, &text_of, None);
+            cov.insert("conditions".into(), family(text, "conditions"));
+        }
+        if let Some(writes) = &c.writes {
+            let entries: Vec<json::WriteEntry<'_>> = writes
+                .iter()
+                .map(|goal| json::WriteEntry {
+                    goal,
+                    text: require_text(sources, goal.span),
+                    location: span_location(sources, goal.span),
+                })
+                .collect();
+            let text = json::writes_report(spec, program, report, actions, &entries, None);
+            cov.insert("writes".into(), family(text, "writes"));
+        }
+        cov.insert("searches".into(), c.searches.into());
+        cov.insert("seconds".into(), cover_seconds.into());
+        cov.insert("truncated".into(), truncated_json(program, &c.truncated));
+        let unsupported: Vec<serde_json::Value> = c
+            .unsupported
+            .iter()
+            .map(|(f, why)| serde_json::json!({"family": family_key(*f), "reason": why.as_str()}))
+            .collect();
+        cov.insert("unsupported".into(), unsupported.into());
+    }
+    if let Some(cov) = value.get_mut("coverage").filter(|c| c.is_object())
+        && let Err(message) = cases::add_ids(&program.model.name, cov)
+    {
+        return Err(message);
+    }
+    Ok(value)
+}
+
+/// `spock check --cover` for a terminal.
+fn cover_text(
+    sources: &Sources<'_>,
+    report: &spock_engine::Report,
+    covered: Option<&spock_engine::cover::Covered>,
+) -> String {
+    use std::fmt::Write as _;
+    let program = sources.program;
+    let text_of = |span| require_text(sources, span);
+    let mut text = spock_report::check(sources, report);
+    // A search that refused the model has nothing to say about goals.
+    if let Some(c) = covered {
+        text.push_str(&coverage_text(program, &c.actions));
+        if let Some(guards) = &c.guards {
+            text.push_str(&requires_text(sources, program, guards));
+        }
+        if let Some(decisions) = &c.conditions {
+            text.push_str(&conditions_text(program, decisions, &text_of));
+        }
+        if let Some(writes) = &c.writes {
+            text.push_str(&writes_text(sources, program, writes));
+        }
+        for t in &c.truncated {
+            let _ = writeln!(text, "{}", truncated_text(program, t));
+        }
+        for (f, _) in &c.unsupported {
+            let _ = writeln!(
+                text,
+                "coverage: {} unsupported under step constraints: a taken input's step \
+                 isn't checked against them yet (F0005)",
+                family_key(*f)
+            );
+        }
+    }
+    text
 }
 
 /// A family's key in a coverage report.
