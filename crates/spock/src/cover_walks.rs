@@ -158,13 +158,11 @@ pub enum Out {
     Brief,
 }
 
-/// The ids of the goals a coverage report gives as reached, in its order: every action it
-/// lists (a walk's are the ones it took), then each guard and write whose
-/// status is `reached`.
+/// The ids of the goals a coverage report gives as reached, in its order: each guard and
+/// write whose status is `reached`.
 fn reached(coverage: &serde_json::Value) -> Vec<serde_json::Value> {
     let entries = |key: &str| coverage[key].as_array().cloned().unwrap_or_default();
-    let mut ids: Vec<serde_json::Value> =
-        entries("actions").iter().map(|a| a["id"].clone()).collect();
+    let mut ids: Vec<serde_json::Value> = Vec::new();
     let is_reached = |g: &&serde_json::Value| g["status"] == "reached";
     ids.extend(entries("guards").iter().filter(is_reached).map(|g| g["id"].clone()));
     ids.extend(entries("writes").iter().filter(is_reached).map(|g| g["id"].clone()));

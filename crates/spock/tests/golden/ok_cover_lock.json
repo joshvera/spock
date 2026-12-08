@@ -5,7 +5,6 @@
       "actions": [
         {
           "action": "State::step",
-          "id": "1829031a8a34",
           "trace": [
             {
               "action": null,

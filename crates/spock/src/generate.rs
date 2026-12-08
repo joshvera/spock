@@ -22,7 +22,8 @@ pub struct Args {
     /// Resolve every `use` from DIR instead of the entry's inferred source root.
     #[arg(long, value_name = "DIR")]
     root: Option<std::path::PathBuf>,
-    /// Model coverage criteria; actions are always included. Conditions/values are unsupported.
+    /// Model coverage criteria. Action goals left the fork's trunk (Dec 8, branch
+    /// `exp/actions`); conditions and values are unsupported.
     #[arg(long, value_enum, value_delimiter = ',', default_value = "guards,writes")]
     criteria: Vec<Criterion>,
     /// Search the listed opportunities, retaining ones the budget cannot reach.
@@ -39,7 +40,6 @@ pub struct Args {
 
 #[derive(clap::ValueEnum, Clone, Copy)]
 enum Criterion {
-    Actions,
     Guards,
     Writes,
 }
@@ -47,7 +47,6 @@ enum Criterion {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
-    Action,
     Guard,
     Write,
 }
@@ -245,28 +244,6 @@ fn replay(
 fn candidates(context: &Context<'_>, covered: &Covered, searched: bool) -> Vec<Candidate> {
     let program = context.program;
     let mut out = Vec::new();
-    for id in &covered.actions.unreachable {
-        let a = &program.actions[id.index()];
-        out.push(context.candidate(
-            *id,
-            Kind::Action,
-            "action",
-            a.span,
-            json!({}),
-            if searched { missed(&covered.actions) } else { Search::NotSearched },
-        ));
-    }
-    for (id, trace) in &covered.actions.witnesses {
-        let a = &program.actions[id.index()];
-        out.push(context.candidate(
-            *id,
-            Kind::Action,
-            "action",
-            a.span,
-            json!({}),
-            replay(program, trace, None, Expectation::Allowed),
-        ));
-    }
     for g in covered.guards.iter().flatten() {
         let suffix =
             format!("guard{}{}", g.index, g.part.map(|p| format!(".part{p}")).unwrap_or_default());
@@ -391,7 +368,6 @@ fn search_inventory(
                     *candidate = searched;
                 } else {
                     let family = match candidate.kind {
-                        Kind::Action => Family::Actions,
                         Kind::Guard => Family::Guards,
                         Kind::Write => Family::Writes,
                     };
@@ -435,7 +411,6 @@ fn generate(args: &Args) -> Result<Generated, String> {
         .criteria
         .iter()
         .map(|c| match c {
-            Criterion::Actions => Family::Actions,
             Criterion::Guards => Family::Guards,
             Criterion::Writes => Family::Writes,
         })

@@ -14,7 +14,7 @@
 //!   the budget stops either search, the states each found within the deepest level both
 //!   finished are compared instead (`at_depth`).
 //! - `dead-action` (warning, `spec-bug`): an action of `next` no reachable state takes, from
-//!   `spock check --cover actions`. Its implementation goes untested.
+//!   the `unreachable` list of `spock check --cover guards`. Its implementation goes untested.
 //! - `redundant-guard` (note, `simplify`): a `require` that never alone refuses its action in
 //!   any reachable state, from `spock check --cover guards`, while the action is taken, and
 //!   whose deletion leaves the answer, the states and the transitions as they were
@@ -182,13 +182,13 @@ fn undeclared(
     }
 }
 
-/// `dead-action` and `redundant-guard` from `spock check --cover actions,guards --json`, run
+/// `dead-action` and `redundant-guard` from `spock check --cover guards --json`, run
 /// as its own process so the goals are the ones the coverage report and its cases name.
 fn coverage_lints(spec: &str, program: &Program, budget: u64) -> Vec<Lint> {
     let model = &program.model.name;
     let output = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
-            .args(["check", spec, "--model", model, "--cover", "actions,guards", "--json"])
+            .args(["check", spec, "--model", model, "--cover", "guards", "--json"])
             .args(["--no-cache", "--max-distinct", &budget.to_string()])
             .output()
     });
@@ -210,7 +210,7 @@ fn coverage_lints(spec: &str, program: &Program, budget: u64) -> Vec<Lint> {
                 })
             ),
             format!(
-                "run `spock check {spec} --model {model} --cover actions,guards` and fix \
+                "run `spock check {spec} --model {model} --cover guards` and fix \
                      what stops it"
             ),
         )];
@@ -234,12 +234,16 @@ fn coverage_lints(spec: &str, program: &Program, budget: u64) -> Vec<Lint> {
             lints.push(dead_action(program, name, constrained || within));
         }
     }
-    let taken: Vec<&str> = coverage["actions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| a["action"].as_str())
+    // The search is complete here, so an action of `next` it didn't list as unreachable is
+    // one a reachable state takes.
+    let missed: Vec<&str> = ["unreachable", "unreachable_within_constraints"]
+        .iter()
+        .flat_map(|k| coverage[*k].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
         .collect();
+    let steps = spock_engine::trace::step_actions(program);
+    let taken: Vec<&str> =
+        steps.iter().map(String::as_str).filter(|a| !missed.contains(a)).collect();
     // A guard goal no state meets is a candidate; the guard is redundant only where deleting
     // it changes nothing ([`crate::lint_guard`]).
     let mut models = None;
@@ -318,9 +322,7 @@ fn dead_action(program: &Program, name: &str, constrained: bool) -> Lint {
              guards` shows which `require` refuses it in every state), and fix it, or drop \
              {name} from `next` if the model is meant not to take it"
         ),
-        verify: format!(
-            "`spock check --cover actions` lists {name} with a witness, not under `unreachable`"
-        ),
+        verify: format!("`spock check --cover guards` no longer lists {name} under `unreachable`"),
         breaks: Vec::new(),
         measured: None,
     }

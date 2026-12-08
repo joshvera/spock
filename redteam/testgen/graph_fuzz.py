@@ -360,7 +360,7 @@ class Oracle:
 
     def owners(self):
         """Every action with requires of its own, and the plain actions and movers a step
-        can be named by (`--cover actions` names them)."""
+        can be named by (`coverage.actions` gives each a witness)."""
         named = sorted({p[0] for p in self.paths})
         owners = sorted({o for p in self.paths for o, _, _ in p[2] if o} | set(named))
         return named, owners
@@ -630,7 +630,9 @@ def check_cases(S, o, want, got, cases):
         return
     by_id = {g["id"]: k for k, g in got.items() if "id" in g}
     files = [f for f in os.listdir(cases) if f.endswith(".json") and f != "goals.json"]
-    n_reached = sum(1 for k, g in got.items() if g.get("status", "reached") == "reached")
+    # An action's witness is in the report but is no goal (Dec 8): it gets no case file.
+    n_reached = sum(1 for k, g in got.items()
+                    if k[0] != "action" and g.get("status", "reached") == "reached")
     if len(files) != n_reached:
         S.bad("CASE", f"{len(files)} case files for {n_reached} reached goals")
     for f in sorted(files):

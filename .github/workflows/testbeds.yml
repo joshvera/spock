@@ -79,16 +79,16 @@ env:
   BASELINE_REF: b8f68b359413164983c49b827f05b132a0475509
   # The testbeds' commits, pinned so a testbed push can't change this branch's result.
   # Bump them in the commit that needs a newer testbed.
-  # 9ae3b42 is 34f1f12 with the specs moved to RFD0019's `exists`, and af0021e is 90bc423
-  # with the same move (testbed branches claude/project-thread-2mekg9).
-  TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
-  RAFT_TESTBED_REF: 0666b53bcb0805251c6e94928ff9968fc2b2b89b
+  # 0e0d136 and 65c9b3b are the testbeds' main with action goals gone (conformance-testbed
+  # PR 36, raft-vote-testbed PR 11; `--cover actions` left this branch on Dec 8) and
+  # uniform harness walks (conformance-testbed PR 37), action witnesses read from `--cover guards` (PR 38).
+  TESTBED_REF: 2cf9520447094d83595f24429a8c930696990043
+  RAFT_TESTBED_REF: 65c9b3b6d5533bb141c40ecfe697b210b8f969ec
   # The testbed before that move, in the syntax b8f68b3 reads: the verdicts job runs the
   # baseline on it and the candidate on TESTBED_REF.
   TESTBED_BASELINE_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
   # The shrinker's golden lengths need the testbed's typed shrinker (testbed PR 14).
-  # Fold into TESTBED_REF once that is past it.
-  SHRINK_TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
+  SHRINK_TESTBED_REF: 2cf9520447094d83595f24429a8c930696990043
   # `spock walk`'s default is W60's derived weights; the pinned testbeds' harness walks
   # (shrinker seeds, golden pins) are uniform walks, which its SPOCK_WALK_ARGS hook keeps.
   SPOCK_WALK_ARGS: --uniform
@@ -405,7 +405,7 @@ jobs:
           paxos=testbed/specs/paxos/paxos.spock:three_acceptors
           multipaxos=testbed/specs/multipaxos/multipaxos.spock:small
           sensor=spock/examples/sensor_trace.spock:hidden_samples
-          for cover in actions guards writes actions,guards,writes; do
+          for cover in guards writes guards,writes; do
             extra="$paxos $sensor"
             case "$cover" in *writes*) ;; *) extra="$extra $multipaxos" ;; esac
             echo "### --cover $cover" >> "$GITHUB_STEP_SUMMARY"

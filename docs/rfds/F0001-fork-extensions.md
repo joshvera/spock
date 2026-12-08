@@ -16,8 +16,7 @@ implementation's real state after each step, and never copies a state the model 
 
 Three pieces, none of which changes what a model means:
 
-1. **Goals from guards and writes.** `spock check --cover actions` gives a shortest behavior
-   ending in each action. `--cover guards` adds, for each `require` of an action `next`
+1. **Goals from guards and writes.** `spock check --cover guards` gives, for each `require` of an action `next`
    reaches (directly, or through the actions it tail-calls), a reachable state and arguments where that guard alone is false; a `require a &&
    b` counts as one guard per conjunct. `--cover writes` gives a
    state where each plausible wrong write would write something else. Every goal has a
@@ -144,9 +143,12 @@ probe; the test fails because no behavior of the model has the step `phase1b(a1,
 
 ### Goals
 
-`--cover actions` (built in 1060a8a): for each step action, a shortest behavior whose last
-step takes it, in the order TLC would find it; actions no behavior takes are listed as
-unreachable. Under a symmetry the search keeps, for each key, a real successor of a real
+The action search (built in 1060a8a as `--cover actions`): for each step action, a shortest
+behavior whose last step takes it, in the order TLC would find it; actions no behavior takes
+are listed as unreachable. Every `--cover` run does this search, and reports the unreachable
+actions and each action's witness (`coverage.actions`: the default walk's goal-path weights read
+them, testbed eval/RULE.md items 3 and 11); since Dec 8 these are no goals, with no ids and no
+cases (below). Under a symmetry the search keeps, for each key, a real successor of a real
 parent, so every witness is a behavior of the model, with its atoms; and a goal can't name an
 atom of a symmetric type, so a goal no kept state reaches is reached by no state. State and
 step constraints only prune: witnesses stay behaviors of the model, but a goal they leave
@@ -200,6 +202,13 @@ so the model's states don't change.
   failed the pre-registered bar, upstream spock dropped it, and its goal ids depended on the
   search budget (a run cut by `--max-distinct` then a full run conflicted, exit 21). It is
   kept on the branch `exp/conditions`, and returns only on new evidence.
+- action goals (`--cover actions`: a goal, witness and case file per action) were removed
+  (Dec 8): in the eval's addendum (testbed RULE.md item 18) they failed question B without
+  the hints target (detection delay 1.63 against a bar of 2.28). `--cover actions` exits 2;
+  the action search and its witnesses (`coverage.actions`) stay, since the guards' partners,
+  the model's answer, the `coverage.unreachable` list, the `dead-action` lint and the default
+  walk's goal-path weights use them. The family is kept on
+  the branch `exp/actions`, and returns only on new evidence.
 - an action that `next` reaches only through another's tail call (a PlusCal port's labels,
   which a `process` action calls) has guards too: a trace names the step by that innermost
   action, as TLC does. Its goal is met along the path of any action that calls it, with that
@@ -220,7 +229,7 @@ its own region, so one undefined branch doesn't hide another that is enabled. A 
 caught an undefined value says `"undefined": true` in the JSON; with no witness, that is
 why it may be unreachable.
 
-`--cover guards` implies `--cover actions`: each MC/DC goal's partner is the state where
+`--cover guards` runs the action search first: each MC/DC goal's partner is the state where
 every require holds, which is the action's witness. Goals and paths are orthogonal: any
 goal can be reached by any path strategy (see Future possibilities), and probes apply at
 every state a path reaches.

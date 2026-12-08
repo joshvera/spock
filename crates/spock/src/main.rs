@@ -119,18 +119,16 @@ enum Command {
 /// What `spock check --cover` covers.
 #[derive(clap::ValueEnum, Clone, Copy)]
 enum Cover {
-    /// Every action of `next`.
-    Actions,
-    /// Every action of `next`, and each of its guards (`require`s, a conjunction's parts
-    /// apart): a state where that guard alone disables an input (RFD0016). Unproven: the
-    /// testbed eval (3c and its addendum) had too few targets to show its witnesses find bugs
-    /// sooner than walks.
+    /// Each guard of each action of `next` (`require`s, a conjunction's parts apart): a
+    /// state where that guard alone disables an input (RFD0016). Unproven: the testbed eval
+    /// (3c and its addendum) had too few targets to show its witnesses find bugs sooner than
+    /// walks.
     Guards,
-    /// Every action of `next`, and each plausible wrong version of what it writes (a bound
-    /// off by one, max for min, a condition or update left out): a state where the action
-    /// takes an input and the wrong version would write something else (RFD0016). The
-    /// testbed eval's addendum found its witnesses find bugs sooner than walks; which wrong
-    /// versions matter, one operator at a time, is unproven.
+    /// Each plausible wrong version of what an action of `next` writes (a bound off by one,
+    /// max for min, a condition or update left out): a state where the action takes an input
+    /// and the wrong version would write something else (RFD0016). The testbed eval's
+    /// addendum found its witnesses find bugs sooner than walks; which wrong versions matter,
+    /// one operator at a time, is unproven.
     Writes,
 }
 
@@ -163,12 +161,13 @@ struct CheckArgs {
     /// Print the SMT-LIB2 transcript when running `--symbolic`.
     #[arg(long)]
     dump_smt: bool,
-    /// After a check that passes, find a shortest behavior ending in a step of each action of
-    /// `next`, and list the actions no reachable state takes: inputs for implementation tests
-    /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Under a symmetry each
-    /// witness is a real behavior; under constraints, what isn't reached is unreachable within
-    /// them, not unreachable. A comma-separated list (`--cover guards,writes`) finds
-    /// every family's goals in one search.
+    /// After a check that passes, find a shortest behavior to each goal of the families
+    /// listed, inputs for implementation tests (RFD0016), and list the actions no reachable
+    /// state takes. Runs on the CPU engine, without the cache. Under a symmetry each witness
+    /// is a real behavior; under constraints, what isn't reached is unreachable within them,
+    /// not unreachable. A comma-separated list (`--cover guards,writes`) finds every family's
+    /// goals in one search. (Action goals, `--cover actions`, left the trunk on Dec 8: branch
+    /// `exp/actions`.)
     #[arg(
         long,
         value_enum,
@@ -528,9 +527,8 @@ fn check_cover(
     };
     let mut written = None;
     if let (Some(dir), Some(c)) = (cases, &covered) {
-        // Every run covers the actions.
-        let names: Vec<&str> = std::iter::once(&Family::Actions)
-            .chain(&families)
+        let names: Vec<&str> = families
+            .iter()
             .map(|f| match f {
                 Family::Actions => "action",
                 Family::Guards => "guard",
@@ -580,7 +578,6 @@ fn families(cover: &[Cover]) -> Vec<spock_engine::cover::Family> {
     let mut families: Vec<Family> = cover
         .iter()
         .map(|c| match c {
-            Cover::Actions => Family::Actions,
             Cover::Guards => Family::Guards,
             Cover::Writes => Family::Writes,
         })
@@ -772,8 +769,8 @@ fn writes_text(
     text
 }
 
-/// `--cover actions` for a terminal: each action with the length of its shortest behavior,
-/// then the actions no reachable state takes. `--json` has the behaviors.
+/// `--cover` for a terminal: how many actions a reachable state takes, and those no
+/// reachable state takes.
 fn coverage_text(program: &Program, coverage: &spock_engine::Coverage) -> String {
     use std::fmt::Write as _;
     let name = |id: spock_ir::ActionId| program.actions[id.index()].name.as_str();
@@ -781,11 +778,6 @@ fn coverage_text(program: &Program, coverage: &spock_engine::Coverage) -> String
     let covered = coverage.witnesses.len();
     let total = covered + coverage.unreachable.len();
     let _ = writeln!(text, "coverage: {covered} of {total} actions have a step");
-    for (id, trace) in &coverage.witnesses {
-        let steps = trace.len().saturating_sub(1);
-        let _ =
-            writeln!(text, "  {}: {steps} step{}", name(*id), if steps == 1 { "" } else { "s" });
-    }
     let missed =
         spock_engine::Status::of(false, coverage.complete, coverage.constrained, coverage.depth)
             .missed("unreachable");

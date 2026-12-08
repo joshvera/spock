@@ -127,7 +127,7 @@ verdicts() {
     --extra "$T/specs/paxos/paxos.spock:three_acceptors" "$T/specs/multipaxos/multipaxos.spock:small"
   python3 redteam/perf/verdict_diff.py target/release/spock target/release/spock \
     --root . --no-bench --workers 1,4 --baseline-env SPOCK_PACK=0 \
-    --cover actions,guards,writes \
+    --cover guards,writes \
     --extra "$T/specs/paxos/paxos.spock:three_acceptors" "$T/specs/multipaxos/multipaxos.spock:small" \
             examples/sensor_trace.spock:hidden_samples
 }

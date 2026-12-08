@@ -80,9 +80,6 @@ fn goal_keys(coverage: &Value) -> Vec<(&'static str, Vec<String>)> {
     let s = |v: &Value| v.as_str().map(normalize).unwrap_or_else(|| v.to_string());
     let code = |v: &Value| v.as_str().map(canonical).unwrap_or_else(|| v.to_string());
     let mut keys = Vec::new();
-    for e in coverage["actions"].as_array().into_iter().flatten() {
-        keys.push(("action", vec![s(&e["action"])]));
-    }
     for e in coverage["guards"].as_array().into_iter().flatten() {
         keys.push(("guard", vec![s(&e["action"]), code(&e["condition"])]));
     }
@@ -137,12 +134,10 @@ pub(crate) fn add_ids(model: &str, coverage: &mut Value) -> Result<(), String> {
     // `get_mut`, not indexing: indexing a missing family would add it as `null`.
     let mut family =
         |key: &str| coverage.get_mut(key).and_then(Value::as_array_mut).map(std::mem::take);
-    let (mut actions, mut guards, mut writes) =
-        (family("actions"), family("guards"), family("writes"));
-    actions.iter_mut().flatten().for_each(&mut set);
+    let (mut guards, mut writes) = (family("guards"), family("writes"));
     guards.iter_mut().flatten().for_each(&mut set);
     writes.iter_mut().flatten().for_each(&mut set);
-    for (key, goals) in [("actions", actions), ("guards", guards), ("writes", writes)] {
+    for (key, goals) in [("guards", guards), ("writes", writes)] {
         if let Some(goals) = goals {
             coverage[key] = Value::Array(goals);
         }
@@ -188,9 +183,6 @@ fn goals(coverage: &Value) -> Vec<Goal> {
             inputs,
         })
     };
-    for e in coverage["actions"].as_array().into_iter().flatten() {
-        goal(e, &e["action"], "action", e["action"].clone(), Some(trace(e)));
-    }
     for e in coverage["guards"].as_array().into_iter().flatten() {
         let inputs = (!e["probe"].is_null()).then(|| {
             let mut steps = trace(e);

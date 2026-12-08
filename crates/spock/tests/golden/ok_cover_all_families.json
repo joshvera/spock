@@ -5,7 +5,6 @@
       "actions": [
         {
           "action": "State::read",
-          "id": "538d827eee36",
           "trace": [
             {
               "action": null,
@@ -51,7 +50,6 @@
         },
         {
           "action": "State::write",
-          "id": "ee43a5ae521b",
           "trace": [
             {
               "action": null,

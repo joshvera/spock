@@ -51,7 +51,9 @@ fn discovery_is_deterministic_and_does_not_search() {
     let v: Value = serde_json::from_slice(&one.stdout).unwrap();
     assert_eq!(v["search"]["performed"], false);
     assert!(v["search"]["model_check"].is_null());
-    assert!(ids(&v).iter().any(|id| id.starts_with("State::never.action.")));
+    assert!(ids(&v).iter().any(|id| id.starts_with("State::step.guard1.")));
+    // Action goals left the fork's trunk (Dec 8, branch exp/actions).
+    assert!(ids(&v).iter().all(|id| !id.contains(".action.")), "{v}");
     for c in v["opportunities"].as_array().unwrap() {
         assert_eq!(c["status"], "not_searched");
         assert!(c.get("replay").is_none());
@@ -71,13 +73,6 @@ fn search_and_budget_keep_every_id() {
     let capped = json(&path, &["--model", "base", "--search", "--max-distinct", "1"]);
     assert_eq!(ids(&planned), ids(&full));
     assert_eq!(ids(&planned), ids(&capped));
-    assert!(
-        full["opportunities"].as_array().unwrap().iter().any(|c| c["id"]
-            .as_str()
-            .unwrap()
-            .starts_with("State::never.action.")
-            && c["status"] == "unreachable")
-    );
     assert!(
         capped["opportunities"]
             .as_array()
@@ -129,7 +124,7 @@ fn unknown_ids_and_unsupported_criteria_are_not_empty_successes() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["id"].as_str().unwrap().starts_with("State::step.action."))
+        .find(|c| c["id"].as_str().unwrap().starts_with("State::step.guard1."))
         .unwrap();
     assert_eq!(action["status"], "unsupported");
     assert_eq!(action["reason"], "hidden_action");
@@ -297,7 +292,7 @@ fn typed_word_inputs_use_the_trace_encoding_not_rounded_json_numbers() {
     ",
     )
     .unwrap();
-    let v = json(&path, &["--model", "m", "--criteria", "actions", "--search"]);
+    let v = json(&path, &["--model", "m", "--criteria", "guards", "--search"]);
     let c = v["opportunities"]
         .as_array()
         .unwrap()

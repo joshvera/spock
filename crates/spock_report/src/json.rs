@@ -386,6 +386,9 @@ pub fn coverage_report(
     let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
     if let (Some(coverage), Some(map)) = (coverage, json.as_object_mut()) {
         let name = |id: spock_ir::ActionId| program.actions[id.index()].name.clone();
+        // Each action's shortest witness: not a goal (action goals left the trunk on Dec 8,
+        // branch `exp/actions`), but the default walk's goal-path weights read these paths
+        // (testbed eval/RULE.md items 3 and 11).
         let actions: Vec<serde_json::Value> = coverage
             .witnesses
             .iter()

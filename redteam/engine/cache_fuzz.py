@@ -336,7 +336,7 @@ class Seed:
         elif knob == "model":
             c.model = r.choice(self.models)
         else:
-            c.mode = r.choice(["check", "check", "test", "cover:actions", "cover:guards"])
+            c.mode = r.choice(["check", "check", "test", "cover:writes", "cover:guards"])
         return knob
 
     def do_worktree(self):

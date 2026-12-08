@@ -4,7 +4,7 @@ state counts, and depth, on the fasttlc benchmark's 14 models and on any extra
 `SPEC:MODEL` pairs (the testbeds' specs, say). A performance change must change none of
 them.
 
-    redteam/perf/verdict_diff.py BASELINE CANDIDATE [--workers 1,4] [--cover actions,guards]
+    redteam/perf/verdict_diff.py BASELINE CANDIDATE [--workers 1,4] [--cover guards,writes]
         [--root SPOCK_CHECKOUT] [--extra SPEC:MODEL ...] [--timeout SECONDS]
         [--baseline-env KEY=VALUE ...] [--baseline-sub NEW_PREFIX=OLD_PREFIX ...]
 
@@ -122,7 +122,7 @@ def main():
     ap.add_argument("candidate")
     ap.add_argument("--root", default=Path(__file__).resolve().parents[2])
     ap.add_argument("--workers", default="1,4")
-    ap.add_argument("--cover", default="", help="comma list, e.g. actions,guards")
+    ap.add_argument("--cover", default="", help="comma list, e.g. guards,writes")
     ap.add_argument("--extra", nargs="*", default=[], help="SPEC_PATH:MODEL pairs")
     ap.add_argument("--no-bench", action="store_true")
     ap.add_argument("--timeout", type=int, default=900)
