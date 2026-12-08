@@ -61,6 +61,11 @@ impl Plan {
             let at = || format!("--walk-plans {} line {}", path.display(), i + 1);
             let v: serde_json::Value =
                 serde_json::from_str(line).map_err(|e| format!("{}: {e}", at()))?;
+            // A misspelled key would leave its walk at the defaults without a word.
+            let keys = v.as_object().ok_or_else(|| format!("{}: a plan is an object", at()))?;
+            if let Some(key) = keys.keys().find(|k| !PLAN_KEYS.contains(&k.as_str())) {
+                return Err(format!("{}: unknown key {key:?} (a plan has {PLAN_KEYS:?})", at()));
+            }
             let seed = v["seed"].as_u64().ok_or_else(|| format!("{}: no seed", at()))?;
             let steps = match &v["steps"] {
                 serde_json::Value::Null => self.steps,
@@ -89,6 +94,9 @@ impl Plan {
         Ok(Some(Walks { walks }))
     }
 }
+
+/// The keys of a `--walk-plans` line.
+const PLAN_KEYS: [&str; 3] = ["seed", "steps", "weights"];
 
 /// `--walk-seeds`' value: the seeds, in order.
 #[derive(Clone, Debug)]
