@@ -1,4 +1,4 @@
-//! What a system owes when a test gives it no input (F0009): `Session::owes`, and the marks a
+//! What a system owes when a test gives it no input (F0010): `Session::owes`, and the marks a
 //! wait on a copy of the system rewinds to.
 
 use spock_engine::trace::{Holds, Options, Outcome, Owes, Session};
@@ -196,7 +196,7 @@ fn the_environments_fairness_is_not_the_systems() {
     assert_eq!(names(&owed), ["Rpc::deliver", "Rpc::reply"]);
 }
 
-/// Small models where the environment moves while the system stays put (F0009 review).
+/// Small models where the environment moves while the system stays put (F0010 review).
 const MOVES: &str = r#"
 struct S { on: Bool, x: Bool, n: Int, done: Bool }
 impl S {

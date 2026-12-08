@@ -366,6 +366,7 @@ pub(crate) fn compile(
     heap: &mut Heap,
     backend: Backend,
     arms: bool,
+    gates: Option<usize>,
 ) -> R<Compiled> {
     let model = &program.model;
     let unsupported = |what: &str| -> R<Compiled> {
@@ -409,7 +410,9 @@ pub(crate) fn compile(
     // Arms are the steps' decisions: `next`'s, not the constants' or `init`'s, which every
     // run takes before its first step.
     c.arms = arms.then(HashMap::new);
+    c.gates = gates;
     let next = c.action_entry(model.next, true)?;
+    c.gates = None;
     let log = model.log.map(|id| c.log_entry(id)).transpose()?;
     // Arms are the steps' decisions: the checks below (invariants, properties, constraints)
     // compile none. A recursive function, compiled once below, has its arms whoever calls it.
@@ -537,6 +540,9 @@ struct Compiler<'p, 'h, 's> {
     /// With `spock check --arms`: each arm's place in `Code::arms`. One arm per place in
     /// the source, however often the compiler inlines the function it is in.
     arms: Option<HashMap<crate::report::Arm, u32>>,
+    /// With goals gated (a cover's walks): the first goal action. Each bind of a goal action
+    /// in `next` is behind a `Gate` (`Code::gates`).
+    gates: Option<usize>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -586,6 +592,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             owner: None,
             permuted: crate::symmetry::Mentions::of_model(p),
             arms: None,
+            gates: None,
         }
     }
 
@@ -1102,8 +1109,37 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         false
     }
 
-    /// `then` with `local` bound to each successor of `action(args)`.
+    /// `then` with `local` bound to each successor of `action(args)`. With goals gated, a
+    /// goal action's bind is skipped once its gate is closed: the gate lists the actions of
+    /// the steps the bind can make, which are the sites compiled inside it.
     fn bind_action(
+        &mut self,
+        local: LocalId,
+        action: ActionId,
+        args: &[Expr],
+        then: &Step,
+        scope: &mut Scope,
+        y: Yield,
+    ) -> R<()> {
+        let gated = self.gates.is_some_and(|base| action.index() >= base) && !self.folding;
+        if !gated {
+            return self.bind_action_ungated(local, action, args, then, scope, y);
+        }
+        let (gate, past) = (self.code.gates.len() as u32, self.label());
+        self.code.gates.push(Vec::new());
+        self.code.closed.push(std::sync::atomic::AtomicBool::new(false));
+        self.emit(Inst::Gate { gate, to: past });
+        let first = self.code.sites.len();
+        self.bind_action_ungated(local, action, args, then, scope, y)?;
+        let mut actions: Vec<u32> = self.code.sites[first..].iter().map(|s| s.action).collect();
+        actions.sort_unstable();
+        actions.dedup();
+        self.code.gates[gate as usize] = actions;
+        self.place(past);
+        Ok(())
+    }
+
+    fn bind_action_ungated(
         &mut self,
         local: LocalId,
         action: ActionId,
@@ -2688,7 +2724,7 @@ mod tests {
         let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = compile(&program, &[], &[], &mut heap, Backend::default(), false)
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::default(), false, None)
             .expect("the spec compiles");
         compiled.code.insts.iter().any(|inst| {
             matches!(
@@ -2767,7 +2803,7 @@ mod tests {
         let compiles = || {
             let store = Store::new(12, 1);
             let mut heap = Heap::new(store.writer(0));
-            compile(&program, &[], &[], &mut heap, Backend::default(), false).is_ok()
+            compile(&program, &[], &[], &mut heap, Backend::default(), false, None).is_ok()
         };
         let small = std::thread::Builder::new().stack_size(256 * 1024);
         let compiled = std::thread::scope(|s| small.spawn_scoped(s, compiles).map(|t| t.join()));
@@ -2813,7 +2849,7 @@ mod tests {
             let store = Store::new(12, 1);
             let mut heap = Heap::new(store.writer(0));
             // The VM's loop, as in wasm: machine code would take seconds in cranelift.
-            let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm, false).is_ok();
+            let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm, false, None).is_ok();
             compiled && crate::trace::step_actions(&program) == ["State::flip", "State::pick"]
         };
         let small = std::thread::Builder::new().stack_size(256 * 1024);

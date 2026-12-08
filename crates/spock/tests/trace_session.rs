@@ -144,7 +144,7 @@ fn a_bad_request_is_an_error_and_changes_nothing() {
 }
 
 /// A queue with one worker: `enqueue` is the test's, `start` and `finish` the worker's own,
-/// and the worker owes them (F0009).
+/// and the worker owes them (F0010).
 const JOBS: &str = r#"
 type Job;
 struct Jobs { queue: Set<Job>, running: Option<Job>, done: Set<Job> }

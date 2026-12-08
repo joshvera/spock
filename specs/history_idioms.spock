@@ -1,0 +1,187 @@
+// History requirements three ways: native past properties, ghost fields with invariants,
+// and step properties. See docs/rfds/F0009-past-properties-and-traces.md.
+//
+// An order is signed, queued and shipped; it can be revised, cancelled and put on hold.
+// `Ready` doesn't record whether the order was signed, so "shipped only if signed" is a
+// question about each path's history. A ghost field per past operator carries that history
+// in the state: `ghost` updates it after every action, and no guard reads it. The ghost
+// invariants then give the native properties' verdicts, and `spock trace` checks them today
+// (it doesn't check past properties). The native models set GHOST = false: a ghost field that
+// changes on a stutter would itself make a distinct state for `prev_distinct`.
+type Stage = | Open | Signed | Ready | Shipped | Cancelled
+const MAXREV: Int;
+const GHOST: Bool;         // false: the ghost fields stay put (the native twin)
+const SKIP: Bool;          // bug: Open -> Ready without a signature
+const REVISE_READY: Bool;  // bug: a Ready order can go back to Open, then be cancelled
+const SHIP_HELD: Bool;     // bug: ship ignores the hold
+const UNHOLD_SHIP: Bool;   // not a bug: ship from hold releases it in the same step
+
+struct State {
+    stage: Stage, hold: Bool, revs: Int,
+    // Ghost fields, one per past operator.
+    g_once: Bool,     // once(signed)
+    g_hist: Bool,     // historically(not_ready)
+    g_since: Bool,    // since(not_open, signed)
+    g_pd: Bool,       // prev_distinct(not_held)
+    g_pd_naive: Bool, // the same without the stutter gate: wrong
+}
+
+impl State {
+    action init() -> State {
+        State { stage: Open, hold: false, revs: 0,
+                g_once: false, g_hist: true, g_since: false, g_pd: false, g_pd_naive: false }
+    }
+    fn not_open(self) -> Bool { self.stage != Open }
+    fn signed(self) -> Bool { self.stage == Signed }
+    fn ready(self) -> Bool { self.stage == Ready }
+    fn not_ready(self) -> Bool { self.stage != Ready }
+    fn shipped(self) -> Bool { self.stage == Shipped }
+    fn cancelled(self) -> Bool { self.stage == Cancelled }
+    fn held(self) -> Bool { self.hold }
+    fn not_held(self) -> Bool { !self.hold }
+
+    // A step changes the user state: list every field but the ghosts. A new field must be
+    // added here too.
+    fn changed(self, t: State) -> Bool {
+        self.stage != t.stage || self.hold != t.hold || self.revs != t.revs
+    }
+
+    // RFD0012's table as updates. self: the post-state with the old ghost values; p: the
+    // pre-state. Operands read the post-state. prev_distinct changes only when the user
+    // state does, so a step that rebuilds an equal state keeps the bit.
+    fn ghost(self, p: State) -> State {
+        if !GHOST { self } else {
+        let changed = p.changed(self);
+        Self { ..self,
+            g_once: p.g_once || self.signed(),
+            g_hist: p.g_hist && self.not_ready(),
+            g_since: self.signed() || (self.not_open() && p.g_since),
+            g_pd: if changed { p.not_held() } else { p.g_pd },
+            g_pd_naive: p.not_held(),
+        } }
+    }
+
+    action sign(self) -> State {
+        require self.stage == Open; require !self.hold;
+        Self { ..self, stage: Signed }.ghost(self)
+    }
+    action queue(self) -> State {
+        require !self.hold;
+        require self.stage == Signed || (SKIP && self.stage == Open);
+        Self { ..self, stage: Ready }.ghost(self)
+    }
+    action revise(self) -> State {
+        require !self.hold; require self.revs < MAXREV;
+        require self.stage == Signed || (REVISE_READY && self.stage == Ready);
+        Self { ..self, stage: Open, revs: self.revs + 1 }.ghost(self)
+    }
+    action ship(self) -> State {
+        require self.stage == Ready; require SHIP_HELD || UNHOLD_SHIP || !self.hold;
+        Self { ..self, stage: Shipped, hold: if UNHOLD_SHIP { false } else { self.hold } }
+            .ghost(self)
+    }
+    action cancel(self) -> State {
+        require !self.hold; require self.stage == Open || self.stage == Signed;
+        Self { ..self, stage: Cancelled }.ghost(self)
+    }
+    action toggle(self) -> State {
+        require self.stage != Shipped && self.stage != Cancelled;
+        Self { ..self, hold: !self.hold }.ghost(self)
+    }
+    // Rebuilds an equal user state: a stutter that still runs the ghost update.
+    action touch(self) -> State { Self { ..self, revs: self.revs + 0 }.ghost(self) }
+    action next(self) -> State {
+        any {
+            self.sign(), self.queue(), self.revise(), self.ship(),
+            self.cancel(), self.toggle(), self.touch(),
+        }
+    }
+
+    // Native past properties (checked by `spock check`, not by `spock trace`).
+    fn p_once() -> Temporal { always(State::shipped ==> once(State::signed)) }
+    fn p_hist() -> Temporal { always(State::cancelled ==> historically(State::not_ready)) }
+    fn p_since() -> Temporal { always(State::shipped ==> since(State::not_open, State::signed)) }
+    fn p_pd() -> Temporal { always(State::held ==> prev_distinct(State::not_held)) }
+
+    // Ghost invariants: the same verdicts, and `spock trace` checks them.
+    fn i_once(self) -> Bool { !self.shipped() || self.g_once }
+    fn i_hist(self) -> Bool { !self.cancelled() || self.g_hist }
+    fn i_since(self) -> Bool { !self.shipped() || self.g_since }
+    fn i_pd(self) -> Bool { !self.held() || self.g_pd }
+    fn i_pd_naive(self) -> Bool { !self.held() || self.g_pd_naive }
+
+    // Step properties, where the state at the step carries the evidence.
+    // since(not_open, signed) as a chain: Shipped only from Ready, Ready only from Signed.
+    fn s_ship_from_ready(self, t: State) -> Bool {
+        !(!self.shipped() && t.shipped()) || self.ready()
+    }
+    fn s_ready_from_signed(self, t: State) -> Bool {
+        !(!self.ready() && t.ready()) || self.signed()
+    }
+    // c ==> prev_distinct(P), with c false initially: every step that changes the state into
+    // c starts in P. Here held ==> prev_distinct(not_held): a held order stays as it is while
+    // held. Exact. Leaving the hold in the same step is fine (unhold_ship).
+    fn s_pd(self, t: State) -> Bool { !(self.changed(t) && t.held()) || self.not_held() }
+    // "Cancelled only from a non-Ready state" is NOT historically(not_ready):
+    // see revise_ready_step.
+    fn s_hist(self, t: State) -> Bool { !(!self.cancelled() && t.cancelled()) || self.not_ready() }
+}
+
+model clean {
+    const MAXREV = 2; const GHOST = true;
+    const SKIP = false; const REVISE_READY = false; const SHIP_HELD = false;
+    const UNHOLD_SHIP = false;
+    init = State::init; next = State::next; deadlock = false;
+    invariants = [State::i_once, State::i_hist, State::i_since, State::i_pd];
+    step_properties = [
+        State::s_ship_from_ready, State::s_ready_from_signed, State::s_pd, State::s_hist,
+    ];
+}
+model clean_native {
+    ..clean; const GHOST = false; invariants = []; step_properties = [];
+    properties = [State::p_once, State::p_hist, State::p_since, State::p_pd];
+}
+
+// prev_distinct's ghost must not change on a stutter: the ungated one fails a clean model.
+model naive_prev_distinct {
+    ..clean; invariants = [State::i_pd_naive]; step_properties = [];
+    expect = invariant(State::i_pd_naive);
+}
+
+// Shipping without a signature: the native property, its ghost and its step chain agree.
+model skip_native { ..clean; const GHOST = false; const SKIP = true;
+    invariants = []; step_properties = [];
+    properties = [State::p_since]; expect = property(State::p_since); }
+model skip_ghost { ..clean; const SKIP = true; invariants = [State::i_since]; step_properties = [];
+    expect = invariant(State::i_since); }
+model skip_step { ..clean; const SKIP = true; invariants = [];
+    step_properties = [State::s_ready_from_signed];
+    expect = step_property(State::s_ready_from_signed); }
+
+// A merged path: Ready -> Open -> Cancelled. The ghost catches it; the step property can't,
+// because the cancel step starts from Open.
+model revise_ready_native { ..clean; const GHOST = false; const REVISE_READY = true;
+    invariants = []; step_properties = [];
+    properties = [State::p_hist]; expect = property(State::p_hist); }
+model revise_ready_ghost { ..clean; const REVISE_READY = true; invariants = [State::i_hist];
+    step_properties = []; expect = invariant(State::i_hist); }
+// Passes: the step property misses the merged path.
+model revise_ready_step { ..clean; const REVISE_READY = true; invariants = [];
+    step_properties = [State::s_hist]; }
+
+// A held order ships: prev_distinct, its gated ghost and its step property agree.
+model ship_held_native { ..clean; const GHOST = false; const SHIP_HELD = true;
+    invariants = []; step_properties = [];
+    properties = [State::p_pd]; expect = property(State::p_pd); }
+model ship_held_ghost { ..clean; const SHIP_HELD = true; invariants = [State::i_pd];
+    step_properties = []; expect = invariant(State::i_pd); }
+model ship_held_step { ..clean; const SHIP_HELD = true; invariants = [];
+    step_properties = [State::s_pd]; expect = step_property(State::s_pd); }
+
+// Ship releases a held order in the same step: no form flags it.
+model unhold_ship_native { ..clean; const GHOST = false; const UNHOLD_SHIP = true;
+    invariants = []; step_properties = []; properties = [State::p_pd]; }
+model unhold_ship_ghost { ..clean; const UNHOLD_SHIP = true; invariants = [State::i_pd];
+    step_properties = []; }
+model unhold_ship_step { ..clean; const UNHOLD_SHIP = true; invariants = [];
+    step_properties = [State::s_pd]; }

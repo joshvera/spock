@@ -80,8 +80,8 @@ fn styled_trace_keeps_line_notes_unchanged_states_and_wide_values() {
         color,
     };
     let file = TraceFile { path: "run.jsonl", text, trace: &trace };
-    let plain = spock_report::trace(&sources(false), &file, &report);
-    let styled = spock_report::trace(&sources(true), &file, &report);
+    let plain = spock_report::trace(&sources(false), &file, &report, &[]);
+    let styled = spock_report::trace(&sources(true), &file, &report, &[]);
     assert!(plain.contains("(no change)"), "{plain}");
     assert!(plain.contains("// line 2"), "{plain}");
     assert_eq!(strip(&styled), plain);

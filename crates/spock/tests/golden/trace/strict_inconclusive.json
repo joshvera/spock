@@ -74,5 +74,6 @@
     ]
   },
   "trace": "strict.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }

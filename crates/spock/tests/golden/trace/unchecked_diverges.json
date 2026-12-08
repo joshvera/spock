@@ -1,0 +1,98 @@
+{
+  "behavior": [
+    {
+      "action": null,
+      "args": [],
+      "line": 1,
+      "state": {
+        "x": 0,
+        "y": 0
+      }
+    }
+  ],
+  "coverage": {
+    "actions": [],
+    "leaf_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_fields": [],
+    "observed_fields": [
+      "x",
+      "y"
+    ],
+    "spec_fields": [
+      "x",
+      "y"
+    ],
+    "stutters": 0
+  },
+  "generated": 3,
+  "matched": 1,
+  "mode": "trace",
+  "model": "props",
+  "most": 1,
+  "outcome": {
+    "kind": "diverges",
+    "line": 2,
+    "misses": [
+      {
+        "from": {
+          "action": null,
+          "args": [],
+          "state": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "why": {
+          "differences": [
+            {
+              "path": "x",
+              "seen": 2,
+              "spec": 1
+            }
+          ],
+          "kind": "differs",
+          "step": {
+            "action": "State::incr",
+            "args": [],
+            "state": {
+              "x": 1,
+              "y": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 2,
+  "trace": "diverges.jsonl",
+  "unchecked": [
+    {
+      "check_refuses": null,
+      "name": "State::finishes",
+      "needs": "liveness"
+    },
+    {
+      "check_refuses": null,
+      "name": "State::moved_from_start",
+      "needs": "past"
+    },
+    {
+      "check_refuses": null,
+      "name": "State::can_finish",
+      "needs": "branching"
+    }
+  ],
+  "version": 3
+}

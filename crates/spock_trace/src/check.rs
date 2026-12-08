@@ -11,7 +11,7 @@ use std::{
 
 use spock_engine::{
     Outcome as CheckOutcome,
-    trace::{Options, Outcome},
+    trace::{Options, Outcome, Unchecked},
 };
 use spock_ir::{Program, Seen, Ty, Type, TypeDefKind};
 use spock_report::{Sources, TraceFile};
@@ -39,6 +39,10 @@ pub struct Coverage {
     /// Optional upper bound on pure-stutter observations (events after `init` that matched
     /// without firing any action).
     pub max_stutters: Option<usize>,
+    /// Require the trace check to decide every property of the model: fail when the model
+    /// has a liveness, branching, past or probability property, which only `spock check`
+    /// decides (RFD0008, what a trace checks).
+    pub all_properties: bool,
 }
 
 impl Coverage {
@@ -79,6 +83,13 @@ impl Coverage {
         self
     }
 
+    /// Requires the trace check to decide every property: fails on a model with a property
+    /// listed in `unchecked`.
+    pub fn require_all_properties(mut self) -> Self {
+        self.all_properties = true;
+        self
+    }
+
     /// Fails if more than `limit` matched non-initial observations were pure stutters.
     pub fn max_stutters(mut self, limit: usize) -> Self {
         self.max_stutters = Some(limit);
@@ -93,6 +104,8 @@ pub struct CoverageError {
     pub missing_fields: Vec<String>,
     pub stutters: usize,
     pub max_stutters: Option<usize>,
+    /// With `all_properties`: the properties the trace check didn't decide.
+    pub unchecked: Vec<Unchecked>,
     message: String,
 }
 
@@ -115,6 +128,10 @@ pub struct CoverageSuite {
     pub leaf_actions: Vec<String>,
     pub observed_fields: BTreeSet<String>,
     pub spec_fields: Vec<String>,
+    /// The model's properties the trace check doesn't decide: liveness, branching, past and
+    /// probability properties, which only `spock check` decides. A match says nothing of
+    /// them; `Coverage::require_all_properties` fails on any.
+    pub unchecked: Vec<Unchecked>,
 }
 
 impl CoverageSuite {
@@ -134,6 +151,11 @@ impl CoverageSuite {
         self.observed_fields.extend(matched.observed_fields.iter().cloned());
         if self.spec_fields.is_empty() {
             self.spec_fields = matched.spec_fields.clone();
+        }
+        for u in &matched.unchecked {
+            if !self.unchecked.contains(u) {
+                self.unchecked.push(u.clone());
+            }
         }
     }
 
@@ -162,11 +184,14 @@ impl CoverageSuite {
     /// Verifies this suite satisfies `req`.
     pub fn check_coverage(&self, req: &Coverage) -> Result<(), CoverageError> {
         evaluate_coverage(
-            &self.actions,
-            &self.leaf_actions,
-            &self.observed_fields,
-            &self.spec_fields,
-            self.stutters,
+            Exercised {
+                actions: &self.actions,
+                leaf_actions: &self.leaf_actions,
+                observed_fields: &self.observed_fields,
+                spec_fields: &self.spec_fields,
+                stutters: self.stutters,
+                unchecked: &self.unchecked,
+            },
             req,
         )
     }
@@ -201,6 +226,10 @@ pub struct Matched {
     pub observed_fields: BTreeSet<String>,
     /// All `State` field names declared in the spec, in declaration order.
     pub spec_fields: Vec<String>,
+    /// The model's properties the trace check doesn't decide: liveness, branching, past and
+    /// probability properties, which only `spock check` decides. A match says nothing of
+    /// them; `Coverage::require_all_properties` fails on any.
+    pub unchecked: Vec<Unchecked>,
 }
 
 impl Matched {
@@ -229,11 +258,14 @@ impl Matched {
     /// Verifies that this trace satisfies the given [`Coverage`] requirements.
     pub fn check_coverage(&self, req: &Coverage) -> Result<(), CoverageError> {
         evaluate_coverage(
-            &self.actions,
-            &self.leaf_actions,
-            &self.observed_fields,
-            &self.spec_fields,
-            self.stutters,
+            Exercised {
+                actions: &self.actions,
+                leaf_actions: &self.leaf_actions,
+                observed_fields: &self.observed_fields,
+                spec_fields: &self.spec_fields,
+                stutters: self.stutters,
+                unchecked: &self.unchecked,
+            },
             req,
         )
     }
@@ -268,6 +300,10 @@ pub struct DirReport {
     pub observed_fields: BTreeSet<String>,
     /// All `State` field names declared in the spec, in declaration order.
     pub spec_fields: Vec<String>,
+    /// The model's properties the trace check doesn't decide: liveness, branching, past and
+    /// probability properties, which only `spock check` decides. A match says nothing of
+    /// them; `Coverage::require_all_properties` fails on any.
+    pub unchecked: Vec<Unchecked>,
 }
 
 impl DirReport {
@@ -296,11 +332,14 @@ impl DirReport {
     /// Verifies that the traces in this directory satisfy `req`.
     pub fn check_coverage(&self, req: &Coverage) -> Result<(), CoverageError> {
         evaluate_coverage(
-            &self.actions,
-            &self.leaf_actions,
-            &self.observed_fields,
-            &self.spec_fields,
-            self.stutters,
+            Exercised {
+                actions: &self.actions,
+                leaf_actions: &self.leaf_actions,
+                observed_fields: &self.observed_fields,
+                spec_fields: &self.spec_fields,
+                stutters: self.stutters,
+                unchecked: &self.unchecked,
+            },
             req,
         )
     }
@@ -533,6 +572,7 @@ pub fn check_dir(
     let spec_actions: Vec<String> = program.actions.iter().map(|a| a.name.clone()).collect();
     let leaf_actions = spock_engine::trace::step_actions(&program);
     let spec_fields = state_field_paths(&program);
+    let unchecked = spock_engine::trace::unchecked(&program);
 
     let sources = Sources {
         spec: &path_str,
@@ -550,7 +590,7 @@ pub fn check_dir(
         let label = file_path.display().to_string();
         let text = std::fs::read_to_string(file_path)
             .map_err(|err| Rejected::error(format!("can't read {label}: {err}")))?;
-        let matched = check_loaded(&sources, &label, &text)?;
+        let matched = check_loaded(&sources, &label, &text, &unchecked)?;
         total_lines += matched.lines;
         max_most = max_most.max(matched.most);
         total_stutters += matched.stutters;
@@ -568,6 +608,7 @@ pub fn check_dir(
         leaf_actions,
         observed_fields: all_fields,
         spec_fields,
+        unchecked,
     })
 }
 
@@ -656,10 +697,15 @@ fn check_text(
         files: &spock_report::Disk,
         color: false,
     };
-    check_loaded(&sources, trace_label, text)
+    check_loaded(&sources, trace_label, text, &spock_engine::trace::unchecked(&program))
 }
 
-fn check_loaded(sources: &Sources<'_>, trace_label: &str, text: &str) -> Result<Matched, Rejected> {
+fn check_loaded(
+    sources: &Sources<'_>,
+    trace_label: &str,
+    text: &str,
+    unchecked: &[Unchecked],
+) -> Result<Matched, Rejected> {
     let program = sources.program;
     let read = spock_types::trace(program, trace_label, text).map_err(|errors| {
         // The first bad line: a trace's errors are in line order.
@@ -695,6 +741,7 @@ fn check_loaded(sources: &Sources<'_>, trace_label: &str, text: &str) -> Result<
                 leaf_actions,
                 observed_fields,
                 spec_fields,
+                unchecked: unchecked.to_vec(),
             });
         }
         Outcome::InvariantViolated { at, .. }
@@ -702,7 +749,7 @@ fn check_loaded(sources: &Sources<'_>, trace_label: &str, text: &str) -> Result<
         | Outcome::Diverges { at, .. } => Some(file.line(*at)),
         Outcome::Error { at, .. } => at.map(|at| file.line(at)),
     };
-    Err(Rejected { line, message: spock_report::trace(sources, &file, &report) })
+    Err(Rejected { line, message: spock_report::trace(sources, &file, &report, unchecked) })
 }
 
 /// Lists every leaf field path on `State`, expanding nested structs as `p.a`, `p.b`
@@ -827,14 +874,19 @@ fn action_matches(observed: &BTreeSet<String>, req: &str) -> bool {
     observed.iter().any(|name| name.ends_with(&suffix))
 }
 
-fn evaluate_coverage(
-    actions: &BTreeSet<String>,
-    leaf_actions: &[String],
-    observed_fields: &BTreeSet<String>,
-    spec_fields: &[String],
+/// What one trace or several exercised, as a coverage gate judges it.
+struct Exercised<'a> {
+    actions: &'a BTreeSet<String>,
+    leaf_actions: &'a [String],
+    observed_fields: &'a BTreeSet<String>,
+    spec_fields: &'a [String],
     stutters: usize,
-    req: &Coverage,
-) -> Result<(), CoverageError> {
+    unchecked: &'a [Unchecked],
+}
+
+fn evaluate_coverage(seen: Exercised<'_>, req: &Coverage) -> Result<(), CoverageError> {
+    let Exercised { actions, leaf_actions, observed_fields, spec_fields, stutters, unchecked } =
+        seen;
     let mut missing_actions = Vec::new();
     if req.all_actions {
         for a in leaf_actions {
@@ -866,7 +918,12 @@ fn evaluate_coverage(
     }
 
     let too_many_stutters = req.max_stutters.is_some_and(|max| stutters > max);
-    if missing_actions.is_empty() && missing_fields.is_empty() && !too_many_stutters {
+    let unchecked = if req.all_properties { unchecked.to_vec() } else { Vec::new() };
+    if missing_actions.is_empty()
+        && missing_fields.is_empty()
+        && !too_many_stutters
+        && unchecked.is_empty()
+    {
         return Ok(());
     }
 
@@ -892,12 +949,17 @@ fn evaluate_coverage(
     {
         parts.push(format!("stutters {stutters} exceeded max_stutters({max})"));
     }
+    if !unchecked.is_empty() {
+        let names = spock_report::unchecked_names(&unchecked);
+        parts.push(format!("properties not decided by a trace: {names}"));
+    }
 
     Err(CoverageError {
         missing_actions,
         missing_fields,
         stutters,
         max_stutters: req.max_stutters,
+        unchecked,
         message: parts.join("\n"),
     })
 }

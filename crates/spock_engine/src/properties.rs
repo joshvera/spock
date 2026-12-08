@@ -23,9 +23,11 @@
 
 use std::borrow::Cow;
 
+use serde::Serialize;
+
 use spock_ir::{
     Action, ActionId, BinOp, Domain, Expr, ExprKind, Fairness, FnId, Function, Local, LocalId,
-    PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
+    Model, PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
 };
 
 use crate::{branch, past, rt::Error};
@@ -36,12 +38,164 @@ pub(crate) struct Lowered<'p> {
     pub program: Cow<'p, Program>,
     /// The parts about the first state, checked on every initial state.
     pub initial: Vec<FnId>,
-    /// The properties that require a complete reachable graph.
-    pub unchecked: Vec<String>,
+    /// The properties that require a complete reachable graph, each with why: in order, and
+    /// once each.
+    pub unchecked: Vec<Unchecked>,
     pub live: Live,
     pub branch: branch::Properties<'p>,
     pub past: past::Properties,
     pub probability: Vec<(&'p str, spock_ir::ProbabilityOp, FnId)>,
+}
+
+/// A property, or part of one, that only a check of the whole reachable graph decides, and
+/// so a trace doesn't (RFD0008, what a trace checks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unchecked {
+    pub name: String,
+    pub needs: Needs,
+    /// Why `spock check` doesn't decide it on this model either, if it doesn't: then
+    /// nothing decides it here.
+    pub check_refuses: Option<CheckRefuses>,
+}
+
+/// Why `spock check` decides no property on a model: it refuses the model for one of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckRefuses {
+    /// The model setting it refuses the property with.
+    pub setting: Setting,
+    /// The property it refuses, which stops it before every other.
+    pub property: String,
+}
+
+/// A model setting `spock check` refuses some kinds of property with (RFD0012, RFD0007).
+/// Its code in reports is [`Setting::code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Setting {
+    Symmetry,
+    View,
+    Constraints,
+    Fairness,
+}
+
+impl Setting {
+    /// Its code in reports, JSON's too: a stable name, not prose.
+    pub fn code(self) -> &'static str {
+        match self {
+            Setting::Symmetry => "symmetry",
+            Setting::View => "view",
+            Setting::Constraints => "constraints",
+            Setting::Fairness => "fairness",
+        }
+    }
+}
+
+impl Serialize for Setting {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.code())
+    }
+}
+
+/// What kind of property an [`Unchecked`] is. Its name in reports is [`Needs::name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Needs {
+    /// A part with `eventually` or `leads_to`, or any other part that isn't about the first
+    /// state or `always` of a state or step formula: no finite run refutes it in general.
+    /// The property's safety parts are checked.
+    Liveness,
+    /// A branching property (RFD0012): about the behaviors from a state, not one behavior.
+    /// Its safety-looking conjuncts aren't checked either.
+    Branching,
+    /// A past property (RFD0012).
+    Past,
+    /// A qualitative probability question about a random model.
+    Probability,
+}
+
+impl Needs {
+    /// Its name in reports, JSON's too.
+    pub fn name(self) -> &'static str {
+        match self {
+            Needs::Liveness => "liveness",
+            Needs::Branching => "branching",
+            Needs::Past => "past",
+            Needs::Probability => "probability",
+        }
+    }
+
+    /// The setting of `program`'s model `spock check` refuses a property of this kind with,
+    /// if any: [`Needs::refused_by`], where symmetry renames something when the state has
+    /// fields. (The search asks its compiled symmetry, which a state of no slots lacks: one of
+    /// maps over empty domains alone differs, and nothing checks such a state's liveness.)
+    pub fn check_refuses(self, program: &Program) -> Option<Setting> {
+        self.refused_by(&program.model, !program.state_fields().is_empty())
+    }
+
+    /// The setting of `model` `spock check` refuses a property of this kind with, if any:
+    /// the one rule these refusals follow, which the search reports in its errors (a random
+    /// model with any of them is an error of the spec, for trace too). `renames`: whether
+    /// the model's symmetry renames anything, which liveness needs to be refused.
+    pub(crate) fn refused_by(self, model: &Model, renames: bool) -> Option<Setting> {
+        let symmetry = !model.symmetry.is_empty();
+        let constraints = !model.constraints.is_empty() || !model.step_constraints.is_empty();
+        let fairness = !model.fairness.is_empty();
+        match self {
+            Needs::Liveness if symmetry && renames => Some(Setting::Symmetry),
+            Needs::Liveness | Needs::Probability => None,
+            Needs::Branching if symmetry => Some(Setting::Symmetry),
+            Needs::Branching if fairness => Some(Setting::Fairness),
+            Needs::Branching if constraints => Some(Setting::Constraints),
+            Needs::Branching => None,
+            Needs::Past if symmetry => Some(Setting::Symmetry),
+            Needs::Past if model.view.is_some() => Some(Setting::View),
+            Needs::Past if constraints => Some(Setting::Constraints),
+            Needs::Past if fairness => Some(Setting::Fairness),
+            Needs::Past => None,
+        }
+    }
+}
+
+/// `unchecked`'s [`CheckRefuses`]: `spock check` refuses the whole model for the first
+/// refusal it meets, so every property of the list is undecided then, not only the one named.
+/// It meets them in this order: past properties (`past::product::check_model`), any view
+/// (`compile`), then liveness and branching properties (the search). It names the first
+/// property of the refused kind, or for a view the first one listed.
+fn refused_by_check(unchecked: &mut [Unchecked], program: &Program) {
+    let kind = |needs: Needs| {
+        let setting = needs.check_refuses(program)?;
+        let u = unchecked.iter().find(|u| u.needs == needs)?;
+        Some(CheckRefuses { setting, property: u.name.clone() })
+    };
+    let view = || {
+        program.model.view.as_ref()?;
+        let u = unchecked.first()?;
+        Some(CheckRefuses { setting: Setting::View, property: u.name.clone() })
+    };
+    let first = kind(Needs::Past)
+        .or_else(view)
+        .or_else(|| kind(Needs::Liveness))
+        .or_else(|| kind(Needs::Branching));
+    for u in unchecked {
+        u.check_refuses = first.clone();
+    }
+}
+
+impl Serialize for Needs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
+    }
+}
+
+impl Unchecked {
+    fn new(property: &Property, needs: Needs) -> Unchecked {
+        Unchecked { name: property.name.clone(), needs, check_refuses: None }
+    }
+}
+
+impl Lowered<'_> {
+    /// The names of [`Lowered::unchecked`].
+    pub fn unchecked_names(&self) -> Vec<String> {
+        self.unchecked.iter().map(|u| u.name.clone()).collect()
+    }
 }
 
 /// What the liveness check runs (RFD0006).
@@ -149,13 +303,18 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     for property in properties {
         if let Temporal::Probability(op, f) = property.formula {
             probability.push((property.name.as_str(), op, f));
-            unchecked.push(property.name.clone());
+            unchecked.push(Unchecked::new(property, Needs::Probability));
             continue;
         }
-        if matches!(property.formula, Temporal::Branch(_))
-            || property.formula.past_safety().is_some()
-        {
-            unchecked.push(property.name.clone());
+        let needs = if matches!(property.formula, Temporal::Branch(_)) {
+            Some(Needs::Branching)
+        } else if property.formula.past_safety().is_some() {
+            Some(Needs::Past)
+        } else {
+            None
+        };
+        if let Some(needs) = needs {
+            unchecked.push(Unchecked::new(property, needs));
             continue;
         }
         let mut parts = Vec::new();
@@ -190,7 +349,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             }
         }
         if !liveness.is_empty() {
-            unchecked.push(property.name.clone());
+            unchecked.push(Unchecked::new(property, Needs::Liveness));
             let (name, locals) = (property.name.clone(), property.locals.len());
             live.properties.push(Liveness { name, locals, parts: liveness });
         }
@@ -201,6 +360,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live.fairness.push(fair);
         }
     }
+    refused_by_check(&mut unchecked, program);
     Ok(Lowered {
         program: Cow::Owned(lowered),
         initial,

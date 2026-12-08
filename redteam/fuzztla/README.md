@@ -68,11 +68,19 @@ operator, LET and LAMBDA where it is applied and keeps TLC's semantics where Spo
 - Strings and model values are constructors of one variant type per TLA+ type; tuples and
   records are structs; sequences index from 0 in Spock, so `s[i]` becomes `s[i - 1]`.
 - `Int`, `Nat`, `STRING` and `Seq(S)` can't be enumerated, by TLC or by Spock. All four
-  translate as the right side of `\in`. `Int`, `Nat` and `STRING` also translate as either
-  side of `\intersect` (the other side is filtered), as the right side of `\`, and in
-  `IsFiniteSet` (FALSE). Elsewhere they are an error, as in TLC.
-  As a set element (`{Int}`) they are refused (exit 1, unsupported): TLC holds `Int` as a
-  value, but Spock's types aren't values and its sets are finite, so there is no port.
+  translate as the right side of `\in` and `\subseteq` (each element is tested). `Int`, `Nat`
+  and `STRING` also translate as either side of `\intersect` (the other side is filtered), as
+  the right side of `\`, and in `IsFiniteSet` (FALSE). When the filtering side is empty, the
+  other is still evaluated, as TLC does, so an error in it shows. Elsewhere they are an error,
+  as in TLC.
+  As a value TLC can hold, they are refused (exit 1, unsupported): a set element (`{Int}`),
+  the element in `Int \in S`, the left side of `Int \subseteq S`, a variable's value
+  (`x' = Int`), and a function over them (`[x \in Int |-> e]`) other than one applied at once.
+  Spock's types aren't values and its sets and maps are finite, so there is no port.
+- `SUBSET S` with 20 or more elements in `S` is an error, as TLC refuses to build a set of
+  more than 1,000,000 elements; `x \in SUBSET S` is tested as `x \subseteq S`, as in TLC.
+  `UNION SUBSET S` is `S`, an error from 17 elements on: TLC sums the members' sizes
+  (n * 2^(n-1)) against the same limit.
 - `^` with base 0, 1 or -1 is computed in closed form; any other base overflows by exponent 32.
 
 What the translator can't handle exits 1 (a crash in FuzzTLA's terms) with

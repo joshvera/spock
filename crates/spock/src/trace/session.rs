@@ -16,9 +16,10 @@
 //!   in the states the run could be in, as `--strict` judges a refused one: `holds` is `all`,
 //!   `some` or `none`.
 //! - `{"finish": true}`: the run's verdict, the report `spock trace --json` gives of the lines
-//!   pushed, with the coverage gates asked for. The session goes on.
+//!   pushed, with the coverage gates asked for and the properties a trace doesn't decide
+//!   (`unchecked`, and `--require-all-properties`). The session goes on.
 //! - `{"reset": true}`: forgets the lines pushed, for the next run on the same model.
-//! - `{"owes": true}`: what the system owes if it stays put from here (F0009), for a model
+//! - `{"owes": true}`: what the system owes if it stays put from here (F0010), for a model
 //!   with `driven`: `holds` is `all` when one fairness of its own actions is enabled in every
 //!   state the run could be in (closed under hidden steps), with those as `obligations`,
 //!   `none` when none is enabled anywhere, and `some` otherwise; `owing` and `candidates`
@@ -38,11 +39,11 @@ use std::{
 };
 
 use serde_json::{Value as Json, json};
-use spock_engine::trace::{Holds, Mark, Options, Outcome, Report, Session};
+use spock_engine::trace::{Holds, Mark, Options, Report, Session, Unchecked};
 use spock_ir::{Event, Program, Trace};
 use spock_report::{json, json::TraceCoverage};
 
-use super::{TraceArgs, check_coverage_gates};
+use super::{TraceArgs, gate_errors};
 use crate::{SPEC_ERROR, load};
 
 /// What the reports name as the trace's path.
@@ -79,17 +80,21 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
                 session: None,
                 events: Vec::new(),
                 marks: Vec::new(),
+                unchecked: Vec::new(),
             };
             println!("{}", run.report(&report, &[]));
             return ExitCode::from(SPEC_ERROR);
         }
     };
+    // What the session's reports list as unchecked, and the gate judges: of the model alone.
+    let unchecked = spock_engine::trace::unchecked(&program);
     let mut run = Run {
         args,
         program: &program,
         session: Some(session),
         events: Vec::new(),
         marks: Vec::new(),
+        unchecked,
     };
     let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
     let mut out = stdout.lock();
@@ -115,6 +120,8 @@ struct Run<'a> {
     events: Vec<Event>,
     /// The marks not yet rewound to, the last on top, with how many events there were.
     marks: Vec<(Mark, usize)>,
+    /// The model's properties a trace doesn't decide.
+    unchecked: Vec<Unchecked>,
 }
 
 /// What a request asks.
@@ -272,18 +279,13 @@ impl Run<'_> {
         self.events.iter().map(|e| e.line).collect()
     }
 
-    /// `report` as `spock trace --json` writes it, its events on `lines`: with the coverage
-    /// gates asked for when it is a match.
+    /// `report` as `spock trace --json` writes it, its events on `lines`: with what its
+    /// behavior covers, and the coverage gates asked for when it is a match.
     fn report(&self, report: &Report, lines: &[u32]) -> String {
         let trace = Trace { events: self.events.clone(), ..Default::default() };
-        let coverage = match &report.outcome {
-            Outcome::Matches { behavior } => {
-                Some(TraceCoverage::of(self.program, &trace, behavior))
-            }
-            _ => None,
-        };
+        let coverage = TraceCoverage::of(self.program, &trace, report.outcome.behavior());
         let errors =
-            coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, self.args));
+            gate_errors(&report.outcome, None, &self.unchecked, Some(&coverage), self.args);
         json::trace_report(
             &self.args.spec,
             &json::Checked::Trace { path: PATH },
@@ -293,9 +295,10 @@ impl Run<'_> {
             None,
             report,
             None,
-            coverage.as_ref(),
+            Some(&coverage),
             &errors,
             None,
+            &self.unchecked,
         )
     }
 }

@@ -257,12 +257,7 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
     let started = clock::Started::now();
     let mut report = spock_engine::validate(&program, &trace, &engine);
     report.elapsed = started.elapsed_or(report.elapsed);
-    let coverage = match &report.outcome {
-        engine_trace::Outcome::Matches { behavior } => {
-            Some(TraceCoverage::of(&program, &trace, behavior))
-        }
-        _ => None,
-    };
+    let coverage = TraceCoverage::of(&program, &trace, report.outcome.behavior());
     let sources =
         Sources { spec: path, source, program: &program, files: &spock_report::Disk, color: false };
     let file = TraceFile { path: trace_path, text, trace: &trace };
@@ -274,6 +269,7 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         _ => None,
     };
     let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
+    let unchecked = engine_trace::unchecked(&program);
     let json = json::trace_report(
         path,
         &json::Checked::Trace { path: trace_path },
@@ -283,11 +279,13 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         trace.mapped,
         &report,
         location,
-        coverage.as_ref(),
+        Some(&coverage),
         &[],
         None,
+        &unchecked,
     );
-    with_text(json, options.text.then(|| spock_report::trace(&sources, &file, &report)))
+    let text = || spock_report::trace(&sources, &file, &report, &unchecked);
+    with_text(json, options.text.then(text))
 }
 
 /// What `spock` prints for `diagnostics`, the errors of the file at `path`, without color.

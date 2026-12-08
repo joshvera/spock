@@ -1,4 +1,4 @@
-# F0009 - Steps a rig doesn't drive: own actions, and the system that stays silent
+# F0010 - Steps a rig doesn't drive: own actions, and the system that stays silent
 
 - Feature Name: `driven`, `environment`, `owes`
 - Status: Draft (fork: joshvera/spock `test-generation`). A fork RFD, not proposed upstream.

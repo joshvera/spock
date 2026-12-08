@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`owes` against an independent oracle (F0009, quiescence; pre-registered in the
+"""`owes` against an independent oracle (F0010, quiescence; pre-registered in the
 conformance testbed's eval/quiescence/PREREG.md, item 3).
 
 Random small models: two or three fields over 0..=k, one driven action `go`, two hidden

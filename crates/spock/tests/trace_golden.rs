@@ -41,6 +41,46 @@ const CASES: &[(&str, &[&str], i32)] = &[
         14,
     ),
     ("logs_error", &["--model", "checked", "--log", "a=a.jsonl", "--log", "b=missing.jsonl"], 150),
+    // Liveness, past and branching properties are listed under `unchecked`, not refused.
+    ("unchecked_matches", &["matches.jsonl", "--model", "props"], 0),
+    (
+        "unchecked_gate_failed",
+        &["matches.jsonl", "--model", "props", "--require-all-properties"],
+        16,
+    ),
+    (
+        "logs_unchecked_gate_failed",
+        &[
+            "--model",
+            "props",
+            "--log",
+            "a=a.jsonl",
+            "--log",
+            "b=b.jsonl",
+            "--require-all-properties",
+        ],
+        16,
+    ),
+    ("unchecked_invariant", &["invariant.jsonl", "--model", "props"], 12),
+    // A gate says nothing on a run that fails first: the failure's exit and kind stand.
+    ("unchecked_diverges", &["diverges.jsonl", "--model", "props", "--require-all-properties"], 14),
+    (
+        "unchecked_strict_inconclusive",
+        &["strict.jsonl", "--model", "m_props", "--strict", "--require-all-properties"],
+        18,
+    ),
+    (
+        "unchecked_strict_diverges",
+        &["strict_fails.jsonl", "--model", "m_props", "--strict", "--require-all-properties"],
+        14,
+    ),
+    (
+        "depth_first_unchecked_gate_failed",
+        &["matches.jsonl", "--model", "props", "--depth-first", "--require-all-properties"],
+        16,
+    ),
+    // The run leaves the constraint `spock check` explores `bounded` within.
+    ("bounded_invariant", &["invariant.jsonl", "--model", "bounded"], 12),
 ];
 
 /// The case's exit code and report, `seconds` zeroed.
@@ -70,7 +110,7 @@ fn every_outcome_and_mode_matches_its_golden_report() {
     for &(name, args, exit) in CASES {
         let (code, report) = run(args);
         assert_eq!(code, exit, "{name}: {report}");
-        assert_eq!(report["version"], 2, "{name}");
+        assert_eq!(report["version"], 3, "{name}");
         assert_eq!(report["outcome"]["kind"], kind(name), "{name}");
         let text = std::fs::read_to_string(golden(name))
             .unwrap_or_else(|e| panic!("{name}: {e}; bless the goldens"));

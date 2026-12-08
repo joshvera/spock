@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Times spock builds against each other on a fixed set of models, and fails on a regression.
 
-Each engine is a spock binary, optionally with environment settings: `NAME=BIN` or
+Each engine is a checker binary, optionally with environment settings: `NAME=BIN` or
 `NAME=BIN,VAR=VALUE,...` (e.g. `plain=target/release/spock,SPOCK_PACK=0`). The first engine
-is the reference. For every model and worker count, the engines take turns run by run, so a
+is the reference. BIN is a spock build unless it carries a kind prefix: `warpspec:BIN` runs
+WarpSpec (praveenperera/warpspec) on the TLA+ spec and cfg that `specs/pairs.json` pairs with
+the model, under `--examples` (a tlaplus/Examples checkout), as
+`warpspec check --cpu --json --threads W`, with `--no-cache` unless the engine sets
+`WARPSPEC_CACHE_DIR` (then the warm-up fills that cache and the timed runs reuse the compiled
+model). For every model and worker count, the engines take turns run by run, so a
 change in the machine's load touches all of them, after one unmeasured warm-up each.
 
 A run is the whole command, `spock check --json --no-cache`, timed with the wall clock; its
 peak RSS is the child's `ru_maxrss` from wait4. Each run records the answer: outcome kind,
-distinct states and depth (for `--cover`, the JSON minus `seconds`).
+distinct states and depth (for `--cover`, the JSON minus `seconds`). Engines of different
+kinds agree when they agree on `COMMON_KEYS` (passed or not, distinct states, depth): the
+checkers count generated states differently.
 
     python3 bench/perf/perf.py --engine ref=OLD --engine new=NEW \\
         --models bench/perf/models.txt --workers 1,4 --repeats 3 --out run.json
@@ -41,20 +48,30 @@ import time
 def parse_engine(text):
     name, _, rest = text.partition("=")
     if not name or not rest:
-        raise SystemExit(f"--engine wants NAME=BIN[,VAR=VALUE...], got {text!r}")
+        raise SystemExit(f"--engine wants NAME=[KIND:]BIN[,VAR=VALUE...], got {text!r}")
     binary, *settings = rest.split(",")
+    kind, colon, path = binary.partition(":")
+    if colon and kind in KINDS:
+        binary = path
+    else:
+        kind = "spock"
     env = {}
     for setting in settings:
         var, eq, value = setting.partition("=")
         if not eq:
             raise SystemExit(f"--engine {name}: {setting!r} is not VAR=VALUE")
         env[var] = value
-    return {"name": name, "bin": os.path.abspath(binary), "env": env}
+    return {"name": name, "kind": kind, "bin": os.path.abspath(binary), "env": env}
 
 
-def parse_models(path, root):
+def parse_models(path, root, examples=None):
     """Lines of `NAME SPEC MODEL [ARGS...]`; `#` starts a comment. SPEC is relative to the
-    models file's directory's `root`, the repository by default."""
+    models file's directory's `root`, the repository by default. With `examples`, each model
+    also gets the TLA+ spec and cfg that `root`'s `specs/pairs.json` pairs with it."""
+    pairs = {}
+    if examples:
+        with open(os.path.join(root, "specs", "pairs.json")) as f:
+            pairs = {(p["spock"], p["model"]): p for p in json.load(f)}
     models = []
     with open(path) as f:
         for line in f:
@@ -62,8 +79,16 @@ def parse_models(path, root):
             if not line:
                 continue
             name, spec, model, *args = shlex.split(line)
-            models.append({"name": name, "spec": os.path.join(root, spec), "model": model,
-                           "args": args})
+            entry = {"name": name, "spec": os.path.join(root, spec), "model": model,
+                     "args": args}
+            if examples:
+                pair = pairs.get((spec, model))
+                if pair is None:
+                    raise SystemExit(f"{name}: specs/pairs.json pairs no TLA+ spec with "
+                                     f"{spec} {model}")
+                entry["tla"] = os.path.join(examples, pair["tla"])
+                entry["cfg"] = os.path.join(examples, pair["cfg"])
+            models.append(entry)
     return models
 
 
@@ -98,6 +123,10 @@ def run(cmd, env, timeout):
 # build may add.
 ANSWER_KEYS = ("outcome", "distinct", "generated", "depth", "trace")
 
+# What engines of different kinds must agree on. TLC's generated count, which WarpSpec
+# reports, is not Spock's.
+COMMON_KEYS = ("passed", "distinct", "depth")
+
 
 def answer(out, keys):
     """What a run must agree on: the report's `keys`, or with `keys` empty all of it but its
@@ -113,13 +142,71 @@ def answer(out, keys):
     return report
 
 
+def common(report, kind):
+    """`COMMON_KEYS` of a report of `kind`, or None when it does not parse."""
+    if report is None:
+        return None
+    return KINDS[kind]["common"](report)
+
+
+def spock_common(report):
+    outcome = report.get("outcome")
+    kind = outcome.get("kind") if isinstance(outcome, dict) else outcome
+    return {"passed": kind == "ok", "distinct": report.get("distinct"),
+            "depth": report.get("depth")}
+
+
+def warpspec_common(report):
+    stats = report.get("stats") or {}
+    return {"passed": report.get("result") == "ok", "distinct": stats.get("distinct"),
+            "depth": stats.get("depth")}
+
+
+def warpspec_detail(report):
+    """How WarpSpec ran: its CPU backend (tier-0 `interp` when the compiled pipeline refuses
+    the spec) and the search's own seconds, without generating and compiling the model."""
+    timings = report.get("timings") or {}
+    return {"backend": report.get("cpu_backend"), "search_s": timings.get("search_s")}
+
+
+def spock_command(engine, model, workers):
+    return [engine["bin"], "check", "--json", "--no-cache", "--workers", str(workers),
+            "--model", model["model"], *model["args"], model["spec"]]
+
+
+def warpspec_command(engine, model, workers):
+    if "tla" not in model:
+        raise SystemExit("a warpspec engine needs --examples")
+    cache = [] if "WARPSPEC_CACHE_DIR" in engine["env"] else ["--no-cache"]
+    return [engine["bin"], "check", "--cpu", "--json", *cache, "--threads", str(workers),
+            model["tla"], model["cfg"]]
+
+
+# Per kind: how to run a model, how to read the common answer from its report, and what
+# else of the report to keep with each run.
+KINDS = {
+    "spock": {"command": spock_command, "common": spock_common, "detail": None},
+    "warpspec": {"command": warpspec_command, "common": warpspec_common,
+                 "detail": warpspec_detail},
+}
+
+
 def one(engine, model, workers, timeout, keys):
-    cmd = [engine["bin"], "check", "--json", "--no-cache", "--workers", str(workers),
-           "--model", model["model"], *model["args"], model["spec"]]
+    cmd = KINDS[engine["kind"]]["command"](engine, model, workers)
     env = dict(os.environ, **engine["env"])
     result = run(cmd, env, timeout)
     if "out" in result:
-        result["answer"] = answer(result.pop("out"), keys)
+        out = result.pop("out")
+        try:
+            report = json.loads(out)
+        except ValueError:
+            report = None
+        result["common"] = common(report, engine["kind"])
+        detail = KINDS[engine["kind"]]["detail"]
+        if detail and report is not None:
+            result["detail"] = detail(report)
+        result["answer"] = (answer(out, keys) if engine["kind"] == "spock"
+                            else result["common"])
     return result
 
 
@@ -142,13 +229,17 @@ def measure(args, engines, models):
                     run_ = one(engine, model, workers, args.timeout, args.answer_keys)
                     runs[engine["name"]].append(run_)
             point = {"model": model["name"], "workers": workers, "engines": {}}
+            kinds = {e["name"]: e["kind"] for e in engines}
             for name, rs in runs.items():
                 ok = [r for r in rs if not r.get("timeout") and r.get("code") == 0]
                 answers = {json.dumps(r.get("answer"), sort_keys=True) for r in rs}
                 point["engines"][name] = {
-                    "runs": [{k: v for k, v in r.items() if k != "answer"} for r in rs],
+                    "runs": [{k: v for k, v in r.items() if k not in ("answer", "common")}
+                             for r in rs],
                     "failed": len(ok) != len(rs),
                     "answer": rs[0].get("answer") if len(answers) == 1 else None,
+                    "common": rs[0].get("common") if len(answers) == 1 else None,
+                    "kind": kinds[name],
                     "consistent": len(answers) == 1,
                     "wall": median([r["wall"] for r in ok]) if ok else None,
                     "rss_mb": median([r["rss_mb"] for r in ok]) if ok else None,
@@ -185,7 +276,9 @@ def compare(points, ref, args):
                 continue
             if name == ref or r["failed"]:
                 continue
-            if e["answer"] != r["answer"]:
+            same_kind = e.get("kind", "spock") == r.get("kind", "spock")
+            if (e["answer"] != r["answer"] if same_kind
+                    else e.get("common") != r.get("common")):
                 problems.append(f"{where}: answer differs from {ref}")
             if args.gate is not None and name not in args.gate:
                 continue
@@ -262,6 +355,9 @@ def main():
     ap.add_argument("--models", required=True, help="the models file")
     ap.add_argument("--root", default=None,
                     help="what SPEC paths are relative to (default: the repository)")
+    ap.add_argument("--examples", default=None,
+                    help="a tlaplus/Examples checkout, for engines that check the TLA+ "
+                         "spec a model was ported from")
     ap.add_argument("--only", default=None, help="comma-separated model names to run")
     ap.add_argument("--workers", default="1,4",
                     type=lambda s: [int(w) for w in s.split(",")])
@@ -276,9 +372,10 @@ def main():
     ap.add_argument("--load", help="read runs from this JSON file instead of measuring")
     ap.add_argument("--table", action="store_true", help="print a Markdown table")
     ap.add_argument("--check", action="store_true", help="exit 1 on a regression")
-    ap.add_argument("--gate", default=None, type=lambda s: s.split(","),
+    ap.add_argument("--gate", default=None,
+                    type=lambda s: [name for name in s.split(",") if name],
                     help="comma-separated engines whose time and RSS --check gates "
-                         "(default: all); every engine's answers are checked")
+                         "(default: all; empty: none); every engine's answers are checked")
     ap.add_argument("--max-time", type=float, default=0.15)
     ap.add_argument("--min-seconds", type=float, default=0.25)
     ap.add_argument("--max-rss", type=float, default=0.10)
@@ -296,7 +393,7 @@ def main():
         with open(args.load) as f:
             points = json.load(f)["points"]
     else:
-        models = parse_models(args.models, root)
+        models = parse_models(args.models, root, args.examples)
         if args.only:
             wanted = args.only.split(",")
             unknown = set(wanted) - {m["name"] for m in models}

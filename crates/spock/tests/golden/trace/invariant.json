@@ -37,6 +37,30 @@
       }
     }
   ],
+  "coverage": {
+    "actions": [
+      "State::incr"
+    ],
+    "leaf_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_actions": [
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_fields": [],
+    "observed_fields": [
+      "x",
+      "y"
+    ],
+    "spec_fields": [
+      "x",
+      "y"
+    ],
+    "stutters": 0
+  },
   "generated": 6,
   "matched": 3,
   "mode": "trace",
@@ -45,12 +69,17 @@
   "outcome": {
     "kind": "invariant",
     "line": 4,
-    "name": "State::small"
+    "name": "State::small",
+    "outside_bounds": {
+      "constraint": null,
+      "state": null
+    }
   },
   "search": "breadth_first",
   "seconds": 0.0,
   "spec": "golden.spock",
   "states": 4,
   "trace": "invariant.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }

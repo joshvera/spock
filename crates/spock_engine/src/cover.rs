@@ -142,11 +142,13 @@ fn augment(program: &Program, families: &[Family]) -> Augmented {
 }
 
 /// Each family's goals from the witnesses `found` reached (none, for a [`plan`]).
-fn finish(covered: &mut Covered, augmented: Augmented, found: &Coverage) {
+/// `walked`: the goals come from one random walk ([`cover_by_walks`]), not a search.
+fn finish(covered: &mut Covered, augmented: &Augmented, found: &Coverage, walked: bool) {
     let Augmented { guards, rows, writes, truncated, .. } = augmented;
-    covered.truncated.extend(truncated);
+    let (guards, rows, writes) = (guards.clone(), rows.clone(), writes.clone());
+    covered.truncated.extend(truncated.iter().cloned());
     let mut reached: HashMap<ActionId, Vec<State>> = found.witnesses.iter().cloned().collect();
-    covered.guards = guards.map(|g| requires::finish(g, &mut reached, found));
+    covered.guards = guards.map(|g| requires::finish(g, &mut reached, found, walked));
     covered.conditions = rows.map(|(unique, masking)| {
         let (complete, depth, constrained) = (found.complete, found.depth, found.constrained);
         let decide = |p, form| conditions::decide(p, form, &reached, complete, depth, constrained);
@@ -202,7 +204,7 @@ pub fn plan(program: &Program, families: &[Family]) -> Covered {
     let mut covered = Covered { actions, ..Covered::default() };
     let augmented = augment(program, families);
     let found = Coverage { complete: false, depth: 0, ..covered.actions.clone() };
-    finish(&mut covered, augmented, &found);
+    finish(&mut covered, &augmented, &found, false);
     covered
 }
 
@@ -252,8 +254,92 @@ pub fn cover(
             }
         }
     };
-    finish(&mut covered, augmented, &found);
+    finish(&mut covered, &augmented, &found, false);
     (report, Some(covered))
+}
+
+/// What [`cover_by_walks`] hands each walk to: its index, report, coverage, and the walk.
+pub type EachWalk<'a> = dyn Fn(usize, Report, Option<Covered>, &crate::walk::Walked) + Sync + 'a;
+
+/// The goals each of many random walks reaches ([`crate::walk::Walk`]): `cover` with the
+/// search replaced by each walk in turn. The families' goals are generated, and their program
+/// compiled, once for every walk ([`crate::walks`]), so a walk costs only its own steps.
+///
+/// Each walk picks among the model's own actions only; a goal is reached when its goal action
+/// has a successor at some state the walk passes, and its witness is the walk up to that
+/// state, then the goal's step. An action is reached when the walk takes it. Nothing is
+/// complete: a goal the walk misses is `budget_exhausted`, never unreachable.
+///
+/// `each` gets every walk as it ends, in order: its index in `walks`, the report and coverage
+/// a run of that walk alone gives (no coverage when the walk was refused or has no state),
+/// and the walk. A walk's answer doesn't depend on the others in the batch. The report
+/// returned is the run's: the initial states' answer, or what stopped the run.
+///
+/// Without `witnesses`, each witness is only its last state (and the goal's step): every
+/// goal's status is the same, and a walk doesn't copy its prefix once per goal it reached.
+pub fn cover_by_walks(
+    program: &Program,
+    options: &Options,
+    families: &[Family],
+    witnesses: bool,
+    walks: &[crate::walk::Walk],
+    each: &EachWalk<'_>,
+) -> Report {
+    let goals: Vec<Family> = families.iter().copied().filter(|f| *f != Family::Actions).collect();
+    let augmented = augment(program, &goals);
+    let base = augmented.base;
+    let picking: Vec<crate::walk::Walk> = walks
+        .iter()
+        .map(|walk| crate::walk::Walk {
+            seed: walk.seed,
+            steps: walk.steps,
+            weights: walk.weights.clone(),
+            pick_below: Some(base),
+            ..Default::default()
+        })
+        .collect();
+    let names = crate::trace::step_actions(program);
+    // Where a witness ending at state `at` starts.
+    let from = |at: usize| if witnesses { 0 } else { at };
+    let covered = |walked: &crate::walk::Walked| {
+        let mut witnesses: Vec<(ActionId, Vec<State>)> = Vec::new();
+        for (i, st) in walked.trace.iter().enumerate().skip(1) {
+            if let Some(a) = st.action
+                && !witnesses.iter().any(|(w, _)| *w == a)
+            {
+                witnesses.push((a, walked.trace[from(i)..=i].to_vec()));
+            }
+        }
+        let actions = Coverage {
+            unreachable: (0..base)
+                .map(|i| ActionId(i as u32))
+                .filter(|id| names.contains(&program.actions[id.index()].name))
+                .filter(|id| !witnesses.iter().any(|(w, _)| w == id))
+                .collect(),
+            witnesses: witnesses.clone(),
+            complete: false,
+            depth: 0,
+            ..Coverage::default()
+        };
+        let mut found = actions.clone();
+        for (goal, at, step) in &walked.goals {
+            let mut trace = walked.trace[from(*at)..=*at].to_vec();
+            trace.push(step.clone());
+            found.witnesses.push((*goal, trace));
+        }
+        let mut covered = Covered { actions, searches: 1, ..Covered::default() };
+        finish(&mut covered, &augmented, &found, true);
+        covered
+    };
+    let batch = crate::walk::Walks {
+        walks: &picking,
+        each: &|i, report, walked| {
+            let found =
+                (walked.refused.is_none() && !walked.trace.is_empty()).then(|| covered(&walked));
+            each(i, report, found, &walked);
+        },
+    };
+    crate::walks(&augmented.program, options, &batch)
 }
 
 /// The actions a guard, condition or write goal can be about ([`requires::probeable`]). Another

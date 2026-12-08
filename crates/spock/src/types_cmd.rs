@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
 };
 
-use spock_ir::{Action, Program, Temporal, Ty, Type, TypeDefKind, TypeId, positional};
+use spock_ir::{Action, Program, Ty, Type, TypeDefKind, TypeId, positional};
 
 use crate::{SPEC_ERROR, load};
 
@@ -77,28 +77,17 @@ pub fn run(args: TypesArgs) -> ExitCode {
     }
 }
 
-/// Refuses a model `spock trace` can't check, which no generated driver or trace type can
-/// serve: one with no `init` and `next`, a random model, or a branching or past property.
+/// Refuses a model no generated driver or trace type can serve: one with no `init` and
+/// `next`, or a random model, whose draws no driver chooses. A model's branching, past,
+/// liveness and probability properties don't matter here: `spock trace` lists them as
+/// unchecked and checks the rest.
 pub fn traceable(program: &Program) -> Result<(), String> {
     let init = &program.actions[program.model.init.index()];
     if init.name == "init (no states)" {
         return Err("a trace needs a model with `init` and `next`".into());
     }
     if program.probability_model()? {
-        return Err("trace checking does not support random models".into());
-    }
-    for prop in &program.model.properties {
-        for formula in prop.formula.subformulas() {
-            match formula {
-                Temporal::Branch(_) => {
-                    return Err("trace checking does not check branching properties".into());
-                }
-                Temporal::Past(_) => {
-                    return Err("trace checking does not check past properties".into());
-                }
-                _ => {}
-            }
-        }
+        return Err("drivers and trace types don't support random models".into());
     }
     Ok(())
 }

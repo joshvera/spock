@@ -10,6 +10,29 @@
       }
     }
   ],
+  "coverage": {
+    "actions": [],
+    "leaf_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_fields": [],
+    "observed_fields": [
+      "x",
+      "y"
+    ],
+    "spec_fields": [
+      "x",
+      "y"
+    ],
+    "stutters": 0
+  },
   "generated": 3,
   "matched": 1,
   "mode": "trace",
@@ -54,5 +77,6 @@
   "spec": "golden.spock",
   "states": 2,
   "trace": "diverges.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }

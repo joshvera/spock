@@ -651,7 +651,12 @@ fn cover_writes_checks_a_later_domain_under_the_binders_it_uses() {
                 require self.n < 3;
                 State { ..self, n: self.s.len() }
             }
-            action next(self) -> State { any { self.count() } }
+            // Writes `s`, so its initial value isn't always its value.
+            action drain(self) -> State {
+                require self.n == 3;
+                State { ..self, s: {}, n: 0 }
+            }
+            action next(self) -> State { any { self.count(), self.drain() } }
         }
         model m { init = State::init; next = State::next; deadlock = false; }
         "#,

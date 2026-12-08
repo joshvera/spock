@@ -21,6 +21,7 @@ use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, T
 mod logs;
 mod owes;
 
+pub use crate::properties::{CheckRefuses, Needs, Setting, Unchecked};
 pub(crate) use logs::validate_logs;
 pub use logs::{Cut, LogsReport, Search, Stats};
 
@@ -35,11 +36,16 @@ use crate::{
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
     search::{failing, panic_message},
-    store::{FIRST_LOG2, Store},
+    store::Store,
     threads::{self, NoStack},
-    vm::{Emitted, Noted, Vm},
+    vm::{self, Emitted, Noted, Vm},
     word::Word,
 };
+
+/// The log2 of the slots a session's store starts with: 2^14 slots, 128 KiB, where a check's
+/// `FIRST_LOG2` is 2^20, 8 MiB. A system may keep many sessions, and one holds only the
+/// values its events and their steps make; the table grows as they come.
+const SESSION_FIRST_LOG2: u32 = 14;
 
 /// How to check a trace. The actions the system doesn't log are the model's `hidden`: any
 /// number of their steps may come between two events.
@@ -84,7 +90,7 @@ pub struct Enabled {
 }
 
 /// What a system that gives no sign of life owes the model, as a test that waits for it asks
-/// (F0009): the system's own fair actions enabled in the states the run could be in, those
+/// (F0010): the system's own fair actions enabled in the states the run could be in, those
 /// right after the last event closed under hidden steps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Owes {
@@ -170,6 +176,18 @@ pub enum Kind {
 }
 
 impl Outcome {
+    /// The behavior the answer is about: one that matches every event, or the events before
+    /// the one where the check stopped.
+    pub fn behavior(&self) -> &[Matched] {
+        match self {
+            Outcome::Matches { behavior }
+            | Outcome::InvariantViolated { behavior, .. }
+            | Outcome::PropertyViolated { behavior, .. }
+            | Outcome::Diverges { behavior, .. }
+            | Outcome::Error { behavior, .. } => behavior,
+        }
+    }
+
     /// The kind of answer this is.
     pub fn kind(&self) -> Kind {
         match self {
@@ -380,6 +398,15 @@ pub fn step_actions(program: &Program) -> Vec<String> {
     ids.into_iter().map(|id| program.actions[id.index()].name.clone()).collect()
 }
 
+/// The properties of `program`'s model a trace check doesn't decide, in the order the model
+/// lists them: liveness, branching, past and probability properties (RFD0008, what a trace
+/// checks). The check still checks the safety parts of a liveness property, and every
+/// invariant and step property; these need the whole reachable graph, which only `spock
+/// check` builds. None when the properties can't be lowered: the check is then an error.
+pub fn unchecked(program: &Program) -> Vec<Unchecked> {
+    properties::lower(program).map(|lowered| lowered.unchecked).unwrap_or_default()
+}
+
 /// Checks `trace` against `program`'s model: whether some behavior of the model matches it.
 pub(crate) fn validate(
     program: &Program,
@@ -433,8 +460,7 @@ fn matched(trace: &Trace, model: &mut Model, progress: &mut Progress, started: I
     let error = |message: String, at: Option<usize>| {
         failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
     };
-    // One heap and one pair of machines for the whole trace, where a session's `push` makes
-    // them for each event.
+    // One heap and one pair of machines for the whole trace, as a session's calls reuse.
     let mut machines = Machines::new(model);
     // Every event is read before any is matched: an event the check can't read is reported
     // whatever comes before it.
@@ -466,6 +492,17 @@ fn matched(trace: &Trace, model: &mut Model, progress: &mut Progress, started: I
 pub struct Session {
     model: Model,
     progress: Progress,
+    /// The buffers of the machines its last call ran, for its next.
+    spare: Spare,
+}
+
+/// A session's machines between its calls: their buffers, which borrow nothing, kept beside
+/// the model the machines borrow while a call runs. None before the first call, and after
+/// one that panicked.
+#[derive(Default)]
+struct Spare {
+    heap: Vec<Word>,
+    vms: Option<(vm::Spare, vm::Spare)>,
 }
 
 /// What a session checks events against: the model, compiled.
@@ -482,9 +519,9 @@ struct Model {
     /// The model's `log` action, by index: an event naming it is a line of the system's log.
     log: Option<u32>,
     max_states: usize,
-    /// The fairnesses of the system's own actions (F0009), or why the model can't say.
+    /// The fairnesses of the system's own actions (F0010), or why the model can't say.
     owes: Result<Vec<owes::Obligation>, String>,
-    /// Whether each action is a hidden one of the environment's, by index (F0009): the steps
+    /// Whether each action is a hidden one of the environment's, by index (F0010): the steps
     /// that may still come while the system stays put.
     environment: Vec<bool>,
     any_environment: bool,
@@ -514,12 +551,25 @@ struct Machines<'m> {
 
 impl<'m> Machines<'m> {
     fn new(model: &'m Model) -> Machines<'m> {
+        Machines::reuse(model, Spare::default())
+    }
+
+    /// Machines for `model` on the buffers of `spare`, which machines for it left: where a
+    /// session's every call made new machines, only their loops are allocated.
+    fn reuse(model: &'m Model, spare: Spare) -> Machines<'m> {
         let (code, vars) = (&model.compiled.code, model.compiled.vars);
-        Machines {
-            heap: Heap::new(model.store.writer(0)),
-            vm: Vm::new(code, vars),
-            checks: Vm::new(code, vars),
-        }
+        let heap = Heap::reuse(model.store.writer(0), spare.heap);
+        let (vm, checks) = match spare.vms {
+            Some((vm, checks)) => (Vm::reuse(code, vm), Vm::reuse(code, checks)),
+            None => (Vm::new(code, vars), Vm::new(code, vars)),
+        };
+        Machines { heap, vm, checks }
+    }
+
+    /// The machines' buffers, for [`Machines::reuse`].
+    fn spare(self) -> Spare {
+        let Machines { heap, vm, checks } = self;
+        Spare { heap: heap.scratch(), vms: Some((vm.spare(), checks.spare())) }
     }
 }
 
@@ -548,7 +598,7 @@ impl Model {
         Check { m, nodes, generated, most }
     }
 
-    /// The environment's steps from `c` (F0009), with the obligations each state enables and
+    /// The environment's steps from `c` (F0010), with the obligations each state enables and
     /// each step takes, or `None` past [`OWES_STATES`] states: then nothing is owed there.
     fn environment_graph<'s>(
         &'s self,
@@ -576,7 +626,7 @@ impl Model {
             graph.enabled.push(enabled);
             let mut to: Vec<Box<[Word]>> = Vec::new();
             if self.any_environment {
-                grow(&self.store);
+                grow(&self.store).map_err(|e| error(e.message))?;
                 let environment = &self.environment;
                 let sites = &self.compiled.code.sites;
                 let mut whole = true;
@@ -620,7 +670,7 @@ impl Model {
 }
 
 /// The most states the environment may reach from one state the run could be in before
-/// `owes` stops looking there and says nothing is owed (F0009).
+/// `owes` stops looking there and says nothing is owed (F0010).
 const OWES_STATES: usize = 10_000;
 
 impl Session {
@@ -639,7 +689,7 @@ impl Session {
     ) -> Result<Session, Outcome> {
         let opened = threads::on_session_stack(|| Session::open_here(program, options, backend));
         let (model, progress) = opened.unwrap_or_else(|no| Err(no_stack(no, None)))?;
-        Ok(Session { model, progress })
+        Ok(Session { model, progress, spare: Spare::default() })
     }
 
     /// [`Session::open_on`]'s model and progress, on the caller's stack.
@@ -654,40 +704,26 @@ impl Session {
             at: None,
             behavior: Vec::new(),
         };
-        if program
-            .probability_model()
-            .map_err(|message| error(message, Some(program.model.span)))?
-        {
-            return Err(error(
-                "trace checking does not support random models; run `spock check` instead".into(),
-                Some(program.model.span),
-            ));
-        }
+        // A random model's draws are choices like any other here; its probability questions
+        // are among the properties [`unchecked`] lists.
+        program.probability_model().map_err(|message| error(message, Some(program.model.span)))?;
         // A system that keeps many sessions may have no memory left for a new one's store:
         // that is an error, as no stack is.
-        let store = Store::try_new(FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;
+        #[cfg(not(test))]
+        let log2 = SESSION_FIRST_LOG2;
+        #[cfg(test)]
+        let log2 = tests::FIRST_LOG2.get().unwrap_or(SESSION_FIRST_LOG2);
+        let store = Store::try_new(log2, 1).map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
-        if !lowered.branch.formulas.is_empty() {
-            return Err(error(
-                "trace checking does not check branching properties; run `spock check` instead"
-                    .into(),
-                Some(program.model.span),
-            ));
-        }
-        if lowered.past.plan.is_some() {
-            return Err(error(
-                "trace checking does not check past properties; run `spock check` instead".into(),
-                Some(program.model.span),
-            ));
-        }
         let (mut program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut fns = Vec::new();
         let owed = owes::lower(&mut program, &mut fns);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = match compile(&program, &initial, &fns, &mut heap, backend, options.arms) {
-            Ok(compiled) => compiled,
-            Err(err) => return Err(error(err.message, err.span)),
-        };
+        let compiled =
+            match compile(&program, &initial, &fns, &mut heap, backend, options.arms, None) {
+                Ok(compiled) => compiled,
+                Err(err) => return Err(error(err.message, err.span)),
+            };
         // The actions that name a step: those `next` reaches through calls on `self` in tail
         // position, the innermost and each on the way to it. An event, or `hidden`, naming
         // another would match no step.
@@ -754,13 +790,28 @@ impl Session {
     /// far and it: then the number of states the run could be in after it. Otherwise the
     /// report of why not, its `at` the event's index, and the session is as it was before.
     pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
-        let Session { model, progress } = self;
         let started = Instant::now();
         let pushed =
-            threads::on_session_stack(|| progress.push(model, &mut Machines::new(model), event));
+            self.on_stack(|progress, model, machines| progress.push(model, machines, event));
         pushed.unwrap_or_else(|no| {
-            let outcome = no_stack(no, Some(progress.events.len()));
-            Err(progress.report(started, outcome))
+            let outcome = no_stack(no, Some(self.progress.events.len()));
+            Err(self.progress.report(started, outcome))
+        })
+    }
+
+    /// Runs `f` on a big stack ([`threads::on_session_stack`]) with the session's progress,
+    /// model and machines: machines on the buffers of the last call's, whose buffers are kept
+    /// for the next. A panic in `f` loses them, and the next call makes new ones.
+    fn on_stack<R>(
+        &mut self,
+        f: impl for<'m> FnOnce(&mut Progress, &'m Model, &mut Machines<'m>) -> R,
+    ) -> Result<R, NoStack> {
+        let Session { model, progress, spare } = self;
+        threads::on_session_stack(|| {
+            let mut machines = Machines::reuse(model, std::mem::take(spare));
+            let result = f(progress, model, &mut machines);
+            *spare = machines.spare();
+            result
         })
     }
 
@@ -769,18 +820,17 @@ impl Session {
     /// copy of the system and threw away, a probe that is a branch off the run rather than a
     /// step of it (RFD0016): the run's own next event is then pushed as before.
     pub fn peek(&mut self, event: &Event) -> Result<usize, Report> {
-        let Session { model, progress } = self;
         let started = Instant::now();
         let peeked =
-            threads::on_session_stack(|| progress.peek(model, &mut Machines::new(model), event));
+            self.on_stack(|progress, model, machines| progress.peek(model, machines, event));
         peeked.unwrap_or_else(|no| {
-            let outcome = no_stack(no, Some(progress.events.len()));
-            Err(progress.report(started, outcome))
+            let outcome = no_stack(no, Some(self.progress.events.len()));
+            Err(self.progress.report(started, outcome))
         })
     }
 
     /// Where the session is now, for [`Session::rewind`]: a driver that tries a branch of
-    /// several events on a copy of its system (waiting for its own steps, F0009) marks the
+    /// several events on a copy of its system (waiting for its own steps, F0010) marks the
     /// run first and rewinds to it after.
     pub fn mark(&self) -> Mark {
         let p = &self.progress;
@@ -821,22 +871,20 @@ impl Session {
     /// read (its `at` the event's index), a state of F breaks an invariant or a property
     /// (the prefix's own verdict), the spec fails, or there was no stack.
     pub fn enabled(&mut self, event: &Event) -> Result<Enabled, Outcome> {
-        let Session { model, progress } = self;
-        let at = progress.events.len();
+        let at = self.progress.events.len();
         let enabled =
-            threads::on_session_stack(|| progress.enabled(model, &mut Machines::new(model), event));
+            self.on_stack(|progress, model, machines| progress.enabled(model, machines, event));
         enabled.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
     }
 
-    /// What the system owes if it stays put from here (F0009, [`Owes`]): for a test whose
+    /// What the system owes if it stays put from here (F0010, [`Owes`]): for a test whose
     /// system certifies it has nothing left to do with no input. It changes nothing. An error
     /// before the first event, where the model has no `driven` or a fairness mixes the
     /// system's actions with others, where a state the hidden steps reach breaks an
     /// invariant (the prefix's own verdict), or where there was no stack.
     pub fn owes(&mut self) -> Result<Owes, Outcome> {
-        let Session { model, progress } = self;
-        let at = progress.events.len();
-        let owes = threads::on_session_stack(|| progress.owes(model, &mut Machines::new(model)));
+        let at = self.progress.events.len();
+        let owes = self.on_stack(|progress, model, machines| progress.owes(model, machines));
         owes.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
     }
 
@@ -846,14 +894,12 @@ impl Session {
     /// violation a hidden step after the last event reaches, at the last event; or an error.
     /// It leaves the session as it was, so more events may be pushed and it called again.
     pub fn finish(&mut self) -> Report {
-        let Session { model, progress } = self;
         let started = Instant::now();
-        let finished = threads::on_session_stack(|| {
-            progress.finish(model, &mut Machines::new(model), started)
-        });
+        let finished =
+            self.on_stack(|progress, model, machines| progress.finish(model, machines, started));
         finished.unwrap_or_else(|no| {
-            let at = progress.matched.checked_sub(1);
-            progress.report(started, no_stack(no, at))
+            let at = self.progress.matched.checked_sub(1);
+            self.progress.report(started, no_stack(no, at))
         })
     }
 
@@ -866,7 +912,7 @@ impl Session {
     /// the last, hidden steps included. Empty before the first event. An error only where
     /// there was no stack to find it on.
     pub fn behavior(&mut self) -> Result<Vec<Matched>, Outcome> {
-        let Session { model, progress } = self;
+        let Session { model, progress, .. } = self;
         threads::on_session_stack(|| progress.behavior(model)).map_err(|no| no_stack(no, None))
     }
 }
@@ -968,7 +1014,7 @@ impl Progress {
         first: bool,
     ) -> Result<(), String> {
         // The values the events saw are interned, and may be many.
-        grow(&model.store);
+        grow(&model.store).map_err(|error| error.message)?;
         let (program, compiled, steps) = (&model.program, &model.compiled, &model.steps[..]);
         let mut reader = Reader { program, compiled, heap, steps, log: model.log };
         let line = reader
@@ -1088,7 +1134,7 @@ impl Progress {
     /// and stutters from it meets the system's fairness (a fair-component search over the
     /// environment's graph, [`owes::Graph::fair_exists`]). F is closed under the system's
     /// hidden steps too, which over-approximates an idle system's states: sound, since it can
-    /// only add candidates that don't owe (F0009 §6).
+    /// only add candidates that don't owe (F0010 §6).
     fn owes<'m>(&mut self, model: &'m Model, machines: &mut Machines<'m>) -> Result<Owes, Outcome> {
         let error = |message: String| Outcome::Error {
             message,
@@ -1601,7 +1647,7 @@ fn hops<'s>(
         if step.slots[..] != *before {
             if !next_of.contains_key(before) {
                 let mut succs = Vec::new();
-                grow(m.store);
+                grow(m.store)?;
                 vm.run(heap, &m.compiled.next, before, &mut |_, succ, emitted| {
                     *generated += 1;
                     if emitted.overflow.is_none() {
@@ -1625,13 +1671,17 @@ fn hops<'s>(
     Ok(Ok(names))
 }
 
-/// Grows the store's table while it is more than half full, as the search does.
-fn grow(store: &Store) {
+/// Grows the store's table while it is more than half full, as the search does. With no
+/// memory for a bigger table, the store stays as it was, and the error says so: a session
+/// that keeps many runs may be out of memory where a lone check isn't.
+fn grow(store: &Store) -> Result<(), Error> {
     while store.len() * 2 > store.capacity() {
         let log2 = store.capacity().trailing_zeros() + 1;
         // SAFETY: the check runs on one thread, which isn't using the store.
-        unsafe { store.grow(log2, 1) };
+        // No memory is a limit: more than spock could build, which says nothing of the spec.
+        unsafe { store.try_grow(log2, 1) }.map_err(|no| Error::limit(no.to_string()))?;
     }
+    Ok(())
 }
 
 /// The lines, and how to match states with them.
@@ -1949,7 +1999,7 @@ impl<'s> Check<'_, 's> {
         let (nodes, generated) = (&mut self.nodes, &mut self.generated);
         let (mut states, mut stop) = (Vec::new(), None);
         let mut seen = FxHashSet::<Box<[Word]>>::default();
-        grow(m.store);
+        grow(m.store).map_err(|error| Stop::Spec { error, from: None })?;
         let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
             *generated += 1;
             if !firsts.iter().all(|&i| m.state_matches(state, emitted.overflow, &m.lines[i].state))
@@ -2044,7 +2094,7 @@ impl<'s> Check<'_, 's> {
         let Some((action, pats)) = &line.action else { return Ok(false) };
         let cur: Vec<Word> = self.nodes.slots(from).to_vec();
         let (generated, mut args, mut found) = (&mut self.generated, Vec::new(), false);
-        grow(m.store);
+        grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
             *generated += 1;
             let site = m.site(emitted.site);
@@ -2128,7 +2178,7 @@ impl<'s> Check<'_, 's> {
                 let chained = &mut chains[h];
                 chained.clear();
                 let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
-                grow(m.store);
+                grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
                 let generated = &mut self.generated;
                 let run = vm.run_with(heap, log, &[word], &cur, &mut |_, succ, emitted| {
                     *generated += 1;
@@ -2169,7 +2219,7 @@ impl<'s> Check<'_, 's> {
             }
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
             let mut stop = None;
-            grow(m.store);
+            grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
             let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
                 *generated += 1;
                 let site = m.site(emitted.site);
@@ -2362,7 +2412,9 @@ impl<'s> Check<'_, 's> {
     ) -> Outcome {
         let m = &self.m;
         let mut states = Vec::new();
-        grow(m.store);
+        if let Err(error) = grow(m.store) {
+            return self.stopped(0, Stop::Spec { error, from: None });
+        }
         let run = vm.run(heap, &m.compiled.init, &[], &mut |_, state, emitted| {
             if emitted.overflow.is_none() {
                 states.push(state.to_vec());
@@ -2417,7 +2469,7 @@ impl<'s> Check<'_, 's> {
         let m = &self.m;
         let cur = self.nodes.slots(from).to_vec();
         let mut succs = Vec::new();
-        grow(m.store);
+        grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
             if emitted.overflow.is_none() {
                 let mut args = Vec::new();
@@ -2500,7 +2552,7 @@ impl<'s> Check<'_, 's> {
         let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
         let mut mapped: Vec<Vec<Word>> = Vec::new();
         let mut chains: Vec<Vec<Noted>> = Vec::new();
-        grow(m.store);
+        grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
         let run = vm.run_with(heap, log, &[word], cur, &mut |_, succ, emitted| {
             if !emitted.notes.is_empty() {
                 let chain = chain_of(m, succ, &emitted);
@@ -2671,11 +2723,17 @@ fn outside(
 
 #[cfg(test)]
 mod tests {
-    use super::{Options, Outcome, Session};
-    use crate::store::{FIRST_LOG2, tests::NO_MEMORY};
+    use super::{Options, Outcome, SESSION_FIRST_LOG2, Session};
+    use crate::store::tests::NO_MEMORY;
     use crate::threads::tests::{KEPT_STACK, MAPPED, NO_STACK};
     use spock_ir::{ActionId, Event, Program, Seen, Value};
+    use std::cell::Cell;
     use std::sync::{PoisonError, atomic::Ordering::Relaxed};
+
+    thread_local! {
+        /// The log2 of the slots this thread's sessions start with, if not the usual.
+        pub(super) static FIRST_LOG2: Cell<Option<u32>> = const { Cell::new(None) };
+    }
 
     /// A counter, with its tick.
     fn counter() -> (Program, ActionId) {
@@ -2704,6 +2762,15 @@ model m { init = State::init; next = State::tick; deadlock = false; }
     fn says_no_stack(outcome: &Outcome, at: Option<usize>) -> bool {
         let prefix = "can't map the 256 MiB stack a trace session's calls run on: ";
         matches!(outcome, Outcome::Error { message, at: a, .. } if message.starts_with(prefix) && *a == at)
+    }
+
+    /// A system may keep a session on any thread, so the machines' buffers it keeps between
+    /// calls ([`super::Spare`]) must not make it `!Send`: the loops, which point into the
+    /// store, stay out of them.
+    #[test]
+    fn a_session_may_move_between_threads() {
+        fn send<T: Send>() {}
+        send::<Session>();
     }
 
     #[test]
@@ -2756,12 +2823,73 @@ model m { init = State::init; next = State::tick; deadlock = false; }
         NO_MEMORY.set(Some("slots"));
         let opened = Session::open(&program, &options);
         NO_MEMORY.set(None);
-        let slots = format!("out of memory for a table of {} slots", 1u64 << FIRST_LOG2);
+        let slots = format!("out of memory for a table of {} slots", 1u64 << SESSION_FIRST_LOG2);
         let Some(Outcome::Error { message, at: None, .. }) = opened.err() else {
             panic!("the open isn't an error");
         };
         assert_eq!(message, slots);
         let mut session = Session::open(&program, &options).expect("a session");
+        assert_eq!(session.model.store.capacity(), 1 << SESSION_FIRST_LOG2);
         assert_eq!(session.push(&event(tick, 0)), Ok(1));
+    }
+
+    /// Ported from Mazen Alshryfy's fix upstream: a store that can't grow refuses the push,
+    /// as no stack does, instead of panicking.
+    #[test]
+    fn a_push_with_no_memory_to_grow_is_an_error_that_leaves_the_session_as_it_was() {
+        let _kept = KEPT_STACK.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each step interns a set, so the store fills as the session goes.
+        let source = "struct State { x: Int, xs: Set<Int> }
+impl State {
+    action init() -> State { State { x: 0, xs: {0} } }
+    action tick(self) -> State { Self { x: self.x + 1, xs: {self.x + 1} } }
+}
+model m { init = State::init; next = State::tick; deadlock = false; }
+";
+        let program = spock_types::load("sets.spock", source, Some("m")).expect("the spec");
+        let found = program.actions.iter().position(|a| a.name == "State::tick");
+        let tick = ActionId(found.expect("State::tick") as u32);
+        let event = |i: u32| Event {
+            action: (i > 0).then(|| (tick, Vec::new())),
+            state: Seen::Fields(vec![
+                Seen::Is(Value::Int(i64::from(i))),
+                Seen::Is(Value::Set(vec![Value::Int(i64::from(i))])),
+            ]),
+            line: i + 1,
+            stutter: false,
+        };
+        // 1024 slots, filled past half within a few hundred pushes.
+        FIRST_LOG2.set(Some(10));
+        let opened = Session::open(&program, &Options::default());
+        FIRST_LOG2.set(None);
+        let mut session = opened.expect("a small session");
+        assert_eq!(session.model.store.capacity(), 1 << 10);
+        // Every push finds no memory for a bigger table, and takes its event until the store
+        // is too full for the next one.
+        let mut next = 0;
+        let report = loop {
+            NO_MEMORY.set(Some("slots"));
+            let pushed = session.push(&event(next));
+            NO_MEMORY.set(None);
+            match pushed {
+                Ok(n) => assert_eq!(n, 1),
+                Err(report) => break report,
+            }
+            next += 1;
+            assert!(next < 2000, "the store never filled past half");
+        };
+        let capacity = session.model.store.capacity();
+        assert_eq!(capacity, 1 << 10, "it never grew");
+        let Outcome::Error { message, at, .. } = &report.outcome else {
+            panic!("not an error: {:?}", report.outcome);
+        };
+        let slots = format!("out of memory for a table of {} slots", capacity * 2);
+        assert_eq!((message, *at), (&slots, Some(next as usize)));
+        assert_eq!(report.matched, next as usize);
+
+        // As it was before the push: with memory again, it takes the same event.
+        assert_eq!(session.matched(), next as usize);
+        assert_eq!(session.push(&event(next)), Ok(1));
+        assert_eq!(session.matched(), next as usize + 1);
     }
 }

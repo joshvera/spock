@@ -757,7 +757,7 @@ order:
   waits for deliveries. That needs the model to say which actions each rig drives (the
   research proposed `environment` and `driven` model settings, by RFD0008's reason for
   `hidden`) and lanes joined to the system's own logs without counting a step twice. It
-  reopens F0001's non-goal of blame between environment and system, so it is its own RFD: [F0009](F0009-steps-a-rig-doesnt-drive.md), which builds the sequential, held-mode slice.
+  reopens F0001's non-goal of blame between environment and system, so it is its own RFD: [F0010](F0010-steps-a-rig-doesnt-drive.md), which builds the sequential, held-mode slice.
 - **Shrinking a concurrent failure** into a sequential case. F0003 reads no logs today; a
   walk's inputs, given again at `k = 1`, are the first thing to try.
 - **Choosing orders.** Hold some lanes to make a chosen overlap likely, as PCT's priority

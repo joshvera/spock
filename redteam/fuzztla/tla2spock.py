@@ -404,9 +404,18 @@ class Translator:
                 raise Unsupported("Int, Nat or STRING as a set element")
             return "{" + ", ".join(X(i) for i in range(len(a))) + "}"
         if o in ("SET_IN", "SET_NOT_IN"):
+            if is_infinite(a[0]):
+                raise Unsupported("Int, Nat or STRING as a value")
             s = self.membership(a[0], a[1], env, ctx)
             return s if o == "SET_IN" else f"!{s}"
         if o == "SET_SUBSET_EQ":
+            if is_infinite(a[0]):
+                raise Unsupported("Int, Nat or STRING as a value")
+            if lazy_set(a[1]):
+                # TLC tests each element of the left set for membership in the right one.
+                x = self.new_name("e")
+                test = self.membership(None, a[1], env, ctx, xs=x)
+                return f"(all {x} in {P(0)} {{ {test} }})"
             return f"({P(0)} <= {P(1)})"
         if o == "SET_UNION2":
             return f"({P(0)} | {P(1)})"
@@ -426,8 +435,17 @@ class Translator:
                 return self.filter(a[0], a[1], env, ctx, keep=False)
             return f"({P(0)} - {P(1)})"
         if o == "SET_POWERSET":
-            return f"{P(0)}.subsets()"
+            # TLC refuses to build a set of more than 1,000,000 elements: 2^20 subsets and up.
+            v = self.new_name("s")
+            return f"{{ let {v} = {P(0)}; if {v}.len() >= 20 {{ {self.fail(t)} }} else {{ {v}.subsets() }} }}"
         if o == "SET_UNARY_UNION":
+            sub = a[0]
+            if sub["kind"] == "OperEx" and sub["oper"] == "SET_POWERSET":
+                # UNION SUBSET S is S. TLC builds it, summing its members' sizes with repeats
+                # (n * 2^(n-1)), and refuses more than 1,000,000: from 17 elements on.
+                v = self.new_name("s")
+                return (f"{{ let {v} = {self.paren(self.expr(sub['args'][0], env, ctx))}; "
+                        f"if {v}.len() >= 17 {{ {self.fail(t)} }} else {{ {v} }} }}")
             return f"{self.helper('union', t)}({X(0)})"
         if o == "SET_FILTER":
             dom = X(1)
@@ -604,8 +622,24 @@ class Translator:
     def filter(self, dom, s, env, ctx, keep=True):
         """{x \\in dom : x \\in s} (or \\notin): membership in s is tested per element, as TLC does."""
         x = self.new_name("e")
-        test = self.membership(None, s, env, ctx, xs=x)
-        return f"{{ {x} for {x} in {self.paren(self.expr(dom, env, ctx))} if {test if keep else '!' + test} }}"
+        d = self.paren(self.expr(dom, env, ctx))
+        if lazy_set(s):
+            test = self.membership(None, s, env, ctx, xs=x)
+            lets = ""
+            if s["kind"] == "OperEx" and s["oper"] == "SET_ENUM":
+                # TLC evaluates the enumeration's elements even when dom is empty.
+                finite = [e for e in s["args"] if not is_infinite(e)]
+                if finite:
+                    v = self.new_name("t")
+                    lets = f"let {v} = {{{', '.join(self.expr(e, env, ctx) for e in finite)}}}; "
+                    test = f"({x} in {v})"
+        else:
+            # TLC evaluates both operands, so an error in s shows even when dom is empty.
+            v = self.new_name("t")
+            lets = f"let {v} = {self.paren(self.expr(s, env, ctx))}; "
+            test = f"({x} in {v})"
+        comp = f"{{ {x} for {x} in {d} if {test if keep else '!' + test} }}"
+        return f"{{ {lets}{comp} }}" if lets else comp
 
     def membership(self, x, s, env, ctx, xs=None):
         xs = self.paren(self.expr(x, env, ctx)) if xs is None else xs
@@ -622,6 +656,9 @@ class Translator:
             if not finite:
                 return f"({xs} != {xs})"
             return f"({xs} in {{{', '.join(self.expr(e, env, ctx) for e in finite)}}})"
+        if s["kind"] == "OperEx" and s["oper"] == "SET_POWERSET":
+            # TLC tests x \in SUBSET S as x \subseteq S, without building SUBSET S.
+            return f"({xs} <= {self.paren(self.expr(s['args'][0], env, ctx))})"
         if s["kind"] == "OperEx" and s["oper"] == "Sequences!Seq":
             inner = self.paren(self.expr(s["args"][0], env, ctx))
             i = self.new_name("i")
@@ -632,6 +669,9 @@ class Translator:
     def fun_ctor(self, a, t, env, ctx):
         body = a[0]
         pairs = a[1:]
+        if any(is_infinite(pairs[i]) for i in range(1, len(pairs), 2)):
+            # TLC keeps [x \in Int |-> e] as a lazy function; Spock's maps are finite.
+            raise Unsupported("function over Int, Nat or STRING as a value")
         if len(pairs) == 2:
             dom = self.paren(self.expr(pairs[1], env, ctx))
             x, env2 = self.bind(pairs[0], env)
@@ -767,6 +807,9 @@ class Translator:
                     conjuncts = rest
                     continue
                 if o in ("EQ", "SET_IN") and self.assigns(a[0], st):
+                    if o == "EQ" and is_infinite(a[1]):
+                        # TLC holds Int as a value until a state with it is built.
+                        raise Unsupported("Int, Nat or STRING as a value")
                     v = self.target(a[0])
                     rhs = self.expr(a[1], env_c, st)
                     if o == "EQ":
@@ -936,10 +979,10 @@ class Translator:
                     f"else {{ if a == 0 || a == 1 {{ a }} else {{ if a == 0 - 1 {{ if b % 2 == 0 {{ 1 }} else {{ a }} }} "
                     f"else {{ {self.helper('mult', t)}(a, {name}(a, b - 1)) }} }} }} }}")
         if kind == "union":
-            # UNION of a set of sets, by removing the least element until none is left.
+            # UNION of a set of sets. A comprehension, not recursion, so a large set of sets
+            # does not overflow the call stack.
             et = self.sp(t[1])
-            return (f"fn {name}(ss: Set<Set<{et}>>) -> Set<{et}> {{ if ss.len() == 0 {{ {self.helper('empty_set', t)}() }} "
-                    f"else {{ let s = choose x in ss {{ true }}; s | {name}(ss - {{s}}) }} }}")
+            return f"fn {name}(ss: Set<Set<{et}>>) -> Set<{et}> {{ {{ e for s in ss, e in s }} }}"
         if kind == "subseq":
             et = self.sp(t[1])
             return (f"fn {name}(s: Seq<{et}>, m: Int, n: Int) -> Seq<{et}> {{ if n < m {{ {self.helper('empty_seq', t)}() }} "
@@ -1034,6 +1077,18 @@ INFINITE_SETS = ("TlaIntSet", "TlaNatSet", "TlaStrSet")
 def is_infinite(e):
     """Int, Nat or STRING: sets TLC can test membership in but not enumerate."""
     return e["kind"] == "ValEx" and e["value"]["kind"] in INFINITE_SETS
+
+
+def lazy_set(e):
+    """Sets TLC tests membership in without building them: Int, Nat, STRING, Seq(S), and
+    enumerations holding one of them."""
+    if is_infinite(e):
+        return True
+    if e["kind"] != "OperEx":
+        return False
+    if e["oper"] == "Sequences!Seq":
+        return True
+    return e["oper"] == "SET_ENUM" and any(is_infinite(x) for x in e["args"])
 
 
 def mentions_infinite(e):

@@ -372,6 +372,7 @@ fn leaders(code: &Code, ids: &[u32]) -> Vec<bool> {
     for (pc, inst) in code.insts.iter().enumerate() {
         let target = match *inst {
             Inst::Jump { to } | Inst::Test { to, .. } | Inst::Call { to } => Some(to),
+            Inst::Gate { to, .. } => Some(to),
             Inst::IterNext { done, .. } => Some(done),
             Inst::Cached { to, .. } => Some(to),
             Inst::Split { skip, .. } => Some(skip),
@@ -447,6 +448,8 @@ struct Mem {
     store: MemFlagsData,
     /// `Code::hits`, which only `Inst::Hit` writes and machine code never reads.
     hits: MemFlagsData,
+    /// `Code::closed`, which machine code only reads, and the walk sets between runs.
+    gates: MemFlagsData,
 }
 
 impl Mem {
@@ -459,7 +462,7 @@ impl Mem {
         let (iters, epochs) = (region(3, "iters"), region(4, "epochs"));
         let (builders, built) = (region(5, "builders"), region(6, "built"));
         let (any, store) = (region(7, "any"), region(8, "store"));
-        let hits = region(9, "hits");
+        let (hits, gates) = (region(9, "hits"), region(10, "gates"));
         let regs = std::array::from_fn(|i| region(16 + i as u32, "registers"));
         Mem {
             regs,
@@ -472,6 +475,7 @@ impl Mem {
             built,
             any,
             hits,
+            gates,
             store: store.with_readonly(true),
         }
     }
@@ -889,6 +893,16 @@ impl Gen<'_, '_> {
                 self.b.ins().store(self.mem.hits, one, addr, 0);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
+            }
+            Inst::Gate { gate, to } => {
+                // A byte load of the gate's flag, no helper call: `Code::closed` is complete
+                // before machine code is made and never moves.
+                let flag = self.code.closed[gate as usize].as_ptr() as i64;
+                let addr = self.imm(flag);
+                let closed = self.b.ins().load(I8, self.mem.gates, addr, 0);
+                let (target, fall) = (self.block(to.0), self.block(pc as u32 + 1));
+                self.b.ins().brif(closed, target, &[], fall, &[]);
+                return false;
             }
             Inst::Note { mask, site } => {
                 let code = self.code;

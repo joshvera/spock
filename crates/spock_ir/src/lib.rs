@@ -495,13 +495,13 @@ pub struct Model {
     /// model ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden: Vec<ActionId>,
-    /// The actions a test of a system gives it, its inputs (F0009): every other action that
+    /// The actions a test of a system gives it, its inputs (F0010): every other action that
     /// isn't hidden is the system's own, a step it takes by itself that a test waits for.
     /// `None` when the model doesn't say, and then every action a line names is an input and
     /// the system owes nothing (no quiescence check).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driven: Option<Vec<ActionId>>,
-    /// The hidden actions that are the environment's, as a lossy network's losses (F0009);
+    /// The hidden actions that are the environment's, as a lossy network's losses (F0010);
     /// those not listed are the system's own internal steps. Only with `driven`. `None` when
     /// the model doesn't say, and then every hidden action is the environment's.
     #[serde(default, skip_serializing_if = "Option::is_none")]

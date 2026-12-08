@@ -1,4 +1,4 @@
-//! What a system owes when a test gives it no input (F0009, quiescence).
+//! What a system owes when a test gives it no input (F0010, quiescence).
 //!
 //! A model with `driven` says which actions a test gives the system; the others it doesn't
 //! hide are steps the system takes by itself. Its fairness then says which of those it must

@@ -1,4 +1,4 @@
-//! Records the commit `spock` was built from, for `spock --version` (F0009 provenance): the
+//! Records the commit `spock` was built from, for `spock --version` (F0010 provenance): the
 //! short hash, with `-dirty` when tracked files had uncommitted changes, or `unknown` outside a
 //! git checkout (a published crate).
 
