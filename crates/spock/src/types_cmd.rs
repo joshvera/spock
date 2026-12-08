@@ -408,6 +408,7 @@ impl Generator<'_> {
             inputs: crate::inputs::Domains,
         }
         let consts = crate::inputs::constants(program);
+        let bound = crate::inputs::bound(program, consts.as_deref());
         let mut methods: Vec<Step> = Vec::new();
         for action in steps {
             let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
@@ -437,7 +438,12 @@ impl Generator<'_> {
                 labels: labels(action, state_actions),
                 method,
                 params,
-                inputs: crate::inputs::domains(program, consts.as_deref(), &tys),
+                inputs: crate::inputs::domains(
+                    program,
+                    consts.as_deref(),
+                    &tys,
+                    bound.get(&action.name),
+                ),
             });
         }
 

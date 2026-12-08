@@ -229,13 +229,22 @@ const FINITE: &str = r#"
             Self { ..self, notes: self.notes | {note} }
         }
         action count(self, n: Int) -> State { self }
+        action skip(self, n: Int) -> State { self }
         action wait(self, k: 1..=TOP) -> State { self }
+        action pick(self, who: Who, n: Int) -> State { self }
+        action step(self) -> State {
+            any w: Who { any c in 1..=(TOP + 1) { self.pick(w, -c) } }
+        }
         action next(self) -> State {
             any {
                 any who: Who, to: 0..=2 { self.move(who, to) },
                 any n: Note { self.post(n, None) },
                 self.count(0),
+                self.count(2),
+                any w: Who { self.skip(self.at[w] + 1) },
                 any k: 1..=TOP { self.wait(k) },
+                self.step(),
+                any w: Who { self.pick(w, 7) },
             }
         }
     }
@@ -280,16 +289,20 @@ fn generates_a_typescript_driver_on_request() {
     assert!(ts.contains("  observe(): Promise<StateObservation>;"), "{ts}");
     assert!(ts.contains("      return driver.move(...step.args);"), "{ts}");
     // Inputs over finite domains: an Option is "None" or {"Some": v}, a struct an object; an
-    // action with an Int argument is left out of Action.all(), and says why.
+    // Int argument takes the values next binds it to, and an action whose Int argument next
+    // reads from the state is left out of Action.all(), and says why.
     assert!(ts.contains(r#"  ["State::move", [["alice","bob"],[0,1,2]]],"#), "{ts}");
     // A computed constant bounds a range as the engine evaluates it.
     assert!(ts.contains(r#"  ["State::wait", [[1,2]]],"#), "{ts}");
     assert!(ts.contains(r#"["None",{"Some":"alice"},{"Some":"bob"}]"#), "{ts}");
     assert!(ts.contains(r#"{"urgent":false,"who":"alice"}"#), "{ts}");
-    assert!(!ts.contains(r#"  ["State::count","#), "{ts}");
+    assert!(ts.contains(r#"  ["State::count", [[0,2]]],"#), "{ts}");
+    // Through an action next calls, with arithmetic on the constants and binders.
+    assert!(ts.contains(r#"  ["State::pick", [["alice","bob"],[-1,-2,-3,7]]],"#), "{ts}");
+    assert!(!ts.contains(r#"  ["State::skip","#), "{ts}");
     assert!(
         ts.contains(
-            r#"omitted: { "State::count": "an Int argument has no finite list of values" }"#
+            r#"omitted: { "State::skip": "an Int argument has no finite list of values" }"#
         ),
         "{ts}"
     );
@@ -307,9 +320,10 @@ fn rust_driver_lists_every_finite_input() {
     let rust = success(run(&["types"], &spec, &["--lang", "rust"]));
     assert!(rust.contains("    pub fn all() -> Vec<Action> {"), "{rust}");
     assert!(rust.contains(r#"["State::move",[["alice","bob"],[0,1,2]]]"#), "{rust}");
+    assert!(rust.contains(r#"["State::count",[[0,2]]]"#), "{rust}");
     assert!(
         rust.contains(
-            r#"pub const OMITTED: &[(&str, &str)] = &[("State::count", "an Int argument has no finite list of values")];"#
+            r#"pub const OMITTED: &[(&str, &str)] = &[("State::skip", "an Int argument has no finite list of values")];"#
         ),
         "{rust}"
     );
