@@ -1,7 +1,7 @@
 //! What a system owes when a test gives it no input (F0010): `Session::owes`, and the marks a
 //! wait on a copy of the system rewinds to.
 
-use spock_engine::trace::{Holds, Options, Outcome, Owes, Session};
+use spock_engine::trace::{Holds, Last, Options, Outcome, Owes, Session};
 use spock_ir::Program;
 
 /// A queue with one worker: `enqueue` is the test's, the rest the worker's own.
@@ -89,7 +89,7 @@ fn push(session: &mut Session, program: &Program, line: &str) {
 }
 
 fn owes(session: &mut Session) -> Owes {
-    session.owes().unwrap_or_else(|o| panic!("{o:?}"))
+    session.owes(Last::Line).unwrap_or_else(|o| panic!("{o:?}"))
 }
 
 fn names(owes: &Owes) -> Vec<&str> {
@@ -146,7 +146,7 @@ fn owes_needs_driven_and_unmixed_fairness() {
         let program = load(JOBS, model);
         let mut s = session(&program);
         push(&mut s, &program, IDLE);
-        match s.owes() {
+        match s.owes(Last::Line) {
             Err(Outcome::Error { message, .. }) => message,
             other => panic!("{model}: {other:?}"),
         }
@@ -162,7 +162,7 @@ fn owes_needs_driven_and_unmixed_fairness() {
     let mut s = session(&plain);
     push(&mut s, &plain, IDLE);
     assert!(
-        matches!(s.owes(), Err(Outcome::Error { message, .. }) if message.contains("no `driven`"))
+        matches!(s.owes(Last::Line), Err(Outcome::Error { message, .. }) if message.contains("no `driven`"))
     );
     assert!(error("mixed").contains("split it"), "{}", error("mixed"));
     // A fairness of the test's own inputs is assumed, not owed.
@@ -294,4 +294,62 @@ fn strong_fairness_and_binders_are_owed_too() {
     assert_eq!(owed.holds, Holds::All);
     assert_eq!(owed.obligations.len(), 1);
     assert_eq!(owed.obligations[0].args.len(), 1);
+}
+
+/// A request the network may lose (`lose`, the environment's) or the server may take in
+/// (`deliver`, hidden, the server's own, with no fairness), then answer (`reply`, fair). The
+/// log shows `arrived` but not `lost`.
+const LOSSY: &str = r#"
+struct Rpc { sent: Bool, lost: Bool, arrived: Bool, replied: Bool }
+impl Rpc {
+    action init() -> Rpc { Rpc { sent: false, lost: false, arrived: false, replied: false } }
+    action request(self) -> Rpc { require !self.sent; Rpc { ..self, sent: true } }
+    action lose(self) -> Rpc {
+        require self.sent && !self.lost && !self.arrived;
+        Rpc { ..self, lost: true }
+    }
+    action deliver(self) -> Rpc {
+        require self.sent && !self.lost && !self.arrived;
+        Rpc { ..self, arrived: true }
+    }
+    action reply(self) -> Rpc {
+        require self.arrived && !self.replied;
+        Rpc { ..self, replied: true }
+    }
+    action next(self) -> Rpc {
+        any { self.request(), self.lose(), self.deliver(), self.reply() }
+    }
+}
+model lossy {
+    init = Rpc::init;
+    next = Rpc::next;
+    hidden = [Rpc::lose, Rpc::deliver];
+    environment = [Rpc::lose];
+    driven = [Rpc::request];
+    fairness = [weakly_fair(|s: Rpc| s.reply())];
+    deadlock = false;
+}
+"#;
+
+/// After a line that saw the system idle, its own hidden steps don't run again: the server
+/// that the line saw with nothing arrived owes nothing, whether the request is in flight or
+/// lost. After a line that may be followed by its unseen steps, it may have taken the request
+/// in, and that state owes a reply.
+#[test]
+fn an_idle_line_stops_the_systems_hidden_steps() {
+    let program = load(LOSSY, "lossy");
+    let lines = [
+        r#"{"action":"Rpc::init","args":[],"state":{"sent":false,"arrived":false,"replied":false}}"#,
+        r#"{"action":"Rpc::request","args":[],"state":{"sent":true,"arrived":false,"replied":false}}"#,
+        r#"{"action":null,"args":[],"state":{"sent":true,"arrived":false,"replied":false}}"#,
+    ];
+    let mut s = session(&program);
+    for line in lines {
+        push(&mut s, &program, line);
+    }
+    let idle = s.owes(Last::Idle).unwrap_or_else(|o| panic!("{o:?}"));
+    assert_eq!((idle.holds, idle.owing, idle.candidates), (Holds::None, 0, 2), "{idle:?}");
+    let line = owes(&mut s);
+    assert_eq!((line.holds, line.owing, line.candidates), (Holds::Some, 1, 3), "{line:?}");
+    assert_eq!(names(&line), ["Rpc::reply"]);
 }

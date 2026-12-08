@@ -89,6 +89,18 @@ pub struct Enabled {
     pub candidates: usize,
 }
 
+/// What the last line pushed before [`Session::owes`] saw (F0010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Last {
+    /// A step or an observation of a system that may still have moved unseen: the states it
+    /// could be in are the last line's, closed under every hidden step.
+    Line,
+    /// The system idle, as a rig that certifies it saw it: the last line's states, not closed
+    /// under the system's hidden steps, since an idle system takes none (F0010 §3.3). The
+    /// environment's steps are still searched from each.
+    Idle,
+}
+
 /// What a system that gives no sign of life owes the model, as a test that waits for it asks
 /// (F0010): the system's own fair actions enabled in the states the run could be in, those
 /// right after the last event closed under hidden steps.
@@ -882,9 +894,9 @@ impl Session {
     /// before the first event, where the model has no `driven` or a fairness mixes the
     /// system's actions with others, where a state the hidden steps reach breaks an
     /// invariant (the prefix's own verdict), or where there was no stack.
-    pub fn owes(&mut self) -> Result<Owes, Outcome> {
+    pub fn owes(&mut self, last: Last) -> Result<Owes, Outcome> {
         let at = self.progress.events.len();
-        let owes = self.on_stack(|progress, model, machines| progress.owes(model, machines));
+        let owes = self.on_stack(|progress, model, machines| progress.owes(model, machines, last));
         owes.unwrap_or_else(|no| Err(no_stack(no, Some(at))))
     }
 
@@ -1128,14 +1140,18 @@ impl Progress {
         Ok(Enabled { holds: Holds::of(count, candidates), enabled: count, candidates })
     }
 
-    /// [`Session::owes`]. Each state the run could be in, F (those after the last event
-    /// closed under every hidden step), is one the system may have stopped in. From it only
-    /// the environment's steps may still come: it owes iff no behavior of environment steps
-    /// and stutters from it meets the system's fairness (a fair-component search over the
-    /// environment's graph, [`owes::Graph::fair_exists`]). F is closed under the system's
-    /// hidden steps too, which over-approximates an idle system's states: sound, since it can
-    /// only add candidates that don't owe (F0010 §6).
-    fn owes<'m>(&mut self, model: &'m Model, machines: &mut Machines<'m>) -> Result<Owes, Outcome> {
+    /// [`Session::owes`]. Each state the run could be in, F, is one the system may have
+    /// stopped in: the last event's states, closed under every hidden step after a
+    /// [`Last::Line`] and not after a [`Last::Idle`]. From it only the environment's steps
+    /// may still come: it owes iff no behavior of environment steps and stutters from it
+    /// meets the system's fairness (a fair-component search over the environment's graph,
+    /// [`owes::Graph::fair_exists`]).
+    fn owes<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        last: Last,
+    ) -> Result<Owes, Outcome> {
         let error = |message: String| Outcome::Error {
             message,
             span: None,
@@ -1152,7 +1168,10 @@ impl Progress {
         let (events, lines) = (&self.events[..i], &self.lines[..i]);
         let found = (|| {
             let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
-            let closure = check.close(heap, vm, checks, i - 1, &self.states)?;
+            let closure = match last {
+                Last::Line => check.close(heap, vm, checks, i - 1, &self.states)?,
+                Last::Idle => self.states.clone(),
+            };
             // Per state of F: whether the system owes a step there, and the fairnesses enabled
             // in it, as the obligations it leaves unmet by staying put.
             let mut per = Vec::with_capacity(closure.len());

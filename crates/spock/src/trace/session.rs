@@ -20,10 +20,11 @@
 //!   (`unchecked`, and `--require-all-properties`). The session goes on.
 //! - `{"reset": true}`: forgets the lines pushed, for the next run on the same model.
 //! - `{"owes": true}`: what the system owes if it stays put from here (F0010), for a model
-//!   with `driven`: `holds` is `all` when one fairness of its own actions is enabled in every
-//!   state the run could be in (closed under hidden steps), with those as `obligations`,
-//!   `none` when none is enabled anywhere, and `some` otherwise; `owing` and `candidates`
-//!   count the states.
+//!   with `driven`: `holds` is `all` when every state the run could be in (closed under
+//!   hidden steps) owes a step of the system's, `none` when none does, and `some` otherwise;
+//!   `obligations` are the fairnesses an owing state enables, and `owing` and `candidates`
+//!   count the states. `{"owes": "idle"}` asks the same of a system the last line saw idle:
+//!   its states are not closed under the system's hidden steps, as it takes none.
 //! - `{"mark": true}` and `{"rewind": true}`: remember where the run is, and go back to the
 //!   last mark not rewound to, forgetting the lines pushed since: a branch of several lines
 //!   tried on a copy of the system, as a wait for its own steps.
@@ -39,7 +40,7 @@ use std::{
 };
 
 use serde_json::{Value as Json, json};
-use spock_engine::trace::{Holds, Mark, Options, Report, Session, Unchecked};
+use spock_engine::trace::{Holds, Last, Mark, Options, Report, Session, Unchecked};
 use spock_ir::{Event, Program, Trace};
 use spock_report::{json, json::TraceCoverage};
 
@@ -132,7 +133,8 @@ enum Op {
     Enabled,
     Finish,
     Reset,
-    Owes,
+    /// What the system owes, after a line that saw it move or saw it idle.
+    Owes(Last),
     Mark,
     Rewind,
 }
@@ -144,7 +146,7 @@ impl Op {
         ("enabled", Op::Enabled),
         ("finish", Op::Finish),
         ("reset", Op::Reset),
-        ("owes", Op::Owes),
+        ("owes", Op::Owes(Last::Line)),
         ("mark", Op::Mark),
         ("rewind", Op::Rewind),
     ];
@@ -175,7 +177,14 @@ impl Run<'_> {
         let Some(&(_, op)) = Op::ALL.iter().find(|(name, _)| name == key) else {
             return Err(format!("no request {key}: {}", Op::names()));
         };
-        if matches!(op, Op::Finish | Op::Reset | Op::Mark | Op::Rewind | Op::Owes) {
+        if op == Op::Owes(Last::Line) {
+            return match value {
+                Json::Bool(true) => Ok((op, None)),
+                Json::String(idle) if idle == "idle" => Ok((Op::Owes(Last::Idle), None)),
+                other => Err(format!("owes is true or \"idle\", not {other}")),
+            };
+        }
+        if matches!(op, Op::Finish | Op::Reset | Op::Mark | Op::Rewind) {
             return Ok((op, None));
         }
         let first = self.events.is_empty();
@@ -239,7 +248,7 @@ impl Run<'_> {
                 self.marks.clear();
                 outcome(json!({"kind": "reset"}))
             }
-            (Op::Owes, _) => match session.owes() {
+            (Op::Owes(last), _) => match session.owes(last) {
                 Ok(owes) => outcome(json!({
                     "kind": "owes",
                     "holds": holds(owes.holds),
