@@ -168,7 +168,7 @@ model jobs {
     type Job = {a};
     init = Jobs::init;
     next = Jobs::next;
-    driven = [Jobs::enqueue];
+    inputs = [Jobs::enqueue];
     fairness = [weakly_fair(|s: Jobs| s.start()), weakly_fair(|s: Jobs| s.finish())];
     deadlock = false;
 }
@@ -205,6 +205,7 @@ fn a_session_says_what_the_system_owes_and_rewinds_to_its_marks() {
             json!({"owes": true}),
             json!({"push": running}),
             json!({"rewind": true}),
+            json!({"roles": true}),
         ],
     );
     let kind = |k: usize| answers[k]["outcome"]["kind"].clone();
@@ -222,5 +223,14 @@ fn a_session_says_what_the_system_owes_and_rewinds_to_its_marks() {
     // After the rewinds the run goes on from line 2, as if the branch never happened.
     assert_eq!(answers[12]["outcome"], json!({"kind": "took", "line": 3, "states": 1}));
     assert_eq!(kind(13), "error");
+    // Each step action's role (F0011): the test gives `enqueue` and waits for the rest.
+    let own = json!({"giver": "system", "seen": "logged"});
+    assert_eq!(
+        answers[14]["outcome"],
+        json!({"kind": "roles", "roles": {
+            "Jobs::enqueue": {"giver": "test", "seen": "logged"},
+            "Jobs::start": own, "Jobs::finish": own,
+        }})
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

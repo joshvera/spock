@@ -1,20 +1,20 @@
 //! What a system owes when a test gives it no input (F0010, quiescence).
 //!
-//! A model with `driven` says which actions a test gives the system; the others it doesn't
-//! hide are steps the system takes by itself. Its fairness then says which of those it must
+//! A model with `inputs` says which actions a test gives the system; the others it doesn't
+//! hide are steps the system takes by itself (each action's role, F0011). Its fairness then says which of those it must
 //! take: a fairness of the system's own actions is its obligation, whatever the test does,
-//! as in I/O automata, while a fairness of driven actions or of the environment's hidden
+//! as in I/O automata, while a fairness of inputs or of the environment's hidden
 //! steps assumes the test or the network keeps going, which a test that waits doesn't.
 //!
 //! A system that certifies it is idle stays in one state forever unless the environment's
 //! hidden steps move it. If some fairness of the system's own actions is enabled in every
 //! state the run could be in, closed under hidden steps, every such future keeps that action
 //! enabled and never takes it, which no fair behavior of the model does: the system owes a
-//! step. A fairness that mixes the system's actions with driven or environment ones can't be
+//! step. A fairness that mixes the system's actions with inputs or environment ones can't be
 //! split without changing what it means, so a model with one can't be asked.
 
 use rustc_hash::FxHashSet;
-use spock_ir::{ActionId, Program};
+use spock_ir::{ActionId, Giver, Program};
 
 use crate::{
     code::{Compiled, Param},
@@ -40,27 +40,27 @@ pub(super) fn lower(
     fns: &mut Vec<(spock_ir::FnId, usize, usize)>,
 ) -> Result<Lowered, String> {
     let model = &program.model;
-    let Some(driven) = &model.driven else {
-        return Err("the model says no `driven`, so every step is an input and the system \
-                    owes none: list the inputs a test gives, `driven = [State::submit]`"
+    if model.inputs.is_none() {
+        return Err("the model says no `inputs`, so every step is an input and the system \
+                    owes none: list the inputs a test gives, `inputs = [State::submit]`"
             .to_owned());
-    };
-    let environment = environment(model);
-    // Every action a step of a driven or environment action may be: a test's or the
-    // environment's step even where the system's own actions call it too.
-    let theirs: FxHashSet<ActionId> =
-        driven.iter().chain(environment).flat_map(|&a| reached(program, a)).collect();
+    }
+    // Every action a step of a test's or the environment's action may be (F0011): theirs
+    // even where the system's own actions call it too.
+    let theirs: FxHashSet<ActionId> = (0..program.actions.len())
+        .map(|i| ActionId(i as u32))
+        .filter(|&a| model.role(a).giver != Giver::System)
+        .flat_map(|a| reached(program, a))
+        .collect();
     let mut system = Vec::new();
     for fairness in &model.fairness {
         let name = named(program, fairness.action);
         let reached = reached(program, fairness.action);
         let others = reached.iter().any(|a| theirs.contains(a));
         // An action that takes steps of others (a closure, `work`, `next`) is whose they are;
-        // one that takes none, and that no driven or environment action takes a step of, is
+        // one that takes none, and that no input or environment action takes a step of, is
         // the system's.
-        let own = reached
-            .iter()
-            .any(|a| !theirs.contains(a) && calls(program, *a).is_empty());
+        let own = reached.iter().any(|a| !theirs.contains(a) && calls(program, *a).is_empty());
         match (own, others) {
             // The test's or the environment's: assumed, not owed.
             (false, _) => {}
@@ -68,7 +68,7 @@ pub(super) fn lower(
             (true, true) => {
                 return Err(format!(
                     "the fairness of {name} takes steps of the system's own actions and of \
-                     driven or environment ones, so what the system owes can't be told: \
+                     inputs or environment ones, so what the system owes can't be told: \
                      split it into a fairness of the system's actions and one of the others"
                 ));
             }
@@ -100,11 +100,6 @@ fn named(program: &Program, action: ActionId) -> String {
         }
     });
     if called.is_empty() { own.name.clone() } else { called.join(" or ") }
-}
-
-/// The model's hidden actions that are the environment's: all of them unless it says.
-pub(super) fn environment(model: &spock_ir::Model) -> &[ActionId] {
-    model.environment.as_deref().unwrap_or(&model.hidden)
 }
 
 /// The actions `action` calls.

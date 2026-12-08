@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
+use spock_ir::{
+    Action, ActionId, Event, Giver, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind,
+};
 
 mod logs;
 mod owes;
@@ -751,7 +753,10 @@ impl Session {
             }
         }
         let mut hidden = vec![false; program.actions.len()];
-        for action in &program.model.hidden {
+        for action in (0..program.actions.len()).map(|i| ActionId(i as u32)) {
+            if !program.model.role(action).hidden() {
+                continue;
+            }
             if !steps[action.index()] {
                 let name = &program.actions[action.index()].name;
                 let message = format!("hidden lists {name}, which {NAMES_NO_STEP}");
@@ -780,8 +785,8 @@ impl Session {
         drop(heap);
         let any_hidden = hidden.contains(&true);
         let mut environment = vec![false; program.actions.len()];
-        for action in owes::environment(&program.model) {
-            environment[action.index()] = true;
+        for (i, role) in environment.iter_mut().enumerate() {
+            *role = program.model.role(ActionId(i as u32)).giver == Giver::Environment;
         }
         let any_environment = environment.contains(&true);
         let max_states = options.max_states;
@@ -896,7 +901,7 @@ impl Session {
 
     /// What the system owes if it stays put from here (F0010, [`Owes`]): for a test whose
     /// system certifies it has nothing left to do with no input. It changes nothing. An error
-    /// before the first event, where the model has no `driven` or a fairness mixes the
+    /// before the first event, where the model has no `inputs` or a fairness mixes the
     /// system's actions with others, where a state the hidden steps reach breaks an
     /// invariant (the prefix's own verdict), or where there was no stack.
     pub fn owes(&mut self, last: Last) -> Result<Owes, Outcome> {
@@ -1190,7 +1195,8 @@ impl Progress {
                 let graph = model.environment_graph(heap, vm, obligations, &c)?;
                 // Past the budget, c is undecided: not owing, and not settled either.
                 let owing = graph.as_ref().map(|g| !g.fair_exists(&owes::strong(obligations)));
-                let at_c = owes::enabled(obligations, vm, heap, &c).map_err(|e| error(e.message))?;
+                let at_c =
+                    owes::enabled(obligations, vm, heap, &c).map_err(|e| error(e.message))?;
                 per.push((owing, at_c));
             }
             Ok(per)

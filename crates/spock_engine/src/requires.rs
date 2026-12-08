@@ -144,7 +144,7 @@ pub(crate) struct Goal {
 pub(crate) fn probeable(program: &Program, action: ActionId, base: usize) -> bool {
     let a = &program.actions[action.index()];
     action != program.model.init
-        && !program.model.hidden.contains(&action)
+        && !program.model.role(action).hidden()
         && action.index() < base
         && a.params > 0
         && a.locals.first().is_some_and(|l| {
@@ -157,7 +157,7 @@ pub(crate) fn probeable(program: &Program, action: ActionId, base: usize) -> boo
 pub(crate) fn guarded(program: &Program, base: usize) -> Vec<ActionId> {
     let next = program.model.next;
     let skip = |a: &ActionId| {
-        *a == program.model.init || program.model.hidden.contains(a) || a.index() >= base
+        *a == program.model.init || program.model.role(*a).hidden() || a.index() >= base
     };
     // Every action `next` reaches through binds, not only those it binds itself: a trace
     // names a step by the innermost action it tail-calls, so a PlusCal label that a

@@ -20,7 +20,7 @@
 //!   (`unchecked`, and `--require-all-properties`). The session goes on.
 //! - `{"reset": true}`: forgets the lines pushed, for the next run on the same model.
 //! - `{"owes": true}`: what the system owes if it stays put from here (F0010), for a model
-//!   with `driven`: `holds` is `all` when every state the run could be in (closed under
+//!   with `inputs`: `holds` is `all` when every state the run could be in (closed under
 //!   hidden steps) owes a step of the system's, `none` when none does, and `some` otherwise;
 //!   `obligations` are the fairnesses an owing state enables, and `owing` and `candidates`
 //!   count the states, `undecided` those past the search's budget (which make `holds` `some`).
@@ -30,8 +30,11 @@
 //! - `{"mark": true}` and `{"rewind": true}`: remember where the run is, and go back to the
 //!   last mark not rewound to, forgetting the lines pushed since: a branch of several lines
 //!   tried on a copy of the system, as a wait for its own steps.
+//! - `{"roles": true}`: each step action's role (F0011), by name, `{"giver": "test" |
+//!   "system" | "environment", "seen": "logged" | "hidden"}`: which a driver gives, and which
+//!   it waits for.
 //!
-//! The answers `took`, `enabled`, `owes`, `mark`, `rewind` and `reset` are `{"outcome": {"kind": .., ..}}`; the rest
+//! The answers `took`, `enabled`, `owes`, `mark`, `rewind`, `roles` and `reset` are `{"outcome": {"kind": .., ..}}`; the rest
 //! are trace reports, whose `outcome.kind` says what they are. A request the session can't
 //! read is answered with an `error` and changes nothing. Lines are numbered from 1 by the
 //! order pushed, the line a request asks about the next.
@@ -139,10 +142,12 @@ enum Op {
     Owes(Last),
     Mark,
     Rewind,
+    /// Each step action's role (F0011).
+    Roles,
 }
 
 impl Op {
-    const ALL: [(&str, Op); 8] = [
+    const ALL: [(&str, Op); 9] = [
         ("push", Op::Push),
         ("peek", Op::Peek),
         ("enabled", Op::Enabled),
@@ -151,6 +156,7 @@ impl Op {
         ("owes", Op::Owes(Last::Line)),
         ("mark", Op::Mark),
         ("rewind", Op::Rewind),
+        ("roles", Op::Roles),
     ];
 
     /// The requests, for an error that lists them.
@@ -186,7 +192,7 @@ impl Run<'_> {
                 other => Err(format!("owes is true or \"idle\", not {other}")),
             };
         }
-        if matches!(op, Op::Finish | Op::Reset | Op::Mark | Op::Rewind) {
+        if matches!(op, Op::Finish | Op::Reset | Op::Mark | Op::Rewind | Op::Roles) {
             return Ok((op, None));
         }
         let first = self.events.is_empty();
@@ -282,6 +288,9 @@ impl Run<'_> {
                 }
                 None => outcome(json!({"kind": "error", "message": "rewind needs a mark"})),
             },
+            (Op::Roles, _) => {
+                outcome(json!({"kind": "roles", "roles": json::roles_json(self.program)}))
+            }
             (Op::Push | Op::Peek | Op::Enabled, None) => unreachable!("read gives it a line"),
         }
     }

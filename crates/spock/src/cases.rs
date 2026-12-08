@@ -11,7 +11,7 @@
 //!
 //! `DIR/<id>.json` is one goal's case: `{version, spec, model, goal, family, action, describes,
 //! source, drivable, inputs: [{action, args, expect}]}`, where `expect` is `taken`, `refused`
-//! or `either` (a hidden step, which a driver can't be told to take, so a case with one is
+//! or `either` (a hidden step, which a driver can neither give nor wait for, so a case with one is
 //! `drivable: false`). A case is never replaced: if a later run gives a goal different inputs,
 //! the old case is kept and the run exits 21. `DIR/goals.json` is the manifest: every goal the
 //! last run of each family had, its status, and its case file if there is one.
@@ -176,8 +176,10 @@ struct Goal {
 
 /// The goals of a coverage report that [`add_ids`] gave ids, with their cases' inputs.
 fn goals(coverage: &Value) -> Vec<Goal> {
+    // A step a driver neither gives nor waits for (F0011): its case can't say it is taken.
+    let roles = coverage["roles"].as_object().into_iter().flatten();
     let hidden: Vec<&str> =
-        coverage["hidden"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        roles.filter(|(_, role)| role["seen"] == "hidden").map(|(name, _)| name.as_str()).collect();
     let input = |step: &Value, expect: &str| {
         let action = step["action"].as_str().unwrap_or_default();
         let expect = if hidden.contains(&action) { "either" } else { expect };

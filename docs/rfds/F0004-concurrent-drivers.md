@@ -576,7 +576,7 @@ A run has no id beyond its record's path.
 2. **Acknowledgements:** no per-action declaration; `Took` means applied (driver contract
    v2), and a system that can't show its effect isn't driven concurrently.
 3. **Case files:** unchanged. Run records hold walks, seeds and probe verdicts.
-4. **Ownership** (`environment`, `driven`): out of this RFD; see Future possibilities.
+4. **Ownership** (`environment`, `driven`, now `inputs`): out of this RFD; see [F0010](F0010-steps-a-rig-doesnt-drive.md) and [F0011](F0011-who-takes-a-step.md).
 5. **The barrier:** one, after every lane, as a stutter-only line; probes after it, in a
    seeded order.
 6. **The step's result:** a second generated trait, `Lanes`, not a field on `Applied::Took`,

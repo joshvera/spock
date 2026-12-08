@@ -666,31 +666,25 @@ impl<'p> Validator<'p> {
                 ));
             }
         }
-        for id in m.driven.iter().flatten() {
+        for id in m.inputs.iter().flatten() {
             let action = self.action_id(*id, m.span)?;
             if *id == m.init || *id == m.next || !is_state(action.locals.first()) {
                 return Err(invalid(
                     action.span,
-                    format!(
-                        "driven action {} must take self: State, and not be init or next",
-                        action.name
-                    ),
+                    format!("input {} must take self: State, and not be init or next", action.name),
                 ));
             }
             if m.hidden.contains(id) {
                 return Err(invalid(
                     action.span,
-                    format!(
-                        "driven action {} is hidden, and a test gives only what it sees",
-                        action.name
-                    ),
+                    format!("input {} is hidden, and a test gives only what it sees", action.name),
                 ));
             }
         }
-        if m.driven.is_none() && m.environment.is_some() {
+        if m.inputs.is_none() && m.environment.is_some() {
             return Err(invalid(
                 m.span,
-                "environment needs driven: it says whose hidden steps are whose".to_owned(),
+                "environment needs inputs: it says whose hidden steps are whose".to_owned(),
             ));
         }
         for id in m.environment.iter().flatten() {

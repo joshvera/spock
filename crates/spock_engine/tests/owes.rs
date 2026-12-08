@@ -34,11 +34,11 @@ model jobs {
     type Job = {a, b};
     init = Jobs::init;
     next = Jobs::next;
-    driven = [Jobs::enqueue];
+    inputs = [Jobs::enqueue];
     fairness = [weakly_fair(|s: Jobs| s.work())];
     deadlock = false;
 }
-model no_inputs { ..jobs; driven = []; }
+model no_inputs { ..jobs; inputs = []; }
 model mixed { ..jobs; fairness = [weakly_fair(|s: Jobs| s.next())]; }
 model inputs_fair { ..jobs; fairness = [all j: Job { weakly_fair(|s: Jobs| s.enqueue(j)) }]; }
 model strong { ..jobs; fairness = [strongly_fair(|s: Jobs| s.work())]; }
@@ -66,7 +66,7 @@ model rpc {
     init = Rpc::init;
     next = Rpc::next;
     hidden = [Rpc::deliver];
-    driven = [Rpc::request];
+    inputs = [Rpc::request];
     fairness = [weakly_fair(|s: Rpc| s.deliver()), weakly_fair(|s: Rpc| s.reply())];
     deadlock = false;
 }
@@ -141,7 +141,7 @@ fn a_rewind_forgets_the_lines_since_its_mark() {
 }
 
 #[test]
-fn owes_needs_driven_and_unmixed_fairness() {
+fn owes_needs_inputs_and_unmixed_fairness() {
     let error = |model: &str| {
         let program = load(JOBS, model);
         let mut s = session(&program);
@@ -151,18 +151,18 @@ fn owes_needs_driven_and_unmixed_fairness() {
             other => panic!("{model}: {other:?}"),
         }
     };
-    // `driven = []` says the test gives nothing: every step is the system's own, so it may be
+    // `inputs = []` says the test gives nothing: every step is the system's own, so it may be
     // asked; a model that says nothing can't be.
     let program = load(JOBS, "no_inputs");
     let mut s = session(&program);
     push(&mut s, &program, IDLE);
     assert_eq!(owes(&mut s).holds, Holds::None);
     let mut plain = load(JOBS, "jobs");
-    plain.model.driven = None;
+    plain.model.inputs = None;
     let mut s = session(&plain);
     push(&mut s, &plain, IDLE);
     assert!(
-        matches!(s.owes(Last::Line), Err(Outcome::Error { message, .. }) if message.contains("no `driven`"))
+        matches!(s.owes(Last::Line), Err(Outcome::Error { message, .. }) if message.contains("no `inputs`"))
     );
     assert!(error("mixed").contains("split it"), "{}", error("mixed"));
     // A fairness of the test's own inputs is assumed, not owed.
@@ -218,7 +218,7 @@ model flip {
     init = S::init;
     next = S::next;
     hidden = [S::flip, S::drift];
-    driven = [S::go];
+    inputs = [S::go];
     fairness = [weakly_fair(|s: S| s.tick())];
     deadlock = false;
 }
@@ -229,14 +229,16 @@ model chain_internal { ..chain; environment = []; }
 model wrapped {
     init = S::init;
     next = S::step;
-    driven = [S::poke];
+    inputs = [S::poke];
     fairness = [weakly_fair(|s: S| s.a())];
     deadlock = false;
 }
 "#;
 
-const S_INIT: &str = r#"{"action":null,"args":[],"state":{"on":false,"x":false,"n":0,"done":false}}"#;
-const S_GO: &str = r#"{"action":"S::go","args":[],"state":{"on":true,"x":false,"n":0,"done":false}}"#;
+const S_INIT: &str =
+    r#"{"action":null,"args":[],"state":{"on":false,"x":false,"n":0,"done":false}}"#;
+const S_GO: &str =
+    r#"{"action":"S::go","args":[],"state":{"on":true,"x":false,"n":0,"done":false}}"#;
 
 fn after_go(model: &str) -> Owes {
     let program = load(MOVES, model);
@@ -269,7 +271,7 @@ fn an_environment_chain_to_a_free_state_frees_the_system() {
 }
 
 #[test]
-fn a_fairness_only_a_driven_action_takes_is_not_owed() {
+fn a_fairness_only_an_input_takes_is_not_owed() {
     let program = load(MOVES, "wrapped");
     let mut s = session(&program);
     push(&mut s, &program, S_INIT);
@@ -325,7 +327,7 @@ model lossy {
     next = Rpc::next;
     hidden = [Rpc::lose, Rpc::deliver];
     environment = [Rpc::lose];
-    driven = [Rpc::request];
+    inputs = [Rpc::request];
     fairness = [weakly_fair(|s: Rpc| s.reply())];
     deadlock = false;
 }
@@ -360,8 +362,16 @@ fn an_idle_line_stops_the_systems_hidden_steps() {
 fn idle_is_refused_after_a_named_line() {
     let program = load(LOSSY, "lossy");
     let mut s = session(&program);
-    push(&mut s, &program, r#"{"action":"Rpc::init","args":[],"state":{"sent":false,"arrived":false,"replied":false}}"#);
-    push(&mut s, &program, r#"{"action":"Rpc::request","args":[],"state":{"sent":true,"arrived":false,"replied":false}}"#);
+    push(
+        &mut s,
+        &program,
+        r#"{"action":"Rpc::init","args":[],"state":{"sent":false,"arrived":false,"replied":false}}"#,
+    );
+    push(
+        &mut s,
+        &program,
+        r#"{"action":"Rpc::request","args":[],"state":{"sent":true,"arrived":false,"replied":false}}"#,
+    );
     let refused = s.owes(Last::Idle);
     assert!(
         matches!(&refused, Err(Outcome::Error { message, .. }) if message.contains("unnamed")),
@@ -385,7 +395,7 @@ model counter {
     next = C::next;
     hidden = [C::tick];
     environment = [C::tick];
-    driven = [C::poke];
+    inputs = [C::poke];
     fairness = [weakly_fair(|s: C| s.work())];
     deadlock = false;
 }

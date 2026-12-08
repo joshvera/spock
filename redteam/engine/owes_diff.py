@@ -164,7 +164,7 @@ class Owing(Model):
                 + f"    action init() -> State {{ {self.literal(self.inits[0])} }}\n"
                 + f"    action next(self) -> State {{ any {{ {nxt} }} }}\n}}\n"
                 + f"model m {{ init = State::init; next = State::next; fairness = [{fair}]; "
-                + f"hidden = [{names(HIDDEN)}]; driven = [State::go]; "
+                + f"hidden = [{names(HIDDEN)}]; inputs = [State::go]; "
                 + f"environment = [{names(ENV)}]; deadlock = false; }}\n")
 
     def derived(self, c):

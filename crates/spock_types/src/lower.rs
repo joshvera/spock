@@ -693,7 +693,7 @@ const SETTINGS: &[&str] = &[
     "deadlock",
     "terminal",
     "hidden",
-    "driven",
+    "inputs",
     "environment",
     "log",
     "expect",
@@ -4160,7 +4160,7 @@ impl<'a> Lowerer<'a> {
         self.actions_of(value, "hidden", init, next, state)
     }
 
-    /// The actions a model setting lists, `hidden`, `driven` or `environment`: each an action
+    /// The actions a model setting lists, `hidden`, `inputs` or `environment`: each an action
     /// of the state, once, that `next` takes steps of, directly or through other actions.
     fn actions_of(
         &self,
@@ -4443,22 +4443,22 @@ impl<'a> Lowerer<'a> {
         if let Some(value) = settings.get("hidden") {
             m.hidden = self.hidden(value, init, next, ret)?;
         }
-        if let Some(value) = settings.get("driven") {
-            let driven = self.actions_of(value, "driven", init, next, ret)?;
-            if let Some(&id) = driven.iter().find(|id| m.hidden.contains(id)) {
+        if let Some(value) = settings.get("inputs") {
+            let inputs = self.actions_of(value, "inputs", init, next, ret)?;
+            if let Some(&id) = inputs.iter().find(|id| m.hidden.contains(id)) {
                 let name = &self.program.actions[id.index()].name;
                 return err(
                     value.span,
-                    format!("{name} is hidden, and driven lists inputs a test gives and sees"),
+                    format!("{name} is hidden, and inputs lists what a test gives and sees"),
                 );
             }
-            m.driven = Some(driven);
+            m.inputs = Some(inputs);
         }
         if let Some(value) = settings.get("environment") {
-            if m.driven.is_none() {
+            if m.inputs.is_none() {
                 return err(
                     value.span,
-                    "environment says whose hidden steps are the environment's, and needs driven: `driven = [State::submit]`",
+                    "environment says whose hidden steps are the environment's, and needs inputs: `inputs = [State::submit]`",
                 );
             }
             let environment = self.actions_of(value, "environment", init, next, ret)?;
@@ -4467,7 +4467,7 @@ impl<'a> Lowerer<'a> {
                 return err(
                     value.span,
                     format!(
-                        "{name} isn't hidden, and environment lists hidden actions; a test gives the environment's other steps, so list them in driven"
+                        "{name} isn't hidden, and environment lists hidden actions; a test gives the environment's other steps, so list them in inputs"
                     ),
                 );
             }

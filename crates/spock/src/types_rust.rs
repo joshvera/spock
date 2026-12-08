@@ -8,7 +8,7 @@ use std::{
     fmt::Write as _,
 };
 
-use spock_ir::{Action, Program, Ty, Type, TypeDefKind, TypeId, positional};
+use spock_ir::{Action, ActionId, Program, Ty, Type, TypeDefKind, TypeId, positional};
 
 /// Rust's strict and reserved keywords, which need `r#` as identifiers.
 const KEYWORDS: &[&str] = &[
@@ -71,7 +71,7 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         .iter()
         .enumerate()
         .filter(|(i, action)| {
-            !program.model.hidden.iter().any(|h| h.index() == *i)
+            program.model.role(ActionId(*i as u32)).input()
                 && step_names.contains(&action.name)
                 && action.locals.first().is_some_and(|local| {
                     local.name == "self" && program.ty(local.ty) == &Type::Def(program.state)
@@ -290,8 +290,15 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         "/// Each step action's arguments over their finite domains, the first varying slowest.\n\
          const INPUTS: &str = r{hashes}\"{inputs}\"{hashes};\n\n\
          /// Step actions `Action::all()` leaves out, and why.\n\
-         pub const OMITTED: &[(&str, &str)] = &[{}];\n",
-        omitted.join(", ")
+         pub const OMITTED: &[(&str, &str)] = &[{}];\n\n\
+         /// The system's own steps (F0011): no input gives one, a test waits for it.\n\
+         pub const OWN: &[&str] = &[{}];\n",
+        omitted.join(", "),
+        crate::types_cmd::own(program)
+            .iter()
+            .map(|name| quote(name))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
     .unwrap();
 

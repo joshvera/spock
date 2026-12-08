@@ -1,7 +1,7 @@
 //! Reading traces (RFD0008): what `spock check` prints, and its JSON, read back; partial
 //! states; and the errors a bad trace gets.
 
-use spock_ir::{ActionId, Program, Seen, Trace, TypeId, Value};
+use spock_ir::{ActionId, Giver, Program, Role, Seen, Trace, TypeId, Value, Visibility};
 
 fn lost_update() -> Program {
     let path = "../../specs/lost_update.spock";
@@ -369,25 +369,60 @@ fn a_model_names_the_actions_a_system_does_not_log() {
 #[test]
 fn a_model_names_who_drives_each_action() {
     let program =
-        network("hidden = [State::lose]; driven = [State::send]; environment = [State::lose];")
+        network("hidden = [State::lose]; inputs = [State::send]; environment = [State::lose];")
             .expect("it loads");
-    assert_eq!(program.model.driven, Some(vec![action(&program, "State::send")]));
+    assert_eq!(program.model.inputs, Some(vec![action(&program, "State::send")]));
     assert_eq!(program.model.environment, Some(vec![action(&program, "State::lose")]));
     assert_eq!(program.validate(), Ok(()));
-    assert_eq!(network("").expect("it loads").model.driven, None);
-    let empty = network("driven = [];").expect("it loads");
-    assert_eq!(empty.model.driven, Some(vec![]));
+    assert_eq!(network("").expect("it loads").model.inputs, None);
+    let empty = network("inputs = [];").expect("it loads");
+    assert_eq!(empty.model.inputs, Some(vec![]));
     let cases = [
-        ("hidden = [State::lose]; driven = [State::lose];", "State::lose is hidden"),
-        ("hidden = [State::lose]; environment = [State::lose];", "needs driven"),
-        ("driven = [State::send]; environment = [State::deliver];", "State::deliver isn't hidden"),
-        ("driven = [State::send, State::send];", "driven lists State::send twice"),
-        ("driven = [State::next];", "State::next is next"),
+        ("hidden = [State::lose]; inputs = [State::lose];", "State::lose is hidden"),
+        ("hidden = [State::lose]; environment = [State::lose];", "needs inputs"),
+        ("inputs = [State::send]; environment = [State::deliver];", "State::deliver isn't hidden"),
+        ("inputs = [State::send, State::send];", "inputs lists State::send twice"),
+        ("inputs = [State::next];", "State::next is next"),
     ];
     for (setting, expected) in cases {
         let message = network(setting).expect_err(setting);
         assert!(message.contains(expected), "for {setting}: {message}");
     }
+}
+
+/// Every cell of F0011's table that a model can declare, and the defaults without `inputs`.
+#[test]
+fn each_action_has_one_role() {
+    let role = |giver, seen| Role { giver, seen };
+    let (test, system, environment) = (Giver::Test, Giver::System, Giver::Environment);
+    let (logged, hidden) = (Visibility::Logged, Visibility::Hidden);
+    let cases = [
+        // As before F0010: every logged step a test's input, every hidden one the network's.
+        (
+            "hidden = [State::lose];",
+            [role(test, logged), role(environment, hidden), role(test, logged)],
+        ),
+        (
+            "hidden = [State::lose]; inputs = [State::send];",
+            [role(test, logged), role(environment, hidden), role(system, logged)],
+        ),
+        (
+            "hidden = [State::lose, State::deliver]; inputs = [State::send]; environment = [State::lose];",
+            [role(test, logged), role(environment, hidden), role(system, hidden)],
+        ),
+    ];
+    for (setting, [send, lose, deliver]) in cases {
+        let program = network(setting).expect(setting);
+        let of = |name| program.model.role(action(&program, name));
+        assert_eq!(
+            [of("State::send"), of("State::lose"), of("State::deliver")],
+            [send, lose, deliver],
+            "{setting}"
+        );
+    }
+    let program = network("hidden = [State::lose]; inputs = [State::send];").expect("it loads");
+    let roles = program.model.role(action(&program, "State::deliver"));
+    assert!(roles.own() && !roles.input() && !roles.hidden());
 }
 
 #[test]

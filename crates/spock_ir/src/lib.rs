@@ -483,7 +483,7 @@ pub enum Pattern {
 /// - `view`: `fn(self: State) -> T`.
 /// - `terminal`: `fn(self: State) -> Bool`, only when `deadlock` is true.
 /// - `hidden`: actions with `self: State`, but `init` and `next`.
-/// - `driven`: actions with `self: State` that aren't hidden; `environment`: hidden actions.
+/// - `inputs`: actions with `self: State` that aren't hidden; `environment`: hidden actions.
 /// - `log`: an action with `self: State` and one more parameter, the line.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
@@ -495,15 +495,16 @@ pub struct Model {
     /// model ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden: Vec<ActionId>,
-    /// The actions a test of a system gives it, its inputs (F0010): every other action that
-    /// isn't hidden is the system's own, a step it takes by itself that a test waits for.
-    /// `None` when the model doesn't say, and then every action a line names is an input and
-    /// the system owes nothing (no quiescence check).
+    /// The actions a test of a system gives it, its inputs (F0010, F0011): every other action
+    /// that isn't hidden is the system's own, a step it takes by itself that a test waits
+    /// for. `None` when the model doesn't say, and then every action a line names is an input
+    /// and the system owes nothing (no quiescence check). Read it through [`Model::role`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driven: Option<Vec<ActionId>>,
+    pub inputs: Option<Vec<ActionId>>,
     /// The hidden actions that are the environment's, as a lossy network's losses (F0010);
-    /// those not listed are the system's own internal steps. Only with `driven`. `None` when
-    /// the model doesn't say, and then every hidden action is the environment's.
+    /// those not listed are the system's own internal steps. Only with `inputs`. `None` when
+    /// the model doesn't say, and then every hidden action is the environment's. Read it
+    /// through [`Model::role`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<Vec<ActionId>>,
     /// The action that maps a line of the system's own log to the steps it stands for
@@ -544,6 +545,69 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<FnId>,
     pub span: Span,
+}
+
+/// Who makes a step happen (F0011).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Giver {
+    /// A test's input: a driver gives it.
+    Test,
+    /// The implementation's own step: a test waits for it, and the model's fairness of it is
+    /// what the implementation owes.
+    System,
+    /// What the implementation doesn't control, as a network losing a message.
+    Environment,
+}
+
+/// Whether the implementation's log shows a step (RFD0008's `hidden`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    Logged,
+    Hidden,
+}
+
+/// The one per-action declaration every reader of ownership derives from (F0011): who gives
+/// a step, and whether the log shows it. A test gives only logged steps, and the environment
+/// takes only hidden ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Role {
+    pub giver: Giver,
+    pub seen: Visibility,
+}
+
+impl Role {
+    /// A step a driver gives: the test's.
+    pub fn input(self) -> bool {
+        self.giver == Giver::Test
+    }
+
+    /// A step of the system's that its log shows: a test waits for it (F0010).
+    pub fn own(self) -> bool {
+        self == Role { giver: Giver::System, seen: Visibility::Logged }
+    }
+
+    pub fn hidden(self) -> bool {
+        self.seen == Visibility::Hidden
+    }
+}
+
+impl Model {
+    /// `action`'s role, from `hidden`, `inputs` and `environment`. A model without `inputs`
+    /// makes every logged action an input and every hidden one the environment's, as before
+    /// F0010.
+    pub fn role(&self, action: ActionId) -> Role {
+        if self.hidden.contains(&action) {
+            let environment = self.environment.as_ref().is_none_or(|e| e.contains(&action));
+            let giver = if environment { Giver::Environment } else { Giver::System };
+            Role { giver, seen: Visibility::Hidden }
+        } else {
+            let input = self.inputs.as_ref().is_none_or(|i| i.contains(&action));
+            let giver = if input { Giver::Test } else { Giver::System };
+            Role { giver, seen: Visibility::Logged }
+        }
+    }
 }
 
 /// A temporal property: `always(..)`, `eventually(..)` and `leads_to(..)` of state and step
