@@ -598,10 +598,11 @@ impl Session {
         }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = match compile(&program, &initial, &[], &mut heap, backend, options.arms) {
-            Ok(compiled) => compiled,
-            Err(err) => return Err(error(err.message, err.span)),
-        };
+        let compiled =
+            match compile(&program, &initial, &[], &mut heap, backend, options.arms, None) {
+                Ok(compiled) => compiled,
+                Err(err) => return Err(error(err.message, err.span)),
+            };
         // The actions that name a step: those `next` reaches through calls on `self` in tail
         // position, the innermost and each on the way to it. An event, or `hidden`, naming
         // another would match no step.

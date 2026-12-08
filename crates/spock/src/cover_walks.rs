@@ -249,6 +249,7 @@ pub fn run(
                 program,
                 options,
                 families,
+                out != Out::Brief,
                 &walks.walks,
                 &|i, report, mut covered, walked| {
                     if out == Out::Brief {
