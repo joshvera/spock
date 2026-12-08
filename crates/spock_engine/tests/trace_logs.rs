@@ -66,7 +66,13 @@ fn sees_x(x: Option<i64>) -> Seen {
 /// A log of process `p` (0, 1, 2): its initial state, then its steps, each `(read, x seen)`.
 fn log(program: &Program, p: usize, steps: &[(bool, Option<i64>)]) -> Log {
     let names = ["a", "b", "c"];
-    let mut events = vec![Event { action: None, state: sees_x(Some(0)), line: 1, stutter: false }];
+    let mut events = vec![Event {
+        action: None,
+        state: sees_x(Some(0)),
+        line: 1,
+        stutter: false,
+        derived: Seen::Unknown,
+    }];
     for (i, &(read, x)) in steps.iter().enumerate() {
         let name = format!("State::{}_{}", if read { "read" } else { "write" }, names[p]);
         let id = action(program, &name);
@@ -75,6 +81,7 @@ fn log(program: &Program, p: usize, steps: &[(bool, Option<i64>)]) -> Log {
             state: sees_x(x),
             line: i as u32 + 2,
             stutter: false,
+            derived: Seen::Unknown,
         });
     }
     Log { name: names[p].to_owned(), trace: Trace { events, ..Default::default() } }
@@ -349,8 +356,13 @@ fn the_answer_is_the_brute_force_one_on_random_logs() {
         for (p, steps) in seen.iter().enumerate() {
             let x0 = if rng.chance(90) { None } else { Some(rng.below(2) as i64) };
             init_x.push(x0);
-            let mut events =
-                vec![Event { action: None, state: sees_x(x0), line: 1, stutter: false }];
+            let mut events = vec![Event {
+                action: None,
+                state: sees_x(x0),
+                line: 1,
+                stutter: false,
+                derived: Seen::Unknown,
+            }];
             let mut these = vec![Ev { p, read: None, x: x0 }];
             for (i, &(read, x)) in steps.iter().enumerate() {
                 let x = if rng.chance(20) { x + rng.below(3) as i64 - 1 } else { x };
@@ -358,7 +370,13 @@ fn the_answer_is_the_brute_force_one_on_random_logs() {
                 let named = rng.chance(80);
                 let name = format!("State::{}_{}", if read { "read" } else { "write" }, names[p]);
                 let action = named.then(|| (action(&program, &name), vec![]));
-                events.push(Event { action, state: sees_x(x), line: i as u32 + 2, stutter: false });
+                events.push(Event {
+                    action,
+                    state: sees_x(x),
+                    line: i as u32 + 2,
+                    stutter: false,
+                    derived: Seen::Unknown,
+                });
                 these.push(Ev { p, read: named.then_some(read), x });
             }
             logs.push(Log {

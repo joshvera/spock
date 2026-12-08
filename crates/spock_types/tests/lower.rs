@@ -1408,3 +1408,33 @@ fn a_literal_gives_each_field_once() {
         "field n is given twice"
     );
 }
+
+#[test]
+fn sums_and_derived_fields_are_typed() {
+    ok("impl State { fn f(self) -> Nat { sum p: Proc { 1 } } }", "");
+    ok("impl State { fn f(self, q: Seq<Int>) -> Seq<Int> { [x for x in q if x > 0] } }", "");
+    ok(
+        "struct R { a: Int, b: Int = 2 * self.a }\nimpl State { fn f(self) -> Int { R { a: 1 }.b } }",
+        "",
+    );
+    assert_eq!(
+        error("impl State { fn f(self) -> Int { sum p: Proc { true } } }", ""),
+        "`sum` adds an `Int` or a `Nat`, not a `Bool`"
+    );
+    assert_eq!(
+        error("impl State { fn f(self, q: Seq<u8>) -> Int { sum x in q { x } } }", ""),
+        "`sum` adds an `Int` or a `Nat`, not a `u8`; convert it with `.to_int()`"
+    );
+    // Only folds go through a sequence: a quantifier over one would hide its duplicates.
+    assert!(
+        error("impl State { fn f(self, q: Seq<Int>) -> Bool { all x in q { x > 0 } } }", "")
+            .starts_with("`in` takes a set here, not a `Seq<Int>`")
+    );
+    assert_eq!(
+        error(
+            "struct R { a: Int, b: Int = self.a }\nimpl State { fn f(self) -> R { R { a: 1, b: 2 } } }",
+            ""
+        ),
+        "b is derived from R's other fields, so a struct doesn't give it"
+    );
+}

@@ -558,8 +558,31 @@ impl Parser {
         let start = self.expect_kw(Keyword::Struct)?;
         let name = self.ident("the struct's name")?;
         self.expect(Punct::LBrace)?;
-        let fields = self.list(Punct::Comma, Punct::RBrace, |p| p.field_decl())?;
-        Ok(StructItem { name, fields, span: start.to(self.prev_span()) })
+        let (mut fields, mut derived) = (Vec::new(), Vec::new());
+        for (field, value) in self.list(Punct::Comma, Punct::RBrace, |p| {
+            let field = p.field_decl()?;
+            let value = if p.eat(Punct::Eq) { Some(p.expr()?) } else { None };
+            Ok((field, value))
+        })? {
+            match value {
+                None => fields.push(field),
+                // `name: T = value` is the method `fn name(self) -> T { value }` (F0012).
+                Some(value) => {
+                    let span = field.span.to(value.span);
+                    let body = Block { stmts: Vec::new(), span: value.span, tail: Box::new(value) };
+                    derived.push(FnItem {
+                        kind: FnKind::Fn,
+                        name: field.name,
+                        self_param: Some(field.span),
+                        params: Vec::new(),
+                        ret: field.ty,
+                        body,
+                        span,
+                    });
+                }
+            }
+        }
+        Ok(StructItem { name, fields, derived, span: start.to(self.prev_span()) })
     }
 
     fn impl_item(&mut self) -> Result<ImplItem> {
@@ -1136,6 +1159,18 @@ impl Parser {
                 self.bump();
                 self.random(start)
             }
+            // `sum` is a keyword only before a binder: `sum x in s { .. }`, `sum x: T { .. }`.
+            Tok::Ident(ref name)
+                if name == "sum"
+                    && matches!(self.peek_at(1), Tok::Ident(_))
+                    && matches!(
+                        self.peek_at(2),
+                        Tok::Keyword(Keyword::In) | Tok::Punct(Punct::Colon)
+                    ) =>
+            {
+                self.bump();
+                self.quant(Quant::Sum, start)
+            }
             Tok::Ident(_) => {
                 let path = self.path("a name")?;
                 if self.at(Punct::LBrace) && !r.no_struct {
@@ -1161,7 +1196,25 @@ impl Parser {
             }
             Tok::Punct(Punct::LBracket) => {
                 self.bump();
-                let items = self.list(Punct::Comma, Punct::RBracket, |p| p.expr())?;
+                if self.eat(Punct::RBracket) {
+                    return Ok(expr(ExprKind::Seq(Vec::new()), self.prev_span()));
+                }
+                let first = self.expr()?;
+                if self.eat_kw(Keyword::For) {
+                    let binders = self.binders()?;
+                    let filter =
+                        if self.eat_kw(Keyword::If) { Some(Box::new(self.expr()?)) } else { None };
+                    let end = self.expect(Punct::RBracket)?;
+                    let kind = ExprKind::SeqOf { value: Box::new(first), binders, filter };
+                    return Ok(expr(kind, end));
+                }
+                let mut items = vec![first];
+                if self.eat(Punct::Comma) {
+                    items.extend(self.list(Punct::Comma, Punct::RBracket, |p| p.expr())?);
+                } else {
+                    self.expect(Punct::RBracket)
+                        .map_err(|_| self.unexpected("`,`, `for` or `]`"))?;
+                }
                 Ok(expr(ExprKind::Seq(items), self.prev_span()))
             }
             Tok::Punct(Punct::LBrace) => {

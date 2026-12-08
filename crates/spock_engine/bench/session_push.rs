@@ -53,6 +53,7 @@ fn event(tick: ActionId, i: u32) -> Event {
         state: Seen::Fields(vec![Seen::Is(Value::Int(i64::from(i)))]),
         line: i + 1,
         stutter: false,
+        derived: Seen::Unknown,
     }
 }
 
