@@ -191,8 +191,7 @@ fn a_brief_line_lists_the_goals_the_full_report_gives_as_reached() {
         assert_eq!(b["outcome"], f["outcome"]);
         assert_eq!(b["seed"], f["walk"]["seed"]);
         let cov = &f["coverage"];
-        let mut want: Vec<Value> =
-            cov["actions"].as_array().unwrap().iter().map(|a| a["id"].clone()).collect();
+        let mut want: Vec<Value> = Vec::new();
         for key in ["guards", "writes"] {
             want.extend(
                 cov[key]

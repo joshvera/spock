@@ -79,16 +79,15 @@ env:
   BASELINE_REF: b8f68b359413164983c49b827f05b132a0475509
   # The testbeds' commits, pinned so a testbed push can't change this branch's result.
   # Bump them in the commit that needs a newer testbed.
-  # 9ae3b42 is 34f1f12 with the specs moved to RFD0019's `exists`, and af0021e is 90bc423
-  # with the same move (testbed branches claude/project-thread-2mekg9).
-  TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
-  RAFT_TESTBED_REF: 0666b53bcb0805251c6e94928ff9968fc2b2b89b
+  # 9009181 and 45ba2bb are the testbeds' main with action goals gone (conformance-testbed
+  # PR 36, raft-vote-testbed PR 11): `--cover actions` left this branch on Dec 8.
+  TESTBED_REF: 9009181538b0e2e4c6a50502954a68d21bf5abd0
+  RAFT_TESTBED_REF: 45ba2bbb78cbc92db593aaec42d3a1f61d93ec80
   # The testbed before that move, in the syntax b8f68b3 reads: the verdicts job runs the
   # baseline on it and the candidate on TESTBED_REF.
   TESTBED_BASELINE_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
   # The shrinker's golden lengths need the testbed's typed shrinker (testbed PR 14).
-  # Fold into TESTBED_REF once that is past it.
-  SHRINK_TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
+  SHRINK_TESTBED_REF: 9009181538b0e2e4c6a50502954a68d21bf5abd0
 
 jobs:
   build:
@@ -402,7 +401,7 @@ jobs:
           paxos=testbed/specs/paxos/paxos.spock:three_acceptors
           multipaxos=testbed/specs/multipaxos/multipaxos.spock:small
           sensor=spock/examples/sensor_trace.spock:hidden_samples
-          for cover in actions guards writes actions,guards,writes; do
+          for cover in guards writes guards,writes; do
             extra="$paxos $sensor"
             case "$cover" in *writes*) ;; *) extra="$extra $multipaxos" ;; esac
             echo "### --cover $cover" >> "$GITHUB_STEP_SUMMARY"

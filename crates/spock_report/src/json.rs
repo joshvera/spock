@@ -368,15 +368,8 @@ pub fn coverage_report(
     let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
     if let (Some(coverage), Some(map)) = (coverage, json.as_object_mut()) {
         let name = |id: spock_ir::ActionId| program.actions[id.index()].name.clone();
-        let actions: Vec<serde_json::Value> = coverage
-            .witnesses
-            .iter()
-            .map(|(id, trace)| {
-                let steps: Vec<Step<'_>> =
-                    trace.iter().map(|state| Step { program, state }).collect();
-                serde_json::json!({ "action": name(*id), "trace": steps })
-            })
-            .collect();
+        // No action goals (they left the trunk with the eval addendum, Dec 8): the actions
+        // search stays, for the model's answer and the actions no state takes.
         // Actions no state found takes: unreachable after a complete search, or not reached
         // before the budget (`--max-distinct`) stopped it.
         // Under state or step constraints, an action a complete search didn't reach is
@@ -396,7 +389,6 @@ pub fn coverage_report(
                 "complete": coverage.complete,
                 "constrained": coverage.constrained,
                 "hidden": hidden,
-                "actions": actions,
                 "unreachable": unreachable,
                 "unreachable_within_constraints": within,
                 "budget_exhausted": not_reached,

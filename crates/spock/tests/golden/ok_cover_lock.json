@@ -2,50 +2,6 @@
   "exit": 0,
   "report": {
     "coverage": {
-      "actions": [
-        {
-          "action": "State::step",
-          "id": "1829031a8a34",
-          "trace": [
-            {
-              "action": null,
-              "args": [],
-              "state": {
-                "lock": 1,
-                "pc": [
-                  [
-                    1,
-                    "L0"
-                  ],
-                  [
-                    2,
-                    "L0"
-                  ]
-                ]
-              }
-            },
-            {
-              "action": "State::step",
-              "args": [
-                1
-              ],
-              "state": {
-                "lock": 1,
-                "pc": [
-                  [
-                    1,
-                    "L1"
-                  ],
-                  [
-                    2,
-                    "L0"
-                  ]
-                ]
-              }
-            }
-          ]
-        }
-      ],
       "budget_exhausted": [],
       "complete": true,
       "constrained": false,

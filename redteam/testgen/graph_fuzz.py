@@ -360,7 +360,7 @@ class Oracle:
 
     def owners(self):
         """Every action with requires of its own, and the plain actions and movers a step
-        can be named by (`--cover actions` names them)."""
+        can be named by (a report names those no state takes)."""
         named = sorted({p[0] for p in self.paths})
         owners = sorted({o for p in self.paths for o, _, _ in p[2] if o} | set(named))
         return named, owners
@@ -520,8 +520,9 @@ def goal_key(g, family):
 
 
 def all_goals(report):
-    """Every goal of a cover report; an action no behavior takes is only named in
-    `coverage.unreachable`, so it gets a goal of its own here with that status."""
+    """Every goal of a cover report. Action goals left the trunk (Dec 8); an action no
+    behavior takes is still named in `coverage.unreachable`, so it gets a goal of its own here
+    with that status."""
     cov = report["coverage"]
     acts = [(goal_key(g, "action"), g) for g in cov.get("actions", [])]
     for status in UNREACHED:
@@ -572,6 +573,8 @@ def one(spock, root, seed, checks):
                  map_reads=sum(1 for a in m["actions"] for r in a["requires"] for c in r if "]" in c.text),
                  movers=len(m["movers"]), tail_calls=sum(1 for a in m["actions"] if a.get("calls")),
                  calls_on_new_state=sum(1 for a in m["actions"] if a.get("flip")))
+    # Action goals left the trunk (Dec 8): a report names only the actions no state takes.
+    want = {k: g for k, g in want.items() if not (k[0] == "action" and g[0] == "reached")}
     if report is None:
         return S
     got = dict(all_goals(report))

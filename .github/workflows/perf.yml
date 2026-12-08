@@ -7,7 +7,7 @@
 # - perf: the fasttlc comparison's 14 models (bench/perf/models.txt) at 1 and 4 workers,
 #   against PERF_REFERENCE, with this build also run with packed seen sets off
 #   (SPOCK_PACK=0, answers checked but not gated) so packing's own cost stays visible.
-# - cover: `--cover actions` and `guards` on the conformance testbed (bench/perf/cover.txt),
+# - cover: `--cover guards` on the conformance testbed (bench/perf/cover.txt),
 #   against COVER_REFERENCE, the commit before 804f40d ("find each action's first step
 #   during the search"), and 804f40d itself.
 #

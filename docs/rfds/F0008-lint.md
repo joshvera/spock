@@ -160,7 +160,7 @@ says what is true, where, how to fix it, and how to verify the fix:
       "message": "State::never is never taken: no reachable state enables it",
       "location": { "file": "crates/spock/tests/fixtures/lint_dead.spock", "line": 13, "column": 5 },
       "fix": "find the guard that keeps State::never off, or leave it out of the model's next",
-      "verify": "`spock check --cover actions` lists State::never with a witness",
+      "verify": "`spock check --cover guards` no longer lists State::never under `unreachable`",
       "breaks": []
     }
   ]

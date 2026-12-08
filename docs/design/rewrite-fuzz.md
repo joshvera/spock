@@ -127,8 +127,8 @@ isolated cache. Base results are computed once per model and reused across seeds
 2. **Check**: `spock check --json`, compared as parsed JSON: `outcome.kind`, the violated
    name (mapped), error `cause`, `len(trace)`, `distinct`, `generated`, `depth`,
    `distinct_by_depth`. Never `message` or `location`.
-3. **Cover**: `--cover actions` and `--cover guards`. Action goals keyed by action name
-   (mapped), guard goals by `id` where the rewrite keeps ids and by (action, `require`,
+3. **Cover**: `--cover guards` (action goals left the trunk on Dec 8; unreachable actions
+   are compared with the summary flags). Guard goals by `id` where the rewrite keeps ids and by (action, `require`,
    `part`) under R1; `status`, `form`, witness length; the summary flags.
 4. **Cases**: the base run's case files (`--cases DIR`), names mapped, replayed on the
    rewritten spec with `spock cases check`; and for rewrites that keep successor order each
