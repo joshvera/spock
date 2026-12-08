@@ -195,6 +195,18 @@ struct CheckArgs {
     /// check DIR` re-checks the cases against the spec.
     #[arg(long, value_name = "DIR", requires = "cover")]
     cases: Option<std::path::PathBuf>,
+    /// With `--cover`, search the goals by one random walk with this seed instead of the
+    /// state space: a goal is reached when the walk passes a state where it holds. Nothing
+    /// is complete, so a goal the walk misses is `budget_exhausted`. Goal ids are the
+    /// search's. Measures how often walks reach what covers aim at (eval 3c's reach gate).
+    #[arg(long, value_name = "SEED", requires = "cover")]
+    walk_seed: Option<u64>,
+    /// The walk's most steps, with `--walk-seed`.
+    #[arg(long, value_name = "N", default_value_t = 60, requires = "walk_seed")]
+    walk_steps: u32,
+    /// The walk's action weights, `ACTION=N`, with `--walk-seed` (as `spock walk --weight`).
+    #[arg(long = "walk-weight", value_name = "ACTION=N", requires = "walk_seed")]
+    walk_weights: Vec<String>,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
     #[arg(long)]
     symbolic: bool,
@@ -331,7 +343,31 @@ fn check(args: CheckArgs) -> ExitCode {
     }
     if !args.cover.is_empty() {
         let cases = args.cases.as_deref();
-        return check_cover(spec, &source, &program, &options, &args.cover, cases, args.json);
+        let walk = match args.walk_seed {
+            None => None,
+            Some(seed) => match walk_cmd::parse_weights(&program, &args.walk_weights) {
+                Ok(weights) => Some(spock_engine::walk::Walk {
+                    seed,
+                    steps: args.walk_steps,
+                    weights,
+                    ..Default::default()
+                }),
+                Err(message) => {
+                    eprintln!("spock check: {message}");
+                    return ExitCode::from(SPEC_ERROR);
+                }
+            },
+        };
+        return check_cover(
+            spec,
+            &source,
+            &program,
+            &options,
+            &args.cover,
+            cases,
+            args.json,
+            walk.as_ref(),
+        );
     }
     if args.arms {
         return check_arms(spec, &source, &program, &options, args.json);
@@ -391,6 +427,7 @@ fn check_arms(
 
 /// `spock check --cover`: the model's answer, then every family asked for, from one search
 /// of their goals together (RFD0016).
+#[allow(clippy::too_many_arguments)]
 fn check_cover(
     spec: &str,
     source: &str,
@@ -399,6 +436,7 @@ fn check_cover(
     cover: &[Cover],
     cases: Option<&std::path::Path>,
     json_out: bool,
+    walk: Option<&spock_engine::walk::Walk>,
 ) -> ExitCode {
     use spock_engine::cover::Family;
     let mut families: Vec<Family> = cover
@@ -413,7 +451,11 @@ fn check_cover(
     families.sort();
     families.dedup();
     let started = std::time::Instant::now();
-    let (report, covered) = match spock_engine::cover::cover(program, options, &families) {
+    let searched = match walk {
+        Some(w) => spock_engine::cover::cover_by_walk(program, options, &families, w),
+        None => spock_engine::cover::cover(program, options, &families),
+    };
+    let (report, covered) = match searched {
         // The goals' search failed: report it, as a failed check, with no coverage.
         (_, Some(spock_engine::cover::Covered { failure: Some(failed), .. })) => (failed, None),
         found => found,

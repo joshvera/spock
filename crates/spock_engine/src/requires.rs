@@ -76,6 +76,7 @@ pub(crate) fn finish(
     goals: Vec<Goal>,
     reached: &mut std::collections::HashMap<ActionId, Vec<State>>,
     coverage: &Coverage,
+    walked: bool,
 ) -> Vec<RequireGoal> {
     let (complete, depth, constrained) = (coverage.complete, coverage.depth, coverage.constrained);
     let mut out: Vec<RequireGoal> = Vec::new();
@@ -93,9 +94,12 @@ pub(crate) fn finish(
         // The unique-cause goal comes first: the short-circuit one only fills in for it,
         // and only once a complete search has shown it unreachable. A search the budget
         // stopped may not have reached it yet, and a larger budget must only add cases.
+        // A walk is never complete, but it reports what it reached: there the short-circuit
+        // goal fills in whenever the walk missed the unique-cause one, and its `form` says
+        // which was reached (both carry the require's id).
         if let Some(have) = out.iter_mut().find(|g| same(g)) {
             if have.witness.is_none() {
-                if witness.is_some() && complete {
+                if witness.is_some() && (complete || walked) {
                     have.witness = witness;
                     have.form = goal.form;
                     have.undefined = false;

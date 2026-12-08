@@ -2120,13 +2120,31 @@ impl<'a> Search<'a, '_> {
         // SAFETY: every id here came from this set. A packed set unpacks it.
         let got = unsafe { shared.seen.state(init) };
         let mut cur = as_words(&got)[..vars].to_vec();
+        let mut goals: Vec<(ActionId, usize, State)> = Vec::new();
+        let pickable = |a: &ActionId| walk.pick_below.is_none_or(|n| a.index() < n);
+        // The unpicked actions with a successor here, each noted at its first state.
+        let mut note = |this: &mut Self, at: usize, succs: &[Successor]| {
+            for (action, args, slots) in succs {
+                if !pickable(action) && !goals.iter().any(|(a, _, _)| a == action) {
+                    let fields = this.fields(slots);
+                    goals.push((
+                        *action,
+                        at,
+                        State { action: Some(*action), args: args.clone(), fields },
+                    ));
+                }
+            }
+        };
         for _ in 0..walk.steps {
             let succs = self.successors(&cur)?;
+            if walk.pick_below.is_some() {
+                note(self, trace.len() - 1, &succs);
+            }
             // Stutters don't move the walk; it ends where nothing else is left. The actions
             // with a move, in the order `next` first emits them.
             let mut actions: Vec<ActionId> = Vec::new();
             for (action, _, slots) in &succs {
-                if *slots != cur && !actions.contains(action) {
+                if *slots != cur && !actions.contains(action) && pickable(action) {
                     actions.push(*action);
                 }
             }
@@ -2167,7 +2185,13 @@ impl<'a> Search<'a, '_> {
             trace.push(State { action: Some(action), args: args.clone(), fields });
             cur = next.clone();
         }
-        *walk.found.lock().expect("the walk") = Walked { trace, stopped, ambiguous, refused: None };
+        // The last state's goals, when the step limit ended the walk before looking there.
+        if walk.pick_below.is_some() && stopped == Stopped::Limit {
+            let succs = self.successors(&cur)?;
+            note(self, trace.len() - 1, &succs);
+        }
+        *walk.found.lock().expect("the walk") =
+            Walked { trace, stopped, ambiguous, refused: None, goals };
         Ok(())
     }
 
