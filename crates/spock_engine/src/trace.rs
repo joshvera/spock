@@ -717,9 +717,17 @@ impl Session {
     }
 
     /// Forgets every event pushed, keeping the compiled model: the session is as
-    /// [`Session::open`] made it, for the next run. Values the events saw stay interned.
+    /// [`Session::open`] made it, for the next run. Values the events saw stay interned, so a
+    /// session that runs for long grows: [`Session::interned`] says by how much, and a caller
+    /// opens a new session to release them.
     pub fn reset(&mut self) {
         self.progress = Progress::new(self.model.compiled.vars);
+    }
+
+    /// How many values the session's store holds: the model's, and every one its runs
+    /// interned since it opened, which [`Session::reset`] keeps.
+    pub fn interned(&self) -> usize {
+        self.model.store.len()
     }
 
     /// Whether the input `event` names is enabled in the states the run could be in, as a

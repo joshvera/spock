@@ -650,16 +650,19 @@ def model_key_positions(code):
     return out
 
 
-def model_settings(code, model):
+def model_settings(code, model, seen=frozenset()):
     """{key: (first, last)} sig ranges of a model's (or spec item's) settings, following
-    `..base` and `spec = name;`."""
+    `..base` and `spec = name;`. An item already being followed is not followed again: a
+    model may share its name with the spec item it names (`model main { spec = main; }`),
+    which would otherwise recurse without end."""
     for kw, name, s, e in code.items():
-        if kw in ("model", "spec") and name == model:
+        if kw in ("model", "spec") and name == model and s not in seen:
+            seen = seen | {s}
             base, items, _ = model_items(code, s)
-            out = model_settings(code, base) if base else {}
+            out = model_settings(code, base, seen) if base else {}
             for a, semi in items:
                 if code.t(a) == "spec" and code.t(a + 1) == "=":  # `spec = main;`
-                    out.update(model_settings(code, code.t(a + 2)))
+                    out.update(model_settings(code, code.t(a + 2), seen))
                 elif code.is_word(a) and code.t(a + 1) == "=":
                     out[code.t(a)] = (a + 2, semi - 1)
             return out
