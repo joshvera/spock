@@ -108,6 +108,23 @@ pub struct WriteGoal {
     pub depth: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Set by tests that compare the goals with and without pruning.
+    static KEEP_EQUIVALENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether to leave out wrong versions that write the same as the original wherever they're
+/// defined ([`read_init_same`], [`once_set_same`], [`arms_agree`], a write a guard pins):
+/// a goal no state can meet at any bounds, or one another goal already is.
+fn prune() -> bool {
+    #[cfg(test)]
+    if KEEP_EQUIVALENT.with(|k| k.get()) {
+        return false;
+    }
+    true
+}
+
 /// The most mutants of one action; the rest are dropped, in the order they're found.
 pub const MAX_PER_ACTION: usize = 200;
 
@@ -175,6 +192,11 @@ struct Ctx {
     state: spock_ir::TypeId,
     /// The locals bound so far on the way to the site to reads of the state.
     env: HashMap<LocalId, Expr>,
+    /// What the `require`s, `if`s and `match` arms on the way to the site pin: a read (as
+    /// [`Ctx::key`] gives it) and the closed value it has there.
+    facts: Vec<(Expr, Expr)>,
+    /// Per field of the state, whether no action writes it: its value is always its initial one.
+    fixed: Vec<bool>,
 }
 
 impl Ctx {
@@ -195,6 +217,337 @@ impl Ctx {
             _ => return None,
         };
         Some(Expr { kind, ty: e.ty, span: e.span })
+    }
+
+    /// `e` with the locals bound on the way to the site read as what they're bound to, and
+    /// without spans: the form facts are kept in.
+    fn key(&self, e: &Expr) -> Expr {
+        let mut e = resolve(e, &self.env, 0);
+        erase(&mut e);
+        e
+    }
+
+    /// The value a fact pins `e` to at the site.
+    fn pinned(&self, e: &Expr) -> Option<&Expr> {
+        let k = self.key(e);
+        self.facts.iter().find(|(read, _)| *read == k).map(|(_, v)| v)
+    }
+
+    /// The initial value of `e`, a read of the state, simplified.
+    fn first(&self, e: &Expr) -> Option<Expr> {
+        self.initial(e).map(|e| simplify(&e))
+    }
+
+    /// Whether `e` reads, through fields, components and indexes, a field no action writes.
+    fn reads_fixed(&self, e: &Expr) -> bool {
+        let mut e = resolve(e, &self.env, 0);
+        loop {
+            match e.kind {
+                ExprKind::Field(x, i) if matches!(x.kind, ExprKind::Local(LocalId(0))) => {
+                    return self.fixed.get(i as usize).copied().unwrap_or(false);
+                }
+                ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Index(x, _) => e = *x,
+                _ => return false,
+            }
+        }
+    }
+
+    /// The site's context under `cond` holding (or not).
+    fn assuming(&self, cond: &Expr, holds: bool) -> Ctx {
+        let mut out = self.clone();
+        facts_of(cond, holds, &mut |read, value| out.facts.push((out.key(read), value)));
+        out
+    }
+
+    /// The site's context in a `match` arm of `scrutinee` with pattern `p`.
+    fn matching(&self, scrutinee: &Expr, p: &spock_ir::Pattern) -> Ctx {
+        let mut out = self.clone();
+        if let Some(value) = pattern_value(p, scrutinee) {
+            out.facts.push((out.key(scrutinee), value));
+        }
+        out
+    }
+}
+
+/// `e` with every span and type the default, so two expressions compare by what they
+/// compute: a literal `0` typed `Int` and one typed `0..=1` are the same value.
+fn erase(e: &mut Expr) {
+    e.span = Span::default();
+    e.ty = spock_ir::Ty::default();
+    for c in children_mut(e) {
+        erase(c);
+    }
+}
+
+/// `e` with each local `env` binds read as its value, to a small depth.
+fn resolve(e: &Expr, env: &HashMap<LocalId, Expr>, depth: u32) -> Expr {
+    if depth > 16 {
+        return e.clone();
+    }
+    if let ExprKind::Local(l) = &e.kind
+        && let Some(v) = env.get(l)
+    {
+        return resolve(v, env, depth + 1);
+    }
+    let mut e = e.clone();
+    for c in children_mut(&mut e) {
+        *c = resolve(c, env, depth);
+    }
+    e
+}
+
+/// Whether `e` reads no local: the state, a parameter or a binder. Its value is fixed by the
+/// model's constants.
+fn closed(e: &Expr) -> bool {
+    if matches!(e.kind, ExprKind::Local(_) | ExprKind::Enabled(..)) {
+        return false;
+    }
+    let mut e = e.clone();
+    children_mut(&mut e).into_iter().all(|c| closed(c))
+}
+
+/// Whether `a` and `b` are the same closed expression, so they have the same value.
+fn same_closed(a: &Expr, b: &Expr) -> bool {
+    if !closed(a) || !closed(b) {
+        return false;
+    }
+    let (mut a, mut b) = (a.clone(), b.clone());
+    erase(&mut a);
+    erase(&mut b);
+    a == b
+}
+
+/// Calls `f` with each read and the closed value `cond` holding (or not, by `holds`) pins it
+/// to: `x == c`, `x != c` failing, a Boolean read, through `&&`, `||` failing and `!`.
+fn facts_of(cond: &Expr, holds: bool, f: &mut impl FnMut(&Expr, Expr)) {
+    let pin = |read: &Expr, value: &Expr, f: &mut dyn FnMut(&Expr, Expr)| {
+        if closed(value) && !closed(read) {
+            let mut value = value.clone();
+            erase(&mut value);
+            f(read, value);
+        }
+    };
+    match &cond.kind {
+        ExprKind::Binary(BinOp::And, a, b) if holds => {
+            facts_of(a, true, f);
+            facts_of(b, true, f);
+        }
+        ExprKind::Binary(BinOp::Or, a, b) if !holds => {
+            facts_of(a, false, f);
+            facts_of(b, false, f);
+        }
+        ExprKind::Unary(spock_ir::UnOp::Not, a) => facts_of(a, !holds, f),
+        ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) if (*op == BinOp::Eq) == holds => {
+            pin(a, b, f);
+            pin(b, a, f);
+        }
+        ExprKind::Field(..)
+        | ExprKind::Index(..)
+        | ExprKind::Component(..)
+        | ExprKind::Local(_) => {
+            let value = Expr { kind: ExprKind::Bool(holds), ty: cond.ty, span: Span::default() };
+            pin(cond, &value, f);
+        }
+        _ => {}
+    }
+}
+
+/// The value a pattern that binds nothing matches, as an expression of `scrutinee`'s type.
+fn pattern_value(p: &spock_ir::Pattern, scrutinee: &Expr) -> Option<Expr> {
+    use spock_ir::Pattern;
+    let kind = match p {
+        Pattern::Bool(b) => ExprKind::Bool(*b),
+        Pattern::Int(i) => ExprKind::Int(*i),
+        Pattern::Atom(t, i) => ExprKind::Atom(*t, *i),
+        Pattern::Ctor(t, i, items) if items.is_empty() => ExprKind::Ctor(*t, *i, vec![]),
+        _ => return None,
+    };
+    Some(Expr { kind, ty: scrutinee.ty, span: Span::default() })
+}
+
+/// `e`, a read of the initial state, with reads of a literal struct or of a map built by
+/// a comprehension whose value doesn't depend on the key taken as the part they read.
+fn simplify(e: &Expr) -> Expr {
+    let mut e = e.clone();
+    for c in children_mut(&mut e) {
+        *c = simplify(c);
+    }
+    match &e.kind {
+        ExprKind::Field(x, i) => {
+            if let ExprKind::Struct(_, fields) = &x.kind
+                && let Some(f) = fields.get(*i as usize)
+            {
+                return f.clone();
+            }
+        }
+        ExprKind::Index(x, _) => {
+            if let ExprKind::MapOf { local, value, .. } = &x.kind
+                && !reads_local(value, *local)
+            {
+                return (**value).clone();
+            }
+        }
+        _ => {}
+    }
+    e
+}
+
+/// Whether `e` reads `local`.
+fn reads_local(e: &Expr, local: LocalId) -> bool {
+    if let ExprKind::Local(l) = &e.kind {
+        return *l == local;
+    }
+    let mut e = e.clone();
+    children_mut(&mut e).into_iter().any(|c| reads_local(c, local))
+}
+
+/// Per field of the state, whether no action but `init` yields a state that changes it.
+/// Conservative: a yield it can't follow writes every field.
+fn fixed_fields(program: &Program) -> Vec<bool> {
+    let n = match &program.types[program.state.index()].kind {
+        spock_ir::TypeDefKind::Struct(fields) => fields.len(),
+        _ => return vec![],
+    };
+    let mut written = vec![false; n];
+    let state_ty = |ty: spock_ir::Ty| matches!(program.tys[ty.index()], spock_ir::Type::Def(t) if t == program.state);
+    // The actions `next` takes, through the actions they bind.
+    let mut todo = vec![program.model.next];
+    let mut taken = HashSet::new();
+    while let Some(a) = todo.pop() {
+        if taken.insert(a) {
+            binds(&program.actions[a.index()].body, &mut todo);
+        }
+    }
+    for &id in &taken {
+        let action = &program.actions[id.index()];
+        if !action.locals.first().is_some_and(|l| state_ty(l.ty)) {
+            return vec![false; n];
+        }
+        let mut env = HashMap::new();
+        if !writes_of(&action.body, &mut env, &mut written) {
+            return vec![false; n];
+        }
+    }
+    written.iter().map(|w| !w).collect()
+}
+
+/// Marks in `written` the fields the states `step` yields change from `self`'s; false where
+/// it can't tell.
+fn writes_of(step: &Step, env: &mut HashMap<LocalId, Expr>, written: &mut [bool]) -> bool {
+    match step {
+        Step::Yield(e) => yielded_writes(e, env, written, 0),
+        Step::Random { .. } => false,
+        Step::Let { local, value, then } => {
+            env.insert(*local, value.clone());
+            writes_of(then, env, written)
+        }
+        // Another action's successor: what it writes is counted where it yields.
+        Step::Bind { local, then, args, .. } => {
+            let Some(this) = args.first() else { return false };
+            env.insert(*local, this.clone());
+            writes_of(then, env, written)
+        }
+        _ => {
+            let mut ok = true;
+            each_child(step, &mut |s| ok = ok && writes_of(s, env, written));
+            ok
+        }
+    }
+}
+
+fn yielded_writes(
+    e: &Expr,
+    env: &HashMap<LocalId, Expr>,
+    written: &mut [bool],
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match &e.kind {
+        ExprKind::Local(LocalId(0)) => true,
+        ExprKind::Local(l) => {
+            env.get(l).is_some_and(|v| yielded_writes(v, env, written, depth + 1))
+        }
+        ExprKind::Update { base, updates } => {
+            for (path, _) in updates {
+                match path.first() {
+                    Some(PathStep::Field(f)) if (*f as usize) < written.len() => {
+                        written[*f as usize] = true
+                    }
+                    _ => return false,
+                }
+            }
+            yielded_writes(base, env, written, depth + 1)
+        }
+        ExprKind::Struct(_, fields) if fields.len() == written.len() => {
+            for (i, f) in fields.iter().enumerate() {
+                let kept = matches!(&f.kind, ExprKind::Field(x, j)
+                    if *j as usize == i && matches!(x.kind, ExprKind::Local(LocalId(0))));
+                if !kept {
+                    written[i] = true;
+                }
+            }
+            true
+        }
+        ExprKind::If { then, otherwise, .. } => {
+            yielded_writes(then, env, written, depth + 1)
+                && yielded_writes(otherwise, env, written, depth + 1)
+        }
+        ExprKind::Match { arms, .. } => {
+            arms.iter().all(|(_, a)| yielded_writes(a, env, written, depth + 1))
+        }
+        ExprKind::Let { body, value, local } => {
+            let mut env = env.clone();
+            env.insert(*local, (**value).clone());
+            yielded_writes(body, &env, written, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the arms of `if a op b { then } else { otherwise }`, `op` an order, are equal where
+/// `a == b`: then `<` and `<=` (or `>` and `>=`) choose the same value, as in `min` and `max`.
+/// A slice from `x` to `x` is empty where defined.
+fn arms_agree(cond: &Expr, then: &Expr, otherwise: &Expr) -> bool {
+    let ExprKind::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, b) = &cond.kind else {
+        return false;
+    };
+    let (mut a, mut b) = ((**a).clone(), (**b).clone());
+    erase(&mut a);
+    erase(&mut b);
+    let at_equal = |e: &Expr| {
+        let mut e = e.clone();
+        erase(&mut e);
+        let mut e = replace(&e, &b, &a);
+        empty_slices(&mut e);
+        e
+    };
+    at_equal(then) == at_equal(otherwise)
+}
+
+/// `e` with each `from` (spans erased) as `to`.
+fn replace(e: &Expr, from: &Expr, to: &Expr) -> Expr {
+    if e == from {
+        return to.clone();
+    }
+    let mut e = e.clone();
+    for c in children_mut(&mut e) {
+        *c = replace(c, from, to);
+    }
+    e
+}
+
+/// `s.slice(x, x)` as `[]`.
+fn empty_slices(e: &mut Expr) {
+    for c in children_mut(e) {
+        empty_slices(c);
+    }
+    if let ExprKind::Builtin(Builtin::Slice, args) = &e.kind
+        && args.len() == 3
+        && args[1] == args[2]
+    {
+        e.kind = ExprKind::Seq(vec![]);
     }
 }
 
@@ -336,6 +689,7 @@ pub(crate) fn augment(
     bound.dedup();
 
     let mut fns = FnMutants { memo: HashMap::new(), visiting: HashSet::new() };
+    let fixed = fixed_fields(program);
     let mut goals = Vec::new();
     let mut truncated = Vec::new();
     for &action in &bound {
@@ -346,16 +700,27 @@ pub(crate) fn augment(
         }
         let shared = Shared::of(&original);
         let mut sites = Vec::new();
-        collect_sites(&original.body, &mut HashMap::new(), &mut sites);
+        collect_sites(&original.body, &mut HashMap::new(), &mut Path::default(), &mut sites);
         let mut index = 0u32;
         let mut left_out = 0usize;
         let first = goals.len();
-        for (site, (expr, env)) in sites.iter().enumerate() {
+        for (site, Site { expr, env, path }) in sites.iter().enumerate() {
             let mut seen: HashSet<String> = HashSet::new();
-            let ctx = init.as_ref().map(|(fields, _)| Ctx {
-                init: fields.clone(),
-                state: program.state,
-                env: env.clone(),
+            let ctx = init.as_ref().map(|(fields, _)| {
+                let mut ctx = Ctx {
+                    init: fields.clone(),
+                    state: program.state,
+                    env: env.clone(),
+                    facts: vec![],
+                    fixed: fixed.clone(),
+                };
+                for (cond, holds) in &path.conds {
+                    ctx = ctx.assuming(cond, *holds);
+                }
+                for (scrutinee, p) in &path.arms {
+                    ctx = ctx.matching(scrutinee, p);
+                }
+                ctx
             });
             for variant in variants(expr, ctx.as_ref(), false, &mut out, &mut fns) {
                 // The same wrong version reached two ways is one goal.
@@ -660,22 +1025,58 @@ fn replace_yield(step: &Step, with: &Step) -> Step {
     }
 }
 
+/// A site: an expression a step computes, the `let`s bound on the way to it, and what the
+/// `require`s, `if`s and `match` arms on the way pin (as [`facts_of`] gives them).
+struct Site {
+    expr: Expr,
+    env: HashMap<LocalId, Expr>,
+    path: Path,
+}
+
+/// The branches taken on the way to a site: `if` conditions and whether they hold, and
+/// `match` scrutinees with the arm's pattern.
+#[derive(Clone, Default)]
+struct Path {
+    conds: Vec<(Expr, bool)>,
+    arms: Vec<(Expr, spock_ir::Pattern)>,
+}
+
 /// The expressions a step computes, in the order they're written: each `let`'s value, and
 /// each state it yields.
 fn collect_sites(
     step: &Step,
     env: &mut HashMap<LocalId, Expr>,
-    out: &mut Vec<(Expr, HashMap<LocalId, Expr>)>,
+    path: &mut Path,
+    out: &mut Vec<Site>,
 ) {
+    let here = |expr: &Expr, env: &HashMap<LocalId, Expr>, path: &Path| Site {
+        expr: expr.clone(),
+        env: env.clone(),
+        path: path.clone(),
+    };
     match step {
         Step::Let { local, value, then } => {
-            out.push((value.clone(), env.clone()));
+            out.push(here(value, env, path));
             env.insert(*local, value.clone());
-            collect_sites(then, env, out);
+            collect_sites(then, env, path, out);
             env.remove(local);
         }
-        Step::Yield(e) => out.push((e.clone(), env.clone())),
-        _ => each_child(step, &mut |s| collect_sites(s, env, out)),
+        Step::Yield(e) => out.push(here(e, env, path)),
+        Step::If { cond, then, otherwise } => {
+            for (branch, holds) in [(then, true), (otherwise, false)] {
+                path.conds.push((cond.clone(), holds));
+                collect_sites(branch, env, path, out);
+                path.conds.pop();
+            }
+        }
+        Step::Match { scrutinee, arms } => {
+            for (p, arm) in arms {
+                path.arms.push((scrutinee.clone(), p.clone()));
+                collect_sites(arm, env, path, out);
+                path.arms.pop();
+            }
+        }
+        _ => each_child(step, &mut |s| collect_sites(s, env, path, out)),
     }
 }
 
@@ -887,6 +1288,7 @@ fn variants(
         && !in_chain
         && let Some(ctx) = ctx
         && let Some(initial) = ctx.initial(e)
+        && !(prune() && read_init_same(ctx, e))
     {
         out.push(Variant {
             expr: initial,
@@ -977,8 +1379,27 @@ fn variants(
         }
         ExprKind::Update { base, updates } => {
             for i in 0..updates.len() {
+                let (path, value) = &updates[i];
+                // The old value here and the initial one, read the same way.
+                let old = at_path(base, path, program, value.ty);
+                let first = ctx.and_then(|ctx| {
+                    let init_base = ctx.initial(base)?;
+                    Some(simplify(&at_path(&init_base, path, program, value.ty)?))
+                });
+                // What the old value is a fact about: the place before this update. Keeping
+                // it exposes what an earlier path of the same update wrote there when the two
+                // can be the same place (`m.update(p, x).update(q, y)` at `p == q`), so a
+                // guard's fact about it says nothing of the kept value then.
+                let alone = updates[..i].iter().all(|(earlier, _)| disjoint(earlier, path));
+                let pinned =
+                    ctx.zip(old.as_ref()).and_then(|(ctx, old)| ctx.pinned(old)).filter(|_| alone);
+                // Where a guard pins the old value to the one written, keeping it writes the
+                // same: neither keep-old nor its once-set form can differ.
+                if prune() && pinned.is_some_and(|k| same_closed(k, value)) {
+                    continue;
+                }
                 let mut rest = updates.clone();
-                let (_, value) = rest.remove(i);
+                rest.remove(i);
                 let kind = if rest.is_empty() {
                     base.kind.clone()
                 } else {
@@ -992,11 +1413,8 @@ fn variants(
                     with: "old value kept".into(),
                 });
                 // Kept only once the path holds something other than its initial value.
-                let (path, _) = &updates[i];
-                if let Some(ctx) = ctx
-                    && let Some(old) = at_path(base, path, program, value.ty)
-                    && let Some(init_base) = ctx.initial(base)
-                    && let Some(first) = at_path(&init_base, path, program, value.ty)
+                if let (Some(old), Some(first)) = (old, first)
+                    && !(prune() && alone && once_set_same(program, value, &first, pinned))
                 {
                     let bool_ty = program.intern(spock_ir::Type::Bool);
                     let set = Expr {
@@ -1037,15 +1455,30 @@ fn variants(
         }),
         _ => {}
     }
-    // Each part's wrong versions, in place.
+    // Each part's wrong versions, in place, under what the branch it's in pins.
     let mut probe = e.clone();
     let n = children_mut(&mut probe).len();
+    let agree = prune()
+        && match &e.kind {
+            ExprKind::If { cond, then, otherwise } => arms_agree(cond, then, otherwise),
+            _ => false,
+        };
     for i in 0..n {
         let child = {
             let mut c = e.clone();
             children_mut(&mut c)[i].clone()
         };
-        for v in variants(&child, ctx, chain, program, fns) {
+        let inner = ctx.map(|ctx| match &e.kind {
+            ExprKind::If { cond, .. } if i > 0 => ctx.assuming(cond, i == 1),
+            ExprKind::Match { scrutinee, arms } if i > 0 => ctx.matching(scrutinee, &arms[i - 1].0),
+            _ => ctx.clone(),
+        });
+        for v in variants(&child, inner.as_ref(), chain, program, fns) {
+            // `<` for `<=` in a condition whose branches agree where its sides are equal
+            // chooses the same value: `min` and `max` written as an `if`.
+            if agree && i == 0 && v.op == Op::Boundary && v.span == child.span {
+                continue;
+            }
             let mut whole = e.clone();
             *children_mut(&mut whole)[i] = v.expr;
             out.push(Variant { expr: whole, op: v.op, span: v.span, with: v.with });
@@ -1063,6 +1496,40 @@ fn variants(
         }
     }
     out
+}
+
+/// Whether `a` and `b`, two paths of one update, name different places in every state: at
+/// some step they take different fields or components, or index with different closed
+/// values. A path that is a prefix of the other, or a key computed from the state, may
+/// overlap.
+fn disjoint(a: &[PathStep], b: &[PathStep]) -> bool {
+    a.iter().zip(b).any(|steps| match steps {
+        (PathStep::Field(x), PathStep::Field(y)) => x != y,
+        (PathStep::Component(x), PathStep::Component(y)) => x != y,
+        (PathStep::Index(x), PathStep::Index(y)) => closed(x) && closed(y) && !same_closed(x, y),
+        _ => false,
+    })
+}
+
+/// Whether the initial value of `e`, a read of the state, is the value it has at the site:
+/// it reads a field no action writes, or a guard pins it to the initial value.
+fn read_init_same(ctx: &Ctx, e: &Expr) -> bool {
+    ctx.reads_fixed(e)
+        || ctx.pinned(e).zip(ctx.first(e)).is_some_and(|(k, first)| same_closed(k, &first))
+}
+
+/// Whether keeping the old value once it differs from `first`, the initial value, writes
+/// the same as writing `value`, or the same as keeping it always (keep-old's goal):
+/// - `value` is the initial value: once-set is keep-old.
+/// - A guard pins the old value to the initial value: it is never set here.
+/// - A Boolean written one literal, initially the other: once set it is `value`.
+fn once_set_same(program: &Program, value: &Expr, first: &Expr, pinned: Option<&Expr>) -> bool {
+    let is_bool = matches!(program.tys[value.ty.index()], spock_ir::Type::Bool);
+    same_closed(value, first)
+        || pinned.is_some_and(|k| same_closed(k, first))
+        || (is_bool
+            && matches!((&value.kind, &first.kind),
+                (ExprKind::Bool(a), ExprKind::Bool(b)) if a != b))
 }
 
 /// The expressions directly in `e`, in order.
@@ -1187,6 +1654,252 @@ mod tests {
         let mut ids = Vec::new();
         binds(&out.actions[next].body, &mut ids);
         (ids.iter().map(|a| out.actions[a.index()].name.clone()).collect(), goals.len())
+    }
+
+    /// Each goal's operator and the source text of what it replaces.
+    fn goals(source: &str) -> Vec<(&'static str, String)> {
+        let program = spock_types::load("test.spock", source, Some("m"))
+            .unwrap_or_else(|d| panic!("{}", d.render("test.spock", source)));
+        let base = program.actions.len();
+        let (_, goals, _) = augment(&program, base);
+        goals
+            .iter()
+            .map(|g| (g.op.name(), source[g.span.lo as usize..g.span.hi as usize].to_string()))
+            .collect()
+    }
+
+    fn has(goals: &[(&str, String)], op: &str, text: &str) -> bool {
+        goals.iter().any(|(o, t)| *o == op && t == text)
+    }
+
+    #[test]
+    fn a_boundary_where_both_branches_agree_at_equality_is_not_a_goal() {
+        let goals = goals(
+            r#"
+            fn min(a: Int, b: Int) -> Int { if a <= b { a } else { b } }
+            fn dist(a: Int, b: Int) -> Int { if a > b { a - b } else { b - a } }
+            fn cut(s: Seq<Int>, from: Int, to: Int) -> Seq<Int> {
+                if to <= from { [] } else { s.slice(from, to) }
+            }
+            fn step(a: Int, b: Int) -> Int { if a < b { a + 1 } else { b } }
+            struct State { x: 0..=3, y: 0..=3, s: Seq<Int> }
+            impl State {
+                action init() -> State { State { x: 0, y: 3, s: [1, 2] } }
+                action go(self) -> State {
+                    State { x: min(self.x, self.y), y: dist(self.x, self.y),
+                            s: cut(self.s, self.x, self.y) }
+                }
+                action up(self) -> State { State { ..self, x: step(self.x, self.y) } }
+                action next(self) -> State { any { self.go(), self.up() } }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        for cond in ["a <= b", "a > b", "to <= from"] {
+            assert!(!has(&goals, "boundary", cond), "{cond}: {goals:?}");
+            // The opposite extreme still is one.
+            assert!(has(&goals, "flip", cond), "{cond}: {goals:?}");
+        }
+        // At a == b, a + 1 and b differ.
+        assert!(has(&goals, "boundary", "a < b"), "{goals:?}");
+    }
+
+    #[test]
+    fn a_write_a_guard_makes_the_same_is_not_a_goal() {
+        let goals = goals(
+            r#"
+            type Pc = | A0 | A1 | A2;
+            struct State { pc: Map<0..=1, Pc>, n: Int, done: Bool }
+            impl State {
+                action init() -> State {
+                    State { pc: { p -> A0 for p: 0..=1 }, n: 0, done: false }
+                }
+                action start(self, p: 0..=1) -> State {
+                    match self.pc[p] {
+                        A0 => Self { ..self, pc: self.pc.update(p, A1), n: self.n + 1 },
+                        _ => Self { ..self, pc: self.pc.update(p, A2) },
+                    }
+                }
+                action finish(self) -> State {
+                    require self.n == 2;
+                    require !self.done;
+                    Self { ..self, n: 2, done: true }
+                }
+                action next(self) -> State {
+                    any { any p: 0..=1 { self.start(p) }, self.finish() }
+                }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        // Under `A0 =>`, pc[p] is its initial value: never set, and reading its initial
+        // value reads it.
+        assert!(!has(&goals, "keep-old-when-set", "A1"), "{goals:?}");
+        assert!(has(&goals, "keep-old", "A1"), "{goals:?}");
+        // Under `_ =>` nothing pins it.
+        assert!(has(&goals, "keep-old-when-set", "A2"), "{goals:?}");
+        // n is 2 where finish writes 2: keeping it writes the same.
+        assert!(!has(&goals, "keep-old", "2"), "{goals:?}");
+        assert!(!has(&goals, "keep-old-when-set", "2"), "{goals:?}");
+        // done is false, its initial value, where it's written true; and a Boolean set to
+        // true from false holds true once set.
+        assert!(has(&goals, "keep-old", "true"), "{goals:?}");
+        assert!(!has(&goals, "keep-old-when-set", "true"), "{goals:?}");
+        // n isn't pinned in start.
+        assert!(has(&goals, "keep-old-when-set", "self.n + 1"), "{goals:?}");
+        assert!(has(&goals, "read-init", "self.n"), "{goals:?}");
+    }
+
+    #[test]
+    fn reading_the_initial_value_of_a_field_no_action_writes_is_not_a_goal() {
+        let goals = goals(
+            r#"
+            struct State { limit: Int, n: Int, m: Int }
+            impl State {
+                action init() -> State { State { limit: 2, n: 0, m: 0 } }
+                action inc(self) -> State {
+                    require self.n < self.limit;
+                    Self { ..self, n: self.n + 1, m: self.limit + self.m }
+                }
+                action reset(self) -> State { State { limit: self.limit, n: 0, m: 0 } }
+                action next(self) -> State { any { self.inc(), self.reset() } }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        assert!(!has(&goals, "read-init", "self.limit"), "{goals:?}");
+        assert!(has(&goals, "read-init", "self.m"), "{goals:?}");
+    }
+
+    /// Writing the initial value, keeping the old value once set is keep-old's own goal.
+    #[test]
+    fn keeping_the_old_value_once_set_is_not_a_second_goal_where_the_write_is_the_initial_value() {
+        let goals = goals(
+            r#"
+            struct State { lock: 0..=1 }
+            impl State {
+                action init() -> State { State { lock: 0 } }
+                action take(self) -> State { Self { ..self, lock: 1 } }
+                action free(self) -> State { Self { ..self, lock: 0 } }
+                action next(self) -> State { any { self.take(), self.free() } }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        assert!(has(&goals, "keep-old", "0"), "{goals:?}");
+        assert!(!has(&goals, "keep-old-when-set", "0"), "{goals:?}");
+        assert!(has(&goals, "keep-old-when-set", "1"), "{goals:?}");
+    }
+
+    /// Keeping the old value at one path of an update exposes what an earlier path wrote
+    /// when the two are the same place, so neither a guard's pin nor the Boolean rule
+    /// says what the kept value is there: both goals stay unless the paths are disjoint.
+    #[test]
+    fn an_earlier_path_of_the_same_update_that_may_alias_keeps_the_goals() {
+        let aliased = goals(
+            r#"
+            struct State { m: Map<0..=1, 0..=2>, b: Map<0..=1, Bool> }
+            impl State {
+                action init() -> State {
+                    State { m: { k -> 0 for k: 0..=1 }, b: { k -> false for k: 0..=1 } }
+                }
+                action set(self, k: 0..=1) -> State { Self { ..self, m: self.m.update(k, 1) } }
+                action go(self, p: 0..=1, q: 0..=1) -> State {
+                    require self.m[q] == 1;
+                    Self { ..self, m: self.m.update(p, 2).update(q, 1) }
+                }
+                action flip(self, p: 0..=1, q: 0..=1) -> State {
+                    Self { ..self, b: self.b.update(p, false).update(q, true) }
+                }
+                action next(self) -> State {
+                    any {
+                        any k: 0..=1 { self.set(k) },
+                        any p: 0..=1 { any q: 0..=1 { any { self.go(p, q), self.flip(p, q) } } },
+                    }
+                }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        // go at p == q: keeping q's old 1 leaves p's 2. (set's 1 has no pin.)
+        let ones = |op: &str| aliased.iter().filter(|(o, t)| *o == op && t == "1").count();
+        assert_eq!(ones("keep-old"), 2, "{aliased:?}");
+        assert_eq!(ones("keep-old-when-set"), 2, "{aliased:?}");
+        // flip at p == q: keeping q's old value once set leaves p's false.
+        assert!(has(&aliased, "keep-old-when-set", "true"), "{aliased:?}");
+        let apart = goals(
+            r#"
+            struct State { c: Map<0..=1, Bool> }
+            impl State {
+                action init() -> State { State { c: { k -> false for k: 0..=1 } } }
+                action apart(self) -> State {
+                    Self { ..self, c: self.c.update(0, false).update(1, true) }
+                }
+                action next(self) -> State { self.apart() }
+            }
+            model m { init = State::init; next = State::next; deadlock = false; }
+            "#,
+        );
+        // Different literal keys: once set, c[1] holds true.
+        assert!(!has(&apart, "keep-old-when-set", "true"), "{apart:?}");
+        assert!(has(&apart, "keep-old", "true"), "{apart:?}");
+    }
+
+    /// Each goal by what it replaces and how, with how many reached it and how many didn't.
+    fn statuses(program: &Program) -> HashMap<(String, &'static str, String, Span), (u32, u32)> {
+        use crate::cover::{Family, cover};
+        let options = crate::Options { workers: 1, progress: false, max_distinct: Some(500_000) };
+        let (_, covered) = cover(program, &options, &[Family::Actions, Family::Writes]);
+        let covered = covered.expect("the model passes");
+        assert!(covered.actions.complete, "a complete search");
+        let mut out: HashMap<_, (u32, u32)> = HashMap::new();
+        for g in covered.writes.expect("write goals") {
+            let key = (program.actions[g.action.index()].name.clone(), g.op.name(), g.with, g.span);
+            let entry = out.entry(key).or_default();
+            if g.witness.is_some() { entry.0 += 1 } else { entry.1 += 1 }
+        }
+        out
+    }
+
+    /// Pruning only leaves out goals no state reaches, or a once-set goal whose keep-old goal
+    /// is the same and is reached: on corpus specs where it prunes, every goal reached
+    /// without pruning is reached with it.
+    #[test]
+    fn pruning_keeps_every_write_goal_a_corpus_spec_reaches() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (file, model) in [
+            ("specs/two_phase.spock", "three_rms"),
+            ("specs/echo.spock", "three_nodes"),
+            ("specs/kvstore.spock", "three_keys"),
+            ("specs/random_access_file.spock", "small"),
+            ("specs/lock.spock", "two_procs"),
+            ("specs/simple.spock", "five"),
+            ("examples/reset_cause.spock", "one_reader"),
+        ] {
+            let source = std::fs::read_to_string(root.join(file)).expect(file);
+            let program = spock_types::load(file, &source, Some(model))
+                .unwrap_or_else(|d| panic!("{}", d.render(file, &source)));
+            KEEP_EQUIVALENT.with(|k| k.set(true));
+            let all = statuses(&program);
+            KEEP_EQUIVALENT.with(|k| k.set(false));
+            let pruned = statuses(&program);
+            let count = |m: &HashMap<_, (u32, u32)>| m.values().map(|(r, u)| r + u).sum::<u32>();
+            assert!(count(&pruned) < count(&all), "{file}: nothing pruned");
+            for ((action, op, with, span), (reached, _)) in &all {
+                let kept =
+                    pruned.get(&(action.clone(), op, with.clone(), *span)).map_or(0, |s| s.0);
+                if kept >= *reached {
+                    continue;
+                }
+                // Once-set where the write is the initial value: keep-old's goal.
+                let keep_old = (action.clone(), "keep-old", "old value kept".to_string(), *span);
+                assert!(
+                    *op == "keep-old-when-set" && pruned.get(&keep_old).is_some_and(|s| s.0 > 0),
+                    "{file}: {action} {op} {with} at {span:?} reached {reached} times, \
+                     {kept} once pruned"
+                );
+            }
+        }
     }
 
     #[test]

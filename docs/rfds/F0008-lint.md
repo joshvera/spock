@@ -526,7 +526,7 @@ findings (it changes the language); `--list-suppressions` (nothing to list).
 |---|---|---|---|
 | `dead-action` | Trunk candidate, after the determinism fixes, a census and a consumer | `warning`, only after a complete search | Exact on a complete search. Small models make actions dead on purpose, which the intent form covers. Corpus hits are commit-message claims, not verified |
 | `symmetry-choose` | The fact moves into the checker's `warnings` (trunk). In lint, a `note` | `note` | No intent form, and inexact as to the answer. The fixture shows the harm (`tests/lint.rs` L53: plain 12, symmetric 0). An exact variant is later work |
-| `redundant-guard` | `exp/` | `note` | Its own fix text says "or keep it as documentation" (L334), which admits effective false positives. Corpus hits are not verified or triaged |
+| `redundant-guard` | `exp/` | `note` | Its own fix text says "or keep it as documentation" (L334), which admits effective false positives. Since Dec 8 each candidate is checked by deleting it: reported only when, without it, the linted model and every other model of the file whose search finishes give the same answer, distinct states and transitions (`lint_guard.rs`): another model's constants can make the same guard the one that keeps an invariant. Before that it told authors to delete Paxos's value rule in `simplified_paxos` `accept`, a require that filters an `any` choice: its unique-cause goal is unreachable (some choice always passes it) but deleting it breaks `consistency` |
 | `symmetry-undeclared` | `exp/`, or a `note` that never gates | `note` | Does not check the constants. Fires when a `_sym` sibling already exists |
 | `dead-arm` (Dec 7 2026, `lint_arms.rs`) | `exp/` | `warning` (`spec-bug`) when no model of the file takes the arm; `note` (`configuration`) when another model takes it or the decision reads only constants | From `spock check --arms` (`docs/design/arms.md`), only after a complete search; the file's other models are searched within the same budget. The constant test is by name. Found arms no model takes on lsm (`in_l0`) and admit (`after_ok`/`after_fail` on `Open`); none on raft-rs, whose searches don't complete |
 | `unreachable-goal` (rejected Dec 8 2026) | none | none | A goal `check --cover` reports unreachable after a complete search. Not built: see "`unreachable-goal`: rejected" under Graduation |
@@ -553,8 +553,9 @@ search completes under the census budget, lint's findings equal the goals of
   `unreachable_within_constraints`.
 - `redundant-guard`: joined by goal id with the guard goals with status `unreachable`
   whose action is taken, minus
-  the domain guards (`p in S` for a parameter `p`, today's `is_domain_guard`, L246-269).
-  The test states the filter, so a change to it is a visible change to the test.
+  the domain guards (`p in S` for a parameter `p`, today's `is_domain_guard`, L246-269),
+  minus those whose deletion changes the answer, the states or the transitions.
+  The test states the filters, so a change to them is a visible change to the test.
 
 **Precision, from a census.** A measurement job, not a gate on the corpus:
 
