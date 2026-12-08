@@ -89,6 +89,9 @@ env:
   # The shrinker's golden lengths need the testbed's typed shrinker (testbed PR 14).
   # Fold into TESTBED_REF once that is past it.
   SHRINK_TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
+  # `spock walk`'s default is W60's derived weights; the pinned testbeds' harness walks
+  # (shrinker seeds, golden pins) are uniform walks, which its SPOCK_WALK_ARGS hook keeps.
+  SPOCK_WALK_ARGS: --uniform
 
 jobs:
   build:

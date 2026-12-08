@@ -9,8 +9,12 @@
 //! Exit codes: 0 for a walk, `spock check`'s for a problem in the initial states, and 150
 //! for a model it refuses (a symmetry, constraints, no initial state) or a spec error.
 //!
-//! The same binary, spec, model, seed and step count give the same walk; editing the spec may
-//! change it. Keep a walk's inputs, not its seed.
+//! The default walk is W60 (eval 3c's A verdict): up to 60 steps, with action weights derived
+//! from calibration walks of the model ([`crate::w60`]). `--uniform` picks uniformly, and
+//! `--weight` gives the weights; `--show-weights` prints the derived ones.
+//!
+//! The same binary, spec, model, seed, step count and weights give the same walk; editing the
+//! spec may change it, and the derived weights with it. Keep a walk's inputs, not its seed.
 
 use std::process::ExitCode;
 
@@ -27,18 +31,25 @@ pub struct WalkArgs {
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
     /// The walk's seed.
-    #[arg(long, value_name = "N")]
-    seed: u64,
+    #[arg(long, value_name = "N", required_unless_present = "show_weights")]
+    seed: Option<u64>,
     /// The most steps the walk takes.
-    #[arg(long, value_name = "K", default_value_t = 50)]
+    #[arg(long, value_name = "K", default_value_t = crate::w60::STEPS)]
     steps: u32,
     /// Print the walk as JSON.
     #[arg(long)]
     json: bool,
     /// Weigh an action's pick: `ACTION=N` (the action's name, with or without its `Type::`).
-    /// Unlisted actions weigh 1. Repeatable. Experimental (raft-rs walk-shape measurement).
+    /// Unlisted actions weigh 1. Repeatable. Replaces the default walk's weights.
     #[arg(long = "weight", value_name = "ACTION=N")]
     weights: Vec<String>,
+    /// Pick actions uniformly instead of with the default walk's weights (W60: derived from
+    /// calibration walks of the model, seeds 1000 to 1099, see `--show-weights`).
+    #[arg(long, conflicts_with = "weights")]
+    uniform: bool,
+    /// Print the default walk's weights for the model, how they were chosen, and exit.
+    #[arg(long, conflicts_with_all = ["weights", "uniform", "arms"])]
+    show_weights: bool,
     /// Also report each arm of the model's decisions and whether the walk took it. Every
     /// successor of each state the walk visits is computed, so an arm counts when the step to
     /// any of them took it, not only the step the walk chose.
@@ -62,15 +73,72 @@ pub fn run(args: WalkArgs) -> ExitCode {
     };
     // One worker: a walk explores one behavior, and only the initial states are searched.
     let options = Options { workers: 1, progress: false, ..Options::default() };
-    let weights = match parse_weights(&program, &args.weights) {
-        Ok(w) => w,
-        Err(message) => {
-            eprintln!("spock walk: {message}");
-            return ExitCode::from(SPEC_ERROR);
+    let mut derived = None;
+    let derive = args.weights.is_empty() && !args.uniform && (args.steps > 0 || args.show_weights);
+    let weights = if derive {
+        // The default walk: W60's weights for the model (eval 3c's A verdict); a walk of no
+        // steps needs none. A model the calibration walks can't take falls back to uniform
+        // picks, and says so.
+        let cal = Options { progress: false, ..Options::default() };
+        match crate::w60::derive(&program, &cal) {
+            Ok(d) => {
+                let w = d.weights.clone();
+                derived = Some(Ok(d));
+                w
+            }
+            Err(why) => {
+                derived = Some(Err(why));
+                Vec::new()
+            }
+        }
+    } else {
+        match parse_weights(&program, &args.weights) {
+            Ok(w) => w,
+            Err(message) => {
+                eprintln!("spock walk: {message}");
+                return ExitCode::from(SPEC_ERROR);
+            }
         }
     };
+    let weights_json = match &derived {
+        Some(Ok(d)) => crate::w60::json(&program, d),
+        Some(Err(why)) => serde_json::json!({"scheme": "uniform", "fallback": why}),
+        None if args.uniform || args.weights.is_empty() => serde_json::json!({"scheme": "uniform"}),
+        None => {
+            let name = |id: spock_ir::ActionId| program.actions[id.index()].name.clone();
+            let w: serde_json::Map<String, serde_json::Value> =
+                weights.iter().map(|(a, n)| (name(*a), (*n).into())).collect();
+            serde_json::json!({"scheme": "given", "weights": w})
+        }
+    };
+    if args.show_weights {
+        if args.json {
+            println!("{weights_json}");
+        } else {
+            match &derived {
+                Some(Ok(d)) => {
+                    println!("default walk: {} ({} goals)", d.scheme, d.goals);
+                    for (n, min, sum) in &d.scores {
+                        println!("  {n:<10} min {min:>3}  sum {sum}");
+                    }
+                    for (a, w) in &d.weights {
+                        println!("  {}={w}", program.actions[a.index()].name);
+                    }
+                }
+                Some(Err(why)) => println!("default walk: uniform ({why})"),
+                None => {}
+            }
+        }
+        return match derived {
+            Some(Err(_)) => ExitCode::from(SPEC_ERROR),
+            _ => ExitCode::SUCCESS,
+        };
+    }
+    if let Some(Err(why)) = &derived {
+        eprintln!("spock walk: default weights unavailable, walking uniformly: {why}");
+    }
     let walk = spock_engine::walk::Walk {
-        seed: args.seed,
+        seed: args.seed.unwrap_or_default(),
         steps: args.steps,
         weights,
         ..Default::default()
@@ -117,8 +185,9 @@ pub fn run(args: WalkArgs) -> ExitCode {
             "version": 1,
             "spec": spec,
             "model": program.model.name,
-            "seed": args.seed,
+            "seed": args.seed.unwrap_or_default(),
             "steps": args.steps,
+            "weights": weights_json,
             "taken": taken,
             "stopped": walked.stopped.name(),
             "ambiguous": walked.ambiguous,
@@ -142,7 +211,7 @@ pub fn run(args: WalkArgs) -> ExitCode {
             // A violation is the outcome, reported above.
             spock_engine::walk::Stopped::Violated => "a violation",
         };
-        println!("walk seed {}: {taken} steps, stopped at {why}", args.seed);
+        println!("walk seed {}: {taken} steps, stopped at {why}", args.seed.unwrap_or_default());
         if let Some(arms) = &arms {
             print!("{}", crate::arms::text(arms));
         }
