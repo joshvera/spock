@@ -527,6 +527,9 @@ pub(crate) struct Code {
     /// code only reads the flags.
     pub gates: Vec<Vec<u32>>,
     pub closed: Vec<std::sync::atomic::AtomicBool>,
+    /// Each gate's sites, `sites[start..end]`: the steps its bind can make. A trace check
+    /// gates every bind of `next` and closes those whose steps no event can name.
+    pub gate_sites: Vec<(u32, u32)>,
     pub args: Vec<Reg>,
     pub functions: Vec<FnCode>,
     /// Where each field of the state lives.

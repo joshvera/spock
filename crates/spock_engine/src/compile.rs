@@ -1128,6 +1128,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let (gate, past) = (self.code.gates.len() as u32, self.label());
         self.code.gates.push(Vec::new());
         self.code.closed.push(std::sync::atomic::AtomicBool::new(false));
+        self.code.gate_sites.push((0, 0));
         self.emit(Inst::Gate { gate, to: past });
         let first = self.code.sites.len();
         self.bind_action_ungated(local, action, args, then, scope, y)?;
@@ -1135,6 +1136,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         actions.sort_unstable();
         actions.dedup();
         self.code.gates[gate as usize] = actions;
+        self.code.gate_sites[gate as usize] = (first as u32, self.code.sites.len() as u32);
         self.place(past);
         Ok(())
     }
@@ -2275,6 +2277,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let bind = self.bind_value(arg, scope)?;
             inner.set(LocalId(i as u32), bind);
         }
+        // `enabled` asks of every step the action can make, whatever a gate says.
+        let gates = self.gates.take();
         let reg = self.fresh(Word::FALSE);
         let mark = self.reg();
         let done = self.label();
@@ -2284,6 +2288,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let outer = std::mem::replace(&mut self.lenient, lenient);
         let stepped = self.step(&body, &mut inner, Yield::Flag { reg, mark, done });
         self.lenient = outer;
+        self.gates = gates;
         stepped?;
         self.actions.pop();
         self.place(done);

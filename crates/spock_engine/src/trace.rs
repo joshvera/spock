@@ -491,9 +491,60 @@ struct Model {
     /// Whether the system logs each action, by index: a hidden one it doesn't.
     hidden: Vec<bool>,
     any_hidden: bool,
+    gates: Gates,
     /// The model's `log` action, by index: an event naming it is a line of the system's log.
     log: Option<u32>,
     max_states: usize,
+}
+
+/// Which binds of `next` a step that events name can come from: each `Gate`'s
+/// ([`Code::gate_sites`]) actions, every name of each of its sites, and whether one of them is
+/// hidden. A check of events that each name an action skips the binds that make neither
+/// their steps nor hidden ones, whose successors it would only throw away.
+struct Gates {
+    names: Vec<Vec<u32>>,
+    hidden: Vec<bool>,
+}
+
+/// Every bind of `next` gated, unless `SPOCK_GATES=0`: [`Gates`].
+fn gated() -> Option<usize> {
+    (!std::env::var_os("SPOCK_GATES").is_some_and(|v| v == "0")).then_some(0)
+}
+
+impl Gates {
+    fn of(code: &crate::code::Code, hidden: &[bool]) -> Gates {
+        let (mut names, mut hides) = (Vec::new(), Vec::new());
+        for &(start, end) in &code.gate_sites {
+            let sites = &code.sites[start as usize..end as usize];
+            let mut these: Vec<u32> =
+                sites.iter().flat_map(|s| s.names().map(|(a, ..)| a)).collect();
+            these.sort_unstable();
+            these.dedup();
+            names.push(these);
+            hides.push(sites.iter().any(|s| hidden[s.action as usize]));
+        }
+        Gates { names, hidden: hides }
+    }
+}
+
+/// While it lives, `next` runs only the binds whose steps an action of `actions` names, or
+/// that are hidden; all of them again after.
+struct Aimed<'a>(&'a crate::code::Code);
+
+impl<'a> Aimed<'a> {
+    fn at(code: &'a crate::code::Code, gates: &Gates, actions: &[u32]) -> Aimed<'a> {
+        for (gate, closed) in code.closed.iter().enumerate() {
+            let open = gates.hidden[gate] || gates.names[gate].iter().any(|a| actions.contains(a));
+            closed.store(!open, std::sync::atomic::Ordering::Relaxed);
+        }
+        Aimed(code)
+    }
+}
+
+impl Drop for Aimed<'_> {
+    fn drop(&mut self) {
+        self.0.closed.iter().for_each(|c| c.store(false, std::sync::atomic::Ordering::Relaxed));
+    }
 }
 
 /// How far a session has got.
@@ -561,6 +612,7 @@ impl Model {
             lines,
             hidden: &self.hidden,
             any_hidden: self.any_hidden,
+            gates: &self.gates,
             steps: &self.steps,
             max_states: self.max_states,
         };
@@ -627,7 +679,7 @@ impl Session {
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
         let compiled =
-            match compile(&program, &initial, &[], &mut heap, backend, options.arms, None) {
+            match compile(&program, &initial, &[], &mut heap, backend, options.arms, gated()) {
                 Ok(compiled) => compiled,
                 Err(err) => return Err(error(err.message, err.span)),
             };
@@ -666,10 +718,12 @@ impl Session {
         }
         drop((vm, heap));
         let any_hidden = hidden.contains(&true);
+        let gates = Gates::of(&compiled.code, &hidden);
         let max_states = options.max_states;
         let progress = Progress::new(compiled.vars);
         let log = program.model.log.map(|id| id.0);
-        let model = Model { program, store, compiled, steps, hidden, any_hidden, log, max_states };
+        let model =
+            Model { program, store, compiled, steps, hidden, any_hidden, gates, log, max_states };
         Ok((model, progress))
     }
 
@@ -1482,6 +1536,7 @@ struct Matcher<'a, 's> {
     /// Whether the system logs each action, by index: a hidden one it doesn't.
     hidden: &'a [bool],
     any_hidden: bool,
+    gates: &'a Gates,
     /// Whether each action names a step of `next`, by index.
     steps: &'a [bool],
     max_states: usize,
@@ -1879,6 +1934,7 @@ impl<'s> Check<'_, 's> {
         let m = &self.m;
         let line = &m.lines[i];
         let Some((action, pats)) = &line.action else { return Ok(false) };
+        let _aimed = Aimed::at(&m.compiled.code, m.gates, &[*action]);
         let cur: Vec<Word> = self.nodes.slots(from).to_vec();
         let (generated, mut args, mut found) = (&mut self.generated, Vec::new(), false);
         grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
@@ -1940,6 +1996,10 @@ impl<'s> Check<'_, 's> {
         // Whether some event takes a step of any action: then no step is skipped by its
         // action before it is matched.
         let any_action = heads.iter().any(|&i| m.lines[i].action.is_none());
+        // Otherwise `next` runs only the binds that can make their steps, or hidden ones.
+        let named: Vec<u32> =
+            heads.iter().filter_map(|&i| m.lines[i].action.as_ref().map(|(a, _)| *a)).collect();
+        let _aimed = (!any_action).then(|| Aimed::at(&m.compiled.code, m.gates, &named));
         let (mut cur, mut args) = (vec![Word::FALSE; m.compiled.vars], Vec::new());
         let mut matched = vec![false; heads.len()];
         // For each event that is a line of the system's log: the states the model's `log`
