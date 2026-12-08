@@ -1031,7 +1031,7 @@ impl<'p> Reader<'p> {
                     }
                     let mut parts = vec![Seen::Unknown; decl.len()];
                     for (name, value) in object {
-                        // A derived field (F0011) is read into the event's observed node.
+                        // A derived field (F0012) is read into the event's observed node.
                         if self.is_derived(*id, name) {
                             continue;
                         }

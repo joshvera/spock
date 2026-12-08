@@ -43,7 +43,7 @@ pub struct Event {
     pub action: Option<(ActionId, Vec<Seen>)>,
     /// What it saw of the state: [`Seen::Fields`] of the state struct, or [`Seen::Unknown`].
     pub state: Seen,
-    /// What it saw of the state's derived fields (F0011): a [`Seen`] of the state's observed
+    /// What it saw of the state's derived fields (F0012): a [`Seen`] of the state's observed
     /// type ([`crate::Derived::observed`]), or [`Seen::Unknown`].
     #[serde(default = "Seen::unknown", skip_serializing_if = "Seen::is_unknown")]
     pub derived: Seen,

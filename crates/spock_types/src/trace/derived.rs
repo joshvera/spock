@@ -1,4 +1,4 @@
-//! What a trace says of derived fields (F0011). A derived field isn't stored, so what an event
+//! What a trace says of derived fields (F0012). A derived field isn't stored, so what an event
 //! says of it goes into [`spock_ir::Event::derived`], a [`Seen`] of the state's observed type
 //! ([`spock_ir::Derived`]), and the rest into `Event::state` as before.
 

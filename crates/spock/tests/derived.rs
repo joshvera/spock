@@ -1,4 +1,4 @@
-//! Derived fields (F0011): `name: T = expr` in a struct is never stored, yet a trace may
+//! Derived fields (F0012): `name: T = expr` in a struct is never stored, yet a trace may
 //! observe it wherever the state holds its struct, through struct fields, map values and
 //! sequence elements, by object or by path; and the driver types carry it as optional.
 

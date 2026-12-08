@@ -169,7 +169,7 @@ pub enum Payload {
 pub struct StructItem {
     pub name: Ident,
     pub fields: Vec<FieldDecl>,
-    /// Derived fields, `name: T = value`, in order (F0011): each is a method `fn name(self) ->
+    /// Derived fields, `name: T = value`, in order (F0012): each is a method `fn name(self) ->
     /// T { value }` of the struct, never stored, that a trace or a driver observes as a field.
     pub derived: Vec<FnItem>,
     pub span: Span,
@@ -319,7 +319,7 @@ pub enum ExprKind {
     /// `[a, b]`.
     Seq(Vec<Expr>),
     /// `[ value for binders if filter ]`: a sequence, in the order the binders visit their
-    /// domains, a sequence's elements in order (F0011).
+    /// domains, a sequence's elements in order (F0012).
     SeqOf {
         value: Box<Expr>,
         binders: Vec<Binder>,
@@ -388,7 +388,7 @@ pub enum ExprKind {
         body: Block,
     },
     /// `all binders { body }`, `exists binders { body }`, `choose binder { body }`, and
-    /// `sum binders { body }` (F0011).
+    /// `sum binders { body }` (F0012).
     Quant {
         quant: Quant,
         binders: Vec<Binder>,
@@ -438,7 +438,7 @@ pub enum Quant {
     Exists,
     Choose,
     /// `sum x in s { e }`: the sum of `e` over every binding, equal values each counted
-    /// (F0011). `sum` is a keyword only before a binder, so `fn sum(..)` still parses.
+    /// (F0012). `sum` is a keyword only before a binder, so `fn sum(..)` still parses.
     Sum,
 }
 

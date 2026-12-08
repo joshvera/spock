@@ -1,4 +1,4 @@
-//! Sequence comprehensions (`[v for x in s if p]`) and sums (`sum x in s { e }`), F0011: a
+//! Sequence comprehensions (`[v for x in s if p]`) and sums (`sum x in s { e }`), F0012: a
 //! sequence comprehension keeps its domain's order, a sum adds every value its binders give,
 //! and both give the same values, and the same errors, on both backends.
 

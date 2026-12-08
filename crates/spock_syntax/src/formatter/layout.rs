@@ -269,7 +269,7 @@ impl<'a> Annotator<'a> {
             Item::Type(t) => self.type_definition(&t.def)?,
             Item::Struct(s) => {
                 self.brace(s.span, Group::Rows)?;
-                // Stored and derived fields (F0011), in the order they are written.
+                // Stored and derived fields (F0012), in the order they are written.
                 let mut parts: Vec<(u32, Visit)> =
                     s.fields.iter().map(|f| (f.span.lo, Visit::Type(&f.ty))).collect();
                 for d in &s.derived {

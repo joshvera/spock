@@ -672,7 +672,7 @@ impl Gen<'_> {
         })
     }
 
-    /// The derived fields (F0011) of the struct `owner`, each optional: never stored, a test
+    /// The derived fields (F0012) of the struct `owner`, each optional: never stored, a test
     /// may observe one or leave it `None`, which the trace checker ignores.
     fn derived_fields(&mut self, out: &mut String, owner: TypeId) -> Result<(), String> {
         let program = self.program;

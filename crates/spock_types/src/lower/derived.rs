@@ -1,4 +1,4 @@
-//! Derived fields (F0011): `name: T = value` in a struct is the method `fn name(self) -> T`,
+//! Derived fields (F0012): `name: T = value` in a struct is the method `fn name(self) -> T`,
 //! never stored. `s.name` calls it. A trace or a driver observes it like a field: the program
 //! gets `Derived::observe`, a function from a state to the derived fields at each place the
 //! state holds them, and each type on the way gets an observed type of its own.

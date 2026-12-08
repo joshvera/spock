@@ -54,13 +54,13 @@ pub struct Program {
     /// The struct every state is a value of.
     pub state: TypeId,
     pub model: Model,
-    /// The structs' derived fields and how a trace observes them (F0011), when any struct
+    /// The structs' derived fields and how a trace observes them (F0012), when any struct
     /// the state holds has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived: Option<Derived>,
 }
 
-/// Derived fields (F0011): `name: T = value` in a struct is a function of the struct, never
+/// Derived fields (F0012): `name: T = value` in a struct is a function of the struct, never
 /// stored, that a system's trace or a driver observes like a field.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Derived {
@@ -329,7 +329,7 @@ pub enum Domain {
     /// Every value of a finite type: `all p: Proc { .. }`.
     Type(Ty),
     /// The elements of a sequence, in order, an element that occurs twice twice: `sum x in s`
-    /// and `[v for x in s]` (F0011). Only those two take one.
+    /// and `[v for x in s]` (F0012). Only those two take one.
     Seq(Expr),
 }
 
@@ -429,7 +429,7 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     /// `[ value for binders if filter ]`: `value` for every combination for which `filter`
-    /// holds, in the order the binders visit them, the first binder outermost (F0011). A set
+    /// holds, in the order the binders visit them, the first binder outermost (F0012). A set
     /// domain is visited in spock's value order.
     SeqOf {
         binders: Vec<(LocalId, Domain)>,
@@ -437,7 +437,7 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     /// `sum binders { value }`: the sum of `value`, an `Int` or a `Nat`, over every combination
-    /// of the binders; 0 when there is none (F0011). Equal values each count, unlike a sum over
+    /// of the binders; 0 when there is none (F0012). Equal values each count, unlike a sum over
     /// a set comprehension. Overflow is an error, as with `+`.
     SumOf {
         binders: Vec<(LocalId, Domain)>,
@@ -835,7 +835,7 @@ impl Expr {
 }
 
 impl Program {
-    /// Whether some expression is a sequence comprehension or a `sum` (F0011), which the
+    /// Whether some expression is a sequence comprehension or a `sum` (F0012), which the
     /// SMT and GPU backends decline.
     pub fn uses_folds(&self) -> bool {
         let is_fold = |e: &Expr| matches!(e.kind, ExprKind::SeqOf { .. } | ExprKind::SumOf { .. });

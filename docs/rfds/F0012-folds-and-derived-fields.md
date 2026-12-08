@@ -1,4 +1,4 @@
-# F0011 - Folds and derived fields: sequence comprehensions, sums, and fields computed from the rest
+# F0012 - Folds and derived fields: sequence comprehensions, sums, and fields computed from the rest
 
 - Feature Name: `folds_and_derived_fields`
 - Status: Implemented (fork: joshvera/spock `test-generation`). A fork RFD, not proposed upstream.

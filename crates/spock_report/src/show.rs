@@ -193,7 +193,7 @@ pub fn path(program: &Program, path: &[Select]) -> String {
     let mut ty = None;
     for (i, select) in path.iter().enumerate() {
         match (select, ty.map(|ty| program.ty(ty))) {
-            // A path into the derived fields (F0011) goes on in the state's observed type.
+            // A path into the derived fields (F0012) goes on in the state's observed type.
             (Select::Observed, _) => {
                 let state = program.tys.iter().position(|t| *t == Type::Def(program.state));
                 ty = program

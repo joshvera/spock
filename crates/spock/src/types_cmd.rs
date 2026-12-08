@@ -289,7 +289,7 @@ impl Generator<'_> {
                     let ty = self.ty(field.ty, shape)?;
                     writeln!(out, "  readonly {}{mark}: {ty};", quote(&field.name));
                 }
-                // A derived field (F0011) is never stored, so an observation may give it or not.
+                // A derived field (F0012) is never stored, so an observation may give it or not.
                 for field in program.derived.iter().flat_map(|d| d.of(id)) {
                     let ty = self.ty(field.ty, Shape::Whole)?;
                     writeln!(out, "  readonly {}?: {ty};", quote(&field.name));

@@ -252,7 +252,7 @@ pub enum Select {
     Key(Value),
     /// A position in a sequence, from 0.
     Item(u32),
-    /// First on a path into the state's derived fields (F0011): the rest of the path is in
+    /// First on a path into the state's derived fields (F0012): the rest of the path is in
     /// the state's observed type ([`spock_ir::Derived`]), not the state's.
     Observed,
 }
@@ -634,7 +634,7 @@ impl Session {
         }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
-        // A trace that sees derived fields (F0011) compares them with the state's observed
+        // A trace that sees derived fields (F0012) compares them with the state's observed
         // value, which `observe` computes.
         let observe: Vec<_> = program.derived.iter().map(|d| (d.observe, 1, 0)).collect();
         let compiled =
@@ -1089,7 +1089,7 @@ struct Line {
     /// For a line of the system's own log: the line, interned, for the model's `log` action.
     mapped: Option<Word>,
     state: StatePat,
-    /// What the event saw of the state's derived fields (F0011), in its observed type.
+    /// What the event saw of the state's derived fields (F0012), in its observed type.
     derived: Option<Pat>,
     /// Matches only a stutter (F0004): no step of `next`, even one that changes nothing.
     stutter: bool,
@@ -1146,7 +1146,7 @@ impl Reader<'_, '_, '_> {
         Ok(Line { action, mapped: None, state, derived, stutter: event.stutter })
     }
 
-    /// What an event saw of the derived fields (F0011), as a pattern of the state's observed
+    /// What an event saw of the derived fields (F0012), as a pattern of the state's observed
     /// value.
     fn derived(&mut self, seen: &Seen) -> Result<Option<Pat>, String> {
         if seen.is_unknown() {
@@ -1519,13 +1519,13 @@ struct Matcher<'a, 's> {
     /// Whether each action names a step of `next`, by index.
     steps: &'a [bool],
     max_states: usize,
-    /// The function that computes a state's derived fields (F0011), if it has any.
+    /// The function that computes a state's derived fields (F0012), if it has any.
     observe: Option<&'a Param>,
 }
 
 impl<'s> Matcher<'_, 's> {
     /// Whether the state in `slots` matches what event `line` saw: its stored fields, and
-    /// then its derived ones (F0011), which `checks` computes. A state outside its types is
+    /// then its derived ones (F0012), which `checks` computes. A state outside its types is
     /// left to [`outside`], which reports it.
     fn sees(
         &self,
@@ -1634,7 +1634,7 @@ impl Matcher<'_, '_> {
     }
 
     /// Where the state in `slots` differs from what event `line` saw of it: its stored
-    /// fields, then its derived ones (F0011), which `vm` computes.
+    /// fields, then its derived ones (F0012), which `vm` computes.
     fn differences<'s>(
         &self,
         heap: &mut Heap<'s>,
@@ -1652,7 +1652,7 @@ impl Matcher<'_, '_> {
         out
     }
 
-    /// The state's observed type (F0011), if it holds derived fields.
+    /// The state's observed type (F0012), if it holds derived fields.
     fn observed(&self) -> Option<Ty> {
         let program = self.program;
         let state = program.tys.iter().position(|t| *t == Type::Def(program.state))?;

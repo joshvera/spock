@@ -288,7 +288,7 @@ fn bitvec_error(span: Option<Span>) -> EncodeError {
 }
 
 const FOLD_UNSUPPORTED: &str =
-    "SMT does not support sequence comprehensions or `sum` (F0011); use `spock check`";
+    "SMT does not support sequence comprehensions or `sum` (F0012); use `spock check`";
 
 fn fold_error(span: Option<Span>) -> EncodeError {
     EncodeError::new(FOLD_UNSUPPORTED, span)

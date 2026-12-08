@@ -847,7 +847,7 @@ fn collect_observed_fields(program: &Program, trace: &spock_ir::Trace) -> BTreeS
         return out;
     };
     let state_ty = Ty(ty_idx as u32);
-    // Derived fields (F0011) are observed over the state's observed type, whose fields have
+    // Derived fields (F0012) are observed over the state's observed type, whose fields have
     // the state's names.
     let observed = program.derived.as_ref().and_then(|d| d.observed(state_ty));
     for ev in &trace.events {

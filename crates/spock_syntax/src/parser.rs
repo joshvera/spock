@@ -566,7 +566,7 @@ impl Parser {
         })? {
             match value {
                 None => fields.push(field),
-                // `name: T = value` is the method `fn name(self) -> T { value }` (F0011).
+                // `name: T = value` is the method `fn name(self) -> T { value }` (F0012).
                 Some(value) => {
                     let span = field.span.to(value.span);
                     let body = Block { stmts: Vec::new(), span: value.span, tail: Box::new(value) };

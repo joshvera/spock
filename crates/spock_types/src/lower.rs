@@ -589,7 +589,7 @@ struct Lowerer<'a> {
     steps_to: HashMap<ActionId, ActionId>,
     /// Current expression/step recursion depth, bounded by `MAX_EXPR_DEPTH`.
     depth: usize,
-    /// The structs' derived fields (F0011), until they go into [`ir::Derived`].
+    /// The structs' derived fields (F0012), until they go into [`ir::Derived`].
     derived: Vec<ir::DerivedField>,
 }
 
@@ -1832,7 +1832,7 @@ impl<'a> Lowerer<'a> {
             match item {
                 Item::Fn(f) => out.push((None, f)),
                 Item::Impl(i) => out.extend(i.items.iter().map(|f| (Some(&i.ty), f))),
-                // A derived field is a method (F0011).
+                // A derived field is a method (F0012).
                 Item::Struct(s) => out.extend(s.derived.iter().map(|f| (Some(&s.name), f))),
                 _ => {}
             }
@@ -2209,7 +2209,7 @@ impl<'a> Lowerer<'a> {
                     return err(field.span, format!("a {} has no fields", self.show(base.ty)));
                 };
                 let Some(index) = fields.iter().position(|f| f.name == field.text) else {
-                    // A derived field is a call of its method (F0011).
+                    // A derived field is a call of its method (F0012).
                     if let Some(d) = self.derived_field(owner, &field.text) {
                         let (fun, ty) = (d.fun, d.ty);
                         return Ok(self.mk(K::Call(fun, vec![base]), ty, span));
@@ -3599,7 +3599,7 @@ impl<'a> Lowerer<'a> {
         self.value_domain(b, set, elem_want, false)
     }
 
-    /// `x in e`: the elements of a set, or with `seq`, also of a sequence, in order (F0011).
+    /// `x in e`: the elements of a set, or with `seq`, also of a sequence, in order (F0012).
     fn value_domain(
         &mut self,
         b: &mut Body,

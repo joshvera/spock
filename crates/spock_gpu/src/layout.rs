@@ -14,9 +14,9 @@ pub const MAX_BITSET_ELEMS: usize = 512;
 
 pub(crate) const BITVEC_REQUIRES_CPU: &str = "fixed-width integers require the CPU check";
 
-/// Why the GPU declines sequence comprehensions and `sum` (F0011): not lowered yet.
+/// Why the GPU declines sequence comprehensions and `sum` (F0012): not lowered yet.
 pub(crate) const FOLDS_REQUIRE_CPU: &str =
-    "sequence comprehensions and `sum` (F0011) are checked on CPU";
+    "sequence comprehensions and `sum` (F0012) are checked on CPU";
 /// Why the GPU declines `Nat` (RFD0018): a negative value at a `Nat` boundary must stop the
 /// check with an error at its source, and the GPU's packed integers have only an overflow flag
 /// that reruns a model on the CPU, so it would not report the boundary faithfully.
