@@ -89,6 +89,8 @@ env:
   # The shrinker's golden lengths need the testbed's typed shrinker (testbed PR 14).
   # Fold into TESTBED_REF once that is past it.
   SHRINK_TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
+  # flint (Ataraxy-Labs/flint main, Dec 8 2026), the gate job's build tool.
+  FLINT_REF: e68e3673b69486d32b3b265d0ca20d8edafbaf18
 
 jobs:
   build:
@@ -135,6 +137,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: gate
+      # flint builds the gate's tests and binary (ci/gate.sh uses it when it is on PATH).
+      # Built from a pinned commit, since its plugin links against one rustc nightly;
+      # ~/.flint and that toolchain are cached by commit, so only a bump rebuilds it.
+      - uses: actions/cache@v4
+        id: flint-cache
+        with:
+          path: |
+            ~/.flint/bin
+            ~/.flint/backend
+            ~/.rustup/toolchains/nightly-2026-11-13-x86_64-unknown-linux-gnu
+          key: flint-${{ env.FLINT_REF }}
+      - name: Build flint ${{ env.FLINT_REF }}
+        if: steps.flint-cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q "$RUNNER_TEMP/flint" && cd "$RUNNER_TEMP/flint"
+          git fetch -q --depth 1 https://github.com/Ataraxy-Labs/flint "$FLINT_REF"
+          git checkout -q FETCH_HEAD
+          cargo build --release --locked -p rustc_codegen_flint -p flint-tool
+          target/release/flint setup
+      # The store holds every compiled crate by content: a new run takes what an
+      # earlier one compiled, as Swatinem/rust-cache does for target/.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.flint/store
+          key: flint-store-${{ env.FLINT_REF }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            flint-store-${{ env.FLINT_REF }}-${{ hashFiles('Cargo.lock') }}-
+            flint-store-${{ env.FLINT_REF }}-
+      - run: echo "$HOME/.flint/bin" >> "$GITHUB_PATH"
+      - run: flint doctor
       - run: ci/gate.sh --no-testbed
 
   workspace-tests:
