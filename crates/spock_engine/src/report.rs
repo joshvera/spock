@@ -17,18 +17,23 @@ use crate::{
 /// How an error's message starts when the engine itself failed (a panic), rather than the model.
 pub(crate) const ENGINE_FAILED: &str = "the engine failed";
 
+#[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub workers: usize,
     /// Print a line to stderr after each level that took the search past another second.
     pub progress: bool,
     /// Stop with an error once this many distinct states are found.
     pub max_distinct: Option<u64>,
+    /// About how many distinct states the search will find, as an earlier check of the model
+    /// found: the seen set starts with room for them, instead of growing to it. Only a hint:
+    /// it changes no answer.
+    pub expected_distinct: Option<u64>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        Self { workers, progress: false, max_distinct: None }
+        Self { workers, progress: false, max_distinct: None, expected_distinct: None }
     }
 }
 
@@ -80,8 +85,7 @@ pub struct SearchStats {
     pub distinct_by_depth: Vec<u64>,
 }
 
-/// What a `--cover` search found for one goal: an action, a guard, a row of conditions or a
-/// MUMCUT point (RFD0016). One type, so no criterion can call a goal unreachable after a
+/// What a `--cover` search found for one goal: an action, a guard or a write (RFD0016). One type, so no criterion can call a goal unreachable after a
 /// search the budget stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -271,7 +275,7 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
     };
     match program.ty(ty) {
         Type::Bool => Value::Bool(w == Word::TRUE),
-        Type::Int | Type::Range { .. } => Value::Int(int_of(store, w)),
+        Type::Int | Type::Nat | Type::Range { .. } => Value::Int(int_of(store, w)),
         Type::BitVec(_) => Value::BitVec(crate::bitvec::read(store, w)),
         Type::Def(id) => match &program.def(*id).kind {
             TypeDefKind::Atoms(_) | TypeDefKind::Abstract => Value::Atom(*id, w.index()),

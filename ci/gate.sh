@@ -9,8 +9,9 @@
 #    (local runs only: CI always runs the whole gate).
 # 1. clippy -D warnings, without spock_smt and spock_gpu (the fork doesn't change them).
 #    Clean on Rust 1.97 (CI pins it); a newer clippy may add lints.
-# 2. Workspace tests without spock_smt, spock_gpu and the two `spock test` tests that need
-#    z3: nothing here needs a solver, a GPU or a baseline (ci/known-failures*.txt list what
+# 2. Workspace tests without spock_smt, spock_gpu and the `spock` tests that need z3 (two of
+#    `spock test`, and upstream's suite and proof-progress tests that run `spock prove`):
+#    nothing here needs a solver, a GPU or a baseline (ci/known-failures*.txt list what
 #    those fail on a machine without them; CI's workspace-tests job runs them).
 # 3. An optimized `spock` with the `gate` profile: release's optimizations without LTO and
 #    with incremental builds, seconds to rebuild where release takes about 2 minutes.
@@ -57,6 +58,18 @@ tests_log=$(mktemp)
 cargo test --workspace --exclude spock_smt --exclude spock_gpu --locked -- \
   --skip spock_test_auto_proves_unbounded_models_alongside_finite_models \
   --skip spock_test_rejects_unchecked_abstract_ok_and_cti_as_violation \
+  --skip symbolic_options_apply_to_each_discovered_model \
+  --skip migration_project_formats_and_proves_the_named_safe_model \
+  --skip reachable_cti_diagnostics_do_not_deny_the_separate_triage_witness \
+  --skip entry_files_outside_cwd_and_explicit_source_roots_do_not_change_import_resolution \
+  --skip one_project_uses_the_same_language_and_source_graph_in_check_prove_fmt_types_and_generate \
+  --skip an_actual_terminal_draws_progress_and_clears_it_before_the_final_report \
+  --skip redirected_progress_is_plain_and_quiet_and_json_modes_are_silent \
+  --skip actual_reports_survive_grading_and_expected_counterexamples_are_visible \
+  --skip missing_named_sources_do_not_prevent_other_selected_cases \
+  --skip no_obligations_unchecked_and_ctis_do_not_become_complete_proofs \
+  --skip overlap_filter_exact_selection_and_library_errors_are_shared \
+  --skip unexpected_success_is_a_failure_without_an_invented_counterexample \
   > "$tests_log" 2>&1 &
 tests_pid=$!
 trap 'kill $tests_pid 2>/dev/null || true' EXIT
@@ -72,7 +85,7 @@ if [ -d "$testbed/specs" ]; then
 fi
 # shellcheck disable=SC2086
 python3 redteam/perf/verdict_diff.py "$spock" "$spock" --root . --no-bench --workers 4 \
-  --baseline-env SPOCK_PACK=0 --cover actions,guards,conditions --extra $extra | tail -1
+  --baseline-env SPOCK_PACK=0 --cover actions,guards --extra $extra | tail -1
 # shellcheck disable=SC2086
 python3 redteam/perf/verdict_diff.py "$spock" "$spock" --root . --no-bench --workers 4 \
   --baseline-env SPOCK_PACK=0 --cover writes --extra $extra | tail -1

@@ -28,8 +28,9 @@ impl State {
     fn moved(self) -> Bool { self.y > 0 }
     fn started(self) -> Bool { self.x == 0 && self.y == 0 }
 
-    // The `props` model's properties: a trace checks the safety part of the first and
-    // lists the rest as unchecked.
+    // The `props` model's property: a trace checks its safety part and lists its liveness
+    // part as unchecked. A past or branching property is refused (`past_props`): a run can
+    // refute one, and the trace check doesn't monitor them.
     fn finishes() -> Temporal { always(|s: State| s.x <= 4) && eventually(State::done) }
     fn moved_from_start() -> Temporal { always(State::moved ==> once(State::started)) }
     fn can_finish() -> Temporal { possibly(State::done) }
@@ -51,13 +52,23 @@ model checked {
 
 model props {
     ..checked;
-    properties = [State::finishes, State::moved_from_start, State::can_finish];
+    properties = [State::finishes];
+}
+
+model past_props {
+    ..checked;
+    properties = [State::finishes, State::moved_from_start];
+}
+
+model branching_props {
+    ..checked;
+    properties = [State::finishes, State::can_finish];
 }
 
 // `props` without invariants, for --strict.
 model m_props {
     ..m;
-    properties = [State::finishes, State::moved_from_start, State::can_finish];
+    properties = [State::finishes];
 }
 
 // `spock check` bounds `checked` here: a run past x = 1 left what it explored.

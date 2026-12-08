@@ -52,7 +52,7 @@ fn partitions(i: Set<Int>, p: Int, s: Seq<Int>) -> Set<Seq<Int>> {
         t
         for t in perms_of(s)
         if all k in 1..=s.len() { k in i || t[k - 1] == s[k - 1] }
-            && all k in i { any j in i { t[k - 1] == s[j - 1] } }
+            && all k in i { exists j in i { t[k - 1] == s[j - 1] } }
             && all k in i, j in i { k <= p && p < j ==> t[k - 1] <= t[j - 1] }
     }
 }
@@ -118,7 +118,7 @@ impl State {
         let n = self.seq0.len();
         all i in dp { i <= 1..=n }
             && dp.flatten() == 1..=n
-            && all i in dp { any mn in 1..=n, mx in 1..=n { i == mn..=mx } }
+            && all i in dp { exists mn in 1..=n, mx in 1..=n { i == mn..=mx } }
             && all i in dp, j in dp { i != j ==> (i & j).is_empty() }
     }
 

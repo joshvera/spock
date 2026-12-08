@@ -23,6 +23,9 @@ usage: live_oracle.py FROM TO [--spock BIN] [--baseline BIN] [--vm] [--workers 4
                       [--big] [--jobs 4] [--out DIR]"""
 import argparse, concurrent.futures as cf, itertools, json, os, random, subprocess, sys, tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common import raw_command
+
 KINDS = ("eventually", "always_eventually", "eventually_always", "leads_to")
 
 
@@ -345,7 +348,7 @@ def run(binary, path, env_extra=None, workers=1):
     env = dict(os.environ)
     env.update(env_extra or {})
     try:
-        p = subprocess.run([binary, "check", path, "--json", "--no-cache", "--workers", str(workers)],
+        p = subprocess.run(raw_command([binary, "check", path, "--json", "--no-cache", "--workers", str(workers)]),
                            capture_output=True, text=True, timeout=60, env=env)
     except subprocess.TimeoutExpired:
         return None, "timeout"

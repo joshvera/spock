@@ -26,7 +26,7 @@ fn load(source: &str, model: &str) -> Program {
 }
 
 fn options(workers: usize) -> Options {
-    Options { workers, progress: false, max_distinct: None }
+    Options { workers, progress: false, max_distinct: None, expected_distinct: None }
 }
 
 /// What a report says, without how long the run took.
@@ -149,4 +149,16 @@ fn a_sweep_of_more_checks_than_the_paired_models_keeps_every_report() {
     for program in &models {
         assert!(cached(&check(program, &options(1), Some(&f.cache))));
     }
+}
+
+#[test]
+fn an_edit_misses_the_report_but_keeps_the_models_size() {
+    let f = cache();
+    assert_eq!(f.cache.expected_distinct(&load(SPEC, "b")), None);
+    check(&load(SPEC, "b"), &options(1), Some(&f.cache));
+    let edited = load(&SPEC.replace("model b { const N = 2;", "model b { const N = 3;"), "b");
+    assert_eq!(f.cache.expected_distinct(&edited), Some(3), "the count of the last check of b");
+    assert!(!cached(&check(&edited, &options(1), Some(&f.cache))));
+    assert_eq!(f.cache.expected_distinct(&edited), Some(4));
+    assert_eq!(f.cache.expected_distinct(&load(SPEC, "a")), None, "another model's isn't");
 }

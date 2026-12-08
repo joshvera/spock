@@ -143,9 +143,13 @@ among those with a successor that changes the state, then of one of that action'
 successors, and stop sooner at a state with no such successor. Stutters are never picked:
 a stutter is no input. `--json` prints a `spock check --json` behavior under `trace`, so its
 steps' actions and arguments are replay inputs, plus `seed`, `steps`, `taken`, `stopped`
-(`limit` or `no_moves`) and `ambiguous`: the steps whose input (action and arguments) the
-model also takes to another state, which a replay can't pin to one state. The exit code is
-`spock check`'s for the initial states, and 150 for a model it refuses, with `refused.kind`
+(`limit`, `no_moves` or `violated`) and `ambiguous`: the steps whose input (action and
+arguments) the model also takes to another state, which a replay can't pin to one state.
+Every state the walk takes is checked as `spock check` checks a new state (types,
+invariants, the step properties of the step to it): the first that fails stops the walk
+there (`stopped: "violated"`) and is its outcome, as is a failing initial state. So the
+exit code is `spock check`'s for the states the walk took (12, 13), and 150 for a model it
+refuses, with `refused.kind`
 `symmetry`, `constraints` or `no_initial_state`. A walk and a reach both refuse state and
 step constraints: a replay outside the search can't tell which steps they allow.
 

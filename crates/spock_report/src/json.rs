@@ -50,9 +50,15 @@ impl TraceCoverage {
         let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
         if let Some(ty_idx) = state_ty {
             let state_ty = Ty(ty_idx as u32);
+            // Derived fields (F0012) are observed over the state's observed type, whose fields
+            // have the state's names.
+            let derived = program.derived.as_ref().and_then(|d| d.observed(state_ty));
             let matched = behavior.iter().filter_map(|step| trace.events.get(step.event?));
             for ev in matched {
                 collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
+                if let Some(derived) = derived {
+                    collect_observed_paths(program, derived, "", &ev.derived, &mut observed);
+                }
             }
         }
         let missing_fields =
@@ -159,7 +165,7 @@ fn collect_observed_paths(
 }
 
 /// Where an error is: a file, and a 1-based line and column.
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Location {
     pub file: String,
     pub line: usize,
@@ -172,6 +178,20 @@ impl Location {
         let (line, column) = spock_syntax::line_col(source, lo);
         Location { file: path.to_owned(), line, column }
     }
+}
+
+/// How a suite graded one model's actual report: what the model's `expect` asked for, whether
+/// the actual outcome met it, and whether the case passed under the run's grading (RFD0021).
+/// It is written next to the actual report's fields and never changes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Assessment {
+    /// The model's expectation, as `expect = ..;` writes it; null when the model didn't load.
+    pub expected: Option<String>,
+    /// Whether the actual outcome is a complete answer that meets `expected`.
+    pub expectation_matched: bool,
+    /// Whether the case passed: `expectation_matched`, or with `--ignore-expect`, a successful
+    /// actual outcome.
+    pub passed: bool,
 }
 
 #[derive(Serialize)]
@@ -204,6 +224,12 @@ struct Json<'a> {
     /// The action and arguments of that step, unless it is a stutter.
     #[serde(skip_serializing_if = "Option::is_none")]
     back_step: Option<BackStep<'a>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    assessment: Option<&'a Assessment>,
+    /// What the model may get wrong without failing to load (F0008): on reports that carry
+    /// it, always present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<&'a serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -241,6 +267,42 @@ pub fn report(
     program: &Program,
     report: &Report,
     location: Option<Location>,
+) -> String {
+    reported(spec, program, report, location, None, None)
+}
+
+/// [`report`], with how a suite graded it written next to the actual outcome, and the
+/// `warnings` the model loaded with (F0008, `warnings` in the checker's JSON).
+pub fn report_assessed(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+    warnings: Option<&serde_json::Value>,
+) -> String {
+    reported(spec, program, report, location, assessment, warnings)
+}
+
+/// [`report`], with the `warnings` the model loaded with (F0008, `warnings` in the checker's
+/// JSON), after every other field.
+pub fn report_warned(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    location: Option<Location>,
+    warnings: &serde_json::Value,
+) -> String {
+    reported(spec, program, report, location, None, Some(warnings))
+}
+
+fn reported(
+    spec: &str,
+    program: &Program,
+    report: &Report,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+    warnings: Option<&serde_json::Value>,
 ) -> String {
     let outcome = match &report.outcome {
         Outcome::Ok => Kind::Ok,
@@ -285,6 +347,8 @@ pub fn report(
         },
         back_to,
         back_step,
+        assessment,
+        warnings,
     };
     to_string(&json)
 }
@@ -499,95 +563,6 @@ pub fn writes_report(
     to_string(&json)
 }
 
-/// [`coverage_report`], with each require with `||`: its conditions, its rows of condition
-/// values with a behavior to each and the input then taken or refused, and each condition's
-/// pair of rows (RFD0016).
-pub fn conditions_report(
-    spec: &str,
-    program: &Program,
-    report: &Report,
-    coverage: Option<&spock_engine::Coverage>,
-    decisions: &[spock_engine::conditions::Decision],
-    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
-    location: Option<Location>,
-) -> String {
-    let base = coverage_report(spec, program, report, coverage, location);
-    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
-    if let (Some(_), Some(cov)) =
-        (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut()))
-    {
-        let entries: Vec<serde_json::Value> = decisions
-            .iter()
-            .map(|d| {
-                let name = &program.actions[d.action.index()].name;
-                let rows: Vec<serde_json::Value> = d
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        let mut value = serde_json::json!({
-                            "values": row.values,
-                            "value": row.value,
-                            "outcome": row.outcome,
-                            "kind": match row.kind {
-                                spock_engine::conditions::RowKind::Planned => "planned",
-                                spock_engine::conditions::RowKind::Replacement => "replacement",
-                                spock_engine::conditions::RowKind::Mumcut => "mumcut",
-                            },
-                        });
-                        if let Some((trace, probe)) = &row.witness {
-                            let steps: Vec<Step<'_>> =
-                                trace.iter().map(|state| Step { program, state }).collect();
-                            let args: Vec<JsonValue> = each(program, &probe.args).collect();
-                            value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
-                            value["probe"] = serde_json::json!({
-                                "action": name,
-                                "args": serde_json::to_value(&args).expect("arguments are JSON"),
-                            });
-                        }
-                        set_status(
-                            &mut value,
-                            spock_engine::Status::of(
-                                row.witness.is_some(),
-                                d.complete,
-                                d.constrained,
-                                d.depth,
-                            ),
-                        );
-                        value
-                    })
-                    .collect();
-                serde_json::json!({
-                    "action": name,
-                    "require": d.index,
-                    "part": d.part,
-                    "condition": text_of(d.span),
-                    "form": match d.form {
-                        spock_engine::conditions::Form::UniqueCause => "unique_cause",
-                        spock_engine::conditions::Form::Masking => "masking",
-                    },
-                    "within": d.within.and_then(text_of),
-                    "conditions": d
-                        .conditions
-                        .iter()
-                        .zip(&d.labels)
-                        .map(|(s, l)| match l {
-                            Some(l) => Some(format!("{l} {}", text_of(*s).unwrap_or_default())),
-                            None => text_of(*s),
-                        })
-                        .collect::<Vec<_>>(),
-                    "unmet": d.unmet,
-                    "not_reached_within_budget": d.not_reached,
-                    "complete": d.complete,
-                    "pairs": d.pairs,
-                    "rows": rows,
-                })
-            })
-            .collect();
-        cov.insert("conditions".into(), serde_json::Value::Array(entries));
-    }
-    to_string(&json)
-}
-
 /// A goal's `status`, with `unreachable: true` when it is, and `searched_depth` when the
 /// budget stopped the search before it: no witness is that many steps long or shorter.
 fn set_status(value: &mut serde_json::Value, status: spock_engine::Status) {
@@ -618,6 +593,17 @@ pub fn spec_error(
     message: &str,
     location: Option<Location>,
 ) -> String {
+    spec_error_assessed(spec, model, message, location, None)
+}
+
+/// [`spec_error`], with how a suite graded it.
+pub fn spec_error_assessed(
+    spec: &str,
+    model: Option<&str>,
+    message: &str,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+) -> String {
     let json = Json {
         version: 1,
         spec,
@@ -634,6 +620,8 @@ pub fn spec_error(
         trace_kind: None,
         back_to: None,
         back_step: None,
+        assessment,
+        warnings: None,
     };
     to_string(&json)
 }
@@ -673,6 +661,17 @@ pub fn symbolic_report(
     report: &SymbolicReport,
     location: Option<Location>,
 ) -> String {
+    symbolic_report_assessed(spec, program, report, location, None)
+}
+
+/// [`symbolic_report`], with how a suite graded it.
+pub fn symbolic_report_assessed(
+    spec: &str,
+    program: &Program,
+    report: &SymbolicReport,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+) -> String {
     #[derive(Serialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
     enum SymKind<'a> {
@@ -694,6 +693,8 @@ pub fn symbolic_report(
         seconds: f64,
         unchecked: Vec<String>,
         trace: Vec<Step<'a>>,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        assessment: Option<&'a Assessment>,
     }
     let (outcome, states): (SymKind<'_>, Vec<State>) = match &report.outcome {
         SymbolicOutcome::Ok => (SymKind::Ok, Vec::new()),
@@ -722,6 +723,7 @@ pub fn symbolic_report(
         seconds: report.elapsed.as_secs_f64(),
         unchecked: crate::smt_unchecked(program),
         trace,
+        assessment,
     })
 }
 
@@ -750,6 +752,8 @@ struct ProveJson<'a> {
     failures: Vec<JsonFailure<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unknowns: Vec<JsonUnknown<'a>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    assessment: Option<&'a Assessment>,
 }
 
 #[derive(Serialize)]
@@ -812,6 +816,17 @@ pub fn prove_error(
     message: &str,
     location: Option<Location>,
 ) -> String {
+    prove_error_assessed(spec, model, message, location, None)
+}
+
+/// [`prove_error`], with how a suite graded it.
+pub fn prove_error_assessed(
+    spec: &str,
+    model: Option<&str>,
+    message: &str,
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
+) -> String {
     to_string(&ProveJson {
         version: 1,
         spec,
@@ -825,6 +840,7 @@ pub fn prove_error(
         unchecked: Vec::new(),
         failures: Vec::new(),
         unknowns: Vec::new(),
+        assessment,
     })
 }
 
@@ -835,6 +851,18 @@ pub fn prove_report(
     report: &ProveReport,
     triage: &[Option<CtiReachability>],
     location: Option<Location>,
+) -> String {
+    prove_report_assessed(spec, program, report, triage, location, None)
+}
+
+/// [`prove_report`], with how a suite graded it.
+pub fn prove_report_assessed(
+    spec: &str,
+    program: &Program,
+    report: &ProveReport,
+    triage: &[Option<CtiReachability>],
+    location: Option<Location>,
+    assessment: Option<&Assessment>,
 ) -> String {
     fn map_unknowns(us: &[UnknownObligation]) -> Vec<JsonUnknown<'_>> {
         us.iter()
@@ -908,6 +936,7 @@ pub fn prove_report(
         unchecked: crate::smt_unchecked(program),
         failures,
         unknowns,
+        assessment,
     })
 }
 

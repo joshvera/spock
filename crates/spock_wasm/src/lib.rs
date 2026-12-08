@@ -207,7 +207,12 @@ pub fn check_report(source: &str, options: &CheckOptions) -> String {
             return with_text(json::spec_error(path, model, message, location), printed);
         }
     };
-    let engine = Options { workers: 1, progress: false, max_distinct: options.max_distinct };
+    let engine = Options {
+        workers: 1,
+        progress: false,
+        max_distinct: options.max_distinct,
+        expected_distinct: None,
+    };
     let started = clock::Started::now();
     let mut report = spock_engine::check(&program, &engine);
     report.elapsed = started.elapsed_or(report.elapsed);
@@ -250,10 +255,8 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         }
     };
     let defaults = engine_trace::Options::default();
-    let engine = engine_trace::Options {
-        max_states: options.max_states.unwrap_or(defaults.max_states),
-        ..defaults
-    };
+    let engine =
+        engine_trace::Options { max_states: options.max_states.unwrap_or(defaults.max_states) };
     let started = clock::Started::now();
     let mut report = spock_engine::validate(&program, &trace, &engine);
     report.elapsed = started.elapsed_or(report.elapsed);

@@ -54,6 +54,48 @@ pub struct Program {
     /// The struct every state is a value of.
     pub state: TypeId,
     pub model: Model,
+    /// The structs' derived fields and how a trace observes them (F0012), when any struct
+    /// the state holds has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived: Option<Derived>,
+}
+
+/// Derived fields (F0012): `name: T = value` in a struct is a function of the struct, never
+/// stored, that a system's trace or a driver observes like a field.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Derived {
+    /// Every derived field, by struct, in the order each struct declares them.
+    pub fields: Vec<DerivedField>,
+    /// `fn(self: State) -> O`: the derived fields of a state, at the places the state holds
+    /// them. `O` is the state's observed type.
+    pub observe: FnId,
+    /// Each type that holds a derived field, and its observed type: a struct with derived fields,
+    /// or with fields that hold one, is observed as a struct of its own (named `S'`) with those
+    /// fields, the stored ones by their observed type, in declared order, then the derived
+    /// ones; a map or a sequence of those, as a map or a sequence of their observed type.
+    pub observed: Vec<(Ty, Ty)>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DerivedField {
+    pub owner: TypeId,
+    pub name: String,
+    pub ty: Ty,
+    /// `fn(self: owner) -> ty`.
+    pub fun: FnId,
+    pub span: Span,
+}
+
+impl Derived {
+    /// The observed type of `ty`, if it holds a derived field.
+    pub fn observed(&self, ty: Ty) -> Option<Ty> {
+        self.observed.iter().find(|(t, _)| *t == ty).map(|(_, o)| *o)
+    }
+
+    /// The derived fields of the struct `owner`, in declared order.
+    pub fn of(&self, owner: TypeId) -> impl Iterator<Item = &DerivedField> {
+        self.fields.iter().filter(move |f| f.owner == owner)
+    }
 }
 
 macro_rules! id {
@@ -104,8 +146,9 @@ pub struct Span {
     pub hi: u32,
 }
 
-/// A type. Every type but [`Type::Int`] and [`Type::Seq`] has finitely many values once the
-/// constants are known, and a [`Type::Set`] or [`Type::Map`] of finite types is finite too.
+/// A type. Every type but [`Type::Int`], [`Type::Nat`] and [`Type::Seq`] has finitely many
+/// values once the constants are known, and a [`Type::Set`] or [`Type::Map`] of finite types is
+/// finite too.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Bool,
@@ -118,6 +161,15 @@ pub enum Type {
         lo: ConstId,
         hi: ConstId,
     },
+    /// A natural number: an integer `>= 0`, with no upper bound in the language (RFD0018). Its
+    /// values are [`Value::Int`]s, and a `Nat` is an `Int` wherever an `Int` is expected.
+    ///
+    /// In a program from the front end no value of this type is negative: an `Int` becomes a
+    /// `Nat` only through [`Builtin::ToNat`], which fails on a negative integer, or as a literal
+    /// the front end saw is `>= 0`, or as `+`, `*`, `/` or `%` of two `Nat`s. A backend may rely
+    /// on it. `spock check` holds a `Nat` in 64 bits, as an `Int`, so one above `i64::MAX` is an
+    /// overflow error there; `spock prove` and `--symbolic` reason about every natural number.
+    Nat,
     /// A struct, a variant or an atom type of [`Program::types`].
     Def(TypeId),
     Set(Ty),
@@ -276,6 +328,26 @@ pub enum Domain {
     Set(Expr),
     /// Every value of a finite type: `all p: Proc { .. }`.
     Type(Ty),
+    /// The elements of a sequence, in order, an element that occurs twice twice: `sum x in s`
+    /// and `[v for x in s]` (F0012). Only those two take one.
+    Seq(Expr),
+}
+
+impl Domain {
+    /// The set or the sequence a binder ranges over, for a domain that is a value.
+    pub fn expr(&self) -> Option<&Expr> {
+        match self {
+            Domain::Set(e) | Domain::Seq(e) => Some(e),
+            Domain::Type(_) => None,
+        }
+    }
+
+    pub fn expr_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Domain::Set(e) | Domain::Seq(e) => Some(e),
+            Domain::Type(_) => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -354,6 +426,21 @@ pub enum ExprKind {
     SetOf {
         binders: Vec<(LocalId, Domain)>,
         filter: Option<Box<Expr>>,
+        value: Box<Expr>,
+    },
+    /// `[ value for binders if filter ]`: `value` for every combination for which `filter`
+    /// holds, in the order the binders visit them, the first binder outermost (F0012). A set
+    /// domain is visited in spock's value order.
+    SeqOf {
+        binders: Vec<(LocalId, Domain)>,
+        filter: Option<Box<Expr>>,
+        value: Box<Expr>,
+    },
+    /// `sum binders { value }`: the sum of `value`, an `Int` or a `Nat`, over every combination
+    /// of the binders; 0 when there is none (F0012). Equal values each count, unlike a sum over
+    /// a set comprehension. Overflow is an error, as with `+`.
+    SumOf {
+        binders: Vec<(LocalId, Domain)>,
         value: Box<Expr>,
     },
     /// `{ local -> value for local in domain }`: the map from each element to its value.
@@ -446,9 +533,12 @@ pub enum Builtin {
     Slice,
     /// `Seq<T> -> Set<T>`.
     Elements,
-    /// `Set<Int> -> Int`, an error if empty.
+    /// `Set<Int> -> Int`, an error if empty. Of a `Set<Nat>`, a `Nat`.
     Min,
     Max,
+    /// `Int -> Nat`: the same integer, an evaluation error if it is negative. The only way the
+    /// front end turns an `Int` it can't see is natural into a `Nat` (RFD0018).
+    ToNat,
     /// Arithmetic, order, bits or an explicit checked conversion on machine integers.
     BitVec(bitvec::BvOp),
     /// `Bool -> Bool`: the argument, or `false` where evaluating it is undefined (RFD0001's
@@ -734,8 +824,8 @@ impl Expr {
     /// Calls `f` on each expression directly inside this one, in order.
     fn children<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
         fn domain<'a>(d: &'a Domain, f: &mut dyn FnMut(&'a Expr)) {
-            if let Domain::Set(set) = d {
-                f(set);
+            if let Some(e) = d.expr() {
+                f(e);
             }
         }
         match &self.kind {
@@ -790,11 +880,16 @@ impl Expr {
                 binders.iter().for_each(|(_, d)| domain(d, f));
                 f(body);
             }
-            ExprKind::SetOf { binders, filter, value } => {
+            ExprKind::SetOf { binders, filter, value }
+            | ExprKind::SeqOf { binders, filter, value } => {
                 binders.iter().for_each(|(_, d)| domain(d, f));
                 if let Some(filter) = filter {
                     f(filter);
                 }
+                f(value);
+            }
+            ExprKind::SumOf { binders, value } => {
+                binders.iter().for_each(|(_, d)| domain(d, f));
                 f(value);
             }
             ExprKind::Choose { domain: d, body: value, .. }
@@ -816,6 +911,24 @@ impl Expr {
 }
 
 impl Program {
+    /// Whether some expression is a sequence comprehension or a `sum` (F0012), which the
+    /// SMT and GPU backends decline.
+    pub fn uses_folds(&self) -> bool {
+        let is_fold = |e: &Expr| matches!(e.kind, ExprKind::SeqOf { .. } | ExprKind::SumOf { .. });
+        let fold = |e: &Expr| {
+            let mut found = false;
+            e.visit(&mut |e| found |= is_fold(e));
+            found
+        };
+        self.consts.iter().filter_map(|c| c.value.as_ref()).any(fold)
+            || self.fns.iter().any(|f| fold(&f.body))
+            || self.actions.iter().any(|a| {
+                let mut found = false;
+                a.body.visit(&mut |e| found |= is_fold(e), &mut |_| {});
+                found
+            })
+    }
+
     pub fn ty(&self, ty: Ty) -> &Type {
         &self.tys[ty.index()]
     }
@@ -832,14 +945,14 @@ impl Program {
         }
     }
 
-    /// Whether the values of `ty` can be listed, as a [`Domain::Type`] needs: it has no `Int`
-    /// or `Seq`, also inside sets, maps, tuples and named types, and no named type in it
+    /// Whether the values of `ty` can be listed, as a [`Domain::Type`] needs: it has no `Int`,
+    /// `Nat` or `Seq`, also inside sets, maps, tuples and named types, and no named type in it
     /// contains itself. Full bit-vector type enumeration is not implemented; use an explicit set.
     pub fn finite(&self, ty: Ty) -> bool {
         fn finite(p: &Program, ty: Ty, open: &mut Vec<TypeId>) -> bool {
             match p.ty(ty) {
                 Type::Bool | Type::Range { .. } => true,
-                Type::Int | Type::Seq(_) | Type::BitVec(_) => false,
+                Type::Int | Type::Nat | Type::Seq(_) | Type::BitVec(_) => false,
                 Type::Set(t) => finite(p, *t, open),
                 Type::Map(k, v) => finite(p, *k, open) && finite(p, *v, open),
                 Type::Tuple(items) => items.iter().all(|t| finite(p, *t, open)),
@@ -870,7 +983,7 @@ impl Program {
     pub fn ty_consts(&self, ty: Ty, f: &mut impl FnMut(ConstId)) {
         fn walk(p: &Program, ty: Ty, f: &mut impl FnMut(ConstId), seen: &mut Vec<TypeId>) {
             match p.ty(ty) {
-                Type::Bool | Type::Int | Type::BitVec(_) => {}
+                Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => {}
                 Type::Range { lo, hi } => {
                     f(*lo);
                     f(*hi);
@@ -940,6 +1053,12 @@ impl Program {
             .map(|i| ActionId(i as u32))
     }
 
+    /// Whether a backend must support [`Type::Nat`]. Every `Nat` value, and every
+    /// [`Builtin::ToNat`], has the type, so the type table says.
+    pub fn uses_nat(&self) -> bool {
+        self.tys.contains(&Type::Nat)
+    }
+
     /// The [`Ty`] of `ty`, added if it is new.
     pub fn intern(&mut self, ty: Type) -> Ty {
         match self.tys.iter().position(|t| *t == ty) {
@@ -960,6 +1079,7 @@ impl Program {
                 match program.ty(ty) {
                     Type::Bool => write!(f, "Bool"),
                     Type::Int => write!(f, "Int"),
+                    Type::Nat => write!(f, "Nat"),
                     Type::BitVec(ty) => write!(f, "{ty}"),
                     Type::Range { lo, hi } => write!(
                         f,
@@ -1000,8 +1120,9 @@ enum DropItem {
 }
 
 fn push_domain(work: &mut Vec<DropItem>, domain: Domain) {
-    if let Domain::Set(set) = domain {
-        work.push(DropItem::Expr(set));
+    match domain {
+        Domain::Set(e) | Domain::Seq(e) => work.push(DropItem::Expr(e)),
+        Domain::Type(_) => {}
     }
 }
 
@@ -1069,12 +1190,18 @@ fn drain_ir_expr(work: &mut Vec<DropItem>, kind: ExprKind) {
             }
             work.push(DropItem::Expr(*body));
         }
-        ExprKind::SetOf { binders, filter, value } => {
+        ExprKind::SetOf { binders, filter, value } | ExprKind::SeqOf { binders, filter, value } => {
             for (_, d) in binders {
                 push_domain(work, d);
             }
             if let Some(filter) = filter {
                 work.push(DropItem::Expr(*filter));
+            }
+            work.push(DropItem::Expr(*value));
+        }
+        ExprKind::SumOf { binders, value } => {
+            for (_, d) in binders {
+                push_domain(work, d);
             }
             work.push(DropItem::Expr(*value));
         }

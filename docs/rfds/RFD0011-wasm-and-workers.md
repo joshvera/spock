@@ -102,8 +102,10 @@ export default {
 ```
 
 `report` is what `spock check counter.spock --model small --json` prints: the outcome,
-the counts, the depth and the counterexample. A check that passes the budget stops with an
-error that says so, as `--max-distinct` does.
+the counts, the depth and the counterexample. It is the actual report only: on main the
+command also writes the suite's additive `expected`, `expectation_matched` and `passed`
+fields (RFD0021), and the module grades no `expect`. A check that passes the budget stops
+with an error that says so, as `--max-distinct` does.
 
 A Durable Object checks its own steps. It opens a trace session on its spec, then pushes
 each transition, as a line of RFD0008's format, before it commits it:
@@ -415,8 +417,8 @@ the new instance. A Durable Object would open a new session on the events it has
 ### The crate (in part: 214acd4, 3f3ee09, 66b78bb, 7f7cd57, 4d1d18a)
 
 `crates/spock_wasm` is a `cdylib` built with wasm-bindgen (decided by Leo, 2026-12-03). It
-parses and type-checks a spec with `spock_syntax` and `spock_types`, which read no files,
-and checks it with `spock_engine`. So it can't check a spec that uses another file
+parses and type-checks a spec with `spock_syntax` and `spock_types`, which read no files
+in wasm, and checks it with `spock_engine`. So it can't check a spec that uses another file
 (RFD0005), as 34 of the 184 models in `specs/` do, and says that the wasm build checks only
 the file it is given (946b992). Its reports are `spock check --json`'s and `spock trace
 --json`'s, written by the same code, `spock_report::json`, which the JSON moved to from
@@ -622,10 +624,11 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 - **A browser playground** now runs the module in a Web Worker, at spock.leostera.dev/try
   (`sites/spock.leostera.dev`, since 9acccce), and the audit sweeps it as it sweeps the
   engine.
-- **Several files in wasm.** `use` reads the files a spec names (RFD0005), which the module
-  can't. If `spock_types::load_all` took a reader from its caller, the module could take the
-  files as an option, a page could edit several, and parity could cover the 34 models in
-  `specs/` that use another file.
+- **Several files in wasm.** `use` reads the files a spec names (RFD0005, RFD0020), which the
+  module can't. `spock_types::load_entry` now takes a reader and a source root from its caller
+  (RFD0020), so the module could take the files as an option, with an in-memory reader, a
+  page could edit several, and parity could cover the models in `specs/` that use another
+  file. The module doesn't do so yet.
 - **wasm threads**, where a host has them, through `SharedArrayBuffer`: the search's workers
   as wasm threads. Workers don't have them.
 - **The loop natively** for very small checks, where making machine code takes longer than

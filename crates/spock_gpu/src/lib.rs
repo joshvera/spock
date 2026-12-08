@@ -9,6 +9,7 @@ pub mod eval;
 pub mod layout;
 pub mod lower;
 pub mod msl;
+mod source;
 
 #[cfg(target_os = "macos")]
 pub mod metal_rt;
@@ -132,6 +133,12 @@ pub fn check_with_options(
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
     if let Err(why) = lower::bitvec_eligibility(program) {
+        return Ok(GpuCheckResult::Ineligible(why));
+    }
+    if let Err(why) = lower::nat_eligibility(program) {
+        return Ok(GpuCheckResult::Ineligible(why));
+    }
+    if let Err(why) = lower::fold_eligibility(program) {
         return Ok(GpuCheckResult::Ineligible(why));
     }
     if let Err(why) = lower::probability_eligibility(program) {

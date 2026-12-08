@@ -1,38 +1,24 @@
-//! The `spock` command.
-//!
-//! `spock check X.spock [--model NAME] [--workers N] [--max-distinct N] [--json]` checks a model
-//! of a `.spock` file with the compiled engine (RFD0001, RFD0004), and prints what it found:
-//! for people, or as RFD0003's JSON report. `--ir` prints the model's IR instead, for working on
-//! the engine. The exit codes are TLC's: 0 when nothing is violated, 10 a false assumption, 11
-//! a deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
-//!
-//! `spock trace X.spock RUN [--model NAME] [--json]` checks a trace of a system's run against
-//! the model (RFD0008): whether some behavior of the model matches it, and if none does, the
-//! first state of the trace no behavior explains, and why. It exits 0 when one matches, 14
-//! when none does, and 150 for an error in the spec or the trace, or while checking it.
-//!
-//! `spock test [PATHS...]` checks every model in the given `.spock` files and directories in
-//! parallel, comparing each outcome against its `expect` setting (default `ok`). It exits 0
-//! when every model matches, 1 when any fails, and 150 when no models can be run.
-//!
-//! `spock skill` prints spock's skill for coding agents, `SKILL.md`: how to write, check and
-//! trace specs, with when to use them.
-//!
-//! A check is answered from the cache when the same build checked the same model with the same
-//! options before (RFD0002): the output and exit code are the same, and a line on stderr says
-//! so. `--no-cache` checks without it, and `--cache-dir DIR` (or `SPOCK_CACHE_DIR`) moves
-//! it from the user's cache directory.
+//! The `spock` command. `check`, `prove`, `test` and bare `spock` run the same model suite
+//! (RFD0021): recursive `./spec` discovery or explicit paths, selection, one worker budget,
+//! and typed expectation assessment. `--ignore-expect` gives raw actual-outcome exits.
+//! `check`/`prove --json` keep each engine's actual report as JSON lines; `test --json` keeps
+//! the version-1 aggregate contract. `trace` never grades conformance by model expectations.
 
 mod arms;
 mod cases;
 mod cover_walks;
+mod fmt_cmd;
 mod generate;
 mod inputs;
 mod lint_arms;
 mod lint_cmd;
 mod lint_guard;
+mod proof_progress;
 mod prove;
 mod reach_cmd;
+mod source;
+mod specs;
+mod suite;
 mod test_cmd;
 mod trace;
 mod types_cmd;
@@ -42,7 +28,6 @@ mod walk_cmd;
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser as _;
-use spock_check::Cache;
 use spock_engine::{Options, Outcome};
 use spock_ir::Program;
 use spock_report::{Sources, json};
@@ -56,7 +41,7 @@ const SKILL: &str = include_str!("../SKILL.md");
 
 /// 🖖 Spock: a modern, statically typed, natively compiled model checking and proof language.
 ///
-/// With no subcommand, runs `spock test` across `.spock` files in the current directory
+/// With no subcommand, runs `spock test` across `.spock` files under `./spec`
 /// (or any paths and test options passed directly, as `spock`, `spock specs/`, or
 /// `spock --filter foo`).
 #[derive(clap::Parser)]
@@ -74,21 +59,19 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Check a model of a `.spock` file.
+    /// Check every selected model against its expectation; defaults to recursive ./spec.
     ///
-    /// The exit code is TLC's: 0 when nothing is violated, 10 a false assumption, 11 a
-    /// deadlock, 12 an invariant, 13 a property, 150 an error in the spec or while checking it.
-    /// A check is answered from the cache when the same build checked the same model with the
-    /// same options before (RFD0002). With `--symbolic`, runs bounded symbolic model checking
-    /// via SMT up to `--depth` steps (RFD0009).
+    /// --ignore-expect gives raw actual-outcome exits. --symbolic runs bounded symbolic
+    /// checking via SMT; eligible abstract models are automatically proved otherwise.
     Check(CheckArgs),
-    /// Prove a model's invariants by induction using an external SMT solver (RFD0009).
+    /// Format .spock files; without paths, recursively format ./spec.
     ///
-    /// Splits initiation, consecution (per action and conjunct), safety, and step properties
-    /// into independent SMT queries in parallel, decoding failures into concrete two-state
-    /// counterexamples to induction. Exits 0 when proved, 10 on false or contradictory
-    /// assumptions, 12 on an invariant/inductive failure, 13 on a step-property failure, 15 on
-    /// unknown/timeout, and 150 on an error.
+    /// Use --check for CI, or - to format stdin to stdout. Invalid source is never written.
+    Fmt(fmt_cmd::Args),
+    /// Prove every selected model by induction; defaults to recursive ./spec.
+    ///
+    /// Reports actual obligations, CTIs and unchecked requirements, and assesses each model's
+    /// expectation. --ignore-expect preserves raw proof outcome exits.
     Prove(prove::ProveArgs),
     /// Check a trace of a system's run against a model of a `.spock` file (RFD0008).
     ///
@@ -140,10 +123,6 @@ enum Cover {
     /// Every action of `next`, and each of its guards (`require`s, a conjunction's parts
     /// apart): a state where that guard alone disables an input (RFD0016).
     Guards,
-    /// Every action of `next`, and each `require` with `||`: N+1 rows of its conditions'
-    /// values (Robin's Rule), each with a state where the conditions take them, so each
-    /// condition is shown to decide the require alone (RFD0016).
-    Conditions,
     /// Every action of `next`, and each plausible wrong version of what it writes (a bound
     /// off by one, max for min, a condition or update left out): a state where the action
     /// takes an input and the wrong version would write something else (RFD0016).
@@ -152,33 +131,33 @@ enum Cover {
 
 #[derive(clap::Args)]
 struct CheckArgs {
-    /// The `.spock` file.
-    spec: String,
-    /// The model to check, which a file with one model needn't name.
-    #[arg(long, value_name = "NAME")]
-    model: Option<String>,
-    /// Search with N threads [default: one per core].
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
-    workers: Option<u64>,
+    #[command(flatten)]
+    suite: suite::SuiteArgs,
     /// Stop with an error once N distinct states are found.
     #[arg(long, value_name = "N")]
     max_distinct: Option<u64>,
-    /// Print the report as JSON (RFD0003).
-    #[arg(long)]
-    json: bool,
-    /// Print the model's IR instead of checking it.
-    #[arg(long)]
+    /// Print the selected models' IR instead of checking them.
+    #[arg(long, conflicts_with_all = ["json", "quiet"])]
     ir: bool,
-    /// Check without the cache.
-    #[arg(long)]
-    no_cache: bool,
-    /// Keep the cache in DIR [default: $SPOCK_CACHE_DIR, else the user's cache directory].
-    #[arg(long, value_name = "DIR")]
-    cache_dir: Option<PathBuf>,
     /// Run GPU-accelerated bit-packed exact-state model checking when eligible (RFD0010),
     /// falling back to the CPU engine otherwise.
     #[arg(long, conflicts_with = "symbolic")]
     gpu: bool,
+    /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
+    #[arg(long)]
+    symbolic: bool,
+    /// Maximum step depth for `--symbolic` [default: 10].
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    depth: usize,
+    /// SMT solver for `--symbolic` (`z3` or `cvc5`).
+    #[arg(long, value_enum, default_value_t = prove::SolverArg::Z3)]
+    solver: prove::SolverArg,
+    /// Per-query solver timeout in seconds for `--symbolic` [default: 30].
+    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    timeout: u64,
+    /// Print the SMT-LIB2 transcript when running `--symbolic`.
+    #[arg(long)]
+    dump_smt: bool,
     /// After a check that passes, find a shortest behavior ending in a step of each action of
     /// `next`, and list the actions no reachable state takes: inputs for implementation tests
     /// (RFD0008, slice 4). Runs on the CPU engine, without the cache. Under a symmetry each
@@ -244,21 +223,6 @@ struct CheckArgs {
     /// The walk's action weights, `ACTION=N`, with `--walk-seed` (as `spock walk --weight`).
     #[arg(long = "walk-weight", value_name = "ACTION=N", requires = "walks")]
     walk_weights: Vec<String>,
-    /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
-    #[arg(long)]
-    symbolic: bool,
-    /// Maximum step depth for `--symbolic` [default: 10].
-    #[arg(long, value_name = "N", default_value_t = 10)]
-    depth: usize,
-    /// SMT solver for `--symbolic` (`z3` or `cvc5`).
-    #[arg(long, value_enum, default_value_t = prove::SolverArg::Z3)]
-    solver: prove::SolverArg,
-    /// Per-query solver timeout in seconds for `--symbolic` [default: 30].
-    #[arg(long, value_name = "SECS", default_value_t = 30)]
-    timeout: u64,
-    /// Print the SMT-LIB2 transcript when running `--symbolic`.
-    #[arg(long)]
-    dump_smt: bool,
     /// Also report each arm of the model's decisions (an `if` that isn't a `require`, a
     /// `match`, in actions and in the functions they call) and whether a reachable state's
     /// step takes it. Runs without the cache. A report of reach, not a test goal.
@@ -270,6 +234,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Check(args)) => check(args),
+        Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Prove(args)) => prove::run(args),
         Some(Command::Trace(args)) => trace::run(args),
         Some(Command::Types(args)) => types_cmd::run(args),
@@ -295,41 +260,95 @@ struct NotLoaded {
     location: Option<json::Location>,
 }
 
-/// The spec at `spec`, and its `model` (or its only model) as a program.
+/// The spec at `spec`, and its `model` (or its only model) as a program, with the root
+/// inferred from `spec` (RFD0020).
 fn load(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
-    load_with(spec, model, false)
+    load_with(spec, model, None, spock_types::Constants::Bound)
 }
 
-/// As [`load`], allowing unbound `type T;` and `const C: Ty;` for `spock prove` and
-/// `spock check --symbolic`.
-fn load_abstract(spec: &str, model: Option<&str>) -> Result<(String, Program), NotLoaded> {
-    load_with(spec, model, true)
+/// Single-model tools use the same fixed import-root policy as suites (RFD0020).
+fn load_with_root(
+    spec: &str,
+    model: Option<&str>,
+    root: Option<&std::path::Path>,
+) -> Result<(String, Program), NotLoaded> {
+    load_with(spec, model, root, spock_types::Constants::Bound)
+}
+
+/// Prints a loaded model's warnings (a `symmetry` the code may break) to stderr.
+fn print_warnings(warnings: &[spock_types::Warning], spec: &str, source: &str) {
+    let color = in_color(&std::io::stderr());
+    for warning in warnings {
+        let one = std::slice::from_ref(&warning.diagnostic);
+        eprint!("{}", spock_report::diagnostics(one, spec, source, color));
+    }
+}
+
+/// The `warnings` of a JSON report (F0008, `warnings` in the checker's JSON): what the model
+/// may get wrong without failing to load, such as a `choose` that may break its symmetry.
+/// The answer beside them may be wrong because of them; the exit code doesn't change.
+fn warnings_json(spec: &str, source: &str, warnings: &[spock_types::Warning]) -> serde_json::Value {
+    warnings
+        .iter()
+        .map(|w| {
+            let d = &w.diagnostic;
+            let at = match &d.file {
+                Some(path) if path != spec => {
+                    location(path, &std::fs::read_to_string(path).unwrap_or_default(), d.span)
+                }
+                _ => location(spec, source, d.span),
+            };
+            serde_json::json!({
+                "code": w.code,
+                "message": d.message,
+                "location": at,
+                "fix": w.fix,
+                "verify": w.verify,
+            })
+        })
+        .collect()
 }
 
 fn load_with(
     spec: &str,
     model: Option<&str>,
-    allow_abstract: bool,
+    root: Option<&std::path::Path>,
+    constants: spock_types::Constants,
 ) -> Result<(String, Program), NotLoaded> {
     let source = std::fs::read_to_string(spec).map_err(|err| NotLoaded {
         text: format!("{spec}: {err}\n"),
         message: err.to_string(),
         location: None,
     })?;
-    let diagnostics = match spock_types::load_warned(spec, &source, model, allow_abstract) {
-        Ok((program, warnings)) => {
-            let color = in_color(&std::io::stderr());
-            for warning in &warnings {
-                let one = std::slice::from_ref(&warning.diagnostic);
-                eprint!("{}", spock_report::diagnostics(one, spec, &source, color));
-            }
-            return Ok((source, program));
+    let root = match root {
+        Some(dir) => spock_types::SourceRoot::new(dir),
+        None => spock_types::SourceRoot::infer_on_disk(spec).map_err(|error| NotLoaded {
+            text: format!("{spec}: {error}\n"),
+            message: error.to_string(),
+            location: None,
+        })?,
+    };
+    let loaded = spock_types::load_entry(
+        spock_types::Entry { path: spec, source: &source, root: &root, files: &spock_report::Disk },
+        model,
+        constants,
+    );
+    let diagnostics = match loaded {
+        Ok(loaded) => {
+            print_warnings(&loaded.warnings, spec, &source);
+            return Ok((source, loaded.program));
         }
         Err(diagnostics) => diagnostics,
     };
     let text = spock_report::diagnostics(&diagnostics, spec, &source, in_color(&std::io::stderr()));
     // A report has one outcome, the first error; the text has every one.
-    let first = &diagnostics[0];
+    let Some(first) = diagnostics.first() else {
+        return Err(NotLoaded {
+            text: format!("{spec}: model loading failed without a diagnostic\n"),
+            message: "model loading failed without a diagnostic".to_owned(),
+            location: None,
+        });
+    };
     let location = Some(match &first.file {
         Some(path) if path != spec => {
             location(path, &std::fs::read_to_string(path).unwrap_or_default(), first.span)
@@ -340,44 +359,67 @@ fn load_with(
 }
 
 fn check(args: CheckArgs) -> ExitCode {
+    if !args.cover.is_empty() || args.arms {
+        return check_one(args);
+    }
+    if args.ir {
+        return suite::inspect(args.suite, args.symbolic);
+    }
+    let engine = if args.symbolic {
+        suite::run::Engine::Symbolic(suite::run::SymbolicSettings {
+            solver: args.solver.into(),
+            depth: args.depth,
+            timeout: std::time::Duration::from_secs(args.timeout),
+            dump_smt: args.dump_smt,
+        })
+    } else {
+        suite::run::Engine::Explicit {
+            gpu: args.gpu,
+            max_distinct: args.max_distinct,
+            proof: suite::run::ProofSettings::default(),
+        }
+    };
+    suite::execute(args.suite, engine, suite::CommandKind::Check)
+}
+
+/// `spock check --cover` and `--arms`: one model of one file, with raw exit codes. These
+/// modes report coverage, not an answer to grade against `expect` (RFD0021 suites don't run
+/// them).
+fn check_one(args: CheckArgs) -> ExitCode {
+    let suite = args.suite;
+    let [spec] = suite.paths.as_slice() else {
+        eprintln!("spock check: --cover and --arms check one .spock file");
+        return ExitCode::from(SPEC_ERROR);
+    };
+    let Some(spec) = spec.to_str() else {
+        eprintln!("spock check: the path isn't UTF-8");
+        return ExitCode::from(SPEC_ERROR);
+    };
     let defaults = Options::default();
     let options = Options {
-        workers: args.workers.map_or(defaults.workers, |n| n as usize),
+        workers: suite.workers.map_or(defaults.workers, |n| n as usize),
         progress: true,
         max_distinct: args.max_distinct,
+        expected_distinct: None,
     };
-    let cache = if args.no_cache { None } else { args.cache_dir.or_else(Cache::default_path) };
-    let spec = args.spec.as_str();
-    let loaded = if args.symbolic {
-        load_abstract(spec, args.model.as_deref())
-    } else {
-        load(spec, args.model.as_deref())
-    };
+    let loaded = load_with(
+        spec,
+        suite.model.as_deref(),
+        suite.root.as_deref(),
+        spock_types::Constants::Bound,
+    );
     let (source, program) = match loaded {
         Ok(loaded) => loaded,
         Err(not) => {
-            if args.json {
+            if suite.json {
                 let json =
-                    json::spec_error(spec, args.model.as_deref(), &not.message, not.location);
+                    json::spec_error(spec, suite.model.as_deref(), &not.message, not.location);
                 println!("{json}");
             }
             eprint!("{}", not.text);
             return ExitCode::from(SPEC_ERROR);
         }
     };
-    if args.ir {
-        println!("{program:#?}");
-        return ExitCode::SUCCESS;
-    }
-    if args.symbolic {
-        let options = spock_smt::SymbolicOptions {
-            solver: args.solver.into(),
-            depth: args.depth,
-            timeout: std::time::Duration::from_secs(args.timeout),
-            dump_smt: args.dump_smt,
-        };
-        return prove::run_symbolic(spec, &source, &program, options, args.json);
-    }
     if !args.cover.is_empty() {
         let cases = args.cases.as_deref();
         if args.walk_brief && args.walk_seed.is_some() {
@@ -400,33 +442,16 @@ fn check(args: CheckArgs) -> ExitCode {
         };
         if let Some(walks) = walks {
             let cover = families(&args.cover);
-            let out = match (args.json, args.walk_brief) {
+            let out = match (suite.json, args.walk_brief) {
                 (_, true) => cover_walks::Out::Brief,
                 (true, false) => cover_walks::Out::Json,
                 (false, false) => cover_walks::Out::Text,
             };
             return cover_walks::run(spec, &source, &program, &options, &cover, &walks, out);
         }
-        return check_cover(spec, &source, &program, &options, &args.cover, cases, args.json);
+        return check_cover(spec, &source, &program, &options, &args.cover, cases, suite.json);
     }
-    if args.arms {
-        return check_arms(spec, &source, &program, &options, args.json);
-    }
-    let cache = cache.as_deref().and_then(Cache::open);
-    let report = run_check(&program, &options, cache.as_ref(), args.gpu);
-    let color = in_color(&std::io::stdout());
-    let sources =
-        Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
-    if args.json {
-        let location = match &report.outcome {
-            Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
-            _ => None,
-        };
-        println!("{}", json::report(spec, &program, &report, location));
-    } else {
-        print!("{}", spock_report::check(&sources, &report));
-    }
-    ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR))
+    check_arms(spec, &source, &program, &options, suite.json)
 }
 
 /// `spock check --arms`: the model's answer, and which arms of its decisions the search took.
@@ -504,7 +529,6 @@ fn check_cover(
             .map(|f| match f {
                 Family::Actions => "action",
                 Family::Guards => "guard",
-                Family::Conditions => "condition",
                 Family::Writes => "write",
             })
             .collect();
@@ -553,7 +577,6 @@ fn families(cover: &[Cover]) -> Vec<spock_engine::cover::Family> {
         .map(|c| match c {
             Cover::Actions => Family::Actions,
             Cover::Guards => Family::Guards,
-            Cover::Conditions => Family::Conditions,
             Cover::Writes => Family::Writes,
         })
         .collect();
@@ -571,7 +594,6 @@ fn cover_value(
     cover_seconds: f64,
 ) -> Result<serde_json::Value, String> {
     let (spec, program) = (sources.spec, sources.program);
-    let text_of = |span| require_text(sources, span);
     let location = || match &report.outcome {
         Outcome::Error { span: Some(span), .. } => span_location(sources, *span),
         _ => None,
@@ -599,11 +621,6 @@ fn cover_value(
                 .collect();
             let text = json::requires_report(spec, program, report, actions, &entries, None);
             cov.insert("guards".into(), family(text, "guards"));
-        }
-        if let Some(decisions) = &c.conditions {
-            let text =
-                json::conditions_report(spec, program, report, actions, decisions, &text_of, None);
-            cov.insert("conditions".into(), family(text, "conditions"));
         }
         if let Some(writes) = &c.writes {
             let entries: Vec<json::WriteEntry<'_>> = writes
@@ -643,16 +660,12 @@ fn cover_text(
 ) -> String {
     use std::fmt::Write as _;
     let program = sources.program;
-    let text_of = |span| require_text(sources, span);
     let mut text = spock_report::check(sources, report);
     // A search that refused the model has nothing to say about goals.
     if let Some(c) = covered {
         text.push_str(&coverage_text(program, &c.actions));
         if let Some(guards) = &c.guards {
             text.push_str(&requires_text(sources, program, guards));
-        }
-        if let Some(decisions) = &c.conditions {
-            text.push_str(&conditions_text(program, decisions, &text_of));
         }
         if let Some(writes) = &c.writes {
             text.push_str(&writes_text(sources, program, writes));
@@ -678,7 +691,6 @@ fn family_key(f: spock_engine::cover::Family) -> &'static str {
     match f {
         Family::Actions => "actions",
         Family::Guards => "guards",
-        Family::Conditions => "conditions",
         Family::Writes => "writes",
     }
 }
@@ -689,13 +701,6 @@ fn count_status(coverage: &serde_json::Value, status: &str) -> usize {
     let goals = ["guards", "writes"]
         .iter()
         .flat_map(|k| coverage[*k].as_array().into_iter().flatten())
-        .chain(
-            coverage["conditions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|d| d["rows"].as_array().into_iter().flatten()),
-        )
         .filter(|g| g["status"] == status)
         .count();
     let actions = if status == "budget_exhausted" {
@@ -835,120 +840,6 @@ fn requires_text(
     text
 }
 
-/// `--cover conditions` for a terminal: each require with `||`, its rows, and each
-/// condition's pair.
-fn conditions_text(
-    program: &Program,
-    decisions: &[spock_engine::conditions::Decision],
-    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
-) -> String {
-    use spock_engine::conditions::{Form, RowKind};
-    use std::fmt::Write as _;
-    let one_line =
-        |s: Option<String>| s.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut text = String::new();
-    let conds: usize = decisions.iter().map(|d| d.conditions.len()).sum();
-    let paired: usize = decisions.iter().map(|d| d.pairs.iter().flatten().count()).sum();
-    let unmet: usize = decisions.iter().map(|d| d.unmet.len()).sum();
-    let _ = writeln!(
-        text,
-        "conditions: {paired} of {conds} conditions in {} decisions have a pair; \
-         {unmet} MUMCUT points unreached",
-        decisions.len()
-    );
-    // A search the budget stopped says nothing about what it didn't reach.
-    if let Some(d) = decisions.iter().find(|d| !d.complete) {
-        let _ = writeln!(
-            text,
-            "  (the budget stopped the search: what it didn't reach has no witness of {} \
-             inputs or fewer, and may be reachable)",
-            d.depth
-        );
-    }
-    for d in decisions {
-        let name = &program.actions[d.action.index()].name;
-        let form = match d.form {
-            Form::UniqueCause => "",
-            Form::Masking => " (masking)",
-        };
-        let part = d.part.map(|p| format!(" part {p}")).unwrap_or_default();
-        let within = match d.within {
-            Some(q) => {
-                let q = one_line(text_of(q));
-                let q = if q.len() > 60 {
-                    let mut end = 57;
-                    while !q.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    format!("{}...", &q[..end])
-                } else {
-                    q
-                };
-                format!(", in some binding of `{q}`")
-            }
-            None => String::new(),
-        };
-        let _ = writeln!(
-            text,
-            "  {name} require {}{part}{within} ({}){form}:",
-            d.index,
-            one_line(text_of(d.span))
-        );
-        for (c, span) in d.conditions.iter().enumerate() {
-            let pair = match d.pairs[c] {
-                Some((a, b)) => format!("rows {} and {}", a + 1, b + 1),
-                None if d.complete => "no reachable pair".to_string(),
-                None => "no pair within the budget".to_string(),
-            };
-            let label = d.labels[c].as_deref().map(|l| format!("{l} ")).unwrap_or_default();
-            let _ = writeln!(text, "    c{} {label}{}: {pair}", c + 1, one_line(text_of(*span)));
-        }
-        for (r, row) in d.rows.iter().enumerate() {
-            let values: String = row
-                .values
-                .iter()
-                .map(|v| match v {
-                    Some(true) => 'T',
-                    Some(false) => 'F',
-                    None => '-',
-                })
-                .collect();
-            let reach = match &row.witness {
-                Some((trace, probe)) => {
-                    let args: Vec<String> =
-                        probe.args.iter().map(|v| spock_report::show::value(program, v)).collect();
-                    format!(
-                        "{} steps, then {name}({}) {}",
-                        trace.len().saturating_sub(1),
-                        args.join(", "),
-                        if row.outcome { "taken" } else { "refused" }
-                    )
-                }
-                None => spock_engine::Status::of(false, d.complete, d.constrained, d.depth)
-                    .missed("unreachable"),
-            };
-            let kind = match row.kind {
-                RowKind::Planned => "",
-                RowKind::Replacement => " (replacement)",
-                RowKind::Mumcut => " (MUMCUT)",
-            };
-            let _ = writeln!(
-                text,
-                "    row {} {values} -> {}{kind}: {reach}",
-                r + 1,
-                if row.value { 'T' } else { 'F' },
-            );
-        }
-        for point in &d.unmet {
-            let _ = writeln!(text, "    unreached: {point}");
-        }
-        for point in &d.not_reached {
-            let _ = writeln!(text, "    not reached within the budget: {point}");
-        }
-    }
-    text
-}
-
 /// The goals a cap kept out, as `coverage.truncated` in `--json`.
 fn truncated_json(
     program: &Program,
@@ -961,10 +852,6 @@ fn truncated_json(
         .map(|t| match t {
             Truncated::Writes { action, cap, left_out } => serde_json::json!({
                 "family": "writes", "action": name(*action), "cap": cap, "left_out": left_out,
-            }),
-            Truncated::Rows { action, index, part, conditions, cap } => serde_json::json!({
-                "family": "conditions", "action": name(*action), "require": index,
-                "part": part, "conditions": conditions, "cap": cap,
             }),
         })
         .collect()
@@ -979,11 +866,6 @@ fn truncated_text(program: &Program, t: &spock_engine::cover::Truncated) -> Stri
             "note: {} has more wrong writes than the cap of {cap}: {left_out} more are not goals",
             name(*action)
         ),
-        Truncated::Rows { action, index, conditions, cap, .. } => format!(
-            "note: {} require {index} has {conditions} conditions, over the cap of {cap} for \
-             searching every row: only its N+1 rows and MUMCUT's points are goals",
-            name(*action)
-        ),
     }
 }
 
@@ -991,55 +873,6 @@ fn truncated_text(program: &Program, t: &spock_engine::cover::Truncated) -> Stri
 fn require_text(sources: &Sources, span: spock_ir::Span) -> Option<String> {
     let (_, source) = sources.source(span)?;
     source.get(span.lo as usize..span.hi as usize).map(str::to_string)
-}
-
-fn gpu_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Metal GPU"
-    } else if cfg!(target_os = "linux") {
-        "CUDA GPU"
-    } else {
-        "GPU"
-    }
-}
-
-fn run_check(
-    program: &Program,
-    options: &Options,
-    cache: Option<&Cache>,
-    gpu: bool,
-) -> spock_engine::Report {
-    if gpu {
-        let label = gpu_label();
-        match spock_gpu::check(program, options, spock_gpu::Backend::Auto) {
-            Ok(spock_gpu::GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu }) => {
-                let words = if stats.state_words == 1 { "word" } else { "words" };
-                if replayed_on_cpu {
-                    eprintln!(
-                        "spock: checked on {label} ({} {words}, {}b ints; replayed on CPU)",
-                        stats.state_words, int_bits
-                    );
-                } else {
-                    eprintln!(
-                        "spock: checked on {label} ({} {words}, {}b ints, jit {:.1} ms, bfs {:.1} ms)",
-                        stats.state_words, int_bits, stats.compile_ms, stats.bfs_ms
-                    );
-                }
-                return report;
-            }
-            Ok(spock_gpu::GpuCheckResult::Ineligible(why)) => {
-                eprintln!("spock: GPU ineligible ({why}); falling back to CPU engine");
-            }
-            Err(err) => {
-                eprintln!("spock: GPU unavailable ({err}); falling back to CPU engine");
-            }
-        }
-    }
-    let checked = spock_check::check(program, options, cache);
-    if let Some(note) = checked.source.note() {
-        eprintln!("spock: {note}");
-    }
-    checked.report
 }
 
 /// Where `span` is in the spec or a file it uses, for a report.

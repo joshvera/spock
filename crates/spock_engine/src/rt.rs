@@ -302,6 +302,14 @@ impl<'s> Heap<'s> {
         }
     }
 
+    /// `a` as a `Nat`: the same word, an error if it is negative. Never clamped or wrapped.
+    pub fn to_nat(&self, a: Word) -> Result<Word> {
+        match self.as_int(a) {
+            n if n >= 0 => Ok(a),
+            n => err(format!("{n} is not a Nat: a Nat is never negative")),
+        }
+    }
+
     // Sets.
 
     /// The set of `elements`, which this sorts and dedups.

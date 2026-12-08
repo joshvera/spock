@@ -69,7 +69,7 @@ impl State {
     }
 
     fn found(self) -> Bool {
-        any i in 1..=self.seq.len() { self.seq[i - 1] == self.val }
+        exists i in 1..=self.seq.len() { self.seq[i - 1] == self.val }
     }
 
     fn result_correct(self) -> Bool {
@@ -94,7 +94,7 @@ impl State {
             && (self.result != 0 ==> self.seq.len() > 0 && self.seq[self.result - 1] == self.val)
             && (self.pc == A
                 ==> if self.found() {
-                    any i in self.low..=self.high { self.seq[i - 1] == self.val }
+                    exists i in self.low..=self.high { self.seq[i - 1] == self.val }
                 } else {
                     self.result == 0
                 })

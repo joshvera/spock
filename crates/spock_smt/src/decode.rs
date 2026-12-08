@@ -129,7 +129,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 _ => Err(format!("expected Bool from solver, got {sexp:?}")),
             },
             Type::BitVec(_) => Err("SMT does not support fixed-width integers".into()),
-            Type::Int | Type::Range { .. } => Ok(Value::Int(parse_int(sexp)?)),
+            Type::Int | Type::Nat | Type::Range { .. } => Ok(Value::Int(parse_int(sexp)?)),
             Type::Def(id) => self.decode_def(sexp, *id, smt_path),
             Type::Tuple(elems) => {
                 let elems = elems.clone();
@@ -296,7 +296,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
         // Direct interval decoding for `(lambda ((v Int)) (and (<= lo v) (<= v hi)))` (etc.):
         // decode completely when `hi - lo <= 1024`, and fail cleanly (never silently truncate)
         // when the interval is larger than 1024 elements.
-        if matches!(self.program().tys[elem.index()], Type::Int | Type::Range { .. })
+        if matches!(self.program().tys[elem.index()], Type::Int | Type::Nat | Type::Range { .. })
             && let Some((lo, hi)) = parse_int_interval_lambda(sexp)
             && lo <= hi
         {
@@ -340,7 +340,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 let checks = self.session.get_values(&[format!("(= {arr} {recon})")])?;
                 let complete = checks.first().and_then(Sexp::as_atom) == Some("true");
                 if !complete {
-                    if matches!(self.program().tys[elem.index()], Type::Int | Type::Range { .. }) {
+                    if matches!(
+                        self.program().tys[elem.index()],
+                        Type::Int | Type::Nat | Type::Range { .. }
+                    ) {
                         let known: Vec<i64> = pairs
                             .iter()
                             .filter_map(|(_, v)| match v {
@@ -514,8 +517,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
                         row.into_iter().map(|(var, val)| format!("({var} {val})")).collect();
                     parts.push(format!("(let ({}) {body_str})", binds.join(" ")));
                 }
-                return if parts.len() == 1 {
-                    (parts.pop().unwrap(), true)
+                return if parts.len() == 1
+                    && let Some(part) = parts.pop()
+                {
+                    (part, true)
                 } else {
                     (format!("({op} {})", parts.join(" ")), true)
                 };
@@ -598,7 +603,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 let checks = self.session.get_values(&[format!("(= {arr} {recon})")])?;
                 let complete = checks.first().and_then(Sexp::as_atom) == Some("true");
                 if !complete {
-                    if matches!(self.program().tys[kty.index()], Type::Int | Type::Range { .. }) {
+                    if matches!(
+                        self.program().tys[kty.index()],
+                        Type::Int | Type::Nat | Type::Range { .. }
+                    ) {
                         let extra = self.enumerate_int_keys(sexp, Some(cv), &matched_ints)?;
                         if !extra.is_empty() {
                             let extra_queries: Vec<String> = extra
@@ -649,7 +657,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
             pairs.dedup_by(|(a, _), (b, _)| a == b);
             return Ok(Value::Map(pairs));
         }
-        if parsed && default_some && matches!(self.program().tys[kty.index()], Type::Int) {
+        if parsed
+            && default_some
+            && matches!(self.program().tys[kty.index()], Type::Int | Type::Nat)
+        {
             return Err("infinite integer-keyed map cannot be decoded completely".to_owned());
         }
         let mut pairs: Vec<(Value, Option<Value>)> = Vec::new();
@@ -694,7 +705,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
     /// SMT `Int`, so an unconstrained model array may contain keys outside `ty`'s finite domain.
     fn ty_has_int(&self, ty: Ty) -> bool {
         match &self.program().tys[ty.index()] {
-            Type::Int | Type::Range { .. } => true,
+            Type::Int | Type::Nat | Type::Range { .. } => true,
             Type::Bool | Type::BitVec(_) => false,
             Type::Tuple(elems) => elems.iter().any(|&t| self.ty_has_int(t)),
             Type::Set(e) | Type::Seq(e) => self.ty_has_int(*e),
@@ -893,14 +904,16 @@ impl<'a, 'p> Decoder<'a, 'p> {
         Ok(false)
     }
 
-    /// Like [`finite_domain_values`], plus a probe set for unbounded `Int` combining `-8..=32`
+    /// Like [`finite_domain_values`], plus a probe set for unbounded `Int` or `Nat` combining `-8..=32`
     /// with integer literals appearing in the program and in the solver's model S-expression
     /// (plus neighbors `n - 1, n, n + 1`), so large values like `150..=152` decode cleanly.
     fn probe_domain_values(&mut self, ty: Ty, hint_sexp: &Sexp) -> Option<Vec<(String, Value)>> {
         if let Some(dom) = self.finite_domain_values(ty) {
             return Some(dom);
         }
-        if matches!(self.program().tys[ty.index()], Type::Int) {
+        let ints = &self.program().tys[ty.index()];
+        if matches!(ints, Type::Int | Type::Nat) {
+            let natural = matches!(ints, Type::Nat);
             let mut pts = std::collections::BTreeSet::new();
             for n in -8..=32_i64 {
                 pts.insert(n);
@@ -931,6 +944,8 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     }
                 }
             }
+            // A `Nat` has no negative values to probe (RFD0018).
+            pts.retain(|n| !natural || *n >= 0);
             return Some(
                 pts.into_iter().map(|n| (crate::encode::smt_int(n), Value::Int(n))).collect(),
             );
@@ -973,7 +988,12 @@ impl<'a, 'p> Decoder<'a, 'p> {
                         .collect(),
                 )
             }
-            Type::Int | Type::BitVec(_) | Type::Set(_) | Type::Map(_, _) | Type::Seq(_) => None,
+            Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Set(_)
+            | Type::Map(_, _)
+            | Type::Seq(_) => None,
         }
     }
 
@@ -1155,14 +1175,18 @@ fn collect_expr_ints(e: &spock_ir::Expr, out: &mut Vec<i64>) {
             }
             collect_expr_ints(body, out);
         }
-        ExprKind::SetOf { binders, filter, value } => {
-            for (_, d) in binders {
-                if let Domain::Set(s) = d {
-                    collect_expr_ints(s, out);
-                }
+        ExprKind::SetOf { binders, filter, value } | ExprKind::SeqOf { binders, filter, value } => {
+            for s in binders.iter().filter_map(|(_, d)| d.expr()) {
+                collect_expr_ints(s, out);
             }
             if let Some(f) = filter {
                 collect_expr_ints(f, out);
+            }
+            collect_expr_ints(value, out);
+        }
+        ExprKind::SumOf { binders, value } => {
+            for s in binders.iter().filter_map(|(_, d)| d.expr()) {
+                collect_expr_ints(s, out);
             }
             collect_expr_ints(value, out);
         }

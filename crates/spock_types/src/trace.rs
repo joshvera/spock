@@ -30,6 +30,8 @@
 
 use std::{cell::Cell, fmt::Write as _};
 
+mod derived;
+
 use spock_ir::{
     ActionId, Event, Program, Seen, Trace, Ty, Type, TypeDefKind, TypeId, Value, bitvec::BitVec,
 };
@@ -255,7 +257,10 @@ impl<'p> Reader<'p> {
     }
 
     /// The trace of `events`, read by this reader.
-    fn trace(&self, events: Vec<Event>) -> Trace {
+    fn trace(&self, mut events: Vec<Event>) -> Trace {
+        for event in &mut events {
+            event.derived = derived::prune(std::mem::take(&mut event.derived));
+        }
         let mapped = self.mapped.get().then_some(self.program.model.log).flatten();
         Trace { events, unnamed_start: self.first_mapped.get(), mapped }
     }
@@ -326,7 +331,13 @@ impl<'p> Reader<'p> {
 
     /// An event that saw nothing yet.
     fn event(&self, action: Option<(ActionId, Vec<Seen>)>, line: u32) -> Event {
-        Event { action, state: self.nothing_of_state(), line, stutter: false }
+        Event {
+            action,
+            state: self.nothing_of_state(),
+            line,
+            stutter: false,
+            derived: Seen::Unknown,
+        }
     }
 
     fn nothing_of_state(&self) -> Seen {
@@ -341,7 +352,8 @@ impl<'p> Reader<'p> {
         for change in &changes {
             let state = self.state_ty();
             let given = Given::Expr(&change.value, piece);
-            self.put(&mut event.state, state, &change.path, &given, piece, change.span)?;
+            let (node, obs) = (&mut event.state, &mut event.derived);
+            self.put_observed(node, obs, state, &change.path, &given, piece, change.span)?;
         }
         Ok(())
     }
@@ -583,6 +595,14 @@ impl<'p> Reader<'p> {
             (ExprKind::Hole, _) => Ok(Seen::Unknown),
             (ExprKind::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
             (ExprKind::Int(n), Type::Int | Type::Range { .. }) => whole(Value::Int(*n)),
+            (ExprKind::Int(n), Type::Nat) if *n >= 0 => whole(Value::Int(*n)),
+            (ExprKind::Unary { op: UnaryOp::Neg, operand }, Type::Nat) => {
+                if matches!(operand.kind, ExprKind::Int(0)) {
+                    whole(Value::Int(0))
+                } else {
+                    Err(expected("a negative number, and a Nat is never negative"))
+                }
+            }
             (ExprKind::BitVec(raw), Type::BitVec(width)) => {
                 let bits =
                     raw.parse::<BitVec>().map_err(|err| at.error(e.span, err.to_string()))?;
@@ -928,12 +948,14 @@ impl<'p> Reader<'p> {
                     let at = At { delta: 0 };
                     let state = self.state_ty();
                     // A JSON key's spans aren't the line's, so its errors point at the line.
-                    self.put(&mut event.state, state, &steps, &given, at, span)
+                    let (node, obs) = (&mut event.state, &mut event.derived);
+                    self.put_observed(node, obs, state, &steps, &given, at, span)
                         .map_err(|d| Diagnostic::new(span, d.message))?;
                 }
             }
             Some(_) => return Err(fail("`state` is an object of fields".to_owned())),
         }
+        event.derived = derived::prune(std::mem::take(&mut event.derived));
         Ok(event)
     }
 
@@ -980,6 +1002,11 @@ impl<'p> Reader<'p> {
                 Some(n) => whole(Value::Int(n)),
                 None => Err(expected()),
             },
+            (J::Number(n), Type::Nat) => match n.as_i64() {
+                Some(n) if n >= 0 => whole(Value::Int(n)),
+                Some(n) => Err(format!("{path}: expected Nat, found {n}: a Nat is never negative")),
+                None => Err(expected()),
+            },
             (J::String(name), Type::Def(id)) => match &program.def(*id).kind {
                 TypeDefKind::Atoms(atoms) => match atoms.iter().position(|a| a == name) {
                     Some(i) => whole(Value::Atom(*id, i as u32)),
@@ -1004,6 +1031,10 @@ impl<'p> Reader<'p> {
                     }
                     let mut parts = vec![Seen::Unknown; decl.len()];
                     for (name, value) in object {
+                        // A derived field (F0012) is read into the event's observed node.
+                        if self.is_derived(*id, name) {
+                            continue;
+                        }
                         let Some(i) = decl.iter().position(|f| f.name == *name) else {
                             let def = &program.def(*id).name;
                             return Err(format!("{path}: {def} has no field `{name}`"));

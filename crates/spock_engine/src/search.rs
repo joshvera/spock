@@ -703,7 +703,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         .collect();
 
     let vars = compiled.vars;
-    let seen = seen_set(program, &compiled, &store, workers);
+    let seen = seen_set(program, &compiled, &store, workers, options.expected_distinct);
     let shared = Shared {
         workers,
         program,
@@ -769,16 +769,36 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
 
 /// The seen set of a search without a symmetry, by `workers` workers: one that packs its
 /// states when the state's types let it pack them into fewer words (`crate::pack`), unless
-/// `SPOCK_PACK=0`.
-fn seen_set(program: &Program, compiled: &Compiled, store: &Store, workers: usize) -> SeenSet {
+/// `SPOCK_PACK=0`. It starts with room for `expected` states, when given.
+fn seen_set(
+    program: &Program,
+    compiled: &Compiled,
+    store: &Store,
+    workers: usize,
+    expected: Option<u64>,
+) -> SeenSet {
     let width = 2 * compiled.vars.max(1);
     let codec = crate::seen::packing_allowed()
         .then(|| Codec::new(program, &compiled.code.layout, store, &compiled.consts, workers + 1))
         .flatten();
+    let log2 = first_seen_log2(expected);
     match codec {
-        Some(codec) => PackedSeen::new(width, codec, FIRST_LOG2, workers + 1).into(),
-        None => PlainSeen::new(width, FIRST_LOG2, workers + 1).into(),
+        Some(codec) => PackedSeen::new(width, codec, log2, workers + 1).into(),
+        None => PlainSeen::new(width, log2, workers + 1).into(),
     }
+}
+
+/// The most slots a hint starts a seen set with: 2^30, 8 GiB of slots, room for 2^29 states.
+/// A bigger search grows past it as it would without the hint.
+const MAX_HINTED_LOG2: u32 = 30;
+
+/// The log2 of the slots a seen set starts with, for about `expected` states: the fewest at
+/// which they fill at most half of it, so it need not grow (`Shared::needs_growth`),
+/// and never fewer than `FIRST_LOG2`.
+fn first_seen_log2(expected: Option<u64>) -> u32 {
+    let Some(expected) = expected else { return FIRST_LOG2 };
+    let wanted = expected.saturating_mul(2).checked_next_power_of_two().unwrap_or(1 << 63);
+    wanted.trailing_zeros().clamp(FIRST_LOG2, MAX_HINTED_LOG2.max(FIRST_LOG2))
 }
 
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
@@ -909,7 +929,7 @@ fn run(
     // Under a symmetry, an entry is the state and then its key, of the same width.
     let seen = match &compiled.symmetry {
         Some(_) => PlainSeen::keyed(4 * vars, 2 * vars, 20, workers + 1).into(),
-        None => seen_set(program, &compiled, &store, workers),
+        None => seen_set(program, &compiled, &store, workers, options.expected_distinct),
     };
     let shared = Shared {
         workers,
@@ -1073,9 +1093,10 @@ fn run(
 }
 
 /// A walk's outcome: it ran, or why it couldn't (an internal error, as a refusal is one).
-fn walk_outcome(walked: Result<(), String>) -> Outcome {
+fn walk_outcome(walked: Result<Option<Outcome>, String>) -> Outcome {
     match walked {
-        Ok(()) => Outcome::Ok,
+        Ok(None) => Outcome::Ok,
+        Ok(Some(violated)) => violated,
         Err(message) => {
             Outcome::Error { message, span: None, trace: Vec::new(), kind: ErrorKind::Internal }
         }
@@ -2133,8 +2154,11 @@ impl<'a> Search<'a, '_> {
         Ok((outcome, depth))
     }
 
-    /// [`Mode::Walk`]: the walk, left in `walk.found`.
-    fn walked(&mut self, walk: &crate::walk::Walk) -> Result<(), String> {
+    /// [`Mode::Walk`]: the walk, left in `walk.found`. Each state it takes is checked as the
+    /// search checks a new state (types, invariants, then the step properties of the step
+    /// to it): the first that fails stops the walk, which ends at that state, and is the
+    /// walk's outcome.
+    fn walked(&mut self, walk: &crate::walk::Walk) -> Result<Option<Outcome>, String> {
         use crate::walk::{Refused, Stopped, Walked};
         let shared = self.shared;
         let compiled = shared.compiled;
@@ -2159,6 +2183,7 @@ impl<'a> Search<'a, '_> {
         let mut trace = vec![self.values(init)];
         let mut ambiguous = Vec::new();
         let mut stopped = Stopped::Limit;
+        let mut violation = None;
         // SAFETY: every id here came from this set. A packed set unpacks it.
         let got = unsafe { shared.seen.state(init) };
         let mut cur = as_words(&got)[..vars].to_vec();
@@ -2259,7 +2284,32 @@ impl<'a> Search<'a, '_> {
             }
             let fields = self.fields(next);
             trace.push(State { action: Some(action), args: args.clone(), fields });
-            cur = next.clone();
+            let next = next.clone();
+            // The initial state was checked with the others; each state the walk takes is
+            // checked here, so a walk never passes over a state the model rules out.
+            let changed = changes(compiled, &next, Some(&cur));
+            let broken =
+                violated(&mut self.walk, &mut self.heap, compiled, &next, Some(&cur), changed)
+                    .map_err(|err| err.message)?;
+            if let Some(v) = broken {
+                violation = Some(v.outcome(trace.clone()));
+            } else if let Some(name) = failing(
+                &mut self.walk,
+                &mut self.heap,
+                &compiled.step_properties,
+                &cur,
+                Some(&next),
+                Fields::ALL,
+            )
+            .map_err(|err| err.message)?
+            {
+                violation = Some(Outcome::PropertyViolated { name, trace: trace.clone() });
+            }
+            cur = next;
+            if violation.is_some() {
+                stopped = Stopped::Violated;
+                break;
+            }
         }
         // The last state's goals, when the step limit ended the walk before looking there.
         if walk.pick_below.is_some() && stopped == Stopped::Limit {
@@ -2268,7 +2318,7 @@ impl<'a> Search<'a, '_> {
         }
         *walk.found.lock().expect("the walk") =
             Walked { trace, stopped, ambiguous, refused: None, goals, offered };
-        Ok(())
+        Ok(violation)
     }
 
     /// The slots of `parent`'s `k`th successor.
@@ -2727,11 +2777,25 @@ impl Batch {
         Batch { width, entries, keys, key_words, found: Vec::with_capacity(BATCH) }
     }
 
-    /// Adds the successor `entry`, the `at`th, and returns its hash in `seen`.
-    fn push(&mut self, seen: &SeenSet, at: u32, entry: &[Word]) -> EntryHash {
+    /// Adds the successor `entry`, the `at`th of the stored state `parent`, whose words are
+    /// `cur`, and returns its hash in `seen`.
+    ///
+    /// # Safety
+    ///
+    /// `parent` came from `seen`.
+    unsafe fn push(
+        &mut self,
+        seen: &SeenSet,
+        at: u32,
+        entry: &[Word],
+        parent: StateId,
+        cur: &[Word],
+    ) -> EntryHash {
         debug_assert_eq!(entry.len(), self.width);
         let state = as_u32(entry);
-        let key = seen.key(state, &mut self.keys);
+        // A packed set's entry is its state alone (there is no symmetry), of `cur`'s width.
+        // SAFETY: the caller's guarantee.
+        let key = unsafe { seen.key_near(state, parent, as_u32(cur), &mut self.keys) };
         let hash = seen.hash(key, state);
         self.entries.extend_from_slice(entry);
         self.found.push((at, hash));
@@ -2794,6 +2858,11 @@ impl<'s> Look<'_, '_, '_, 's> {
     /// Looks at the batch's successors in order, until one stops the search, and empties it.
     fn flush(&mut self, heap: &mut Heap<'s>, batch: &mut Batch) -> Option<Stop> {
         let mut stop = None;
+        // Their slots were prefetched as they were found; now the entries those name, so
+        // that comparing them, for the many seen before, overlaps too.
+        for &(_, hash) in &batch.found {
+            self.shared.seen.prefetch_entry(hash);
+        }
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
             let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];
             let event = match self.look(heap, at, entry, batch.key(i), hash) {
@@ -2994,7 +3063,8 @@ fn expand_level<'s>(
                 // Its slot starts loading now, and the batch looks it up after more
                 // successors are found.
                 let entry = look.keys.entry(compiled, heap, succ);
-                let hash = batch.push(seen, at, entry);
+                // SAFETY: frontier ids came from this set.
+                let hash = unsafe { batch.push(seen, at, entry, id, cur) };
                 seen.prefetch(hash);
                 if batch.is_full() {
                     stop = look.flush(heap, batch);
@@ -3051,5 +3121,20 @@ fn expand_level<'s>(
                 shared.grow.requested.store(true, Ordering::Release);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::{FIRST_LOG2, MAX_HINTED_LOG2, first_seen_log2};
+
+    #[test]
+    fn a_hint_starts_the_seen_set_at_most_half_full() {
+        assert_eq!(first_seen_log2(None), FIRST_LOG2);
+        assert_eq!(first_seen_log2(Some(10)), FIRST_LOG2, "never below the default");
+        // 7,866,982 states (Boulanger) need 2^24 slots to stay at most half full.
+        assert_eq!(first_seen_log2(Some(7_866_982)), 24);
+        assert_eq!(first_seen_log2(Some(1 << 23)), 24, "exactly half full is room enough");
+        assert_eq!(first_seen_log2(Some(u64::MAX)), MAX_HINTED_LOG2);
     }
 }

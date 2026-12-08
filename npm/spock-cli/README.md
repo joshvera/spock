@@ -14,7 +14,12 @@ No `postinstall` scripts, no `trustedDependencies`, no platform subpackages, and
 
 ## Usage
 
-Run all `.spock` specs in your repo (discovered recursively, run in parallel, cached):
+These installation commands currently select published 0.13.0. The syntax/command changes
+below describe **unreleased main** and require a package built with its matching native
+binary; they are not a new npm release. See the [migration guide](../../docs/migration.md).
+
+Run every model recursively under the project's `./spec` directory, in parallel and cached.
+Each model is graded against its `expect`, including expected failures:
 
 ```sh
 bun run spock
@@ -33,16 +38,31 @@ Or add a script to `package.json`:
 Other commands:
 
 ```sh
-bun run spock specs/                    # check all specs under specs/
-bun run spock --filter shard            # filter models by substring
-bun run spock check specs/foo.spock     # check one spec/model (Cranelift CPU)
-bun run spock check --gpu specs/foo.spock # exact-state Metal / CUDA GPU BFS
-bun run spock trace specs/foo.spock run.jsonl
-bun run spock prove specs/foo.spock     # unbounded inductive proof via EPR + SMT
-bun run spock skill                     # print coding-agent SKILL.md
+bun run spock spec/                         # all models in this directory
+bun run spock check spec/ --quiet            # dots/E, unexpected details, summary
+bun run spock check spec/ --filter shard --workers 2
+bun run spock check spec/counter.spock       # all models, not only a single-model file
+bun run spock check spec/counter.spock --model safe --gpu
+bun run spock prove spec/ --model safe       # applicable inductive obligations
+bun run spock check spec/counter.spock --model bug --ignore-expect --json
+bun run spock trace spec/counter.spock run.jsonl --model safe
+bun run spock fmt --check spec/              # formatting only; no model checking
+bun run spock generate spec/counter.spock --model safe --json
+bun run spock skill                         # print coding-agent SKILL.md
 ```
 
-## Save a model-selected regression input (next npm release)
+Full reports retain expected counterexamples. `--quiet` changes presentation, not grading.
+Check/prove `--json` emits actual-report JSONL with `expected`, `expectation_matched` and
+`passed`; test keeps its version-1 aggregate. Use `--ignore-expect` for raw engine exits.
+The default check/prove exits are 0/matched, 1/unexpected, 15/incomplete and 150/error.
+Unknown/unchecked work or an empty proof scope does not become a proof success. A CTI can
+be unreachable; proof progress counts real obligations, not explored states.
+
+Modules resolve from one containing `spec` root, otherwise the entry directory, or an
+explicit `--root DIR`. Boolean quantification uses `exists`; `any` chooses steps. `Nat`
+includes zero, with unbounded SMT arithmetic and explicit CPU i64 overflow limits.
+
+## Save a model-selected regression input (unreleased main)
 
 When you want an implementation to exercise a particular behavior, keep the search separate from the model used to check the implementation. For example, a stream model can define `late_replay` as “after three publishes and completion, the late subscriber got the last two and then completion.” Only the search model adds `State::no_late_replay` (the negation of that goal) as an invariant. A counterexample to **that exact invariant** supplies the test inputs. An unrelated violation is not a test case.
 
@@ -64,7 +84,8 @@ pinActions("cases/late-replay.json", {
 });
 ```
 
-The file is a JSON array of `{ action, args }` in order, excluding Init. An empty array means the goal already held at Init; still check the application's initial state. This npm helper runs its own bundled native checker on one worker (defaults: 10,000 states, 10 seconds). A pass, a different violation, unchecked obligations, exceeded limits or an unsafe integer argument cannot create a case. An existing file is never replaced. Commit the inputs alongside the spec (including imports), the observation code and the dependency lockfile. **Replay the file; don't regenerate it in the test.**
+The file is a JSON array of `{ action, args }` in order, excluding Init. An empty array means the goal already held at Init; still check the application's initial state. This npm helper asks its bundled native checker for raw actual-outcome exits with
+`--ignore-expect`, even when a search model's failure is expected. It runs on one worker (defaults: 10,000 states, 10 seconds). A pass, a different violation, unchecked obligations, exceeded limits or an unsafe integer argument cannot create a case. An existing file is never replaced. Commit the inputs alongside the spec (including imports), the observation code and the dependency lockfile. **Replay the file; don't regenerate it in the test.**
 
 For each replay, start a fresh implementation, capture its initial state, dispatch each action with its saved arguments, then snapshot the actual post-state immediately (including unchanged fields). Feed those observations to the local `spock trace` against the model *without* the search invariant. Never copy the checker's predicted states into the observation log. A finite match is not proof of liveness or of other executions.
 

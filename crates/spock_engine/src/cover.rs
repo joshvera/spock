@@ -1,6 +1,6 @@
 //! Every goal family of `spock check --cover` in one search (RFD0016).
 //!
-//! Each family (guards, condition rows, writes) is a transform of the program that
+//! Each family (guards, writes) is a transform of the program that
 //! adds goal actions, each a stutter, and binds them in `next` beside the action they're
 //! about. Stutters add no states, so the goals of every family fit in one program whose
 //! states are the model's: one breadth-first search finds a shortest witness for each, where
@@ -11,14 +11,12 @@
 //! in `Builtin::Defined`: where it is undefined (a negated require that makes the rest of its
 //! action fail, a wrong write with no value) it is only not met, so no goal can stop the
 //! search, and every goal is the one the family asks for. Guards search their unique-cause and
-//! short-circuit goals together, and condition rows their unique-cause and masking rows; each
-//! goal's report takes the witness its family prefers.
+//! short-circuit goals together; each goal's report takes the witness its family prefers.
 
 use std::collections::HashMap;
 
 use spock_ir::{ActionId, Program};
 
-use crate::conditions::{self, Decision};
 use crate::report::{Coverage, Options, Report, State};
 use crate::requires::{self, RequireGoal};
 use crate::writes::{self, WriteGoal};
@@ -30,8 +28,6 @@ pub enum Family {
     Actions,
     /// A state where each guard alone disables an input.
     Guards,
-    /// The rows of each `require` with `||` or `==>`, and MUMCUT's points.
-    Conditions,
     /// A state where each plausible wrong write would write something else.
     Writes,
 }
@@ -41,7 +37,6 @@ pub enum Family {
 pub struct Covered {
     pub actions: Coverage,
     pub guards: Option<Vec<RequireGoal>>,
-    pub conditions: Option<Vec<Decision>>,
     pub writes: Option<Vec<WriteGoal>>,
     /// The goals a cap kept out, so none is left out silently.
     pub truncated: Vec<Truncated>,
@@ -79,9 +74,6 @@ pub enum Truncated {
     /// An action with more wrong versions of its writes than
     /// [`crate::writes::MAX_PER_ACTION`]: the first `cap` are goals, `left_out` more aren't.
     Writes { action: ActionId, cap: usize, left_out: usize },
-    /// A decision with more conditions than [`crate::conditions::MAX_ALL_ROWS`]: only its
-    /// N+1 rows (and MUMCUT's points) are goals, not every row.
-    Rows { action: ActionId, index: u32, part: Option<u32>, conditions: usize, cap: usize },
 }
 
 /// The goal families' program: `program` with every requested family's goal actions bound
@@ -91,7 +83,6 @@ struct Augmented {
     program: Program,
     base: usize,
     guards: Option<Vec<requires::Goal>>,
-    rows: Option<(Vec<conditions::Planned>, Vec<conditions::Planned>)>,
     writes: Option<Vec<writes::Goal>>,
     truncated: Vec<Truncated>,
 }
@@ -105,24 +96,12 @@ fn augment(program: &Program, families: &[Family]) -> Augmented {
     model.properties.clear();
     model.fairness.clear();
     let base = augmented.actions.len();
-    let mut out = Augmented {
-        program: augmented,
-        base,
-        guards: None,
-        rows: None,
-        writes: None,
-        truncated: Vec::new(),
-    };
+    let mut out =
+        Augmented { program: augmented, base, guards: None, writes: None, truncated: Vec::new() };
     if want(Family::Guards) {
         let (p, goals) = requires::augment(&out.program, base);
         out.program = p;
         out.guards = Some(goals);
-    }
-    if want(Family::Conditions) {
-        let (p, unique) = conditions::augment(&out.program, conditions::Form::UniqueCause, base);
-        let (p, masking) = conditions::augment(&p, conditions::Form::Masking, base);
-        out.program = p;
-        out.rows = Some((unique, masking));
     }
     if want(Family::Writes) {
         let (mut p, goals, left_out) = writes::augment(&out.program, base);
@@ -144,45 +123,11 @@ fn augment(program: &Program, families: &[Family]) -> Augmented {
 /// Each family's goals from the witnesses `found` reached (none, for a [`plan`]).
 /// `walked`: the goals come from one random walk ([`cover_by_walks`]), not a search.
 fn finish(covered: &mut Covered, augmented: &Augmented, found: &Coverage, walked: bool) {
-    let Augmented { guards, rows, writes, truncated, .. } = augmented;
-    let (guards, rows, writes) = (guards.clone(), rows.clone(), writes.clone());
+    let Augmented { guards, writes, truncated, .. } = augmented;
+    let (guards, writes) = (guards.clone(), writes.clone());
     covered.truncated.extend(truncated.iter().cloned());
     let mut reached: HashMap<ActionId, Vec<State>> = found.witnesses.iter().cloned().collect();
     covered.guards = guards.map(|g| requires::finish(g, &mut reached, found, walked));
-    covered.conditions = rows.map(|(unique, masking)| {
-        let (complete, depth, constrained) = (found.complete, found.depth, found.constrained);
-        let decide = |p, form| conditions::decide(p, form, &reached, complete, depth, constrained);
-        let mut masking: Vec<Option<conditions::Planned>> = masking.into_iter().map(Some).collect();
-        unique
-            .into_iter()
-            .map(|u| {
-                let other = masking.iter_mut().find(|m| m.as_ref().is_some_and(|m| m.same(&u)));
-                let unique = decide(u, conditions::Form::UniqueCause);
-                // The masking rows, where a condition the short circuit skips made a
-                // unique-cause row undefined, when they show more conditions deciding alone.
-                // Only after a complete search: a search the budget stopped may not have
-                // reached the unique-cause rows yet, and a larger budget must only add cases.
-                match other.and_then(Option::take) {
-                    Some(m) if complete => {
-                        let masked = decide(m, conditions::Form::Masking);
-                        if masked.paired() > unique.paired() { masked } else { unique }
-                    }
-                    _ => unique,
-                }
-            })
-            .collect()
-    });
-    for d in covered.conditions.iter().flatten() {
-        if d.conditions.len() > conditions::MAX_ALL_ROWS {
-            covered.truncated.push(Truncated::Rows {
-                action: d.action,
-                index: d.index,
-                part: d.part,
-                conditions: d.conditions.len(),
-                cap: conditions::MAX_ALL_ROWS,
-            });
-        }
-    }
     covered.writes = writes.map(|g| writes::finish(g, &mut reached, found));
 }
 
@@ -226,7 +171,7 @@ pub fn cover(
     }
     // Under step constraints only guard goals are searched (F0005): a guard goal's input is
     // refused, so it takes no step to constrain, its prefix is a stored path, and its probe's
-    // stutter is exempt as every stutter is. Condition rows and write goals whose input is
+    // stutter is exempt as every stutter is. Write goals whose input is
     // taken would need its real step checked against the constraints, which they don't do yet.
     let mut families = families.to_vec();
     if !program.model.step_constraints.is_empty() {
@@ -273,7 +218,9 @@ pub type EachWalk<'a> = dyn Fn(usize, Report, Option<Covered>, &crate::walk::Wal
 /// `each` gets every walk as it ends, in order: its index in `walks`, the report and coverage
 /// a run of that walk alone gives (no coverage when the walk was refused or has no state),
 /// and the walk. A walk's answer doesn't depend on the others in the batch. The report
-/// returned is the run's: the initial states' answer, or what stopped the run.
+/// returned is the run's: the initial states' answer, or what stopped the run. Each walk's
+/// report is a check of the states it took: an invariant, a type or a step property the walk
+/// breaks is its outcome, and the walk stops there.
 ///
 /// Without `witnesses`, each witness is only its last state (and the goal's step): every
 /// goal's status is the same, and a walk doesn't copy its prefix once per goal it reached.
@@ -286,7 +233,13 @@ pub fn cover_by_walks(
     each: &EachWalk<'_>,
 ) -> Report {
     let goals: Vec<Family> = families.iter().copied().filter(|f| *f != Family::Actions).collect();
-    let augmented = augment(program, &goals);
+    let mut augmented = augment(program, &goals);
+    // A walk takes only the model's own steps (`pick_below`), so the states it passes are
+    // the model's and their checks apply: the walk checks them as the search would. Goal
+    // steps are only noted, never taken, so no goal state is checked.
+    let model = &mut augmented.program.model;
+    model.invariants.clone_from(&program.model.invariants);
+    model.step_properties.clone_from(&program.model.step_properties);
     let base = augmented.base;
     let picking: Vec<crate::walk::Walk> = walks
         .iter()

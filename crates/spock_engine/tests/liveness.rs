@@ -32,7 +32,7 @@ fn clock_program(model: &str) -> Program {
             fn two_then_one() -> Temporal {{ leads_to(|s: State| s.hr == 2, |s: State| s.hr == 1) }}
             fn stops_at_three() -> Temporal {{ eventually(always(|s: State| s.hr == 3)) }}
             fn stops_somewhere() -> Temporal {{
-                any h in 1..=3 {{ eventually(always(|s: State| s.hr == h)) }}
+                exists h in 1..=3 {{ eventually(always(|s: State| s.hr == h)) }}
             }}
             fn divides() -> Temporal {{ eventually(|s: State| 6 / (s.hr - 2) == 6) }}
             fn stays() -> Temporal {{ eventually(|s: State, next: State| next.hr == s.hr) }}
@@ -45,7 +45,7 @@ fn clock_program(model: &str) -> Program {
             fn three_or_stuck() -> Temporal {{
                 eventually(|s: State| s.hr == 3) || always(|s: State| s.hr == 1)
             }}
-            fn sees_some() -> Temporal {{ any h in 1..=3 {{ eventually(|s: State| s.hr == h) }} }}
+            fn sees_some() -> Temporal {{ exists h in 1..=3 {{ eventually(|s: State| s.hr == h) }} }}
             fn two_then_never_one() -> Temporal {{
                 leads_to(|s: State| s.hr == 2, always(|s: State| s.hr != 1))
             }}

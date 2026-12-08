@@ -1,7 +1,7 @@
 //! `spock trace`: a trace of a system's run, checked against a model (RFD0008), and what the
 //! check found, for people or as RFD0003's JSON report.
 
-use std::{io::Read as _, process::ExitCode};
+use std::{io::Read as _, path::PathBuf, process::ExitCode};
 
 use spock_ir::{Program, Trace};
 
@@ -11,7 +11,7 @@ use spock_report::{
     json::{ProbeJudged, Strict, TraceCoverage},
 };
 
-use crate::{SPEC_ERROR, in_color, load, location};
+use crate::{SPEC_ERROR, in_color, load, load_with_root, location};
 
 mod session;
 
@@ -89,24 +89,25 @@ pub struct TraceArgs {
     /// --max-inconclusive).
     #[arg(long)]
     strict: bool,
-    /// Also report each arm of the model's decisions (`if`s that aren't `require`s,
-    /// `match`es), and whether a step the check computed took it. The check computes `next`
-    /// from every state the run could be in, so `not_taken` is exact (no step from any of
-    /// them took it) and `taken` over-approximates the steps of a matching behavior.
-    #[arg(long, conflicts_with_all = ["log", "strict", "session"])]
-    arms: bool,
     /// Check a run a line at a time, as a driver walks it: read requests on stdin, one JSON
     /// object per line (`push`, `peek`, `enabled`, `finish`, `reset`), and answer each with
     /// a line of JSON on stdout. The model is compiled once, and a `peek` judges a probe
     /// without replaying the run before it. The coverage gates apply at `finish`.
     #[arg(long, conflicts_with_all = ["trace", "log", "strict", "depth_first"])]
     session: bool,
+    /// With --session, how many values its runs may intern before a `reset` opens a new
+    /// session, recompiling the model, to release them: `reset` alone keeps them.
+    #[arg(long, value_name = "N", default_value_t = 1 << 20, requires = "session")]
+    session_values: usize,
     /// With --strict, how many refusals may be inconclusive before the check fails.
     #[arg(long, value_name = "N", default_value_t = 0, requires = "strict")]
     max_inconclusive: usize,
     /// The model to check the trace against, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
+    /// Resolve every `use` from DIR instead of the entry's inferred source root.
+    #[arg(long, value_name = "DIR")]
+    root: Option<PathBuf>,
     /// Stop with an error when the run could be in more than N states at one of the trace's
     /// [default: 1000000].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
@@ -173,7 +174,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
         eprint!("{text}");
         ExitCode::from(SPEC_ERROR)
     };
-    let (source, program) = match load(spec, model) {
+    let (source, program) = match load_with_root(spec, model, args.root.as_deref()) {
         Ok(loaded) => loaded,
         Err(not) => return cannot(&not.message, not.location, &not.text),
     };
@@ -204,18 +205,13 @@ pub fn run(args: TraceArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options = Options {
-        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
-        ..defaults
-    };
-    let (report, strict, arms) = if args.strict {
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let (report, strict) = if args.strict {
         let (report, strict) = strict_check(&program, &trace, &probes, &options);
-        (report, Some(Strict { max_inconclusive: args.max_inconclusive, ..strict }), None)
-    } else if args.arms {
-        let (report, arms) = spock_engine::validate_arms(&program, &trace, &options);
-        (report, None, Some(arms))
+        (report, Some(Strict { max_inconclusive: args.max_inconclusive, ..strict }))
     } else {
-        (spock_engine::validate(&program, &trace, &options), None, None)
+        (spock_engine::validate(&program, &trace, &options), None)
     };
     let coverage = TraceCoverage::of(&program, &trace, report.outcome.behavior());
     let unchecked = spock_engine::trace::unchecked(&program);
@@ -225,7 +221,6 @@ pub fn run(args: TraceArgs) -> ExitCode {
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
     let file = TraceFile { path, text: &text, trace: &trace };
-    let arms = arms.map(|a| crate::arms::entries(&sources, &a, crate::arms::Untaken::NotTaken));
     if args.json {
         let location = match &report.outcome {
             Outcome::Error { span: Some(span), .. } => crate::span_location(&sources, *span),
@@ -249,15 +244,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
             strict.as_ref(),
             &unchecked,
         );
-        match arms {
-            Some(arms) => {
-                let mut out: serde_json::Value =
-                    serde_json::from_str(&out).expect("the trace report is JSON");
-                out["arms"] = arms.into();
-                println!("{out}");
-            }
-            None => println!("{out}"),
-        }
+        println!("{out}");
     } else {
         let refused = strict.as_ref().and_then(|st| st.failed.map(|i| &st.probes[i]));
         match (refused, &report.outcome) {
@@ -270,9 +257,6 @@ pub fn run(args: TraceArgs) -> ExitCode {
         }
         if let Some(strict) = &strict {
             print!("{}", strict_text(strict));
-        }
-        if let Some(arms) = &arms {
-            print!("{}", crate::arms::text(arms));
         }
         print!("{}", gate_text(&coverage_errors));
     }
@@ -580,10 +564,8 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     let warnings: Vec<_> = unmatched.iter().map(|u| u.diagnostic.clone()).collect();
     eprint!("{}", render(&warnings));
     let defaults = Options::default();
-    let options = Options {
-        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
-        ..defaults
-    };
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let search = if args.depth_first { Search::Depth } else { Search::Breadth };
     let report = spock_engine::validate_logs(&program, &logs, &options, search);
     let unchecked = spock_engine::trace::unchecked(&program);

@@ -41,46 +41,47 @@ fn unchecked(pairs: &[(&str, &str)]) -> Value {
     pairs.iter().map(entry).collect()
 }
 
-/// A run that skips sign-off, on a model that says it can't: a trace doesn't decide the past
-/// property, so it matches, and says so.
+/// A run that skips sign-off, on a model whose past property says it can't: the run alone
+/// refutes `always(shipped ==> once(signed))`. A trace check that listed the property as
+/// unchecked and passed would call it a match, so a past property is refused (exit 150), in
+/// every mode, until the check monitors past formulas.
 const SKIPS_SIGNOFF: &[&str] = &["Open", "Ready", "Shipped"];
 
 #[test]
-fn a_past_property_is_unchecked_rather_than_refused() {
+fn a_run_that_refutes_a_past_property_never_passes() {
     let states: Vec<Value> = SKIPS_SIGNOFF.iter().map(|s| json!({ "stage": s })).collect();
     let spec = "specs/shipping_history.spock";
     let args = [spec, "-", "--model", "missing_signoff", "--json"];
     let out = spock(&args, &lines(&states));
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(150), "{}", String::from_utf8_lossy(&out.stdout));
     let got = report(&out);
-    assert_eq!(got["outcome"]["kind"], "matches");
-    assert_eq!(got["unchecked"], unchecked(&[("State::signed_before_shipping", "past")]));
+    assert_eq!(got["outcome"]["kind"], "error");
+    let message = got["outcome"]["message"].to_string();
+    assert!(message.contains("does not check past properties"), "{message}");
 
-    let text = spock(&[spec, "-", "--model", "missing_signoff"], &lines(&states));
-    let stdout = String::from_utf8_lossy(&text.stdout);
-    assert!(
-        stdout.contains("a trace doesn't decide State::signed_before_shipping (past)"),
-        "{stdout}"
-    );
+    let requests: String = states
+        .iter()
+        .map(|s| format!("{}\n", json!({ "push": { "state": s } })))
+        .chain([format!("{}\n", json!({ "finish": true }))])
+        .collect();
+    let session = spock(&[spec, "--session", "--model", "missing_signoff"], &requests);
+    let said = String::from_utf8_lossy(&session.stdout);
+    assert!(!said.contains("\"matches\""), "{said}");
+    assert!(said.contains("does not check past properties"), "{said}");
 
-    let gated = spock(&[&args[..], &["--require-all-properties"]].concat(), &lines(&states));
-    assert_eq!(gated.status.code(), Some(16));
-    let got = report(&gated);
-    assert_eq!(got["outcome"]["kind"], "gate_failed");
-    let errors = got["outcome"]["errors"].to_string();
-    assert!(errors.contains("State::signed_before_shipping (past)"), "{errors}");
+    let fixture = spock(&[FIXTURE, "-", "--model", "past"], &counting());
+    assert_eq!(fixture.status.code(), Some(150));
 }
 
 #[test]
-fn a_branching_property_is_unchecked_rather_than_refused() {
+fn a_branching_property_is_refused() {
     let out = spock(
         &["specs/recovery_choices.spock", "-", "--model", "recoverable", "--json"],
         &lines(&[json!({ "phase": "Pending" }), json!({ "phase": "Settled" })]),
     );
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    let want =
-        unchecked(&[("State::both_exits", "branching"), ("State::can_settle_in_one", "branching")]);
-    assert_eq!(report(&out)["unchecked"], want);
+    assert_eq!(out.status.code(), Some(150), "{}", String::from_utf8_lossy(&out.stdout));
+    let message = report(&out)["outcome"]["message"].to_string();
+    assert!(message.contains("does not check branching properties"), "{message}");
 }
 
 #[test]
@@ -103,13 +104,12 @@ fn a_random_model_is_traced_as_a_choice_and_its_probabilities_are_unchecked() {
 
 #[test]
 fn a_session_finish_lists_unchecked_properties_and_applies_the_gate() {
-    let states: Vec<Value> = SKIPS_SIGNOFF.iter().map(|s| json!({ "stage": s })).collect();
+    let states: Vec<Value> = (0..4).map(|x| json!({ "x": x, "y": 0 })).collect();
     let mut requests: String =
         states.iter().map(|s| format!("{}\n", json!({ "push": { "state": s } }))).collect();
     requests += &format!("{}\n", json!({ "finish": true }));
-    let spec = "specs/shipping_history.spock";
     let answers = |extra: &[&str]| -> Vec<Value> {
-        let args = [&[spec, "--session", "--model", "missing_signoff"][..], extra].concat();
+        let args = [&[FIXTURE, "--session", "--model", "live"][..], extra].concat();
         let out = spock(&args, &requests);
         assert!(out.status.success());
         String::from_utf8_lossy(&out.stdout)
@@ -119,7 +119,7 @@ fn a_session_finish_lists_unchecked_properties_and_applies_the_gate() {
     };
     let finish = answers(&[]).pop().unwrap();
     assert_eq!(finish["outcome"]["kind"], "matches", "{finish}");
-    assert_eq!(finish["unchecked"], unchecked(&[("State::signed_before_shipping", "past")]));
+    assert_eq!(finish["unchecked"], unchecked(&[("State::live", "liveness")]));
     let finish = answers(&["--require-all-properties"]).pop().unwrap();
     assert_eq!(finish["outcome"]["kind"], "gate_failed", "{finish}");
 }
@@ -183,22 +183,19 @@ fn a_binders_safety_part_is_checked_for_each_value() {
 
 #[test]
 fn the_warning_says_when_spock_check_refuses_the_property_too() {
-    let out = spock(&[FIXTURE, "-", "--model", "past_bounded", "--json"], &counting());
+    let out = spock(&[FIXTURE, "-", "--model", "live_sym", "--json"], &counting());
     assert_eq!(out.status.code(), Some(0));
     let unchecked = &report(&out)["unchecked"][0];
-    assert_eq!(unchecked["needs"], "past");
+    assert_eq!(unchecked["needs"], "liveness");
     assert_eq!(
         unchecked["check_refuses"],
-        json!({ "setting": "constraints", "property": "State::past_only" })
+        json!({ "setting": "symmetry", "property": "State::live" })
     );
 
-    let text = spock(&[FIXTURE, "-", "--model", "past_bounded"], &counting());
+    let text = spock(&[FIXTURE, "-", "--model", "live_sym"], &counting());
     let stdout = String::from_utf8_lossy(&text.stdout);
-    assert!(stdout.contains("nothing decides State::past_only (past) on this model"), "{stdout}");
-    assert!(
-        stdout.contains("refuses the model, for State::past_only with constraints"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("nothing decides State::live (liveness) on this model"), "{stdout}");
+    assert!(stdout.contains("refuses the model, for State::live with symmetry"), "{stdout}");
     assert!(!stdout.contains("`spock check` does"), "{stdout}");
 }
 
@@ -213,7 +210,7 @@ fn the_bounds_note_is_only_on_a_violation_past_the_initial_state() {
     assert_eq!(code, Some(12));
     assert!(out.contains(note), "{out}");
     // A match, a divergence, and an initial state's violation say nothing of bounds.
-    let (code, out) = text("past_bounded", &counting());
+    let (code, out) = text("live", &counting());
     assert_eq!(code, Some(0));
     assert!(!out.contains(note), "{out}");
     let skips = lines(&[json!({ "x": 0, "y": 0 }), json!({ "x": 2, "y": 0 })]);
@@ -242,7 +239,7 @@ fn a_gate_prints_nothing_on_a_run_that_fails_first() {
 fn check_refusing_the_model_for_one_property_leaves_every_one_undecided() {
     let out = spock(&[FIXTURE, "-", "--model", "refused", "--json"], &counting());
     assert_eq!(out.status.code(), Some(0));
-    let refuses = json!({ "setting": "fairness", "property": "State::can_finish" });
+    let refuses = json!({ "setting": "symmetry", "property": "State::live" });
     let got = report(&out);
     assert_eq!(got["unchecked"][0]["name"], "State::live");
     assert_eq!(got["unchecked"][0]["check_refuses"], refuses);

@@ -5,13 +5,18 @@
 mod common;
 
 use spock_engine::{Coverage, Options, Outcome, Report, cover_actions};
-use spock_ir::Program;
+use spock_ir::{Program, Seen};
 
 use common::load;
 
 fn cover(program: &Program) -> (Report, Option<Coverage>) {
     assert_eq!(program.validate(), Ok(()));
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(100_000) };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: Some(100_000),
+        expected_distinct: None,
+    };
     let (one, one_cov) = cover_actions(program, &options(1));
     let checked = spock_engine::check(program, &options(1));
     assert_eq!(one.outcome, checked.outcome);
@@ -119,7 +124,12 @@ fn arguments_are_the_ones_the_step_was_named_with() {
 fn a_budget_stop_retains_reached_goals_but_never_calls_the_rest_unreachable() {
     let program = load(COUNTER, "m");
     for max in [0, 1, 2] {
-        let opts = Options { workers: 1, progress: false, max_distinct: Some(max) };
+        let opts = Options {
+            workers: 1,
+            progress: false,
+            max_distinct: Some(max),
+            expected_distinct: None,
+        };
         let (report, coverage) = cover_actions(&program, &opts);
         assert!(matches!(report.outcome, Outcome::Error { .. }));
         let coverage = coverage.expect("partial coverage on the explicit state limit");
@@ -184,14 +194,11 @@ fn concrete_witnesses_replay_under_symmetry() {
                 .iter()
                 .enumerate()
                 .map(|(i, s)| spock_ir::Event {
-                    action: s
-                        .action
-                        .map(|a| (a, s.args.iter().cloned().map(spock_ir::Seen::Is).collect())),
-                    state: spock_ir::Seen::Fields(
-                        s.fields.iter().cloned().map(spock_ir::Seen::Is).collect(),
-                    ),
+                    action: s.action.map(|a| (a, s.args.iter().cloned().map(Seen::Is).collect())),
+                    state: Seen::Fields(s.fields.iter().cloned().map(Seen::Is).collect()),
                     line: i as u32 + 1,
                     stutter: false,
+                    derived: Seen::Unknown,
                 })
                 .collect(),
             ..spock_ir::Trace::default()

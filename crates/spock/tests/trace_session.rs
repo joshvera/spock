@@ -37,14 +37,20 @@ fn whole(lines: &[Value]) -> Value {
 
 /// The answers of one session to `requests`, in order.
 fn session(requests: &[Value]) -> Vec<Value> {
-    session_on(SPEC, requests)
+    session_with(SPEC, requests, &[])
 }
 
 /// [`session`] on the spec at `spec`.
 fn session_on(spec: &str, requests: &[Value]) -> Vec<Value> {
+    session_with(spec, requests, &[])
+}
+
+/// [`session`] on the spec at `spec`, with more arguments.
+fn session_with(spec: &str, requests: &[Value], extra: &[&str]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_spock"))
         .current_dir(ROOT)
         .args(["trace", "--session", "--require-all-fields", spec])
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -233,4 +239,29 @@ fn a_session_says_what_the_system_owes_and_rewinds_to_its_marks() {
         }})
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `reset` keeps every value the runs interned, so a long session grew without bound (Dec 8
+/// review: 4.9 GiB after 20,000 runs). Past `--session-values` it opens a new session
+/// instead: with 0, every reset does, and the answers are the same as a session that keeps
+/// its store.
+#[test]
+fn a_reset_that_opens_a_new_session_answers_the_same() {
+    let mut requests = Vec::new();
+    for seed in 0..4 {
+        let lines = walk(seed);
+        requests.extend(lines.iter().map(|l| json!({"push": l})));
+        requests.push(json!({"peek": lines[0]}));
+        requests.push(json!({"finish": true}));
+        requests.push(json!({"reset": true}));
+    }
+    let kept = session(&requests);
+    let reopened = session_with(SPEC, &requests, &["--session-values", "0"]);
+    let strip = |answers: Vec<Value>| -> Vec<Value> {
+        answers
+            .iter()
+            .map(|a| if a.get("seconds").is_some() { verdict(a) } else { a.clone() })
+            .collect()
+    };
+    assert_eq!(strip(kept), strip(reopened));
 }

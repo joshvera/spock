@@ -84,7 +84,12 @@ fn fixture(model: &str, queries: &[(&str, ProbabilityOp, usize)]) -> Program {
 }
 
 fn compare(program: &Program, limit: Option<u64>) -> Report {
-    let options = |workers| Options { workers, progress: false, max_distinct: limit };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: limit,
+        expected_distinct: None,
+    };
     let vm = check_on(program, &options(1), Backend::Vm);
     let native = check_on(program, &options(4), Backend::MachineCode);
     assert_eq!(

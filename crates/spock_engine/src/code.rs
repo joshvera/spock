@@ -41,6 +41,8 @@ pub(crate) enum Op1 {
     Max,
     /// A constructor value's `Ctor` word.
     CtorOf,
+    /// The integer as a `Nat`: itself, an error if it is negative (RFD0018).
+    ToNat,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

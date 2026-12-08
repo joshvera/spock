@@ -108,9 +108,7 @@ impl State {
     }
 
     action next(self) -> State {
-        any p: Proc {
-            any { self.read(p), self.write(p) }
-        }
+        any p: Proc { self.read(p), self.write(p) }
     }
 
     fn no_lost_update(self) -> Bool {
@@ -129,9 +127,9 @@ model two_procs {
 ```console
 $ spock check lost_update.spock --model two_procs
 error: invariant State::no_lost_update is violated
-  --> lost_update.spock:39:8
+  --> lost_update.spock:37:8
    |
-39 |     fn no_lost_update(self) -> Bool {
+37 |     fn no_lost_update(self) -> Bool {
    |        ^^^^^^^^^^^^^^
 a shortest behavior to a state that violates it, 5 states:
   1  State::init
@@ -167,8 +165,10 @@ What to notice:
   action has no successor. `Self { ..self, f: e }` is `self` with the field `f`
   replaced; everything else stays. `self.pc.update(p, Write)` is the map `pc` with `p`'s
   value replaced.
-- **`any`** is nondeterminism. `any p: Proc { .. }` takes a step for each process, and
-  `any { a, b }` takes either step. The successors are all of theirs.
+- **`any`** is nondeterminism. `any { a, b }` takes either step, and
+  `any p: Proc { self.read(p), self.write(p) }` takes either step for each process, all from
+  the same state. The successors are all of theirs. `any` only chooses steps; the Boolean
+  "there is" is `exists p: Proc { .. }`.
 - **An invariant** is a function from the state to `Bool`.
 - **A model** picks the constants, the abstract types, the actions and the properties.
 
@@ -178,6 +178,7 @@ What to notice:
 |---|---|
 | `Bool` | `true`, `false` |
 | `Int` | 64-bit signed integers; overflow is an error in `spock check` (`spock prove` and `--symbolic` use unbounded integers, RFD0009) |
+| `Nat` | 0, 1, 2, …; unbounded in SMT, checked i64 representation on CPU, never negative (RFD0018) |
 | `lo..hi`, `lo..=hi` | integers in a range, with constant bounds |
 | `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64` | fixed-width unsigned or signed integers, with checked arithmetic by default |
 | `Set<T>` | finite sets |
@@ -264,7 +265,7 @@ Expressions are Rust's, plus sets, maps and quantifiers:
 | `m[k]`, `m.keys()` | lookup, keys | `m[k]`, `DOMAIN m` |
 | `m.update(k, v)`, `m.remove(k)` | `m` with `k`'s value `v`, `m` without `k` | `(k :> v) @@ m`, `[x \in DOMAIN m \ {k} \|-> m[x]]` |
 | `[a, b]`, `s ++ t`, `s.push(x)` | sequences | `<<a, b>>`, `\o`, `Append` |
-| `all x in s { p }`, `any x: T { p }` | quantifiers | `\A`, `\E` |
+| `all x in s { p }`, `exists x: T { p }` | quantifiers | `\A`, `\E` |
 | `choose x in s { p }` | the least `x` with `p` | `CHOOSE` |
 | `s.len()`, `s.subsets()`, `maps(s, t)` | size, powerset, all maps | `Cardinality`, `SUBSET`, `[s -> t]` |
 | `if c { a } else { b }`, `match e { .. }` | conditionals | `IF`, `CASE` |
@@ -307,7 +308,9 @@ action receive(self) -> State {
 - `let t = self.other(..);` with `other` an action branches once for each of its
   successors.
 - A step is a state expression, an action call, `any`, `if c { .. } else { .. }` or
-  `match`, whose branches are again statements and a step.
+  `match`, whose branches are again statements and a step. `any binders { a, b }` is
+  `any binders { any { a, b } }`: every arm, for every binding, from the same state, with
+  nothing of one arm guarding or binding for another.
 - An `action` without `self` is an initial-state action, like `init`.
 
 ### Properties and fairness
@@ -422,24 +425,36 @@ A model may start from another in the same file with `..base;` first:
 `model bug { ..fixed; const CHECK = false; }` keeps `fixed`'s types, constants and
 settings, and replaces any it sets itself.
 
-`spock check spec.spock --model name` checks one model; a file with one model needs no
-`--model`. `--workers N` sets how many cores the engine uses (all of them by default), and
-`--max-distinct N` stops it with an error after `N` distinct states. `--json` prints the
-report as JSON (RFD0003). The exit codes are TLC's: 0 when nothing is violated, 10 a false
-assumption, 11 a deadlock, 12 an invariant, 13 a property, and 150 an error in the spec or
-while checking it.
+On unreleased main, `spock check [PATHS...]`, `spock prove [PATHS...]` and `spock test`
+select every model under `./spec` by default, or under explicit files/directories.
+`--model NAME` selects matching names across files; `--filter SUBSTR` narrows `FILE MODEL`.
+A file with several models needs no selector to run them all. `--workers N` is one total
+search/solver budget; its default is `$SPOCK_WORKERS`, otherwise the available cores.
+`--max-distinct N` caps explicit-state exploration. Full output includes expected failing
+traces; `--quiet` changes presentation only. Proof progress reports real phases and
+obligation counts on stderr; quiet and JSON suppress it.
+
+Default check/prove exits are 0/all expectations match completely, 1/unexpected semantic
+answer, 15/incomplete or unknown, and 150/source/checker/infrastructure error. For raw
+actual-outcome exits (0, 10/assumption, 11/deadlock, 12/invariant, 13/property), pass
+`--ignore-expect`. `--json` emits actual-report JSONL with additive assessment fields;
+`test --json` retains its version-1 aggregate. RFD0021 is the authoritative suite contract;
+[the migration guide](../migration.md) separates main from published 0.13.0 behavior.
 
 `spock trace spec.spock run.jsonl --model name` checks a trace of a system's run against the
 model (RFD0008), as JSON lines or as `spock check` prints a behavior. It exits 0 when a
-behavior of the model matches the trace, 14 when none does, and 150 for an error in the spec
-or the trace.
+behavior of the model matches the trace, 12/13 for a checked invariant/step-property
+violation, 14 when none matches, 16 for a matching trace that fails coverage gates, and
+150 for a source/trace/checker error. Trace never grades `expect`.
 
 `spock test [PATHS...]` checks every model in the given `.spock` files and directories in
 parallel, comparing each outcome against its `expect` setting (`ok` by default, or
 `deadlock`, `assumption`, `invariant`, `step_property` or `property`, the last four
 optionally naming one of the model's items, as `expect = invariant(State::safe);`). It
-exits 0 when every model matches and 1 when any fails. `spock check` ignores `expect` and
-keeps its own exit codes.
+exits 0 when every model matches and 1 when a case fails; selection/discovery or
+infrastructure failures exit 150. Main's check and prove use the same expectation grading.
+An expected counterexample is a passing regression, not a claim that the model is safe.
+Unknown, unchecked scope and empty proof scope never become complete proof successes.
 
 ## Reference-level explanation
 
@@ -448,8 +463,8 @@ keeps its own exit codes.
 - Whitespace and comments (`// ..` and `/* .. */`, which nest) separate tokens. Newlines
   mean nothing.
 - Identifiers are `[A-Za-z_][A-Za-z0-9_]*`. Keywords can't be identifiers: `action all
-  any as choose const else false fn for if impl in let match model require self Self spec
-  struct true type use`.
+  any as choose const else exists false fn for if impl in let match model require self
+  Self spec struct true type use`.
 - Integers are decimal, with optional `_` separators.
 - Punctuation: `{ } ( ) [ ] < > , ; : :: . .. ..= -> => ==> == != <= >= = ! && || | & + ++
   - * / % _`.
@@ -481,7 +496,7 @@ step_block  = "{" { statement } step "}" ;
 statement   = "require" expr ";" | "require" "let" pattern "=" expr ";"
             | "let" pattern "=" expr ";" ;
 step        = expr                                (* a state, or an action call *)
-            | "any" "{" step_or_block { "," step_or_block } [ "," ] "}"
+            | "any" [ binders ] "{" step_or_block { "," step_or_block } [ "," ] "}"
             | "any" binders step_block
             | "if" expr step_block "else" ( step_block | if_step )
             | "match" expr "{" { pattern "=>" step_or_block "," } "}" ;
@@ -512,9 +527,10 @@ Expressions, from loosest to tightest:
 Primary expressions: literals, paths (`x`, `N`, `Read`, `Pc::Read`, `State::init`),
 `self`, `( e )`, tuples, set, map and sequence literals and comprehensions, struct
 literals `S { f: e, .. }` and `S { ..base, f: e, .. }`, constructor calls `Some(e)` and
-`Prepared { rm }`, blocks, `if`, `match`, `all`/`any`/`choose` with binders and a block,
-and closures `|s: State| e`. As in Rust, a struct literal can't be an `if` or `match`
-scrutinee, or a binder's domain, without parentheses.
+`Prepared { rm }`, blocks, `if`, `match`, `all`/`exists`/`choose` with binders and a block,
+`any` with arms or with binders and a block, and closures `|s: State| e`. As in Rust, a
+struct literal can't be an `if` or `match` scrutinee, or a binder's domain, without
+parentheses.
 
 ### Names
 
@@ -532,7 +548,10 @@ The checker computes each expression's type from its parts, and checks it agains
 its position declares: a parameter, a field, a result, a `let` with an annotation. Empty
 literals (`{}`, `[]`, `None`) need such a position, or another branch of their `if` or
 `match`: `if done { None } else { Some(x) }`. Two types are compatible if they are equal
-once ranges are read as `Int`. There are no implicit conversions.
+once ranges are read as `Int`, with the Nat rules in RFD0018: Nat widens to Int, and an
+Int crossing into a declared Nat is checked by `ToNat` (negative values are errors).
+Supported nested boundaries preserve that guarantee; unrebuildable positions are rejected.
+Nominal fixed-width integers do not gain implicit width/signedness conversions.
 
 `match` must cover every value of its scrutinee's type, with its arms together:
 `match (a, b)` may list the four pairs of `Some(_)` and `None`. The checker names a value
@@ -604,7 +623,7 @@ are formulas of the constants alone, as TLA+'s `ASSUME`s are. So:
 
 `a && b`, `a || b` and `a ==> b` evaluate `b` only when `a` doesn't decide them, as TLC
 does, so `i < s.len() && s[i] == x` never indexes out of range. A binder over a type
-(`any x: T`) ranges over all its values, which for `Map<K, V>` are the maps with any set of
+(`exists x: T`) ranges over all its values, which for `Map<K, V>` are the maps with any set of
 keys; `maps(s, t)` are those with exactly the keys `s`, TLA+'s `[S -> T]`.
 
 Updates, slices and ranges at their edges:
@@ -724,8 +743,9 @@ decision, 2026-11-29).
    known, so this RFD doesn't require them. Should they be required anyway?
 2. **Strings.** Spock has no `String`, because variants and atoms replace every use the
    corpus has. Should it have one?
-3. **Several files.** `use other;` for modules in other files, and instances of a module
-   with other constants. This RFD covers one file; RFD0005 proposes `use`, with refinement.
+3. **Several files (resolved on main).** [RFD0020](RFD0020-rooted-modules.md) specifies
+   rooted, acyclic `use lib/other` module paths, aliases and instantiation givens.
+   RFD0005 separately proposes refinement.
 4. **Division.** `/` and `%` round toward zero, as in Rust. TLA+'s `\div` and `%` round
    down. Spock has no `div_euclid` or `rem_euclid` yet, so ports keep the dividend
    nonnegative where it matters: `(p + N - 1) % N` for TLA+'s `(p - 1) % N`. Where they
@@ -734,7 +754,7 @@ decision, 2026-11-29).
 5. **Sums.** Spock has no sum or fold, so ports sum with recursive functions: `ewd998.spock`
    sums a range of nodes, and `huang.spock` a set of processes, taking one with `choose`.
    A sum can't go through a set comprehension, which would drop equal values. Add
-   `sum x in s { e }`, a binder like `all` and `any`?
+   `sum x in s { e }`, a binder like `all` and `exists`?
 
 ### Out of scope
 

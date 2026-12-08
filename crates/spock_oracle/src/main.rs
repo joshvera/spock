@@ -7,7 +7,8 @@
 //!     [--spock target/release/spock] [--tlc tla2tools.jar] [--java java]
 //!     [--class-path DIR_OR_JAR]... [--everystate PATH] [--no-everystate]
 //!     [--workers N] [--filter TEXT] [--tlc-only] [--no-cache]
-//! spock_oracle --baseline <another spock> [--pairs ..] [--spock ..] [--workers N] [--filter ..]
+//! spock_oracle --baseline <another spock> [--baseline-root DIR] [--pairs ..] [--spock ..]
+//!     [--workers N] [--filter ..]
 //! ```
 //!
 //! everystate is a second TLA+ checker, invoked as an external binary (`--everystate` or on
@@ -16,7 +17,9 @@
 //! held to everystate's instead.
 //!
 //! With `--baseline`, it checks spock against another build of spock instead of TLC, on every
-//! pair's model, so that a change shows it changes no answer before it merges.
+//! pair's model, so that a change shows it changes no answer before it merges. Where the
+//! language changed since the baseline, `--baseline-root DIR` (a checkout of the baseline's
+//! commit) gives it each port as it was then.
 //!
 //! TLC's jar and class path default to where tlaplus/Examples' CI puts them, under
 //! `~/.cache/spock/tlc-deps`, so the oracle checks the ports against the TLC that checks the
@@ -30,6 +33,7 @@
 mod answer;
 mod everystate;
 mod parity;
+mod raw;
 mod smt;
 mod tla;
 mod tlc;
@@ -113,7 +117,15 @@ enum Against {
         only: bool,
     },
     /// Another build of spock, on the same port.
-    Baseline(PathBuf),
+    Baseline(Baseline),
+}
+
+/// Another build of spock, and where it reads the ports.
+struct Baseline {
+    spock: PathBuf,
+    /// A checkout the baseline reads each port from, when the language changed since it
+    /// (RFD0019's `exists`, RFD0018's `Nat`): a migrated port must keep its old answers.
+    root: Option<PathBuf>,
 }
 
 /// Checks that spock's answers are TLC's, on the ports in a pairs file (RFD0003).
@@ -187,6 +199,10 @@ struct Cli {
         conflicts_with_all = ["examples", "tlc", "java", "class_path", "everystate", "no_everystate", "tlc_only", "smt", "smt_only"]
     )]
     baseline: Option<PathBuf>,
+    /// With `--baseline`, read each port from this checkout for the baseline (the
+    /// baseline's own commit), as the specs were before the language changed.
+    #[arg(long, value_name = "DIR", requires = "baseline")]
+    baseline_root: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -282,7 +298,7 @@ fn against_tla(
         });
         let reference = parity::reference(&tlc, everystate.as_ref());
         if !smt_only {
-            let spock = run_spock(&options.spock, options.workers, pair);
+            let spock = run_spock(&options.spock, options.workers, Path::new(&pair.spock), pair);
             let checked = Named { checker: "spock", answer: &spock };
             let verdict = parity::compare(checked, reference, &pair.unported);
             let (index, word) = match verdict {
@@ -390,7 +406,7 @@ fn against_tla(
 }
 
 /// Checks each model of the pairs, once, with spock and the baseline.
-fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> ExitCode {
+fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Baseline) -> ExitCode {
     let mut seen = std::collections::HashSet::new();
     let mut different = 0;
     for pair in selected {
@@ -398,8 +414,12 @@ fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> E
             continue;
         }
         let label = format!("{} {}", pair.spock, pair.model);
-        let new = run_spock(&options.spock, options.workers, pair);
-        let old = run_spock(baseline, options.workers, pair);
+        let new = run_spock(&options.spock, options.workers, Path::new(&pair.spock), pair);
+        let old_spec = match &baseline.root {
+            Some(root) => root.join(&pair.spock),
+            None => PathBuf::from(&pair.spock),
+        };
+        let old = run_spock(&baseline.spock, options.workers, &old_spec, pair);
         let differences = parity::differences(&new, &old);
         if differences.is_empty() {
             println!("SAME {label}: {}", new.describe());
@@ -427,7 +447,7 @@ fn options(cli: Cli) -> Result<Options, String> {
         only: cli.smt_only,
     });
     if let Some(baseline) = cli.baseline {
-        let against = Against::Baseline(baseline);
+        let against = Against::Baseline(Baseline { spock: baseline, root: cli.baseline_root });
         return Ok(Options { pairs, spock, workers, filter, smt: None, against });
     }
     let examples = cli.examples.ok_or("--examples names a checkout of tlaplus/Examples")?;
@@ -525,10 +545,12 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&paths).map(|dir| dir.join(name)).find(|p| p.is_file())
 }
 
-fn run_spock(spock: &Path, workers: usize, pair: &Pair) -> Answer {
+/// `spock check` of `pair`'s model in `spec` (the pair's port, or the baseline's copy of it).
+fn run_spock(spock: &Path, workers: usize, spec: &Path, pair: &Pair) -> Answer {
     let output = std::process::Command::new(spock)
         .arg("check")
-        .arg(&pair.spock)
+        .args(raw::args(spock))
+        .arg(spec)
         .args(["--model", &pair.model, "--json", "--workers"])
         .arg(workers.to_string())
         .output();

@@ -578,10 +578,10 @@ impl State {
         }
     }
     fn one_found(self) -> Bool {
-        (R { p: P { a: 1, b: false }, d: 1 } in self.s) == (any x in self.s { x == R { p: P { a: 1, b: false }, d: 1 } })
+        (R { p: P { a: 1, b: false }, d: 1 } in self.s) == (exists x in self.s { x == R { p: P { a: 1, b: false }, d: 1 } })
     }
     fn runtime_member(self) -> Bool {
-        !(R { p: P { a: self.i, b: self.j }, d: self.i } in self.s) || (any x in self.s { x == R { p: P { a: self.i, b: self.j }, d: self.i } })
+        !(R { p: P { a: self.i, b: self.j }, d: self.i } in self.s) || (exists x in self.s { x == R { p: P { a: self.i, b: self.j }, d: self.i } })
     }
 }
 model m { init = State::init; next = State::next; invariants = [State::one_found, State::runtime_member]; deadlock = false; }
@@ -1081,7 +1081,12 @@ fn corpus_census() {
             }
             // Seed initial states only (fast!) and attempt lowering with skip_liveness=true
             // to test pure safety GPU eligibility.
-            let opts = Options { workers: 4, progress: false, max_distinct: Some(50_000) };
+            let opts = Options {
+                workers: 4,
+                progress: false,
+                max_distinct: Some(50_000),
+                expected_distinct: None,
+            };
             let seed = spock_engine::seed(&prog, &opts);
             let (consts, init_states, _init_gen) = match seed {
                 spock_engine::Seed::Done(_) => continue,
@@ -1690,12 +1695,12 @@ impl State {
     }
     action next_guard(self) -> State { any { self.step(), self.guarded() } }
     fn wide_all(self) -> Bool { self.k == 0 || (all x in self.w { 10 / (x - 5) > 0 }) }
-    fn wide_any(self) -> Bool { self.k == 0 || (any x in self.w { 10 / (x - 5) == 0 }) }
+    fn wide_any(self) -> Bool { self.k == 0 || (exists x in self.w { 10 / (x - 5) == 0 }) }
     fn small_all(self) -> Bool { self.k == 0 || (all x in self.n { 10 / (x - 5) > 3 }) }
-    fn small_any(self) -> Bool { self.k == 0 || (any x in self.n { 10 / (x - 5) == 1 }) }
+    fn small_any(self) -> Bool { self.k == 0 || (exists x in self.n { 10 / (x - 5) == 1 }) }
     fn struct_all(self) -> Bool { self.k == 0 || (all x in self.p { 10 / (x.a - 5) > 3 }) }
-    fn struct_any(self) -> Bool { self.k == 0 || (any x in self.p { 10 / (x.a - 5) == 3 }) }
-    fn const_chunk(self) -> Bool { self.k == 0 || (any x in ({ y for y in self.w if y < 64 } | {70}) { 10 / (x - 5) == 0 }) }
+    fn struct_any(self) -> Bool { self.k == 0 || (exists x in self.p { 10 / (x.a - 5) == 3 }) }
+    fn const_chunk(self) -> Bool { self.k == 0 || (exists x in ({ y for y in self.w if y < 64 } | {70}) { 10 / (x - 5) == 0 }) }
 }
 model wide_all { init = State::init; next = State::step; invariants = [State::wide_all]; deadlock = false; }
 model wide_any { init = State::init; next = State::step; invariants = [State::wide_any]; deadlock = false; }
@@ -1839,7 +1844,7 @@ impl State {
     action n_choose(self) -> State { any { self.step(), self.choose_big() } }
     action n_bind(self) -> State { any { self.step(), self.bind_big() } }
     fn all_1e6(self) -> Bool { all i in 0..=1000000 { i >= 0 } }
-    fn any_30k(self) -> Bool { any i in 0..=30000 { i == self.x + 30000 } }
+    fn any_30k(self) -> Bool { exists i in 0..=30000 { i == self.x + 30000 } }
 }
 model all_1e6 { init = State::init; next = State::step; invariants = [State::all_1e6]; deadlock = false; }
 model any_30k { init = State::init; next = State::step; invariants = [State::any_30k]; deadlock = false; }
@@ -1882,7 +1887,7 @@ impl State {
     fn union(self) -> Bool { self.k == 0 || (choose q in ({3} | {1}) { true }) != 1 }
     fn diff(self) -> Bool { self.k == 0 || (choose q in ({3, 2, 1} - {2}) { true }) != 1 }
     fn not_one(self) -> Bool { self.a != 1 }
-    fn any_err(self) -> Bool { self.k == 0 || (any q in {4, 1, -1} { 10 / (q + 1) >= 0 }) }
+    fn any_err(self) -> Bool { self.k == 0 || (exists q in {4, 1, -1} { 10 / (q + 1) >= 0 }) }
     fn subset_order(self) -> Bool {
         self.k == 0 || (choose s: Set<0..=3> { s.len() == 2 && s != {0, 1} && s != {0, 2} }) == {0, 3}
     }
@@ -2259,12 +2264,12 @@ impl State {
     }
     action go(self) -> State { require self.k == 0; Self { f: {5, 64, 70}, k: 1 } }
     fn below_69(self) -> Bool { all x in self.f { x != 69 } }
-    fn has_high(self) -> Bool { any x in self.f { x >= 64 } }
-    fn has_max(self) -> Bool { all x in self.f { any y in self.f { y >= x } } }
+    fn has_high(self) -> Bool { exists x in self.f { x >= 64 } }
+    fn has_max(self) -> Bool { all x in self.f { exists y in self.f { y >= x } } }
     fn sums(self) -> Bool { all x in self.f { all y in self.f { x + y <= 198 } } }
     fn unused_all(self) -> Bool { all x in self.f { self.k < 4 } }
-    fn unused_any(self) -> Bool { !(any x in self.f { self.k == 4 }) }
-    fn nested_unused(self) -> Bool { any x in self.f { all y in self.f { self.k <= 4 } } || self.f.is_empty() }
+    fn unused_any(self) -> Bool { !(exists x in self.f { self.k == 4 }) }
+    fn nested_unused(self) -> Bool { exists x in self.f { all y in self.f { self.k <= 4 } } || self.f.is_empty() }
     fn error_first(self) -> Bool { all x in self.f { x != 64 && 100 / (x - 5) > -1000 } }
     fn false_first(self) -> Bool { all x in self.f { x != 5 && 100 / (x - 64) > -1000 } }
 }
@@ -2848,7 +2853,7 @@ impl State {
     action get(self, n: Node) -> State { require self.q.len() > 0; Self { ..self, q: self.q.tail() } }
     action next(self) -> State { any { any n: Node { self.put(n) }, any n: Node { self.get(n) } } }
     fn short8(self) -> Bool { self.q.len() <= 8 }
-    fn inv(self) -> Bool { self.q.len() == 0 || (any n: Node { enabled(self.get(n)) }) }
+    fn inv(self) -> Bool { self.q.len() == 0 || (exists n: Node { enabled(self.get(n)) }) }
 }
 model k1 { type Node = {n1}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }
 model k3 { type Node = {n1, n2, n3}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }

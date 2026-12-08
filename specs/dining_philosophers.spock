@@ -84,7 +84,7 @@ impl State {
     }
 
     fn no_livelock() -> Temporal {
-        always(eventually(|s: State| any p: P { s.eating(p) }))
+        always(eventually(|s: State| exists p: P { s.eating(p) }))
     }
 
     fn no_starvation() -> Temporal {

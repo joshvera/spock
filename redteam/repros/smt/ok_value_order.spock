@@ -11,27 +11,27 @@ struct State { s: Set<Int>, os2: Set<Option<Int>>, vs: Set<V>, ps: Set<P>, rn: S
 impl State {
     action init() -> State { State { s: {0, 1}, os2: {Some(0), None}, vs: {V::B(false), V::A(2), V::A(1)}, ps: {P { a: 1, b: 0 }, P { a: 0, b: 5 }}, rn: {(0, 0), (-1, 3)}, bt: {(true, 0), (false, 9)}, nt: {((1, 0), 0), ((0, 9), 1)}, zero: 0, d: 2, x: 0, os: {Some(4), None, Some(0)} } }
     action stay(self) -> State { self }
-    fn sc_opt_rev_ok(self) -> Bool { any o in self.os2 { o == None || 10 / self.zero > 0 } }
-    fn sc_opt_rev_err(self) -> Bool { any o in self.os2 { o != None || 10 / self.zero > 0 } }
-    fn sc_var_ok(self) -> Bool { any v in self.vs { v == V::A(1) || 10 / self.zero > 0 } }
-    fn sc_var_err(self) -> Bool { any v in self.vs { v == V::A(2) || 10 / self.zero > 0 } }
-    fn sc_var_b_err(self) -> Bool { any v in self.vs { v == V::B(false) || 10 / self.zero > 0 } }
-    fn sc_st_ok(self) -> Bool { any p in self.ps { p.b == 5 || 10 / self.zero > 0 } }
-    fn sc_st_err(self) -> Bool { any p in self.ps { p.a == 1 || 10 / self.zero > 0 } }
-    fn sc_neg_ok(self) -> Bool { any p in self.rn { p.0 < 0 || 10 / self.zero > 0 } }
-    fn sc_neg_err(self) -> Bool { any p in self.rn { p.0 == 0 || 10 / self.zero > 0 } }
-    fn sc_bt_ok(self) -> Bool { any p in self.bt { !p.0 || 10 / self.zero > 0 } }
-    fn sc_bt_err(self) -> Bool { any p in self.bt { p.0 || 10 / self.zero > 0 } }
-    fn sc_nt_ok(self) -> Bool { any p in self.nt { p.1 == 1 || 10 / self.zero > 0 } }
-    fn sc_nt_err(self) -> Bool { any p in self.nt { p.1 == 0 || 10 / self.zero > 0 } }
+    fn sc_opt_rev_ok(self) -> Bool { exists o in self.os2 { o == None || 10 / self.zero > 0 } }
+    fn sc_opt_rev_err(self) -> Bool { exists o in self.os2 { o != None || 10 / self.zero > 0 } }
+    fn sc_var_ok(self) -> Bool { exists v in self.vs { v == V::A(1) || 10 / self.zero > 0 } }
+    fn sc_var_err(self) -> Bool { exists v in self.vs { v == V::A(2) || 10 / self.zero > 0 } }
+    fn sc_var_b_err(self) -> Bool { exists v in self.vs { v == V::B(false) || 10 / self.zero > 0 } }
+    fn sc_st_ok(self) -> Bool { exists p in self.ps { p.b == 5 || 10 / self.zero > 0 } }
+    fn sc_st_err(self) -> Bool { exists p in self.ps { p.a == 1 || 10 / self.zero > 0 } }
+    fn sc_neg_ok(self) -> Bool { exists p in self.rn { p.0 < 0 || 10 / self.zero > 0 } }
+    fn sc_neg_err(self) -> Bool { exists p in self.rn { p.0 == 0 || 10 / self.zero > 0 } }
+    fn sc_bt_ok(self) -> Bool { exists p in self.bt { !p.0 || 10 / self.zero > 0 } }
+    fn sc_bt_err(self) -> Bool { exists p in self.bt { p.0 || 10 / self.zero > 0 } }
+    fn sc_nt_ok(self) -> Bool { exists p in self.nt { p.1 == 1 || 10 / self.zero > 0 } }
+    fn sc_nt_err(self) -> Bool { exists p in self.nt { p.1 == 0 || 10 / self.zero > 0 } }
     fn sc_all_err(self) -> Bool { all p in self.rn { p.0 < 0 && 10 / self.zero > 0 } }
     fn sc_ch_var_ok(self) -> Bool { (choose v in self.vs { v == V::A(1) || 10 / self.zero > 0 }) == V::A(1) }
     fn sc_ch_var_err(self) -> Bool { (choose v in self.vs { v == V::A(2) || 10 / self.zero > 0 }) == V::A(2) }
     fn sc_ch_lit_ok(self) -> Bool { (choose p in {(1, 0), (0, 7)} { p.1 == 7 || 10 / self.zero > 0 }).1 == 7 }
     fn sc_ch_lit_err(self) -> Bool { (choose p in {(1, 0), (0, 7)} { p.0 == 1 || 10 / self.zero > 0 }).0 == 1 }
-    fn sc_mb_ok(self) -> Bool { any x in {0, 1}, y in {5, 6} { (x == 0 && y == 5) || 10 / self.zero > 0 } }
-    fn sc_mb_err(self) -> Bool { any x in {0, 1}, y in {5, 6} { (x == 0 && y == 6) || 10 / self.zero > 0 } }
-    fn sc_mb_err2(self) -> Bool { any x in {0, 1}, y in {5, 6} { (x == 1 && y == 5) || 10 / self.zero > 0 } }
+    fn sc_mb_ok(self) -> Bool { exists x in {0, 1}, y in {5, 6} { (x == 0 && y == 5) || 10 / self.zero > 0 } }
+    fn sc_mb_err(self) -> Bool { exists x in {0, 1}, y in {5, 6} { (x == 0 && y == 6) || 10 / self.zero > 0 } }
+    fn sc_mb_err2(self) -> Bool { exists x in {0, 1}, y in {5, 6} { (x == 1 && y == 5) || 10 / self.zero > 0 } }
     fn sc_comp_ok(self) -> Bool { { 10 / x for x in self.s if x != 0 }.len() == 1 }
     fn cv_tup3(self) -> Bool { (choose p in {(1, 0), (0, 7), (0, 3)} { true }) == (0, 3) }
     fn cv_tup3_w(self) -> Bool { (choose p in {(1, 0), (0, 7), (0, 3)} { true }) == (0, 7) }

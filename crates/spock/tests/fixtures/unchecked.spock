@@ -1,5 +1,6 @@
 // `spock trace` on properties it decides in part or not at all (tests/trace_unchecked.rs).
 type K = | One | Two
+type A;
 struct State { x: 0..9, y: 0..9 }
 impl State {
     action init() -> State { State { x: 0, y: 0 } }
@@ -24,13 +25,18 @@ impl State {
     fn low(self) -> Bool { self.x < 2 }
     fn slowly(self, next: State) -> Bool { next.x < 2 }
     fn live() -> Temporal { eventually(State::done) }
+    fn live_moved() -> Temporal { eventually(State::moved) }
     fn can_finish() -> Temporal { possibly(State::done) }
 }
-model base { init = State::init; next = State::next; deadlock = false; }
+model base { type A = {a1, a2}; init = State::init; next = State::next; deadlock = false; }
 model mixed { ..base; properties = [State::mixed_live]; }
 model binder { ..base; properties = [State::binder]; }
-// `spock check` refuses past properties with constraints: nothing decides past_only here.
-model past_bounded { ..base; properties = [State::past_only]; constraints = [State::small]; }
+// A liveness property alone: the trace lists it and passes.
+model live { ..base; properties = [State::live]; }
+// A past property: a run can refute it and the trace check doesn't monitor it, so it refuses.
+model past { ..base; properties = [State::past_only]; }
+// `spock check` refuses liveness under a symmetry that renames state: nothing decides live here.
+model live_sym { ..base; properties = [State::live]; symmetry = [A]; }
 // The initial state violates the property: no bound explains that.
 model initial { ..base; invariants = [State::small]; properties = [State::starts_at_one]; }
 // `spock check` explores up to x = 1 and checks x = 2, which passes: the run left the bound.
@@ -39,5 +45,5 @@ model step_cut { ..base; invariants = [State::small]; step_constraints = [State:
 // The violating state is the first outside the bound: `spock check` checks it, so the bound
 // didn't hide it.
 model same { ..base; invariants = [State::small]; constraints = [State::small]; }
-// `spock check` refuses the model for the branching property: the liveness one is undecided too.
-model refused { ..base; properties = [State::live, State::can_finish]; fairness = [weakly_fair(|s: State| s.incr())]; }
+// `spock check` refuses the model for its symmetry: both liveness properties are undecided.
+model refused { ..base; properties = [State::live, State::live_moved]; symmetry = [A]; }

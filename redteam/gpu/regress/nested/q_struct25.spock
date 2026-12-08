@@ -11,8 +11,8 @@ impl State {
         }
     }
     fn const_in(self) -> Bool { !(Q { a: 1, c: 2 } in self.s) }
-    fn any_eq(self) -> Bool { !(any x in self.s { x == Q { a: 1, c: 2 } }) }
-    fn any_field(self) -> Bool { !(any x in self.s { x.a == 1 && x.c == 2 }) }
+    fn any_eq(self) -> Bool { !(exists x in self.s { x == Q { a: 1, c: 2 } }) }
+    fn any_field(self) -> Bool { !(exists x in self.s { x.a == 1 && x.c == 2 }) }
     fn all_ne(self) -> Bool { all x in self.s { x != Q { a: 1, c: 2 } } }
 }
 

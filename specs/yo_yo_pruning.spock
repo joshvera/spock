@@ -228,7 +228,7 @@ impl State {
                         && (UpMsg { sndr: n, reply: No, prune: false } in self.ups[m]
                             || UpMsg { sndr: m, reply: No, prune: false } in self.ups[n])
                     || !(n in self.incoming[m] | self.outgoing[m])
-                        && any r in {Yes, No} {
+                        && exists r in {Yes, No} {
                             UpMsg { sndr: m, reply: r, prune: true } in self.ups[n]
                         })
         }

@@ -6,6 +6,8 @@
     "distinct_by_depth": [
       1
     ],
+    "expectation_matched": false,
+    "expected": "ok",
     "generated": 2,
     "model": "undefined",
     "outcome": {
@@ -18,6 +20,7 @@
       },
       "message": "evaluating State::keyed: the key isn't in the map"
     },
+    "passed": false,
     "seen_set": "plain",
     "spec": "crates/spock/tests/fixtures/causes.spock",
     "trace": [
@@ -49,6 +52,7 @@
       }
     ],
     "unchecked": [],
-    "version": 1
+    "version": 1,
+    "warnings": []
   }
 }

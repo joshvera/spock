@@ -339,7 +339,7 @@ impl State {
     // MCtcp's SingleActiveOpen: no more opens or sends, the first active open being in
     // init. It excludes every step that is a step of one of them, whichever action took it.
     fn single_active_open(self, next: State) -> Bool {
-        !any local: Peer, remote: Peer {
+        !exists local: Peer, remote: Peer {
             local != remote
                 && (self.connstate[local] == Closed && next == self.active_opened(local, remote)
                     || self.connstate[local] == Closed && next == self.passive_opened(local)

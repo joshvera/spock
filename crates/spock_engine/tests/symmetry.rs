@@ -230,7 +230,7 @@ fn a_false_assumption_comes_before_what_the_symmetry_refuses() {
     let body = format!(
         "const LEADER: Proc = choose p: Proc {{ true }};
         fn everyone_leads() -> Bool {{ all p: Proc {{ p == LEADER }} }}
-        fn someone_leads() -> Bool {{ any p: Proc {{ p == LEADER }} }}
+        fn someone_leads() -> Bool {{ exists p: Proc {{ p == LEADER }} }}
         {}
         fn someone_enters() -> Temporal {{ eventually(|s: State| !s.nobody_critical()) }}
     }}",
@@ -317,7 +317,12 @@ const CHOICE: &str = "type Proc;
 /// the same class: every report must be the one-worker report.
 fn check_racing(program: &Program) -> Report {
     use spock_engine::{Options, check};
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(100_000) };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: Some(100_000),
+        expected_distinct: None,
+    };
     let one = check(program, &options(1));
     let summary = |r: &Report| (r.distinct, r.generated, r.depth, r.outcome.clone());
     for workers in [2, 4, 8, 12] {
@@ -447,7 +452,7 @@ fn whether_a_state_errors_doesnt_depend_on_the_names_of_its_atoms() {
     // error the plain model does (RFD0007, "Evaluation order").
     for holds in [
         "!(all p: P { self.m[p] == 0 })",
-        "any p: P { self.m[p] == 1 }",
+        "exists p: P { self.m[p] == 1 }",
         "(choose p: P { self.m[p] == 1 }) in self.m.keys()",
         "enabled(self.probe())",
     ] {

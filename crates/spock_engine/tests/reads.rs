@@ -158,6 +158,7 @@ fn a_constant_predicate_is_still_checked_on_initial_states() {
                 action: None,
                 state: spock_ir::Seen::Unknown,
                 stutter: false,
+                derived: spock_ir::Seen::Unknown,
             }],
             ..Default::default()
         },

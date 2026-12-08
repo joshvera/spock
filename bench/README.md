@@ -1,5 +1,12 @@
 # Benchmarks
 
+The saved datasets below belong to their named commits and machines, not to unreleased
+main or a future release. No fresh timings are implied by a documentation update.
+For new correctness/benchmark harnesses, distinguish the actual engine report from suite
+expectation grading: main's `check`/`prove --ignore-expect` retains raw exits; default suite
+success may include an expected counterexample. Keep that capability probe outside timed
+regions when comparing an older binary, and match the spec syntax to each build.
+
 `run.ts` answers one question: how long do `spock check` and TLC take to check the same model,
 on one worker and on every core, and do they agree? The models are the ports in
 `specs/pairs.json`; TLC checks the TLA+ spec each was ported from, with its config. TLC is the

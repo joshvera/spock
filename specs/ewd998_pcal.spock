@@ -143,7 +143,7 @@ impl State {
 
     // EWD998PCal's token: the node whose messages have the token, and its sum and color.
     fn token(self) -> ewd998::Token {
-        let pos = choose n: Node { any m in self.network[n].keys() { m != Pl } };
+        let pos = choose n: Node { exists m in self.network[n].keys() { m != Pl } };
         let tok = choose m in self.network[pos].keys() { m != Pl };
         match tok {
             Tok { q, color } => ewd998::Token { pos, q, color },

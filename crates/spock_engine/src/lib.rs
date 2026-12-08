@@ -2,7 +2,6 @@
 //! register bytecode over machine words, and checks it breadth first on every core, with one
 //! lock-free set of the states seen so far.
 
-pub mod conditions;
 pub mod cover;
 pub mod hash;
 pub mod probability;
@@ -167,18 +166,7 @@ pub fn validate_on(
     options: &trace::Options,
     backend: Backend,
 ) -> trace::Report {
-    crate::trace::validate(program, trace, options, backend).0
-}
-
-/// [`validate`], and each arm of the model's decisions with whether a step the check computed
-/// took it ([`trace::Arms`]).
-pub fn validate_arms(
-    program: &spock_ir::Program,
-    trace: &spock_ir::Trace,
-    options: &trace::Options,
-) -> (trace::Report, trace::Arms) {
-    let options = trace::Options { arms: true, ..options.clone() };
-    crate::trace::validate(program, trace, &options, Backend::default())
+    crate::trace::validate(program, trace, options, backend)
 }
 
 /// Checks several logs of one run against `program`'s model (RFD0008, slice 3): whether some

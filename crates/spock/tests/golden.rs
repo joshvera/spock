@@ -13,9 +13,9 @@ const CASES: &[(&str, &[&str])] = &[
     ("invariant_two_procs", &["specs/lost_update.spock", "--model", "two_procs"]),
     (
         "ok_cover_all_families",
-        &["specs/lost_update.spock", "--model", "one_proc", "--cover", "guards,conditions,writes"],
+        &["specs/lost_update.spock", "--model", "one_proc", "--cover", "guards,writes"],
     ),
-    ("ok_cover_lock", &["specs/lock.spock", "--cover", "guards,conditions,writes"]),
+    ("ok_cover_lock", &["specs/lock.spock", "--cover", "guards,writes"]),
     ("error_undefined", &["crates/spock/tests/fixtures/causes.spock", "--model", "undefined"]),
     ("error_limit", &["crates/spock/tests/fixtures/causes.spock", "--model", "limit"]),
     (
@@ -47,7 +47,7 @@ fn check_json_matches_the_golden_files() {
             .current_dir(root)
             .arg("check")
             .args(*args)
-            .args(["--json", "--no-cache", "--workers", "1"])
+            .args(["--json", "--no-cache", "--workers", "1", "--ignore-expect"])
             .output()
             .expect("spock runs");
         let mut report: Value = serde_json::from_slice(&out.stdout)

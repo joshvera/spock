@@ -386,12 +386,12 @@ impl Parser {
 
     fn use_item(&mut self) -> Result<UseItem> {
         let start = self.expect_kw(Keyword::Use)?;
-        let file = self.ident("a file's name, without `.spock`")?;
+        let module = self.module_path()?;
         let alias = if self.eat_kw(Keyword::As) { Some(self.ident("a name")?) } else { None };
         let mut givens = Vec::new();
         if !self.at(Punct::LBrace) {
             let end = self.expect(Punct::Semi).map_err(|_| self.unexpected("`{` or `;`"))?;
-            return Ok(UseItem { file, alias, givens, span: start.to(end) });
+            return Ok(UseItem { module, alias, givens, span: start.to(end) });
         }
         self.bump();
         {
@@ -414,7 +414,37 @@ impl Parser {
                 }
             }
         }
-        Ok(UseItem { file, alias, givens, span: start.to(self.prev_span()) })
+        Ok(UseItem { module, alias, givens, span: start.to(self.prev_span()) })
+    }
+
+    /// `consensus` or `lib/paxos`: a module's path from the source root (RFD0020).
+    fn module_path(&mut self) -> Result<ModulePath> {
+        const WHAT: &str = "a module's path from the root, as `lib/a`";
+        let mut segments = vec![self.module_segment(WHAT)?];
+        while self.eat(Punct::Slash) {
+            segments.push(self.module_segment("a directory or file name after `/`")?);
+        }
+        if self.at(Punct::Dot) {
+            return Err(Diagnostic::new(
+                self.span(),
+                "a module path separates its names with `/` and leaves out `.spock`: write `use lib/a;`",
+            ));
+        }
+        let span = segments[0].span.to(self.prev_span());
+        let file = segments.pop().ok_or_else(|| self.unexpected(WHAT))?;
+        Ok(ModulePath { dirs: segments, file, span })
+    }
+
+    /// One name of a module path. `..`, `.` and a leading `/` would leave the root, which a
+    /// module path never does.
+    fn module_segment(&mut self, what: &str) -> Result<Ident> {
+        if self.at(Punct::Slash) || self.at(Punct::Dot) || self.at(Punct::DotDot) {
+            return Err(Diagnostic::new(
+                self.span(),
+                "a module path names a file under the root, without `/` first, `.` or `..`: write `use lib/a;`",
+            ));
+        }
+        self.ident(what)
     }
 
     fn spec_item(&mut self) -> Result<SpecItem> {
@@ -528,8 +558,31 @@ impl Parser {
         let start = self.expect_kw(Keyword::Struct)?;
         let name = self.ident("the struct's name")?;
         self.expect(Punct::LBrace)?;
-        let fields = self.list(Punct::Comma, Punct::RBrace, |p| p.field_decl())?;
-        Ok(StructItem { name, fields, span: start.to(self.prev_span()) })
+        let (mut fields, mut derived) = (Vec::new(), Vec::new());
+        for (field, value) in self.list(Punct::Comma, Punct::RBrace, |p| {
+            let field = p.field_decl()?;
+            let value = if p.eat(Punct::Eq) { Some(p.expr()?) } else { None };
+            Ok((field, value))
+        })? {
+            match value {
+                None => fields.push(field),
+                // `name: T = value` is the method `fn name(self) -> T { value }` (F0012).
+                Some(value) => {
+                    let span = field.span.to(value.span);
+                    let body = Block { stmts: Vec::new(), span: value.span, tail: Box::new(value) };
+                    derived.push(FnItem {
+                        kind: FnKind::Fn,
+                        name: field.name,
+                        self_param: Some(field.span),
+                        params: Vec::new(),
+                        ret: field.ty,
+                        body,
+                        span,
+                    });
+                }
+            }
+        }
+        Ok(StructItem { name, fields, derived, span: start.to(self.prev_span()) })
     }
 
     fn impl_item(&mut self) -> Result<ImplItem> {
@@ -1106,6 +1159,18 @@ impl Parser {
                 self.bump();
                 self.random(start)
             }
+            // `sum` is a keyword only before a binder: `sum x in s { .. }`, `sum x: T { .. }`.
+            Tok::Ident(ref name)
+                if name == "sum"
+                    && matches!(self.peek_at(1), Tok::Ident(_))
+                    && matches!(
+                        self.peek_at(2),
+                        Tok::Keyword(Keyword::In) | Tok::Punct(Punct::Colon)
+                    ) =>
+            {
+                self.bump();
+                self.quant(Quant::Sum, start)
+            }
             Tok::Ident(_) => {
                 let path = self.path("a name")?;
                 if self.at(Punct::LBrace) && !r.no_struct {
@@ -1131,7 +1196,25 @@ impl Parser {
             }
             Tok::Punct(Punct::LBracket) => {
                 self.bump();
-                let items = self.list(Punct::Comma, Punct::RBracket, |p| p.expr())?;
+                if self.eat(Punct::RBracket) {
+                    return Ok(expr(ExprKind::Seq(Vec::new()), self.prev_span()));
+                }
+                let first = self.expr()?;
+                if self.eat_kw(Keyword::For) {
+                    let binders = self.binders()?;
+                    let filter =
+                        if self.eat_kw(Keyword::If) { Some(Box::new(self.expr()?)) } else { None };
+                    let end = self.expect(Punct::RBracket)?;
+                    let kind = ExprKind::SeqOf { value: Box::new(first), binders, filter };
+                    return Ok(expr(kind, end));
+                }
+                let mut items = vec![first];
+                if self.eat(Punct::Comma) {
+                    items.extend(self.list(Punct::Comma, Punct::RBracket, |p| p.expr())?);
+                } else {
+                    self.expect(Punct::RBracket)
+                        .map_err(|_| self.unexpected("`,`, `for` or `]`"))?;
+                }
                 Ok(expr(ExprKind::Seq(items), self.prev_span()))
             }
             Tok::Punct(Punct::LBrace) => {
@@ -1149,19 +1232,13 @@ impl Parser {
                 self.bump();
                 self.quant(Quant::Choose, start)
             }
+            Tok::Keyword(Keyword::Exists) => {
+                self.bump();
+                self.quant(Quant::Exists, start)
+            }
             Tok::Keyword(Keyword::Any) => {
                 self.bump();
-                if self.eat(Punct::LBrace) {
-                    let branches = self.list(Punct::Comma, Punct::RBrace, |p| p.branch())?;
-                    if branches.is_empty() {
-                        return Err(Diagnostic::new(
-                            start.to(self.prev_span()),
-                            "`any { }` needs a branch",
-                        ));
-                    }
-                    return Ok(expr(ExprKind::AnyOf(branches), self.prev_span()));
-                }
-                self.quant(Quant::Any, start)
+                self.any(start)
             }
             _ => Err(self.unexpected("an expression")),
         }
@@ -1356,6 +1433,50 @@ impl Parser {
         let set = Box::new(self.binary(DOMAIN_LEVEL, NO_STRUCT)?);
         let outcome = self.block()?;
         Ok(Expr { span: start.to(outcome.span), kind: ExprKind::Random { name, set, outcome } })
+    }
+
+    /// After `any`: `any { a, b }`, `any binders { a, b }` or `any binders { ..; step }`.
+    fn any(&mut self, start: Span) -> Result<Expr> {
+        let binders = if self.at(Punct::LBrace) { Vec::new() } else { self.binders()? };
+        let open = self.expect(Punct::LBrace)?;
+        let body = if binders.is_empty() {
+            AnyBody::Arms(self.any_arms(start)?)
+        } else {
+            self.with_depth(open, "expression", COST_BLOCK, |p| p.bound_any_body(open))?
+        };
+        Ok(Expr { kind: ExprKind::Any { binders, body }, span: start.to(self.prev_span()) })
+    }
+
+    /// After `any {`: at least one arm.
+    fn any_arms(&mut self, start: Span) -> Result<Vec<Expr>> {
+        let arms = self.list(Punct::Comma, Punct::RBrace, |p| p.branch())?;
+        if arms.is_empty() {
+            return Err(Diagnostic::new(start.to(self.prev_span()), "`any { }` needs a branch"));
+        }
+        Ok(arms)
+    }
+
+    /// After `any binders {`: a block, which a single step is too, or arms separated by
+    /// commas. A `{` first starts a block arm, as after `=>`.
+    fn bound_any_body(&mut self, open: Span) -> Result<AnyBody> {
+        if self.at_kw(Keyword::Let) || self.at_kw(Keyword::Require) || self.at(Punct::RBrace) {
+            return Ok(AnyBody::Block(self.block_rest(open)?));
+        }
+        let first = self.branch()?;
+        if self.eat(Punct::RBrace) {
+            let span = open.to(self.prev_span());
+            return Ok(AnyBody::Block(Block { stmts: Vec::new(), tail: Box::new(first), span }));
+        }
+        if self.at(Punct::Semi) {
+            return Err(Diagnostic::new(
+                self.span(),
+                "only `let` and `require` end with `;`: a block ends with its value",
+            ));
+        }
+        self.expect(Punct::Comma).map_err(|_| self.unexpected("`,` or `}`"))?;
+        let mut arms = vec![first];
+        arms.extend(self.list(Punct::Comma, Punct::RBrace, |p| p.branch())?);
+        Ok(AnyBody::Arms(arms))
     }
 
     fn quant(&mut self, quant: Quant, start: Span) -> Result<Expr> {

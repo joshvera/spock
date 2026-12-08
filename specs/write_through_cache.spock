@@ -184,7 +184,7 @@ impl State {
     // LiveWriteThroughCache's QCond: the queue is full or holds a read.
     fn q_cond(self) -> Bool {
         self.mem_q.len() == Q_LEN
-            || any (q, r) in self.mem_q.elements() {
+            || exists (q, r) in self.mem_q.elements() {
                 match r {
                     Rd { adr } => true,
                     Wr { adr, val } => false,

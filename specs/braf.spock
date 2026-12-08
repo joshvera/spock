@@ -211,7 +211,7 @@ impl State {
     }
 
     fn inv5(self) -> Bool {
-        any i in self.buffered_indexes() { self.disk_f(i) != self.buff[i - self.lo] }
+        exists i in self.buffered_indexes() { self.disk_f(i) != self.buff[i - self.lo] }
             ==> self.dirty
     }
 
@@ -269,7 +269,7 @@ impl State {
     // A write of some of the data, at least one cell.
     fn write_at_most_correct(self, next: State) -> Bool {
         all len in 1..=MAX_OFFSET, data in raf::arrays(len) {
-            steps_to(self.write_at_most(data), next) ==> any written in 1..=len {
+            steps_to(self.write_at_most(data), next) ==> exists written in 1..=len {
                 steps_to(self.as_raf().write(raf::slice(data, 0, written)), next.as_raf())
             }
         }

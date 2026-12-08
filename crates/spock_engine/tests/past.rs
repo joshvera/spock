@@ -70,7 +70,8 @@ const SOURCE: &str = r#"
 fn compare(model: &str, max_distinct: Option<u64>) -> Report {
     let program = load(SOURCE, model);
     assert_eq!(program.validate(), Ok(()));
-    let options = |workers| Options { workers, progress: false, max_distinct };
+    let options =
+        |workers| Options { workers, progress: false, max_distinct, expected_distinct: None };
     let vm = check_on(&program, &options(1), Backend::Vm);
     let native = check_on(&program, &options(4), Backend::MachineCode);
     assert_eq!(vm.outcome, native.outcome);
@@ -148,7 +149,7 @@ fn limits_errors_and_other_temporal_failures_leave_past_unchecked() {
 }
 
 #[test]
-fn refuses_model_combinations_and_traces_leave_past_unchecked() {
+fn refuses_model_combinations_and_trace_mode() {
     for (model, why) in [
         ("state_cut", "constraints"),
         ("step_cut", "constraints"),
@@ -166,8 +167,10 @@ fn refuses_model_combinations_and_traces_leave_past_unchecked() {
     }
     let program = load(SOURCE, "cap");
     let session = trace::Session::open_on(&program, &trace::Options::default(), Backend::Vm);
-    // A trace doesn't decide a past property: it lists it as unchecked and checks the rest.
-    assert!(session.is_ok());
+    // A run can refute a past property and the trace check doesn't monitor it, so it refuses
+    // the model rather than list the property and pass a refuting run (RFD0008).
+    assert!(matches!(session, Err(trace::Outcome::Error { message, .. })
+        if message.contains("trace checking does not check past properties")));
     let unchecked = trace::unchecked(&program);
     assert!(unchecked.iter().all(|u| u.needs == trace::Needs::Past));
     assert!(!unchecked.is_empty());

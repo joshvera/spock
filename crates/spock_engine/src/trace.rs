@@ -30,7 +30,7 @@ pub use logs::{Cut, LogsReport, Search, Stats};
 use crate::{
     Backend,
     clock::Instant,
-    code::{Arg, Compiled, Fields, Site},
+    code::{Arg, Compiled, Fields, Param, Site},
     compile::compile,
     layout::Domain,
     order::cmp,
@@ -56,14 +56,11 @@ pub struct Options {
     /// The most states the run may be in at an event. Past it the check stops with an error:
     /// the trace says too little to tell the states apart.
     pub max_states: usize,
-    /// Compile the arms of the model's decisions (`docs/design/arms.md`), for
-    /// [`crate::validate_arms`].
-    pub arms: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_states: 1_000_000, arms: false }
+        Options { max_states: 1_000_000 }
     }
 }
 
@@ -296,6 +293,9 @@ pub enum Select {
     Key(Value),
     /// A position in a sequence, from 0.
     Item(u32),
+    /// First on a path into the state's derived fields (F0012): the rest of the path is in
+    /// the state's observed type ([`spock_ir::Derived`]), not the state's.
+    Observed,
 }
 
 /// How many of the states before an event a divergence says why the event fails from.
@@ -432,7 +432,7 @@ pub(crate) fn validate(
     trace: &Trace,
     options: &Options,
     backend: Backend,
-) -> (Report, Arms) {
+) -> Report {
     let started = Instant::now();
     // As the search does: deep recursion in a spec needs a big stack, and a panic is a bug
     // in the engine, reported as an error.
@@ -440,14 +440,9 @@ pub(crate) fn validate(
     joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
         let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
-        (failure(started, outcome), Vec::new())
+        failure(started, outcome)
     })
 }
-
-/// Each arm of the model's decisions, and whether a step the check computed took it. The
-/// check computes `next` from every state the run could be in, so `true` over-approximates
-/// "a step of a behavior matching the trace took it"; `false` is exact: no candidate step did.
-pub type Arms = Vec<(crate::report::Arm, bool)>;
 
 fn failure(started: Instant, outcome: Outcome) -> Report {
     Report { matched: 0, most: 0, generated: 0, elapsed: started.elapsed(), outcome }
@@ -459,19 +454,18 @@ fn run(
     options: &Options,
     started: Instant,
     backend: Backend,
-) -> (Report, Arms) {
+) -> Report {
     if trace.events.is_empty() {
         let message = "the trace has no events".into();
         let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
-        return (failure(started, outcome), Vec::new());
+        return failure(started, outcome);
     }
     // `validate` runs this on a big stack already.
     let (model, progress) = &mut match Session::open_here(program, options, backend) {
         Ok(opened) => opened,
-        Err(outcome) => return (failure(started, outcome), Vec::new()),
+        Err(outcome) => return failure(started, outcome),
     };
-    let report = matched(trace, model, progress, started);
-    (report, if options.arms { model.compiled.code.arm_hits() } else { Vec::new() })
+    matched(trace, model, progress, started)
 }
 
 /// [`run`]'s check of the events, on the opened model.
@@ -613,6 +607,11 @@ impl Model {
             any_hidden: self.any_hidden,
             steps: &self.steps,
             max_states: self.max_states,
+            observe: self
+                .program
+                .derived
+                .as_ref()
+                .and_then(|d| self.compiled.params.get(&d.observe)),
         };
         Check { m, nodes, generated, most }
     }
@@ -734,15 +733,30 @@ impl Session {
         let log2 = tests::FIRST_LOG2.get().unwrap_or(SESSION_FIRST_LOG2);
         let store = Store::try_new(log2, 1).map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
+        // A finite run can refute a past property (`always` of `once`, `since`, ...) and the
+        // `always` parts of a branching one, but this check doesn't monitor them yet. Passing
+        // the run with the property listed as unchecked would call a refuted run a match, so
+        // these stay refused (RFD0008, what a trace checks).
+        for (needs, kind) in [(Needs::Past, "past"), (Needs::Branching, "branching")] {
+            if lowered.unchecked.iter().any(|u| u.needs == needs) {
+                return Err(error(
+                    format!(
+                        "trace checking does not check {kind} properties; run `spock check` instead"
+                    ),
+                    Some(program.model.span),
+                ));
+            }
+        }
         let (mut program, initial) = (lowered.program.into_owned(), lowered.initial);
-        let mut fns = Vec::new();
-        let owed = owes::lower(&mut program, &mut fns);
         let mut heap = Heap::new(store.writer(0));
-        let compiled =
-            match compile(&program, &initial, &fns, &mut heap, backend, options.arms, None) {
-                Ok(compiled) => compiled,
-                Err(err) => return Err(error(err.message, err.span)),
-            };
+        // A trace that sees derived fields (F0012) compares them with the state's observed
+        // value, which `observe` computes; `owes` adds the system's fairness (F0010).
+        let mut fns: Vec<_> = program.derived.iter().map(|d| (d.observe, 1, 0)).collect();
+        let owed = owes::lower(&mut program, &mut fns);
+        let compiled = match compile(&program, &initial, &fns, &mut heap, backend, false, None) {
+            Ok(compiled) => compiled,
+            Err(err) => return Err(error(err.message, err.span)),
+        };
         // The actions that name a step: those `next` reaches through calls on `self` in tail
         // position, the innermost and each on the way to it. An event, or `hidden`, naming
         // another would match no step.
@@ -878,9 +892,17 @@ impl Session {
     }
 
     /// Forgets every event pushed, keeping the compiled model: the session is as
-    /// [`Session::open`] made it, for the next run. Values the events saw stay interned.
+    /// [`Session::open`] made it, for the next run. Values the events saw stay interned, so a
+    /// session that runs for long grows: [`Session::interned`] says by how much, and a caller
+    /// opens a new session to release them.
     pub fn reset(&mut self) {
         self.progress = Progress::new(self.model.compiled.vars);
+    }
+
+    /// How many values the session's store holds: the model's, and every one its runs
+    /// interned since it opened, which [`Session::reset`] keeps.
+    pub fn interned(&self) -> usize {
+        self.model.store.len()
     }
 
     /// Whether the input `event` names is enabled in the states the run could be in, as a
@@ -1129,7 +1151,7 @@ impl Progress {
             }
         };
         for &from in &closure {
-            match check.takes(heap, vm, i, from) {
+            match check.takes(heap, vm, checks, i, from) {
                 Ok(takes) => enabled.push(takes),
                 Err(stop) => {
                     stopped = Some(check.stopped(i, stop));
@@ -1330,6 +1352,8 @@ struct Line {
     /// For a line of the system's own log: the line, interned, for the model's `log` action.
     mapped: Option<Word>,
     state: StatePat,
+    /// What the event saw of the state's derived fields (F0012), in its observed type.
+    derived: Option<Pat>,
     /// Matches only a stutter (F0004): no step of `next`, even one that changes nothing.
     stutter: bool,
 }
@@ -1348,6 +1372,7 @@ struct Reader<'a, 'h, 's> {
 impl Reader<'_, '_, '_> {
     fn line(&mut self, event: &Event, first: bool) -> Result<Line, String> {
         let state = self.state(&event.state)?;
+        let derived = self.derived(&event.derived)?;
         // The first event's action is the model's `init`, if it names one: every initial
         // state is a step of it.
         if let Some((id, args)) = &event.action
@@ -1362,7 +1387,7 @@ impl Reader<'_, '_, '_> {
                 return Err("a line of the system's log is one whole value".into());
             };
             let word = self.word(value, ty)?;
-            return Ok(Line { action: None, mapped: Some(word), state, stutter: false });
+            return Ok(Line { action: None, mapped: Some(word), state, derived, stutter: false });
         }
         let action = match &event.action {
             Some((id, args)) if !first => {
@@ -1381,7 +1406,27 @@ impl Reader<'_, '_, '_> {
             }
             _ => None,
         };
-        Ok(Line { action, mapped: None, state, stutter: event.stutter })
+        Ok(Line { action, mapped: None, state, derived, stutter: event.stutter })
+    }
+
+    /// What an event saw of the derived fields (F0012), as a pattern of the state's observed
+    /// value.
+    fn derived(&mut self, seen: &Seen) -> Result<Option<Pat>, String> {
+        if seen.is_unknown() {
+            return Ok(None);
+        }
+        let program = self.program;
+        let observed = program.derived.as_ref().and_then(|d| {
+            let state = program.tys.iter().position(|t| *t == Type::Def(program.state))?;
+            d.observed(Ty(state as u32))
+        });
+        let Some(ty) = observed else {
+            return Err("the event sees derived fields, and the state holds none".into());
+        };
+        Ok(match self.pat(seen, ty)? {
+            Pat::Any => None,
+            pat => Some(pat),
+        })
     }
 
     fn arg(&mut self, seen: &Seen, ty: Ty) -> Result<ArgPat, String> {
@@ -1495,7 +1540,8 @@ impl Reader<'_, '_, '_> {
 ///
 /// Not whether an integer is within its range, or a map's key within its key type: a state
 /// with one that isn't is outside its types, which is the model's to say, and its word is
-/// still an integer's.
+/// still an integer's. A `Nat` is different: no `Nat` is ever negative, which the engine relies
+/// on (RFD0018), so a negative one doesn't fit.
 fn fits(program: &Program, value: &Value, ty: Ty) -> bool {
     let all = |values: &[Value], fields: &[spock_ir::Field]| {
         values.len() == fields.len()
@@ -1504,6 +1550,7 @@ fn fits(program: &Program, value: &Value, ty: Ty) -> bool {
     match (value, program.ty(ty)) {
         (Value::Bool(_), Type::Bool) => true,
         (Value::Int(_), Type::Int | Type::Range { .. }) => true,
+        (Value::Int(n), Type::Nat) => *n >= 0,
         (Value::BitVec(v), Type::BitVec(ty)) => v.ty() == *ty,
         (Value::Atom(of, i), Type::Def(id)) => {
             of == id
@@ -1735,6 +1782,30 @@ struct Matcher<'a, 's> {
     /// Whether each action names a step of `next`, by index.
     steps: &'a [bool],
     max_states: usize,
+    /// The function that computes a state's derived fields (F0012), if it has any.
+    observe: Option<&'a Param>,
+}
+
+impl<'s> Matcher<'_, 's> {
+    /// Whether the state in `slots` matches what event `line` saw: its stored fields, and
+    /// then its derived ones (F0012), which `checks` computes. A state outside its types is
+    /// left to [`outside`], which reports it.
+    fn sees(
+        &self,
+        heap: &mut Heap<'s>,
+        checks: &mut Vm<'_, 's>,
+        slots: &[Word],
+        overflow: Option<&[Option<Word>]>,
+        line: &Line,
+    ) -> Result<bool, Error> {
+        if !self.state_matches(slots, overflow, &line.state) {
+            return Ok(false);
+        }
+        let (Some(pat), None) = (&line.derived, overflow) else { return Ok(true) };
+        let Some(observe) = self.observe else { return Ok(false) };
+        let w = checks.value_with(heap, observe, &[], slots, None)?;
+        Ok(word_matches(self.store, w, pat))
+    }
 }
 
 impl Matcher<'_, '_> {
@@ -1825,8 +1896,39 @@ impl Matcher<'_, '_> {
         .collect()
     }
 
-    /// Where the state in `slots` differs from `pat`.
-    fn differences(&self, heap: &mut Heap, slots: &[Word], pat: &StatePat) -> Vec<Difference> {
+    /// Where the state in `slots` differs from what event `line` saw of it: its stored
+    /// fields, then its derived ones (F0012), which `vm` computes.
+    fn differences<'s>(
+        &self,
+        heap: &mut Heap<'s>,
+        vm: &mut Vm<'_, 's>,
+        slots: &[Word],
+        line: &Line,
+    ) -> Vec<Difference> {
+        let mut out = self.stored_differences(heap, slots, &line.state);
+        if let (Some(pat), Some(observe), Some(ty)) = (&line.derived, self.observe, self.observed())
+            && let Ok(w) = vm.value_with(heap, observe, &[], slots, None)
+        {
+            let mut path = vec![Select::Observed];
+            self.diff(w, pat, ty, &mut path, &mut out);
+        }
+        out
+    }
+
+    /// The state's observed type (F0012), if it holds derived fields.
+    fn observed(&self) -> Option<Ty> {
+        let program = self.program;
+        let state = program.tys.iter().position(|t| *t == Type::Def(program.state))?;
+        program.derived.as_ref()?.observed(Ty(state as u32))
+    }
+
+    /// Where the stored fields of the state in `slots` differ from `pat`.
+    fn stored_differences(
+        &self,
+        heap: &mut Heap,
+        slots: &[Word],
+        pat: &StatePat,
+    ) -> Vec<Difference> {
         let layout = &self.compiled.code.layout;
         let fields = self.program.state_fields();
         let (mut out, mut path) = (Vec::new(), Vec::new());
@@ -2039,9 +2141,10 @@ impl<'s> Check<'_, 's> {
         grow(m.store).map_err(|error| Stop::Spec { error, from: None })?;
         let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
             *generated += 1;
-            if !firsts.iter().all(|&i| m.state_matches(state, emitted.overflow, &m.lines[i].state))
-            {
-                return Ok(true);
+            for &i in firsts {
+                if !m.sees(heap, checks, state, emitted.overflow, &m.lines[i])? {
+                    return Ok(true);
+                }
             }
             if let Some(name) = outside(m, heap.store, state, None, emitted.overflow) {
                 stop = Some(Stop::Outside { name, from: None });
@@ -2123,6 +2226,7 @@ impl<'s> Check<'_, 's> {
         &mut self,
         heap: &mut Heap<'s>,
         vm: &mut Vm<'_, 's>,
+        checks: &mut Vm<'_, 's>,
         i: usize,
         from: u32,
     ) -> Result<bool, Stop> {
@@ -2132,7 +2236,7 @@ impl<'s> Check<'_, 's> {
         let cur: Vec<Word> = self.nodes.slots(from).to_vec();
         let (generated, mut args, mut found) = (&mut self.generated, Vec::new(), false);
         grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
-        let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
+        let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
             *generated += 1;
             let site = m.site(emitted.site);
             if site.names().all(|(a, ..)| a != *action) {
@@ -2141,7 +2245,7 @@ impl<'s> Check<'_, 's> {
             args_of(site, emitted.regs, &mut args);
             let overflow = emitted.overflow;
             found = m.named_by(site, &args, &cur, succ, overflow, *action, pats)
-                && m.state_matches(succ, overflow, &line.state);
+                && m.sees(heap, checks, succ, overflow, line)?;
             Ok(!found)
         });
         if let Err(error) = run {
@@ -2244,9 +2348,12 @@ impl<'s> Check<'_, 's> {
             };
             for (h, &i) in heads.iter().enumerate() {
                 let line = &m.lines[i];
+                let sees = m
+                    .sees(heap, checks, &cur, None, line)
+                    .map_err(|error| Stop::Spec { error, from: Some(from) })?;
                 if line.action.is_none()
                     && mapped(h, &cur)
-                    && m.state_matches(&cur, None, &line.state)
+                    && sees
                     && !in_after[h].contains(&cur[..])
                 {
                     in_after[h].insert(Box::from(&cur[..]));
@@ -2283,7 +2390,7 @@ impl<'s> Check<'_, 's> {
                             m.named_by(site, &args, &cur, succ, overflow, *action, pats)
                         })
                         && mapped(h, succ)
-                        && m.state_matches(succ, overflow, &line.state);
+                        && m.sees(heap, checks, succ, overflow, line)?;
                     if matched[h] && first.is_none() {
                         first = Some(i as u32);
                     }
@@ -2381,9 +2488,13 @@ impl<'s> Check<'_, 's> {
                 for chain in std::mem::take(&mut chains[h]) {
                     let line = &m.lines[i];
                     let last = chain.last().expect("a chain has steps");
-                    if in_after[h].contains(&last.slots)
-                        || !m.state_matches(&last.slots, None, &line.state)
-                    {
+                    if in_after[h].contains(&last.slots) {
+                        continue;
+                    }
+                    let sees = m
+                        .sees(heap, checks, &last.slots, None, line)
+                        .map_err(|error| Stop::Spec { error, from: Some(from) })?;
+                    if !sees {
                         continue;
                     }
                     let hopped = hops(m, heap, vm, &mut self.generated, &mut next_of, &cur, &chain);
@@ -2464,7 +2575,7 @@ impl<'s> Check<'_, 's> {
         let line = &m.lines[first];
         let closest = states
             .iter()
-            .map(|state| (state, m.differences(heap, state, &line.state)))
+            .map(|state| (state, m.differences(heap, vm, state, line)))
             .min_by_key(|(_, differences)| differences.len());
         let why = match closest {
             None => Why::NotEnabled,
@@ -2532,7 +2643,7 @@ impl<'s> Check<'_, 's> {
             let mut closest: Option<(Option<&Succ>, Vec<Difference>)> = None;
             for candidate in succs.iter().map(Some).chain([None]) {
                 let slots = candidate.map_or(&cur[..], |s| &s.slots[..]);
-                let differences = m.differences(heap, slots, &line.state);
+                let differences = m.differences(heap, vm, slots, line);
                 if closest.as_ref().is_none_or(|(_, best)| differences.len() < best.len()) {
                     closest = Some((candidate, differences));
                 }
@@ -2565,7 +2676,7 @@ impl<'s> Check<'_, 's> {
         }
         let (succ, differences) = with_args
             .into_iter()
-            .map(|s| (s, m.differences(heap, &s.slots, &line.state)))
+            .map(|s| (s, m.differences(heap, vm, &s.slots, line)))
             .min_by_key(|(_, differences)| differences.len())
             .expect("a step with the event's arguments");
         Ok(Why::Differs { step: Some(step(succ)), differences })
@@ -2661,7 +2772,7 @@ impl<'s> Check<'_, 's> {
         self.generated += generated;
         let closest = candidates
             .into_iter()
-            .map(|(slots, step)| (step, m.differences(heap, slots, &line.state)))
+            .map(|(slots, step)| (step, m.differences(heap, vm, slots, line)))
             .min_by_key(|(_, differences)| differences.len());
         Ok(match (closest, broken, mapped.first()) {
             (Some((step, differences)), _, _) => Why::Differs { step, differences },
@@ -2793,6 +2904,7 @@ model m { init = State::init; next = State::tick; deadlock = false; }
             state: Seen::Fields(vec![Seen::Is(Value::Int(i64::from(i)))]),
             line: i + 1,
             stutter: false,
+            derived: Seen::Unknown,
         }
     }
 
@@ -2894,6 +3006,7 @@ model m { init = State::init; next = State::tick; deadlock = false; }
             ]),
             line: i + 1,
             stutter: false,
+            derived: Seen::Unknown,
         };
         // 1024 slots, filled past half within a few hundred pushes.
         FIRST_LOG2.set(Some(10));

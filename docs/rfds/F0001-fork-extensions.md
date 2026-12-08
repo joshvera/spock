@@ -19,8 +19,7 @@ Three pieces, none of which changes what a model means:
 1. **Goals from guards and writes.** `spock check --cover actions` gives a shortest behavior
    ending in each action. `--cover guards` adds, for each `require` of an action `next`
    reaches (directly, or through the actions it tail-calls), a reachable state and arguments where that guard alone is false; a `require a &&
-   b` counts as one guard per conjunct. `--cover conditions` gives the conditions of a
-   require with `||` pairs of rows that show each decides it alone, and `--cover writes` a
+   b` counts as one guard per conjunct. `--cover writes` gives a
    state where each plausible wrong write would write something else. Every goal has a
    stable `id`, and `--cases DIR` writes each reached goal as a case file: its inputs, each
    expected taken or refused. `spock cases check DIR` re-checks the cases against the spec.
@@ -196,40 +195,11 @@ so the model's states don't change.
 
 - a require that is a conjunction is one condition per conjunct: `require a && b;` gets
   the goals of `require a; require b;`, reported as parts 1 and 2 of the require.
-- a require (or conjunct) with `||` is a decision of several conditions, and
-  `--cover conditions` gives it rows: the leaves of its
-  `&&`, `||`, `==>` and `!` are its conditions (a comparison, call or quantifier is one),
-  and it gets N+1 rows of their values, the count Robin's Rule (Lee and Nam, arXiv
-  2507.14687) shows is the least unique-cause MC/DC allows, so that each condition has a
-  pair of rows differing only in it and in the outcome. Each row is a goal: a state and
-  arguments where the conditions take the row's values and the other requires hold. A row
-  whose outcome is true ends in an input the implementation must take; false, one it must
-  refuse, with the action disabled for every `any` choice. The rows are built from the
-  expression's tree: for `l && r`, `l`'s rows with a true row of `r`, then `r`'s other rows
-  with a true row of `l` (`||` the same with false rows). Conditions share state (`x == 0`
-  and `x == 1` can't both hold), so a planned row can be unreachable; for up to 6
-  conditions every row is searched for at once, and a condition whose planned pair is
-  unreachable takes another reachable pair. One with no reachable pair after a complete
-  search is reported: no test the model allows shows it matters alone. When `--max-distinct`
-  stops the search first, a row without a witness is `budget_exhausted` with the depth
-  searched, no replacement pair is taken, and nothing is said about the condition. Each decision also
-  gets masking rows, which leave out a condition the short circuit skips, searched in the
-  same search; after a complete search the form with more pairs is kept (a unique-cause row
-  can be undefined where a skipped condition is).
-  MC/DC shows each condition matters but never varies a masked one, so a condition added to
-  or dropped from a term can pass it: `a || (b && c)` implemented as `(a && c) || (b && c)`
-  differs only where `a` alone holds and `c` is false. For up to 6 conditions the rows also
-  meet MUMCUT's points (Chen and Lau, 2001), over the decision's DNF: for each term, a
-  unique true point (it alone holds) and near false points (one of its literals flipped,
-  the decision false), each with every condition outside the term at both values (MUTP,
-  MNFP, CUTPNFP). Each is met by a reachable row, added greedily, or reported as unreached.
-- conditions inside a quantifier are decisions too. A record in a set, `S { f: x, g: y }
-  in s`, is unfolded to `any v in s { v.f == x && v.g == y }`, one condition per field; and
-  each quantifier body of several conditions gets rows as a decision of its own, where a
-  row is a state with some binding of the quantifiers that lead to it taking the row's
-  values, once with the require true and once false. In `become_leader`'s
-  `all s in q { s == i || Granted { from: s, to: i, term: t } in granted }`, that asks for
-  a vote from `s` to `i` in another term: a stale vote, which a candidate must not count.
+- `--cover conditions` (MC/DC rows of each require with `||`, MUMCUT's points, and decisions
+  inside quantifiers) was built and removed (Dec 8): eval 3c (testbed RULE.md v4) found it
+  failed the pre-registered bar, upstream spock dropped it, and its goal ids depended on the
+  search budget (a run cut by `--max-distinct` then a full run conflicted, exit 21). It is
+  kept on the branch `exp/conditions`, and returns only on new evidence.
 - an action that `next` reaches only through another's tail call (a PlusCal port's labels,
   which a `process` action calls) has guards too: a trace names the step by that innermost
   action, as TLC does. Its goal is met along the path of any action that calls it, with that
@@ -324,15 +294,15 @@ Multi-Paxos `small` its reached cases repeated write cases, and under a symmetry
 reachable values unreachable. It is kept on the branch `exp/cover-values`, and returns only
 if the eval (Phase 3b of the 5/5 plan) finds a mutant writes miss and values catch.
 
-The families combine: `--cover guards,conditions,writes`. Each family is a transform that
+The families combine: `--cover guards,writes`. Each family is a transform that
 adds stutter goal actions, so they stack into one copy of the model whose states are the
 model's own, and one breadth-first search after the model's finds every family's shortest
 witnesses; `coverage.searches` is 2. Since every goal is in `Defined`, no family can stop
 the search, so there is no retry and no per-family fallback search: each family's goals are
 the ones its own `--cover` gives, and the cases `--cases DIR` writes are the same files.
 
-A cap that keeps goals out is never silent: `coverage.truncated` lists each action whose wrong writes passed the cap, and each
-decision with more than 6 conditions, where only the N+1 rows and MUMCUT's points are goals.
+A cap that keeps goals out is never silent: `coverage.truncated` lists each action whose
+wrong writes passed the cap.
 
 Each goal is a reachability question over states and arguments, so it is checked like an
 invariant: the engine looks for a state where `any args { goal }` holds and reports the
@@ -419,6 +389,14 @@ of the run up to that line, so a driver reads one format either way. A driver ke
 session per process and resets it between runs. The session reads JSON lines with
 `action`, `args` and `state` only: a log of the system's own lines (`{"line": ..}`) is
 checked whole.
+
+`reset` keeps the values the runs interned, so a session that ran for long grew without
+bound (4.9 GiB after 20,000 runs, Dec 8 review). Past `--session-values N` values interned
+since it opened (default 2^20), or after a request ran out of memory, `reset` opens a new
+session on the same model instead, recompiling it; the answers are the same
+(`tests/trace_session.rs`). A request that panics, such as no memory for a chunk of the
+store, answers an error and the session starts over the same way; the process keeps
+serving.
 
 ### Generation
 
@@ -523,8 +501,9 @@ optional `close()` tears the system down after a run, as Rust's `close` does. Wi
 `--driver` the output stays declarations only, as before.
 
 Both languages refuse a model no driver can serve (no `init` and `next`, or a random model,
-whose draws no driver chooses); a branching or past property doesn't matter, since `spock
-trace` lists it as `unchecked` and checks the rest. They refuse two model names that become one name in
+whose draws no driver chooses); a liveness property doesn't matter, since `spock trace` lists
+it as `unchecked` and checks the rest. (`spock trace` refuses a model with a branching or past
+property, RFD0008.) They refuse two model names that become one name in
 the generated code (`foo_bar` and `fooBar` in Rust) instead of emitting code that doesn't
 compile. Names the generated code uses itself are avoided: a parameter named `driver`, an
 action named `close`, a type named `Result`, a field named `crate`.

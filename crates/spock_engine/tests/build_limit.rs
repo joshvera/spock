@@ -35,7 +35,8 @@ fn check(n: i64, holds: &str, backend: Backend) -> Report {
             deadlock = false;
         }}"
     );
-    let options = Options { workers: 1, progress: false, max_distinct: Some(10) };
+    let options =
+        Options { workers: 1, progress: false, max_distinct: Some(10), expected_distinct: None };
     check_on(&load(&source, "m"), &options, backend)
 }
 

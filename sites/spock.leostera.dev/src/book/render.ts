@@ -107,9 +107,9 @@ function renderBlock(block: Block): string {
   }
   if (block.kind === 'example') {
     const path = esc(block.filename);
-    const commands = block.checks.map(({ model }) => `spock check ${block.filename} --model ${model}`);
+    const commands = block.checks.map(({ model }) => `spock check ${block.filename} --model ${model} --ignore-expect`);
     return `<section class="interlude">
-  <p>With a Spock binary built from main (not v0.12), run these checks from the repository root against <a href="https://github.com/leostera/spock/blob/main/${path}"><code>${path}</code></a>:</p>
+  <p>With a Spock binary built from main (not published 0.13.0), use raw actual-outcome reports for these teaching checks, rather than grading the model's regression expectation. Run from the repository root against <a href="https://github.com/leostera/spock/blob/main/${path}"><code>${path}</code></a>:</p>
   ${codeBlock({ look: 'terminal', text: commands.join('\n') })}
 </section>`;
   }
@@ -188,7 +188,7 @@ export function bookCover(): string {
   </section>
 
   <section class="contents" aria-labelledby="contents-heading">
-    <p>Chapters 9–12 use features on <a href="https://github.com/leostera/spock/tree/main">Spock’s main branch</a>, not in the v0.12 release. Run their examples with a Spock binary built from that checkout, from its repository root.</p>
+    <p>This draft follows <a href="https://github.com/leostera/spock/tree/main">Spock’s main branch</a>, which has changes not in the published 0.13.0 release: <code>exists</code> for Boolean questions, the <code>Nat</code> type, and <code>spock check</code> and <code>spock prove</code> grading each model against its <code>expect</code>. Run the chapters with a Spock binary built from that checkout; the <a href="https://github.com/leostera/spock/blob/main/docs/migration.md">migration guide</a> lists what changed since 0.13.0.</p>
     <h2 id="contents-heading">Contents</h2>
     <ol class="toc">
       ${rows}

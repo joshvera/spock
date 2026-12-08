@@ -1,0 +1,17 @@
+// A model whose walks break its checks (tests/walk_goals.rs): `small` fails at x = 5, which
+// every walk of `later` reaches; `start` fails at the initial state; `steady` is a step
+// property `jump` breaks.
+struct State { x: 0..9, }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action incr(self) -> State { require self.x < 8; Self { x: self.x + 1 } }
+    action jump(self) -> State { require self.x == 2; Self { x: 7 } }
+    action next(self) -> State { self.incr() }
+    action both(self) -> State { any { self.incr(), self.jump() } }
+    fn small(self) -> Bool { self.x < 5 }
+    fn start(self) -> Bool { self.x != 0 }
+    fn steady(self, next: State) -> Bool { next.x <= self.x + 1 }
+}
+model later { init = State::init; next = State::next; invariants = [State::small]; deadlock = false; }
+model initial { init = State::init; next = State::next; invariants = [State::start]; deadlock = false; }
+model stepped { init = State::init; next = State::both; step_properties = [State::steady]; deadlock = false; }

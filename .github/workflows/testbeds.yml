@@ -20,9 +20,9 @@
 #                    --no-cache prints, across edits of specs and used files, flags,
 #                    worktrees and a corrupted cache (RFD0002) (~4 min)
 #   rewrite-fuzz     redteam/engine/rewrite_fuzz.py: two meaning-preserving rewrites of each
-#                    corpus model (458 seeds, offset by the run number so each push draws
-#                    new ones) keep verdicts, counts, goals, cases and IR; its unit tests
-#                    (~4 min)
+#                    corpus model (seeds 0-457, fixed, so a push fails only on what it
+#                    changed; long-rewrite draws fresh ones nightly) keep verdicts, counts,
+#                    goals, cases and IR; its unit tests (~4 min)
 #   verdicts         same verdicts and state counts as b8f68b3 (before the perf work) on
 #                    the 14 bench models and the testbeds' models; every --cover mode with
 #                    packed seen sets off, each mode alone and all together
@@ -63,7 +63,9 @@ on:
 
 concurrency:
   group: testbeds-${{ github.ref }}-${{ inputs.long && 'long' || 'quick' }}
-  cancel-in-progress: true
+  # A pull request's new push replaces its old run; a push to the trunk runs to the end,
+  # so every trunk commit has a result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Explicit bash runs every step with -eo pipefail, so a failure piped into tee fails it.
 defaults:
@@ -77,11 +79,17 @@ env:
   BASELINE_REF: b8f68b359413164983c49b827f05b132a0475509
   # The testbeds' commits, pinned so a testbed push can't change this branch's result.
   # Bump them in the commit that needs a newer testbed.
-  TESTBED_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
-  RAFT_TESTBED_REF: 90bc4234a7c6166a7f3d28401a00d18e059c4759
+  # 9ae3b42 is 34f1f12 with the specs moved to RFD0019's `exists`, and af0021e is 90bc423
+  # with the same move (testbed branches claude/project-thread-2mekg9). 7a803cc is 9ae3b42
+  # with F0010/F0011's harness and the generated drivers' `OWN` list (testbed PR 29).
+  TESTBED_REF: 7a803cc54d10ffd989f94a57b284eba5160f8778
+  RAFT_TESTBED_REF: 0666b53bcb0805251c6e94928ff9968fc2b2b89b
+  # The testbed before that move, in the syntax b8f68b3 reads: the verdicts job runs the
+  # baseline on it and the candidate on TESTBED_REF.
+  TESTBED_BASELINE_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
   # The shrinker's golden lengths need the testbed's typed shrinker (testbed PR 14).
   # Fold into TESTBED_REF once that is past it.
-  SHRINK_TESTBED_REF: 2300350dc292012a73cc58c53c3ded4c8173a49a
+  SHRINK_TESTBED_REF: 7a803cc54d10ffd989f94a57b284eba5160f8778
 
 jobs:
   build:
@@ -333,7 +341,7 @@ jobs:
         run: SPOCK=bin/spock python3 -m unittest redteam/engine/test_rewrite_fuzz.py
       - name: Two rewrites of each corpus model
         run: |
-          python3 redteam/engine/rewrite_fuzz.py 0 458 --offset $(( ${{ github.run_number }} * 458 )) \
+          python3 redteam/engine/rewrite_fuzz.py 0 458 --offset 0 \
             --jobs 4 --spock bin/spock --out rewrite | tee rewrite.txt
       - if: always() && hashFiles('rewrite.txt') != ''
         run: |
@@ -359,6 +367,16 @@ jobs:
           repository: joshvera/conformance-testbed
           ref: ${{ env.TESTBED_REF }}
           path: testbed
+      # The specs as b8f68b3 reads them (before RFD0018/0019): the baseline checks these.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE_REF }}
+          path: baseline-src
+      - uses: actions/checkout@v4
+        with:
+          repository: joshvera/conformance-testbed
+          ref: ${{ env.TESTBED_BASELINE_REF }}
+          path: testbed-old
       - uses: actions/download-artifact@v4
         with:
           name: spock
@@ -373,6 +391,7 @@ jobs:
           python3 spock/redteam/perf/verdict_diff.py baseline/spock bin/spock \
             --root spock --workers 1,4 \
             --newer-than-baseline spock/redteam/perf/newer-than-baseline.txt \
+            --baseline-sub spock/=baseline-src/ testbed/=testbed-old/ \
             --extra testbed/specs/paxos/paxos.spock:three_acceptors \
                     testbed/specs/multipaxos/multipaxos.spock:small \
             | tee -a "$GITHUB_STEP_SUMMARY"
@@ -384,7 +403,7 @@ jobs:
           paxos=testbed/specs/paxos/paxos.spock:three_acceptors
           multipaxos=testbed/specs/multipaxos/multipaxos.spock:small
           sensor=spock/examples/sensor_trace.spock:hidden_samples
-          for cover in actions guards conditions writes actions,guards,conditions,writes; do
+          for cover in actions guards writes actions,guards,writes; do
             extra="$paxos $sensor"
             case "$cover" in *writes*) ;; *) extra="$extra $multipaxos" ;; esac
             echo "### --cover $cover" >> "$GITHUB_STEP_SUMMARY"
@@ -474,8 +493,15 @@ jobs:
         with:
           name: spock-baseline
           path: baseline
+      # The specs as b8f68b3 reads them (before RFD0018/0019): the baseline checks these.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE_REF }}
+          path: baseline-src
       - run: chmod +x bin/spock baseline/spock
-      - run: target/release/spock_oracle --spock bin/spock --baseline baseline/spock | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: |
+          target/release/spock_oracle --spock bin/spock --baseline baseline/spock \
+            --baseline-root baseline-src | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
         with:
           repository: joshvera/conformance-testbed

@@ -6,7 +6,8 @@ use spock_ir::{Event, Program, Seen};
 const BACKENDS: [Backend; 2] = [Backend::Vm, Backend::MachineCode];
 
 fn check_both(program: &Program) -> Report {
-    let options = Options { workers: 1, progress: false, max_distinct: None };
+    let options =
+        Options { workers: 1, progress: false, max_distinct: None, expected_distinct: None };
     let [vm, native] = BACKENDS.map(|b| check_on(program, &options, b));
     assert_eq!(vm.outcome, native.outcome);
     assert_eq!(
@@ -152,6 +153,7 @@ fn text_json_and_public_events_preserve_exact_types() {
                 line: 1,
                 state: Seen::Fields(vec![Seen::Is(wrong), Seen::Unknown, Seen::Unknown]),
                 stutter: false,
+                derived: Seen::Unknown,
             };
             let error = session.push(&bad).unwrap_err();
             assert!(

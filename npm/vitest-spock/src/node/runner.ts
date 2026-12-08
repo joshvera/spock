@@ -207,7 +207,8 @@ export async function runSpockCheck(
   if (bin === null) {
     throw new Error("spock binary not found (install `spock-cli` or set SPOCK_BIN)");
   }
-  const args: string[] = ["check", resolveSpecPath(spec, rootDir)];
+  // Transport reports are actual engine outcomes, not model-regression expectations.
+  const args: string[] = ["check", resolveSpecPath(spec, rootDir), "--ignore-expect"];
   if (options?.model) args.push("--model", options.model);
   if (options?.symbolic) args.push("--symbolic");
   if (options?.depth !== undefined) args.push("--depth", String(options.depth));
@@ -235,7 +236,7 @@ export async function runSpockProve(
   if (bin === null) {
     throw new Error("spock binary not found (install `spock-cli` or set SPOCK_BIN)");
   }
-  const args: string[] = ["prove", resolveSpecPath(spec, rootDir)];
+  const args: string[] = ["prove", resolveSpecPath(spec, rootDir), "--ignore-expect"];
   if (options?.model) args.push("--model", options.model);
   if (options?.solver) args.push("--solver", options.solver);
   if (options?.timeoutSeconds !== undefined) args.push("--timeout", String(options.timeoutSeconds));

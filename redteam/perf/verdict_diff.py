@@ -6,7 +6,7 @@ them.
 
     redteam/perf/verdict_diff.py BASELINE CANDIDATE [--workers 1,4] [--cover actions,guards]
         [--root SPOCK_CHECKOUT] [--extra SPEC:MODEL ...] [--timeout SECONDS]
-        [--baseline-env KEY=VALUE ...]
+        [--baseline-env KEY=VALUE ...] [--baseline-sub NEW_PREFIX=OLD_PREFIX ...]
 
 The same binary twice with `--baseline-env SPOCK_PACK=0` checks packed seen sets against
 plain ones in every mode, `--cover` included, which an older baseline may not have.
@@ -18,7 +18,10 @@ compared). Exits 1 on any difference, and on any run that errors or times out on
 side, even the same error on both (a check that never ran proves nothing). The one
 exception is `--newer-than-baseline FILE`: `SPEC_STEM:MODEL` lines (`#` comments) the
 baseline can't read because they use newer syntax; there only the candidate must succeed.
-Prints a table either way.
+Where the language changed (RFD0019's `exists`, RFD0018's `Nat`), `--baseline-sub
+NEW=OLD` runs the baseline on the same model in an older checkout instead: a spec path
+starting with NEW is read from OLD for the baseline (`spock/=baseline-src/`), so a
+migrated spec must still give its pre-migration answers. Prints a table either way.
 """
 
 import argparse
@@ -136,7 +139,22 @@ def main():
         help="file of SPEC_STEM:MODEL lines the baseline can't read; only the candidate "
         "must succeed on them",
     )
+    ap.add_argument(
+        "--baseline-sub",
+        nargs="*",
+        default=[],
+        help="NEW=OLD path prefixes: the baseline reads a spec under NEW from OLD, an "
+        "older checkout in the syntax it knows",
+    )
     a = ap.parse_args()
+    subs = [kv.split("=", 1) for kv in a.baseline_sub]
+
+    def baseline_spec(spec):
+        for new, old in subs:
+            if str(spec).startswith(new):
+                return Path(old + str(spec)[len(new):])
+        return spec
+
     newer = set()
     if a.newer_than_baseline:
         for line in Path(a.newer_than_baseline).read_text().splitlines():
@@ -159,7 +177,7 @@ def main():
     for spec, model in cases:
         for mode in modes:
             for w in workers:
-                ra, ta = run(a.baseline, spec, model, w, mode, a.timeout, base_env)
+                ra, ta = run(a.baseline, baseline_spec(spec), model, w, mode, a.timeout, base_env)
                 rb, tb = run(a.candidate, spec, model, w, mode, a.timeout)
                 ka, kb = key(ra), key(rb)
                 if f"{spec.stem}:{model}" in newer:

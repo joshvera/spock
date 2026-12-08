@@ -131,11 +131,11 @@ class Gen:
             return f"({self.bool_expr(env, d - 1)} ==> {self.bool_expr(env, d - 1)})"
         if c in (4, 5):
             v = self.var()
-            q = "all" if c == 4 else "any"
+            q = "all" if c == 4 else "exists"
             return f"{q} {v}: Node {{ {self.bool_expr(env + [v], d - 1)} }}"
         if c in (6, 7):
             v = self.var()
-            q = "all" if c == 6 else "any"
+            q = "all" if c == 6 else "exists"
             return f"{q} {v} in {self.set_expr(env, d - 1)} {{ {self.bool_expr(env + [v], d - 1)} }}"
         if c == 8:
             return f"({self.set_expr(env, d - 1)} == {self.set_expr(env, d - 1)})"
@@ -149,7 +149,7 @@ class Gen:
                 return f"({n} in {self.set_expr(env, d - 1)})"
         if c == 12 and "r" in self.fields:
             p = self.var()
-            q = r.choice(["all", "any"])
+            q = r.choice(["all", "exists"])
             return f"{q} {p} in self.r {{ {self.pair_pred(env, p, d - 1)} }}"
         if c == 13:
             # The cardinality comparisons SMT encodes exactly on unbounded sets (72c9b2a).

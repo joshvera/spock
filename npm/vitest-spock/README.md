@@ -13,6 +13,26 @@ npm install --save-dev vitest-spock spock-cli
 
 For a complete project with a spec, an implementation, and a test you can deliberately break, see the [installed consumer example](https://github.com/leostera/spock/tree/main/npm/e2e).
 
+## CLI version and model checks
+
+Keep the package and native CLI from the same release or checkout. Registry installation
+currently gives 0.13.0; unreleased main specs may use `exists`, `Nat` and rooted imports
+that older binaries cannot parse. See the [migration guide](../../docs/migration.md).
+
+Model-regression checks and runtime conformance answer different questions. On main,
+`spock check` / `prove` / `test` grade `expect`; an expected bug can pass that suite while
+its actual report remains a violation. The Node `runSpockCheck` and `runSpockProve`
+transports request `--ignore-expect` and return raw actual statuses/reports. They do not
+convert a known counterexample into an implementation pass. `runSpockTrace` and
+`toConformTo` keep trace semantics: a model's `expect` cannot waive a bad observation.
+A finite matching trace does not establish liveness, complete capture or all-runs correctness.
+
+Use `./spec` for a new project's default model directory; explicit paths such as the
+examples below remain supported. Declaring `Nat` does not make arbitrary JavaScript
+numbers nonnegative or losslessly represent integers beyond `Number.MAX_SAFE_INTEGER`.
+Observe real post-state at the step boundary, including unchanged fields; do not record
+predictions from the model as if they came from the implementation.
+
 ## Node Vitest
 
 ```ts

@@ -119,7 +119,7 @@ impl State {
         require !ps.waiting && ps.location != OnFloor(ps.destination);
         require let OnFloor(location) = ps.location;
         let call = Call { floor: location, direction: get_direction(location, ps.destination) };
-        let served = any e: Elevator {
+        let served = exists e: Elevator {
             self.can_service_call(e, call) && self.elevator_state[e].doors_open
         };
         let calls = if served {
@@ -140,7 +140,7 @@ impl State {
     action open_elevator_doors(self, e: Elevator) -> State {
         let es = self.elevator_state[e];
         require !es.doors_open;
-        require any call in self.active_elevator_calls { self.can_service_call(e, call) }
+        require exists call in self.active_elevator_calls { self.can_service_call(e, call) }
             || es.floor in es.buttons_pressed;
         let here = Call { floor: es.floor, direction: es.direction };
         Self {
@@ -223,7 +223,7 @@ impl State {
         require es.direction != Stationary && !es.doors_open && !(es.floor in es.buttons_pressed);
         require all call in self.active_elevator_calls {
             self.can_service_call(e, call)
-                ==> any e2: Elevator { e != e2 && self.can_service_call(e2, call) }
+                ==> exists e2: Elevator { e != e2 && self.can_service_call(e2, call) }
         };
         let next = self.next_floor(e);
         require 1 <= next && next <= FLOOR_COUNT;
@@ -309,7 +309,7 @@ impl State {
         // A floor's button is pressed in an elevator only if someone in it is going there.
         all e: Elevator {
             all f in self.elevator_state[e].buttons_pressed {
-                any p: Person {
+                exists p: Person {
                     self.person_state[p].location == In(e) && self.person_state[p].destination == f
                 }
             }
@@ -331,7 +331,7 @@ impl State {
         all c in CALLS {
             leads_to(
                 |s: State| c in s.active_elevator_calls,
-                |s: State| any e: Elevator { s.can_service_call(e, c) },
+                |s: State| exists e: Elevator { s.can_service_call(e, c) },
             )
         }
     }

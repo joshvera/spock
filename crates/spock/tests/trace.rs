@@ -297,7 +297,7 @@ fn a_behavior_spock_check_printed_reads_back_as_a_trace() {
         ("missionaries_and_cannibals.spock", "three_each"),
     ] {
         let path = format!("{specs}/{spec}");
-        let checked = spock(dir.path(), &["check", &path, "--model", model]);
+        let checked = spock(dir.path(), &["check", &path, "--model", model, "--ignore-expect"]);
         assert!([11, 12, 13].contains(&checked.code), "{spec}: {}", checked.stdout);
         let printed = behavior(&checked.stdout);
         assert!(!printed.is_empty(), "{spec}: {}", checked.stdout);

@@ -23,8 +23,7 @@
 use std::collections::HashSet;
 
 use spock_ir::{
-    self as ir, ActionId, BinOp, Domain, Expr, ExprKind, FnId, LocalId, Program, Temporal, Ty,
-    TypeId,
+    self as ir, ActionId, BinOp, Expr, ExprKind, FnId, LocalId, Program, Temporal, Ty, TypeId,
 };
 
 /// A `choose` the search runs over values whose type mentions a permuted type, and whose
@@ -81,7 +80,11 @@ impl<'a> Mentions<'a> {
                 continue;
             }
             match &self.program.tys[ty.index()] {
-                ir::Type::Bool | ir::Type::Int | ir::Type::Range { .. } | ir::Type::BitVec(_) => {}
+                ir::Type::Bool
+                | ir::Type::Int
+                | ir::Type::Nat
+                | ir::Type::Range { .. }
+                | ir::Type::BitVec(_) => {}
                 ir::Type::Set(t) | ir::Type::Seq(t) => todo.push(*t),
                 ir::Type::Map(k, v) => {
                     todo.push(*k);
@@ -176,7 +179,7 @@ fn reachable(program: &Program) -> (Vec<FnId>, Vec<ActionId>) {
         fns.extend(fairness.changes);
         exprs.extend(fairness.args.iter());
         for (_, domain) in &fairness.binders {
-            if let Domain::Set(set) = domain {
+            if let Some(set) = domain.expr() {
                 exprs.push(set);
             }
         }
@@ -239,7 +242,7 @@ fn temporal_roots<'a>(formula: &'a Temporal, fns: &mut Vec<FnId>, exprs: &mut Ve
             }
             Temporal::And(ps) | Temporal::Or(ps) => todo.extend(ps.iter()),
             Temporal::All(_, d, p) | Temporal::Any(_, d, p) => {
-                if let Domain::Set(set) = d {
+                if let Some(set) = d.expr() {
                     exprs.push(set);
                 }
                 todo.push(p);

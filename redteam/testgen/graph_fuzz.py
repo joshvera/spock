@@ -24,7 +24,7 @@ The oracle is a BFS over `(at, b)`. Per seed, for `--cover guards` (which implie
 - CASE: every case file replays in the oracle (each input taken or refused as it says) and
   ends at the goal; `spock cases check` accepts the directory, and refuses it once one
   input's `expect` is flipped (so the check isn't vacuous).
-- TRAP: each goal reported unreachable stays unreachable as an invariant `!(any d { goal })`
+- TRAP: each goal reported unreachable stays unreachable as an invariant `!(exists d { goal })`
   in a plain `spock check`, and one reached goal's trap is violated at its witness's depth.
 - BUDGET: with `--max-distinct` below the state count, a goal reached has the full search's
   witness, a `budget_exhausted` goal has no witness of `searched_depth` inputs or fewer, and
@@ -697,11 +697,11 @@ def goal_text(o, key):
 
 
 def trap_body(m, o, key):
-    """`!(any d { goal })`, at the states the constraints let in only: a goal is looked for at
+    """`!(exists d { goal })`, at the states the constraints let in only: a goal is looked for at
     the states the search expands (RFD0016), while an invariant is also checked at a state the
     constraints exclude (RFD0001), so the trap leaves those out."""
     n = m["n"]
-    body = f"!(any d in 0..={n - 1} {{ {goal_text(o, key)} }})"
+    body = f"!(exists d in 0..={n - 1} {{ {goal_text(o, key)} }})"
     if m.get("constraint"):
         body = f"!({m['constraint'].text}) || {body}"
     return body

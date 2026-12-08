@@ -168,10 +168,12 @@ impl Word {
 
 impl std::fmt::Debug for Word {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(n) = self.as_small() {
+            return write!(f, "{n}");
+        }
         match self.tag() {
             Tag::Bool if *self == Word::ABSENT => write!(f, "absent"),
             Tag::Bool => write!(f, "{}", self.0 == 1),
-            Tag::Int => write!(f, "{}", self.as_small().unwrap()),
             Tag::Atom => write!(f, "atom{}#{}", self.type_id(), self.index()),
             Tag::Ctor => write!(f, "ctor{}#{}", self.type_id(), self.index()),
             tag => write!(f, "{tag:?}#{}", self.id()),

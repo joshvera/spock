@@ -40,7 +40,7 @@ fn is_representation(w: Int, b: Break, s: Set<Int>, t: Set<Int>) -> Bool {
 
 fn is_solution(b: Break) -> Bool {
     all w in 1..=N {
-        any s in pieces().subsets(), t in pieces().subsets() { is_representation(w, b, s, t) }
+        exists s in pieces().subsets(), t in pieces().subsets() { is_representation(w, b, s, t) }
     }
 }
 

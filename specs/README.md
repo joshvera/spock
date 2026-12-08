@@ -4,6 +4,16 @@ Specs written in spock. Most are ports of TLA+ specs in
 [tlaplus/Examples](https://github.com/tlaplus/Examples) (MIT), each with the models of the TLC
 config it was ported from.
 
+The corpus deliberately lives in plural `specs/`; the CLI's project default is singular
+`./spec`. Select this corpus explicitly, for example `spock test specs/ --filter hanoi`.
+Current main syntax requires a CLI from the same checkout. For a published 0.13.0 binary,
+use the `v0.13.0` files instead; see the [migration guide](../docs/migration.md).
+
+Check/prove/test now share selectors and expectation grading. For raw outcomes (including
+12/13 on expected counterexamples), use `spock check FILE --model NAME --ignore-expect`.
+`spock_oracle` selects this raw interface automatically when the binary supports it;
+its comparison is of actual verdicts and states, not whether a regression was expected.
+
 `pairs.json` lists the ports for the oracle (RFD0003): each entry is a spec and model here, and
 the TLA+ spec and config it was ported from, relative to a checkout of tlaplus/Examples.
 `unported` names the properties of the config the port doesn't say yet; no pair has any now.

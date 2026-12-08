@@ -45,6 +45,25 @@ def add_common_args(ap, tool):
                     help="spock binary (default: $SPOCK or target/release/spock)")
     ap.add_argument("--out", default=None, help=f"output directory (default: target/redteam/{tool})")
 
+_RAW = {}
+
+def raw_command(cmd):
+    """Ask check/prove for actual exits; older baseline binaries already return them.
+
+    Probe once per executable, so differential runs can compare pre-RFD0021 baselines
+    without sending them an unsupported flag. Never change test/trace grading.
+    """
+    if len(cmd) < 2 or cmd[1] not in ("check", "prove") or "--ignore-expect" in cmd or "--help" in cmd:
+        return cmd
+    binary = cmd[0]
+    if binary not in _RAW:
+        try:
+            probe = subprocess.run([binary, "check", "--help"], capture_output=True, text=True, timeout=30)
+            _RAW[binary] = probe.returncode == 0 and "--ignore-expect" in probe.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            _RAW[binary] = False
+    return [*cmd, "--ignore-expect"] if _RAW[binary] else cmd
+
 def run(cmd, timeout, env=None, max_rss_mb=None):
     """Runs cmd in a process group of its own; returns (exit code or 'timeout', stdout, stderr).
 
@@ -53,7 +72,7 @@ def run(cmd, timeout, env=None, max_rss_mb=None):
     With max_rss_mb, the command is also killed once its resident memory passes that many MiB
     (polled every 0.1 s; macOS doesn't enforce `ulimit -v`), and the code is 'rss': a lowering
     that materializes 2^31 elements reaches 3 GB in 0.2 s (P1-S)."""
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    p = subprocess.Popen(raw_command(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                          start_new_session=True)
     if max_rss_mb is None:
         try:
@@ -99,11 +118,20 @@ def _kill_group(p):
     except ProcessLookupError:
         pass
 
+def without_assessment(report):
+    """An actual check/prove JSON report, without only the CLI suite-grading fields."""
+    return {key: value for key, value in report.items()
+            if key not in ("expected", "expectation_matched", "passed")}
+
 def run_json(cmd, timeout, env=None):
     """Runs a spock command with --json; returns (parsed dict or None, exit code, stderr)."""
     code, out, err = run(cmd, timeout, env)
     try:
-        return json.loads(out), code, err
+        report = json.loads(out)
+        if len(cmd) > 1 and cmd[1] in ("check", "prove") and isinstance(report, dict):
+            # Compare actual reports, including against binaries predating suite grading.
+            report = without_assessment(report)
+        return report, code, err
     except ValueError:
         return None, code, err
 

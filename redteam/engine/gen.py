@@ -218,7 +218,7 @@ class Gen:
             (sa, fa), (sb, fb) = self.gen("Set", d - 1, env), self.gen("Set", d - 1, env)
             return (f"({sa} <= {sb})", lambda e: fa(e) <= fb(e))
         if c in (9, 10):
-            q = r.choice(["all", "any"])
+            q = r.choice(["all", "exists"])
             ss, fs = self.gen("Set", d - 1, env)
             v = self.fresh()
             sp, fp = self.gen("Bool", d - 1, {**env, v: "Int"})
@@ -228,7 +228,7 @@ class Gen:
                     b = fp({**e, v: x})
                     if q == "all" and not b:
                         return False
-                    if q == "any" and b:
+                    if q == "exists" and b:
                         return True
                 return q == "all"
             return (f"({q} {v} in {self.paren(ss)} {{ {sp} }})", f)

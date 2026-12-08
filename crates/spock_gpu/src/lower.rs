@@ -61,12 +61,16 @@ const MAX_LOWER_NESTING: usize = 2_000;
 /// The corpus peaks at 115.
 const MAX_PEXPR_DEPTH: usize = 2_000;
 
-/// Combine associative short-circuiting PBinOp::And / PBinOp::Or terms into a balanced binary
-/// tree (O(log2 N) depth) while preserving exact left-to-right short-circuiting and error order.
+/// A narrow set must contain exactly one packed chunk; otherwise use the CPU backend.
+fn single_chunk(chunks: Vec<PExpr>) -> Result<PExpr, Ineligible> {
+    let [chunk] = <[PExpr; 1]>::try_from(chunks)
+        .map_err(|_| Ineligible::new("single-chunk set has the wrong number of chunks"))?;
+    Ok(chunk)
+}
+
+/// Combine associative short-circuiting terms into a balanced tree while preserving
+/// their left-to-right evaluation and error order.
 fn fold_balanced_bin(op: PBinOp, mut items: Vec<PExpr>, default: PExpr) -> PExpr {
-    if items.is_empty() {
-        return default;
-    }
     while items.len() > 1 {
         let mut next = Vec::with_capacity(items.len().div_ceil(2));
         let mut it = items.into_iter();
@@ -79,7 +83,7 @@ fn fold_balanced_bin(op: PBinOp, mut items: Vec<PExpr>, default: PExpr) -> PExpr
         }
         items = next;
     }
-    items.pop().unwrap()
+    items.pop().unwrap_or(default)
 }
 
 /// Which state buffer a scalar read targets.
@@ -415,6 +419,7 @@ pub fn infer_total_map_fields(
 fn program_may_shrink_maps(program: &Program) -> bool {
     fn expr_may_shrink(e: &Expr) -> bool {
         match &e.kind {
+            ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => true,
             ExprKind::Builtin(Builtin::Remove, _) => true,
             ExprKind::Map(_) => true,
             ExprKind::MapOf { domain, value, .. } => {
@@ -531,6 +536,23 @@ pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
     Ok(())
 }
 
+/// The GPU declines every model with a sequence comprehension or a `sum`, before lowering any
+/// of it.
+pub(crate) fn fold_eligibility(program: &Program) -> Result<(), Ineligible> {
+    if program.uses_folds() {
+        return Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU));
+    }
+    Ok(())
+}
+
+/// The GPU declines every model that uses `Nat`, before lowering any of it.
+pub(crate) fn nat_eligibility(program: &Program) -> Result<(), Ineligible> {
+    if program.uses_nat() {
+        return Err(Ineligible::new(crate::layout::NAT_REQUIRES_CPU));
+    }
+    Ok(())
+}
+
 /// Checks eligibility and lowers `program` to a `PackedProgram` with `int_bits` signed width
 /// and `seq_cap` bounded-sequence capacity.
 pub fn lower(
@@ -542,6 +564,8 @@ pub fn lower(
     skip_liveness: bool,
 ) -> Result<PackedProgram, Ineligible> {
     bitvec_eligibility(program)?;
+    nat_eligibility(program)?;
+    fold_eligibility(program)?;
     probability_eligibility(program)?;
     branching_eligibility(program)?;
     if !skip_liveness && !program.model.properties.is_empty() {
@@ -1458,6 +1482,7 @@ impl<'a> LowerCtx<'a> {
                 res
             }
             Step::OneOf { local, domain, then } => match domain {
+                Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
                 Domain::Type(ty) => {
                     let dom = finite_domain(self.program, self.consts, *ty, 64)?;
                     for val in dom {
@@ -2382,6 +2407,9 @@ impl<'a> LowerCtx<'a> {
         depth: usize,
     ) -> Result<Sym, Ineligible> {
         match &expr.kind {
+            ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => {
+                Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU))
+            }
             ExprKind::Bool(b) => Ok(Sym::Const(Value::Bool(*b))),
             ExprKind::Int(n) => Ok(Sym::Const(Value::Int(*n))),
             ExprKind::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
@@ -2582,6 +2610,9 @@ impl<'a> LowerCtx<'a> {
                     return Err(Ineligible::new("MapOf expr without Map type"));
                 };
                 let keys = match domain.as_ref() {
+                    Domain::Seq(_) => {
+                        return Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU));
+                    }
                     Domain::Type(ty) => finite_domain(self.program, self.consts, *ty, 64)?,
                     Domain::Set(se) => match self.lower_expr(se, env, depth)? {
                         Sym::Const(Value::Set(vs)) => vs,
@@ -2665,7 +2696,7 @@ impl<'a> LowerCtx<'a> {
                         let out_possible: Vec<u64> =
                             src_possible.into_iter().zip(keep_mask).map(|(p, m)| p & m).collect();
                         if n_chunks == 1 {
-                            return Ok(Sym::Expr(out_chunks.into_iter().next().unwrap(), expr.ty));
+                            return Ok(Sym::Expr(single_chunk(out_chunks)?, expr.ty));
                         }
                         return Ok(Sym::WideSet {
                             elem_ty: *elem_ty,
@@ -2691,7 +2722,7 @@ impl<'a> LowerCtx<'a> {
                     &mut acc,
                 )?;
                 if n_chunks == 1 {
-                    Ok(Sym::Expr(acc.pop().unwrap(), expr.ty))
+                    Ok(Sym::Expr(single_chunk(acc)?, expr.ty))
                 } else {
                     let possible = chunks_possible_masks(&acc, out_dom.len());
                     Ok(Sym::WideSet {
@@ -2743,7 +2774,7 @@ impl<'a> LowerCtx<'a> {
                     self.or_singleton_into_chunks(&mut chunks, dom.len(), idx, None);
                 }
                 if n_chunks == 1 {
-                    Ok(Sym::Expr(chunks.pop().unwrap(), expr.ty))
+                    Ok(Sym::Expr(single_chunk(chunks)?, expr.ty))
                 } else {
                     let possible = chunks_possible_masks(&chunks, dom.len());
                     Ok(Sym::WideSet {
@@ -2967,9 +2998,12 @@ impl<'a> LowerCtx<'a> {
                             },
                         });
                     }
+                    // `items` isn't empty, so neither is the disjunction.
+                    let Some(acc) = acc else {
+                        return Err(Ineligible::new("nonempty membership has no comparison"));
+                    };
                     let kept: Vec<&Sym> = kept.iter().collect();
-                    let mut out =
-                        self.keep_errors(&kept, Sym::Expr(acc.unwrap(), expr.ty), expr.ty)?;
+                    let mut out = self.keep_errors(&kept, Sym::Expr(acc, expr.ty), expr.ty)?;
                     for (v, pe) in bound.into_iter().rev() {
                         out = self.bind_let(v, &pe, out, expr.ty)?;
                     }
@@ -3136,13 +3170,17 @@ impl<'a> LowerCtx<'a> {
                         }
                     });
                 }
-                self.bind_let(var, &se, chain.unwrap(), expr.ty)
+                let chain = chain.ok_or_else(|| Ineligible::new("match with no arms"))?;
+                self.bind_let(var, &se, chain, expr.ty)
             }
 
             ExprKind::Choose { local, domain, body } => {
                 // Supports both <= 64-bit sets and WideSet (<= 512 bits) with dead-bit pruning!
                 type ChooseSource = (Vec<Value>, Option<Vec<(u32, PExpr)>>, Option<Vec<u64>>);
                 let (vals, chunk_vars, possible): ChooseSource = match domain.as_ref() {
+                    Domain::Seq(_) => {
+                        return Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU));
+                    }
                     Domain::Type(ty) => (
                         finite_domain(self.program, self.consts, *ty, MAX_BITSET_ELEMS)?,
                         None,
@@ -3792,7 +3830,9 @@ impl<'a> LowerCtx<'a> {
                     }
                 });
             }
-            return Ok(Sym::Expr(acc.unwrap(), lhs_ty));
+            let acc =
+                acc.ok_or_else(|| Ineligible::new("nonempty membership has no comparison"))?;
+            return Ok(Sym::Expr(acc, lhs_ty));
         }
         if let Sym::SetElems { elems, .. } = rhs {
             if elems.is_empty() {
@@ -3808,15 +3848,18 @@ impl<'a> LowerCtx<'a> {
                     }
                 });
             }
-            return Ok(Sym::Expr(acc.unwrap(), lhs_ty));
+            let acc =
+                acc.ok_or_else(|| Ineligible::new("nonempty membership has no comparison"))?;
+            return Ok(Sym::Expr(acc, lhs_ty));
         }
         let (elem_ty, dom, chunks, _) = self.sym_as_set_chunks(rhs, rhs_ty, false)?;
         let idx = self.key_index_expr(&dom, elem_ty, lhs)?;
         if chunks.len() == 1 {
+            let chunk = single_chunk(chunks)?;
             return Ok(Sym::Expr(
                 PExpr::BitIn {
                     idx: Box::new(idx),
-                    set: Box::new(chunks.into_iter().next().unwrap()),
+                    set: Box::new(chunk),
                     domain_len: dom.len() as u32,
                 },
                 lhs_ty,
@@ -3903,6 +3946,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Sym, Ineligible> {
         match b {
             Builtin::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
+            Builtin::ToNat => Err(Ineligible::new(crate::layout::NAT_REQUIRES_CPU)),
             Builtin::Len => {
                 // Fold (lo..=hi).len() and (lo..hi).len() directly without materializing the range.
                 if let ExprKind::Builtin(rb @ (Builtin::RangeSet | Builtin::RangeSetExcl), rargs) =
@@ -4429,7 +4473,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                     return if n_chunks == 1 {
-                        Ok(Sym::Expr(chunks.pop().unwrap(), ret_ty))
+                        Ok(Sym::Expr(single_chunk(chunks)?, ret_ty))
                     } else {
                         Ok(Sym::WideSet {
                             elem_ty: *inner_elem_ty,
@@ -4586,6 +4630,7 @@ impl<'a> LowerCtx<'a> {
         // lower it once instead of once per element (P1-V). Errors are the body's, as on the CPU.
         let binder_unused = !expr_mentions_local(body, *local)
             && !rest.iter().any(|(_, d)| match d {
+                Domain::Seq(e) => expr_mentions_local(e, *local),
                 Domain::Set(e) => expr_mentions_local(e, *local),
                 Domain::Type(_) => false,
             });
@@ -4598,6 +4643,7 @@ impl<'a> LowerCtx<'a> {
             this.sym_to_expr(&s)
         };
         match dom {
+            Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
             Domain::Type(ty) => {
                 let vals = finite_domain(self.program, self.consts, *ty, 64)?;
                 if binder_unused {
@@ -6233,18 +6279,18 @@ impl<'a> LowerCtx<'a> {
             return self.guard_sym(&in_bounds, &elems[*k as usize], elem_ty);
         }
         let idx_e = self.sym_to_expr(idx_sym)?;
-        if elems.is_empty() {
+        let Some((last, earlier)) = elems.split_last() else {
             return Ok(Sym::Expr(div_zero(), elem_ty));
-        }
+        };
         let ivar = self.alloc_var();
-        let mut chain = elems.last().unwrap().clone();
-        for i in (0..elems.len().saturating_sub(1)).rev() {
+        let mut chain = last.clone();
+        for (i, elem) in earlier.iter().enumerate().rev() {
             let cond = PExpr::Bin {
                 op: PBinOp::Eq,
                 lhs: Box::new(PExpr::Var(ivar)),
                 rhs: Box::new(PExpr::Int(i as i64)),
             };
-            chain = self.lower_if_sym(&cond, &elems[i], &chain, elem_ty)?;
+            chain = self.lower_if_sym(&cond, elem, &chain, elem_ty)?;
         }
         let in_bounds = PExpr::Bin {
             op: PBinOp::And,
@@ -6275,17 +6321,17 @@ impl<'a> LowerCtx<'a> {
         {
             return Ok(elems[*k as usize].clone());
         }
-        if elems.is_empty() {
+        let Some((last, earlier)) = elems.split_last() else {
             return Err(Ineligible::new("select from empty Seq"));
-        }
-        let mut chain = elems.last().unwrap().clone();
-        for i in (0..elems.len().saturating_sub(1)).rev() {
+        };
+        let mut chain = last.clone();
+        for (i, elem) in earlier.iter().enumerate().rev() {
             let cond = PExpr::Bin {
                 op: PBinOp::Eq,
                 lhs: Box::new(idx_e.clone()),
                 rhs: Box::new(PExpr::Int(i as i64)),
             };
-            chain = self.lower_if_sym(&cond, &elems[i], &chain, elem_ty)?;
+            chain = self.lower_if_sym(&cond, elem, &chain, elem_ty)?;
         }
         Ok(chain)
     }
@@ -6741,6 +6787,7 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         };
         match dom {
+            Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
             Domain::Type(ty) => {
                 let vals = finite_domain(self.program, self.consts, *ty, MAX_BITSET_ELEMS)?;
                 for v in vals {
@@ -6917,6 +6964,7 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         };
         match dom {
+            Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
             Domain::Type(ty) => {
                 for v in finite_domain(self.program, self.consts, *ty, 64)? {
                     let mut env2 = env.to_vec();
@@ -7088,6 +7136,7 @@ impl<'a> LowerCtx<'a> {
                 res
             }
             Step::OneOf { local, domain, then } => match domain {
+                Domain::Seq(_) => Err(Ineligible::new(crate::layout::FOLDS_REQUIRE_CPU)),
                 Domain::Type(ty) => {
                     for v in finite_domain(self.program, self.consts, *ty, 64)? {
                         let mut env2 = env.to_vec();
@@ -7473,6 +7522,7 @@ pub fn program_prefers_unsigned3(program: &Program, init_states: &[Vec<Value>]) 
     }
     fn expr_has_neg_or_sub(e: &Expr) -> bool {
         match &e.kind {
+            ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => true,
             ExprKind::Int(n) => *n < 0,
             ExprKind::BitVec(_) => true,
             ExprKind::Unary(UnOp::Neg, _) | ExprKind::Binary(BinOp::Sub, _, _) => true,

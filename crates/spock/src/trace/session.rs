@@ -66,10 +66,8 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options = Options {
-        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
-        ..defaults
-    };
+    let options =
+        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let session = match Session::open(&program, &options) {
         Ok(session) => session,
         Err(outcome) => {
@@ -83,7 +81,10 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
             let run = Run {
                 args,
                 program: &program,
+                options: options.clone(),
                 session: None,
+                opened: 0,
+                failed: false,
                 events: Vec::new(),
                 marks: Vec::new(),
                 unchecked: Vec::new(),
@@ -94,10 +95,14 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
     };
     // What the session's reports list as unchecked, and the gate judges: of the model alone.
     let unchecked = spock_engine::trace::unchecked(&program);
+    let opened = session.interned();
     let mut run = Run {
         args,
         program: &program,
+        options,
         session: Some(session),
+        opened,
+        failed: false,
         events: Vec::new(),
         marks: Vec::new(),
         unchecked,
@@ -121,8 +126,14 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
 struct Run<'a> {
     args: &'a TraceArgs,
     program: &'a Program,
+    options: Options,
     /// None only when the session couldn't open.
     session: Option<Session>,
+    /// How many values the session's store held when it opened.
+    opened: usize,
+    /// Whether a request ran out of memory since the session opened: its store may be past
+    /// growing, so `reset` opens a new one.
+    failed: bool,
     events: Vec<Event>,
     /// The marks not yet rewound to, the last on top, with how many events there were.
     marks: Vec<(Mark, usize)>,
@@ -169,8 +180,46 @@ impl Run<'_> {
     /// The answer to one request, a line of JSON.
     fn answer(&mut self, request: &str) -> String {
         match self.read(request) {
-            Ok((op, line)) => self.ask(op, line.as_ref()),
+            Ok((op, line)) => {
+                let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.ask(op, line.as_ref())
+                }));
+                match asked {
+                    Ok(answer) => {
+                        if answer.contains("out of memory") {
+                            self.failed = true;
+                        }
+                        answer
+                    }
+                    // A panic, such as no memory for a chunk of the store, leaves the session
+                    // unusable: it is dropped and a new one opened, as `reset` would, and the
+                    // answer is an error. The process goes on serving requests.
+                    Err(panic) => {
+                        let why = panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("a panic");
+                        let message = format!("the session failed ({why}); it starts over");
+                        self.reopen();
+                        outcome(json!({"kind": "error", "message": message}))
+                    }
+                }
+            }
             Err(message) => outcome(json!({"kind": "error", "message": message})),
+        }
+    }
+
+    /// Drops the session and opens a new one on the same model, releasing every value the
+    /// old one interned. Its events are forgotten, as by `reset`.
+    fn reopen(&mut self) {
+        self.session = None;
+        self.events.clear();
+        self.marks.clear();
+        self.failed = false;
+        if let Ok(session) = Session::open(self.program, &self.options) {
+            self.opened = session.interned();
+            self.session = Some(session);
         }
     }
 
@@ -206,7 +255,11 @@ impl Run<'_> {
     }
 
     fn ask(&mut self, op: Op, line: Option<&Event>) -> String {
-        let session = self.session.as_mut().expect("an open session");
+        let Some(session) = self.session.as_mut() else {
+            // A session that failed and couldn't open again.
+            let message = "the session couldn't open again after it failed";
+            return outcome(json!({"kind": "error", "message": message}));
+        };
         match (op, line) {
             (Op::Push | Op::Peek, Some(event)) => {
                 let answer = if op == Op::Push { session.push(event) } else { session.peek(event) };
@@ -251,9 +304,15 @@ impl Run<'_> {
                 self.report(&report, &self.lines())
             }
             (Op::Reset, _) => {
-                session.reset();
-                self.events.clear();
-                self.marks.clear();
+                // A store that grew past `--session-values` values, or ran out of memory, is
+                // released by a new session; otherwise the compiled model is kept.
+                if self.failed || session.interned() > self.opened + self.args.session_values {
+                    self.reopen();
+                } else {
+                    session.reset();
+                    self.events.clear();
+                    self.marks.clear();
+                }
                 outcome(json!({"kind": "reset"}))
             }
             (Op::Owes(last), _) => match session.owes(last) {

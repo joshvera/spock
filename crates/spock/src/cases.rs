@@ -3,10 +3,10 @@
 //!
 //! Every goal of a coverage report gets an `id`: twelve hex digits of a digest of the model's
 //! name, the goal's family and action, the source text it is about (a require's condition, a
-//! write's expression and its wrong version, a condition row's values), and its place among the
-//! goals of the same action with the same text. Text that parses as an expression is digested
-//! as its syntax tree, so spacing, comments and redundant parentheses keep the id. An edit
-//! elsewhere in the spec keeps the id; an edit of what the goal's own text says makes it a new
+//! write's expression and its wrong version), and its place among the goals of the same action
+//! with the same text. Text that parses as an expression is digested as its syntax tree, so
+//! spacing, comments and redundant parentheses keep the id. An edit elsewhere in the spec keeps
+//! the id; an edit of what the goal's own text says makes it a new
 //! goal.
 //!
 //! `DIR/<id>.json` is one goal's case: `{version, spec, model, goal, family, action, describes,
@@ -76,7 +76,6 @@ fn without_spans(debug: &str) -> String {
 }
 
 /// Every goal of `coverage`, by family, in report order: its entry and its identifying text.
-/// Condition goals are the rows of each decision.
 fn goal_keys(coverage: &Value) -> Vec<(&'static str, Vec<String>)> {
     let s = |v: &Value| v.as_str().map(normalize).unwrap_or_else(|| v.to_string());
     let code = |v: &Value| v.as_str().map(canonical).unwrap_or_else(|| v.to_string());
@@ -86,12 +85,6 @@ fn goal_keys(coverage: &Value) -> Vec<(&'static str, Vec<String>)> {
     }
     for e in coverage["guards"].as_array().into_iter().flatten() {
         keys.push(("guard", vec![s(&e["action"]), code(&e["condition"])]));
-    }
-    for d in coverage["conditions"].as_array().into_iter().flatten() {
-        for row in d["rows"].as_array().into_iter().flatten() {
-            let key = vec![s(&d["action"]), code(&d["condition"]), row["values"].to_string()];
-            keys.push(("condition", key));
-        }
     }
     for e in coverage["arms"].as_array().into_iter().flatten() {
         keys.push(("arm", vec![s(&e["kind"]), code(&e["decision"]), e["arm"].to_string()]));
@@ -133,7 +126,7 @@ pub(crate) fn ids(model: &str, coverage: &Value) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
-/// Adds an `id` to every goal of `coverage` (each row of a condition decision).
+/// Adds an `id` to every goal of `coverage`.
 pub(crate) fn add_ids(model: &str, coverage: &mut Value) -> Result<(), String> {
     let mut ids = ids(model, coverage)?.into_iter();
     let mut set = |e: &mut Value| {
@@ -144,19 +137,12 @@ pub(crate) fn add_ids(model: &str, coverage: &mut Value) -> Result<(), String> {
     // `get_mut`, not indexing: indexing a missing family would add it as `null`.
     let mut family =
         |key: &str| coverage.get_mut(key).and_then(Value::as_array_mut).map(std::mem::take);
-    let (mut actions, mut guards, mut conditions, mut writes) =
-        (family("actions"), family("guards"), family("conditions"), family("writes"));
+    let (mut actions, mut guards, mut writes) =
+        (family("actions"), family("guards"), family("writes"));
     actions.iter_mut().flatten().for_each(&mut set);
     guards.iter_mut().flatten().for_each(&mut set);
-    for d in conditions.iter_mut().flatten() {
-        if let Some(rows) = d.get_mut("rows").and_then(Value::as_array_mut) {
-            rows.iter_mut().for_each(&mut set);
-        }
-    }
     writes.iter_mut().flatten().for_each(&mut set);
-    for (key, goals) in
-        [("actions", actions), ("guards", guards), ("conditions", conditions), ("writes", writes)]
-    {
+    for (key, goals) in [("actions", actions), ("guards", guards), ("writes", writes)] {
         if let Some(goals) = goals {
             coverage[key] = Value::Array(goals);
         }
@@ -212,18 +198,6 @@ fn goals(coverage: &Value) -> Vec<Goal> {
             steps
         });
         goal(e, &e["action"], "guard", e["condition"].clone(), inputs);
-    }
-    for d in coverage["conditions"].as_array().into_iter().flatten() {
-        for row in d["rows"].as_array().into_iter().flatten() {
-            let inputs = (!row["probe"].is_null() && row["status"] == "reached").then(|| {
-                let mut steps = trace(row);
-                let expect = if row["outcome"] == true { "taken" } else { "refused" };
-                steps.push(input(&row["probe"], expect));
-                steps
-            });
-            let describes = json!({ "condition": d["condition"], "values": row["values"] });
-            goal(row, &d["action"], "condition", describes, inputs);
-        }
     }
     for e in coverage["writes"].as_array().into_iter().flatten() {
         let inputs = (!e["input"].is_null()).then(|| {

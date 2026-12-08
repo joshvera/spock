@@ -8,7 +8,16 @@ spock check examples/museum_capacity.spock --model ticketed_entry
 spock check examples/museum_capacity.spock --model open_door
 ```
 
-`spock test` passes when each model matches its `expect`, including intentional failures. `spock check` reports the actual verdict and shows the counterexample or diagnostic; it doesn't use `expect` to turn a failure into a success. For the whole catalogue at v0.13.0, use the Spock 0.13.0 CLI. If you’re reading a newer checkout, use a binary built from that checkout. The hosted playground has its own build and example list.
+On unreleased main, `check`, `prove` and `test` all grade each model's `expect`. Both
+museum commands above pass their regression expectations; `open_door` still prints its
+actual violating behavior. Add `--ignore-expect` when you want raw engine exits (for
+example, 12 for an invariant violation), or `--quiet` for dots/E and unexpected details.
+An expected counterexample is a passing regression, not a safe model.
+
+Use a CLI built from the **same checkout** as these examples. For the published 0.13.0
+CLI, use the `v0.13.0` checkout: current main uses `exists`, `Nat` and other unreleased
+syntax. The hosted playground has its own build and example list. See the
+[migration guide](../docs/migration.md) for suite selection, imports and JSON contracts.
 
 | Example | Question | Working model | Intentional failure |
 | --- | --- | --- | --- |
@@ -20,6 +29,7 @@ spock check examples/museum_capacity.spock --model open_door
 | [Signed release](signed_release.spock) | Was this release reviewed on its **own history**? A review on another path to the same queued state doesn't count. | `reviewed_release` | `unsigned_release` reaches publication via the fast track. |
 | [Retry delivery](retry_delivery.spock) | Does a positive chance on each retry guarantee delivery with probability one? Separate random outcomes from the scheduler's choices. | `fair_coin` | `scheduler_can_refuse` permits a scheduler that never retries. |
 | [Sequence window](sequence_window.spock) | Does a byte sequence roll from `255` to `0` without changing its 64-bit stream ID? Contrast wrapping with saturation. | `wrap_safe` | `clamped_sequence` sticks at `255` on the second send. |
+| [Natural stock](natural_stock.spock) | Can nonnegative stock be conserved without a separate nonnegativity invariant? Learn `Nat` and its checked Int boundary. | `two_units` | `lost_unit` drops a reserved unit without returning it. |
 | [Stock ledger](stock_ledger.spock) | Does reserving or cancelling conserve stock? Strengthen a safety claim with a nonnegativity invariant for induction. | `conserved` | `lost_unit` forgets to return one unit on cancellation. |
 | [Snapshot order](snapshot_order.spock) | Can the same write leave a held reader on either revision? Swap capture and publish; compare a held reader with a fresh read. | `two_views`, `both_orders_reachable` | `seek_capture_first` and `seek_publish_first` deliberately fail search invariants to select inputs, not to report bugs. |
 | [Reset cause](reset_cause.spock) | Two operations close a subscription. Which one should start the last-unsubscribe notifier? | `one_reader`, `same_open_reader` | `seek_completion` and `seek_withdrawal` select the inputs; the real RxJS discrepancy is in trace replay. |
@@ -37,7 +47,9 @@ Which connection supplies a snapshot read? A test that writes revision 2 and the
 
 In [the spec](snapshot_order.spock), `within(2) { possibly(A) && possibly(B) }` checks that **both** outcomes are reachable from Init in at most two state changes, on different paths. The two `seek_*` models select those paths by violating a named search invariant. The saved files contain only actions and arguments. Replay them against `two_views`, which has neither search invariant.
 
-Try it with Python 3.10+ and two connections to a temporary SQLite database. In [WAL mode](https://www.sqlite.org/isolation.html), a read transaction keeps the snapshot established by its first read. From a project containing these example files and a local install of `spock-cli@0.13.0`:
+Try it with Python 3.10+ and two connections to a temporary SQLite database. In [WAL mode](https://www.sqlite.org/isolation.html), a read transaction keeps the snapshot established by its first read. This installed-package recipe targets the `v0.13.0` checkout and a project-local
+`spock-cli@0.13.0` installation. Keep that pinned recipe's files and binary together;
+do not substitute unreleased main specs into an older installed CLI:
 
 ```sh
 python3 examples/snapshot-order/test_snapshot.py -v
@@ -120,6 +132,17 @@ spock prove examples/stock_ledger.spock --model conserved
 ```
 
 The explicit check starts from two units and follows every reachable state of that model. The proof instead checks that initialization establishes the inductive invariant, every allowed step preserves it, and the invariant implies the safety claims. Nonnegativity of free stock matters: knowing `free + held == STOCK` alone would allow `held > STOCK` if `free` were negative. Use an installed solver supported by `spock prove` for arithmetic obligations.
+The [Nat version](natural_stock.spock) puts nonnegativity in the declared field types:
+
+```sh
+spock check examples/natural_stock.spock
+spock prove examples/natural_stock.spock --model two_units
+```
+
+The first command runs both safe and expected-bug models; the second proves only the safe
+model. `Nat` is unbounded in SMT but uses checked i64 values in the CPU check. A CTI that
+fails induction is not automatically a reachable bug, and unknown/unchecked work does not
+pass expectation grading.
 
 ## Match a partial trace
 

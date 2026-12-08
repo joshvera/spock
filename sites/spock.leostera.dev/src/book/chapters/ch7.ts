@@ -42,7 +42,7 @@ impl State {
     }
 
     action next(self) -> State {
-        any rm: RM { any { self.prepare(rm), self.decide(rm) } }
+        any rm: RM { self.prepare(rm), self.decide(rm) }
     }
 
     fn consistent(self) -> Bool {
@@ -106,7 +106,7 @@ impl State {
     }
 
     action next(self) -> State {
-        any rm: RM { any { self.prepare(rm), self.decide(rm) } }
+        any rm: RM { self.prepare(rm), self.decide(rm) }
     }
 
     fn no_working_after_commit(self) -> Bool {
@@ -140,6 +140,16 @@ model unbounded {
 model strengthened {
     ..unbounded;
     inductive = [State::consistent, State::no_working_after_commit];
+}
+
+model known_bug {
+    ..three_rms;
+    expect = invariant(State::consistent);
+}
+
+model cti_expected {
+    ..unbounded;
+    expect = invariant(State::consistent);
 }`;
 
 export const ch7: Chapter = {
@@ -227,7 +237,7 @@ export const ch7: Chapter = {
       kind: 'qa',
       id: 'f12',
       q: ['Which shard can take a step next?'],
-      a: ['`any rm: RM { ... }` lets the model choose any shard. An inner `any { ... }` offers `prepare(rm)` and `decide(rm)`, the action that can commit or abort. Guards determine which branches can actually take a step.'],
+      a: ['`any rm: RM { ... }` lets the model choose any shard. Its two arms, `prepare(rm)` and `decide(rm)`, are the steps that shard can offer; `decide` can commit or abort. Guards determine which branches can actually take a step.'],
     },
     {
       kind: 'qa',
@@ -482,6 +492,30 @@ a shortest behavior to a state that violates it, 6 states:`,
     },
     {
       kind: 'qa',
+      id: 'f45a',
+      q: ['Which exit status does that command give a CI job?'],
+      a: [
+        '`1` with Spock main. `three_rms` declares no `expect`, so it expects `ok`, and the report ends with `FAIL  tcommit_bug.spock three_rms: expected ok, got invariant(State::consistent)`.',
+        'Add `--ignore-expect` for the raw invariant code, `12`. Published 0.13.0 returns `12` without the flag.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f45b',
+      q: ['How can we keep the broken model in the suite as a bug we know about?'],
+      a: [
+        'Give it an expectation. `spock check` still prints the whole counterexample, but it and `spock test` count the model as passing, and `--quiet` prints a dot for it.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `model known_bug {
+    ..three_rms;
+    expect = invariant(State::consistent);
+}`,
+      },
+    },
+    {
+      kind: 'qa',
       id: 'f46',
       q: ['What witness does the unbound proof show for failed preservation?'],
       a: ['In this run, `r0` is committed and `r1` is working. Let `r1` abort and agreement fails. That pair of states is a counterexample to induction (CTI); swapping the shard names gives another.'],
@@ -503,6 +537,15 @@ a shortest behavior to a state that violates it, 6 states:`,
       id: 'f49',
       q: ['Does an impossible CTI explain away the reachable six-state counterexample?'],
       a: ['No. The solver picked a state that broke its proof obligation, not necessarily the first or only way the protocol can go wrong.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f49a',
+      q: ['Could `expect = invariant(State::consistent)` on the unbound model, as in `cti_expected`, count its CTI as the expected bug?'],
+      a: [
+        'Not under the current grading policy. A CTI alone is not reachability evidence; separate triage can still exhibit a reachable witness. The grader does not promote a consecution CTI to a matched violation expectation, even when triage reaches its pre-state. Spock says `not graded as an expected reachable violation` and exits `15`. Keep the witness and the incomplete regression grade distinct.',
+        'Record the known bug on a finite model, where `spock check` shows the run.',
+      ],
     },
     {
       kind: 'qa',
@@ -609,6 +652,46 @@ a shortest behavior to a state that violates it, 6 states:`,
       expectContains: [
         "State::decide doesn't preserve State::consistent",
         'triage: pre-state is reachable in 3 steps (real bug):',
+      ],
+    },
+    {
+      command: 'check',
+      specFile: 'tcommit_bug.spock',
+      model: 'three_rms',
+      graded: true,
+      expectExit: 1,
+      expectContains: [
+        'FAIL  tcommit_bug.spock three_rms: expected ok, got invariant(State::consistent)',
+      ],
+    },
+    {
+      command: 'check',
+      specFile: 'tcommit_bug.spock',
+      model: 'known_bug',
+      graded: true,
+      expectExit: 0,
+      expectContains: [
+        'invariant State::consistent is violated',
+        'ok    tcommit_bug.spock known_bug (invariant(State::consistent))',
+      ],
+    },
+    {
+      command: 'check',
+      specFile: 'tcommit_bug.spock',
+      model: 'known_bug',
+      graded: true,
+      extraArgs: ['--quiet'],
+      expectExit: 0,
+      expectContains: ['.\n', '1 model: 1 passed, 0 failed'],
+    },
+    {
+      command: 'prove',
+      specFile: 'tcommit_bug.spock',
+      model: 'cti_expected',
+      graded: true,
+      expectExit: 15,
+      expectContains: [
+        'counterexample to induction for State::consistent; not graded as an expected reachable violation',
       ],
     },
   ],

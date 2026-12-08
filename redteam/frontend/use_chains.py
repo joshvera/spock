@@ -38,7 +38,7 @@ import argparse, os, re, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import add_common_args, isolate_cache  # noqa: E402
+from common import add_common_args, isolate_cache, raw_command  # noqa: E402
 from deep_nesting import RSSCAP  # noqa: E402
 
 KINDS = "chain,chain_c,diamond,diamond_c,given_c"
@@ -136,7 +136,7 @@ def main():
             d = os.path.join(out, f"{kind}_{n}")
             os.makedirs(d, exist_ok=True)
             files(kind, n, d)
-            cmd = [a.spock, "check", "--no-cache", os.path.join(d, "f0.spock")]
+            cmd = raw_command([a.spock, "check", "--no-cache", os.path.join(d, "f0.spock")])
             if a.max_rss_mb:
                 cmd = [sys.executable, RSSCAP, str(a.max_rss_mb), str(a.timeout)] + cmd
             c, stats, text = cell(cmd, a.timeout + 30)

@@ -41,7 +41,7 @@ const CASES: &[(&str, &[&str], i32)] = &[
         14,
     ),
     ("logs_error", &["--model", "checked", "--log", "a=a.jsonl", "--log", "b=missing.jsonl"], 150),
-    // Liveness, past and branching properties are listed under `unchecked`, not refused.
+    // A liveness part is listed under `unchecked`; past and branching properties are refused.
     ("unchecked_matches", &["matches.jsonl", "--model", "props"], 0),
     (
         "unchecked_gate_failed",
@@ -81,6 +81,10 @@ const CASES: &[(&str, &[&str], i32)] = &[
     ),
     // The run leaves the constraint `spock check` explores `bounded` within.
     ("bounded_invariant", &["invariant.jsonl", "--model", "bounded"], 12),
+    // A run can refute a past property or a branching one's `always` part, and the check
+    // monitors neither, so both are refused rather than listed under `unchecked`.
+    ("past_props_error", &["matches.jsonl", "--model", "past_props"], 150),
+    ("branching_props_error", &["matches.jsonl", "--model", "branching_props"], 150),
 ];
 
 /// The case's exit code and report, `seconds` zeroed.

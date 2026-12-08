@@ -193,6 +193,15 @@ pub fn path(program: &Program, path: &[Select]) -> String {
     let mut ty = None;
     for (i, select) in path.iter().enumerate() {
         match (select, ty.map(|ty| program.ty(ty))) {
+            // A path into the derived fields (F0012) goes on in the state's observed type.
+            (Select::Observed, _) => {
+                let state = program.tys.iter().position(|t| *t == Type::Def(program.state));
+                ty = program
+                    .derived
+                    .as_ref()
+                    .zip(state)
+                    .and_then(|(d, state)| d.observed(spock_ir::Ty(state as u32)));
+            }
             (Select::Field(f), None) if i == 0 => {
                 let field = &program.state_fields()[*f as usize];
                 out.push_str(&field.name);
@@ -200,7 +209,8 @@ pub fn path(program: &Program, path: &[Select]) -> String {
             }
             (Select::Field(f), Some(Type::Def(id))) => match &program.def(*id).kind {
                 TypeDefKind::Struct(fields) => {
-                    let _ = write!(out, ".{}", fields[*f as usize].name);
+                    let dot = if out.is_empty() { "" } else { "." };
+                    let _ = write!(out, "{dot}{}", fields[*f as usize].name);
                     ty = Some(fields[*f as usize].ty);
                 }
                 _ => {

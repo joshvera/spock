@@ -48,7 +48,6 @@
       ],
       "budget_exhausted": [],
       "complete": true,
-      "conditions": [],
       "constrained": false,
       "guards": [
         {

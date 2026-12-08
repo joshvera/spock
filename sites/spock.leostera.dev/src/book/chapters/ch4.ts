@@ -4,7 +4,7 @@ const POOL_SPEC = `// Workers take jobs from a pool: any job, or always the leas
 
 type Worker;
 
-const JOBS: Int;
+const JOBS: Nat;
 type Job = 0..JOBS;
 
 struct State {
@@ -36,16 +36,16 @@ impl State {
     }
 
     action any_job(self) -> State {
-        any w: Worker { any { self.take_any(w), self.finish(w) } }
+        any w: Worker { self.take_any(w), self.finish(w) }
     }
 
     action least_job(self) -> State {
-        any w: Worker { any { self.take_least(w), self.finish(w) } }
+        any w: Worker { self.take_least(w), self.finish(w) }
     }
 
     fn no_job_lost(self) -> Bool {
         all j: Job {
-            j in self.todo || j in self.done || any w: Worker { self.doing[w] == Some(j) }
+            j in self.todo || j in self.done || exists w: Worker { self.doing[w] == Some(j) }
         }
     }
 }
@@ -102,6 +102,32 @@ model lookup {
     invariants = [State::two_is_owned];
 }`;
 
+const ASK_SPEC = `// A Boolean question written with the step chooser, \`any\`.
+
+struct State {
+    todo: Set<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { todo: {0, 1, 2} }
+    }
+
+    action next(self) -> State {
+        Self { ..self }
+    }
+
+    fn has_late_card(self) -> Bool {
+        any j in self.todo { j > 1 }
+    }
+}
+
+model ask {
+    init = State::init;
+    next = State::next;
+    invariants = [State::has_late_card];
+}`;
+
 const GUARDED_SPEC = `// Guard every partial operation on the left before running it.
 
 struct State {
@@ -139,7 +165,7 @@ export const ch4: Chapter = {
   number: 4,
   slug: '4-pockets-and-pitfalls',
   title: 'Questions With No Answer',
-  subtitle: 'Set, all, any, Option, Map, one_of, choose, and well-definedness (wd)',
+  subtitle: 'Set, all, exists, Option, Map, one_of, choose, and well-definedness (wd)',
   summary:
     'Meet finite sets, quantifiers, Option, maps, map sizes, one_of vs choose, and why Typed TLA treats division by zero, missing map keys, and empty choose as loud well-definedness errors.',
   blocks: [
@@ -249,17 +275,26 @@ export const ch4: Chapter = {
       kind: 'qa',
       id: 'f15',
       q: ['How would we ask whether there is a card numbered greater than one?'],
-      a: ['Use `any` in a Boolean expression. It asks whether at least one element makes the test true.'],
+      a: ['Use `exists`. It asks whether at least one element makes the test true.'],
       aCode: {
         look: 'editor',
-        text: `any j in {0, 1, 2} { j > 1 }`,
+        text: `exists j in {0, 1, 2} { j > 1 }`,
       },
     },
     {
       kind: 'qa',
       id: 'f16',
-      q: ['Does that Boolean `any` hand the worker a card?'],
-      a: ['No, it returns a `Bool` and leaves the pile alone. The `any` in an action describes possible steps instead.'],
+      q: ['Does `exists` hand the worker a card?'],
+      a: ['No, it returns a `Bool` and leaves the pile alone. `any` in an action describes possible steps instead.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f16a',
+      q: ['Could we write `any j in self.todo { j > 1 }` inside a `fn` and get the same `Bool`?'],
+      a: [
+        'Not with Spock main. It rejects that spelling: “`any` chooses steps, in an action; for a Boolean quantifier write `exists x: T { .. }`”.',
+        'Published 0.13.0 has no `exists`; there, the Boolean question is spelled with `any`.',
+      ],
     },
     {
       kind: 'qa',
@@ -270,7 +305,7 @@ export const ch4: Chapter = {
     {
       kind: 'qa',
       id: 'f18',
-      q: ['What happens to the same `any` test when there are no cards?'],
+      q: ['What happens to the same `exists` test when there are no cards?'],
       a: ['It returns false. There is no element that could make the test true.'],
     },
     {
@@ -282,7 +317,7 @@ export const ch4: Chapter = {
     {
       kind: 'rule',
       title: 'The Rule of Empty Quantifiers',
-      body: ['An empty collection has no counterexample to an `all` test and no witness for an `any` test.'],
+      body: ['An empty collection has no counterexample to an `all` test and no witness for an `exists` test.'],
     },
 
     // A slot for each worker
@@ -427,6 +462,21 @@ export const ch4: Chapter = {
     },
     {
       kind: 'qa',
+      id: 'f36aa',
+      q: ['How does one `any` offer every worker both taking and finishing?'],
+      a: [
+        'List both steps as arms of one binder. For each worker, every enabled arm is a possible step from the same state.',
+        'Spock main also accepts the nested spelling, `any w: Worker { any { .. } }`, and `spock fmt` rewrites it to this flat one.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `action least_job(self) -> State {
+    any w: Worker { self.take_least(w), self.finish(w) }
+}`,
+      },
+    },
+    {
+      kind: 'qa',
       id: 'f36b',
       q: ['What difference does that narrowing make in the two-worker, three-job pool?'],
       a: ['`any_order` visits 44 distinct states; `in_order` visits 22. Those are measured counts for this model, not a general rule that `choose` halves a search.'],
@@ -531,6 +581,7 @@ export const ch4: Chapter = {
   files: [
     { filename: 'pool.spock', content: POOL_SPEC },
     { filename: 'oops.spock', content: OOPS_SPEC },
+    { filename: 'ask.spock', content: ASK_SPEC },
     { filename: 'guarded.spock', content: GUARDED_SPEC },
   ],
   checks: [
@@ -561,6 +612,15 @@ export const ch4: Chapter = {
       model: 'lookup',
       expectExit: 150,
       expectContains: ["the key isn't in the map"],
+    },
+    {
+      command: 'check',
+      specFile: 'ask.spock',
+      model: 'ask',
+      expectExit: 150,
+      expectContains: [
+        '`any` chooses steps, in an action; for a Boolean quantifier write `exists x: T { .. }`',
+      ],
     },
     {
       command: 'check',

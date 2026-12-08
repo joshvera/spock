@@ -91,3 +91,4 @@ Leo Ostera wrote it as `crates/oxc_cache` for [oxc](https://github.com/oxc-proje
 - Renamed to `spock_cache`, with the `tracing` target to match.
 - Added `Recorder::read`, which records a file from the bytes it returns, so a caller that parses what it reads (spock parses modules) is compared against exactly what it parsed.
 - Qualified `std::path::Path` inside `#[cfg(unix)]` in `build.rs` to avoid an unused-import warning on `wasm32` and Windows.
+- No `unwrap` on a lock: a `Recorder` that a panicking thread poisoned becomes unusable (`finish` returns `None`) instead of panicking, and a `Cache` keeps the results it found.

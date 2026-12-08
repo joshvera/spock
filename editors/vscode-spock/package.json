@@ -1,0 +1,45 @@
+{
+  "name": "vscode-spock",
+  "displayName": "Spock",
+  "description": "Syntax highlighting and file support for the Spock model-checking language.",
+  "version": "0.1.0",
+  "publisher": "leostera",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "spock",
+    "model checking"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/leostera/spock.git",
+    "directory": "editors/vscode-spock"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "spock",
+        "aliases": [
+          "Spock",
+          "spock"
+        ],
+        "extensions": [
+          ".spock"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "spock",
+        "scopeName": "source.spock",
+        "path": "./syntaxes/spock.tmLanguage.json"
+      }
+    ]
+  }
+}

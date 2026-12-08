@@ -209,6 +209,46 @@ impl Codec {
         true
     }
 
+    /// Packs `state` into `out` as [`Codec::pack`] does, from `near`, another state, and
+    /// `near_packed`, its packing, which isn't the escape entry: only the slots in which the
+    /// two differ are encoded. A successor differs from its parent in few slots, so this is
+    /// most of a pack saved.
+    #[inline]
+    pub(crate) fn pack_near(
+        &self,
+        state: &[u64],
+        near: &[u64],
+        near_packed: &[u64],
+        out: &mut [u64],
+    ) -> bool {
+        debug_assert_eq!(state.len(), self.slots.len());
+        debug_assert_eq!(near.len(), self.slots.len());
+        debug_assert!(!Codec::escaped(near_packed));
+        out.copy_from_slice(near_packed);
+        for ((slot, &raw), &was) in self.slots.iter().zip(state).zip(near) {
+            if raw == was {
+                continue;
+            }
+            let Some(code) = slot.encode(Word::from_bits(raw)) else {
+                out.fill(0);
+                out[0] = 1;
+                return false;
+            };
+            if slot.bits == 0 {
+                continue;
+            }
+            let (w, b) = ((slot.at / 64) as usize, slot.at % 64);
+            let mask = if slot.bits == 64 { u64::MAX } else { (1u64 << slot.bits) - 1 };
+            out[w] = (out[w] & !(mask << b)) | (code << b);
+            // A code may straddle two words.
+            if b + slot.bits > 64 {
+                let high = mask >> (64 - b);
+                out[w + 1] = (out[w + 1] & !high) | (code >> (64 - b));
+            }
+        }
+        true
+    }
+
     /// Whether `packed` is the escape entry, of a state kept aside.
     #[inline]
     pub(crate) fn escaped(packed: &[u64]) -> bool {
@@ -372,7 +412,7 @@ fn code_of(
         Type::Seq(_) => coded(Small::None, &[Tag::Seq]),
         Type::Tuple(_) => coded(Small::None, &[Tag::Tuple]),
         Type::BitVec(_) => coded(Small::None, &[Tag::BitVec]),
-        Type::Int => Code::Raw,
+        Type::Int | Type::Nat => Code::Raw,
     }
 }
 
@@ -552,6 +592,31 @@ pub(crate) mod tests {
         quickcheck::QuickCheck::new()
             .tests(5000)
             .quickcheck(prop as fn(Vec<u64>, Vec<u64>) -> bool);
+    }
+
+    #[test]
+    fn packing_near_another_state_is_packing() {
+        fn prop(a: Vec<u64>, b: Vec<u64>, mix: u8) -> bool {
+            let codec = codec();
+            let near = state_of(&a);
+            let other = state_of(&b);
+            // A state sharing some of `near`'s slots, as a successor shares its parent's.
+            let state: Vec<Word> =
+                (0..7).map(|i| if mix >> i & 1 == 0 { near[i] } else { other[i] }).collect();
+            let raw = |s: &[Word]| s.iter().map(|w| w.raw()).collect::<Vec<u64>>();
+            let mut near_packed = vec![0; codec.words()];
+            if !codec.pack(&raw(&near), &mut near_packed) {
+                return true;
+            }
+            let mut whole = vec![0; codec.words()];
+            let packs = codec.pack(&raw(&state), &mut whole);
+            let mut patched = vec![u64::MAX; codec.words()];
+            let packs_near = codec.pack_near(&raw(&state), &raw(&near), &near_packed, &mut patched);
+            packs == packs_near && whole == patched
+        }
+        quickcheck::QuickCheck::new()
+            .tests(5000)
+            .quickcheck(prop as fn(Vec<u64>, Vec<u64>, u8) -> bool);
     }
 
     #[test]

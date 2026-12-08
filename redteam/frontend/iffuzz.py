@@ -12,6 +12,10 @@ At 2414e02 both orders widen to Int (a mixed Int/range if); 2,000 seeds found no
 9ab35b0 or 65d6a1a against cac121d.
 usage: iffuzz.py LO HI OUT --old SPOCK --new SPOCK [--no-smt] [--keep]"""
 import argparse, json, os, random, subprocess, sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common import raw_command
+
 _ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 _ap.add_argument("lo", type=int)
 _ap.add_argument("hi", type=int)
@@ -74,7 +78,7 @@ def pred(r):
         (f"{{ {e}, {k} }}.min() == {k}", lambda x, y: min(ef(x, y), k) == k),
         (f"{{ {e}, {k} }}.max() == {k}", lambda x, y: max(ef(x, y), k) == k),
         (f"all v in {{ {e}, {k} }} {{ v >= 0 }}", lambda x, y: ef(x, y) >= 0 and k >= 0),
-        (f"any v in {{ {e} }} {{ v == {k} }}", lambda x, y: ef(x, y) == k),
+        (f"exists v in {{ {e} }} {{ v == {k} }}", lambda x, y: ef(x, y) == k),
         (f"(choose v in {{ {e}, {k} }} {{ v == {k} }}) == {k}", lambda x, y: True),
         (f"Pt {{ a: {e}, b: {k} }}.a == {k}", lambda x, y: ef(x, y) == k),
         (f"{{ let v = {e}; {{ v }}.len() == 1 && v == {k} }}", lambda x, y: ef(x, y) == k),
@@ -101,7 +105,7 @@ model m {{ init = State::init; next = State::next; invariants = [State::inv]; de
 """
 def run(cmd, t=60):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=t)
+        p = subprocess.run(raw_command(cmd), capture_output=True, text=True, timeout=t)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return "timeout", "", ""

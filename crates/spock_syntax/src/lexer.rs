@@ -42,6 +42,7 @@ keywords! {
     Choose = "choose",
     Const = "const",
     Else = "else",
+    Exists = "exists",
     False = "false",
     Fn = "fn",
     For = "for",

@@ -19,6 +19,9 @@ pub struct Args {
     spec: String,
     #[arg(long)]
     model: Option<String>,
+    /// Resolve every `use` from DIR instead of the entry's inferred source root.
+    #[arg(long, value_name = "DIR")]
+    root: Option<std::path::PathBuf>,
     /// Model coverage criteria; actions are always included. Conditions/values are unsupported.
     #[arg(long, value_enum, value_delimiter = ',', default_value = "guards,writes")]
     criteria: Vec<Criterion>,
@@ -95,8 +98,47 @@ enum Search {
     },
 }
 
+impl Search {
+    /// The `status` its JSON carries.
+    fn status(&self) -> &'static str {
+        match self {
+            Search::NotSearched => "not_searched",
+            Search::Reached { .. } => "reached",
+            Search::Unreachable => "unreachable",
+            Search::UnreachableWithinConstraints => "unreachable_within_constraints",
+            Search::BudgetExhausted { .. } => "budget_exhausted",
+            Search::Undefined => "undefined",
+            Search::NoDefinedWitness { .. } => "no_defined_witness",
+            Search::Failed => "search_failed",
+            Search::Unsupported { .. } => "unsupported",
+        }
+    }
+}
+
+/// What `spock generate` reports: the JSON, the same for people, and whether a search failed.
+struct Generated {
+    json: Value,
+    text: String,
+    failed: bool,
+}
+
+/// The listing for a terminal: one row per opportunity, then the truncated candidates.
+fn text(model: &str, inventory: &[Candidate], truncated: &[Value]) -> String {
+    let mut out = crate::source::Source::default();
+    writeln!(out, "{model} — model-derived test opportunities");
+    for c in inventory {
+        writeln!(out, "{:<38} {:<16} {}:{}", c.id, c.search.status(), c.source.file, c.source.line);
+    }
+    writeln!(out, "criteria: actions, selected guards/writes; conditions and values unsupported");
+    for t in truncated {
+        writeln!(out, "truncated: {} omitted {} write candidates", t["action"], t["omitted"]);
+    }
+    writeln!(out, "select: spock generate FILE --model MODEL --test ID --json");
+    out.into_string()
+}
+
 #[derive(Serialize)]
-struct Source {
+struct SourceSlice {
     file: String,
     start_byte: u32,
     end_byte: u32,
@@ -110,7 +152,7 @@ struct Candidate {
     id: String,
     kind: Kind,
     action: String,
-    source: Source,
+    source: SourceSlice,
     facts: Value,
     #[serde(flatten)]
     search: Search,
@@ -123,11 +165,11 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn source(&self, span: Span) -> Source {
+    fn source(&self, span: Span) -> SourceSlice {
         let file = &self.program.files[span.file as usize];
         let text = &self.sources[file];
         let (line, column) = spock_syntax::line_col(text, span.lo);
-        Source {
+        SourceSlice {
             file: file.clone(),
             start_byte: span.lo,
             end_byte: span.hi,
@@ -304,8 +346,12 @@ fn search_inventory(
     let mut failures = Vec::new();
     let mut failed = false;
     if args.search || args.test.is_some() {
-        let options =
-            Options { workers: 1, progress: false, max_distinct: Some(args.max_distinct) };
+        let options = Options {
+            workers: 1,
+            progress: false,
+            max_distinct: Some(args.max_distinct),
+            expected_distinct: None,
+        };
         // As upstream: probes aren't searched under step constraints. `check --cover` searches
         // guard goals there (F0005), which stays fork-only until proposed upstream.
         let stepped = !program.model.step_constraints.is_empty();
@@ -371,8 +417,12 @@ fn search_inventory(
     Ok(Searched { model_check, failures, failed })
 }
 
-fn generate(args: &Args) -> Result<(Value, bool), String> {
-    let (program, sources) = load_snapshot(&args.spec, args.model.as_deref())?;
+fn generate(args: &Args) -> Result<Generated, String> {
+    let root = match args.root.as_deref() {
+        Some(root) => spock_syntax::SourceRoot::new(root),
+        None => spock_syntax::SourceRoot::infer_on_disk(&args.spec).map_err(|e| e.to_string())?,
+    };
+    let (program, sources) = load_snapshot(&args.spec, &root, args.model.as_deref())?;
     if program.probability_model()? {
         return Err("generate does not support random models: no driver chooses a draw".into());
     }
@@ -465,76 +515,60 @@ fn generate(args: &Args) -> Result<(Value, bool), String> {
     if let Some(id) = &args.test {
         inventory.retain(|c| c.id == *id);
     }
-    Ok((
-        json!({
-            "schema_version": 1, "scope": scope,
-            "spec": args.spec, "model": program.model.name, "sources": files,
-            "criteria": families.iter().map(|f| format!("{f:?}").to_lowercase()).collect::<Vec<_>>(),
-            "unsupported_criteria": ["conditions", "values"],
-            "limits": {"write_candidates_per_action": spock_engine::writes::MAX_PER_ACTION},
-            "truncated": plan.truncated.iter().filter_map(|t| match t {
-                Truncated::Writes { action, left_out, .. } => Some(json!({
-                    "action": program.actions[action.index()].name, "criterion": "writes",
-                    "omitted": left_out})),
-                Truncated::Rows { .. } => None,
-            }).collect::<Vec<_>>(),
-            "search": {"performed": args.search || args.test.is_some(), "workers": 1,
-                "max_distinct_per_search": args.max_distinct, "scope": "selected_criteria",
-                "model_check": model_check, "failures": failures},
-            "replay_semantics": "existential_model_witness",
-            "probe_scope": "self_method_bindings_in_next",
-            "unsupported_probe_actions": unsupported_actions,
-            "hidden_actions": hidden, "roles": spock_report::json::roles_json(&program),
-            "strict_refusal": if hidden.is_empty() {"requires_complete_observations_and_unique_model_state"}
-                else {"unsupported_hidden_actions"},
-            "actions": actions, "observation_fields": observations,
-            "constants": program.consts.iter().map(|c| json!({"name": c.name,
-                "type": program.show(c.ty), "definition": c.value})).collect::<Vec<_>>(),
-            "type_definitions": program.types.iter().map(|t| json!({"name": t.name,
-                "definition": t.kind})).collect::<Vec<_>>(),
-            "type_table": program.tys,
-            "opportunities": inventory,
-            "instructions": if args.test.is_some() { vec![
-                "Use model constants and types to configure a fresh implementation, not predicted state.",
-                "Map actions and arguments to the real API. Execute prefix inputs in order, then the trigger.",
-                "Observe real replies and every state field immediately, including unchanged peers.",
-                "Refusal must not change state. Assert allowed/refused responses only with a unique observed model state and exact enabledness; nondeterministic prefixes may reach another state.",
-                "Check the observed run with spock trace. Do not copy model predictions into observations.",
-                "These facts are model coverage, not proof of all implementation behaviors.",
-            ] } else { vec![] },
-        }),
-        failed,
-    ))
+    let truncated: Vec<Value> = plan
+        .truncated
+        .iter()
+        .map(|t| match t {
+            Truncated::Writes { action, left_out, .. } => json!({
+                "action": program.actions[action.index()].name, "criterion": "writes",
+                "omitted": left_out}),
+        })
+        .collect();
+    let text = text(&program.model.name, &inventory, &truncated);
+    let json = json!({
+        "schema_version": 1, "scope": scope,
+        "spec": args.spec, "model": program.model.name, "sources": files,
+        "criteria": families.iter().map(|f| format!("{f:?}").to_lowercase()).collect::<Vec<_>>(),
+        "unsupported_criteria": ["conditions", "values"],
+        "limits": {"write_candidates_per_action": spock_engine::writes::MAX_PER_ACTION},
+        "truncated": truncated,
+        "search": {"performed": args.search || args.test.is_some(), "workers": 1,
+            "max_distinct_per_search": args.max_distinct, "scope": "selected_criteria",
+            "model_check": model_check, "failures": failures},
+        "replay_semantics": "existential_model_witness",
+        "probe_scope": "self_method_bindings_in_next",
+        "unsupported_probe_actions": unsupported_actions,
+        "hidden_actions": hidden, "roles": spock_report::json::roles_json(&program),
+        "strict_refusal": if hidden.is_empty() {"requires_complete_observations_and_unique_model_state"}
+            else {"unsupported_hidden_actions"},
+        "actions": actions, "observation_fields": observations,
+        "constants": program.consts.iter().map(|c| json!({"name": c.name,
+            "type": program.show(c.ty), "definition": c.value})).collect::<Vec<_>>(),
+        "type_definitions": program.types.iter().map(|t| json!({"name": t.name,
+            "definition": t.kind})).collect::<Vec<_>>(),
+        "type_table": program.tys,
+        "opportunities": inventory,
+        "instructions": if args.test.is_some() { vec![
+            "Use model constants and types to configure a fresh implementation, not predicted state.",
+            "Map actions and arguments to the real API. Execute prefix inputs in order, then the trigger.",
+            "Observe real replies and every state field immediately, including unchanged peers.",
+            "Refusal must not change state. Assert allowed/refused responses only with a unique observed model state and exact enabledness; nondeterministic prefixes may reach another state.",
+            "Check the observed run with spock trace. Do not copy model predictions into observations.",
+            "These facts are model coverage, not proof of all implementation behaviors.",
+        ] } else { vec![] },
+    });
+    Ok(Generated { json, text, failed })
 }
 
 pub fn run(args: Args) -> ExitCode {
     match generate(&args) {
-        Ok((value, failed)) => {
+        Ok(generated) => {
             if args.json || args.test.is_some() {
-                println!("{}", serde_json::to_string(&value).expect("inventory is JSON"));
+                println!("{}", generated.json);
             } else {
-                println!("{} — model-derived test opportunities", value["model"].as_str().unwrap());
-                for c in value["opportunities"].as_array().unwrap() {
-                    println!(
-                        "{:<38} {:<16} {}:{}",
-                        c["id"].as_str().unwrap(),
-                        c["status"].as_str().unwrap(),
-                        c["source"]["file"].as_str().unwrap(),
-                        c["source"]["line"]
-                    );
-                }
-                println!(
-                    "criteria: actions, selected guards/writes; conditions and values unsupported"
-                );
-                for truncation in value["truncated"].as_array().unwrap() {
-                    println!(
-                        "truncated: {} omitted {} write candidates",
-                        truncation["action"], truncation["omitted"]
-                    );
-                }
-                println!("select: spock generate FILE --model MODEL --test ID --json");
+                print!("{}", generated.text);
             }
-            if failed { ExitCode::from(crate::SPEC_ERROR) } else { ExitCode::SUCCESS }
+            if generated.failed { ExitCode::from(crate::SPEC_ERROR) } else { ExitCode::SUCCESS }
         }
         Err(why) => {
             eprintln!("error: {why}");

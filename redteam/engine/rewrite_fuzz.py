@@ -420,7 +420,8 @@ class Fuzzer:
         closure = R.Closure.load(f)
         try:
             rw = R.compose(closure, rng, dict(self.ctx, model=m), self.a.rules, k)
-        except (R.LexError, ValueError, KeyError, IndexError) as e:
+        except (R.LexError, ValueError, KeyError, IndexError, RecursionError) as e:
+            # A rewriter bug is this seed's TOOL finding; the run goes on with the next seed.
             self.record(seed, "TOOL", f, m, None, f"{type(e).__name__}: {e}")
             return
         if rw is None:

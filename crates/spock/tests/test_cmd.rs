@@ -58,6 +58,7 @@ model fixed {
 model bug_invariant {
     ..fixed;
     const FIX = false;
+    properties = [];
     expect = invariant(State::bounded);
 }
 
@@ -69,6 +70,7 @@ model bug_property {
 
 model bug_deadlock {
     ..fixed;
+    properties = [];
     deadlock = true;
     expect = deadlock;
 }
@@ -143,22 +145,22 @@ fn spock_test_fails_when_a_model_misses_its_expect() {
 #[test]
 fn bare_spock_runs_test_and_skips_ignored_dirs() {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(dir.path().join("specs")).unwrap();
-    fs::write(dir.path().join("specs/counter.spock"), SUITE_SPEC).unwrap();
+    fs::create_dir_all(dir.path().join("spec")).unwrap();
+    fs::write(dir.path().join("spec/counter.spock"), SUITE_SPEC).unwrap();
     // Ignored directories with broken specs must be skipped.
     for ignored in [".git", "node_modules", "target", "dist"] {
-        let p = dir.path().join(ignored);
+        let p = dir.path().join("spec").join(ignored);
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("broken.spock"), "this is not valid spock {{{").unwrap();
     }
 
-    // Bare `spock` (no args) scans `.` and runs all models.
+    // Bare `spock` (no args) scans `./spec` and runs all models.
     let run = spock(dir.path(), &[]);
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(run.stdout.contains("4 models: 4 passed"), "{}", run.stdout);
 
-    // `spock specs/` passes paths straight to test.
-    let run = spock(dir.path(), &["specs"]);
+    // `spock spec/` passes paths straight to test.
+    let run = spock(dir.path(), &["spec"]);
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(run.stdout.contains("4 models: 4 passed"), "{}", run.stdout);
 
@@ -277,7 +279,7 @@ model unbounded_init_bug {
     assert!(run.stdout.contains("ok    tcommit.spock unbounded (proved "), "{}", run.stdout);
     assert!(
         run.stdout
-            .contains("ok    tcommit.spock unbounded_init_bug (invariant(State::init_false),"),
+            .contains("ok    tcommit.spock unbounded_init_bug (invariant(State::init_false))"),
         "{}",
         run.stdout
     );

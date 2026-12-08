@@ -26,8 +26,8 @@ use std::borrow::Cow;
 use serde::Serialize;
 
 use spock_ir::{
-    Action, ActionId, BinOp, Domain, Expr, ExprKind, Fairness, FnId, Function, Local, LocalId,
-    Model, PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
+    Action, ActionId, BinOp, Builtin, Domain, Expr, ExprKind, Fairness, FnId, Function, Local,
+    LocalId, Model, PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
 };
 
 use crate::{branch, past, rt::Error};
@@ -440,6 +440,15 @@ fn domain_function(
     let params = locals.len() as u32;
     let body = match domain {
         Domain::Set(set) => set.clone(),
+        // A temporal binder over a sequence ranges over its elements.
+        Domain::Seq(seq) => {
+            let ty = match program.ty(seq.ty) {
+                Type::Seq(elem) => *elem,
+                _ => seq.ty,
+            };
+            let ty = program.intern(Type::Set(ty));
+            Expr { kind: ExprKind::Builtin(Builtin::Elements, vec![seq.clone()]), ty, span }
+        }
         Domain::Type(ty) => {
             let x = LocalId(locals.len() as u32);
             locals.push(Local { name: "x".to_owned(), ty: *ty, span });
@@ -758,11 +767,16 @@ fn shift(expr: &mut Expr, by: u32) {
             binders(bs);
             shift(body, by);
         }
-        ExprKind::SetOf { binders: bs, filter, value } => {
+        ExprKind::SetOf { binders: bs, filter, value }
+        | ExprKind::SeqOf { binders: bs, filter, value } => {
             binders(bs);
             if let Some(filter) = filter {
                 shift(filter, by);
             }
+            shift(value, by);
+        }
+        ExprKind::SumOf { binders: bs, value } => {
+            binders(bs);
             shift(value, by);
         }
         ExprKind::Choose { local: l, domain, body } => {
@@ -779,9 +793,8 @@ fn shift(expr: &mut Expr, by: u32) {
 }
 
 fn shift_domain(domain: &mut Domain, by: u32) {
-    match domain {
-        Domain::Set(set) => shift(set, by),
-        Domain::Type(_) => {}
+    if let Some(set) = domain.expr_mut() {
+        shift(set, by);
     }
 }
 

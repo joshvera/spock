@@ -125,7 +125,7 @@ impl<'p> Hoist<'p> {
     /// leave it in front of it.
     fn out_of(&mut self, local: LocalId, domain: &Domain, body: Step) -> Step {
         let domain_fails = match domain {
-            Domain::Set(set) => self.can_fail(set),
+            Domain::Set(set) | Domain::Seq(set) => self.can_fail(set),
             Domain::Type(_) => false,
         };
         let mut inner = HashSet::from([local]);
@@ -189,6 +189,9 @@ impl<'p> Hoist<'p> {
                 // several binders here, and over a range where its bounds don't rule it out,
                 // below.
                 ExprKind::SetOf { binders, .. } => binders.len() > 1,
+                // A sequence comprehension is bounded only by the runtime's limit, and a sum
+                // can overflow.
+                ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => true,
                 ExprKind::Unary(op, _) => match op {
                     UnOp::Not => false,
                     UnOp::Neg => true,
@@ -241,6 +244,7 @@ impl<'p> Hoist<'p> {
                     | Builtin::Slice
                     | Builtin::Min
                     | Builtin::Max
+                    | Builtin::ToNat
                     | Builtin::BitVec(_) => true,
                     // It catches only what is undefined: a limit inside it is still an error.
                     Builtin::Defined => true,

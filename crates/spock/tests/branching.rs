@@ -6,6 +6,7 @@ fn spock(command: &str, model: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_spock"))
         .env("NO_COLOR", "1")
         .args([command, SPEC, "--model", model])
+        .arg("--ignore-expect")
         .args(args)
         .output()
         .unwrap()

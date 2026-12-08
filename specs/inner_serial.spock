@@ -105,7 +105,7 @@ impl State {
 
     // No write to the read's address comes between its source and it in r.
     fn read_explained(self, r: Order, o: OpId, src: Source) -> Bool {
-        !any w in self.writes_to(self.entry(o).req.adr) {
+        !exists w in self.writes_to(self.entry(o).req.adr) {
             (w, o) in r && match src {
                 InitWr => true,
                 Write(p, i) => ((p, i), w) in r,
@@ -116,7 +116,7 @@ impl State {
     // Some total order extends the memory's and each processor's, and explains every read.
     fn serializable(self) -> Bool {
         let ids = self.op_ids();
-        any ops in permutations(ids) {
+        exists ops in permutations(ids) {
             let r = order_of(ops);
             self.op_order <= r
                 && all oi in ids, oj in ids { oi.0 == oj.0 && oi.1 < oj.1 ==> (oi, oj) in r }

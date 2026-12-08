@@ -19,13 +19,13 @@ impl State {
             Self { ..self, k: 3, f: {1, 65, 126}, g: {6, 70, 103}, h: {(0 - 49), 15, 48}, w: {1, 129, 300, 509}, p: {1, 62} }
         }
     }
-    action guarded(self) -> State { require any x in self.w { x == 128 }; Self { ..self, k: 3, f: {} } }
+    action guarded(self) -> State { require exists x in self.w { x == 128 }; Self { ..self, k: 3, f: {} } }
     action next(self) -> State { any { self.step(), self.guarded() } }
     fn err_all_stop(self) -> Bool { all x in self.f { if x >= 64 { (1 / (self.k - self.k)) == 0 } else { x != 63 } } }
     fn err_all_hit(self) -> Bool { all x in self.f { if x >= 64 { (1 / (self.k - self.k)) == 0 } else { x != 62 } } }
-    fn err_any_stop(self) -> Bool { !(any x in self.f { if x >= 64 { (1 / (self.k - self.k)) == 0 } else { x == 63 } }) || self.k != 1 }
-    fn any_last(self) -> Bool { self.k != 1 || (any x in self.w { x == 511 }) }
-    fn any_last_miss(self) -> Bool { self.k != 2 || (any x in self.w { x == 511 }) }
+    fn err_any_stop(self) -> Bool { !(exists x in self.f { if x >= 64 { (1 / (self.k - self.k)) == 0 } else { x == 63 } }) || self.k != 1 }
+    fn any_last(self) -> Bool { self.k != 1 || (exists x in self.w { x == 511 }) }
+    fn any_last_miss(self) -> Bool { self.k != 2 || (exists x in self.w { x == 511 }) }
     fn off_ok(self) -> Bool { all x in self.g { x >= 5 && x <= 104 } }
     fn off_hit(self) -> Bool { all x in self.g { x != 69 } }
     fn neg_hit(self) -> Bool { all x in self.h { x != 14 } }
@@ -33,9 +33,9 @@ impl State {
     fn neg_sum(self) -> Bool { all x in self.h { x + 60 > 0 } }
     fn nest_hit(self) -> Bool { all x in self.f { all y in self.g { x + y != 132 } } }
     fn nest_ok(self) -> Bool { all x in self.f { all y in self.g { x + y != 300 } } }
-    fn nest_dep(self) -> Bool { all x in self.w { any y in self.f { y <= x || x < 64 } } }
+    fn nest_dep(self) -> Bool { all x in self.w { exists y in self.f { y <= x || x < 64 } } }
     fn last_bit(self) -> Bool { all x in self.p { x != 64 } }
-    fn last_any(self) -> Bool { self.k != 1 || (any x in self.p { x == 64 }) }
+    fn last_any(self) -> Bool { self.k != 1 || (exists x in self.p { x == 64 }) }
     fn cnt(self) -> Bool { ({ x for x in self.w if x > 100 }).len() <= 3 }
     fn sp_next(self, next: State) -> Bool { all x in next.w { x != 256 } }
 }

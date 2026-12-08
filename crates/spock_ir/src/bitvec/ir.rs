@@ -51,7 +51,7 @@ impl BvOp {
         let left = ty(args[0].ty)?;
         let out = ty(result)?;
         if let Self::Cast(to) = self {
-            return if matches!(left, Type::Int | Type::Range { .. } | Type::BitVec(_))
+            return if matches!(left, Type::Int | Type::Nat | Type::Range { .. } | Type::BitVec(_))
                 && out == &Type::BitVec(to)
             {
                 Ok(())

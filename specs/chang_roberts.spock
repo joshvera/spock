@@ -103,8 +103,8 @@ impl State {
     }
 
     fn liveness() -> Temporal {
-        (|s: State| any n: Node { s.state[n] == Cand })
-            ==> eventually(|s: State| any n: Node { s.state[n] == Won })
+        (|s: State| exists n: Node { s.state[n] == Cand })
+            ==> eventually(|s: State| exists n: Node { s.state[n] == Won })
     }
 }
 

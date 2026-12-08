@@ -68,9 +68,9 @@ impl State {
     // No value other than v has been or can be chosen in a ballot below b: VoteProof's SA[b].
     fn safe_at(self, b: Int, v: Value) -> Bool {
         b == 0
-            || any q in QUORUMS {
+            || exists q in QUORUMS {
                 all a in q { self.max_bal[a] >= b }
-                    && any c in -1..b {
+                    && exists c in -1..b {
                         (c != -1
                             ==> self.safe_at(c, v)
                                 && all a in q, w: Value { self.voted_for(a, c, w) ==> w == v })
@@ -82,9 +82,9 @@ impl State {
     // Whether q's 1b messages for ballot b show that v is safe at b.
     fn shows_safe_at(self, q: Set<Acceptor>, b: Ballot, v: Value) -> Bool {
         let q1b = { m for m in self.one_b if m.bal == b && m.acc in q };
-        all a in q { any m in q1b { m.acc == a } }
+        all a in q { exists m in q1b { m.acc == a } }
             && (all m in q1b { m.mbal == -1 }
-                || any (c, w) in self.one_c {
+                || exists (c, w) in self.one_c {
                     w == v && all m in q1b { c >= m.mbal && (c == m.mbal ==> m.mval == Some(v)) }
                 })
     }
@@ -100,12 +100,12 @@ impl State {
     }
 
     action phase_1c(self, b: Ballot, s: Set<Value>) -> State {
-        require all v in s { any q in QUORUMS { self.shows_safe_at(q, b, v) } };
+        require all v in s { exists q in QUORUMS { self.shows_safe_at(q, b, v) } };
         Self { ..self, one_c: self.one_c | { (b, v) for v in s } }
     }
 
     action phase_2a(self, b: Ballot, v: Value) -> State {
-        require !any (c, w) in self.two_a { c == b };
+        require !exists (c, w) in self.two_a { c == b };
         require (b, v) in self.one_c;
         Self { ..self, two_a: self.two_a | {(b, v)} }
     }

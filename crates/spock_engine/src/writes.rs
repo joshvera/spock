@@ -5,7 +5,7 @@
 //! and the input puts the implementation where a bug of that shape would write a different
 //! value, and `spock trace` judges the state it does write.
 //!
-//! Guard coverage (`--cover guards`, `--cover conditions`) never asks for such a state. A new
+//! Guard coverage (`--cover guards`) never asks for such a state. A new
 //! leader that re-proposes the lowest-ballot vote instead of the highest passes every guard
 //! goal, because no guard goal needs two votes in different ballots with different values.
 //!
@@ -644,9 +644,10 @@ fn relabel(e: &mut Expr, to: &impl Fn(LocalId) -> LocalId) {
         ExprKind::Let { local, .. }
         | ExprKind::Choose { local, .. }
         | ExprKind::MapOf { local, .. } => bump(local),
-        ExprKind::Quant { binders, .. } | ExprKind::SetOf { binders, .. } => {
-            binders.iter_mut().for_each(|(l, _)| bump(l))
-        }
+        ExprKind::Quant { binders, .. }
+        | ExprKind::SetOf { binders, .. }
+        | ExprKind::SeqOf { binders, .. }
+        | ExprKind::SumOf { binders, .. } => binders.iter_mut().for_each(|(l, _)| bump(l)),
         ExprKind::Match { arms, .. } => arms.iter_mut().for_each(|(p, _)| relabel_pattern(p, to)),
         _ => {}
     }
@@ -1453,6 +1454,20 @@ fn variants(
             span: filter.span,
             with: "left out".into(),
         }),
+        ExprKind::SeqOf { binders, filter: Some(filter), value } => out.push(Variant {
+            expr: Expr {
+                kind: ExprKind::SeqOf {
+                    binders: binders.clone(),
+                    filter: None,
+                    value: value.clone(),
+                },
+                ty: e.ty,
+                span: e.span,
+            },
+            op: Op::DropFilter,
+            span: filter.span,
+            with: "left out".into(),
+        }),
         _ => {}
     }
     // Each part's wrong versions, in place, under what the branch it's in pins.
@@ -1535,10 +1550,7 @@ fn once_set_same(program: &Program, value: &Expr, first: &Expr, pinned: Option<&
 /// The expressions directly in `e`, in order.
 fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
     fn domain(d: &mut Domain) -> Option<&mut Expr> {
-        match d {
-            Domain::Set(e) => Some(e),
-            Domain::Type(_) => None,
-        }
+        d.expr_mut()
     }
     match &mut e.kind {
         ExprKind::Bool(_)
@@ -1588,12 +1600,18 @@ fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
             out.push(body);
             out
         }
-        ExprKind::SetOf { binders, filter, value } => {
+        ExprKind::SetOf { binders, filter, value } | ExprKind::SeqOf { binders, filter, value } => {
             let mut out: Vec<&mut Expr> =
                 binders.iter_mut().filter_map(|(_, d)| domain(d)).collect();
             if let Some(f) = filter {
                 out.push(f);
             }
+            out.push(value);
+            out
+        }
+        ExprKind::SumOf { binders, value } => {
+            let mut out: Vec<&mut Expr> =
+                binders.iter_mut().filter_map(|(_, d)| domain(d)).collect();
             out.push(value);
             out
         }
@@ -1848,7 +1866,12 @@ mod tests {
     /// Each goal by what it replaces and how, with how many reached it and how many didn't.
     fn statuses(program: &Program) -> HashMap<(String, &'static str, String, Span), (u32, u32)> {
         use crate::cover::{Family, cover};
-        let options = crate::Options { workers: 1, progress: false, max_distinct: Some(500_000) };
+        let options = crate::Options {
+            workers: 1,
+            progress: false,
+            max_distinct: Some(500_000),
+            expected_distinct: None,
+        };
         let (_, covered) = cover(program, &options, &[Family::Actions, Family::Writes]);
         let covered = covered.expect("the model passes");
         assert!(covered.actions.complete, "a complete search");

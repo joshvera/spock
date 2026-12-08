@@ -180,7 +180,7 @@ fn peak_voted_cmd(prs: Set<PrepareReply>, s: Slot) -> Option<Command> {
     } else {
         let candidates = { (b, c) for b: Ballot, c: Command };
         let bc = choose bc in candidates {
-            any pr in prs { pr.votes[s] == Vote { bal: bc.0, cmd: Some(bc.1) } }
+            exists pr in prs { pr.votes[s] == Vote { bal: bc.0, cmd: Some(bc.1) } }
                 && all pr in prs { pr.votes[s].bal <= bc.0 }
         };
         Some(bc.1)
@@ -281,7 +281,7 @@ impl State {
         let n = self.node[r];
         require n.leader != Some(r);
         any b: Ballot {
-            require b > n.bal_max_known && !any m in self.prepares { m.bal == b };
+            require b > n.bal_max_known && !exists m in self.prepares { m.bal == b };
             let node = Node {
                 ..n,
                 leader: Some(r),
@@ -338,7 +338,7 @@ impl State {
     action take_new_request(self, r: Replica) -> State {
         let n = self.node[r];
         require n.leader == Some(r) && n.bal_prepared == n.bal_max_known;
-        require any s: Slot { n.insts[s].status == Empty };
+        require exists s: Slot { n.insts[s].status == Empty };
         let requests = unseen(self.pending, { n.insts[s].cmd for s: Slot });
         require requests.len() > 0;
         let s = choose s in 1..=NUM_COMMANDS { n.insts[s].status == Empty };
@@ -498,7 +498,7 @@ impl State {
     // saw.
     fn linearizable(self) -> Bool {
         self.terminated()
-            ==> any order in maps(1..=NUM_COMMANDS, commands()) {
+            ==> exists order in maps(1..=NUM_COMMANDS, commands()) {
                 self.is_linear_order(order) && self.obeys_real_time(order)
             }
     }

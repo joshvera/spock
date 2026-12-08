@@ -115,7 +115,7 @@ impl State {
                 }
             },
             {
-                require any j: Participant { c.vote[j] == Some(No) };
+                require exists j: Participant { c.vote[j] == Some(No) };
                 Self {
                     ..self,
                     coordinator: Coordinator { ..self.coordinator, decision: Some(Abort) },

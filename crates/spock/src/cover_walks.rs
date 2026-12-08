@@ -61,6 +61,11 @@ impl Plan {
             let at = || format!("--walk-plans {} line {}", path.display(), i + 1);
             let v: serde_json::Value =
                 serde_json::from_str(line).map_err(|e| format!("{}: {e}", at()))?;
+            // A misspelled key would leave its walk at the defaults without a word.
+            let keys = v.as_object().ok_or_else(|| format!("{}: a plan is an object", at()))?;
+            if let Some(key) = keys.keys().find(|k| !PLAN_KEYS.contains(&k.as_str())) {
+                return Err(format!("{}: unknown key {key:?} (a plan has {PLAN_KEYS:?})", at()));
+            }
             let seed = v["seed"].as_u64().ok_or_else(|| format!("{}: no seed", at()))?;
             let steps = match &v["steps"] {
                 serde_json::Value::Null => self.steps,
@@ -89,6 +94,9 @@ impl Plan {
         Ok(Some(Walks { walks }))
     }
 }
+
+/// The keys of a `--walk-plans` line.
+const PLAN_KEYS: [&str; 3] = ["seed", "steps", "weights"];
 
 /// `--walk-seeds`' value: the seeds, in order.
 #[derive(Clone, Debug)]
@@ -151,7 +159,7 @@ pub enum Out {
 }
 
 /// The ids of the goals a coverage report gives as reached, in its order: every action it
-/// lists (a walk's are the ones it took), then each guard, condition row and write whose
+/// lists (a walk's are the ones it took), then each guard and write whose
 /// status is `reached`.
 fn reached(coverage: &serde_json::Value) -> Vec<serde_json::Value> {
     let entries = |key: &str| coverage[key].as_array().cloned().unwrap_or_default();
@@ -159,10 +167,6 @@ fn reached(coverage: &serde_json::Value) -> Vec<serde_json::Value> {
         entries("actions").iter().map(|a| a["id"].clone()).collect();
     let is_reached = |g: &&serde_json::Value| g["status"] == "reached";
     ids.extend(entries("guards").iter().filter(is_reached).map(|g| g["id"].clone()));
-    for d in entries("conditions") {
-        let rows = d["rows"].as_array().cloned().unwrap_or_default();
-        ids.extend(rows.iter().filter(is_reached).map(|r| r["id"].clone()));
-    }
     ids.extend(entries("writes").iter().filter(is_reached).map(|g| g["id"].clone()));
     ids
 }
@@ -176,10 +180,7 @@ fn without_witnesses(covered: &mut Covered) {
     };
     covered.actions.witnesses.iter_mut().for_each(|(_, trace)| last(trace));
     let goals = covered.guards.iter_mut().flatten().map(|g| &mut g.witness);
-    let rows = covered.conditions.iter_mut().flatten().flat_map(|d| &mut d.rows);
-    let goals = goals
-        .chain(rows.map(|r| &mut r.witness))
-        .chain(covered.writes.iter_mut().flatten().map(|g| &mut g.witness));
+    let goals = goals.chain(covered.writes.iter_mut().flatten().map(|g| &mut g.witness));
     goals.flatten().for_each(|(prefix, _)| last(prefix));
 }
 

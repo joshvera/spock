@@ -153,7 +153,7 @@ impl State {
         all i: Proc {
             leads_to(
                 |s: State| !(s.pc[i] in {Li5, Li6, Ncs}),
-                |s: State| any j: Proc { s.pc[j] == Cs },
+                |s: State| exists j: Proc { s.pc[j] == Cs },
             )
         }
     }

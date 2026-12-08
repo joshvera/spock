@@ -8,7 +8,7 @@ impl State {
     action init() -> State { State { w: {P { a: 1, b: 2 }}, n: {Q { a: 1, b: true }}, o: {None, Some(48)}, t: {(1, 2)}, k: 0, r: 0 } }
     action step(self) -> State {
         require self.k == 0;
-        any x in 0..=7 { require any e in (self.t | {(x + 4, 1)}) { e.0 >= 10 }; Self { ..self, k: 1, r: x } }
+        any x in 0..=7 { require exists e in (self.t | {(x + 4, 1)}) { e.0 >= 10 }; Self { ..self, k: 1, r: x } }
     }
     fn r_not_6(self) -> Bool { self.r != 6 }
 }
