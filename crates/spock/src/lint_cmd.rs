@@ -16,7 +16,9 @@
 //! - `dead-action` (warning, `spec-bug`): an action of `next` no reachable state takes, from
 //!   `spock check --cover actions`. Its implementation goes untested.
 //! - `redundant-guard` (note, `simplify`): a `require` that never alone refuses its action in
-//!   any reachable state, from `spock check --cover guards`, while the action is taken.
+//!   any reachable state, from `spock check --cover guards`, while the action is taken, and
+//!   whose deletion leaves the answer, the states and the transitions as they were
+//!   ([`crate::lint_guard`]).
 //! - `dead-arm` (warning, `spec-bug`; note, `configuration`): an arm of a decision in `next`
 //!   that no reachable state takes ([`crate::lint_arms`]).
 //!
@@ -34,6 +36,7 @@ use spock_report::json::Location;
 use spock_types::Warning;
 
 use crate::SPEC_ERROR;
+use crate::lint_guard::Baseline;
 
 /// The version of `--json`'s output. A change that removes or renames a field bumps it.
 const VERSION: u32 = 1;
@@ -237,13 +240,19 @@ fn coverage_lints(spec: &str, program: &Program, budget: u64) -> Vec<Lint> {
         .flatten()
         .filter_map(|a| a["action"].as_str())
         .collect();
+    // A guard goal no state meets is a candidate; the guard is redundant only where deleting
+    // it changes nothing ([`crate::lint_guard`]).
+    let mut baseline = None;
     for guard in coverage["guards"].as_array().into_iter().flatten() {
         let action = guard["action"].as_str().unwrap_or_default();
         if guard["status"] == "unreachable"
             && taken.contains(&action)
             && !is_domain_guard(program, action, &guard["at"])
         {
-            lints.push(redundant_guard(guard, action));
+            let baseline = baseline.get_or_insert_with(|| Baseline::of(program, budget));
+            if let Some(measured) = baseline.deletable(program, action, guard) {
+                lints.push(redundant_guard(guard, action, measured));
+            }
         }
     }
     lints
@@ -317,7 +326,7 @@ fn dead_action(program: &Program, name: &str, constrained: bool) -> Lint {
     }
 }
 
-fn redundant_guard(guard: &Value, action: &str) -> Lint {
+fn redundant_guard(guard: &Value, action: &str, measured: Value) -> Lint {
     let at = &guard["at"];
     let location = at["file"].as_str().map(|file| Location {
         file: file.to_string(),
@@ -340,12 +349,13 @@ fn redundant_guard(guard: &Value, action: &str) -> Lint {
             "remove `{condition}` from {action}, or keep it as documentation; if it should \
              matter, find the input that ought to reach it and let `next` offer it"
         ),
-        verify: "`spock check` gives the same answer and `--cover actions` the same witnesses"
+        verify: "checked: the model without it gives the same answer, distinct states and \
+                 transitions (`measured`); `spock check` after the edit shows the same"
             .into(),
         breaks: vec![
             "an implementation test that probes this refusal directly has no spec goal".into(),
         ],
-        measured: None,
+        measured: Some(measured),
     }
 }
 
@@ -406,7 +416,7 @@ fn summary(report: &Report, budget: u64) -> Value {
 }
 
 /// The kind of answer and what it names, as the check's exit code distinguishes them.
-fn answer(outcome: &Outcome) -> String {
+pub(crate) fn answer(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Ok => "ok".into(),
         Outcome::AssumptionViolated { name } => format!("assumption {name}"),
