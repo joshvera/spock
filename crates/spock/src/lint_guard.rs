@@ -4,6 +4,9 @@
 //! action, a require that filters the choice, as Paxos's rule that a new ballot proposes the
 //! value a quorum may have chosen, never alone disables the action (some choice passes it),
 //! yet deleting it adds behaviors: its goal is unreachable and the guard is not redundant.
+//!
+//! The deletion is checked in every model of the file whose search finishes: a guard one
+//! model's constants make redundant may be the one that keeps another model's invariant.
 
 use serde_json::{Value, json};
 use spock_engine::{Options, Report};
@@ -11,49 +14,103 @@ use spock_ir::{BinOp, Expr, ExprKind, Program, Step};
 
 use crate::lint_cmd::answer;
 
-/// The model's search, once, to compare each deletion with.
-pub(crate) struct Baseline {
-    report: Report,
+/// What deleting a guard does to one model's search.
+enum Effect {
+    /// The same answer, states and transitions, with the deleted model's numbers.
+    Same(Value),
+    /// A different answer, states or transitions.
+    Changed,
+    /// A search didn't finish within the budget, or the guard isn't in the model.
+    Unknown,
+}
+
+/// One model of the file, and its search once a deletion asks for it.
+struct Model {
+    name: String,
+    program: Program,
+    report: Option<Report>,
+}
+
+/// The file's models: the linted one first, then the others. A guard one model makes
+/// redundant may be load-bearing in another, with other constants, so a deletion is checked
+/// in each.
+pub(crate) struct Models {
+    models: Vec<Model>,
     budget: u64,
 }
 
-impl Baseline {
-    pub(crate) fn of(program: &Program, budget: u64) -> Baseline {
-        Baseline { report: search(program, budget), budget }
+impl Models {
+    pub(crate) fn of(spec: &str, program: &Program, budget: u64) -> Models {
+        let linted = &program.model.name;
+        let mut models =
+            vec![Model { name: linted.clone(), program: program.clone(), report: None }];
+        if let Ok(source) = std::fs::read_to_string(spec) {
+            let names = spock_syntax::parse(&source).map(|f| spock_types::models(&f));
+            for name in names.unwrap_or_default().into_iter().filter(|m| m != linted) {
+                if let Ok(program) = spock_types::load(spec, &source, Some(&name)) {
+                    models.push(Model { name, program, report: None });
+                }
+            }
+        }
+        Models { models, budget }
     }
 
-    /// The comparison when deleting the guard at `at` (the coverage report's place: file,
-    /// line, column) from `action` changes nothing; `None` when it changes the answer, the
-    /// states or the transitions, when a search doesn't finish, or when the guard isn't
-    /// found.
-    pub(crate) fn deletable(
-        &self,
-        program: &Program,
-        action: &str,
-        guard: &Value,
-    ) -> Option<Value> {
-        let without = without_guard(program, action, &guard["at"], !guard["part"].is_null())?;
-        let after = search(&without, self.budget);
-        let before = &self.report;
-        let complete = |r: &Report| r.distinct < self.budget;
-        let same = complete(before)
-            && complete(&after)
-            && answer(&before.outcome) == answer(&after.outcome)
+    /// The comparison when deleting the guard (the coverage report's entry: its place by
+    /// file, line and column, and whether it is a conjunct) from `action` changes nothing in
+    /// the linted model and in each other model whose searches finish; `None` when it
+    /// changes something in any model, or when the linted model's searches don't finish.
+    pub(crate) fn deletable(&mut self, action: &str, guard: &Value) -> Option<Value> {
+        let budget = self.budget;
+        let mut checked = serde_json::Map::new();
+        let mut unchecked = Vec::new();
+        for (i, model) in self.models.iter_mut().enumerate() {
+            match model.effect(action, guard, budget) {
+                Effect::Same(numbers) => {
+                    checked.insert(model.name.clone(), numbers);
+                }
+                Effect::Changed => return None,
+                Effect::Unknown if i == 0 => return None,
+                Effect::Unknown => unchecked.push(model.name.clone()),
+            }
+        }
+        Some(json!({
+            "budget": budget,
+            "models": checked,
+            "unchecked": unchecked,
+            "same_answer": true,
+            "same_states": true,
+            "same_transitions": true,
+        }))
+    }
+}
+
+impl Model {
+    fn effect(&mut self, action: &str, guard: &Value, budget: u64) -> Effect {
+        let part = !guard["part"].is_null();
+        let Some(without) = without_guard(&self.program, action, &guard["at"], part) else {
+            return Effect::Unknown;
+        };
+        let complete = |r: &Report| r.distinct < budget;
+        let before = self.report.get_or_insert_with(|| search(&self.program, budget));
+        if !complete(before) {
+            return Effect::Unknown;
+        }
+        let after = search(&without, budget);
+        if !complete(&after) {
+            return Effect::Unknown;
+        }
+        if answer(&before.outcome) == answer(&after.outcome)
             && before.distinct == after.distinct
-            && before.generated == after.generated;
-        same.then(|| {
-            json!({
-                "budget": self.budget,
-                "deleted": {
-                    "answer": answer(&after.outcome),
-                    "distinct": after.distinct,
-                    "generated": after.generated,
-                },
-                "same_answer": true,
-                "same_states": true,
-                "same_transitions": true,
-            })
-        })
+            && before.generated == after.generated
+        {
+            Effect::Same(json!({
+                "answer": answer(&after.outcome),
+                "distinct": after.distinct,
+                "generated": after.generated,
+            }))
+        } else {
+            Effect::Changed
+        }
     }
 }
 

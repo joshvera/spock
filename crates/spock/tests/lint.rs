@@ -119,7 +119,22 @@ fn a_guard_another_implies_is_redundant() {
     assert!(guard["message"].as_str().unwrap().starts_with("`i != 0` never alone refuses"));
     // Deleting it was checked to change nothing.
     let m = &guard["measured"];
-    assert_eq!((&m["same_states"], &m["same_transitions"]), (&json!(true), &json!(true)), "{m}");
+    assert_eq!(m["models"]["six"]["answer"], "ok", "{m}");
+    assert!(m["models"]["six"]["distinct"].as_u64().unwrap() > 0, "{m}");
+    assert_eq!(m["unchecked"], json!([]), "{m}");
+}
+
+#[test]
+fn a_guard_another_model_needs_isnt_redundant() {
+    // `self.n < 3` never alone refuses `inc` in `small`, whose `MAX` stops it first, but
+    // `big` needs it for `low`; each model's other require changes its own states.
+    for model in ["small", "big"] {
+        let (_, report) =
+            lint(&["crates/spock/tests/fixtures/lint_models.spock", "--model", model]);
+        let codes: Vec<&str> =
+            report["lints"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+        assert!(!codes.contains(&"redundant-guard"), "{model}: {report}");
+    }
 }
 
 #[test]

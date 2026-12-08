@@ -36,7 +36,7 @@ use spock_report::json::Location;
 use spock_types::Warning;
 
 use crate::SPEC_ERROR;
-use crate::lint_guard::Baseline;
+use crate::lint_guard::Models;
 
 /// The version of `--json`'s output. A change that removes or renames a field bumps it.
 const VERSION: u32 = 1;
@@ -242,15 +242,15 @@ fn coverage_lints(spec: &str, program: &Program, budget: u64) -> Vec<Lint> {
         .collect();
     // A guard goal no state meets is a candidate; the guard is redundant only where deleting
     // it changes nothing ([`crate::lint_guard`]).
-    let mut baseline = None;
+    let mut models = None;
     for guard in coverage["guards"].as_array().into_iter().flatten() {
         let action = guard["action"].as_str().unwrap_or_default();
         if guard["status"] == "unreachable"
             && taken.contains(&action)
             && !is_domain_guard(program, action, &guard["at"])
         {
-            let baseline = baseline.get_or_insert_with(|| Baseline::of(program, budget));
-            if let Some(measured) = baseline.deletable(program, action, guard) {
+            let models = models.get_or_insert_with(|| Models::of(spec, program, budget));
+            if let Some(measured) = models.deletable(action, guard) {
                 lints.push(redundant_guard(guard, action, measured));
             }
         }
@@ -349,13 +349,27 @@ fn redundant_guard(guard: &Value, action: &str, measured: Value) -> Lint {
             "remove `{condition}` from {action}, or keep it as documentation; if it should \
              matter, find the input that ought to reach it and let `next` offer it"
         ),
-        verify: "checked: the model without it gives the same answer, distinct states and \
-                 transitions (`measured`); `spock check` after the edit shows the same"
-            .into(),
+        verify: format!(
+            "checked: without it, each model of the file in `measured.models` gives the same \
+             answer, distinct states and transitions{}; `spock check` on each model after the \
+             edit shows the same",
+            unchecked(&measured)
+        ),
         breaks: vec![
             "an implementation test that probes this refusal directly has no spec goal".into(),
         ],
         measured: Some(measured),
+    }
+}
+
+/// The models a deletion couldn't be checked in, as a clause of `verify`.
+fn unchecked(measured: &Value) -> String {
+    let names: Vec<&str> =
+        measured["unchecked"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" (not checked in {}: their searches didn't finish)", names.join(", "))
     }
 }
 
