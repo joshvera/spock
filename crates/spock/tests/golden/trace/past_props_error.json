@@ -1,0 +1,59 @@
+{
+  "behavior": [],
+  "coverage": {
+    "actions": [],
+    "leaf_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_actions": [
+      "State::incr",
+      "State::jump",
+      "State::drift"
+    ],
+    "missing_fields": [
+      "x",
+      "y"
+    ],
+    "observed_fields": [],
+    "spec_fields": [
+      "x",
+      "y"
+    ],
+    "stutters": 0
+  },
+  "generated": 0,
+  "matched": 0,
+  "mode": "trace",
+  "model": "past_props",
+  "most": 0,
+  "outcome": {
+    "kind": "error",
+    "line": null,
+    "location": {
+      "column": 1,
+      "file": "golden.spock",
+      "line": 58
+    },
+    "message": "trace checking does not check past properties; run `spock check` instead"
+  },
+  "search": "breadth_first",
+  "seconds": 0.0,
+  "spec": "golden.spock",
+  "states": 3,
+  "trace": "matches.jsonl",
+  "unchecked": [
+    {
+      "check_refuses": null,
+      "name": "State::finishes",
+      "needs": "liveness"
+    },
+    {
+      "check_refuses": null,
+      "name": "State::moved_from_start",
+      "needs": "past"
+    }
+  ],
+  "version": 3
+}
