@@ -1,4 +1,4 @@
-//! `spock check --arms`, `spock walk --arms` and `spock trace --arms`: each arm of the model's decisions (an `if`
+//! `spock check --arms` and `spock walk --arms`: each arm of the model's decisions (an `if`
 //! that isn't a `require`, a `match`) and whether the search or the walk took it. An arm is a
 //! place in the source: one in a function inlined in several places is one arm. Its `id`
 //! digests the model, the decision's syntax tree and the arm's index (`cases.rs`), so layout
@@ -22,8 +22,6 @@ pub(crate) enum Untaken {
     NotReached,
     /// A walk: no state it visited had a step that took it.
     NotWalked,
-    /// A trace: no step from any state the run could have been in took it.
-    NotTaken,
 }
 
 impl Untaken {
@@ -33,7 +31,6 @@ impl Untaken {
             Untaken::UnreachableWithinConstraints => "unreachable_within_constraints",
             Untaken::NotReached => "not_reached",
             Untaken::NotWalked => "not_walked",
-            Untaken::NotTaken => "not_taken",
         }
     }
 }

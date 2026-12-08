@@ -13,9 +13,9 @@ const CASES: &[(&str, &[&str])] = &[
     ("invariant_two_procs", &["specs/lost_update.spock", "--model", "two_procs"]),
     (
         "ok_cover_all_families",
-        &["specs/lost_update.spock", "--model", "one_proc", "--cover", "guards,conditions,writes"],
+        &["specs/lost_update.spock", "--model", "one_proc", "--cover", "guards,writes"],
     ),
-    ("ok_cover_lock", &["specs/lock.spock", "--cover", "guards,conditions,writes"]),
+    ("ok_cover_lock", &["specs/lock.spock", "--cover", "guards,writes"]),
     ("error_undefined", &["crates/spock/tests/fixtures/causes.spock", "--model", "undefined"]),
     ("error_limit", &["crates/spock/tests/fixtures/causes.spock", "--model", "limit"]),
     (

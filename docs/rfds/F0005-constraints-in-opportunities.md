@@ -82,13 +82,13 @@ families against walks on unconstrained models only.
 ## Rollout
 
 1. **Guards:** lift `unsupported` for the guard family under step constraints in
-   `check --cover` (done with this RFD: `cover_searches_guards_but_not_conditions_or_writes_under_step_constraints`
+   `check --cover` (done with this RFD: `cover_searches_guards_but_not_writes_under_step_constraints`
    in `crates/spock/tests/check.rs`). `generate` keeps upstream's `unsupported` until this
    is proposed upstream.
 2. **Writes:** check the constraints on the built successor in the write entry; lift
    `unsupported`.
-3. **Condition rows (fork only, F0001):** the shared taken-row entry, then lift
-   `unsupported`. Only if eval 3b keeps the conditions family.
+3. **Condition rows:** withdrawn; the conditions family left the trunk (F0001, branch
+   `exp/conditions`).
 
 Steps 2 and 3 wait for eval 3b's decision on the write and condition families (Josh,
 2026-12-06: a family that fails the pre-registered rule moves to `exp/`).

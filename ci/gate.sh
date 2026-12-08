@@ -85,7 +85,7 @@ if [ -d "$testbed/specs" ]; then
 fi
 # shellcheck disable=SC2086
 python3 redteam/perf/verdict_diff.py "$spock" "$spock" --root . --no-bench --workers 4 \
-  --baseline-env SPOCK_PACK=0 --cover actions,guards,conditions --extra $extra | tail -1
+  --baseline-env SPOCK_PACK=0 --cover actions,guards --extra $extra | tail -1
 # shellcheck disable=SC2086
 python3 redteam/perf/verdict_diff.py "$spock" "$spock" --root . --no-bench --workers 4 \
   --baseline-env SPOCK_PACK=0 --cover writes --extra $extra | tail -1

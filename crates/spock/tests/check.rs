@@ -675,134 +675,13 @@ fn cover_writes_checks_a_later_domain_under_the_binders_it_uses() {
     assert!(ops.contains(&"read-init"), "{ops:?}");
 }
 
+/// Condition coverage moved off the trunk (branch exp/conditions): `--cover conditions` is a
+/// usage error, not a run with fewer goals.
 #[test]
-fn cover_conditions_gives_each_condition_of_an_or_a_pair_of_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("dial.spock");
-    std::fs::write(
-        &spec,
-        r#"
-        struct State { x: 0..=2, done: Bool }
-        impl State {
-            action init() -> State { State { x: 0, done: false } }
-            action turn(self) -> State { State { ..self, x: (self.x + 1) % 3 } }
-            action stop(self) -> State {
-                require !self.done;
-                require self.x == 0 || self.x == 1;
-                State { ..self, done: true }
-            }
-            action next(self) -> State { any { self.turn(), self.stop() } }
-        }
-        model dial { init = State::init; next = State::next; deadlock = false; }
-        "#,
-    )
-    .unwrap();
-    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "conditions"]);
-    assert_eq!(code, 0, "{report}");
-    let decisions = report["coverage"]["conditions"].as_array().expect("conditions");
-    assert_eq!(decisions.len(), 1, "{report}");
-    let d = &decisions[0];
-    assert_eq!(d["require"], json!(2));
-    assert_eq!(d["conditions"], json!(["self.x == 0", "self.x == 1"]));
-    // N+1 rows: x == 0 alone, neither (x == 2), x == 1 alone; both can't hold.
-    let rows: Vec<(Value, bool, usize)> = d["rows"]
-        .as_array()
-        .expect("rows")
-        .iter()
-        .map(|r| {
-            (
-                r["values"].clone(),
-                r["outcome"].as_bool().expect("an outcome"),
-                r["trace"].as_array().expect("a trace").len() - 1,
-            )
-        })
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            (json!([true, false]), true, 0),
-            (json!([false, false]), false, 2),
-            (json!([false, true]), true, 1)
-        ]
-    );
-    assert_eq!(d["pairs"], json!([[0, 1], [1, 2]]));
-    assert_eq!(d["complete"], true);
-    assert!(d["rows"].as_array().expect("rows").iter().all(|r| r["status"] == "reached"));
-}
-
-/// A row the budget didn't reach is not called unreachable, and nothing replaces it.
-#[test]
-fn cover_conditions_tells_a_spent_budget_from_an_unreachable_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("dial.spock");
-    std::fs::write(
-        &spec,
-        r#"
-        struct State { x: 0..=3, done: Bool }
-        impl State {
-            action init() -> State { State { x: 0, done: false } }
-            action turn(self) -> State { State { ..self, x: (self.x + 1) % 4 } }
-            action stop(self) -> State {
-                require self.x == 2 || self.x == 3;
-                State { ..self, done: true }
-            }
-            action next(self) -> State { any { self.turn(), self.stop() } }
-        }
-        model dial { init = State::init; next = State::next; deadlock = false; }
-        "#,
-    )
-    .unwrap();
-    let path = spec.to_str().unwrap();
-    let (code, report) = json(&["check", path, "--cover", "conditions", "--max-distinct", "2"]);
-    assert_ne!(code, 0, "{report}");
-    let d = &report["coverage"]["conditions"][0];
-    assert_eq!(d["complete"], false, "{report}");
-    let rows = d["rows"].as_array().expect("rows");
-    assert!(rows.iter().all(|r| r["status"] != "unreachable"), "{report}");
-    assert!(rows.iter().all(|r| r["kind"] != "replacement"), "{report}");
-    let short: Vec<&Value> = rows.iter().filter(|r| r["status"] == "budget_exhausted").collect();
-    assert!(!short.is_empty(), "{report}");
-    assert!(short.iter().all(|r| r["searched_depth"].is_u64()), "{report}");
-    assert!(d["unmet"].as_array().expect("unmet").is_empty(), "{report}");
-    // The text says the same: nothing is unreachable, nothing lacks a pair for good.
-    let run = spock(&["check", path, "--cover", "conditions", "--max-distinct", "2"]);
-    for claim in ["unreachable", "no reachable pair", "unreached:"] {
-        assert!(!run.stdout.contains(claim), "{claim}: {}", run.stdout);
-    }
-    assert!(run.stdout.contains("not reached within the budget"), "{}", run.stdout);
-}
-
-#[test]
-fn cover_conditions_on_a_cut_paxos_claims_nothing_unreachable() {
-    let args =
-        ["check", "specs/paxos.spock", "--model", "three_acceptors", "--cover", "conditions"];
-    let (code, cut) = json(&[&args[..], &["--max-distinct", "200"]].concat());
-    assert_ne!(code, 0, "{cut}");
-    let (code, full) = json(&args);
-    assert_eq!(code, 0, "{full}");
-    let decisions = |r: &Value| r["coverage"]["conditions"].as_array().expect("decisions").clone();
-    let (cut, full) = (decisions(&cut), decisions(&full));
-    assert_eq!(cut.len(), full.len());
-    let mut not_reached = 0;
-    for (c, f) in cut.iter().zip(&full) {
-        assert_eq!(c["complete"], false, "{c}");
-        assert!(c["unmet"].as_array().expect("unmet").is_empty(), "{c}");
-        not_reached += c["not_reached_within_budget"].as_array().expect("points").len();
-        for row in c["rows"].as_array().expect("rows") {
-            assert_ne!(row["status"], "unreachable", "{row}");
-            assert_ne!(row["kind"], "replacement", "{row}");
-            // A row the cut search reached is one the full search reaches the same way.
-            if row["status"] == "reached" {
-                let same = f["rows"].as_array().expect("rows").iter().any(|r| {
-                    r["values"] == row["values"]
-                        && r["outcome"] == row["outcome"]
-                        && r["trace"] == row["trace"]
-                });
-                assert!(same, "{row}");
-            }
-        }
-    }
-    assert!(not_reached > 0, "the cut search should leave MUMCUT points open");
+fn cover_conditions_is_not_a_family() {
+    let run = spock(&["check", "specs/lock.spock", "--cover", "conditions"]);
+    assert_eq!(run.code, 2, "{}", run.stderr);
+    assert!(run.stderr.contains("invalid value 'conditions'"), "{}", run.stderr);
 }
 
 #[test]
@@ -868,18 +747,22 @@ fn cases_check_says_which_input_the_spec_now_takes_differently() {
     std::fs::write(&spec, source).unwrap();
     let cases = dir.path().join("cases");
     let (s, c) = (spec.to_str().unwrap(), cases.to_str().unwrap());
-    let run = spock(&["check", s, "--cover", "guards,conditions", "--cases", c]);
+    let run = spock(&["check", s, "--cover", "guards", "--cases", c]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     let (code, agree) = json(&["cases", "check", c]);
     assert_eq!(code, 0, "{agree}");
     assert!(agree["conflicts"].as_array().unwrap().is_empty(), "{agree}");
-    // x == 1 no longer lets stop through: the row where it decided alone now conflicts.
-    std::fs::write(&spec, source.replace("self.x == 0 || self.x == 1", "self.x == 0")).unwrap();
+    // x == 0 no longer lets stop through: the cases that take stop at x == 0 (stop's action
+    // case, and the `!self.done` guard's, which stops once before its refused input) conflict.
+    std::fs::write(&spec, source.replace("self.x == 0 || self.x == 1", "self.x == 1")).unwrap();
     let (code, report) = json(&["cases", "check", c]);
     assert_eq!(code, 21, "{report}");
     let conflicts = report["conflicts"].as_array().unwrap();
-    assert_eq!(conflicts.len(), 1, "{report}");
-    assert!(conflicts[0]["why"].as_str().unwrap().contains("the model refuses it"), "{report}");
+    assert_eq!(conflicts.len(), 2, "{report}");
+    for conflict in conflicts {
+        let why = conflict["why"].as_str().unwrap();
+        assert!(why.contains("(State::stop []) expects taken, but the model refuses it"), "{why}");
+    }
 }
 
 #[test]
@@ -1255,7 +1138,7 @@ fn every_cover_criterion_runs_under_a_symmetry_and_constraints() {
     let models =
         [("specs/paxos.spock", "one_acceptor", false), ("specs/inner_serial.spock", "mc", true)];
     for (spec, model, constrained) in models {
-        for criterion in ["actions", "guards", "conditions"] {
+        for criterion in ["actions", "guards"] {
             let (code, report) = json(&["check", spec, "--model", model, "--cover", criterion]);
             assert_eq!(code, 0, "{criterion} on {spec}: {report}");
             let coverage = &report["coverage"];
@@ -1474,19 +1357,19 @@ fn a_cover_list_is_each_family_in_one_search() {
     let spec = dir.path().join("values.spock");
     std::fs::write(&spec, VALUES).unwrap();
     let spec = spec.to_str().unwrap();
-    let every = "guards,conditions,writes";
+    let every = "guards,writes";
     let (code, all) = json(&["check", spec, "--cover", every]);
     assert_eq!(code, 0, "{all}");
     assert_eq!(all["coverage"]["searches"], json!(2), "{all}");
     // The coverage's time counts both searches; `seconds` only the model's own.
     let (cover, model) = (&all["coverage"]["seconds"], &all["seconds"]);
     assert!(cover.as_f64().unwrap() >= model.as_f64().unwrap(), "{cover} vs {model}");
-    for family in ["guards", "conditions", "writes"] {
+    for family in ["guards", "writes"] {
         let (_, one) = json(&["check", spec, "--cover", family]);
         assert_eq!(all["coverage"][family], one["coverage"][family], "{family}");
         assert_eq!(all["coverage"]["actions"], one["coverage"]["actions"], "{family}");
     }
-    let (_, listed) = json(&["check", spec, "--cover", "guards,conditions"]);
+    let (_, listed) = json(&["check", spec, "--cover", "guards"]);
     assert_eq!(listed["coverage"]["guards"], all["coverage"]["guards"]);
     assert!(listed["coverage"].get("writes").is_none(), "{listed}");
 
@@ -1522,10 +1405,10 @@ fn cover_values_and_all_are_not_families() {
 /// and no goal stops the one search, whatever the families.
 #[test]
 fn a_cover_list_needs_no_fallback_search() {
-    let (code, all) = json(&["check", "specs/fifo.spock", "--cover", "guards,conditions,writes"]);
+    let (code, all) = json(&["check", "specs/fifo.spock", "--cover", "guards,writes"]);
     assert_eq!(code, 0, "{all}");
     assert_eq!(all["coverage"]["searches"], json!(2), "{all}");
-    for family in ["guards", "conditions", "writes"] {
+    for family in ["guards", "writes"] {
         let (_, one) = json(&["check", "specs/fifo.spock", "--cover", family]);
         assert_eq!(all["coverage"][family], one["coverage"][family], "{family}");
     }
@@ -1587,42 +1470,6 @@ fn case_inputs(
 }
 
 #[test]
-fn a_decision_over_the_row_cap_says_so() {
-    let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("wide.spock");
-    std::fs::write(
-        &spec,
-        r#"
-        struct State { x: 0..=7, done: Bool }
-        impl State {
-            action init() -> State { State { x: 0, done: false } }
-            action turn(self) -> State { State { ..self, x: (self.x + 1) % 8 } }
-            action stop(self) -> State {
-                require self.x == 0 || self.x == 1 || self.x == 2 || self.x == 3
-                    || self.x == 4 || self.x == 5 || self.x == 6;
-                State { ..self, done: true }
-            }
-            action next(self) -> State { any { self.turn(), self.stop() } }
-        }
-        model wide { init = State::init; next = State::next; deadlock = false; }
-        "#,
-    )
-    .unwrap();
-    let (code, report) = json(&["check", spec.to_str().unwrap(), "--cover", "conditions"]);
-    assert_eq!(code, 0, "{report}");
-    assert_eq!(
-        report["coverage"]["truncated"],
-        json!([{"family": "conditions", "action": "State::stop", "require": 1, "part": null,
-                "conditions": 7, "cap": 6}]),
-        "{report}"
-    );
-    let run = spock(&["check", spec.to_str().unwrap(), "--cover", "conditions"]);
-    assert!(run.stdout.contains("over the cap of 6"), "{}", run.stdout);
-    let (_, plain) = json(&["check", spec.to_str().unwrap(), "--cover", "guards"]);
-    assert_eq!(plain["coverage"]["truncated"], json!([]), "{plain}");
-}
-
-#[test]
 fn cases_check_takes_an_input_named_by_the_action_that_tail_calls() {
     // `add` and `clear` both step through `set`: a trace names the step `set`, but a driver
     // calls `add`, so a case says `add`, and its guard's probe is `add` too.
@@ -1675,10 +1522,10 @@ fn cases_check_takes_an_input_named_by_the_action_that_tail_calls() {
 }
 
 #[test]
-fn cover_searches_guards_but_not_conditions_or_writes_under_step_constraints() {
+fn cover_searches_guards_but_not_writes_under_step_constraints() {
     // F0005: a guard goal's input is refused, so it takes no step a step constraint could
-    // exclude, and its prefix is a path the bounded search explored. Condition and write goals
-    // whose input is taken don't check that step against the constraints yet.
+    // exclude, and its prefix is a path the bounded search explored. Write goals whose input
+    // is taken don't check that step against the constraints yet.
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("counter.spock");
     std::fs::write(
@@ -1703,13 +1550,12 @@ fn cover_searches_guards_but_not_conditions_or_writes_under_step_constraints() {
     let cases = dir.path().join("cases");
     let (p, c) = (path.to_str().expect("a UTF-8 path"), cases.to_str().expect("a UTF-8 path"));
     let (code, report) =
-        json(&["check", p, "--model", "m", "--cover", "guards,conditions,writes", "--cases", c]);
+        json(&["check", p, "--model", "m", "--cover", "guards,writes", "--cases", c]);
     assert_eq!(code, 0, "{report}");
     let coverage = &report["coverage"];
     assert_eq!(
         coverage["unsupported"],
         json!([
-            {"family": "conditions", "reason": "step_constraints"},
             {"family": "writes", "reason": "step_constraints"},
         ])
     );

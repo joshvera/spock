@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-const FAMILIES: &str = "guards,writes,conditions";
+const FAMILIES: &str = "guards,writes";
 
 fn spock(args: &[&str], stdin: Option<&str>) -> (i32, Vec<Value>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_spock"))
@@ -110,6 +110,27 @@ fn plans_give_each_walk_its_own_steps_and_weights() {
     assert_eq!(timeless(lines[1].clone()), second);
 }
 
+/// A misspelled key is an error, not a walk at the defaults (Dec 8 adversarial review).
+#[test]
+fn a_plan_with_an_unknown_key_is_refused() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .args(["check", "--json", "--no-cache", "--cover", "guards", "--walk-plans", "-"])
+        .arg("specs/two_phase.spock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spock runs");
+    let plan = "{\"seed\": 3, \"weight\": {\"tm_commit\": 9}}\n";
+    child.stdin.take().expect("stdin").write_all(plan.as_bytes()).expect("stdin written");
+    let output = child.wait_with_output().expect("spock runs");
+    assert_ne!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("line 1: unknown key \"weight\""), "{stderr}");
+}
+
 #[test]
 fn a_model_no_walk_takes_gives_every_seed_its_refusal() {
     let spec = "crates/spock/tests/fixtures/symmetry_choose.spock";
@@ -180,16 +201,6 @@ fn a_brief_line_lists_the_goals_the_full_report_gives_as_reached() {
                     .iter()
                     .filter(|g| g["status"] == "reached")
                     .map(|g| g["id"].clone()),
-            );
-        }
-        for d in cov["conditions"].as_array().unwrap() {
-            want.extend(
-                d["rows"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|r| r["status"] == "reached")
-                    .map(|r| r["id"].clone()),
             );
         }
         let mut got = b["reached"].as_array().unwrap().clone();

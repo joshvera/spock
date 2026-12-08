@@ -50,9 +50,15 @@ impl TraceCoverage {
         let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
         if let Some(ty_idx) = state_ty {
             let state_ty = Ty(ty_idx as u32);
+            // Derived fields (F0012) are observed over the state's observed type, whose fields
+            // have the state's names.
+            let derived = program.derived.as_ref().and_then(|d| d.observed(state_ty));
             let matched = behavior.iter().filter_map(|step| trace.events.get(step.event?));
             for ev in matched {
                 collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
+                if let Some(derived) = derived {
+                    collect_observed_paths(program, derived, "", &ev.derived, &mut observed);
+                }
             }
         }
         let missing_fields =
@@ -533,95 +539,6 @@ pub fn writes_report(
             })
             .collect();
         cov.insert("writes".into(), serde_json::Value::Array(entries));
-    }
-    to_string(&json)
-}
-
-/// [`coverage_report`], with each require with `||`: its conditions, its rows of condition
-/// values with a behavior to each and the input then taken or refused, and each condition's
-/// pair of rows (RFD0016).
-pub fn conditions_report(
-    spec: &str,
-    program: &Program,
-    report: &Report,
-    coverage: Option<&spock_engine::Coverage>,
-    decisions: &[spock_engine::conditions::Decision],
-    text_of: &dyn Fn(spock_ir::Span) -> Option<String>,
-    location: Option<Location>,
-) -> String {
-    let base = coverage_report(spec, program, report, coverage, location);
-    let mut json: serde_json::Value = serde_json::from_str(&base).expect("a report is JSON");
-    if let (Some(_), Some(cov)) =
-        (coverage, json.get_mut("coverage").and_then(|c| c.as_object_mut()))
-    {
-        let entries: Vec<serde_json::Value> = decisions
-            .iter()
-            .map(|d| {
-                let name = &program.actions[d.action.index()].name;
-                let rows: Vec<serde_json::Value> = d
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        let mut value = serde_json::json!({
-                            "values": row.values,
-                            "value": row.value,
-                            "outcome": row.outcome,
-                            "kind": match row.kind {
-                                spock_engine::conditions::RowKind::Planned => "planned",
-                                spock_engine::conditions::RowKind::Replacement => "replacement",
-                                spock_engine::conditions::RowKind::Mumcut => "mumcut",
-                            },
-                        });
-                        if let Some((trace, probe)) = &row.witness {
-                            let steps: Vec<Step<'_>> =
-                                trace.iter().map(|state| Step { program, state }).collect();
-                            let args: Vec<JsonValue> = each(program, &probe.args).collect();
-                            value["trace"] = serde_json::to_value(&steps).expect("a trace is JSON");
-                            value["probe"] = serde_json::json!({
-                                "action": name,
-                                "args": serde_json::to_value(&args).expect("arguments are JSON"),
-                            });
-                        }
-                        set_status(
-                            &mut value,
-                            spock_engine::Status::of(
-                                row.witness.is_some(),
-                                d.complete,
-                                d.constrained,
-                                d.depth,
-                            ),
-                        );
-                        value
-                    })
-                    .collect();
-                serde_json::json!({
-                    "action": name,
-                    "require": d.index,
-                    "part": d.part,
-                    "condition": text_of(d.span),
-                    "form": match d.form {
-                        spock_engine::conditions::Form::UniqueCause => "unique_cause",
-                        spock_engine::conditions::Form::Masking => "masking",
-                    },
-                    "within": d.within.and_then(text_of),
-                    "conditions": d
-                        .conditions
-                        .iter()
-                        .zip(&d.labels)
-                        .map(|(s, l)| match l {
-                            Some(l) => Some(format!("{l} {}", text_of(*s).unwrap_or_default())),
-                            None => text_of(*s),
-                        })
-                        .collect::<Vec<_>>(),
-                    "unmet": d.unmet,
-                    "not_reached_within_budget": d.not_reached,
-                    "complete": d.complete,
-                    "pairs": d.pairs,
-                    "rows": rows,
-                })
-            })
-            .collect();
-        cov.insert("conditions".into(), serde_json::Value::Array(entries));
     }
     to_string(&json)
 }

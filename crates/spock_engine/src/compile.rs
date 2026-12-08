@@ -140,6 +140,10 @@ pub(crate) fn unbounded<'d>(mut domains: impl Iterator<Item = &'d Domain>) -> bo
 /// domain's elements are distinct, so `{ value for binders if filter }` has as many elements
 /// as there are combinations for which `filter` holds, and counting them needs no set.
 fn reads_back(p: &Program, value: &Expr, binders: &[(LocalId, Domain)]) -> bool {
+    // A sequence's elements needn't be distinct.
+    if binders.iter().any(|(_, d)| matches!(d, Domain::Seq(_))) {
+        return false;
+    }
     /// A binder and the components or fields to its part, outermost first.
     type Path = (LocalId, Vec<u32>);
     fn walk(
@@ -209,8 +213,8 @@ fn reads_back(p: &Program, value: &Expr, binders: &[(LocalId, Domain)]) -> bool 
     binders.iter().all(|(local, domain)| {
         let ty = match domain {
             Domain::Type(ty) => *ty,
-            Domain::Set(set) => match p.ty(set.ty) {
-                Type::Set(elem) => *elem,
+            Domain::Set(set) | Domain::Seq(set) => match p.ty(set.ty) {
+                Type::Set(elem) | Type::Seq(elem) => *elem,
                 _ => return false,
             },
         };
@@ -299,6 +303,8 @@ fn costly(e: &Expr) -> bool {
             e.kind,
             ExprKind::Quant { .. }
                 | ExprKind::SetOf { .. }
+                | ExprKind::SeqOf { .. }
+                | ExprKind::SumOf { .. }
                 | ExprKind::MapOf { .. }
                 | ExprKind::Choose { .. }
                 | ExprKind::Call(..)
@@ -772,9 +778,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             ExprKind::Let { local, .. }
             | ExprKind::Choose { local, .. }
             | ExprKind::MapOf { local, .. } => bound.push(*local),
-            ExprKind::Quant { binders, .. } | ExprKind::SetOf { binders, .. } => {
-                bound.extend(binders.iter().map(|(l, _)| *l))
-            }
+            ExprKind::Quant { binders, .. }
+            | ExprKind::SetOf { binders, .. }
+            | ExprKind::SeqOf { binders, .. }
+            | ExprKind::SumOf { binders, .. } => bound.extend(binders.iter().map(|(l, _)| *l)),
             _ => {}
         });
         ok && read.iter().all(|l| bound.contains(l))
@@ -1737,21 +1744,20 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::SetOf { binders, filter, value } => {
-                let b = self.collector(Build::Set, binders.iter().map(|(_, domain)| domain));
-                self.emit(Inst::BuildStart { b });
+                self.collect(Build::Set, binders, filter.as_deref(), value, scope)?
+            }
+            ExprKind::SeqOf { binders, filter, value } => {
+                self.collect(Build::Seq, binders, filter.as_deref(), value, scope)?
+            }
+            ExprKind::SumOf { binders, value } => {
+                let zero = self.heap.int(0);
+                let dst = self.fresh(zero);
                 self.nest(binders, scope, &mut |c, scope| {
-                    let skip = c.label();
-                    if let Some(filter) = filter {
-                        let t = c.expr(filter, scope)?;
-                        c.emit(Inst::Test { cond: t, when: false, to: skip });
-                    }
                     let v = c.expr(value, scope)?;
-                    c.emit(Inst::BuildPush { b, src: v });
-                    c.place(skip);
+                    let more = c.op2(Op2::Add, dst, v);
+                    c.emit(Inst::Move { dst, src: more });
                     Ok(())
                 })?;
-                let dst = self.reg();
-                self.emit(Inst::BuildFinish { b, dst, kind: Build::Set });
                 dst
             }
             ExprKind::MapOf { local, domain, value } => {
@@ -2072,6 +2078,34 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// the loops (`unbounded`), the count fails as the set's builder would
     /// (`Vm::build_room`): at the push past `2 * MAX_ELEMENTS`, and at the end past
     /// `MAX_ELEMENTS`.
+    /// A set or a sequence comprehension: `value` for each combination of the binders that
+    /// passes `filter`, pushed in the order the loops visit them.
+    fn collect(
+        &mut self,
+        kind: Build,
+        binders: &[(LocalId, Domain)],
+        filter: Option<&Expr>,
+        value: &Expr,
+        scope: &mut Scope,
+    ) -> R<Reg> {
+        let b = self.collector(kind, binders.iter().map(|(_, domain)| domain));
+        self.emit(Inst::BuildStart { b });
+        self.nest(binders, scope, &mut |c, scope| {
+            let skip = c.label();
+            if let Some(filter) = filter {
+                let t = c.expr(filter, scope)?;
+                c.emit(Inst::Test { cond: t, when: false, to: skip });
+            }
+            let v = c.expr(value, scope)?;
+            c.emit(Inst::BuildPush { b, src: v });
+            c.place(skip);
+            Ok(())
+        })?;
+        let dst = self.reg();
+        self.emit(Inst::BuildFinish { b, dst, kind });
+        Ok(dst)
+    }
+
     fn count_of(
         &mut self,
         span: Span,
@@ -2388,6 +2422,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let src = self.konst(w);
                 self.emit(Inst::IterStart { it, src });
             }
+            // A sequence's words are its elements, in order.
+            Domain::Seq(seq) => {
+                let src = self.expr(seq, scope)?;
+                self.emit(Inst::IterStart { it, src });
+            }
         }
         let (top, done) = (self.label(), self.label());
         let elem = self.reg();
@@ -2405,9 +2444,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// would make whether a state errors depend on the atoms' names, so the state kept for a
     /// class could hide an error its renamings have (RFD0007, "Evaluation order").
     fn atom_ordered(&self, domain: &Domain) -> bool {
+        // A sequence is visited by position, which renaming atoms doesn't change.
         let ty = match domain {
             Domain::Type(ty) => *ty,
             Domain::Set(set) => set.ty,
+            Domain::Seq(_) => return false,
         };
         self.permuted.as_ref().is_some_and(|m| m.ty(self.p, ty))
     }

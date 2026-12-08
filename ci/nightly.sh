@@ -27,6 +27,9 @@ TESTBED_REF="${TESTBED_REF:-main}"
 # The verdict baseline: b8f68b3, the trunk before the perf work (the fork's main already
 # has compiled set folds and packed seen sets, so it can't catch a change they made).
 BASELINE="${BASELINE:-b8f68b359413164983c49b827f05b132a0475509}"
+# The testbed as the baseline reads it (before RFD0018/0019), as testbeds.yml's
+# TESTBED_BASELINE_REF.
+TESTBED_BASELINE="${TESTBED_BASELINE:-34f1f12e829a02301b44576d90346bf07f320ec7}"
 ONLY="${NIGHTLY_ONLY:-}"
 export CARGO_TERM_COLOR=never
 
@@ -88,6 +91,7 @@ clone_or_update() {
 S="$NIGHTLY_HOME/spock"
 M="$NIGHTLY_HOME/spock-baseline"
 T="$NIGHTLY_HOME/conformance-testbed"
+TO="$NIGHTLY_HOME/conformance-testbed-baseline"
 R="$NIGHTLY_HOME/raft-vote-testbed"
 X="$NIGHTLY_HOME/tlaplus-Examples"
 
@@ -95,6 +99,7 @@ update() {
   clone_or_update "$S" joshvera/spock "$TRUNK"
   clone_or_update "$M" joshvera/spock "$BASELINE"
   clone_or_update "$T" joshvera/conformance-testbed "$TESTBED_REF"
+  clone_or_update "$TO" joshvera/conformance-testbed "$TESTBED_BASELINE"
   clone_or_update "$R" joshvera/raft-vote-testbed "$TESTBED_REF"
 }
 
@@ -118,17 +123,20 @@ verdicts() {
   cd "$S"
   python3 redteam/perf/verdict_diff.py "$M/target/release/spock" target/release/spock \
     --root . --workers 1,4 --newer-than-baseline redteam/perf/newer-than-baseline.txt \
+    --baseline-sub "specs/=$M/specs/" "$T/=$TO/" \
     --extra "$T/specs/paxos/paxos.spock:three_acceptors" "$T/specs/multipaxos/multipaxos.spock:small"
   python3 redteam/perf/verdict_diff.py target/release/spock target/release/spock \
     --root . --no-bench --workers 1,4 --baseline-env SPOCK_PACK=0 \
-    --cover actions,guards,conditions,writes \
+    --cover actions,guards,writes \
     --extra "$T/specs/paxos/paxos.spock:three_acceptors" "$T/specs/multipaxos/multipaxos.spock:small" \
             examples/sensor_trace.spock:hidden_samples
 }
 
 oracle() {
   cd "$S"
-  target/release/spock_oracle --baseline "$M/target/release/spock"
+  # The baseline reads the ports from its own checkout: specs migrated since (RFD0019's
+  # `exists`) must keep b8f68b3's answers.
+  target/release/spock_oracle --baseline "$M/target/release/spock" --baseline-root "$M"
   if [ -f "$HOME/.cache/spock/tlc-deps/tools/tla2tools.jar" ]; then
     [ -d "$X/.git" ] || git clone --quiet --depth 1 https://github.com/tlaplus/Examples "$X"
     git -C "$X" pull --quiet --ff-only || true

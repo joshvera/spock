@@ -276,6 +276,7 @@ impl Encoded<'_> {
 pub fn encode_for(program: &Program, solver: crate::Solver) -> Result<Encoded<'_>, EncodeError> {
     bitvec_eligibility(program)?;
     probability_eligibility(program)?;
+    fold_eligibility(program)?;
     let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5));
     enc.run()
 }
@@ -284,6 +285,20 @@ const BITVEC_UNSUPPORTED: &str = "SMT does not support fixed-width integers";
 
 fn bitvec_error(span: Option<Span>) -> EncodeError {
     EncodeError::new(BITVEC_UNSUPPORTED, span)
+}
+
+const FOLD_UNSUPPORTED: &str =
+    "SMT does not support sequence comprehensions or `sum` (F0012); use `spock check`";
+
+fn fold_error(span: Option<Span>) -> EncodeError {
+    EncodeError::new(FOLD_UNSUPPORTED, span)
+}
+
+pub(crate) fn fold_eligibility(program: &Program) -> Result<(), EncodeError> {
+    if program.uses_folds() {
+        return Err(fold_error(Some(program.model.span)));
+    }
+    Ok(())
 }
 
 pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), EncodeError> {
@@ -3696,6 +3711,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 // Case B: deterministic canonical choice for small finite concrete domains
                 // (matches `spock_engine`'s RFD0001 least-element order and stays quantifier-free).
                 let finite_elems = match domain.as_ref() {
+                    Domain::Seq(_) => return Err(fold_error(Some(e.span))),
                     Domain::Type(dty) => self.enc.domain_type_elements(*dty, 64),
                     Domain::Set(s) => self.enc.exact_sort_elements(lty, 64).or_else(|| {
                         let fits = self.expr_is_typeok(s)
@@ -3876,6 +3892,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 self.emit_axiom(format!("(=> {exists_witness} {conclusion})"));
                 Ok(cterm)
             }
+            ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => Err(fold_error(Some(e.span))),
             ExprKind::SetOf { binders, filter, value } => {
                 let Type::Set(et) = self.enc.p.tys[e.ty.index()] else { unreachable!() };
                 // Identity comprehension `{ x for x in s }` is just `s` (η-reduction).
@@ -5043,6 +5060,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         //    its evaluation/choose checks are emitted before returning the domain's cardinality.
         if let ExprKind::MapOf { local, domain, value } = &target.kind {
             let dom_len = match domain.as_ref() {
+                Domain::Seq(_) => return Err(fold_error(Some(span))),
                 Domain::Set(dom) => Some(self.encode_set_len(dom, span)?),
                 Domain::Type(dty) => {
                     self.enc.domain_type_elements(*dty, 64).map(|keys| keys.len().to_string())
@@ -5333,6 +5351,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
 
     fn in_domain(&mut self, var: &str, ty: Ty, dom: &Domain) -> Result<String, EncodeError> {
         match dom {
+            Domain::Seq(seq) => Err(fold_error(Some(seq.span))),
             Domain::Type(t) => {
                 let check_ty = if self.enc.ty_needs_typeok(*t) { *t } else { ty };
                 if self.enc.ty_needs_typeok(check_ty) {
@@ -5593,6 +5612,7 @@ fn domain_int_bounds_in(
     dom: &Domain,
 ) -> Option<(i64, i64)> {
     match dom {
+        Domain::Seq(_) => None,
         Domain::Type(ty) => ty_int_bounds(p, const_ints, *ty),
         Domain::Set(s) => set_elem_int_bounds_in(p, const_ints, locals, tok, bounds, s),
     }
@@ -5686,7 +5706,7 @@ fn val_origin_in(
         )),
         ExprKind::MapOf { domain, .. } => match domain.as_ref() {
             Domain::Type(dty) => Some(ValOrigin::TotalMapOnType(*dty)),
-            Domain::Set(_) => None,
+            Domain::Set(_) | Domain::Seq(_) => None,
         },
         ExprKind::Let { local, value, body } => {
             let mut inner_origins = origins.clone();
@@ -5798,6 +5818,7 @@ fn domain_binds_typeok_in(
 ) -> bool {
     let lty = locals[lid.index()].ty;
     match dom {
+        Domain::Seq(_) => false,
         Domain::Type(dty) => ty_within(p, const_ints, *dty, lty),
         Domain::Set(s) => {
             expr_is_typeok_in(p, const_ints, locals, s, tok)
@@ -5981,6 +6002,7 @@ fn expr_is_typeok_in(
         ExprKind::Set(elems) => elems.is_empty(),
         ExprKind::Map(pairs) => pairs.is_empty(),
         ExprKind::Seq(elems) => elems.is_empty(),
+        ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => false,
         ExprKind::SetOf { binders, value, .. } => {
             let Type::Set(dst_et) = p.tys[e.ty.index()] else { return false };
             let mut inner = tok.clone();
@@ -6053,6 +6075,15 @@ fn expr_uses_unbound_const(p: &Program, e: &Expr) -> bool {
             ExprKind::SetOf { binders, filter, value } => {
                 binders.iter().any(|(_, d)| matches!(d, Domain::Set(s) if go(p, s, seen)))
                     || filter.as_deref().is_some_and(|f| go(p, f, seen))
+                    || go(p, value, seen)
+            }
+            ExprKind::SeqOf { binders, filter, value } => {
+                binders.iter().any(|(_, d)| d.expr().is_some_and(|s| go(p, s, seen)))
+                    || filter.as_deref().is_some_and(|f| go(p, f, seen))
+                    || go(p, value, seen)
+            }
+            ExprKind::SumOf { binders, value } => {
+                binders.iter().any(|(_, d)| d.expr().is_some_and(|s| go(p, s, seen)))
                     || go(p, value, seen)
             }
             ExprKind::MapOf { domain, value, .. } => {
@@ -6166,6 +6197,8 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
                 .as_deref()
                 .is_some_and(|f| go(p, f, check_map_idx, check_int_ov, seen))
                 || go(p, value, check_map_idx, check_int_ov, seen),
+            // Declined by `fold_eligibility`; a sum can overflow.
+            ExprKind::SeqOf { .. } | ExprKind::SumOf { .. } => true,
             ExprKind::MapOf { domain, value, .. } => {
                 matches!(domain.as_ref(), Domain::Set(s) if go(p, s, check_map_idx, check_int_ov, seen))
                     || go(p, value, check_map_idx, check_int_ov, seen)
@@ -6234,6 +6267,15 @@ fn expr_needs_skolem(e: &Expr) -> bool {
             expr_needs_skolem(value)
                 || filter.as_deref().is_some_and(expr_needs_skolem)
                 || binders.iter().any(|(_, d)| matches!(d, Domain::Set(s) if expr_needs_skolem(s)))
+        }
+        ExprKind::SeqOf { binders, filter, value } => {
+            expr_needs_skolem(value)
+                || filter.as_deref().is_some_and(expr_needs_skolem)
+                || binders.iter().any(|(_, d)| d.expr().is_some_and(expr_needs_skolem))
+        }
+        ExprKind::SumOf { binders, value } => {
+            expr_needs_skolem(value)
+                || binders.iter().any(|(_, d)| d.expr().is_some_and(expr_needs_skolem))
         }
         ExprKind::MapOf { domain, value, .. } => {
             expr_needs_skolem(value)
@@ -6328,6 +6370,21 @@ fn collect_callees(e: &Expr, out: &mut Vec<FnId>) {
             }
             if let Some(f) = filter {
                 collect_callees(f, out);
+            }
+            collect_callees(value, out);
+        }
+        ExprKind::SeqOf { binders, filter, value } => {
+            for s in binders.iter().filter_map(|(_, d)| d.expr()) {
+                collect_callees(s, out);
+            }
+            if let Some(f) = filter {
+                collect_callees(f, out);
+            }
+            collect_callees(value, out);
+        }
+        ExprKind::SumOf { binders, value } => {
+            for s in binders.iter().filter_map(|(_, d)| d.expr()) {
+                collect_callees(s, out);
             }
             collect_callees(value, out);
         }

@@ -377,6 +377,8 @@ impl Bound<'_> {
                 }
                 _ => None,
             },
+            // Only `sum` and sequence comprehensions range over one, never a step's binder.
+            Domain::Seq(_) => None,
         }
     }
 

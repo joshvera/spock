@@ -161,6 +161,35 @@ const _: () = {
     assert!(std::mem::offset_of!(Builder, cap) == BUILDER_CAP as usize);
 };
 
+/// How hard Cranelift works on a model's code. The code is one function, and the
+/// backtracking register allocator's time grows faster than its size: on raft-rs's model
+/// (55k instructions) it took 95-125 s of a 4-vCPU box at `speed`, where the single-pass
+/// allocator without optimizations takes 1 s and the search runs about 25% slower. Every
+/// model of the perf corpus is under 1.5k instructions and compiles in under 0.1 s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tier {
+    /// Optimized, with the backtracking allocator.
+    Optimized,
+    /// Unoptimized, with the single-pass allocator: compile time linear in the code's size.
+    Quick,
+}
+
+impl Tier {
+    /// The code size, in bytecode instructions, from which compiling takes [`Tier::Quick`].
+    pub(crate) const QUICK_FROM: usize = 20_000;
+
+    pub(crate) fn of(code: &Code) -> Tier {
+        if code.insts.len() >= Self::QUICK_FROM { Tier::Quick } else { Tier::Optimized }
+    }
+
+    fn flags(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Tier::Optimized => &[("opt_level", "speed")],
+            Tier::Quick => &[("opt_level", "none"), ("regalloc_algorithm", "single_pass")],
+        }
+    }
+}
+
 /// A model's machine code.
 pub(crate) struct Native {
     module: Option<JITModule>,
@@ -192,7 +221,9 @@ impl Native {
         store: &Store,
     ) -> std::result::Result<Native, String> {
         let mut flags = settings::builder();
-        flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+        for (name, value) in Tier::of(code).flags() {
+            flags.set(name, value).map_err(|e| e.to_string())?;
+        }
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?
             .finish(settings::Flags::new(flags))

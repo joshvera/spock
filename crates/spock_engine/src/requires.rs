@@ -232,7 +232,7 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>) {
                 negate(&mut body, k, &mut 0, bool_ty, form);
                 // Only paths through the require count: another branch of the action, which
                 // doesn't read it, must not enable the goal.
-                crate::conditions::only_through(&mut body, k, &mut 0, false);
+                only_through(&mut body, k, &mut 0, false);
                 yield_self(&mut body, self_ty, span);
                 out.actions.push(Action {
                     name: format!("{}#{}{tag}", original.name, k + 1),
@@ -601,6 +601,25 @@ pub(crate) fn each_child(step: &Step, f: &mut impl FnMut(&Step)) {
         }
         Step::Match { arms, .. } => arms.iter().for_each(|(_, s)| f(s)),
     }
+}
+
+/// `step` with every yield that is not under its `k`th require, counting from `seen`, made a
+/// stop.
+fn only_through(step: &mut Step, k: usize, seen: &mut usize, inside: bool) {
+    let mut inside = inside;
+    if let Step::If { otherwise, .. } = step
+        && matches!(**otherwise, Step::Stop)
+    {
+        inside |= *seen == k;
+        *seen += 1;
+    }
+    if let Step::Yield(_) = step
+        && !inside
+    {
+        *step = Step::Stop;
+        return;
+    }
+    each_child_mut(step, &mut |s| only_through(s, k, seen, inside));
 }
 
 pub(crate) fn each_child_mut(step: &mut Step, f: &mut impl FnMut(&mut Step)) {

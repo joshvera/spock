@@ -1,4 +1,4 @@
-# Arms of decisions: `check --arms`, `walk --arms`, `trace --arms`, lint `dead-arm`
+# Arms of decisions: `check --arms`, `walk --arms`, lint `dead-arm`
 
 Status: implemented (Dec 7 2026), milestone M2 of the plan in the project report "Coverage
 goals inside spec functions". A report of reach, not a `--cover` family: it makes no goal
@@ -68,15 +68,16 @@ not tested: an arm's effect may be masked before it reaches the state.
 ## Not covered
 
 `--gpu` and `--symbolic` refuse `--arms` (clap `conflicts_with`). `--cover` and `--arms`
-don't combine. `spock trace --arms` refuses `--log`, `--strict` and `--session`.
+don't combine.
 
-## `spock trace --arms` (milestone M5)
+## `spock trace --arms`: built and removed
 
-The trace check computes `next` from every state the run could be in at each event, so the
-flags it sets are those of every candidate step, not only the steps of a behavior matching
-the trace. Its statuses say so: `not_taken` is exact (no step from any candidate state took
-the arm); `taken` over-approximates "a step of a matching behavior took it". Whether every
-matching behavior takes an arm needs per-successor attribution, which is not built (M4).
+`spock trace --arms` (PR 82, milestone M5) reported the arms of every candidate step of the
+trace check, not only those of a behavior matching the trace, so `taken` credited arms of
+steps the run never took. It refused every trace mode the testbed harnesses use (`--log`,
+`--strict`, `--session`) and had no consumer. The Dec 8 adversarial review graded it 2.5/5,
+and it left the trunk on Dec 8; the branch `exp/trace-arms` keeps it. It returns only with a
+consumer and per-successor attribution (M4).
 
 ## Lint `dead-arm`
 
