@@ -291,17 +291,22 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         "/// Each step action's arguments over their finite domains, the first varying slowest.\n\
          const INPUTS: &str = r{hashes}\"{inputs}\"{hashes};\n\n\
          /// Step actions `Action::all()` leaves out, and why.\n\
-         pub const OMITTED: &[(&str, &str)] = &[{}];\n\n\
-         /// The system's own steps (F0011): no input gives one, a test waits for it.\n\
-         pub const OWN: &[&str] = &[{}];\n",
-        omitted.join(", "),
-        crate::types_cmd::own(program)
-            .iter()
-            .map(|name| quote(name))
-            .collect::<Vec<_>>()
-            .join(", ")
+         pub const OMITTED: &[(&str, &str)] = &[{}];\n",
+        omitted.join(", ")
     )
     .unwrap();
+    // Only a model with `inputs` has own steps (F0011); a driver for any other is unchanged.
+    let own = crate::types_cmd::own(program);
+    if !own.is_empty() {
+        let own: Vec<String> = own.iter().map(|name| quote(name)).collect();
+        writeln!(
+            out,
+            "/// The system's own steps (F0011): no input gives one, a test waits for it.\n\
+             pub const OWN: &[&str] = &[{}];\n",
+            own.join(", ")
+        )
+        .unwrap();
+    }
 
     // The driver.
     out.push_str(

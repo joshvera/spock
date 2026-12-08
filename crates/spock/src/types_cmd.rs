@@ -169,14 +169,17 @@ fn generate(program: &Program, driver: bool, lanes: bool) -> Result<String, Stri
     out.push_str("}\n\n");
     writeln!(out, "export type InitAction = {};", labels(init, &state_actions).join(" | "));
     writeln!(out, "export type StepAction = {};", union(&steps));
+    // Only a model with `inputs` has own steps (F0011); a driver for any other is unchanged.
     let own: Vec<String> =
         own(program).iter().map(|name| serde_json::to_string(name).expect("JSON")).collect();
-    writeln!(
-        out,
-        "/** The system's own steps (F0011): no input gives one, a test waits for it. */\n\
-         export const OWN: readonly string[] = [{}];",
-        own.join(", ")
-    );
+    if !own.is_empty() {
+        writeln!(
+            out,
+            "/** The system's own steps (F0011): no input gives one, a test waits for it. */\n\
+             export const OWN: readonly string[] = [{}];",
+            own.join(", ")
+        );
+    }
     out.push_str(
         "export type ActionName = InitAction | StepAction;\n\n\
          type Unnamed = { readonly action?: null; readonly args?: readonly [] | null };\n\

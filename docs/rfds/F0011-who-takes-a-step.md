@@ -53,7 +53,7 @@ which actions can be one; and `driven` sat next to F0001's `drivable` with a dif
 | trace closure (RFD0008) | `hidden` | `seen = hidden` |
 | `owes` (F0010) | `driven`, `environment`, `hidden` | `giver` |
 | `spock types` driver methods | every non-hidden step action | `giver = test` |
-| `spock types` own steps | none (rigs list them by hand) | `OWN`, the `giver = system, seen = logged` actions |
+| `spock types` own steps | none (rigs list them by hand) | `OWN`, the `giver = system, seen = logged` actions; left out where there are none, so other drivers are unchanged |
 | coverage JSON, `generate` | `hidden` | `roles` by name (`{"giver", "seen"}`), and `hidden` derived from them |
 | cases: `expect` | `either` for a hidden action, from `hidden` | `either` for `seen = hidden`, from `roles`: an input is given and an own step waited for |
 | `generate` reasons, `drivable` | `hidden_action`, `hidden_prefix` | the same reasons, from `seen = hidden` |

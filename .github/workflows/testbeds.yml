@@ -80,16 +80,15 @@ env:
   # The testbeds' commits, pinned so a testbed push can't change this branch's result.
   # Bump them in the commit that needs a newer testbed.
   # 9ae3b42 is 34f1f12 with the specs moved to RFD0019's `exists`, and af0021e is 90bc423
-  # with the same move (testbed branches claude/project-thread-2mekg9). 7a803cc is 9ae3b42
-  # with F0010/F0011's harness and the generated drivers' `OWN` list (testbed PR 29).
-  TESTBED_REF: 7a803cc54d10ffd989f94a57b284eba5160f8778
+  # with the same move (testbed branches claude/project-thread-2mekg9).
+  TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
   RAFT_TESTBED_REF: 0666b53bcb0805251c6e94928ff9968fc2b2b89b
   # The testbed before that move, in the syntax b8f68b3 reads: the verdicts job runs the
   # baseline on it and the candidate on TESTBED_REF.
   TESTBED_BASELINE_REF: 34f1f12e829a02301b44576d90346bf07f320ec7
   # The shrinker's golden lengths need the testbed's typed shrinker (testbed PR 14).
   # Fold into TESTBED_REF once that is past it.
-  SHRINK_TESTBED_REF: 7a803cc54d10ffd989f94a57b284eba5160f8778
+  SHRINK_TESTBED_REF: 9ae3b42a67733364eb4239e2bb0220d978b0c959
 
 jobs:
   build:
