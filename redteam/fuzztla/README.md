@@ -50,7 +50,11 @@ operator, LET and LAMBDA where it is applied and keeps TLC's semantics where Spo
   32 bits anywhere in the module refuses it, as TLC does (FuzzTLA prints -2^31 as `-2147483648`,
   which TLC reads as a too-big literal).
 - **Laziness:** operator arguments are evaluated where used (call by name), and
-  `[x \in S |-> e][a]` evaluates `e` at `a` only, as TLC's lazy functions do.
+  `[x \in S |-> e][a]` evaluates `e` at `a` only, as TLC's lazy functions do; so does
+  `<<..., [x \in S |-> e], ...>>[i]` unless `i` picks that function. `DOMAIN [x \in S |-> e]`
+  builds the function, evaluating `e` everywhere, as TLC does.
+- **Every domain first:** `{e : x \in S, y \in T}`, `S \X T` and `[x \in S, y \in T |-> e]`
+  evaluate every domain before iterating, so an empty `S` does not hide an error in `T`.
 - **A constant-level invariant** (level as SANY computes it: syntactically, LET definitions
   and unused arguments included) is evaluated once before any state, as TLC does: FALSE fails
   the check ("The invariant of Inv is equal to FALSE", exit 75) even with no initial state,
@@ -63,8 +67,21 @@ operator, LET and LAMBDA where it is applied and keeps TLC's semantics where Spo
   order. **CASE** takes the first true guard; no true guard and no OTHER is an error.
 - Strings and model values are constructors of one variant type per TLA+ type; tuples and
   records are structs; sequences index from 0 in Spock, so `s[i]` becomes `s[i - 1]`.
-- `Int`, `Nat`, `STRING` and `Seq(S)` are translated as the right side of `\in` only; TLC
-  can't enumerate them elsewhere, and neither can the translation (an error).
+- `Int`, `Nat`, `STRING` and `Seq(S)` can't be enumerated, by TLC or by Spock. All four
+  translate as the right side of `\in` and `\subseteq` (each element is tested). `Int`, `Nat`
+  and `STRING` also translate as either side of `\intersect` (the other side is filtered), as
+  the right side of `\`, and in `IsFiniteSet` (FALSE). When the filtering side is empty, the
+  other is still evaluated, as TLC does, so an error in it shows. Elsewhere they are an error,
+  as in TLC.
+  As a value TLC can hold, they are refused (exit 1, unsupported): a set element (`{Int}`),
+  the element in `Int \in S`, the left side of `Int \subseteq S`, a variable's value
+  (`x' = Int`), and a function over them (`[x \in Int |-> e]`) other than one applied at once.
+  Spock's types aren't values and its sets and maps are finite, so there is no port.
+- `SUBSET S` with 20 or more elements in `S` is an error, as TLC refuses to build a set of
+  more than 1,000,000 elements; `x \in SUBSET S` is tested as `x \subseteq S`, as in TLC.
+  `UNION SUBSET S` is `S`, an error from 17 elements on: TLC sums the members' sizes
+  (n * 2^(n-1)) against the same limit.
+- `^` with base 0, 1 or -1 is computed in closed form; any other base overflows by exponent 32.
 
 What the translator can't handle exits 1 (a crash in FuzzTLA's terms) with
 `Spock translation: unsupported: ...`, so a gap in it never reads as a Spock verdict.

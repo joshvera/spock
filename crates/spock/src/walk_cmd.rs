@@ -39,6 +39,11 @@ pub struct WalkArgs {
     /// Unlisted actions weigh 1. Repeatable. Experimental (raft-rs walk-shape measurement).
     #[arg(long = "weight", value_name = "ACTION=N")]
     weights: Vec<String>,
+    /// Also report each arm of the model's decisions and whether the walk took it. Every
+    /// successor of each state the walk visits is computed, so an arm counts when the step to
+    /// any of them took it, not only the step the walk chose.
+    #[arg(long)]
+    arms: bool,
 }
 
 pub fn run(args: WalkArgs) -> ExitCode {
@@ -57,36 +62,25 @@ pub fn run(args: WalkArgs) -> ExitCode {
     };
     // One worker: a walk explores one behavior, and only the initial states are searched.
     let options = Options { workers: 1, progress: false, ..Options::default() };
-    let mut weights = Vec::new();
-    for w in &args.weights {
-        let Some((name, n)) = w.split_once('=') else {
-            eprintln!("spock walk: --weight wants ACTION=N, got {w}");
-            return ExitCode::from(SPEC_ERROR);
-        };
-        let Ok(n) = n.parse::<u32>() else {
-            eprintln!("spock walk: --weight {w}: {n} is not a whole number");
-            return ExitCode::from(SPEC_ERROR);
-        };
-        let ids: Vec<_> = program
-            .actions
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.name == name || a.name.rsplit("::").next() == Some(name))
-            .map(|(i, _)| spock_ir::ActionId(i as u32))
-            .collect();
-        if ids.is_empty() {
-            eprintln!("spock walk: --weight {w}: no action {name}");
+    let weights = match parse_weights(&program, &args.weights) {
+        Ok(w) => w,
+        Err(message) => {
+            eprintln!("spock walk: {message}");
             return ExitCode::from(SPEC_ERROR);
         }
-        weights.extend(ids.into_iter().map(|id| (id, n)));
-    }
+    };
     let walk = spock_engine::walk::Walk {
         seed: args.seed,
         steps: args.steps,
         weights,
         ..Default::default()
     };
-    let report = spock_engine::walk(&program, &options, &walk);
+    let (report, arms) = if args.arms {
+        let (report, arms) = spock_engine::walk_arms(&program, &options, &walk);
+        (report, Some(arms))
+    } else {
+        (spock_engine::walk(&program, &options, &walk), None)
+    };
     let walked = walk.found.into_inner().expect("the walk");
     if let Some(why) = walked.refused {
         if args.json {
@@ -117,8 +111,9 @@ pub fn run(args: WalkArgs) -> ExitCode {
         return ExitCode::from(u8::try_from(report.outcome.exit_code()).unwrap_or(SPEC_ERROR));
     }
     let taken = walked.trace.len().saturating_sub(1);
+    let arms = arms.map(|a| crate::arms::entries(&sources, &a, crate::arms::Untaken::NotWalked));
     if args.json {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "version": 1,
             "spec": spec,
             "model": program.model.name,
@@ -129,6 +124,9 @@ pub fn run(args: WalkArgs) -> ExitCode {
             "ambiguous": walked.ambiguous,
             "trace": json::trace_json(&program, &walked.trace),
         });
+        if let Some(arms) = arms {
+            out["arms"] = arms.into();
+        }
         println!("{out}");
     } else {
         for (i, state) in walked.trace.iter().enumerate().skip(1) {
@@ -143,6 +141,34 @@ pub fn run(args: WalkArgs) -> ExitCode {
             spock_engine::walk::Stopped::NoMoves => "a state with no move",
         };
         println!("walk seed {}: {taken} steps, stopped at {why}", args.seed);
+        if let Some(arms) = &arms {
+            print!("{}", crate::arms::text(arms));
+        }
     }
     ExitCode::SUCCESS
+}
+
+/// `ACTION=N` weights (the action's name, with or without its `Type::`), as action ids.
+pub fn parse_weights(
+    program: &spock_ir::Program,
+    weights: &[String],
+) -> Result<Vec<(spock_ir::ActionId, u32)>, String> {
+    let mut out = Vec::new();
+    for w in weights {
+        let (name, n) =
+            w.split_once('=').ok_or_else(|| format!("a weight is ACTION=N, got {w}"))?;
+        let n: u32 = n.parse().map_err(|_| format!("weight {w}: {n} is not a whole number"))?;
+        let ids: Vec<_> = program
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.name == name || a.name.rsplit("::").next() == Some(name))
+            .map(|(i, _)| spock_ir::ActionId(i as u32))
+            .collect();
+        if ids.is_empty() {
+            return Err(format!("weight {w}: no action {name}"));
+        }
+        out.extend(ids.into_iter().map(|id| (id, n)));
+    }
+    Ok(out)
 }

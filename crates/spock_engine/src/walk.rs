@@ -18,7 +18,7 @@
 
 use std::sync::Mutex;
 
-use crate::report::State;
+use crate::report::{Report, State};
 
 /// A walk to take: its seed, and the most steps it takes.
 #[derive(Debug, Default)]
@@ -28,6 +28,10 @@ pub struct Walk {
     /// Weights of actions in the action pick (`--weight ACTION=N`); an action not listed
     /// weighs 1. A weight of 0 never picks the action while another has a move.
     pub weights: Vec<(spock_ir::ActionId, u32)>,
+    /// Only actions with an id below this are picked; the others (goal actions a cover adds,
+    /// [`crate::cover::cover_by_walks`]) are only noted where they have a successor, in
+    /// [`Walked::goals`]. `None`: every action is picked.
+    pub pick_below: Option<usize>,
     /// The walk, once it has run.
     pub found: Mutex<Walked>,
 }
@@ -45,6 +49,25 @@ pub struct Walked {
     pub ambiguous: Vec<usize>,
     /// Why there is no walk, if there isn't one.
     pub refused: Option<Refused>,
+    /// With [`Walk::pick_below`]: each unpicked action with a successor at some state of the
+    /// walk, at the first such state: the trace index, and that successor's arguments and
+    /// state.
+    pub goals: Vec<(spock_ir::ActionId, usize, State)>,
+    /// What each step was offered, one entry per step taken: the actions the pick chose among,
+    /// in the order `next` first emits them, each with its number of moves there (its
+    /// successors that change the state). The pick weighs actions, not moves, so a move
+    /// count is what the action's pick then chooses among.
+    pub offered: Vec<Vec<(spock_ir::ActionId, u32)>>,
+}
+
+/// Many walks of one model in one run ([`crate::walks`]): the model is compiled and its
+/// initial states checked once, then each walk is taken in turn, from the same initial
+/// states, as [`crate::walk`] would take it alone. `each` gets every walk as it ends, in
+/// order: its index in `walks`, the report a [`crate::walk`] of it alone would give, and
+/// the walk (taken out of its `found`).
+pub struct Walks<'a> {
+    pub walks: &'a [Walk],
+    pub each: &'a (dyn Fn(usize, Report, Walked) + Sync),
 }
 
 /// Why a walk ended.

@@ -35,11 +35,16 @@ use crate::{
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
     search::{failing, panic_message},
-    store::{FIRST_LOG2, Store},
+    store::Store,
     threads::{self, NoStack},
     vm::{Emitted, Noted, Vm},
     word::Word,
 };
+
+/// The log2 of the slots a session's store starts with: 2^14 slots, 128 KiB, where a check's
+/// `FIRST_LOG2` is 2^20, 8 MiB. A system may keep many sessions, and one holds only the
+/// values its events and their steps make; the table grows as they come.
+const SESSION_FIRST_LOG2: u32 = 14;
 
 /// How to check a trace. The actions the system doesn't log are the model's `hidden`: any
 /// number of their steps may come between two events.
@@ -48,11 +53,14 @@ pub struct Options {
     /// The most states the run may be in at an event. Past it the check stops with an error:
     /// the trace says too little to tell the states apart.
     pub max_states: usize,
+    /// Compile the arms of the model's decisions (`docs/design/arms.md`), for
+    /// [`crate::validate_arms`].
+    pub arms: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_states: 1_000_000 }
+        Options { max_states: 1_000_000, arms: false }
     }
 }
 
@@ -143,6 +151,18 @@ pub enum Kind {
 }
 
 impl Outcome {
+    /// The behavior the answer is about: one that matches every event, or the events before
+    /// the one where the check stopped.
+    pub fn behavior(&self) -> &[Matched] {
+        match self {
+            Outcome::Matches { behavior }
+            | Outcome::InvariantViolated { behavior, .. }
+            | Outcome::PropertyViolated { behavior, .. }
+            | Outcome::Diverges { behavior, .. }
+            | Outcome::Error { behavior, .. } => behavior,
+        }
+    }
+
     /// The kind of answer this is.
     pub fn kind(&self) -> Kind {
         match self {
@@ -368,16 +388,22 @@ pub(crate) fn validate(
     trace: &Trace,
     options: &Options,
     backend: Backend,
-) -> Report {
+) -> (Report, Arms) {
     let started = Instant::now();
     // As the search does: deep recursion in a spec needs a big stack, and a panic is a bug
     // in the engine, reported as an error.
     let joined = crate::threads::on_big_stack(|| run(program, trace, options, started, backend));
     joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
-        failure(started, Outcome::Error { message, span: None, at: None, behavior: Vec::new() })
+        let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
+        (failure(started, outcome), Vec::new())
     })
 }
+
+/// Each arm of the model's decisions, and whether a step the check computed took it. The
+/// check computes `next` from every state the run could be in, so `true` over-approximates
+/// "a step of a behavior matching the trace took it"; `false` is exact: no candidate step did.
+pub type Arms = Vec<(crate::report::Arm, bool)>;
 
 fn failure(started: Instant, outcome: Outcome) -> Report {
     Report { matched: 0, most: 0, generated: 0, elapsed: started.elapsed(), outcome }
@@ -389,17 +415,25 @@ fn run(
     options: &Options,
     started: Instant,
     backend: Backend,
-) -> Report {
-    let error = |message: String, at: Option<usize>| {
-        failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
-    };
+) -> (Report, Arms) {
     if trace.events.is_empty() {
-        return error("the trace has no events".into(), None);
+        let message = "the trace has no events".into();
+        let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
+        return (failure(started, outcome), Vec::new());
     }
     // `validate` runs this on a big stack already.
     let (model, progress) = &mut match Session::open_here(program, options, backend) {
         Ok(opened) => opened,
-        Err(outcome) => return failure(started, outcome),
+        Err(outcome) => return (failure(started, outcome), Vec::new()),
+    };
+    let report = matched(trace, model, progress, started);
+    (report, if options.arms { model.compiled.code.arm_hits() } else { Vec::new() })
+}
+
+/// [`run`]'s check of the events, on the opened model.
+fn matched(trace: &Trace, model: &mut Model, progress: &mut Progress, started: Instant) -> Report {
+    let error = |message: String, at: Option<usize>| {
+        failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
     };
     // One heap and one pair of machines for the whole trace, where a session's `push` makes
     // them for each event.
@@ -547,11 +581,15 @@ impl Session {
         program.probability_model().map_err(|message| error(message, Some(program.model.span)))?;
         // A system that keeps many sessions may have no memory left for a new one's store:
         // that is an error, as no stack is.
-        let store = Store::try_new(FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;
+        #[cfg(not(test))]
+        let log2 = SESSION_FIRST_LOG2;
+        #[cfg(test)]
+        let log2 = tests::FIRST_LOG2.get().unwrap_or(SESSION_FIRST_LOG2);
+        let store = Store::try_new(log2, 1).map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = match compile(&program, &initial, &[], &mut heap, backend) {
+        let compiled = match compile(&program, &initial, &[], &mut heap, backend, options.arms) {
             Ok(compiled) => compiled,
             Err(err) => return Err(error(err.message, err.span)),
         };
@@ -766,7 +804,7 @@ impl Progress {
         first: bool,
     ) -> Result<(), String> {
         // The values the events saw are interned, and may be many.
-        grow(&model.store);
+        grow(&model.store).map_err(|error| error.message)?;
         let (program, compiled, steps) = (&model.program, &model.compiled, &model.steps[..]);
         let mut reader = Reader { program, compiled, heap, steps, log: model.log };
         let line = reader
@@ -1337,7 +1375,7 @@ fn hops<'s>(
         if step.slots[..] != *before {
             if !next_of.contains_key(before) {
                 let mut succs = Vec::new();
-                grow(m.store);
+                grow(m.store)?;
                 vm.run(heap, &m.compiled.next, before, &mut |_, succ, emitted| {
                     *generated += 1;
                     if emitted.overflow.is_none() {
@@ -1361,13 +1399,17 @@ fn hops<'s>(
     Ok(Ok(names))
 }
 
-/// Grows the store's table while it is more than half full, as the search does.
-fn grow(store: &Store) {
+/// Grows the store's table while it is more than half full, as the search does. With no
+/// memory for a bigger table, the store stays as it was, and the error says so: a session
+/// that keeps many runs may be out of memory where a lone check isn't.
+fn grow(store: &Store) -> Result<(), Error> {
     while store.len() * 2 > store.capacity() {
         let log2 = store.capacity().trailing_zeros() + 1;
         // SAFETY: the check runs on one thread, which isn't using the store.
-        unsafe { store.grow(log2, 1) };
+        // No memory is a limit: more than spock could build, which says nothing of the spec.
+        unsafe { store.try_grow(log2, 1) }.map_err(|no| Error::limit(no.to_string()))?;
     }
+    Ok(())
 }
 
 /// The lines, and how to match states with them.
@@ -1685,7 +1727,7 @@ impl<'s> Check<'_, 's> {
         let (nodes, generated) = (&mut self.nodes, &mut self.generated);
         let (mut states, mut stop) = (Vec::new(), None);
         let mut seen = FxHashSet::<Box<[Word]>>::default();
-        grow(m.store);
+        grow(m.store).map_err(|error| Stop::Spec { error, from: None })?;
         let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
             *generated += 1;
             if !firsts.iter().all(|&i| m.state_matches(state, emitted.overflow, &m.lines[i].state))
@@ -1780,7 +1822,7 @@ impl<'s> Check<'_, 's> {
         let Some((action, pats)) = &line.action else { return Ok(false) };
         let cur: Vec<Word> = self.nodes.slots(from).to_vec();
         let (generated, mut args, mut found) = (&mut self.generated, Vec::new(), false);
-        grow(m.store);
+        grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
             *generated += 1;
             let site = m.site(emitted.site);
@@ -1864,7 +1906,7 @@ impl<'s> Check<'_, 's> {
                 let chained = &mut chains[h];
                 chained.clear();
                 let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
-                grow(m.store);
+                grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
                 let generated = &mut self.generated;
                 let run = vm.run_with(heap, log, &[word], &cur, &mut |_, succ, emitted| {
                     *generated += 1;
@@ -1905,7 +1947,7 @@ impl<'s> Check<'_, 's> {
             }
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
             let mut stop = None;
-            grow(m.store);
+            grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
             let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
                 *generated += 1;
                 let site = m.site(emitted.site);
@@ -2098,7 +2140,9 @@ impl<'s> Check<'_, 's> {
     ) -> Outcome {
         let m = &self.m;
         let mut states = Vec::new();
-        grow(m.store);
+        if let Err(error) = grow(m.store) {
+            return self.stopped(0, Stop::Spec { error, from: None });
+        }
         let run = vm.run(heap, &m.compiled.init, &[], &mut |_, state, emitted| {
             if emitted.overflow.is_none() {
                 states.push(state.to_vec());
@@ -2153,7 +2197,7 @@ impl<'s> Check<'_, 's> {
         let m = &self.m;
         let cur = self.nodes.slots(from).to_vec();
         let mut succs = Vec::new();
-        grow(m.store);
+        grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
             if emitted.overflow.is_none() {
                 let mut args = Vec::new();
@@ -2236,7 +2280,7 @@ impl<'s> Check<'_, 's> {
         let log = m.compiled.log.as_ref().expect("a model with a log action compiles it");
         let mut mapped: Vec<Vec<Word>> = Vec::new();
         let mut chains: Vec<Vec<Noted>> = Vec::new();
-        grow(m.store);
+        grow(m.store).map_err(|error| Stop::Spec { error, from: Some(from) })?;
         let run = vm.run_with(heap, log, &[word], cur, &mut |_, succ, emitted| {
             if !emitted.notes.is_empty() {
                 let chain = chain_of(m, succ, &emitted);
@@ -2407,11 +2451,17 @@ fn outside(
 
 #[cfg(test)]
 mod tests {
-    use super::{Options, Outcome, Session};
-    use crate::store::{FIRST_LOG2, tests::NO_MEMORY};
+    use super::{Options, Outcome, SESSION_FIRST_LOG2, Session};
+    use crate::store::tests::NO_MEMORY;
     use crate::threads::tests::{KEPT_STACK, MAPPED, NO_STACK};
     use spock_ir::{ActionId, Event, Program, Seen, Value};
+    use std::cell::Cell;
     use std::sync::{PoisonError, atomic::Ordering::Relaxed};
+
+    thread_local! {
+        /// The log2 of the slots this thread's sessions start with, if not the usual.
+        pub(super) static FIRST_LOG2: Cell<Option<u32>> = const { Cell::new(None) };
+    }
 
     /// A counter, with its tick.
     fn counter() -> (Program, ActionId) {
@@ -2492,12 +2542,73 @@ model m { init = State::init; next = State::tick; deadlock = false; }
         NO_MEMORY.set(Some("slots"));
         let opened = Session::open(&program, &options);
         NO_MEMORY.set(None);
-        let slots = format!("out of memory for a table of {} slots", 1u64 << FIRST_LOG2);
+        let slots = format!("out of memory for a table of {} slots", 1u64 << SESSION_FIRST_LOG2);
         let Some(Outcome::Error { message, at: None, .. }) = opened.err() else {
             panic!("the open isn't an error");
         };
         assert_eq!(message, slots);
         let mut session = Session::open(&program, &options).expect("a session");
+        assert_eq!(session.model.store.capacity(), 1 << SESSION_FIRST_LOG2);
         assert_eq!(session.push(&event(tick, 0)), Ok(1));
+    }
+
+    /// Ported from Mazen Alshryfy's fix upstream: a store that can't grow refuses the push,
+    /// as no stack does, instead of panicking.
+    #[test]
+    fn a_push_with_no_memory_to_grow_is_an_error_that_leaves_the_session_as_it_was() {
+        let _kept = KEPT_STACK.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each step interns a set, so the store fills as the session goes.
+        let source = "struct State { x: Int, xs: Set<Int> }
+impl State {
+    action init() -> State { State { x: 0, xs: {0} } }
+    action tick(self) -> State { Self { x: self.x + 1, xs: {self.x + 1} } }
+}
+model m { init = State::init; next = State::tick; deadlock = false; }
+";
+        let program = spock_types::load("sets.spock", source, Some("m")).expect("the spec");
+        let found = program.actions.iter().position(|a| a.name == "State::tick");
+        let tick = ActionId(found.expect("State::tick") as u32);
+        let event = |i: u32| Event {
+            action: (i > 0).then(|| (tick, Vec::new())),
+            state: Seen::Fields(vec![
+                Seen::Is(Value::Int(i64::from(i))),
+                Seen::Is(Value::Set(vec![Value::Int(i64::from(i))])),
+            ]),
+            line: i + 1,
+            stutter: false,
+        };
+        // 1024 slots, filled past half within a few hundred pushes.
+        FIRST_LOG2.set(Some(10));
+        let opened = Session::open(&program, &Options::default());
+        FIRST_LOG2.set(None);
+        let mut session = opened.expect("a small session");
+        assert_eq!(session.model.store.capacity(), 1 << 10);
+        // Every push finds no memory for a bigger table, and takes its event until the store
+        // is too full for the next one.
+        let mut next = 0;
+        let report = loop {
+            NO_MEMORY.set(Some("slots"));
+            let pushed = session.push(&event(next));
+            NO_MEMORY.set(None);
+            match pushed {
+                Ok(n) => assert_eq!(n, 1),
+                Err(report) => break report,
+            }
+            next += 1;
+            assert!(next < 2000, "the store never filled past half");
+        };
+        let capacity = session.model.store.capacity();
+        assert_eq!(capacity, 1 << 10, "it never grew");
+        let Outcome::Error { message, at, .. } = &report.outcome else {
+            panic!("not an error: {:?}", report.outcome);
+        };
+        let slots = format!("out of memory for a table of {} slots", capacity * 2);
+        assert_eq!((message, *at), (&slots, Some(next as usize)));
+        assert_eq!(report.matched, next as usize);
+
+        // As it was before the push: with memory again, it takes the same event.
+        assert_eq!(session.matched(), next as usize);
+        assert_eq!(session.push(&event(next)), Ok(1));
+        assert_eq!(session.matched(), next as usize + 1);
     }
 }

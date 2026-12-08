@@ -240,6 +240,7 @@ fn pair(a: &(Vec<Option<bool>>, bool), b: &(Vec<Option<bool>>, bool), c: usize) 
         })
 }
 
+#[derive(Clone)]
 pub(crate) struct Planned {
     action: ActionId,
     index: u32,

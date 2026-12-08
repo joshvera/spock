@@ -445,6 +445,8 @@ struct Mem {
     any: MemFlagsData,
     /// The store's chunk tables and entries: an entry never changes once its word exists.
     store: MemFlagsData,
+    /// `Code::hits`, which only `Inst::Hit` writes and machine code never reads.
+    hits: MemFlagsData,
 }
 
 impl Mem {
@@ -457,6 +459,7 @@ impl Mem {
         let (iters, epochs) = (region(3, "iters"), region(4, "epochs"));
         let (builders, built) = (region(5, "builders"), region(6, "built"));
         let (any, store) = (region(7, "any"), region(8, "store"));
+        let hits = region(9, "hits");
         let regs = std::array::from_fn(|i| region(16 + i as u32, "registers"));
         Mem {
             regs,
@@ -468,6 +471,7 @@ impl Mem {
             builders,
             built,
             any,
+            hits,
             store: store.with_readonly(true),
         }
     }
@@ -868,6 +872,23 @@ impl Gen<'_, '_> {
             }
             Inst::Unsplit => {
                 self.call(H::Unsplit, &[]);
+            }
+            Inst::Hit { arm } => {
+                // A byte store to the arm's flag, no helper call: arms are on hot paths.
+                // `Code::hits` is complete before machine code is made and never moves, and
+                // is read only after the workers are joined.
+                // Stored only while still 0: workers that all write the flags' cache line on
+                // every arm would contend for it.
+                let flag = self.code.hits[arm as usize].as_ptr() as i64;
+                let addr = self.imm(flag);
+                let was = self.b.ins().load(I8, self.mem.hits, addr, 0);
+                let (set, done) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(was, done, &[], set, &[]);
+                self.b.switch_to_block(set);
+                let one = self.b.ins().iconst(I8, 1);
+                self.b.ins().store(self.mem.hits, one, addr, 0);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             Inst::Note { mask, site } => {
                 let code = self.code;

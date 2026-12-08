@@ -76,14 +76,15 @@ anything in a `match` arm pattern (pattern shorthand `Ctor { rm }` binds `rm`).
 | R7 | **extract a guard**: `require E;` becomes `require self.zq_g(p1, ..);` with `fn zq_g(self, p1: T1, ..) -> Bool { E }` in the same `impl`. Eligible when E's free words are `self`, parameters of the action (typed in its signature, not rebound in it), words bound inside E, and globals not local-bound anywhere in the action | N1 | verdict, counts, cover actions; that action's guard goals not compared |
 | R8 | **inline a function**: `self.f()` of a non-recursive `fn f(self) -> T` of the same `impl` becomes `(EXPR)` when the body is one expression, `({ LETS; EXPR })` only when it has `let`s (a braced expression without `let` is a set literal), when no free word of the body is local-bound in the caller | N1 | as R7 for the callers' guards |
 | R9 | **reorder `next`'s top-level `any`** | N3 | on base `ok` with a complete search: all counts and cover statuses. On a violation: only "not ok", and the violation's depth when neither side is an error; the violated name only with one invariant and no property |
-| R10 | **layout**: whitespace, newlines and comments between tokens, outside `require` conditions; inside them only resize existing whitespace (goal ids digest whitespace-normalized text, `cases.rs:45-47`) | lexer | all, ids included; `spock types` output byte-equal |
+| R10 | **layout**: whitespace, newlines and comments between tokens, `require` conditions included (goal ids digest a condition's syntax tree, not its text: issue #71, `cases.rs` `canonical`) | lexer | all, ids included; `spock types` output byte-equal |
 | R12 | **qualify/unqualify constructors**: `Read` to `Pc::Read` (any word naming a constructor that is never local-bound in the file), and back where the constructor's name is unique in the module | N1 | IR equal modulo spans |
 | R13 | **literal shorthand**: `S { x }` to `S { x: x }` and back, in expressions | grammar | IR equal modulo spans |
 | R14 | **`Self` and the struct name**: `Self {` to `State {` and back inside `impl State` | N1 | IR equal modulo spans |
 | R15 | **method call forms**: `self.f(a)` to `State::f(self, a)` and back for `f` of the enclosing `impl` | N1 | IR equal modulo spans |
 
 R11 (parenthesize) is dropped: it reaches only the parser, and its one interesting effect,
-goal ids, is filed as an issue. Rewrites compose: a run applies 1 to 3 rewrites in sequence,
+goal ids, was issue #71, fixed by digesting the syntax tree, which keeps no parentheses
+(`cases.rs` `an_id_ignores_comments_and_redundant_parentheses`). Rewrites compose: a run applies 1 to 3 rewrites in sequence,
 and the preserved set is the intersection.
 
 ### R1 in detail

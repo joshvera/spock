@@ -31,7 +31,7 @@ use std::{
 };
 
 use serde_json::{Value as Json, json};
-use spock_engine::trace::{Holds, Options, Outcome, Report, Session, Unchecked};
+use spock_engine::trace::{Holds, Options, Report, Session, Unchecked};
 use spock_ir::{Event, Program, Trace};
 use spock_report::{json, json::TraceCoverage};
 
@@ -52,8 +52,10 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options =
-        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let options = Options {
+        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
+        ..defaults
+    };
     let session = match Session::open(&program, &options) {
         Ok(session) => session,
         Err(outcome) => {
@@ -224,18 +226,13 @@ impl Run<'_> {
         self.events.iter().map(|e| e.line).collect()
     }
 
-    /// `report` as `spock trace --json` writes it, its events on `lines`: with the coverage
-    /// gates asked for when it is a match.
+    /// `report` as `spock trace --json` writes it, its events on `lines`: with what its
+    /// behavior covers, and the coverage gates asked for when it is a match.
     fn report(&self, report: &Report, lines: &[u32]) -> String {
         let trace = Trace { events: self.events.clone(), ..Default::default() };
-        let coverage = match &report.outcome {
-            Outcome::Matches { behavior } => {
-                Some(TraceCoverage::of(self.program, &trace, behavior))
-            }
-            _ => None,
-        };
+        let coverage = TraceCoverage::of(self.program, &trace, report.outcome.behavior());
         let errors =
-            gate_errors(&report.outcome, None, &self.unchecked, coverage.as_ref(), self.args);
+            gate_errors(&report.outcome, None, &self.unchecked, Some(&coverage), self.args);
         json::trace_report(
             &self.args.spec,
             &json::Checked::Trace { path: PATH },
@@ -245,7 +242,7 @@ impl Run<'_> {
             None,
             report,
             None,
-            coverage.as_ref(),
+            Some(&coverage),
             &errors,
             None,
             &self.unchecked,

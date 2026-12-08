@@ -315,10 +315,11 @@ require's index and source span, the behavior, and the probe input.
 ### Case files
 
 Every goal in the JSON has an `id`: twelve hex digits of a digest of the model's name, the
-goal's family and action, the normalized source text it is about (a require's condition, a
-write's expression and its wrong version, a condition row's values), and its place among the
-goals of the same action with the same text. An edit elsewhere in the spec keeps the id; an
-edit of the goal's own text makes a new goal.
+goal's family and action, the source text it is about (a require's condition, a write's
+expression and its wrong version, a condition row's values), and its place among the goals of
+the same action with the same text. Text that parses as an expression is digested as its
+syntax tree, so spacing, comments and redundant parentheses keep the id (issue #71). An edit
+elsewhere in the spec keeps the id; an edit of what the goal's own text says makes a new goal.
 
 `spock check --cover F --cases DIR` writes `DIR/<id>.json` for each reached goal:
 

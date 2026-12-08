@@ -637,7 +637,8 @@ properties the check doesn't decide (What a trace checks), each `{name, needs,
 check_refuses}` (`check_refuses` null or `{setting, property}`), empty when the check loaded no model or couldn't lower its properties;
 `states`, `matched`, `most`, `generated`, `seconds`;
 `behavior`, each state with its `line` (and `log`); `coverage` for one trace searched
-breadth first; and in `logs` mode, on a divergence, `frontier`: each furthest cut's
+breadth first, of the behavior reported (on a trace that doesn't match, of the lines before
+the one it stops at; the coverage gates judge only a match); and in `logs` mode, on a divergence, `frontier`: each furthest cut's
 `matched` (`{log, events}`), `states`, and the logs `blocked` and `waiting` there. A flag a
 mode can't honour is an `error`, never ignored. Golden files for every kind and mode are in
 `crates/spock/tests/golden/trace/`. Version 1, before Dec 2026, was one trace's only, called

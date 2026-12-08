@@ -439,7 +439,37 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, Mode::Check).0
+    checked(program, options, backend, Mode::Check, None).0
+}
+
+/// Where a run with arms ([`check_arms`], [`walk_arms`]) leaves them: each arm of the
+/// model's decisions, and whether a state the run expanded took it.
+pub(crate) type Arms = Mutex<Vec<(crate::report::Arm, bool)>>;
+
+/// [`check`], recording which arms of the model's decisions some reachable state's
+/// successors took (`spock check --arms`).
+pub(crate) fn check_arms(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+) -> (Report, Vec<(crate::report::Arm, bool)>) {
+    let arms = Arms::default();
+    let report = checked(program, options, backend, Mode::Check, Some(&arms)).0;
+    (report, arms.into_inner().expect("the arms"))
+}
+
+/// [`walk`], recording which arms the walk took. Each state of the walk has every successor
+/// computed, so an arm counts when the step to any of them took it, not only the step the
+/// walk chose (per-step attribution is not built: report M4).
+pub(crate) fn walk_arms(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    walk: &crate::walk::Walk,
+) -> (Report, Vec<(crate::report::Arm, bool)>) {
+    let arms = Arms::default();
+    let report = checked(program, options, backend, Mode::Walk(walk), Some(&arms)).0;
+    (report, arms.into_inner().expect("the arms"))
 }
 
 /// What a run of the engine does after the initial states.
@@ -451,6 +481,8 @@ enum Mode<'r> {
     Cover,
     /// Explore nothing: walk from an initial state at random ([`crate::walk`]).
     Walk(&'r crate::walk::Walk),
+    /// Explore nothing: take many walks, one after another ([`crate::walks`]).
+    Walks(&'r crate::walk::Walks<'r>),
     /// Replay the inputs, then search the levels until each state the replay went through
     /// is found ([`crate::walk::Reach`]).
     Reach(&'r crate::walk::Reach<'r>),
@@ -466,7 +498,7 @@ pub(crate) fn replay(
     backend: Backend,
     replay: &crate::walk::Replay<'_>,
 ) -> Report {
-    checked(program, options, backend, Mode::Replay(replay)).0
+    checked(program, options, backend, Mode::Replay(replay), None).0
 }
 
 /// The shortest behaviors to the states a replay of `reach`'s inputs goes through.
@@ -476,7 +508,7 @@ pub(crate) fn reach(
     backend: Backend,
     reach: &crate::walk::Reach<'_>,
 ) -> Report {
-    checked(program, options, backend, Mode::Reach(reach)).0
+    checked(program, options, backend, Mode::Reach(reach), None).0
 }
 
 /// A random walk through `program`'s model ([`crate::walk`]): the report of its initial
@@ -487,7 +519,17 @@ pub(crate) fn walk(
     backend: Backend,
     walk: &crate::walk::Walk,
 ) -> Report {
-    checked(program, options, backend, Mode::Walk(walk)).0
+    checked(program, options, backend, Mode::Walk(walk), None).0
+}
+
+/// Many walks through `program`'s model ([`crate::walks`]).
+pub(crate) fn walks(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    walks: &crate::walk::Walks<'_>,
+) -> Report {
+    checked(program, options, backend, Mode::Walks(walks), None).0
 }
 
 /// [`check`], then the coverage of `next`'s actions when nothing was violated
@@ -497,7 +539,7 @@ pub(crate) fn cover_actions(
     options: &Options,
     backend: Backend,
 ) -> (Report, Option<Coverage>) {
-    checked(program, options, backend, Mode::Cover)
+    checked(program, options, backend, Mode::Cover, None)
 }
 
 fn checked(
@@ -505,6 +547,7 @@ fn checked(
     options: &Options,
     backend: Backend,
     mode: Mode<'_>,
+    arms: Option<&Arms>,
 ) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
@@ -528,7 +571,8 @@ fn checked(
                 return (report, None);
             }
         };
-        let (mut report, reached_graph_checks, coverage) = run(&lowered, options, backend, mode);
+        let (mut report, reached_graph_checks, coverage) =
+            run(&lowered, options, backend, mode, arms);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked_names();
         } else if lowered.past.plan.is_some() {
@@ -636,7 +680,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         unchecked: unchecked.clone(),
         search: None,
     };
-    let compiled = match compile(program, initial, &[], &mut heap, backend) {
+    let compiled = match compile(program, initial, &[], &mut heap, backend, false) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome = Outcome::Error {
@@ -768,6 +812,7 @@ fn run(
     options: &Options,
     backend: Backend,
     mode: Mode<'_>,
+    arms: Option<&Arms>,
 ) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past) =
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
@@ -793,7 +838,7 @@ fn run(
     let mut fns = live.fns.clone();
     fns.extend(probability.iter().map(|&(_, _, f)| (f, 1, 0)));
     fns.extend(branch.predicates.iter().chain(&past.predicates).map(|&(f, _)| (f, 1, 0)));
-    let mut compiled = match compile(program, initial, &fns, &mut heap, backend) {
+    let mut compiled = match compile(program, initial, &fns, &mut heap, backend, arms.is_some()) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome = Outcome::Error {
@@ -877,7 +922,7 @@ fn run(
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
         firsts: matches!(mode, Mode::Cover).then(|| Firsts::new(program.actions.len())),
     };
-    std::thread::scope(|s| {
+    let ran = std::thread::scope(|s| {
         let mut search = Search {
             shared: &shared,
             heap,
@@ -899,18 +944,20 @@ fn run(
         let levels = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let (mut outcome, depth) = match (search.initial(), mode) {
                 (Some(stopped), _) => stopped,
-                (None, Mode::Walk(walk)) => match search.walked(walk) {
-                    Ok(()) => (Outcome::Ok, 0),
-                    Err(message) => (
-                        Outcome::Error {
-                            message,
-                            span: None,
-                            trace: Vec::new(),
-                            kind: ErrorKind::Internal,
-                        },
-                        0,
-                    ),
-                },
+                (None, Mode::Walk(walk)) => (walk_outcome(search.walked(walk)), 0),
+                (None, Mode::Walks(batch)) => {
+                    for (i, walk) in batch.walks.iter().enumerate() {
+                        // What `checked` would report for this walk alone: a walk reaches
+                        // no graph check, so its unchecked are the lowering's.
+                        let outcome = walk_outcome(search.walked(walk));
+                        let mut alone = report(search.distinct, search.generated, 0, outcome);
+                        alone.unchecked = lowered.unchecked_names();
+                        alone.search = Some(search.stats());
+                        let walked = std::mem::take(&mut *walk.found.lock().expect("the walk"));
+                        (batch.each)(i, alone, walked);
+                    }
+                    (Outcome::Ok, 0)
+                }
                 (None, Mode::Reach(reach)) => match search.reached(reach) {
                     Ok(stopped) => stopped,
                     Err(message) => (
@@ -943,7 +990,7 @@ fn run(
                 // The budget may stop the search at the initial states, before the replay.
                 reach.found.lock().expect("the reach").budget_spent = true;
             }
-            if let Mode::Walk(_) | Mode::Reach(_) | Mode::Replay(_) = mode {
+            if let Mode::Walk(_) | Mode::Walks(_) | Mode::Reach(_) | Mode::Replay(_) = mode {
                 // A walk explores one behavior, so no graph check has a graph to check.
                 return (outcome, depth, false, Vec::new());
             }
@@ -1009,7 +1056,21 @@ fn run(
                 (report, false, None)
             }
         }
-    })
+    });
+    if let Some(arms) = arms {
+        *arms.lock().expect("the arms") = shared.compiled.code.arm_hits();
+    }
+    ran
+}
+
+/// A walk's outcome: it ran, or why it couldn't (an internal error, as a refusal is one).
+fn walk_outcome(walked: Result<(), String>) -> Outcome {
+    match walked {
+        Ok(()) => Outcome::Ok,
+        Err(message) => {
+            Outcome::Error { message, span: None, trace: Vec::new(), kind: ErrorKind::Internal }
+        }
+    }
 }
 
 /// The first of the model's assumptions that is false or fails, in order. TLC checks them
@@ -1739,6 +1800,16 @@ impl<'a> Search<'a, '_> {
     /// The successors of the state whose slots are `cur`: each one's action and arguments,
     /// and its slots, in the order `next` emits them.
     fn successors(&mut self, cur: &[Word]) -> Result<Vec<Successor>, String> {
+        self.successors_of(cur, &|_| true)
+    }
+
+    /// [`Self::successors`], keeping only the successors of the actions `keep` names: the
+    /// others' arguments and states are never decoded.
+    fn successors_of(
+        &mut self,
+        cur: &[Word],
+        keep: &dyn Fn(ActionId) -> bool,
+    ) -> Result<Vec<Successor>, String> {
         let shared = self.shared;
         let (program, compiled, store) = (shared.program, shared.compiled, shared.store);
         let vars = compiled.vars;
@@ -1746,6 +1817,9 @@ impl<'a> Search<'a, '_> {
         let mut out = Vec::new();
         let ran = self.walk.run(&mut self.heap, &compiled.next, cur, &mut |_, succ, emitted| {
             let site = &compiled.code.sites[emitted.site as usize];
+            if !keep(ActionId(site.action)) {
+                return Ok(true);
+            }
             let action = &program.actions[site.action as usize];
             let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
             let params = &action.locals[skip..action.params as usize];
@@ -2079,13 +2153,36 @@ impl<'a> Search<'a, '_> {
         // SAFETY: every id here came from this set. A packed set unpacks it.
         let got = unsafe { shared.seen.state(init) };
         let mut cur = as_words(&got)[..vars].to_vec();
+        let mut goals: Vec<(ActionId, usize, State)> = Vec::new();
+        let mut offered: Vec<Vec<(ActionId, u32)>> = Vec::new();
+        let pickable = |a: &ActionId| walk.pick_below.is_none_or(|n| a.index() < n);
+        // A goal already noted needs no more of its successors decoded.
+        let noted = std::cell::RefCell::new(vec![false; shared.program.actions.len()]);
+        let keep = |a: ActionId| pickable(&a) || !noted.borrow()[a.index()];
+        // The unpicked actions with a successor here, each noted at its first state.
+        let mut note = |this: &mut Self, at: usize, succs: &[Successor]| {
+            for (action, args, slots) in succs {
+                if !pickable(action) && !goals.iter().any(|(a, _, _)| a == action) {
+                    noted.borrow_mut()[action.index()] = true;
+                    let fields = this.fields(slots);
+                    goals.push((
+                        *action,
+                        at,
+                        State { action: Some(*action), args: args.clone(), fields },
+                    ));
+                }
+            }
+        };
         for _ in 0..walk.steps {
-            let succs = self.successors(&cur)?;
+            let succs = self.successors_of(&cur, &keep)?;
+            if walk.pick_below.is_some() {
+                note(self, trace.len() - 1, &succs);
+            }
             // Stutters don't move the walk; it ends where nothing else is left. The actions
             // with a move, in the order `next` first emits them.
             let mut actions: Vec<ActionId> = Vec::new();
             for (action, _, slots) in &succs {
-                if *slots != cur && !actions.contains(action) {
+                if *slots != cur && !actions.contains(action) && pickable(action) {
                     actions.push(*action);
                 }
             }
@@ -2093,6 +2190,15 @@ impl<'a> Search<'a, '_> {
                 stopped = Stopped::NoMoves;
                 break;
             }
+            offered.push(
+                actions
+                    .iter()
+                    .map(|a| {
+                        let moves = succs.iter().filter(|(b, _, s)| b == a && *s != cur).count();
+                        (*a, moves as u32)
+                    })
+                    .collect(),
+            );
             let action = if walk.weights.is_empty() {
                 actions[rng.below(actions.len())]
             } else {
@@ -2126,7 +2232,13 @@ impl<'a> Search<'a, '_> {
             trace.push(State { action: Some(action), args: args.clone(), fields });
             cur = next.clone();
         }
-        *walk.found.lock().expect("the walk") = Walked { trace, stopped, ambiguous, refused: None };
+        // The last state's goals, when the step limit ended the walk before looking there.
+        if walk.pick_below.is_some() && stopped == Stopped::Limit {
+            let succs = self.successors_of(&cur, &keep)?;
+            note(self, trace.len() - 1, &succs);
+        }
+        *walk.found.lock().expect("the walk") =
+            Walked { trace, stopped, ambiguous, refused: None, goals, offered };
         Ok(())
     }
 

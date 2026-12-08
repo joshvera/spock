@@ -43,7 +43,7 @@ they must follow.
 ### What exists today
 
 `spock lint` lives in one file, `crates/spock/src/lint_cmd.rs`. All of it is fork code. It
-emits six codes:
+emits seven codes:
 
 | Code | `severity` | `class` |
 |---|---|---|
@@ -51,6 +51,7 @@ emits six codes:
 | `symmetry-undeclared` | note | `exact` |
 | `dead-action` | warning | `spec-bug` |
 | `redundant-guard` | note | `simplify` |
+| `dead-arm` | warning or note | `spec-bug` or `configuration` |
 | `coverage-unavailable` | note | `coverage` |
 | `coverage-incomplete` | note | `coverage` |
 
@@ -392,7 +393,7 @@ Determinism across worker counts:
   column:
   - `dead-action`: the action's name.
   - `redundant-guard`: the guard's coverage goal id, a 12-hex-digit digest of the model,
-    family, action, whitespace-normalized source text and occurrence (`cases.rs` L45-101,
+    family, action, source text (as its syntax tree when it parses, issue #71) and occurrence (`cases.rs` `ids`,
     added to `check --cover --json` at `main.rs` L436). Lint ignores them today and matches
     guards by line and column (L249-268).
   - `symmetry-choose`: the enclosing action or function, and the `choose`'s occurrence in
@@ -527,6 +528,7 @@ findings (it changes the language); `--list-suppressions` (nothing to list).
 | `symmetry-choose` | The fact moves into the checker's `warnings` (trunk). In lint, a `note` | `note` | No intent form, and inexact as to the answer. The fixture shows the harm (`tests/lint.rs` L53: plain 12, symmetric 0). An exact variant is later work |
 | `redundant-guard` | `exp/` | `note` | Its own fix text says "or keep it as documentation" (L334), which admits effective false positives. Corpus hits are not verified or triaged |
 | `symmetry-undeclared` | `exp/`, or a `note` that never gates | `note` | Does not check the constants. Fires when a `_sym` sibling already exists |
+| `dead-arm` (Dec 7 2026, `lint_arms.rs`) | `exp/` | `warning` (`spec-bug`) when no model of the file takes the arm; `note` (`configuration`) when another model takes it or the decision reads only constants | From `spock check --arms` (`docs/design/arms.md`), only after a complete search; the file's other models are searched within the same budget. The constant test is by name. Found arms no model takes on lsm (`in_l0`) and admit (`after_ok`/`after_fail` on `Open`); none on raft-rs, whose searches don't complete |
 | `coverage-incomplete`, `coverage-unavailable` | Dropped as codes | | Run statuses, not findings. They become `inconclusive` (20) and `check_failed` (check's code) |
 | `trace-choice-unlogged` | Dropped | | A heuristic that is true of correct specs too |
 | Shape heuristics, domain-size estimates, constraint advice, dead-message inference | Dropped | | Heuristic, or they hide bugs. Estimates also break lint's own rule, "reported only as measured, never estimated" (L6-8) |
