@@ -14,6 +14,7 @@ const GHOST: Bool;         // false: the ghost fields stay put (the native twin)
 const SKIP: Bool;          // bug: Open -> Ready without a signature
 const REVISE_READY: Bool;  // bug: a Ready order can go back to Open, then be cancelled
 const SHIP_HELD: Bool;     // bug: ship ignores the hold
+const UNHOLD_SHIP: Bool;   // not a bug: ship from hold releases it in the same step
 
 struct State {
     stage: Stage, hold: Bool, revs: Int,
@@ -39,12 +40,18 @@ impl State {
     fn held(self) -> Bool { self.hold }
     fn not_held(self) -> Bool { !self.hold }
 
+    // A step changes the user state: list every field but the ghosts. A new field must be
+    // added here too.
+    fn changed(self, t: State) -> Bool {
+        self.stage != t.stage || self.hold != t.hold || self.revs != t.revs
+    }
+
     // RFD0012's table as updates. self: the post-state with the old ghost values; p: the
     // pre-state. Operands read the post-state. prev_distinct changes only when the user
     // state does, so a step that rebuilds an equal state keeps the bit.
     fn ghost(self, p: State) -> State {
         if !GHOST { self } else {
-        let changed = self.stage != p.stage || self.hold != p.hold || self.revs != p.revs;
+        let changed = p.changed(self);
         Self { ..self,
             g_once: p.g_once || self.signed(),
             g_hist: p.g_hist && self.not_ready(),
@@ -69,8 +76,9 @@ impl State {
         Self { ..self, stage: Open, revs: self.revs + 1 }.ghost(self)
     }
     action ship(self) -> State {
-        require self.stage == Ready; require SHIP_HELD || !self.hold;
-        Self { ..self, stage: Shipped }.ghost(self)
+        require self.stage == Ready; require SHIP_HELD || UNHOLD_SHIP || !self.hold;
+        Self { ..self, stage: Shipped, hold: if UNHOLD_SHIP { false } else { self.hold } }
+            .ghost(self)
     }
     action cancel(self) -> State {
         require !self.hold; require self.stage == Open || self.stage == Signed;
@@ -110,10 +118,10 @@ impl State {
     fn s_ready_from_signed(self, t: State) -> Bool {
         !(!self.ready() && t.ready()) || self.signed()
     }
-    // held ==> prev_distinct(not_held): a held order doesn't change. Exact.
-    fn s_pd(self, t: State) -> Bool {
-        !(self.hold && (self.stage != t.stage || self.revs != t.revs))
-    }
+    // c ==> prev_distinct(P), with c false initially: every step that changes the state into
+    // c starts in P. Here held ==> prev_distinct(not_held): a held order stays as it is while
+    // held. Exact. Leaving the hold in the same step is fine (unhold_ship).
+    fn s_pd(self, t: State) -> Bool { !(self.changed(t) && t.held()) || self.not_held() }
     // "Cancelled only from a non-Ready state" is NOT historically(not_ready):
     // see revise_ready_step.
     fn s_hist(self, t: State) -> Bool { !(!self.cancelled() && t.cancelled()) || self.not_ready() }
@@ -122,6 +130,7 @@ impl State {
 model clean {
     const MAXREV = 2; const GHOST = true;
     const SKIP = false; const REVISE_READY = false; const SHIP_HELD = false;
+    const UNHOLD_SHIP = false;
     init = State::init; next = State::next; deadlock = false;
     invariants = [State::i_once, State::i_hist, State::i_since, State::i_pd];
     step_properties = [
@@ -168,3 +177,11 @@ model ship_held_ghost { ..clean; const SHIP_HELD = true; invariants = [State::i_
     step_properties = []; expect = invariant(State::i_pd); }
 model ship_held_step { ..clean; const SHIP_HELD = true; invariants = [];
     step_properties = [State::s_pd]; expect = step_property(State::s_pd); }
+
+// Ship releases a held order in the same step: no form flags it.
+model unhold_ship_native { ..clean; const GHOST = false; const UNHOLD_SHIP = true;
+    invariants = []; step_properties = []; properties = [State::p_pd]; }
+model unhold_ship_ghost { ..clean; const UNHOLD_SHIP = true; invariants = [State::i_pd];
+    step_properties = []; }
+model unhold_ship_step { ..clean; const UNHOLD_SHIP = true; invariants = [];
+    step_properties = [State::s_pd]; }
