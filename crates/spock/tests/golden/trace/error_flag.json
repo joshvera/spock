@@ -16,5 +16,6 @@
   "spec": "golden.spock",
   "states": 0,
   "trace": "matches.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }

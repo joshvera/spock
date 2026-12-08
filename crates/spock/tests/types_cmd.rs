@@ -411,12 +411,13 @@ fn driver_flag_is_for_typescript() {
 }
 
 #[test]
-fn rust_refuses_models_trace_cannot_check() {
-    // As TypeScript does: a driver for a model `spock trace` can't check has nothing to serve.
+fn serves_models_with_properties_a_trace_does_not_decide() {
+    // A branching property doesn't stop a driver: `spock trace` lists it as unchecked.
     let spec = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../specs/recovery_choices.spock");
     for lang in ["rust", "ts"] {
-        let err = spec_error(run(&["types", "--lang", lang], &spec, &["--model", "recoverable"]));
-        assert!(err.contains("does not check branching properties"), "{lang}: {err}");
+        let out = run(&["types", "--lang", lang], &spec, &["--model", "recoverable"]);
+        assert_eq!(out.status.code(), Some(0), "{lang}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!out.stdout.is_empty(), "{lang}");
     }
 }

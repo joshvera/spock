@@ -3,7 +3,7 @@
 mod common;
 
 use common::load;
-use spock_engine::{Backend, Ending, Options, Outcome, Report, Value, check_on};
+use spock_engine::{Backend, Ending, Options, Outcome, Report, Value, check_on, trace};
 use spock_ir::{FnId, PastFormula, Temporal};
 
 const SOURCE: &str = r#"
@@ -149,7 +149,7 @@ fn limits_errors_and_other_temporal_failures_leave_past_unchecked() {
 }
 
 #[test]
-fn refuses_model_combinations_and_trace_mode() {
+fn refuses_model_combinations_and_traces_leave_past_unchecked() {
     for (model, why) in [
         ("state_cut", "constraints"),
         ("step_cut", "constraints"),
@@ -166,13 +166,12 @@ fn refuses_model_combinations_and_trace_mode() {
         assert_eq!(got.unchecked.len(), 4);
     }
     let program = load(SOURCE, "cap");
-    let trace = spock_engine::trace::Session::open_on(
-        &program,
-        &spock_engine::trace::Options::default(),
-        Backend::Vm,
-    );
-    assert!(matches!(trace, Err(spock_engine::trace::Outcome::Error { message, .. })
-        if message.contains("trace checking does not check past properties")));
+    let session = trace::Session::open_on(&program, &trace::Options::default(), Backend::Vm);
+    // A trace doesn't decide a past property: it lists it as unchecked and checks the rest.
+    assert!(session.is_ok());
+    let unchecked = trace::unchecked(&program);
+    assert!(unchecked.iter().all(|u| u.needs == trace::Needs::Past));
+    assert!(!unchecked.is_empty());
 }
 
 #[test]

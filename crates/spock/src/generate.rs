@@ -378,7 +378,7 @@ fn search_inventory(
 fn generate(args: &Args) -> Result<(Value, bool), String> {
     let (program, sources) = load_snapshot(&args.spec, args.model.as_deref())?;
     if program.probability_model()? {
-        return Err("generate does not support random models; trace cannot replay them".into());
+        return Err("generate does not support random models: no driver chooses a draw".into());
     }
     // Hidden steps remain opportunities, though they are not drivable. Ordinary state-space
     // checking ignores visibility; only trace capture uses it.

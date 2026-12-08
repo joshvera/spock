@@ -274,6 +274,7 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         _ => None,
     };
     let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
+    let unchecked = engine_trace::unchecked(&program);
     let json = json::trace_report(
         path,
         &json::Checked::Trace { path: trace_path },
@@ -286,8 +287,10 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         Some(&coverage),
         &[],
         None,
+        &unchecked,
     );
-    with_text(json, options.text.then(|| spock_report::trace(&sources, &file, &report)))
+    let text = || spock_report::trace(&sources, &file, &report, &unchecked);
+    with_text(json, options.text.then(text))
 }
 
 /// What `spock` prints for `diagnostics`, the errors of the file at `path`, without color.

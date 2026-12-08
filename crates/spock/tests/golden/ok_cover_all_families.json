@@ -307,28 +307,13 @@
         {
           "action": "State::read",
           "at": {
-            "column": 79,
-            "file": "specs/lost_update.spock",
-            "line": 25
-          },
-          "expression": "Write",
-          "id": "61f9b77940dc",
-          "mutant": 4,
-          "op": "keep-old-when-set",
-          "status": "unreachable",
-          "unreachable": true,
-          "with": "old value kept once set"
-        },
-        {
-          "action": "State::read",
-          "at": {
             "column": 48,
             "file": "specs/lost_update.spock",
             "line": 25
           },
           "expression": "self.x",
           "id": "20e81e7e12fd",
-          "mutant": 5,
+          "mutant": 4,
           "op": "read-init",
           "status": "unreachable",
           "unreachable": true,

@@ -382,6 +382,85 @@ the system. Its invariants and step properties do apply, as the reference semant
 says. A step to a state outside its types, which the engine can't hold in a state's slots,
 is an error at the line where it matches.
 
+### What a trace checks
+
+A trace check decides conformance, the model's invariants and step properties, and the
+safety parts of its linear temporal properties (`properties::lower`: a part about the first
+state, `always` of a state formula, `always` of a step formula, split at `&&` and `all`). It
+doesn't decide the rest, which needs the whole reachable graph only `spock check` builds:
+
+- **liveness**: any other part of a linear property, chiefly `eventually` and `leads_to`. A
+  finite run can't refute them (Alpern and Schneider), and fairness is an assumption about
+  the model, not something a run tests: a system that never responds conforms on every
+  run. Parts such as `!eventually(p)` or `always(a) ==> always(b)` are listed here too,
+  though a run could refute some: listing is conservative.
+- **branching** properties (RFD0012): about the behaviors from a state. A branching
+  property is listed whole: a safety-looking conjunct such as `always(p)` in
+  `always(p) && possibly(q)` isn't checked either. Write it as a separate property to have
+  a trace check it.
+- **past** properties (RFD0012). A finite run could decide `once`, `historically`, `since`
+  and `prev_distinct`; monitoring them along the trace's candidate states is future work.
+- **probability** properties of a random model. A draw is a choice like any other here, so
+  the run is checked against the steps the draws allow.
+
+Each such property is listed in the report's `unchecked`, as `{name, needs,
+check_refuses}`, `needs` one of `liveness`, `branching`, `past` and `probability`, in the
+JSON report, in the text report (a warning after the summary), in a session's `finish`
+answer, and in the `spock_trace` library's `Matched::unchecked`. A property whose safety
+parts are checked and whose liveness part isn't is listed too. `check_refuses` is null when
+`spock check` decides them on this model, and otherwise `{setting, property}`: `spock check`
+refuses past properties with symmetry, a view, constraints or fairness, any model with a
+view, branching properties with symmetry, fairness or constraints, and liveness under
+symmetry that renames state fields (`Needs::refused_by`, the rule the search's own refusals
+follow), in that order, and a refusal stops it on the whole model. So every entry carries
+the refusal `spock check` reports, `setting` one of `symmetry`, `view`, `constraints` and
+`fairness` and `property` the first listed property of the refused kind, or for a view the
+first listed (`tests/trace_unchecked.rs` compares the two), and the
+warning says nothing decides them rather than point at `spock check`. The check passes on
+the rest: this is RFD0015's rule that a report never implies a property was checked because it exists in source. The list is of the model alone, computed
+once per run. A model whose properties don't lower is an error of the check, and lists
+none.
+
+`--require-all-properties` (`Coverage::require_all_properties` in the library) turns a
+non-empty `unchecked` into a failed gate (exit 16), so CI can refuse runs against models it
+can't fully check. It applies in every mode, `--log`, `--depth-first` and `--session`
+included, since it depends on the model only. Like every gate it is judged only on a run
+that matches and whose refusals (`--strict`) pass: a violation, a divergence or an
+inconclusive refusal keeps its own exit code and kind, and no gate error is printed. Before
+version 3 of the report a model with branching, past or probability properties was an error
+(exit 150), and liveness parts were dropped silently.
+
+**A violation is first a finding about the model.** A run that conforms to a model whose
+`spock check` passed, within the same bounds, can't violate a checked invariant or step
+property: the run is a behavior of the model. So exit 12 or 13 on a matching run means the
+run left the bounds the check explored:
+
+- the model's `constraints` or `step_constraints`, which bound `spock check` and don't
+  apply here;
+- constants larger than any model-checked instance;
+- a search that stopped early (`--max-distinct`, a budget);
+- symmetry over a spec that doesn't treat its atoms alike, so the check covered fewer
+  states than intended (RFD0007).
+
+Either the bound hid a bug the model has, or the property is wrong outside it; fix the
+model or widen its bounds before blaming the system. The report says this after the
+summary of a violation, and in JSON as `outcome.outside_bounds`: `{constraint, state}`, the
+first constraint or step constraint the reported behavior breaks before its violating state
+and the index of the state that breaks it in `behavior` (for a step constraint, the state
+after the step). It is found by checking that behavior against the model with its
+constraints as its only invariants and step properties. Only a breach before the violating
+state counts: `spock check` checks a state outside its constraints and explores none after
+it, so a violation by the first state outside them is one it reports. Both are null when no
+such breach exists: then either `spock check` fails on the model too, or constants,
+symmetry or an incomplete search are left, and the text says so. `outside_bounds` is absent
+for a violation by an initial state, which no bound of the search leaves out, and when a
+constraint errors on a state of the behavior (`spock check` errors on that model too). The
+re-check can't otherwise fail to match the behavior, which is one of the model's and so of
+the bounded model's; if it does, a debug build stops on an assertion and a release build
+leaves `outside_bounds` absent rather than guess. The
+verdict is existential over the states the run could be in, so with hidden steps or partial
+observation it names a possible behavior, not the one the system took (RFD0015).
+
 ### Reference semantics
 
 What every way of checking means: one trace in a batch (`validate`), the same events pushed
@@ -539,28 +618,33 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 | Code | `outcome.kind` | Meaning |
 |---|---|---|
 | 0 | `matches` | A behavior matches every line, and every gate passed. |
-| 12 | `invariant` | A state a behavior matching up to `line` can reach violates `name`. |
+| 12 | `invariant` | A state a behavior matching up to `line` can reach violates `name`. On a model whose check passes, the run left the checked bounds: a finding about the model first (What a trace checks). |
 | 13 | `step_property` | Such a step violates the step property `name`. |
 | 14 | `diverges` | No behavior matches `line`; `misses` say why. With `--strict`, also a refused input enabled in all of F: `refused` names it. |
-| 16 | `gate_failed` | It matches, but a gate asked for (`--require-*`, `--max-stutters`) failed: `errors`. |
+| 16 | `gate_failed` | It matches, but a gate asked for (`--require-*`, `--max-stutters`) failed: `errors`. `--require-all-properties` fails when `unchecked` isn't empty. |
 | 17 | `mapping_error` | No behavior matches `line`, and from every state `misses` names, the log action maps it only to states no step of `next` reaches (`not_next`, `step_not_next`): the mapper or the log is wrong, not the run. |
 | 18 | `inconclusive` | `--strict`: more refusals than `--max-inconclusive` are enabled in some but not all of F (`count`, `max`). |
 | 150 | `error` | The spec, the trace or a flag has an error, or the check stopped. |
 
-**The JSON report** (`--json`, version 2) has one schema for one trace, `--depth-first` and
+**The JSON report** (`--json`, version 3) has one schema for one trace, `--depth-first` and
 `--log`: `version`, `mode` (`trace` or `logs`), `search` (`breadth_first` or
 `depth_first`), `spec`, `model`, then `trace` (its path) in `trace` mode, or `logs` (each
 `{name, path}`) and `edges` (each `{from, to}` as `{log, event}`, and `why`: `{kind: clock}`,
 `{kind: join, id}` or `{kind: given}`), `sends` (`once` or `at_least_once`) and
 `unmatched_receives` (each `{log, line, id}`) in `logs` mode; `outcome` with its `kind` as above,
-`line`, and in `logs` mode `log`; `states`, `matched`, `most`, `generated`, `seconds`;
+`line`, and in `logs` mode `log`, and on a violation `outside_bounds`; `unchecked`, the
+properties the check doesn't decide (What a trace checks), each `{name, needs,
+check_refuses}` (`check_refuses` null or `{setting, property}`), empty when the check loaded no model or couldn't lower its properties;
+`states`, `matched`, `most`, `generated`, `seconds`;
 `behavior`, each state with its `line` (and `log`); `coverage` for one trace searched
 breadth first, of the behavior reported (on a trace that doesn't match, of the lines before
 the one it stops at; the coverage gates judge only a match); and in `logs` mode, on a divergence, `frontier`: each furthest cut's
 `matched` (`{log, events}`), `states`, and the logs `blocked` and `waiting` there. A flag a
 mode can't honour is an `error`, never ignored. Golden files for every kind and mode are in
 `crates/spock/tests/golden/trace/`. Version 1, before Dec 2026, was one trace's only, called
-a failed gate `coverage`, and `--log` printed the engine's raw `LogsReport`.
+a failed gate `coverage`, and `--log` printed the engine's raw `LogsReport`. Version 2 had no
+`unchecked` or `outside_bounds`, and refused models with branching, past or probability
+properties (exit 150).
 
 ### Refused inputs (`--strict`)
 

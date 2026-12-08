@@ -72,7 +72,7 @@ export const ch10: Chapter = {
       id: 'scope',
       q: ['Can this rule go in `invariants`, or be used inside `within`?'],
       a: [
-        'Use a whole `always(...)` history property. This fragment does not mix past operators with arbitrary future, branching, or bounded formulas, and does not support model fairness, constraints, symmetry, views, or trace checking. A product-search limit gives an error, not a verdict.',
+        'Use a whole `always(...)` history property. This fragment does not mix past operators with arbitrary future, branching, or bounded formulas, and does not support model fairness, constraints, symmetry or views. `spock trace` lists it as unchecked rather than deciding it. A product-search limit gives an error, not a verdict.',
       ],
     },
     {

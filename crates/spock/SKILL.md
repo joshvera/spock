@@ -329,6 +329,9 @@ To check a history, write `always(State::shipped ==> once(State::signed))`. The 
 must have happened on the very path that shipped the item. `since(P, Q)` starts at Q;
 `previously(P)` is initially false and counts even a stutter, while `prev_distinct(P)`
 reads the preceding different state run. See `specs/shipping_history.spock`.
+`spock trace` doesn't check past properties: to check a history on traces, or per element,
+or with constraints, write it as a ghost field and an invariant or step property instead
+(F0009, `specs/history_idioms.spock`).
 
 For a finite random choice, write `random x in SET { STATE_EXPR }` in a direct arm of
 `next`. A scheduler picks an arm of `any`; it does not pick the outcome of a draw.
@@ -464,12 +467,18 @@ a behavior that matches lines 1 to 2, 2 states:
        todo = {1, 2}
        status[w1] = Busy(0)
 finishes: a behavior matches 2 of 3 states of run.jsonl (at most 1 candidate state, 10 generated in 0.00 s)
+warning: a trace doesn't decide State::all_done (liveness); `spock check` does, on the whole reachable graph
 🖖 "Speculation is unnecessary when the facts contradict the model." — Spock
 ```
 
 The worker `w1` took a second job while it was busy, which the spec doesn't allow. `spock
 trace` also checks the model's range types, `invariants` and `step_properties` on every
 initial, hidden and logged state or step along the trace (exiting 12 or 13 on a violation).
+On a model whose `spock check` passes, such a violation means the run left the bounds the
+check explored (its `constraints`, smaller constants, a search that stopped): fix the model
+first. A trace doesn't decide liveness, branching, past or probability properties: it lists
+them as `unchecked` (the warning above) and checks the rest; `--require-all-properties` makes
+that a failure (exit 16).
 
 To catch misspelled actions and wrong argument tuples in TypeScript, generate the types
 with `spock types jobs.spock --model finishes > jobs-trace.ts`. Use `satisfies InitEvent`

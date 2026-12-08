@@ -5,7 +5,7 @@ use std::{io::Read as _, process::ExitCode};
 
 use spock_ir::{Program, Trace};
 
-use spock_engine::trace::{Kind, Options, Outcome};
+use spock_engine::trace::{Kind, Options, Outcome, Unchecked};
 use spock_report::{
     Sources, TraceFile, json,
     json::{ProbeJudged, Strict, TraceCoverage},
@@ -123,6 +123,11 @@ pub struct TraceArgs {
     /// Require specific `State` field names (comma-separated or repeatable).
     #[arg(long, value_name = "FIELD", value_delimiter = ',')]
     require_fields: Vec<String>,
+    /// Fail (exit 16) when the model has a property the trace check doesn't decide: liveness,
+    /// branching, past or probability, which only `spock check` decides. Without it they are
+    /// listed under `unchecked` and the check passes on the rest.
+    #[arg(long)]
+    require_all_properties: bool,
     /// Fail if pure-stutter observations exceed N.
     #[arg(long, value_name = "N")]
     max_stutters: Option<usize>,
@@ -212,7 +217,10 @@ pub fn run(args: TraceArgs) -> ExitCode {
     } else {
         (spock_engine::validate(&program, &trace, &options), None, None)
     };
-    let (coverage, coverage_errors) = coverage(&program, &trace, &report.outcome, &args);
+    let coverage = TraceCoverage::of(&program, &trace, report.outcome.behavior());
+    let unchecked = spock_engine::trace::unchecked(&program);
+    let coverage_errors =
+        gate_errors(&report.outcome, strict.as_ref(), &unchecked, Some(&coverage), &args);
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };
@@ -239,6 +247,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
             Some(&coverage),
             &coverage_errors,
             strict.as_ref(),
+            &unchecked,
         );
         match arms {
             Some(arms) => {
@@ -257,7 +266,7 @@ pub fn run(args: TraceArgs) -> ExitCode {
                 "{}: no behavior of the model refuses the input the system refused at line {}",
                 program.model.name, probe.line
             ),
-            _ => print!("{}", spock_report::trace(&sources, &file, &report)),
+            _ => print!("{}", spock_report::trace(&sources, &file, &report, &unchecked)),
         }
         if let Some(strict) = &strict {
             print!("{}", strict_text(strict));
@@ -265,18 +274,11 @@ pub fn run(args: TraceArgs) -> ExitCode {
         if let Some(arms) = &arms {
             print!("{}", crate::arms::text(arms));
         }
-        if !coverage_errors.is_empty() {
-            println!("error: trace coverage failed:");
-            for err in &coverage_errors {
-                println!("  {err}");
-            }
-        }
+        print!("{}", gate_text(&coverage_errors));
     }
     let exit = match (&report.outcome, &strict) {
         (Outcome::Matches { .. }, Some(st)) if st.failed.is_some() => Exit::Diverges,
-        (Outcome::Matches { .. }, Some(st)) if st.inconclusive() > st.max_inconclusive => {
-            Exit::Inconclusive
-        }
+        (Outcome::Matches { .. }, Some(st)) if st.too_inconclusive() => Exit::Inconclusive,
         (outcome, _) => Exit::of(outcome, !coverage_errors.is_empty()),
     };
     exit.into()
@@ -352,6 +354,18 @@ fn strict_check(
     (session.finish(), strict)
 }
 
+/// The gates that failed, for people: nothing when none did.
+fn gate_text(errors: &[String]) -> String {
+    if errors.is_empty() {
+        return String::new();
+    }
+    let mut out = "error: trace gates failed:\n".to_owned();
+    for err in errors {
+        out += &format!("  {err}\n");
+    }
+    out
+}
+
 /// `--strict`, for people: each refusal that didn't pass, and the count.
 fn strict_text(strict: &Strict) -> String {
     let mut out = String::new();
@@ -404,21 +418,27 @@ fn action_matches(observed: &[String], req: &str) -> bool {
     observed.iter().any(|name| name.ends_with(&suffix))
 }
 
-/// What the behavior of `outcome` covers, and the coverage gates `args` asks for that it
-/// fails. The behavior is the matched prefix where the trace doesn't match; the gates apply
-/// only to a match, as a prefix says nothing of what the rest of the trace covers.
-pub(crate) fn coverage(
-    program: &Program,
-    trace: &Trace,
+/// The errors of the gates `args` asks for, judged only on a run that matches and whose
+/// refusals (`--strict`) pass: a failure before them is the verdict, and a gate says nothing
+/// more. `coverage` is the run's coverage, None under `--log`s, where only
+/// `--require-all-properties` applies. Empty when every gate passes.
+fn gate_errors(
     outcome: &Outcome,
+    strict: Option<&Strict>,
+    unchecked: &[Unchecked],
+    coverage: Option<&TraceCoverage>,
     args: &TraceArgs,
-) -> (TraceCoverage, Vec<String>) {
-    let coverage = TraceCoverage::of(program, trace, outcome.behavior());
-    let errors = match outcome {
-        Outcome::Matches { .. } => check_coverage_gates(&coverage, args),
-        _ => Vec::new(),
-    };
-    (coverage, errors)
+) -> Vec<String> {
+    let refusals_pass = strict.is_none_or(|st| st.failed.is_none() && !st.too_inconclusive());
+    if !matches!(outcome, Outcome::Matches { .. }) || !refusals_pass {
+        return Vec::new();
+    }
+    let mut errors = coverage.map_or_else(Vec::new, |cov| check_coverage_gates(cov, args));
+    if args.require_all_properties && !unchecked.is_empty() {
+        let names = spock_report::unchecked_names(unchecked);
+        errors.push(format!("properties not decided by a trace: {names}"));
+    }
+    errors
 }
 
 fn check_coverage_gates(cov: &TraceCoverage, args: &TraceArgs) -> Vec<String> {
@@ -566,6 +586,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
     };
     let search = if args.depth_first { Search::Depth } else { Search::Breadth };
     let report = spock_engine::validate_logs(&program, &logs, &options, search);
+    let unchecked = spock_engine::trace::unchecked(&program);
     let strict = args.strict.then(|| {
         use spock_engine::trace::Holds;
         let mut strict =
@@ -597,6 +618,7 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
         }
         strict
     });
+    let gate_errors = gate_errors(&report.report.outcome, strict.as_ref(), &unchecked, None, args);
     if args.json {
         let lines: Vec<u32> = report
             .places
@@ -658,8 +680,9 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
             &report.report,
             None,
             None,
-            &[],
+            &gate_errors,
             strict.as_ref(),
+            &unchecked,
         );
         println!("{text}");
     } else {
@@ -676,19 +699,18 @@ fn run_logs(args: &TraceArgs) -> ExitCode {
             })
             .collect();
         println!("search: {}", search_name(search).replace('_', " "));
-        print!("{}", spock_report::logs(&sources, &report_logs, &report));
+        print!("{}", spock_report::logs(&sources, &report_logs, &report, &unchecked));
         if let Some(strict) = &strict {
             print!("{}", strict_text(strict));
         }
+        print!("{}", gate_text(&gate_errors));
     }
     match (&report.report.outcome, &strict) {
         (Outcome::Matches { .. } | Outcome::Diverges { .. }, Some(st)) if st.failed.is_some() => {
             Exit::Diverges.into()
         }
-        (Outcome::Matches { .. }, Some(st)) if st.inconclusive() > st.max_inconclusive => {
-            Exit::Inconclusive.into()
-        }
-        (outcome, _) => Exit::of(outcome, false).into(),
+        (Outcome::Matches { .. }, Some(st)) if st.too_inconclusive() => Exit::Inconclusive.into(),
+        (outcome, _) => Exit::of(outcome, !gate_errors.is_empty()).into(),
     }
 }
 

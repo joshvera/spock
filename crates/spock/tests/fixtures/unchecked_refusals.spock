@@ -1,0 +1,25 @@
+// Which refusal of `spock check` a trace names when the model has several refusing kinds
+// (tests/trace_unchecked.rs). `spock check` stops on past, then liveness, then branching, and
+// trace's `check_refuses` names that one for every unchecked property.
+type A;
+struct State { x: 0..9 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action incr(self) -> State { require self.x < 8; State { x: self.x + 1 } }
+    fn small(self) -> Bool { self.x < 3 }
+    fn divs(self) -> Bool { 10 / (2 - self.x) > -100 }
+    fn done(self) -> Bool { self.x == 4 }
+    fn live() -> Temporal { eventually(State::done) }
+    fn can() -> Temporal { possibly(State::done) }
+    fn hist() -> Temporal { always(once(State::small)) }
+}
+model base { type A = {a1, a2}; init = State::init; next = State::incr; deadlock = false; }
+model branching_past { ..base; properties = [State::can, State::hist]; fairness = [weakly_fair(State::incr)]; constraints = [State::small]; }
+model branching_live { ..base; properties = [State::can, State::live]; symmetry = [A]; }
+model past_live_view { ..base; properties = [State::hist, State::live]; view = State::small; }
+model live_past { ..base; properties = [State::live, State::hist]; constraints = [State::small]; }
+// `spock check` refuses any view before it looks at liveness or branching properties.
+model live_view { ..base; properties = [State::live]; view = State::small; }
+model branching_view { ..base; properties = [State::can]; view = State::small; fairness = [weakly_fair(State::incr)]; symmetry = [A]; }
+// A constraint that errors past the bounds: the re-check can't say where the run left them.
+model erroring_bound { ..base; invariants = [State::small]; constraints = [State::divs, State::small]; }

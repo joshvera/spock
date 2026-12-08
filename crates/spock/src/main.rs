@@ -30,6 +30,7 @@ mod generate;
 mod inputs;
 mod lint_arms;
 mod lint_cmd;
+mod lint_guard;
 mod prove;
 mod reach_cmd;
 mod test_cmd;

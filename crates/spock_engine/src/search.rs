@@ -37,7 +37,7 @@ use crate::{
     live,
     pack::Codec,
     past,
-    properties::{self, Live, Lowered},
+    properties::{self, Live, Lowered, Needs, Setting},
     report::{
         Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, decode,
         decode_fields, decode_overflowing, decode_state,
@@ -574,10 +574,10 @@ fn checked(
         let (mut report, reached_graph_checks, coverage) =
             run(&lowered, options, backend, mode, arms);
         if !reached_graph_checks {
-            report.unchecked = lowered.unchecked;
+            report.unchecked = lowered.unchecked_names();
         } else if lowered.past.plan.is_some() {
             report.unchecked = lowered
-                .unchecked
+                .unchecked_names()
                 .into_iter()
                 .filter(|name| report.unchecked.contains(name))
                 .collect();
@@ -667,7 +667,7 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         );
     }
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
-    let unchecked = &lowered.unchecked;
+    let unchecked = &lowered.unchecked_names();
     let workers = threads::workers(options.workers);
     let store = Store::new(FIRST_LOG2, workers + 1);
     let mut heap = Heap::new(store.writer(0));
@@ -899,7 +899,9 @@ fn run(
                 return (report(0, 0, 0, outcome), false, None);
             }
         };
-    if compiled.symmetry.is_some() && !live.properties.is_empty() {
+    let renames = compiled.symmetry.is_some();
+    if !live.properties.is_empty() && Needs::Liveness.refused_by(&program.model, renames).is_some()
+    {
         let message = "the engine doesn't check liveness under symmetry yet: checking it on the \
                        classes of states can miss violations under fairness (RFD0007)";
         let outcome = Outcome::Error {
@@ -910,24 +912,18 @@ fn run(
         };
         return (report(0, 0, 0, outcome), false, None);
     }
-    if !branch.formulas.is_empty() {
-        let why = if !program.model.symmetry.is_empty() {
-            Some("symmetry")
-        } else if !program.model.fairness.is_empty() {
-            Some("model fairness")
-        } else if !program.model.constraints.is_empty()
-            || !program.model.step_constraints.is_empty()
-        {
-            Some("state or step constraints")
-        } else {
-            None
+    if !branch.formulas.is_empty()
+        && let Some(setting) = Needs::Branching.refused_by(&program.model, renames)
+    {
+        let why = match setting {
+            Setting::Symmetry => "symmetry",
+            Setting::Fairness => "model fairness",
+            Setting::Constraints => "state or step constraints",
+            Setting::View => unreachable!("a view doesn't stop branching properties"),
         };
-        if let Some(why) = why {
-            let err =
-                Error::new(format!("the engine doesn't check branching properties with {why}"))
-                    .at(program.model.span);
-            return (report(0, 0, 0, temporal_error(err)), false, None);
-        }
+        let err = Error::new(format!("the engine doesn't check branching properties with {why}"))
+            .at(program.model.span);
+        return (report(0, 0, 0, temporal_error(err)), false, None);
     }
     let vars = compiled.vars;
     // Under a symmetry, an entry is the state and then its key, of the same width.
@@ -984,7 +980,7 @@ fn run(
                         // no graph check, so its unchecked are the lowering's.
                         let outcome = walk_outcome(search.walked(walk));
                         let mut alone = report(search.distinct, search.generated, 0, outcome);
-                        alone.unchecked = lowered.unchecked.clone();
+                        alone.unchecked = lowered.unchecked_names();
                         alone.search = Some(search.stats());
                         let walked = std::mem::take(&mut *walk.found.lock().expect("the walk"));
                         (batch.each)(i, alone, walked);

@@ -6,7 +6,11 @@ use rustc_hash::FxHashSet;
 use spock_ir::Model;
 
 use super::{MonitorBits, MonitorPlan, UserStep};
-use crate::{live::Graph, rt::Error};
+use crate::{
+    live::Graph,
+    properties::{Needs, Setting},
+    rt::Error,
+};
 
 /// The base graph's size bound does not bound the number of histories per state.
 const DEFAULT_PRODUCT_LIMIT: u64 = 1_000_000;
@@ -22,14 +26,15 @@ pub(crate) struct Failure {
 /// Refuse settings for which checking all prefixes of this graph would not
 /// establish safety in the model. Call at setup even if Init yields no states.
 pub(crate) fn check_model(model: &Model) -> Result<(), Error> {
-    let why = if !model.symmetry.is_empty() || model.view.is_some() {
-        "symmetry and views can merge unequal user states"
-    } else if !model.constraints.is_empty() || !model.step_constraints.is_empty() {
-        "the graph omits successors cut by state or step constraints"
-    } else if !model.fairness.is_empty() {
-        "the check does not restrict prefixes to those with fair extensions"
-    } else {
-        return Ok(());
+    let why = match Needs::Past.refused_by(model, true) {
+        None => return Ok(()),
+        Some(Setting::Symmetry | Setting::View) => {
+            "symmetry and views can merge unequal user states"
+        }
+        Some(Setting::Constraints) => "the graph omits successors cut by state or step constraints",
+        Some(Setting::Fairness) => {
+            "the check does not restrict prefixes to those with fair extensions"
+        }
     };
     Err(Error::new(format!("cannot check pure-past safety: {why}")).at(model.span))
 }

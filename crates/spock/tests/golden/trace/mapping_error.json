@@ -81,5 +81,6 @@
   "spec": "golden.spock",
   "states": 3,
   "trace": "mapping_error.jsonl",
-  "version": 2
+  "unchecked": [],
+  "version": 3
 }
