@@ -8,7 +8,8 @@
 # Steps 2 and 3 build with flint (github.com/Ataraxy-Labs/flint, an LLVM-free codegen
 # backend with a shared crate store) when it is on PATH: about 3x faster from a cold
 # target on 4 cores, same answers. SPOCK_FLINT=0 builds them with cargo. Clippy always
-# runs on cargo, so its lints stay those of the pinned toolchain.
+# runs on cargo, so its lints stay those of the pinned toolchain. CI doesn't install
+# flint: rust-cache keeps its dependencies warm, where flint gained nothing.
 #
 # 0. Nothing to do if the branch changes nothing under crates/, specs/, examples/, Cargo.*
 #    (local runs only: CI always runs the whole gate).
