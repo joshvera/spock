@@ -34,6 +34,14 @@ pub(crate) fn on_big_stack<R: Send>(f: impl FnOnce() -> R + Send) -> std::thread
     if !THREADS {
         return Ok(f());
     }
+    // A test's injected failure goes with the search to its thread.
+    #[cfg(test)]
+    let fail_grow = tests::FAIL_GROW.get();
+    let f = move || {
+        #[cfg(test)]
+        tests::FAIL_GROW.set(fail_grow);
+        f()
+    };
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(BIG_STACK)
@@ -107,6 +115,9 @@ pub(crate) mod tests {
     thread_local! {
         /// Whether this thread's session calls find no stack kept and can't map one.
         pub(crate) static NO_STACK: Cell<bool> = const { Cell::new(false) };
+        /// Whether the searches this thread starts fail to grow their tables, as when memory
+        /// runs out.
+        pub(crate) static FAIL_GROW: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Held by the tests that use the kept stack, so that no other takes it meanwhile.
