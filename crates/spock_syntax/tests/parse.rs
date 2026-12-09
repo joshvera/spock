@@ -472,3 +472,61 @@ fn a_derived_field_parses_as_a_method_of_its_struct() {
     assert_eq!(twice.name.text, "twice");
     assert!(twice.self_param.is_some());
 }
+
+#[test]
+fn one_element_tuples_are_refused_in_expressions_as_in_patterns_and_types() {
+    let err = parse_expr("(1,)").unwrap_err();
+    assert!(err.message.contains("no one-element tuple"), "{}", err.message);
+    // Patterns and types already read `(x,)` as `x`.
+    assert!(parse("fn f(x: (Int,)) -> Int { let (y,) = x; y }").is_ok());
+    assert!(
+        matches!(parse_expr("(1, 2,)").unwrap().kind, ExprKind::Tuple(ref xs) if xs.len() == 2)
+    );
+}
+
+#[test]
+fn parenthesized_range_bounds_may_hold_commas_and_errors_point_into_the_bound() {
+    for source in [
+        "struct S { x: (f(1, 2))..3 }",
+        "struct S { x: (N.max(1, 2) - 1)..=N }",
+        "const C: Map<(Int, Int), 0..3> = {};",
+        "struct S { x: ((N))..3 }",
+    ] {
+        assert!(parse(source).is_ok(), "{source}");
+    }
+    let source = "struct S { x: 0..(1 +) }";
+    let err = parse(source).unwrap_err();
+    assert_eq!(&source[err.span.lo as usize..err.span.hi as usize], ")", "{}", err.message);
+    let source = "struct S { x: (1 +)..3 }";
+    let err = parse(source).unwrap_err();
+    assert_eq!(&source[err.span.lo as usize..err.span.hi as usize], ")", "{}", err.message);
+}
+
+#[test]
+fn a_range_alias_may_start_with_a_call() {
+    let file = parse("type T = f(1)..3; type V = f(1) + 1..3; type U = | A(Int);").unwrap();
+    assert!(matches!(&file.items[0], Item::Type(TypeItem { def: TypeDef::Alias(_), .. })));
+    assert!(matches!(&file.items[2], Item::Type(TypeItem { def: TypeDef::Variant(_), .. })));
+    assert!(parse("type T = A(Int) | B;").is_ok());
+}
+
+#[test]
+fn a_closure_body_in_a_scrutinee_leaves_the_brace_to_the_block() {
+    let e = parse_expr("if |x: Int| y { 1 } else { 2 }").unwrap();
+    let ExprKind::If { cond, .. } = &e.kind else { panic!("{e:?}") };
+    let ExprKind::Closure { body, .. } = &cond.kind else { panic!("{cond:?}") };
+    assert!(matches!(body.kind, ExprKind::Path(_)), "{body:?}");
+    assert!(parse_expr("f(|x: Int| S { a: x })").is_ok());
+}
+
+#[test]
+fn the_most_negative_literal_takes_no_postfix_without_parentheses() {
+    let err = parse_expr("-9223372036854775808.abs()").unwrap_err();
+    assert!(err.message.contains("(-9223372036854775808)"), "{}", err.message);
+    assert!(parse_expr("(-9223372036854775808).abs()").is_ok());
+    assert!(matches!(parse_expr("-9223372036854775808").unwrap().kind, ExprKind::Int(i64::MIN)));
+    assert!(matches!(
+        parse_expr("-9223372036854775807.abs()").unwrap().kind,
+        ExprKind::Unary { .. }
+    ));
+}
