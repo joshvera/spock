@@ -182,12 +182,12 @@ fn sequences_keep_their_order_when_renamed() {
 
 #[test]
 fn a_constant_that_a_renaming_changes_is_an_error() {
-    // choose takes the first atom, so LEADER is a: renaming a to b changes it.
+    // LEADER is a: renaming a to b changes it.
     let body = format!(
-        "const LEADER: Proc = choose p: Proc {{ true }};
+        "const LEADER: Proc;
         {MUTEX}"
     );
-    let model = "type Proc = {a, b, c}; init = State::init; next = State::next;
+    let model = "type Proc = {a, b, c}; const LEADER = a; init = State::init; next = State::next;
         symmetry = [Proc];";
     let report = check_both(&spec(&body, model));
     let Outcome::Error { message, span, .. } = &report.outcome else {
@@ -203,6 +203,8 @@ fn a_constant_that_a_renaming_changes_is_an_error() {
         "const EVERYONE: Set<Proc> = {{ p for p: Proc }};
         {MUTEX}"
     );
+    let model = "type Proc = {a, b, c}; init = State::init; next = State::next;
+        symmetry = [Proc];";
     assert_eq!(counts(&check_both(&spec(&all, model))), (7, 5));
 }
 
@@ -228,7 +230,7 @@ fn a_false_assumption_comes_before_what_the_symmetry_refuses() {
     // LEADER is a, which renaming changes, and not every process is the leader. TLC checks
     // the assumptions and never the constants' symmetry, so it reports the assumption.
     let body = format!(
-        "const LEADER: Proc = choose p: Proc {{ true }};
+        "const LEADER: Proc;
         fn everyone_leads() -> Bool {{ all p: Proc {{ p == LEADER }} }}
         fn someone_leads() -> Bool {{ exists p: Proc {{ p == LEADER }} }}
         {}
@@ -236,8 +238,8 @@ fn a_false_assumption_comes_before_what_the_symmetry_refuses() {
     }}",
         MUTEX.trim_end().strip_suffix('}').expect("the impl's brace")
     );
-    let model = "type Proc = {a, b, c}; init = State::init; next = State::next;
-        symmetry = [Proc];";
+    let model = "type Proc = {a, b, c}; const LEADER = a; init = State::init;
+        next = State::next; symmetry = [Proc];";
     let violated = Outcome::AssumptionViolated { name: "everyone_leads".into() };
     let false_one = format!("{model} assumptions = [someone_leads, everyone_leads];");
     assert_eq!(check_both(&spec(&body, &false_one)).outcome, violated);
@@ -334,89 +336,81 @@ fn check_racing(program: &Program) -> Report {
 }
 
 #[test]
-fn the_state_explored_for_a_class_is_the_first_found() {
-    // As TLC explores the first state it finds: 1 + 1000 + 1 class at the meeting + done.
-    // Exploring a state owned by the second process would miss done: 1002, depth 3.
+fn a_model_whose_choose_breaks_the_symmetry_is_refused() {
+    // `first` and `second` pick among atoms that all match, by their names: the symmetric
+    // evaluator refuses such a pick, and so does the check (RFD0007).
     let model = "type Proc = {a, b}; init = State::init; next = State::next;
         deadlock = false; symmetry = [Proc];";
-    assert_eq!(counts(&check_racing(&spec(CHOICE, model))), (1003, 4));
+    let report = check_racing(&spec(CHOICE, model));
+    let Outcome::Error { message, .. } = &report.outcome else {
+        panic!("not an error: {:?}", report.outcome)
+    };
+    assert!(message.contains("this `choose` has several matches"), "{message}");
     // Without symmetry, both states of the meeting count: 1 + 1000 + 2 + 1.
     let plain = "type Proc = {a, b}; init = State::init; next = State::next; deadlock = false;";
     assert_eq!(counts(&check_both(&spec(CHOICE, plain))), (1004, 4));
 }
 
-#[test]
-fn the_initial_state_kept_for_a_class_is_the_first_found() {
-    // init's thousand states are one class, and workers split init among them: the first,
-    // owned by the first process, goes on to done.
-    let model = "type Proc = {a, b}; init = State::meet_at_once; next = State::next;
-        deadlock = false; symmetry = [Proc];";
-    assert_eq!(counts(&check_racing(&spec(CHOICE, model))), (2, 2));
-}
+/// A thousand states each meet, owned by either process, in one state of one class: the
+/// state kept for it is the one found first, from the first of the thousand, owned by the
+/// first process, with any number of workers racing to store it.
+const MEET: &str = "type Proc;
+    struct State { n: Int, owner: Option<Proc>, phase: Int }
+    impl State {
+        action init() -> State { State { n: 0, owner: None, phase: 0 } }
+        action spread(self) -> State {
+            require self.phase == 0;
+            let n = one_of(0..1000);
+            State { n: n, owner: None, phase: 1 }
+        }
+        action meet(self) -> State {
+            require self.phase == 1;
+            let p = one_of({ q for q: Proc });
+            State { n: 0, owner: Some(p), phase: 2 }
+        }
+        action next(self) -> State { any { self.spread(), self.meet() } }
+        action meet_at_once() -> State {
+            let n = one_of(0..1000);
+            let p = one_of({ q for q: Proc });
+            State { n: n, owner: Some(p), phase: 2 }
+        }
+        fn before_the_meeting(self) -> Bool { self.phase < 2 }
+    }";
 
 #[test]
-fn a_violation_by_an_initial_state_not_kept_doesnt_stop_the_others() {
-    // The meeting's first state holds not_second, so the check goes on: the meeting, done,
-    // and the thousand other initial states, each of which meets in the same class.
-    let model = "type Proc = {a, b}; init = State::meet_then_spread; next = State::next;
-        deadlock = false; symmetry = [Proc]; invariants = [State::not_second];";
-    assert_eq!(counts(&check_racing(&spec(CHOICE, model))), (1002, 2));
-}
-
-#[test]
-fn a_state_kept_after_the_first_level_is_checked_as_a_successor() {
-    // A property's part about the first state is checked on initial states only, so the
-    // meeting, kept in level 3, doesn't fail it.
+fn the_state_kept_for_a_class_is_the_first_found() {
     let model = "type Proc = {a, b}; init = State::init; next = State::next;
-        deadlock = false; symmetry = [Proc]; properties = [State::starts_before_the_meeting];";
-    assert_eq!(counts(&check_racing(&spec(CHOICE, model))), (1003, 4));
-}
-
-#[test]
-fn an_invariant_is_checked_on_the_state_kept() {
-    // The meeting's first state is the first process's, which not_second holds of: no
-    // violation, whichever state a worker stored first.
-    let holds = "type Proc = {a, b}; init = State::init; next = State::next;
-        deadlock = false; symmetry = [Proc]; invariants = [State::not_second];";
-    assert_eq!(counts(&check_racing(&spec(CHOICE, holds))), (1003, 4));
-    // not_first fails at the meeting's first state: a violation at level 3, after the
-    // thousand states of level 2 and the meeting.
-    let fails = "type Proc = {a, b}; init = State::init; next = State::next;
-        deadlock = false; symmetry = [Proc]; invariants = [State::not_first];";
-    let report = check_racing(&spec(CHOICE, fails));
-    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        deadlock = false; symmetry = [Proc];";
+    // 1 + 1000 + the meeting's one class.
+    assert_eq!(counts(&check_racing(&spec(MEET, model))), (1002, 3));
+    let fails = format!("{model} invariants = [State::before_the_meeting];");
+    let report = check_racing(&spec(MEET, &fails));
+    let Outcome::InvariantViolated { trace, .. } = &report.outcome else {
         panic!("not a violation: {:?}", report.outcome)
     };
-    assert_eq!(name, "State::not_first");
     assert_eq!(trace.len(), 3);
     assert_eq!(trace[1].fields[0], Value::Int(0), "the first of the thousand, n = 0");
-    assert_eq!((report.distinct, report.depth), (1002, 3));
+    assert!(owned_by_first(&trace[2].fields[1]), "{:?}", trace[2].fields[1]);
+}
+
+/// Whether `owner` is `Some` of the first atom.
+fn owned_by_first(owner: &Value) -> bool {
+    matches!(owner, Value::Ctor(_, _, payload) if matches!(payload.as_slice(), [Value::Atom(_, 0)]))
 }
 
 #[test]
-fn a_renaming_of_a_seen_state_that_the_constraints_exclude_is_checked() {
-    // The token goes to either process. Handing it to the second gives a renaming of the
-    // initial state, which the constraint excludes and the invariant fails: an excluded
-    // successor is checked, as TLC checks it, though a renaming of it was seen.
-    let token = "type Proc;
-        struct State { holder: Proc }
-        impl State {
-            fn first() -> Proc { choose p: Proc { true } }
-            action init() -> State { State { holder: State::first() } }
-            action next(self) -> State {
-                let p = one_of({ q for q: Proc });
-                State { holder: p }
-            }
-            fn held_by_first(self) -> Bool { self.holder == State::first() }
-        }";
-    let model = "type Proc = {a, b}; init = State::init; next = State::next; deadlock = false;
-        symmetry = [Proc]; constraints = [State::held_by_first];
-        invariants = [State::held_by_first];";
-    let report = check_both(&spec(token, model));
-    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+fn the_initial_state_kept_for_a_class_is_the_first_found() {
+    // Two thousand initial states, a class for each n, each kept as the first process's:
+    // the first of them, n = 0, fails first.
+    let model = "type Proc = {a, b}; init = State::meet_at_once; next = State::next;
+        deadlock = false; symmetry = [Proc]; invariants = [State::before_the_meeting];";
+    let report = check_racing(&spec(MEET, model));
+    let Outcome::InvariantViolated { trace, .. } = &report.outcome else {
         panic!("not a violation: {:?}", report.outcome)
     };
-    assert_eq!((name.as_str(), trace.len()), ("State::held_by_first", 2));
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0].fields[0], Value::Int(0));
+    assert!(owned_by_first(&trace[0].fields[1]), "{:?}", trace[0].fields[1]);
 }
 
 /// One process gets a slot in `m`; `holds` is the invariant. Only the slot that is there can
@@ -449,7 +443,7 @@ fn whether_a_state_errors_doesnt_depend_on_the_names_of_its_atoms() {
     // The plain model reaches `{b -> 1}`, where each of these errors as it reads `m[a]`. The
     // kept state of its class under the symmetry is `{a -> 1}`, whose `m[a]` is there: the
     // loop, run to its end, still errors at `m[b]`, as it must for the check to find the
-    // error the plain model does (RFD0007, "Evaluation order").
+    // error the plain model does (RFD0007, "The symmetric evaluator").
     for holds in [
         "!(all p: P { self.m[p] == 0 })",
         "exists p: P { self.m[p] == 1 }",
@@ -466,4 +460,73 @@ fn whether_a_state_errors_doesnt_depend_on_the_names_of_its_atoms() {
             assert!(message.contains("the key isn't in the map"), "{holds}: {message}");
         }
     }
+}
+
+/// Code whose answer depends on the names of a permuted type's atoms stops the check under
+/// a symmetry, where the symmetric evaluator refuses it, and is checked as before without
+/// one. Each of these holds at `{a -> 1}`, the state kept for the class under the
+/// symmetry, and is violated at `{b -> 1}`, which the plain model reaches: before these were
+/// refused, the symmetric check said ok.
+#[test]
+fn code_that_reads_the_order_of_atoms_stops_a_symmetric_check() {
+    let model = "type P = {a, b}; init = State::init; next = State::next;
+        invariants = [State::holds]; deadlock = false;";
+    for (holds, refusal) in [
+        ("(choose p: P { true }) in self.m.keys()", "this `choose` has several matches"),
+        ("[p for p: P].head() in self.m.keys()", "a sequence comprehension can't range"),
+    ] {
+        let plain = check_both(&spec(&one_slot(holds), model));
+        assert!(
+            matches!(plain.outcome, Outcome::InvariantViolated { .. }),
+            "{holds}: {:?}",
+            plain.outcome
+        );
+        let report = check_both(&spec(&one_slot(holds), &format!("{model} symmetry = [P];")));
+        let Outcome::Error { message, .. } = &report.outcome else {
+            panic!("{holds}: not an error: {:?}", report.outcome)
+        };
+        assert!(message.contains(refusal), "{holds}: {message}");
+    }
+    // Over a set of atoms too, even where its order can't change the answer.
+    let holds = "[p for p in self.m.keys()].len() == 1";
+    let report = check_both(&spec(&one_slot(holds), &format!("{model} symmetry = [P];")));
+    assert!(matches!(report.outcome, Outcome::Error { .. }), "{:?}", report.outcome);
+}
+
+/// A sum whose positive values add up past an `Int` stops a symmetric check whatever the
+/// order of its terms: `{a -> MAX, b -> -1, c -> 1}` adds up in range in the atoms' order and
+/// its renaming `{a -> MAX, b -> 1, c -> -1}` doesn't. Without a symmetry a sum is a running
+/// total, as before.
+#[test]
+fn a_sum_that_can_overflow_in_some_order_stops_a_symmetric_check() {
+    let body = "type P;
+        const BIG: Int = 9223372036854775807;
+        struct State { m: Map<P, Int> }
+        impl State {
+            action init() -> State { State { m: {} } }
+            action put(self, p: P, q: P) -> State {
+                require self.m.len() == 0 && p != q;
+                Self { m: self.m.update(p, BIG).update(q, -1) }
+            }
+            action next(self) -> State { any p: P { any q: P { self.put(p, q) } } }
+            fn holds(self) -> Bool {
+                self.m.len() == 0
+                    || (sum p: P { if p in self.m.keys() { self.m[p] } else { 1 } }) > 0
+            }
+        }";
+    let model = "type P = {a, b, c}; init = State::init; next = State::next;
+        invariants = [State::holds]; deadlock = false;";
+    let plain = check_both(&spec(body, model));
+    let Outcome::Error { message, .. } = &plain.outcome else {
+        panic!("not an error: {:?}", plain.outcome)
+    };
+    assert!(message.contains("integer overflow"), "{message}");
+    let report = check_both(&spec(body, &format!("{model} symmetry = [P];")));
+    let Outcome::Error { message, .. } = &report.outcome else {
+        panic!("not an error: {:?}", report.outcome)
+    };
+    assert!(message.contains("this sum's positive or negative values"), "{message}");
+    // A sum in range in every order is a sum.
+    let small = body.replace("9223372036854775807", "5");
+    assert_eq!(check_both(&spec(&small, &format!("{model} symmetry = [P];"))).outcome, Outcome::Ok);
 }

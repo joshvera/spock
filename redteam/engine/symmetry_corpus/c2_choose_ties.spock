@@ -1,4 +1,5 @@
-// expect: break #56
+// expect: agree
+// A symmetric check stops at the tie with an error (RFD0007); this was break #56.
 type P;
 
 struct State { x: Set<P>, n: Int }

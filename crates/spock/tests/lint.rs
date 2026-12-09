@@ -53,7 +53,9 @@ fn a_choose_that_may_break_the_symmetry_is_a_soundness_warning() {
         lint(&["crates/spock/tests/fixtures/symmetry_choose.spock", "--model", "sym"]);
     assert_eq!(code, 0, "{report}");
     let lints = report["lints"].as_array().unwrap();
-    assert_eq!(lints.len(), 1, "{report}");
+    // And a note that the coverage search stopped at the tie, as the check does.
+    assert_eq!(lints.len(), 2, "{report}");
+    assert_eq!(lints[1]["code"], "coverage-unavailable", "{report}");
     let l = &lints[0];
     assert_eq!(l["code"], "symmetry-choose");
     assert_eq!(l["class"], "soundness");
@@ -62,8 +64,9 @@ fn a_choose_that_may_break_the_symmetry_is_a_soundness_warning() {
 }
 
 #[test]
-fn the_fixture_shows_the_symmetry_hiding_a_violation() {
-    // What the warning is for: the plain model fails, the symmetric one reports ok.
+fn the_fixture_shows_the_symmetric_check_stopping_at_the_tie() {
+    // What the warning is for: the plain model fails, and the symmetric one stops with an
+    // error at the tie, where it used to report ok (RFD0007, "The symmetric evaluator").
     let check = |model: &str| {
         Command::new(env!("CARGO_BIN_EXE_spock"))
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -76,7 +79,7 @@ fn the_fixture_shows_the_symmetry_hiding_a_violation() {
             .code()
     };
     assert_eq!(check("plain"), Some(12));
-    assert_eq!(check("sym"), Some(0));
+    assert_eq!(check("sym"), Some(150));
 }
 
 #[test]

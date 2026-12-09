@@ -71,7 +71,7 @@ fn a_least_match_choose_under_symmetry_warns() {
     assert_eq!(warnings[0].code, "symmetry-choose");
     let w = &warnings[0].diagnostic;
     assert!(w.warning);
-    assert!(w.message.starts_with("symmetry over P may be unsound"), "{}", w.message);
+    assert!(w.message.starts_with("symmetry over P may stop the check"), "{}", w.message);
     assert_eq!(&PICK[w.span.lo as usize..w.span.hi as usize], "choose p in self.seen { true }");
     let notes: Vec<&str> = w.notes.iter().map(|(_, n)| n.as_str()).collect();
     assert!(notes.iter().any(|n| n.starts_with("fix: ")), "{notes:?}");

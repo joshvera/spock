@@ -267,9 +267,9 @@ impl SymmetrySite {
         };
         let any_ty = names.join(" or ");
         let message = format!(
-            "symmetry over {ty} may be unsound: `choose` picks the least match in spock's \
-             order, which compares {ty}'s atoms, so if several values can match, renaming \
-             the atoms changes which one it picks and the reduced search can miss states"
+            "symmetry over {ty} may stop the check: `choose` picks the least match in \
+             spock's order, which compares {ty}'s atoms, so a state where several values \
+             match stops a check under the symmetry with an error"
         );
         let span = Span { lo: b.span.lo, hi: b.span.hi };
         let mut d =
