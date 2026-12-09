@@ -57,7 +57,8 @@ struct State {
 
 // The value of the promise with the highest vote.
 fn forced_value(ms: Set<P1b>) -> Option<Value> {
-    (choose m in ms { all n in ms { n.max_v_ballot <= m.max_v_ballot } }).max_value
+    let top = { m.max_v_ballot for m in ms }.max();
+    choose v in { m.max_value for m in ms if m.max_v_ballot == top } { true }
 }
 
 impl State {

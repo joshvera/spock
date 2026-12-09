@@ -1577,10 +1577,10 @@ fn cover_searches_guards_but_not_writes_under_step_constraints() {
     }
 }
 
-/// A `choose` that may break the declared symmetry can make the reduced search miss a
-/// violation: c2's `plain` model breaks its invariant and `sym` says ok. The JSON report says
-/// the answer may be wrong (F0008, `warnings` in the checker's JSON) rather than only stderr
-/// (Dec 8 review); every report carries the field, empty when there is nothing to say.
+/// A `choose` that may break the declared symmetry: c2's `plain` model breaks its invariant,
+/// and `sym` stops with an error at the tie (RFD0007, "The symmetric evaluator"), where it
+/// used to say ok. The JSON report also carries the load-time warning (F0008, `warnings` in
+/// the checker's JSON); every report carries the field, empty when there is nothing to say.
 #[test]
 fn a_symmetry_a_choose_may_break_is_a_warning_in_the_json_report() {
     let spec = "redteam/engine/symmetry_corpus/c2_choose_ties.spock";
@@ -1588,11 +1588,13 @@ fn a_symmetry_a_choose_may_break_is_a_warning_in_the_json_report() {
     assert_eq!((code, &plain["outcome"]["kind"]), (12, &json!("invariant")));
     assert_eq!(plain["warnings"], json!([]));
     let (code, sym) = json(&["check", spec, "--model", "sym"]);
-    assert_eq!(code, 0, "F0008: the warning doesn't change the exit code");
+    assert_eq!((code, &sym["outcome"]["kind"]), (150, &json!("error")), "{sym}");
+    let message = sym["outcome"]["message"].as_str().unwrap();
+    assert!(message.contains("this `choose` has several matches"), "{sym}");
     let warnings = sym["warnings"].as_array().expect("warnings");
     assert_eq!(warnings.len(), 1, "{sym}");
     assert_eq!(warnings[0]["code"], "symmetry-choose");
-    assert!(warnings[0]["message"].as_str().unwrap().contains("may be unsound"), "{sym}");
+    assert!(warnings[0]["message"].as_str().unwrap().contains("may stop the check"), "{sym}");
     assert_eq!(warnings[0]["location"]["file"], spec);
     assert!(warnings[0]["verify"].as_str().unwrap().contains("without a symmetry"), "{sym}");
 }

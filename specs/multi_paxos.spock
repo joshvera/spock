@@ -525,5 +525,8 @@ model mc {
     next = State::next;
     assumptions = [replicas_assumption, writes_assumption, max_ballot_assumption];
     invariants = [State::type_ok, State::linearizable];
-    symmetry = [Replica, Write, Read];
+    // Not over Write: `in_order` lists the writes in the order of their names, so the
+    // initial queue isn't symmetric in them, and the symmetric check refuses its `choose`
+    // (RFD0007, "The symmetric evaluator"). Read has one atom.
+    symmetry = [Replica];
 }

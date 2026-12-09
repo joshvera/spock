@@ -5,8 +5,10 @@ guard goal's status.
 
 Beyond total reads, the generated specs use the shapes where evaluation order can leak a
 symmetry (#55, #56): partial map reads under `all`/`any`, `choose` with a unique match,
-`enabled` over `any p: Proc`, state constraints and step properties. `choose` with ties is a
-known, warned break (#56): seeds that use one are tagged `tie` and don't count as failures.
+`enabled` over `any p: Proc`, state constraints and step properties. A `choose` with ties
+and a sequence comprehension over atoms stop a symmetric check with an error (RFD0007): a
+seed that uses one (tagged `tie`) must still agree, or be `safe`, where only the symmetric
+check errs.
 
     symmetry_fuzz.py FROM TO          generated seeds FROM..TO
     symmetry_fuzz.py --corpus         the checked-in cases in symmetry_corpus/
@@ -49,10 +51,15 @@ PARTIAL = [
     "self.x.len() != 1 || (choose p: Proc { p in self.x }) in self.pm.keys()",
     "all p: Proc { !(p in self.pm.keys()) || self.pm[p] < 2 }",
 ]
-# A `choose` whose condition several atoms can meet: a known break (#56).
+# Code that reads the order of the atoms: a `choose` whose condition several atoms can meet
+# (#56), and a sequence comprehension over a type or a set of atoms. A symmetric check stops
+# with an error at them, as the symmetric evaluator refuses them (RFD0007), so they must
+# never give an answer the plain check doesn't.
 TIES = [
     "self.x.len() == 0 || (choose p: Proc { true }) in self.x",
     "self.pm.len() < 2 || self.pm[choose p: Proc { p in self.pm.keys() }] == 0",
+    "self.x.len() == 0 || [p for p: Proc].head() in self.x",
+    "self.log.len() < 2 || self.log != [p for p in self.x]",
 ]
 # Step properties: (self, next).
 STEP = [
@@ -182,7 +189,7 @@ def run(path, model, w, cover=False):
 
 def compare(path):
     """Why `plain` and `sym` disagree on `path`, or None. A symmetric error the plain run hides
-    behind an earlier false element is allowed (RFD0007, "Evaluation order"): returns "safe"."""
+    behind an earlier false element is allowed (RFD0007, "The symmetric evaluator"): returns "safe"."""
     a = run(path, "plain", 4)
     b = run(path, "sym", 4)
     c = run(path, "sym", 1)
@@ -194,7 +201,10 @@ def compare(path):
     if b != c:
         return f"workers differ: {b} {c}"
     if a[:3] != b[:3]:
-        if a[0] != "error" and b[0] == "error":
+        # The symmetric check erring where the plain one answers or errs elsewhere is the
+        # safe side: a refusal (RFD0007), or an error the plain run hides behind an earlier
+        # false element.
+        if b[0] == "error":
             return "safe"
         return f"verdict: plain {a} sym {b}"
     if a[0] == "ok" and b[3] > a[3]:
@@ -215,8 +225,8 @@ def main(lo, hi):
         why = compare(path)
         if why is None or why == "budget":
             os.remove(path)
-        elif why == "safe" or tie:
-            print(seed, "tie (#56)" if tie and why != "safe" else "safe", why, flush=True)
+        elif why == "safe":
+            print(seed, "safe (tie)" if tie else "safe", why, flush=True)
         else:
             failed += 1
             print(seed, "FAIL", why, flush=True)

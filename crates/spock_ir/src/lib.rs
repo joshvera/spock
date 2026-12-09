@@ -438,7 +438,8 @@ pub enum ExprKind {
     },
     /// `sum binders { value }`: the sum of `value`, an `Int` or a `Nat`, over every combination
     /// of the binders; 0 when there is none (F0012). Equal values each count, unlike a sum over
-    /// a set comprehension. Overflow is an error, as with `+`.
+    /// a set comprehension. Overflow is an error, as with `+`; under a symmetry, when the
+    /// positive or the negative values add up past an `Int`, whatever their order (RFD0007).
     SumOf {
         binders: Vec<(LocalId, Domain)>,
         value: Box<Expr>,

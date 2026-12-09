@@ -118,8 +118,9 @@ position, which is the one a one-worker search finds first.
 
 The frontier is then the same states, in the same order, with any number of workers. It is
 the frontier a one-worker TLC explores. So traces are real behaviors, steps are found by
-running `next` again (RFD0004), and the counts are TLC's even for a model that isn't quite
-symmetric. In a model with neither, equal keys are equal states, and nothing changes.
+running `next` again (RFD0004), and the counts are TLC's. (A model that isn't quite
+symmetric can no longer be written: the symmetric evaluator refuses the code that would make
+it so.) In a model with neither, equal keys are equal states, and nothing changes.
 
 ### Invariants
 
@@ -169,40 +170,47 @@ type is renamed by each generator of the group, one transposition per type. Any 
 an error at the constant: "symmetry over Acceptor, but the constant LEADER isn't the same
 when its atoms are renamed". TLC checks the assumptions and never this. So when a model's
 constants break both, spock reports the false assumption, as TLC does, and so it does under
-liveness, which it refuses under a symmetry (2026-11-29, raised by the syntax session). Constants are values, so this check is exact. A spec can't name an atom, and
-`min` and `max` take `Set<Int>`, so the one way left for code to break the symmetry is
-`choose` over values whose type mentions a permuted type: it picks the least match in
-spock's order, and when several values match, renaming the atoms changes which one. Whether
-several can match depends on the reachable states, so loading the model warns at each such
-`choose` the search runs (`spock_types::symmetry`, 2026-12-06), and names a model of the file
-without the symmetry, or one to add, to compare answers with. A condition that pins one
-value, `x == e` or `Some(x) == e` as a conjunct, doesn't warn. On a two-atom model whose
-invariant depends on which atom `choose` returns, the check finds the violation without the
-symmetry and reports ok with it.
+liveness, which it refuses under a symmetry (2026-11-29, raised by the syntax session). Constants are values, so this check is exact.
 
-### Evaluation order
+### The symmetric evaluator
 
-`all`, `any`, `choose` and `enabled` loop over their domains in spock's order, which compares
-atoms, and stop at the first element that decides them. Whether a state errors can then
-depend on its atoms' names: with `m = {b -> 1}`, `all p: P { m[p] == 0 }` reads `m[a]` first
-and errors, while with `m = {a -> 1}` it stops at `m[a] == 0` and doesn't. The plain model
-reaches both states and reports the error; under a symmetry the state kept for their class
-is `{a -> 1}`, so before this was fixed (2026-12-06) the check said ok.
+A symmetry is sound when every answer the code gives is the same under every renaming. The
+code meets that by construction, not by a list of exceptions: under a symmetry, the engine
+evaluates with the symmetric evaluation below, which reads the atoms only in ways a renaming
+can't change, and stops with an error, never with an answer, where an answer would depend on
+the atoms' names. Implemented 2026-12-09, after a model of this RFD's symmetry found three
+wrong `ok`s the earlier rule ("`choose` is the one way left for code to break the
+symmetry") allowed.
 
-So under a symmetry, a loop over a domain whose values can hold an atom of a permuted type
-runs to its end: `all` and `any` evaluate their body for every element, `choose` evaluates
-its condition for every element and returns the least match, and `enabled` runs the action's
-other choices after its first successor. A state then errors if any element's evaluation
-errors, which doesn't change under renaming. A model without a symmetry still stops early.
+- **Loops run to their end.** `all`, `any`, `choose`, the comprehensions and `enabled` over a
+  domain whose values can hold an atom of a permuted type evaluate every element, so a state
+  errors if any element errs, whatever the atoms' names. With `m = {b -> 1}`,
+  `all p: P { m[p] == 0 }` read `m[a]` first and erred, while with `m = {a -> 1}` it stopped
+  at `m[a] == 0`; the plain model reached both states and reported the error, and the
+  symmetric check, keeping `{a -> 1}`, said ok (fixed 2026-12-06). With several binders the
+  symmetric check can report an error that a plain run never reaches behind an earlier false
+  element: that error is real under every evaluation order that reads the whole domain, and
+  is the safe side.
+- **`choose` answers its only match.** Over such a domain, a second match stops the check:
+  which of several is least depends on the atoms' names. Loading the model warns at each such
+  `choose` the search runs (`spock_types::symmetry`) unless its condition pins one value
+  (`x == e`, `Some(x) == e`). A `choose` over a sequence, or a set whose type holds no
+  permuted atom, keeps its least match.
+- **A sequence comprehension can't list atoms.** `[v for x in s]` with a binder over a set or
+  a type whose values can hold a permuted atom is an error when the model is compiled: its
+  order would be the atoms' names' order. This goes by type, so it also refuses a set whose
+  values happen to hold no such atom. Over a sequence or a range it is checked.
+- **A sum can't overflow in some order.** Its positive values and its negative values add up
+  apart, and either passing an `Int` stops the check, so whether it does doesn't depend on
+  the order of its terms. Without a symmetry a sum is a running total, and overflow is the
+  usual error at the first partial sum past an `Int`.
 
-With one binder, the plain model reaches that error too: the renaming that makes the
-erroring element the least atom puts it first. With several binders, a false element before
-it in every renaming can hide it from the plain run, and then the symmetric check reports an
-error that the plain run never reaches. That error is real under every evaluation order that
-reads the whole domain, and is the safe side.
+The type checker keeps the rest out: a spec can't name an atom of a permuted type, in an
+expression or a pattern; the order operators and `min` and `max` take integers; and values of
+two types never meet in one operation.
 
-What a `choose` with several matches picks still depends on the atoms' names: that is the
-`choose` warning (Unresolved questions).
+Since no code can tell atoms apart, a model with a symmetry is symmetric: which state of a
+class the search keeps decides its traces and positions, never its counts or verdict.
 
 ### Liveness
 
@@ -281,10 +289,10 @@ deepest. Traces and positions are the states kept. Nothing in `--json` changes.
 - **Liveness under symmetry and views.** Checking on the classes, as TLC does, can miss
   violations under fairness. Emerson and Sistla's annotated quotient keeps fairness.
   MCKVsnap (symmetry) and EWD998ChanID (view) need it.
-- **Code that breaks symmetry.** Loops no longer stop early under a symmetry (Evaluation
-  order). Should an atom of a permuted type named in code be an
-  error, as a constant that isn't symmetric is? And should `choose` or `min` over a
-  permuted type be one? TLC checks neither.
+- **Code that breaks symmetry.** Settled 2026-12-09: the symmetric evaluator refuses it (The
+  symmetric evaluator). TLC checks none of it. A `choose` whose ties are harmless by a
+  protocol invariant (Paxos's highest-ballot promise) is still refused; checking that a tie
+  is harmless, by comparing the state's successors under the group, is #56.
 
 ## Future possibilities
 

@@ -45,7 +45,10 @@ fn sum_bufs(r: Raft, ps: Set<Node>) -> Int {
 `sum` takes quantifier binders (`x in s`, `x: T`, several of them) and a block whose value is
 an `Int` or a `Nat`; the sum is a `Nat` when the block is, else an `Int`. A `BitVec` block is
 an error that suggests `.to_int()`. The empty sum is 0; overflow is the usual integer
-overflow error. `sum` is a contextual keyword: only before `IDENT in`, `IDENT :`, `_ in` or
+overflow error. Under a symmetry a sequence comprehension can't range over a set or a type of
+permuted atoms, and a sum is an error when its positive or negative values add up past an `Int`
+(RFD0007, "The symmetric evaluator"): the domain's order compares atoms, which a renaming
+changes. `sum` is a contextual keyword: only before `IDENT in`, `IDENT :`, `_ in` or
 `_ :`, so `fn sum(..)` and `sum(a, b)` still parse.
 
 **Sequences as domains.** `sum` and sequence comprehensions also iterate a `Seq` (its
