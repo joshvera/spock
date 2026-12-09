@@ -220,8 +220,7 @@ fn lower_prepared(
         let d = Diagnostic::new(span, format!("internal error: {invalid}")).in_file(&file);
         return Err(vec![d]);
     }
-    let warnings =
-        symmetry_site.map(|site| site.warnings(&lowerer.program)).unwrap_or_default();
+    let warnings = symmetry_site.map(|site| site.warnings(&lowerer.program)).unwrap_or_default();
     Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect, warnings })
 }
 

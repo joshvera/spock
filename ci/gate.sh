@@ -16,7 +16,7 @@
 # 1. clippy -D warnings, without spock_smt and spock_gpu (the fork doesn't change them).
 #    Clean on Rust 1.97 (CI pins it); a newer clippy may add lints.
 # 2. Workspace tests without spock_smt, spock_gpu and the `spock` tests that need z3 (two of
-#    `spock test`, and upstream's suite and proof-progress tests that run `spock prove`):
+#    the suite in `check_suite.rs`, and upstream's suite and proof-progress tests that run `spock prove`):
 #    nothing here needs a solver, a GPU or a baseline (ci/known-failures*.txt list what
 #    those fail on a machine without them; CI's workspace-tests job runs them).
 # 3. An optimized `spock` with the `gate` profile: release's optimizations without LTO and
@@ -68,8 +68,9 @@ cargo clippy --workspace --exclude spock_smt --exclude spock_gpu --all-targets -
 step "tests (no solver, no GPU), in the background"
 tests_log=$(mktemp)
 $build test --workspace --exclude spock_smt --exclude spock_gpu --locked -- \
-  --skip spock_test_auto_proves_unbounded_models_alongside_finite_models \
-  --skip spock_test_rejects_unchecked_abstract_ok_and_cti_as_violation \
+  --skip check_auto_proves_unbounded_models_alongside_finite_models \
+  --skip check_rejects_unchecked_abstract_ok_and_cti_as_violation \
+  --skip bare_spock_is_check_with_the_same_arguments \
   --skip symbolic_options_apply_to_each_discovered_model \
   --skip migration_project_formats_and_proves_the_named_safe_model \
   --skip reachable_cti_diagnostics_do_not_deny_the_separate_triage_witness \

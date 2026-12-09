@@ -26,8 +26,9 @@ use std::borrow::Cow;
 use serde::Serialize;
 
 use spock_ir::{
-    Action, BranchOp, ActionId, BinOp, Builtin, Domain, Expr, ExprKind, Fairness, FnId, Function, Local,
-    LocalId, Model, PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
+    Action, ActionId, BinOp, BranchOp, Builtin, Domain, Expr, ExprKind, Fairness, FnId, Function,
+    Local, LocalId, Model, PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type,
+    UnOp,
 };
 
 use crate::{branch, past, rt::Error};

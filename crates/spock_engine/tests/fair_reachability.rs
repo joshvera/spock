@@ -135,8 +135,16 @@ impl Case {
             _ => panic!("not a graph state"),
         };
         for (backend, workers) in [(Backend::MachineCode, 3), (Backend::Vm, 1)] {
-            let r =
-                check_on(&p, &Options { workers, progress: false, max_distinct: Some(4) }, backend);
+            let r = check_on(
+                &p,
+                &Options {
+                    workers,
+                    progress: false,
+                    max_distinct: Some(4),
+                    expected_distinct: None,
+                },
+                backend,
+            );
             assert!(r.unchecked.is_empty(), "{self:?} {r:?}");
             if !pass {
                 let Outcome::TemporalViolated { name, trace, ending: Ending::Branch } = r.outcome
