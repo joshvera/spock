@@ -967,7 +967,11 @@ fn run(
         unchecked: Vec::new(),
         search: None,
     };
-    if past.plan.is_some()
+    // A walk decides none of the properties that need the whole graph: it lists them
+    // unchecked, so it refuses none of them either.
+    let graphs = !matches!(mode, Mode::Walk(_) | Mode::Walks(_));
+    if graphs
+        && past.plan.is_some()
         && let Err(err) = past::product::check_model(&program.model)
     {
         return (report(0, 0, 0, temporal_error(err)), false, None);
@@ -1018,7 +1022,9 @@ fn run(
             }
         };
     let renames = compiled.symmetry.is_some();
-    if !live.properties.is_empty() && Needs::Liveness.refused_by(&program.model, renames).is_some()
+    if graphs
+        && !live.properties.is_empty()
+        && Needs::Liveness.refused_by(&program.model, renames).is_some()
     {
         let message = "the engine doesn't check liveness under symmetry yet: checking it on the \
                        classes of states can miss violations under fairness (RFD0007)";
@@ -1030,7 +1036,8 @@ fn run(
         };
         return (report(0, 0, 0, outcome), false, None);
     }
-    if !branch.formulas.is_empty()
+    if graphs
+        && !branch.formulas.is_empty()
         && let Some(setting) = Needs::Branching.refused_by(&program.model, renames)
     {
         let why = match setting {

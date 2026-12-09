@@ -245,6 +245,9 @@ fn a_walk_that_breaks_a_check_says_so() {
         ("later", "invariant", "State::small", 12),
         ("initial", "invariant", "State::start", 12),
         ("stepped", "step_property", "State::steady", 13),
+        // A property's safety parts are the walk's invariants and step properties too.
+        ("property_later", "invariant", "State::stays_small", 12),
+        ("property_stepped", "step_property", "State::moves_steadily", 13),
     ] {
         // `stepped` takes `jump` at x = 2 on some seed: find one, then check it alone.
         let found = (0..64u64).find_map(|seed| {
@@ -266,4 +269,31 @@ fn a_walk_that_breaks_a_check_says_so() {
     let (_, report) = alone(spec, 0, &["--model", "later"]);
     assert_eq!(report["walk"]["stopped"], "violated", "{report}");
     assert_eq!(report["walk"]["taken"], 5, "the walk ends at the state that breaks it");
+}
+
+#[test]
+fn a_walk_lists_the_properties_it_cannot_decide() {
+    // `ends` is violated (x stops at 8), but only the whole graph shows it: each walk is `ok`
+    // and says so of `ends`, as `--max-distinct` does when it stops short.
+    let spec = "crates/spock/tests/fixtures/walk_violated.spock";
+    let (code, report) = alone(spec, 0, &["--model", "liveness"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["outcome"]["kind"], "ok", "{report}");
+    assert_eq!(report["unchecked"], serde_json::json!(["State::ends"]), "{report}");
+    let (code, batch) =
+        spock(&["--cover", FAMILIES, "--walk-seeds", "0..3", "--model", "liveness", spec], None);
+    assert_eq!(code, 0);
+    for line in batch {
+        assert_eq!(line["unchecked"], serde_json::json!(["State::ends"]), "{line}");
+    }
+    // A branching property with model fairness: `spock check` refuses the model; a walk,
+    // which decides no branching property, lists it unchecked instead.
+    let (code, report) = alone(spec, 0, &["--model", "branching_fair"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["outcome"]["kind"], "ok", "{report}");
+    assert_eq!(report["unchecked"], serde_json::json!(["State::can_end"]), "{report}");
+    // The search decides `ends`.
+    let (code, lines) = spock(&["--model", "liveness", spec], None);
+    assert_eq!(lines[0]["outcome"]["kind"], "property", "{:?}", lines[0]);
+    assert_ne!(code, 0);
 }
