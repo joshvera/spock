@@ -27,7 +27,7 @@ fn both_exits() -> Temporal {
 ```
 
 Each `possibly` can choose a different continuation of the same pending state. Run
-`spock test specs/recovery_choices.spock` to check the model with both exits and the
+`spock check specs/recovery_choices.spock` to check the model with both exits and the
 models expected to fail.
 
 ## Reference
@@ -43,6 +43,7 @@ A branching property holds when it holds at **every** initial state. At a state:
 | Formula | Question |
 |---|---|
 | `possibly(P)` (EF) | Is a state satisfying P reachable, including this one? |
+| `possibly_fair(P)` | Can a valid behavior satisfying the model's fairness visit P? |
 | `always_branch(P)` (AG) | Does P hold at every reachable state? |
 | `inevitably(P)` (AF) | Must every progressing path reach P? |
 | `potentially_always(P)` (EG) | Can some progressing path stay in P forever? |
@@ -88,14 +89,40 @@ duals. Nested operators compose their truth sets.
 A violating AG can name a shortest path to a failing state. A failing AF can show a
 deadlock, cycle or prefix that misses the deadline. No single run proves that a goal is
 *unreachable*: a finite diagnostic is labelled as such (JSON `trace_kind:
-"branching_prefix"`), not described as a lasso or as an exhaustive witness. A successful
-EF currently reports the verdict, not a witness trace.
+"branching_prefix"`), not described as a lasso or as an exhaustive witness.
+
+### Can the run continue fairly after it reaches the target?
+
+In [fair recovery](../../specs/fair_recovery.spock), parking is reachable in one change.
+Once parked, an acknowledgement is continuously enabled but Next never takes it. That
+prefix cannot occur on a run fair to acknowledgements. Another repair reaches phase 2;
+it can retire in phase 3 and stutter there fairly. `within(1) { possibly_fair(P) }`
+bounds the prefix to P, **not** the time until retirement. A fair suffix may leave P.
+
+The criterion is `possiblyFair_iff_lfp` in `Branching.lean`. Search the exact graph
+for a suffix satisfying all declared weak and strong fairness clauses, using RFD0006's
+fair-component check with an automaton that accepts every behavior. This includes the
+implicit stutter: `FairValid` does not add fairness to Next unless the model does.
+A deadlock with an enabled fair action outside Next need not be fair. Mark the states
+that can reach a fair cycle, intersect **those states** with the target, then compute
+ordinary EF distances. Intersecting the initial states with fairness instead is wrong:
+a fair path from Init and a path to P may be two incompatible choices.
+
+After checking **every** initial, a successful top-level `possibly` or `possibly_fair`
+shows one shortest path from Init to a qualifying target, including its actions and
+arguments. Ties follow the search's stable state order. Empty Init passes vacuously
+without a witness. JSON keeps named examples in `witnesses` (kind `reachability` or
+`fair_reachability`); the top-level `trace` is still for failures. A fair witness is a
+finite **extendible prefix**, not the infinite suffix or proof for the other initials.
+To replay the prefix, pass the witness's `trace` entries as JSON lines to `spock trace`
+on the same Init/Next without graph properties. A trace check does not establish fairness.
 
 ## Scope and alternatives
 
-- With symmetry, views, model fairness, state or step constraints, do not silently check
-  a different graph. These combinations and `possibly_fair` are not implemented in
-  this slice. A finite logged trace cannot by itself answer this question either.
+- Symmetry, model views and state or step constraints are refused for branching.
+  With model fairness, use explicit `possibly_fair` quantifiers: ordinary CTL path
+  operators are still refused rather than silently ignoring the fairness or changing
+  their meaning. Without declared fairness every valid prefix has a fair continuation.
 - The GPU falls back to the CPU for branching models; the SMT safety tools list the
   properties as unchecked. Neither backend approximates branching with an invariant.
 - Raw universal reachability on TLA paths would make AF(P) equivalent to P at the initial
@@ -108,7 +135,7 @@ EF currently reports the verdict, not a witness trace.
 [A shipping model](../../specs/shipping_history.spock) reaches `Ready` either with or without
 sign-off. `always(State::shipped ==> once(State::signed))` requires a sign-off on **that
 shipment's own history**. It does not suffice for some other path to have visited `Signed`.
-`spock test specs/shipping_history.spock` checks both versions.
+`spock check specs/shipping_history.spock` checks both versions.
 
 In the first history fragment a whole property is `always(H)`. H is built from closed state
 predicates, Boolean connectives and the following operators

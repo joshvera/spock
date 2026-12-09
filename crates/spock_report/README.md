@@ -17,7 +17,7 @@ own tools in the same words.
 - **`json`:** the same reports for programs, as `spock check --json`, `spock trace --json`
   and `spock prove --json` print them, and as spock_wasm returns them. The `*_assessed`
   writers add a `json::Assessment` next to an actual check or proof report: the additive
-  `expected`, `expectation_matched` and `passed` fields the suite commands print on main
+  `expected`, `expectation_matched` and `passed` fields the suite commands print in 0.14.0
   (RFD0021). They never change the actual report's fields.
 
 ```rust

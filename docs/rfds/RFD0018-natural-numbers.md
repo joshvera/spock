@@ -12,7 +12,7 @@ filter away, or assume away a negative result. SMT uses mathematical integers
 with a nonnegative type predicate and no upper bound. The native and VM engines
 share their existing signed 64-bit representation and report overflow explicitly.
 GPU checking declines Nat until it implements the same boundaries. This document
-records the implemented integration contract, not the released v0.13.0 behavior.
+records the v0.14.0 integration contract, not v0.13.0 behavior.
 
 ## Motivation
 

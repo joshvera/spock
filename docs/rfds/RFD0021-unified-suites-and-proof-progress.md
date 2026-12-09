@@ -7,14 +7,16 @@
 
 ## Summary
 
-Make `check`, `prove`, `test` and bare `spock` share source discovery, model selection,
-parallel scheduling and expectation assessment. Show each result and every available
-counterexample by default, including expected bugs. `--quiet` is only a reporter:
-completion dots and `E`, followed by unexpected failures and a summary. Add honest live
-proof progress from typed prover events, not a fabricated state-exploration counter.
-This records the contract implemented on main after v0.13.0, not yet released; it
+Make `check` and `prove` share source discovery, model selection, parallel scheduling and
+expectation assessment. `spock check` is the one way to run a suite: bare `spock` is
+`spock check` with the same arguments, and `spock test` is removed. Show each result and
+every available counterexample by default, including expected bugs. `--quiet` is only a
+reporter: completion dots and `E`, followed by unexpected failures and a summary. Add
+honest live proof progress from typed prover events, not a fabricated state-exploration
+counter.
+This records the v0.14.0 contract; it
 supersedes the command split described in RFD0013 and in older RFDs' exit-code tables, and
-the trace assertion contract is unchanged. Published v0.13.0 keeps the separate commands.
+the trace assertion contract is unchanged. Version 0.13.0 had the separate commands.
 
 ## Motivation
 
@@ -93,10 +95,9 @@ Keep the actual native/symbolic/proof report intact. Assess expectations from ty
 outcomes, never by decoding or matching the human report. Include `expected`,
 `expectation_matched` and `passed` as additive CLI JSON metadata. `--ignore-expect`
 selects raw actual-outcome exits; it does not rewrite the recorded actual outcome.
-`spock test --json` retains its version-1 aggregate document for existing test-runner
-consumers, using the same scheduler and evaluator as `check`; check/prove retain one
-existing actual report per model as JSON lines, with additive assessment fields.
-This external compatibility boundary does not retain the obsolete separate checker.
+Check/prove print one existing actual report per model as JSON lines, with additive
+assessment fields. There is no aggregate suite document: the version-1 aggregate of the
+removed `spock test --json` is gone, and a consumer counts the rows whose `passed` is true.
 
 Runtime errors, limits, timeouts, unknowns and unchecked requirements cannot match a
 semantic expectation. Proof success means applicable obligations proved; unsupported
@@ -115,9 +116,7 @@ Bounded triage cannot establish unreachability beyond its search depth.
 
 Default check/prove suite exits: 0 when all cases match and their applicable scope is
 complete; 1 for an unexpected semantic answer; 15 for unknown/incomplete solver work;
-150 for source, checker or infrastructure errors. An empty selection exits 150.
-The existing test-runner aggregate contract keeps 0/all matched, 1/failed case, and
-150/discovery failure. Raw mode preserves actual outcome exit priorities, with 150
+150 for source, checker or infrastructure errors. An empty selection exits 150. Raw mode preserves actual outcome exit priorities, with 150
 highest and other failures chosen deterministically in discovery order.
 
 ### Progress lifecycle
@@ -140,7 +139,10 @@ counterexample lines. Restore/clear live displays on success, error and interrup
   for external oracles and tools requiring actual exits. Trace conformance never applies
   model expectations and is not changed by this proposal.
 - Keeping a separate `test` implementation would be smaller initially but would recreate
-  option, parallelism and reporting drift. Retain the public command, not its old internals.
+  option, parallelism and reporting drift. Keeping `test` as a second spelling of the
+  suite, with its own aggregate JSON and 0/1 exits, would keep two contracts for one
+  workflow, so it is removed. Because bare `spock` accepts paths, `spock test ...` is a
+  usage error (exit 2) that names `spock check`, never a suite path named `test`.
 - A spinner alone is responsive but hides which proof obligation is slow. Percentages
   during encoding or arbitrary solver internals are less honest than phase + elapsed time.
 - Per-model full traces are more output; quiet mode addresses volume without suppressing

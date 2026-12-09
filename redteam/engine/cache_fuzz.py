@@ -13,7 +13,7 @@ into two worktrees that share one cache directory, and takes 8 steps. A step is 
 - REVERT: a file back to an earlier version, so the next runs should hit.
 - FLAGS: another `--workers` (1-4), `--max-distinct` (none, 1, 10, 100, 1000, 5000),
   `--json` or text, `SPOCK_PACK=0`, `SPOCK_VM=1`, `SPOCK_LIVE_KEPT_EDGES` (0 or 3), another
-  model of the spec, `spock test --filter MODEL` instead of `spock check`, or `--cover
+  model of the spec, `spock check --filter MODEL` instead of `--model MODEL`, or `--cover
   actions|guards` (which must not use the cache at all).
 - WORKTREE: run from the other worktree, by the same relative path, so two copies whose
   files may differ share the cache.
@@ -23,7 +23,7 @@ into two worktrees that share one cache directory, and takes 8 steps. A step is 
 
 After every step the run is made twice with the cache (the first may store, the second must
 be able to hit) and once with `--no-cache`. Compared: the exit code and stdout, with the
-times taken out (`seconds` and `cached` in JSON, "0.01 s" and `spock test`'s ", cached" in
+times taken out (`seconds` and `cached` in JSON, "0.01 s" and the suite's ", cached" in
 text). Findings:
 
   P0 CACHE-VERDICT    a cached run's exit code differs from `--no-cache`'s
@@ -32,7 +32,7 @@ text). Findings:
   P1 PANIC            any run panicked, or said the engine failed
   P3 CACHE-MISSED     the second of two identical cached runs of a model that loads, made
                       one after the other, wasn't answered from the cache (`spock check`,
-                      and `spock test --json`; its text marks only passing models cached)
+                      with `--model` or `--filter`)
 
 Each seed prints one JSON line to OUT/log.jsonl (spec, model, steps, runs, hits). A failing
 seed keeps OUT/seed-<n>/: both worktrees as they were, the cache, and `steps.jsonl` with
@@ -165,11 +165,14 @@ def uses(corpus_dir, spec):
 
 def normalize(stdout, as_json, unordered=False):
     """stdout without what differs between equal runs: times, and whether it was cached.
-    With `unordered`, its lines as a sorted multiset: `spock test` prints each model as it
-    finishes (RFD0021), so with several models the order differs between equal runs."""
+    With `unordered`, its lines as a sorted multiset: `--filter` may select several models,
+    and the suite prints each as it finishes (RFD0021), so the order differs between equal
+    runs. JSON is JSON lines, one report per model."""
     if as_json:
         try:
-            return json.dumps(strip(json.loads(stdout)), sort_keys=True)
+            lines = [json.dumps(strip(json.loads(l)), sort_keys=True)
+                     for l in stdout.splitlines() if l.strip()]
+            return "\n".join(sorted(lines) if unordered else lines)
         except ValueError:
             pass
     stdout = re.sub(r"\b\d+(\.\d+)? ?[mµn]?s\b", "T", stdout)
@@ -199,8 +202,8 @@ class Config:
         return c
 
     def argv(self, spock, cache, cache_dir):
-        if self.mode == "test":
-            cmd = [spock, "test", self.spec, "--filter", self.model]
+        if self.mode == "filter":
+            cmd = [spock, "check", self.spec, "--filter", self.model]
         else:
             cmd = [spock, "check", self.spec, "--model", self.model]
             if self.mode.startswith("cover:"):
@@ -249,7 +252,7 @@ class Seed:
         cwd = self.trees[self.cwd]
         code, out, err = run_in(cmd, TIMEOUT, env, cwd)
         self.log["runs"] += 1
-        # `spock check` says so on stderr; `spock test` marks the model's result.
+        # `spock check` says so on stderr, and the suite marks the model's result.
         hit = HIT in err or '"cached": true' in out or ", cached)" in out
         if cache and not config.mode.startswith("cover:"):
             self.log["hits" if hit else "misses"] += 1
@@ -259,7 +262,7 @@ class Seed:
             self.finding("P1 PANIC", step, cmd, err.strip()[-300:])
         if config.mode.startswith("cover:") and hit:
             self.finding("P1 COVER-CACHED", step, cmd, err.strip()[-200:])
-        return code, normalize(out, config.json, unordered=config.mode == "test"), hit
+        return code, normalize(out, config.json, unordered=config.mode == "filter"), hit
 
     def compare(self, step, config=None):
         # The three runs take one copy: in a PARALLEL step the other compare's timeout caps
@@ -274,10 +277,10 @@ class Seed:
             return
         second = self.run(config, True, step)
         plain = self.run(config, False, step)
-        loaded = plain[0] not in ("timeout", 150) and test_loaded(config, plain[1])
+        loaded = plain[0] not in ("timeout", 150)
         self.log["loads"] += loaded
-        # `spock test`'s text marks only a passing model as cached, so it can't tell a miss.
-        tells = config.mode == "check" or (config.mode == "test" and config.json)
+        # Every plain check reports a hit on stderr, `--model` or `--filter` alike.
+        tells = not config.mode.startswith("cover:")
         if loaded and tells and not second[2] and step >= 0:
             self.finding("P3 CACHE-MISSED", step, config.describe(), "the second cached run explored again")
         for tag, got in (("first", first), ("second", second)):
@@ -339,7 +342,7 @@ class Seed:
         elif knob == "model":
             c.model = r.choice(self.models)
         else:
-            c.mode = r.choice(["check", "check", "test", "cover:writes", "cover:guards"])
+            c.mode = r.choice(["check", "check", "filter", "cover:writes", "cover:guards"])
         return knob
 
     def do_worktree(self):
@@ -373,18 +376,6 @@ class Seed:
 
     def do_rerun(self):
         return "nothing"
-
-
-def test_loaded(config, stdout):
-    """Whether `spock test`, which exits 1 on a spec that doesn't load as on a failing model,
-    checked the model: its result isn't an error (load errors and errors while checking alike,
-    so the latter go unjudged)."""
-    if config.mode != "test":
-        return True
-    try:
-        return all(not r["actual"].startswith("error") for r in json.loads(stdout)["results"])
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return False
 
 
 def toggle(env, k, v):

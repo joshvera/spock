@@ -1,0 +1,93 @@
+================================================================================
+Match arms
+================================================================================
+
+fn f(m: Msg) -> Int { match m { Prepare(b, _) => b, Promise { ballot, from: _, .. } => { ballot } Nack | Ignored => 0, msg::Done => 1, (1, -2) => 3, -5i8 => 4, true => 5, _ => 6 } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (type_identifier)))
+    return_type: (type_identifier)
+    body: (block
+      value: (match_expression
+        value: (identifier)
+        body: (match_block
+          (match_arm
+            pattern: (tuple_struct_pattern
+              type: (identifier)
+              (identifier)
+              (wildcard_pattern))
+            value: (identifier))
+          (match_arm
+            pattern: (struct_pattern
+              type: (identifier)
+              (field_pattern
+                name: (field_identifier))
+              (field_pattern
+                name: (field_identifier)
+                pattern: (wildcard_pattern))
+              (remaining_field_pattern))
+            value: (block
+              value: (identifier)))
+          (match_arm
+            pattern: (or_pattern
+              (identifier)
+              (identifier))
+            value: (integer_literal))
+          (match_arm
+            pattern: (scoped_identifier
+              path: (identifier)
+              name: (identifier))
+            value: (integer_literal))
+          (match_arm
+            pattern: (tuple_pattern
+              (integer_literal)
+              (negative_literal
+                (integer_literal)))
+            value: (integer_literal))
+          (match_arm
+            pattern: (negative_literal
+              (fixed_width_literal))
+            value: (integer_literal))
+          (match_arm
+            pattern: (boolean_literal)
+            value: (integer_literal))
+          (match_arm
+            pattern: (wildcard_pattern)
+            value: (integer_literal)))))))
+
+================================================================================
+Match arms without a trailing comma
+================================================================================
+
+fn f(m: Msg) -> Int { match m.kind { A => { 1 }, B => 2 } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (type_identifier)))
+    return_type: (type_identifier)
+    body: (block
+      value: (match_expression
+        value: (field_expression
+          value: (identifier)
+          field: (field_identifier))
+        body: (match_block
+          (match_arm
+            pattern: (identifier)
+            value: (block
+              value: (integer_literal)))
+          (match_arm
+            pattern: (identifier)
+            value: (integer_literal)))))))

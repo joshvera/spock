@@ -1,21 +1,24 @@
-//! AST-directed layout over the original lexemes, never an AST-to-source rewrite, after one
-//! verified canonicalization: flattening a redundant choice in a bound `any` (RFD0019).
+//! AST-directed layout over the original lexemes, not an AST-to-source rewrite.
+//! Canonicalization covers redundant choices (RFD0019), record receivers and trailing commas.
 
 mod canonical;
 mod layout;
 mod printer;
 mod trivia;
 
-use crate::{Diagnostic, Span, parse};
+use crate::{
+    Diagnostic, Span,
+    lexer::{Punct, Tok},
+    parse,
+};
 use pretty::Arena;
 use trivia::Stream;
 
 /// Format one complete source file without resolving imports or checking models.
 ///
-/// Preserves token spelling, comments and parser-sensitive adjacency, but for the tokens of
-/// a redundant choice, `any x: X { any { a, b } }` written `any x: X { a, b }`. Invalid syntax
-/// is rejected before formatting. The result has LF endings and a final newline when
-/// nonempty; formatting an empty or whitespace-only file returns an empty string.
+/// Preserves lexemes, comments and parser-sensitive adjacency, apart from redundant choice
+/// wrappers, redundant record receiver parentheses and optional trailing collection commas.
+/// Invalid syntax is rejected before formatting. Uses LF and a final newline for nonempty sources.
 pub fn format(source: &str) -> Result<String, Diagnostic> {
     let stream = Stream::new(source)?;
     let file = parse(source)?;
@@ -23,8 +26,8 @@ pub fn format(source: &str) -> Result<String, Diagnostic> {
         return Ok(String::new());
     }
     let layout = layout::Layout::new(&file, &stream.tokens)?;
-    // Each round removes tokens and adds no choice to flatten, so the second round lays out.
-    if let Some(flat) = canonical::flatten_redundant_choices(&stream, &layout)? {
+    // Simplification only removes wrappers, so it converges before layout.
+    if let Some(flat) = canonical::simplify(&stream, &layout)? {
         return format(&flat);
     }
     let arena = Arena::new();
@@ -41,9 +44,72 @@ pub fn format(source: &str) -> Result<String, Diagnostic> {
             "formatting would change tokens, comments or parser-sensitive adjacency; source left unchanged",
         )
     };
-    let after = Stream::new(&result).map_err(|_| refused())?;
-    if !stream.same_source(&after) || parse(&result).is_err() {
+    let rendered = Stream::new(&result).map_err(|_| refused())?;
+    if !stream.same_source(&rendered) || parse(&result).is_err() {
         return Err(refused());
     }
-    Ok(result)
+    // Add punctuation only after the whitespace-only layout has passed its identity guard.
+    // Layout marks collections from the AST: a comma inside a block is not a list separator.
+    let punctuated = trailing_commas(&rendered, &layout);
+    let after = Stream::new(&punctuated).map_err(|_| refused())?;
+    if !same_with_trailing_commas(&rendered, &after) || parse(&punctuated).is_err() {
+        return Err(refused());
+    }
+    if punctuated != result {
+        // Measure the commas too. They can push a nested collection past the width limit.
+        // Each round only adds a missing trailing comma to an existing collection.
+        return format(&punctuated);
+    }
+    Ok(punctuated)
+}
+
+fn trailing_commas(stream: &Stream<'_>, layout: &layout::Layout) -> String {
+    let mut inserts = Vec::new();
+    for info in &layout.tokens {
+        let Some(container) = info.container else { continue };
+        if !container.trailing_comma || container.close == 0 {
+            continue;
+        }
+        let last = &stream.tokens[container.close - 1];
+        let close = &stream.tokens[container.close];
+        if last.tok == Tok::Punct(Punct::Comma) {
+            continue;
+        }
+        if stream.source[last.span.hi as usize..close.span.lo as usize].contains('\n') {
+            inserts.push(last.span.hi as usize);
+        }
+    }
+    inserts.sort_unstable();
+    inserts.dedup();
+    let mut out = String::with_capacity(stream.source.len() + inserts.len());
+    let mut at = 0;
+    for end in inserts {
+        out.push_str(&stream.source[at..end]);
+        out.push(',');
+        at = end;
+    }
+    out.push_str(&stream.source[at..]);
+    out
+}
+
+/// Compare every original lexeme, comment and sensitive edge, ignoring only added trailing
+/// commas. The caller also reparses, so a comma cannot turn a block or comprehension into a list.
+fn same_with_trailing_commas(before: &Stream<'_>, after: &Stream<'_>) -> bool {
+    let mut added = Vec::new();
+    let mut original = 0;
+    for (i, token) in after.tokens.iter().enumerate() {
+        if before.tokens.get(original).is_some_and(|old| old.tok == token.tok) {
+            original += 1;
+            continue;
+        }
+        if token.tok != Tok::Punct(Punct::Comma)
+            || !after.tokens.get(i + 1).is_some_and(|next| {
+                matches!(next.tok, Tok::Punct(Punct::RBrace | Punct::RBracket | Punct::RParen))
+            })
+        {
+            return false;
+        }
+        added.push(i);
+    }
+    original == before.tokens.len() && after.same_source_without(&added, before)
 }

@@ -18,7 +18,7 @@ fn stable(source: &str) -> String {
 #[test]
 fn declarations_blocks_and_short_collections_have_a_stable_layout() {
     let source = "const N:Int=2;struct State{x:Int,ys:Seq<Int>}impl State{action init()->State{State{x:0,ys:[1,2]}} fn safe(self)->Bool{self.x<N}}model small{init=State::init;next=State::init;invariants=[State::safe];}";
-    let expected = "const N: Int = 2;\n\nstruct State {\n    x: Int,\n    ys: Seq<Int>\n}\n\nimpl State {\n    action init() -> State {\n        State { x: 0, ys: [1, 2] }\n    }\n\n    fn safe(self) -> Bool {\n        self.x < N\n    }\n}\n\nmodel small {\n    init = State::init;\n    next = State::init;\n    invariants = [State::safe];\n}\n";
+    let expected = "const N: Int = 2;\n\nstruct State {\n    x: Int,\n    ys: Seq<Int>,\n}\n\nimpl State {\n    action init() -> State {\n        State { x: 0, ys: [1, 2] }\n    }\n\n    fn safe(self) -> Bool {\n        self.x < N\n    }\n}\n\nmodel small {\n    init = State::init;\n    next = State::init;\n    invariants = [State::safe];\n}\n";
     assert_eq!(stable(source), expected);
 }
 
@@ -115,7 +115,7 @@ fn a_redundant_choice_in_a_bound_any_is_flattened() {
                 self.b(q)
             },
         },
-        self.c(p)
+        self.c(p),
     }
 }
 ";
@@ -148,6 +148,114 @@ fn a_choice_that_is_not_redundant_or_has_a_comment_beside_it_stays() {
         let out = stable(source);
         let tokens = |s: &str| lex(s).unwrap().into_iter().map(|t| t.tok).collect::<Vec<_>>();
         assert_eq!(tokens(&out), tokens(source), "{out}");
+    }
+}
+
+#[test]
+fn small_constructs_stay_flat_and_large_ones_break() {
+    let small = stable("fn f(x:Bool)->Int{if x{1}else{2}}");
+    assert!(small.contains("if x { 1 } else { 2 }"), "{small}");
+    let large = stable(
+        "fn f()->Int{if CHECK_READ_OR_A_MUCH_LONGER_CONDITION_THAT_DOES_NOT_FIT{any{one(visible-self.stale)}}else{visible}}",
+    );
+    assert!(
+        large.contains("if CHECK_READ_OR_A_MUCH_LONGER_CONDITION_THAT_DOES_NOT_FIT {"),
+        "{large}"
+    );
+    assert!(large.contains("} else {"), "{large}");
+    assert!(!large.contains("THAT_DOES_NOT_FIT { any"), "{large}");
+
+    let update = stable(
+        "action a(self)->S{(S{..self,revision:1,phone:false,stale:self.approved,reply:RevokedAll}).probe()}",
+    );
+    assert!(update.contains("S {\n"), "{update}");
+    assert!(update.contains("}.probe()"), "{update}");
+    assert!(!update.contains("(S"), "{update}");
+    assert!(update.contains("reply: RevokedAll,"), "{update}");
+
+    let list = stable(
+        "model m{invariants=[State::current_approval_at_issue,State::issues_only_once,State::sign_out_is_local];}",
+    );
+    assert!(list.contains("[\n"), "{list}");
+    assert!(list.contains("State::sign_out_is_local,"), "{list}");
+
+    let consts = stable("const A:Int=1;const B:Int=2;fn f()->Int{A}");
+    assert!(consts.contains("const A: Int = 1;\nconst B: Int = 2;\n\n"), "{consts}");
+
+    let variants = stable("type A=|B|C|D;");
+    assert_eq!(variants, "type A =\n    | B\n    | C\n    | D;\n");
+}
+
+#[test]
+fn record_fields_keep_small_conditionals_inline_and_indent_large_values() {
+    let small = stable(
+        "impl State{fn read(self)->State{let visible=self.issued-self.revoked;Self{..self,readers:if CHECK_READ{visible-self.stale}else{visible}}}}",
+    );
+    assert!(
+        small.contains(
+            "            readers: if CHECK_READ { visible - self.stale } else { visible },"
+        ),
+        "{small}"
+    );
+    let large = stable(
+        "impl State{fn read(self)->State{Self{..self,readers:if CHECK_READ_OR_MUCH_LONGER_THING{any{one(visible-self.stale)}}else{visible}}}}",
+    );
+    assert!(large.contains("            readers:\n                if CHECK_READ_OR_MUCH_LONGER_THING {\n                    any { one(visible - self.stale) }\n                } else {\n                    visible\n                },"), "{large}");
+
+    let chain = stable(
+        "fn pull()->Reply{let reply=if repeat&&ONE_PULL{Spent}else if tv in self.stale&&CHECK_APPROVAL{Denied}else{Granted};reply}",
+    );
+    assert!(chain.contains("if repeat && ONE_PULL {\n"), "{chain}");
+    assert!(chain.contains("} else if tv in self.stale && CHECK_APPROVAL {\n"), "{chain}");
+    assert!(chain.lines().all(|line| line.len() <= 100), "{chain}");
+}
+
+#[test]
+fn added_commas_are_measured_at_width_boundaries() {
+    for width in 50..110 {
+        let name = "x".repeat(width);
+        stable(&format!("fn f()->S{{S{{a:wrap({name},1),b:if ready{{other}}else{{last}}}}}}"));
+        stable(&format!("const Values:Seq<Int> = [wrap({name},1),wrap(other,2)];"));
+    }
+}
+
+#[test]
+fn property_lists_and_const_groups_have_deliberate_boundaries() {
+    assert_eq!(
+        stable("model m{invariants=[One,Two,Three];step_properties=[One,Two];}"),
+        "model m {\n    invariants = [\n        One,\n        Two,\n        Three,\n    ];\n    step_properties = [\n        One,\n        Two,\n    ];\n}\n"
+    );
+    assert_eq!(
+        stable("const A:Int=1;\n\nconst B:Int=2;"),
+        "const A: Int = 1;\nconst B: Int = 2;\n"
+    );
+    let free_list = stable("const Values:Seq<Int> = [1,2,3];");
+    assert!(free_list.contains("[1, 2, 3]"), "{free_list}");
+}
+
+#[test]
+fn punctuation_changes_are_limited_to_collections_and_record_receivers() {
+    // A nested comma belongs to the tuple, not to the quantifier's block.
+    let block = stable("fn p()->Bool{all i:Int,j:Int{contains((i,j),{0,1}) && true}}");
+    assert!(!block.contains("true,") && !block.contains("},\n"), "{block}");
+    // Keep context-required and comment-adjacent parentheses, and operator precedence.
+    for source in [
+        "fn f()->Bool{if (S{x:1}).ok(){true}else{false}}",
+        "fn f()->S{(/* receiver */ S{x:1}).probe()}",
+        "fn f()->Int{(a+b).method()}",
+    ] {
+        let out = stable(source);
+        let tokens = |s: &str| lex(s).unwrap().into_iter().map(|t| t.tok).collect::<Vec<_>>();
+        assert_eq!(tokens(&out), tokens(source), "{out}");
+    }
+    assert!(stable("fn f()->S{((S{x:1})).probe()}").contains("S { x: 1 }.probe()"));
+    for source in [
+        "type A=B|C;",
+        "type A=|B /* first */ |C{x:Int};",
+        "type A=|B|C;fn f(x:A)->Int{match x{B|C=>1}}",
+        "type A=|B /* first\n   continuation */ |C;",
+    ] {
+        stable(source);
     }
 }
 

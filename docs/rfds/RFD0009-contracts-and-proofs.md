@@ -440,7 +440,7 @@ and oracles; it is not permission to call unknown/unchecked or empty proof scope
 ## Drawbacks
 
 - **External solver dependency for `prove` and `--symbolic`.** Users need `z3` (or `cvc5`)
-  installed on `PATH`. Ordinary `spock check`, `spock test`, and `spock trace` of concrete
+  installed on `PATH`. Ordinary `spock check` and `spock trace` of concrete
   models remain self-contained with zero external dependencies; a suite command that routes
   an eligible abstract model to proof may need the solver too.
 - **SMT unpredictability outside EPR.** Unbounded cardinality (`.len()`), nonlinear

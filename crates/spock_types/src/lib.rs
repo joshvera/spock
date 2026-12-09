@@ -8,6 +8,7 @@
 //! [`trace()`] reads a trace of a system's run, typed against a program's model, for the engine
 //! to check (RFD0008).
 
+mod author;
 mod files;
 mod logs;
 mod lower;
@@ -19,6 +20,7 @@ use std::fmt;
 
 use spock_syntax::{Diagnostic, ast};
 
+pub use author::{Authored, View, author};
 pub use logs::{LogFile, Sends, Unmatched, logs, strict_logs};
 pub use lower::{
     lower, lower_abstract, lower_with_expect, lower_with_expect_abstract, lower_with_expect_files,
@@ -38,7 +40,7 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// What outcome `spock test` expects a model to produce. Without `expect = ..;`, a model
+/// What outcome a suite (`spock check`, `spock prove`) expects a model to produce. Without `expect = ..;`, a model
 /// expects [`Expect::Ok`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Expect {
@@ -72,7 +74,7 @@ impl fmt::Display for Expect {
     }
 }
 
-/// A lowered model and what `spock test` expects of it.
+/// A lowered model and what a suite expects of it.
 #[derive(Clone, Debug)]
 pub struct Loaded {
     pub program: spock_ir::Program,

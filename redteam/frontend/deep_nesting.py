@@ -2,7 +2,7 @@
 """Deep nesting: does each spock command check a spec whose one expression is nested N deep,
 or abort with a stack overflow (P1-X, P1-Y)?
 
-Writes one spec per (shape, N) and runs `spock check`, `spock test`, and with --gpu also
+Writes one spec per (shape, N) and runs `spock check`, and with --gpu also
 `spock check --gpu`, printing a table of ok / ABORT / exit codes. An ABORT at N <= --must-pass
 is a finding, and makes the exit code 1.
 
@@ -56,8 +56,8 @@ with --max-rss-mb.
 At 08419fc (macOS, default stacks) the first sizes that abort are:
   check  or/and 2,500-3,000, plus 2,600, neg 3,000, not 2,000 pairs; elif and paren pass 3,000
   test   or 600, plus 700, elif 1,000, neg 1,000, paren 2,000, not 600 pairs
-`spock test` runs each model on a thread with Rust's default 2 MiB stack (test_cmd.rs:137),
-the others on the 8 MiB main thread; spock_types' lowering recurses once per level
+`spock test` then ran each model on a thread with Rust's default 2 MiB stack (test_cmd.rs:137),
+the others on the 8 MiB main thread; spock_types' lowering recursed once per level
 (lower.rs: expr -> expr_inner -> binary -> expr). With the main stack raised
 (`ulimit -s unlimited` on Linux), check passes 100,000 `||` terms, but `check --gpu` aborts at
 3,000 in the 16 MiB `spock-gpu-lower` thread (P1-Y); on default stacks, an `else if` chain that `check`
@@ -303,7 +303,7 @@ def main():
     isolate_cache()
     out = a.out or tempfile.mkdtemp(prefix="deep_nesting.")
     os.makedirs(out, exist_ok=True)
-    cmds = {"check": ["check", "--no-cache"], "test": ["test", "--no-cache"]}
+    cmds = {"check": ["check", "--no-cache"]}
     if a.gpu:
         cmds["gpu"] = ["check", "--no-cache", "--gpu"]
     if a.prove:

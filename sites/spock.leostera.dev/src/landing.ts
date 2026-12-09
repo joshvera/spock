@@ -22,7 +22,7 @@ const HOOKS = [
     summary: 'reads tracing, log and OpenTelemetry events in cargo test.',
     code: `// Cargo.toml
 // [dev-dependencies]
-// spock_trace = { version = "0.13", features = ["tracing"] }
+// spock_trace = { version = "0.14", features = ["tracing"] }
 
 // The coordinator logs each step with plain tracing events:
 tracing::info!(target: "spock", action = "prepare", arg = rm.name());
@@ -172,7 +172,7 @@ export function landing(): string {
 <main>
   <section class="results" aria-labelledby="walkthrough">
     <h2 id="walkthrough">From a draft spec to a proof</h2>
-    <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is a historical transcript from spock ${WALKTHROUGH_VERSION}, not a fresh main run. Main also grades model expectations and adds summaries; <a href="https://github.com/leostera/spock/blob/main/docs/migration.md">see the migration guide</a> for raw exits and new syntax. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
+    <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is a historical transcript from spock ${WALKTHROUGH_VERSION}, not a fresh 0.14.0 run. Version 0.14.0 also grades model expectations and adds summaries; <a href="https://github.com/leostera/spock/blob/main/docs/migration.md">see the migration guide</a> for raw exits and new syntax. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
     ${walkthrough()}
   </section>
 
@@ -182,7 +182,7 @@ export function landing(): string {
     <h2 id="speed">Every state, exactly, fast</h2>
     <p>Models compile to native code with Cranelift, and states are stored whole rather than as hashes, so two states never collide. <code>--gpu</code> runs the same search on Apple Silicon through Metal or on NVIDIA GPUs through CUDA, and falls back to the CPU for anything it cannot take.</p>
     ${compareCard()}
-    <p>Recorded corpus runs include 176/176 TLC comparisons and 179/179 comparisons against an earlier Spock baseline. These historical figures do not validate a newer main build or replace its release checks.</p>
+    <p>Recorded corpus runs include 176/176 TLC comparisons and 179/179 comparisons against an earlier Spock baseline. These historical figures do not validate the 0.14.0 release or replace its release checks.</p>
   </section>
 
   <section class="results" aria-labelledby="traces">

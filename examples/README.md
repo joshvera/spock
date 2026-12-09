@@ -3,20 +3,20 @@
 These small, standalone specs each ask one question about a system. Try the working model, then run its intentional failure to see what changes the answer. Start with `museum_capacity.spock` if you're new to actions and invariants.
 
 ```sh
-spock test --workers 1 examples/
+spock check --workers 1 examples/
 spock check examples/museum_capacity.spock --model ticketed_entry
 spock check examples/museum_capacity.spock --model open_door
 ```
 
-On unreleased main, `check`, `prove` and `test` all grade each model's `expect`. Both
-museum commands above pass their regression expectations; `open_door` still prints its
+In 0.14.0, `check` (which bare `spock` runs) and `prove` grade each model's
+`expect`. Both museum commands above pass their regression expectations; `open_door` still prints its
 actual violating behavior. Add `--ignore-expect` when you want raw engine exits (for
 example, 12 for an invariant violation), or `--quiet` for dots/E and unexpected details.
 An expected counterexample is a passing regression, not a safe model.
 
-Use a CLI built from the **same checkout** as these examples. For the published 0.13.0
-CLI, use the `v0.13.0` checkout: current main uses `exists`, `Nat` and other unreleased
-syntax. The hosted playground has its own build and example list. See the
+Use the **0.14.0 CLI and `v0.14.0` examples together**. For a 0.13.0 CLI, use the
+`v0.13.0` checkout instead: 0.14.0 adds `exists`, `Nat` and rooted imports.
+The hosted playground has its own build and example list. See the
 [migration guide](../docs/migration.md) for suite selection, imports and JSON contracts.
 
 | Example | Question | Working model | Intentional failure |
@@ -49,7 +49,7 @@ In [the spec](snapshot_order.spock), `within(2) { possibly(A) && possibly(B) }` 
 
 Try it with Python 3.10+ and two connections to a temporary SQLite database. In [WAL mode](https://www.sqlite.org/isolation.html), a read transaction keeps the snapshot established by its first read. This installed-package recipe targets the `v0.13.0` checkout and a project-local
 `spock-cli@0.13.0` installation. Keep that pinned recipe's files and binary together;
-do not substitute unreleased main specs into an older installed CLI:
+do not substitute 0.14.0 specs into that older installed CLI:
 
 ```sh
 python3 examples/snapshot-order/test_snapshot.py -v

@@ -5,6 +5,7 @@
 // localStorage.
 import { explain } from './fault.js';
 import { pack, unpack } from './link.js';
+import { applyFormat, createFormatter, forgetFormatUndo, undoFormat } from './format.js';
 
 const $ = (id) => document.getElementById(id);
 const source = $('source');
@@ -18,6 +19,8 @@ const clock = $('clock');
 const runButton = $('run');
 const cancelButton = $('cancel');
 const shareButton = $('share');
+const formatButton = $('format');
+const formatStatus = $('format-status');
 const exampleSelect = $('example');
 const modelSelect = $('model');
 const limitSelect = $('limit');
@@ -38,6 +41,7 @@ let current = { file: EXAMPLES[0].file, example: EXAMPLES[0] };
 
 /** The text of the spec a link put in the editor, or that Share made a link of. */
 let linked = null;
+let reported = null;
 
 // ── The checker ─────────────────────────────────────────────────────────────────────────────
 
@@ -180,6 +184,7 @@ function crashed({ name, message, ms }) {
  * spock itself, with the middle of a very long behavior left out.
  */
 function show(report, ms, checked) {
+  reported = checked;
   const text = report.text;
   output.innerHTML = paintReport(text);
   output.scrollTop = 0;
@@ -230,6 +235,10 @@ output.addEventListener('click', (event) => {
   const link = event.target.closest('a.loc');
   if (!link) return;
   event.preventDefault();
+  if (reported !== source.value) {
+    if (!running) say('Source changed; check again before jumping to this location.');
+    return;
+  }
   jump(Number(link.dataset.line), Number(link.dataset.column));
 });
 
@@ -240,6 +249,56 @@ const KEYWORDS =
 
 /** The line spock pointed at, marked until the spec changes. */
 let marked = null;
+let revision = 0;
+let needsFormat = false;
+let composing = false;
+let applyingFormat = false;
+let formatRequest = 0;
+let manualFormats = 0;
+const formatSource = createFormatter(compiled);
+
+async function formatEditor({ manual = false } = {}) {
+  if (composing || (!manual && !needsFormat)) return;
+  const text = source.value;
+  const version = revision;
+  const request = ++formatRequest;
+  if (manual) {
+    manualFormats++;
+    formatButton.setAttribute('aria-busy', 'true');
+  }
+  try {
+    const formatted = await formatSource(text);
+    // A reply belongs to one buffer revision. Returning to the editor while an automatic
+    // request runs also cancels its edit, so typing and selection never race its reply.
+    if (composing || request !== formatRequest || revision !== version || source.value !== text) return;
+    if (!manual && document.activeElement === source) return;
+    applyingFormat = true;
+    // Safari does not focus buttons on click; an explicit Format still returns to the editor.
+    const focusEditor = manual && [source, formatButton, document.body].includes(document.activeElement);
+    try { applyFormat(source, formatted, focusEditor); }
+    finally { applyingFormat = false; }
+    needsFormat = false;
+    scrolled();
+    if (manual) {
+      if (focusEditor) source.focus({ preventScroll: true });
+      formatStatus.textContent = formatted === text ? 'Already formatted' : 'Formatted';
+    }
+  } catch (error) {
+    // Incomplete syntax is normal while editing. Only an explicit Format asks for feedback.
+    if (manual && revision === version && request === formatRequest) {
+      formatStatus.textContent = `Cannot format: ${firstLine(error.message)}`;
+    }
+  } finally {
+    if (manual && --manualFormats === 0) formatButton.removeAttribute('aria-busy');
+  }
+}
+
+source.addEventListener('compositionstart', () => { composing = true; });
+source.addEventListener('compositionend', () => { composing = false; });
+source.addEventListener('blur', () => {
+  if (!applyingFormat) void formatEditor();
+});
+formatButton.addEventListener('click', () => { void formatEditor({ manual: true }); });
 
 function repaint() {
   const lines = source.value.split('\n');
@@ -293,7 +352,28 @@ function type(text) {
 /** After Escape, Tab leaves the editor instead of indenting, as in other code editors. */
 let escaped = false;
 
+function formatHistory(event, redo) {
+  applyingFormat = true;
+  try {
+    if (!undoFormat(source, redo)) return false;
+    event.preventDefault();
+    scrolled();
+    return true;
+  } finally { applyingFormat = false; }
+}
+
+source.addEventListener('beforeinput', (event) => {
+  if (composing || event.isComposing) return;
+  if (event.inputType === 'historyUndo' || event.inputType === 'historyRedo') {
+    formatHistory(event, event.inputType === 'historyRedo');
+  }
+});
+
 source.addEventListener('keydown', (event) => {
+  if (composing || event.isComposing) return;
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'z') {
+    if (formatHistory(event, event.shiftKey)) return;
+  }
   if (event.key === 'Escape') {
     escaped = true;
     return;
@@ -331,6 +411,10 @@ source.addEventListener('scroll', scrolled);
 
 let edited = 0;
 source.addEventListener('input', () => {
+  revision++;
+  if (!applyingFormat) forgetFormatUndo(source);
+  needsFormat = true;
+  formatStatus.textContent = '';
   // The link in the address is of the spec before this edit: a reload would bring that back
   // over the draft. Without it, a reload brings the draft.
   if (location.hash.length > 1) history.replaceState(null, '', location.pathname);
@@ -365,6 +449,10 @@ function load({ text, file, model, example }) {
   // A check under way is of the spec this replaces: its report would land under the new one.
   if (running) stop(false);
   current = { file, example };
+  forgetFormatUndo(source);
+  revision++;
+  needsFormat = false;
+  formatStatus.textContent = '';
   source.value = text;
   source.scrollTop = 0;
   source.scrollLeft = 0;
@@ -510,7 +598,10 @@ async function fromLink() {
 }
 
 shareButton.addEventListener('click', async () => {
+  await formatEditor();
+  const version = revision;
   const url = await link();
+  if (version !== revision) return;
   if (url === null) {
     shareButton.textContent = 'Too big to share';
     setTimeout(() => (shareButton.textContent = 'Share'), 2000);
@@ -547,7 +638,11 @@ window.addEventListener('hashchange', async () => {
 runButton.addEventListener('click', check);
 cancelButton.addEventListener('click', () => stop());
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+  if (composing || event.isComposing) return;
+  if (event.code === 'KeyF' && event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey) {
+    event.preventDefault();
+    void formatEditor({ manual: true });
+  } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
     if (!runButton.disabled) check();
   } else if (event.key === 'Escape' && running) {

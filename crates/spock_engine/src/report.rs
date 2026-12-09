@@ -52,6 +52,24 @@ pub struct Report {
     /// What the explicit-state search did, when one ran.
     #[serde(default)]
     pub search: Option<SearchStats>,
+    /// Examples for successful reachability queries, separate from a failure's trace.
+    #[serde(default)]
+    pub witnesses: Vec<Witness>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Witness {
+    pub name: String,
+    pub kind: WitnessKind,
+    /// One shortest prefix from Init to a qualifying target. Not an infinite fair run.
+    pub trace: Vec<State>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WitnessKind {
+    Reachability,
+    FairReachability,
 }
 
 /// An arm of a decision: the `then` (0) or `else` (1) of an `if` that isn't a `require`, or

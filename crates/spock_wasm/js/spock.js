@@ -12,6 +12,7 @@
 import init, {
   __wbg_reset_state as reset,
   check as checkText,
+  format as formatText,
   initSync,
   trace as traceText,
 } from "./spock_wasm.js";
@@ -35,6 +36,11 @@ export function check(source, options = {}) {
  */
 export function trace(source, trace, options = {}) {
   return JSON.parse(guarded(() => traceText(source, trace, JSON.stringify(options))));
+}
+
+/** Format a complete file as `spock fmt` does; invalid syntax throws a SpockError. */
+export function format(source) {
+  return guarded(() => formatText(source));
 }
 
 /** Whether the instance is one a call didn't return from: making a new one failed. */

@@ -197,6 +197,13 @@ pub fn check(sources: &Sources, report: &Report) -> String {
             out
         }
     };
+    for w in &report.witnesses {
+        let target = match w.kind {
+            spock_engine::WitnessKind::Reachability => "the target",
+            spock_engine::WitnessKind::FairReachability => "a target with a fair continuation",
+        };
+        out += &behavior(&format!("{}: a shortest path from Init to {target}", w.name), &w.trace);
+    }
     if report.outcome == Outcome::Ok {
         out += &format!("{model}: {} 🖖\n", show::summary_in_color(report, sources.color));
     } else {

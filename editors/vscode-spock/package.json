@@ -1,7 +1,8 @@
 {
   "name": "vscode-spock",
+  "private": true,
   "displayName": "Spock",
-  "description": "Syntax highlighting and file support for the Spock model-checking language.",
+  "description": "Spock for VS Code: highlighting, and the compiler's diagnostics, hover, inlay types and formatting from spock lsp.",
   "version": "0.1.0",
   "publisher": "leostera",
   "license": "MIT",
@@ -9,7 +10,8 @@
     "vscode": "^1.85.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Formatters"
   ],
   "keywords": [
     "spock",
@@ -19,6 +21,15 @@
     "type": "git",
     "url": "https://github.com/leostera/spock.git",
     "directory": "editors/vscode-spock"
+  },
+  "activationEvents": [
+    "onLanguage:spock"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit",
+    "test": "tsc -p . && node --test out/test/server.js"
   },
   "contributes": {
     "languages": [
@@ -40,6 +51,33 @@
         "scopeName": "source.spock",
         "path": "./syntaxes/spock.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "spock.restartServer",
+        "title": "Restart Language Server",
+        "category": "Spock"
+      }
+    ],
+    "configuration": {
+      "title": "Spock",
+      "properties": {
+        "spock.server.path": {
+          "type": "string",
+          "default": "spock",
+          "scope": "machine-overridable",
+          "markdownDescription": "The `spock` executable that serves `spock lsp`: a name on `PATH` or a path. Changing it restarts the server."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "18.19.130",
+    "@types/vscode": "1.85.0",
+    "typescript": "5.9.3",
+    "vscode-jsonrpc": "8.2.0"
   }
 }

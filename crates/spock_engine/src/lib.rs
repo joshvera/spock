@@ -36,6 +36,7 @@ pub mod walk;
 
 pub use report::{
     Arm, ArmKind, Coverage, Ending, Options, Outcome, Report, SearchStats, State, Status, Value,
+    Witness, WitnessKind,
 };
 pub use rt::{ErrorKind, MAX_ELEMENTS};
 pub use search::Seed;

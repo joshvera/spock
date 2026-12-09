@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Parser/front-end mutation fuzzer: mutate corpus specs token by token (delete, replace,
-insert, duplicate a region) and run spock test on each mutant. Any exit other than 0/1 that
-isn't a clean error, a panic, or a timeout is a finding.
+insert, duplicate a region) and run the graded suite, spock check, on each mutant. An exit
+other than check's 0/1/15/150, a panic, or a timeout is a finding.
 
 usage: parser_mutate.py SEED COUNT [--corpus DIR] [--spock BIN] [--out DIR]"""
 import random, glob, subprocess, sys, os, re
@@ -34,8 +34,8 @@ for i in range(n):
     p=f"{OUT}/m_{A.seed}_{i}.spock"
     open(p,"w").write(s)
     try:
-        r=subprocess.run([S,"test",p,"--no-cache","--max-distinct","2000","--workers","2"],capture_output=True,text=True,timeout=20)
-        bad = r.returncode not in (0,1) or "panick" in r.stderr or "engine failed" in r.stderr.lower() or "bug in spock" in r.stderr.lower()
+        r=subprocess.run([S,"check",p,"--no-cache","--max-distinct","2000","--workers","2"],capture_output=True,text=True,timeout=20)
+        bad = r.returncode not in (0,1,15,150) or "panick" in r.stderr or "engine failed" in r.stderr.lower() or "bug in spock" in r.stderr.lower()
     except subprocess.TimeoutExpired:
         bad=True; r=None
     if bad:

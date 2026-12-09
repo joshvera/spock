@@ -15,11 +15,11 @@ planned opportunity visible when it is unreachable, unsupported, undefined, or
 not reached before a budget stops the search. An agent supplies the API mapping,
 independent observations, implementation-specific assertions, and controls.
 
-This is an integration proposal, not a claim about the released v0.13.0 binary.
-The first library slice exposes action witnesses; the command and guard/write
-transforms are subsequent slices. Conditions, value partitions, case-file
-management, shrinking, random walks, monitoring, and a new release are outside
-this integration's initial scope.
+This records the integration design, not v0.13.0 behavior. Version 0.14.0 includes
+the action-witness library and command with action, guard and write opportunities:
+list them without searching, then use `--search` or `--test ID` for budgeted search.
+The broader design below remains a proposal; conditions, value partitions, case-file
+management, shrinking, random walks and monitoring are outside the current slice.
 
 ## Motivation
 

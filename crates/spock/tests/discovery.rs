@@ -69,32 +69,26 @@ fn suite(root: &Path) {
 }
 
 #[test]
-fn both_commands_and_bare_spock_recurse_only_into_spec() {
+fn check_and_bare_spock_recurse_only_into_spec() {
     let dir = tempfile::tempdir().unwrap();
     suite(dir.path());
-    let output = run(dir.path(), &["check", "--json"]);
-    assert!(output.status.success(), "{output:?}");
-    let reports = reports(&output);
-    let names: Vec<_> = reports
-        .iter()
-        .map(|r| (r["spec"].as_str().unwrap(), r["model"].as_str().unwrap()))
-        .collect();
-    assert_eq!(
-        names,
-        [
-            ("spec/a.spock", "first"),
-            ("spec/a.spock", "second"),
-            ("spec/deep/nested/b.spock", "nested")
-        ]
-    );
-    assert!(reports.iter().all(|r| r["outcome"]["kind"] == "ok" && r["distinct"] == 3));
-    for args in [vec!["test", "--json"], vec!["--json"]] {
-        let output = run(dir.path(), &args);
+    for args in [&["check", "--json"][..], &["--json"]] {
+        let output = run(dir.path(), args);
         assert!(output.status.success(), "{output:?}");
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["passed"], 3);
-        assert_eq!(report["failed"], 0);
-        assert_eq!(report["results"].as_array().unwrap().len(), 3);
+        let reports = reports(&output);
+        let names: Vec<_> = reports
+            .iter()
+            .map(|r| (r["spec"].as_str().unwrap(), r["model"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("spec/a.spock", "first"),
+                ("spec/a.spock", "second"),
+                ("spec/deep/nested/b.spock", "nested")
+            ]
+        );
+        assert!(reports.iter().all(|r| r["outcome"]["kind"] == "ok" && r["distinct"] == 3));
     }
     let human = run(dir.path(), &["check"]);
     assert!(human.status.success(), "{human:?}");
@@ -116,10 +110,7 @@ fn check_reports_real_outcomes_and_continues_after_an_expected_bug() {
     assert_eq!(cases.len(), 3);
     assert_eq!(cases[0]["outcome"]["kind"], "invariant");
     assert_eq!(cases[2]["outcome"]["kind"], "ok");
-    let tested = run(dir.path(), &["test", "--json"]);
-    assert!(tested.status.success(), "{tested:?}");
-    let summary: Value = serde_json::from_slice(&tested.stdout).unwrap();
-    assert_eq!(summary["passed"], 3);
+    assert!(cases.iter().all(|r| r["passed"] == true), "{cases:?}");
     // A state-limit error in later models must not be hidden by an earlier violation.
     let limited = run(dir.path(), &["check", "--json", "--max-distinct", "1"]);
     assert_eq!(limited.status.code(), Some(150), "{limited:?}");
@@ -141,11 +132,8 @@ fn malformed_specs_report_errors_without_preventing_other_models() {
     assert_eq!(cases[0]["outcome"]["kind"], "error");
     assert_eq!(cases[0]["outcome"]["location"]["file"], "spec/a_bad.spock");
     assert_eq!(cases[2]["outcome"]["kind"], "ok");
-    let tested = run(dir.path(), &["test", "--json"]);
-    assert_eq!(tested.status.code(), Some(1), "{tested:?}");
-    let summary: Value = serde_json::from_slice(&tested.stdout).unwrap();
-    assert_eq!(summary["failed"], 1);
-    assert_eq!(summary["passed"], 2);
+    let passed: Vec<_> = cases.iter().map(|r| r["passed"].as_bool().unwrap()).collect();
+    assert_eq!(passed, [false, true, true]);
 }
 
 #[test]
@@ -160,8 +148,8 @@ fn missing_empty_and_library_only_spec_directories_do_not_fall_back() {
         if state == "library" {
             write(dir.path(), "spec/helper.spock", "fn helper() -> Int { 1 }");
         }
-        for command in ["check", "test"] {
-            let output = run(dir.path(), &[command, "--json"]);
+        for args in [&["check", "--json"][..], &["--json"]] {
+            let output = run(dir.path(), args);
             assert_eq!(output.status.code(), Some(150), "{state}: {output:?}");
             assert!(output.stdout.is_empty(), "{output:?}");
         }
@@ -172,8 +160,8 @@ fn missing_empty_and_library_only_spec_directories_do_not_fall_back() {
 fn the_default_scope_must_be_a_directory() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "spec", MODELS);
-    for command in ["check", "test"] {
-        let output = run(dir.path(), &[command, "--json"]);
+    for args in [&["check", "--json"][..], &["--json"]] {
+        let output = run(dir.path(), args);
         assert_eq!(output.status.code(), Some(150), "{output:?}");
         assert!(output.stdout.is_empty());
     }
@@ -202,10 +190,9 @@ fn model_selection_and_explicit_paths_keep_their_meanings() {
     let explicit = run(dir.path(), &["check", "explicit.spock", "--model", "first", "--json"]);
     assert!(explicit.status.success(), "{explicit:?}");
     assert_eq!(reports(&explicit)[0]["spec"], "explicit.spock");
-    let tested = run(dir.path(), &["test", "explicit.spock", "--json"]);
-    assert!(tested.status.success(), "{tested:?}");
-    let summary: Value = serde_json::from_slice(&tested.stdout).unwrap();
-    assert_eq!(summary["passed"], 2);
+    let bare = run(dir.path(), &["explicit.spock", "--json"]);
+    assert!(bare.status.success(), "{bare:?}");
+    assert_eq!(reports(&bare).len(), 2);
 }
 
 #[test]
@@ -232,8 +219,7 @@ fn broken_spec_symlinks_are_errors_not_silent_skips() {
     assert_eq!(cases.len(), 1);
     assert_eq!(cases[0]["spec"], "spec/broken.spock");
     assert_eq!(cases[0]["outcome"]["kind"], "error");
-    let output = run(dir.path(), &["test", "--json"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(cases[0]["passed"], false);
 }
 
 #[cfg(unix)]
@@ -243,14 +229,9 @@ fn directory_symlink_cycles_are_not_followed_but_file_symlinks_work() {
     write(dir.path(), "spec/nested/good.spock", MODELS);
     std::os::unix::fs::symlink("..", dir.path().join("spec/nested/loop")).unwrap();
     std::os::unix::fs::symlink("nested/good.spock", dir.path().join("spec/linked.spock")).unwrap();
-    for command in ["check", "test"] {
-        let output = run(dir.path(), &[command, "--json"]);
+    for args in [&["check", "--json"][..], &["--json"]] {
+        let output = run(dir.path(), args);
         assert!(output.status.success(), "{output:?}");
-        if command == "check" {
-            assert_eq!(reports(&output).len(), 2);
-        } else {
-            let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(summary["passed"], 2);
-        }
+        assert_eq!(reports(&output).len(), 2);
     }
 }

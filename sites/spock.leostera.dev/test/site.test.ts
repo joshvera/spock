@@ -28,7 +28,7 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('176/176');
     expect(html).toContain('179/179');
     expect(html).toContain('historical transcript');
-    expect(html).toContain('historical figures do not validate a newer main build');
+    expect(html).toContain('historical figures do not validate the 0.14.0 release');
     expect(html).toContain('href="/book"');
     expect(html).toContain('href="/install.md">install.md</a>');
     expect(html).toContain('data-copy="Fetch and follow the instructions at https://spock.leostera.dev/install.md to set up spock in this project."');
@@ -58,38 +58,34 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
   });
 
-  test('project onboarding uses spec/ and keeps explicit paths for released CLIs', async () => {
+  test('project onboarding uses spec/ with bare and explicit commands', async () => {
     const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
     const workflow = guide.slice(guide.indexOf('## Workflow in a project'));
     expect(workflow).toContain('spec/<protocol>.spock');
     for (const command of [
-      'spock test spec/',
+      'spock spec/',
       'spock check spec/protocol.spock --model small',
       'spock check --gpu spec/protocol.spock --model large',
       'spock prove spec/protocol.spock --model any_n --triage-depth 6',
       'spock check spec/protocol.spock --model any_n --symbolic --depth 8',
     ]) expect(workflow).toContain(command);
     expect(workflow).not.toContain('specs/');
-    expect(workflow).toContain('releases that do not default to `./spec`');
-    expect(workflow).toContain('installed `spock skill` before relying on bare commands');
+    expect(workflow).toContain('Bare `spock` is `spock check` with the same arguments and defaults to `./spec`');
+    expect(workflow).toContain('each model\'s `expect`');
   });
 
-  test('the install guide keeps released setup separate from unreleased main changes', async () => {
+  test('the install guide covers 0.14.0 and preserves the 0.13.0 migration boundary', async () => {
     const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
-    const heading = '## Unreleased: Spock main after 0.13.0';
-    const unreleased = guide.indexOf(heading);
-    expect(unreleased).toBeGreaterThan(guide.indexOf('## Keep verifying'));
-    const released = guide.slice(0, unreleased);
-    for (const mainOnly of ['exists', 'Nat', '--ignore-expect', '--quiet', '--root', 'spock fmt']) {
-      expect(released).not.toContain(mainOnly);
-    }
-    expect(released).toContain('With 0.13.0 these exit with the actual outcome\'s code.');
-    const section = guide.slice(unreleased).replace(/\s+/g, ' ');
+    const release = guide.indexOf('## New in Spock 0.14.0');
+    expect(release).toBeGreaterThan(guide.indexOf('## Keep verifying'));
+    expect(guide).not.toContain('unreleased');
+    expect(guide).toContain('In 0.14.0 these grade each model\'s `expect`');
+    const section = guide.slice(release).replace(/\s+/g, ' ');
     for (const fact of [
-      'Everything above works with the published 0.13.0 release.',
+      'These features ship in 0.14.0.',
       'https://github.com/leostera/spock/blob/main/docs/migration.md',
       '`exists x: T { .. }` is the Boolean "there is" quantifier.',
-      'main rejects it in a `Bool` expression',
+      '0.14.0 rejects it in a `Bool` expression',
       '`any p: Proc { self.a(p), self.b(p) }` takes either step for each `p`',
       '0.13.0 has no `exists`',
       'including zero',
@@ -103,12 +99,22 @@ describe('spock.leostera.dev worker', () => {
       '`--quiet` prints `.` or `E` per model',
       '`--ignore-expect` gives raw actual-outcome exits',
       'one report per model as JSON lines, with `expected`, `expectation_matched` and `passed`',
-      '`spock test --json` keeps its version-1 aggregate document',
+      '`spock test` is removed: run `spock check` with the same arguments.',
+      'Bare `spock` is `spock check` with the same arguments.',
       'It counts obligations, never states',
-      'It never matches `expect = invariant(..)`, even when triage reaches its pre-state',
+      'A consecution CTI never matches `expect = invariant(..)`',
+      'A matching initiation failure is a reachable violation',
+      'variants are vertical',
+      '`spock init [DIR]`',
+      '`[check].max_distinct`',
+      '`[check].gpu = true`',
+      '`spock lsp`',
+      'not on the Marketplace',
+      'Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift',
+      'unpublished examples, not new integration packages',
     ]) expect(section).toContain(fact);
-    // No release after 0.13.0 is named before it exists.
-    expect(guide).not.toMatch(/\b0\.1[4-9]\.\d|\b1\.0\.0\b/);
+    expect(guide).toContain('spock generate FILE --model NAME --json');
+    expect(guide).toContain('without searching');
   });
 
   test('setup asks before starting a spec-driven bug hunt and preserves proof boundaries', async () => {
@@ -182,10 +188,10 @@ describe('spock.leostera.dev worker', () => {
     const repo = 'https://github.com/leostera/spock';
     const html = await handle(new Request(origin))!.text();
     const guide = await handle(new Request(`${origin}/install.md`))!.text();
-    expect(html).toContain('Spock 0.13.0 CLI');
-    expect(guide).toContain('## Examples from Spock 0.13.0');
-    expect(html).toContain(`href="${repo}/tree/v0.13.0/examples"`);
-    expect(guide).toContain(`${repo}/tree/v0.13.0/examples`);
+    expect(html).toContain('Spock 0.14.0 CLI');
+    expect(guide).toContain('## Examples from Spock 0.14.0');
+    expect(html).toContain(`href="${repo}/tree/v0.14.0/examples"`);
+    expect(guide).toContain(`${repo}/tree/v0.14.0/examples`);
 
     for (const [file, chapter] of [
       ['recovery_routes.spock', 'paths-and-deadlines'],
@@ -194,7 +200,7 @@ describe('spock.leostera.dev worker', () => {
       ['retry_delivery.spock', 'chance-and-schedulers'],
       ['sequence_window.spock', 'machine-arithmetic'],
     ] as const) {
-      const source = `${repo}/blob/v0.13.0/examples/${file}`;
+      const source = `${repo}/blob/v0.14.0/examples/${file}`;
       expect(html).toContain(`href="${source}"`);
       expect(guide).toContain(source);
       expect(readFileSync(resolve(import.meta.dir, '../../../examples', file), 'utf8').trim()).not.toBe('');

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use spock_ir::{BranchFormula as Formula, BranchOp, FnId, Program, Property, Temporal, Type};
 
 use crate::live::Graph;
+use crate::report::WitnessKind;
 use crate::rt::Error;
 
 #[cfg(test)]
@@ -20,6 +21,12 @@ pub(crate) struct Properties<'p> {
 }
 
 impl<'p> Properties<'p> {
+    pub fn uses_fair_paths(&self) -> bool {
+        self.formulas
+            .iter()
+            .any(|(_, f)| f.path_ops().any(|op| matches!(op, BranchOp::PossiblyFair(_))))
+    }
+
     pub fn add(&mut self, program: &Program, property: &'p Property) -> Result<(), Error> {
         let Temporal::Branch(formula) = &property.formula else {
             if contains_branch(&property.formula) {
@@ -107,9 +114,17 @@ pub(crate) enum End {
     Cycle(usize),
 }
 
+pub(crate) enum Decision {
+    Holds,
+    Witness { kind: WitnessKind, states: Vec<u32> },
+    Fails(Failure),
+}
+
 pub(crate) struct Check<'a> {
     next: &'a Graph,
     prev: Graph,
+    /// Absent when there are no fairness obligations: every state has a valid continuation.
+    fair_states: Option<Vec<bool>>,
 }
 
 // Ranks are measured in changes. Since every state is admitted at most once, every
@@ -122,7 +137,24 @@ fn within(rank: u32, bound: Option<u32>) -> bool {
 
 impl<'a> Check<'a> {
     pub fn new(next: &'a Graph) -> Self {
-        Self { next, prev: next.reverse() }
+        Self { next, prev: next.reverse(), fair_states: None }
+    }
+
+    /// Shift invariance: any valid finite prefix can precede a fair continuation.
+    pub fn with_fair_cycles(mut self, seeds: &[bool]) -> Self {
+        self.fair_states = Some(self.ranks(seeds, false).into_iter().map(|r| r != NEVER).collect());
+        self
+    }
+
+    fn reach_ranks(&self, mut target: Vec<bool>, op: &BranchOp) -> Vec<u32> {
+        if matches!(op, BranchOp::PossiblyFair(_))
+            && let Some(fair) = &self.fair_states
+        {
+            for (holds, admits_fair_suffix) in target.iter_mut().zip(fair) {
+                *holds &= *admits_fair_suffix;
+            }
+        }
+        self.ranks(&target, false)
     }
 
     /// Backward BFS (EF), or the same layered queue with universal admission (AF).
@@ -170,7 +202,7 @@ impl<'a> Check<'a> {
                     .map(|s| self.next.successors(s as u32).iter().any(|&t| p[t as usize]))
                     .collect();
             }
-            BranchOp::Possibly(_) => self.ranks(&p, false),
+            BranchOp::Possibly(_) | BranchOp::PossiblyFair(_) => self.reach_ranks(p, op),
             BranchOp::Inevitably(_) => self.ranks(&p, true),
             BranchOp::Always(_) | BranchOp::PotentiallyAlways => {
                 for b in &mut p {
@@ -182,7 +214,9 @@ impl<'a> Check<'a> {
         ranks
             .into_iter()
             .map(|rank| match op {
-                BranchOp::Possibly(k) | BranchOp::Inevitably(k) => within(rank, *k),
+                BranchOp::Possibly(k) | BranchOp::PossiblyFair(k) | BranchOp::Inevitably(k) => {
+                    within(rank, *k)
+                }
                 BranchOp::Always(k) => !within(rank, *k),
                 BranchOp::PotentiallyAlways => rank == NEVER,
                 BranchOp::PossiblyNext => unreachable!(),
@@ -209,7 +243,52 @@ impl<'a> Check<'a> {
         }
     }
 
-    pub fn failure(
+    /// Follow strictly decreasing distances, breaking ties in the graph's stable BFS order.
+    fn shortest(&self, mut s: u32, ranks: &[u32]) -> Vec<u32> {
+        let mut states = vec![s];
+        while ranks[s as usize] != 0 {
+            let rank = ranks[s as usize] - 1;
+            s = *self
+                .next
+                .successors(s)
+                .iter()
+                .find(|&&t| ranks[t as usize] == rank)
+                .expect("a step toward a ranked target");
+            states.push(s);
+        }
+        states
+    }
+
+    pub fn decide(
+        &self,
+        formula: &Formula,
+        initial: &[u32],
+        atom: impl Fn(FnId, u32) -> bool,
+    ) -> Decision {
+        if let Formula::Paths(op @ (BranchOp::Possibly(k) | BranchOp::PossiblyFair(k)), p) = formula
+        {
+            let ranks = self.reach_ranks(self.truth(p, &atom), op);
+            if let Some(&s) = initial.iter().find(|&&s| !within(ranks[s as usize], *k)) {
+                return Decision::Fails(Failure { states: vec![s], end: End::Diagnostic });
+            }
+            // Every initial was checked. Show one shortest example, not a proof for the others.
+            let Some(&s) = initial.iter().min_by_key(|&&s| ranks[s as usize]) else {
+                return Decision::Holds;
+            };
+            let kind = if matches!(op, BranchOp::PossiblyFair(_)) {
+                WitnessKind::FairReachability
+            } else {
+                WitnessKind::Reachability
+            };
+            return Decision::Witness { kind, states: self.shortest(s, &ranks) };
+        }
+        match self.failure(formula, initial, &atom) {
+            None => Decision::Holds,
+            Some(failure) => Decision::Fails(failure),
+        }
+    }
+
+    fn failure(
         &self,
         formula: &Formula,
         initial: &[u32],
@@ -223,23 +302,12 @@ impl<'a> Check<'a> {
                 }
                 let ranks = self.ranks(&bad, false);
                 // Shortest prefix across all initial states, breaking ties in BFS order.
-                let mut s = initial
+                let s = initial
                     .iter()
                     .copied()
                     .filter(|&s| within(ranks[s as usize], *k))
                     .min_by_key(|&s| ranks[s as usize])?;
-                let mut states = vec![s];
-                while ranks[s as usize] != 0 {
-                    let rank = ranks[s as usize] - 1;
-                    s = *self
-                        .next
-                        .successors(s)
-                        .iter()
-                        .find(|&&t| ranks[t as usize] == rank)
-                        .expect("a shortest step toward an AG violation");
-                    states.push(s);
-                }
-                Some(Failure { states, end: End::Diagnostic })
+                Some(Failure { states: self.shortest(s, &ranks), end: End::Diagnostic })
             }
             Formula::Paths(BranchOp::Inevitably(k), p) => {
                 let ranks = self.ranks(&self.truth(p, &atom), true);

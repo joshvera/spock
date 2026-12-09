@@ -2498,7 +2498,7 @@ fn audit15_part6_p1_p_filtered_comp_binders_and_p2_u_symbolic_step_choose() {
 
     // 3. P2-R + P3 #2: all evaluation / choose-witness failures carry `ObligationKind::WellDefined`
     //    and exit uniformly with code 12 (never 13 for step-property wd, never matched as an
-    //    invariant violation by `spock test`).
+    //    invariant violation by the graded suite, `spock check`).
     let p2r = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../redteam/repros/p2r_test_eval_error_as_violation.spock"),

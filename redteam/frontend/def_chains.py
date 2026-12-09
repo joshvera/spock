@@ -5,9 +5,8 @@ each shallow on its own, or crash on it (P1-AH)?
 The nesting limits (MAX_EXPR_DEPTH: 12,000 levels natively, 512 in wasm) count the syntax of
 one expression or one type. A chain of definitions nests as deep without any of them nesting:
 `type T0 = T1; type T1 = T2; ..` is a type n aliases deep, and `fn f0(v: Int) -> Int { f1(v) }
-..` a call n functions deep. Writes one spec per (kind, n) and runs `spock check` and `spock
-test`, and with --prove, --wasm PKG and --trace those too, printing a table like
-deep_nesting.py's.
+..` a call n functions deep. Writes one spec per (kind, n) and runs `spock check`, and with
+--prove, --wasm PKG and --trace those too, printing a table like deep_nesting.py's.
 
 Kinds (a _v suffix makes the invariant fail, so the counterexample's deep values are reported):
   aliases       type T0 = T1; .. type T{n-1} = 0..=1; a field of type T0
@@ -187,7 +186,7 @@ def cell(cmd, timeout, viol):
             kind = out.split()[2].rstrip(":")
             return ("viol" if viol and kind == "invariant" else kind), out
         return ("RANGE" if "RangeError" in out else "TRAP" if "RuntimeError" in out else "threw"), out
-    if viol and rc in (1, 12):  # check's 12, and test's 1 for a model whose check failed
+    if viol and rc == 12:  # check's raw exit (raw_command) for the failing invariant
         return "viol", out
     return ("ok" if rc == 0 else f"rc{rc}"), out
 
@@ -229,7 +228,7 @@ def main():
     isolate_cache()
     out = a.out or tempfile.mkdtemp(prefix="def_chains.")
     os.makedirs(out, exist_ok=True)
-    cmds = {"check": ["check", "--no-cache"], "test": ["test", "--no-cache"]}
+    cmds = {"check": ["check", "--no-cache"]}
     if a.prove:
         cmds["prove"] = ["prove", "--no-cache", "--timeout", "5", "--triage-depth", "0"]
     if a.wasm:

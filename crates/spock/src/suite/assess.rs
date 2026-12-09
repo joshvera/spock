@@ -19,7 +19,9 @@ use crate::SPEC_ERROR;
 
 use super::select::FileProblem;
 
-/// What running one case gave.
+/// What running one case gave. One per selected model, held until the suite reports: the
+/// size of `Answered` (a report with its search stats and witnesses) doesn't matter here.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Actual {
     /// The model loaded, and an engine answered.
     Answered { program: Box<Program>, expect: Expect, answer: Answer },
@@ -123,7 +125,7 @@ impl Actual {
         }
     }
 
-    /// The actual outcome in a few words, as `spock test` writes it.
+    /// The actual outcome in a few words, as a suite's `ok`/`FAIL` line writes it.
     pub(crate) fn describe(&self) -> String {
         match self {
             Actual::NotRun(not) => {

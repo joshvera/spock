@@ -30,10 +30,9 @@ class RawCommandTests(unittest.TestCase):
             self.assertEqual(common.raw_command(["old", "check", "a.spock"]),
                              ["old", "check", "a.spock"])
 
-    def test_trace_test_help_and_explicit_raw_mode_are_not_changed(self):
+    def test_trace_help_and_explicit_raw_mode_are_not_changed(self):
         with patch("common.subprocess.run") as run:
-            for command in (["spock", "trace", "a.spock"], ["spock", "test", "a.spock"],
-                            ["spock", "check", "--help"],
+            for command in (["spock", "trace", "a.spock"], ["spock", "check", "--help"],
                             ["spock", "prove", "a.spock", "--ignore-expect"]):
                 self.assertEqual(common.raw_command(command), command)
             run.assert_not_called()
@@ -61,11 +60,29 @@ class RawCommandTests(unittest.TestCase):
             "obligations": 4, "unknown": 1, "failures": [evidence]})
         self.assertIn("expected", report, "normalization must not mutate its input")
 
-    def test_test_aggregate_metadata_is_retained(self):
-        report = {"version": 1, "passed": 2, "failed": 0, "results": []}
+    def test_other_commands_keep_every_report_field(self):
+        report = {"kind": "matches", "passed": True, "expected": "ok"}
         with patch("common.run", return_value=(0, json.dumps(report), "")):
-            actual, _, _ = common.run_json(["spock", "test", "--json"], 10)
+            actual, _, _ = common.run_json(["spock", "trace", "a.spock", "t.jsonl", "--json"], 10)
         self.assertEqual(actual, report)
+
+    def test_graded_run_does_not_add_ignore_expect(self):
+        command = ["spock", "check", "a.spock", "--json"]
+        with patch("common.raw_command") as raw, patch("common.subprocess.Popen") as popen:
+            popen.return_value.communicate.return_value = ("report", "")
+            popen.return_value.returncode = 0
+            self.assertEqual(common.run(command, 10, raw=False), (0, "report", ""))
+        raw.assert_not_called()
+        self.assertEqual(popen.call_args.args[0], command)
+
+    def test_graded_suite_rows_keep_assessment_and_skip_raw_mode(self):
+        rows = [{"model": "a", "expected": "ok", "passed": True},
+                {"model": "b", "expected": "invariant", "passed": False}]
+        out = "".join(json.dumps(row) + "\n" for row in rows)
+        with patch("common.run", return_value=(1, out, "")) as run:
+            actual, code, _ = common.run_graded_rows(["spock", "check", "a.spock", "--json"], 10)
+        run.assert_called_once_with(["spock", "check", "a.spock", "--json"], 10, raw=False)
+        self.assertEqual((actual, code), (rows, 1))
 
 
 if __name__ == "__main__":

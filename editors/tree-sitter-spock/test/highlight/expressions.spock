@@ -1,0 +1,66 @@
+fn f(self, o: Option<Int>) -> Bool {
+//            ^ type.builtin
+//                   ^ type.builtin
+    let total = self.count(N) + MAX_SIZE * 2;
+//  ^ keyword
+//      ^ variable
+//                   ^ function.method.call
+//                         ^ constant
+//                            ^ operator
+//                              ^ constant
+//                                       ^ operator
+    require let Some(v) = o;
+//  ^ keyword
+//          ^ keyword
+//              ^ constant.builtin
+//                   ^ variable
+    let p = Pc::Read;
+//          ^ type
+//              ^ constructor
+    let m = q::LIMIT;
+//          ^ module
+//             ^ constant
+    let ok = all x in 0..=N { exists y: Proc { x != y } };
+//           ^ keyword.operator
+//                 ^ keyword.operator
+//                     ^ operator
+//                            ^ keyword.operator
+//                                      ^ type
+//                                               ^ operator
+    let w = choose v in self.free { v >= 0 };
+//          ^ keyword.operator
+//                                    ^ operator
+    let s = { x * 2 for x in self.items if x > 0 };
+//                  ^ keyword.repeat
+//                                      ^ keyword.conditional
+    let t = (a.0, [1, 2], {k -> v}, -5i8, _);
+//             ^ number
+//                           ^ operator
+//                                   ^ number
+//                                        ^ character.special
+    let g = |s: State| s.next() << 1;
+//          ^ punctuation.bracket
+//           ^ variable.parameter
+//                              ^ operator
+    let c = None;
+//          ^ constant.builtin
+    /* nested /* comment */ still */ match o {
+//  ^ comment
+//                          ^ comment
+//                                   ^ keyword.conditional
+        Some(Busy(_)) | None => true,
+//      ^ constant.builtin
+//           ^ constructor
+//                    ^ operator
+//                           ^ operator
+//                              ^ boolean
+        Done { at, .. } => if at > 0 { false } else { total ==> ok },
+//      ^ constructor
+//                 ^ character.special
+//                         ^ keyword.conditional
+//                                             ^ keyword.conditional
+//                                                          ^ operator
+        _ => false,
+//      ^ character.special
+    }
+}

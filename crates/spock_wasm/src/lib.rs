@@ -78,6 +78,18 @@ pub fn check(
     Ok(check_report(&source, &options))
 }
 
+/// Format a complete source file with the same comment-preserving formatter as `spock fmt`.
+/// No model, imports or state-space exploration is needed. Invalid syntax is a SpockError;
+/// the caller keeps its original text.
+#[wasm_bindgen(js_name = format)]
+pub fn format_source(
+    #[wasm_bindgen(unchecked_param_type = "string")] source: JsValue,
+) -> Result<String, JsValue> {
+    let _call = Call::enter().ok_or_else(refused)?;
+    let source = string(&source, "the source")?;
+    spock_syntax::format(&source).map_err(|error| spock_error(&error.message))
+}
+
 /// Checks `trace`, a trace of a system's run as `spock trace` reads one (JSON lines, or a
 /// behavior as `--json` prints one), against a model of `source` (RFD0008), and returns the
 /// report `spock trace --json` prints. `options` is a JSON object of [`TraceOptions`],

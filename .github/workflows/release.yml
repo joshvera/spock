@@ -2,28 +2,46 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to stage/publish (defaults to Cargo.toml workspace version)"
-        required: false
-        type: string
-      publish_npm:
-        description: "Publish staged packages to npm (requires NPM_TOKEN secret)"
-        required: false
-        default: false
-        type: boolean
+    tags: ["v*"]
 
+# Main pushes only run CI. The local coordinator is the explicit release entrypoint.
 permissions:
-  contents: write
-  id-token: write
+  contents: read
+concurrency:
+  group: spock-release
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  BUN_VERSION: "1.4.4"
 
 jobs:
+  source:
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Require exact clean integrated version source, annotated tag and guarded environment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/release-ci.ts preflight --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA"
+
   build:
+    needs: source
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -31,200 +49,208 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             bin: spock
-            archive: tar.gz
-          - os: macos-15
+            arch: ARM64
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             bin: spock
-            archive: tar.gz
+            arch: X64
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             bin: spock
-            archive: tar.gz
+            arch: X64
             musl: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             bin: spock
-            archive: tar.gz
+            arch: ARM64
             musl: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: spock.exe
-            archive: zip
-
+            arch: X64
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
         with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
-
+      - name: Require matching native runner
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          ACTUAL_ARCH: ${{ runner.arch }}
+        run: test "$ACTUAL_ARCH" = "$EXPECTED_ARCH"
+      - name: Bootstrap checksum-pinned cargo-gc v0.2
+        run: bun .github/scripts/release-ci.ts bootstrap-gc
       - name: Install musl tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - name: Build spock-cli
+      - name: Build and run exact-version native binary
+        shell: bash
         env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --release --locked -p spock-cli --target ${{ matrix.target }}
-
-      - name: Smoke test native binary
-        if: matrix.target != 'x86_64-apple-darwin'
-        shell: bash
         run: |
-          ./target/${{ matrix.target }}/release/${{ matrix.bin }} --version
-          ./target/${{ matrix.target }}/release/${{ matrix.bin }} check specs/tcommit.spock --no-cache
-
-      - name: Stage npm platform package
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Stage npm package & release archive
+          cargo gc build --release --locked -p spock-cli --target "$TARGET"
+          bun .github/scripts/release-ci.ts binary-version --version "${GITHUB_REF_NAME#v}" --binary "./target/$TARGET/release/$BIN"
+          "./target/$TARGET/release/$BIN" check specs/tcommit.spock --no-cache
+      - name: Stage vendor slice and archive without version overrides
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
         run: |
-          VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          fi
-          VERSION_ARGS=()
-          if [ -n "$VERSION" ]; then
-            VERSION_ARGS=(--version "$VERSION")
-          fi
-          node npm/scripts/stage.mjs \
-            --target "${{ matrix.target }}" \
-            --binary "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
-            --out dist/npm \
-            "${VERSION_ARGS[@]}"
-
-          mkdir -p dist/release
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a "dist/release/spock-${{ matrix.target }}.zip" "./target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          node npm/scripts/stage.mjs --target "$TARGET" --binary "target/$TARGET/release/$BIN" --out target/release-ci/npm
+          mkdir -p target/release-ci/archives
+          archive="$PWD/target/release-ci/archives/spock-$TARGET"
+          if [[ "$TARGET" == *windows* ]]; then
+            (cd "target/$TARGET/release" && 7z a "$archive.zip" "$BIN")
           else
-            tar -czf "dist/release/spock-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
+            tar -czf "$archive.tar.gz" -C "target/$TARGET/release" "$BIN"
           fi
-
-      - name: Upload npm package artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: npm-${{ matrix.target }}
-          path: dist/npm
-
-      - name: Upload release archive artifact
-        uses: actions/upload-artifact@v4
+          path: target/release-ci/npm
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/release
+          path: target/release-ci/archives
+          if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release & npm
+  stage:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Download npm artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: npm-*
-          path: dist/npm
-          merge-multiple: true
-
-      - name: Download release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-*
-          path: dist/release
-          merge-multiple: true
-
-      - name: Stage bundled spock-cli npm package
-        run: |
-          VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          fi
-          VERSION_ARGS=()
-          if [ -n "$VERSION" ]; then
-            VERSION_ARGS=(--version "$VERSION")
-          fi
-          node npm/scripts/stage.mjs --main --out dist/npm "${VERSION_ARGS[@]}"
-
-      - name: Build, test, and stage vitest-spock npm package
-        run: |
-          VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          fi
-          SPOCK_BIN_ABS="$PWD/dist/npm/spock-cli/vendor/linux-x64/spock"
-          (
-            cd npm/vitest-spock
-            npm install --no-audit --no-fund --legacy-peer-deps
-            SPOCK_BIN="$SPOCK_BIN_ABS" npm test
-          )
-          mkdir -p dist/npm/vitest-spock
-          cp -R npm/vitest-spock/dist npm/vitest-spock/README.md LICENSE dist/npm/vitest-spock/
-          VERSION="$VERSION" node -e '
-            const fs = require("node:fs");
-            const pkg = JSON.parse(fs.readFileSync("npm/vitest-spock/package.json", "utf8"));
-            if (process.env.VERSION) pkg.version = process.env.VERSION;
-            fs.writeFileSync("dist/npm/vitest-spock/package.json", JSON.stringify(pkg, null, 2) + "\n");
-          '
-
-      - name: Pack npm release tarballs
-        shell: bash
-        run: |
-          mkdir dist/npm-tarballs
-          # Both packages already contain their release files; don't rebuild during pack.
-          for pkg in spock-cli vitest-spock; do
-            tarball=$(npm pack "./dist/npm/$pkg" --ignore-scripts --silent --pack-destination dist/npm-tarballs)
-            mv "dist/npm-tarballs/$tarball" "dist/npm-tarballs/$pkg.tgz"
-          done
-
+          fetch-depth: 0
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.4"
-
-      - name: Test installed npm packages with Vitest, Bun, and Node
-        run: |
-          node npm/e2e/run.mjs --pin-actions \
-            --cli dist/npm-tarballs/spock-cli.tgz \
-            --matcher dist/npm-tarballs/vitest-spock.tgz
-
-      - name: Upload combined npm bundle
-        uses: actions/upload-artifact@v4
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v4
         with:
-          name: npm-all
-          path: dist/npm
-
-      - name: Upload tested npm tarballs
-        uses: actions/upload-artifact@v4
+          node-version: "24"
+      - run: npm install --global npm@11.21.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+      - run: bun .github/scripts/release-ci.ts bootstrap-gc
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: target/release-ci/npm
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: target/release-ci/archives
+          merge-multiple: true
+      - name: Stage and test both npm packages from prepared source
+        shell: bash
+        run: |
+          bun .github/scripts/release-ci.ts check-versions --version "${GITHUB_REF_NAME#v}"
+          node npm/scripts/stage.mjs --main --out target/release-ci/npm
+          SPOCK_BIN_ABS="$PWD/target/release-ci/npm/spock-cli/vendor/linux-x64/spock"
+          (cd npm/vitest-spock && npm install --package-lock=false --no-audit --no-fund --legacy-peer-deps && SPOCK_BIN="$SPOCK_BIN_ABS" npm test)
+          mkdir -p target/release-ci/npm/vitest-spock target/release-ci/npm-tarballs
+          cp -R npm/vitest-spock/dist npm/vitest-spock/README.md npm/vitest-spock/package.json LICENSE target/release-ci/npm/vitest-spock/
+          for pkg in spock-cli vitest-spock; do
+            tgz=$(npm pack "./target/release-ci/npm/$pkg" --ignore-scripts --silent --pack-destination target/release-ci/npm-tarballs)
+            mv "target/release-ci/npm-tarballs/$tgz" "target/release-ci/npm-tarballs/$pkg.tgz"
+          done
+          node npm/e2e/run.mjs --pin-actions --cli target/release-ci/npm-tarballs/spock-cli.tgz --matcher target/release-ci/npm-tarballs/vitest-spock.tgz
+      - name: Prepare and verify every Cargo package before OIDC credentials
+        run: cargo gc package --workspace --exclude spock_oracle --exclude spock_wasm --locked
+      - name: Freeze complete tested file inventory
+        shell: bash
+        run: bun .github/scripts/release-ci.ts manifest --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA" --out target/release-ci/manifest.json
+      # Preserve this EXACT artifact name/content for the independent verifier.
+      - uses: actions/upload-artifact@v4
         with:
           name: npm-tested-tarballs
-          path: dist/npm-tarballs
+          path: target/release-ci/npm-tarballs
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-tested
+          path: target/release-ci
+          if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  apply:
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
+      deployments: read
+    steps:
+      # The publishing checkout is main, still required to equal the immutable tag source.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Isolate Cargo/npm credentials before preparation
+        run: bun .github/scripts/release-ci.ts isolate-credentials
+      - run: npm install --global npm@11.21.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+      - run: bun .github/scripts/release-ci.ts bootstrap-gc
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-tested
+          path: target/release-ci
+      - name: Reconcile every provider before the first mutation
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SPOCK_LSP_BOOTSTRAP_TOKEN: ${{ secrets.SPOCK_LSP_BOOTSTRAP_TOKEN }}
+        run: bun .github/scripts/release-ci.ts reconcile --manifest target/release-ci/manifest.json
+      - name: Warm and verify clean Cargo packages before short-lived credentials
         run: |
-          cd dist/release
-          sha256sum * > SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" * --title "${GITHUB_REF_NAME}" --generate-notes
-
-      - name: Publish packages to npm
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm
+          cargo gc package --workspace --exclude spock_oracle --exclude spock_wasm --locked
+          bun .github/scripts/release-ci.ts cargo-packages --manifest target/release-ci/manifest.json
+      # Token minted only after all build/stage/test checks. Action revokes on job exit.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+        id: crates-auth
+      - name: Publish missing exact Cargo workspace packages in dependency order
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "NPM_TOKEN secret not set; skipping npm publish (download npm-tested-tarballs to publish the tested artifacts locally)."
-            exit 0
-          fi
-          npm publish ./dist/npm-tarballs/spock-cli.tgz --ignore-scripts --access public --provenance
-          npm publish ./dist/npm-tarballs/vitest-spock.tgz --ignore-scripts --access public --provenance
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+          SPOCK_LSP_BOOTSTRAP_TOKEN: ${{ secrets.SPOCK_LSP_BOOTSTRAP_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/release-ci.ts apply --channel crates --manifest target/release-ci/manifest.json
+      - name: Publish tested npm pair with direct OIDC (no legacy-token fallback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/release-ci.ts apply --channel npm --manifest target/release-ci/manifest.json
+      - name: Complete GitHub release without overwrites
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/release-ci.ts apply --channel github --manifest target/release-ci/manifest.json
+      # Separate verify-release.yml runs only after this producer is completed.

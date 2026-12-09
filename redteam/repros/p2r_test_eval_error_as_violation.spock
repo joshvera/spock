@@ -1,4 +1,5 @@
-// P2-R: `spock test` passes `expect = invariant` and `expect = invariant(State::div_inv)` on an
+// Historical P2-R (fixed 94b5744): `spock test` passed `expect = invariant` and the named
+// `expect = invariant(State::div_inv)` on an
 // abstract model whose invariant divides by zero in the initial state. check stops every
 // concrete instance with "evaluating State::div_inv: division by zero", which no expectation
 // matches, so the same test fails on `two` and `three`.
@@ -10,7 +11,8 @@
 // expectation matches, as in check.
 // - abstract_inv, abstract_named: spock test passes (prove 12, "evaluation well-defined").
 // - two, three: spock test fails (check 150), as it should.
-// differential.py: P2 TEST-PASSES-EVAL-ERROR.
+// differential.py: P2 TEST-PASSES-EVAL-ERROR. `spock test` is removed; rerun with
+// `spock check FILE`, which grades `expect`: all four fail, exit 150.
 type Node;
 struct State { x: Int, s: Set<Node> }
 impl State {

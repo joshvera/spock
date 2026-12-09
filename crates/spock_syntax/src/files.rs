@@ -131,6 +131,52 @@ impl FileIdentity {
     pub fn is_within(&self, dir: &FileIdentity) -> bool {
         self.0.starts_with(&dir.0)
     }
+
+    /// The path this identity names.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The identity of `path` when the file may not exist yet.
+    ///
+    /// An existing file is its canonical path, as [`Disk`] answers. A missing file takes the
+    /// canonical path of the longest existing ancestor, with the missing suffix joined
+    /// lexically, so an unsaved buffer still lies under the root a check would use once the
+    /// file is written. No ancestor existing is the same error canonicalizing the path is.
+    pub fn of_possibly_missing(path: &Path) -> Result<FileIdentity, FileIdentityError> {
+        let text = path.to_string_lossy();
+        if let Ok(identity) = Disk.identity(&text) {
+            return Ok(identity);
+        }
+        let mut suffix = Vec::new();
+        let mut cursor = path;
+        while let Some(parent) = cursor.parent() {
+            if parent.as_os_str().is_empty() || parent == cursor {
+                break;
+            }
+            if let Some(name) = cursor.file_name() {
+                suffix.push(name.to_owned());
+            }
+            if parent.exists() {
+                let canon = std::fs::canonicalize(parent).map_err(|source| {
+                    FileIdentityError::Canonicalize { path: parent.to_path_buf(), source }
+                })?;
+                let mut full = canon;
+                for name in suffix.iter().rev() {
+                    full.push(name);
+                }
+                return Ok(FileIdentity(full));
+            }
+            cursor = parent;
+        }
+        Err(FileIdentityError::Canonicalize {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::NotFound,
+                "no existing ancestor to anchor a missing file",
+            ),
+        })
+    }
 }
 
 /// The directory a root is inferred to be when an entry lies in it, or under it.
@@ -322,6 +368,18 @@ mod tests {
         );
         assert!(FileIdentity::lexical("lib/a.spock").is_within(&FileIdentity::lexical(".")));
         assert!(!FileIdentity::lexical("other/a.spock").is_within(&FileIdentity::lexical("spec")));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_missing_file_stays_under_its_parent_s_canonical_directory() {
+        let parent = std::env::temp_dir();
+        let missing = parent.join("spock-missing-buffer.spock");
+        let identity =
+            FileIdentity::of_possibly_missing(&missing).unwrap_or_else(|e| panic!("{e}"));
+        let parent_id = Disk.identity(&parent.to_string_lossy()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(identity.is_within(&parent_id), "{identity:?} not under {parent_id:?}");
+        assert!(identity.path().ends_with("spock-missing-buffer.spock"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

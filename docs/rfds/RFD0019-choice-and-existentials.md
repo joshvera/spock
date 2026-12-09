@@ -11,8 +11,8 @@ Give nondeterminism and existential quantification different words: `any` choose
 `any x: X { a(x), b(x) }` offer every arm for every binding, from the same input state,
 exactly as `any x: X { any { a(x), b(x) } }` does. Keep the nested spelling legal, and let
 `spock fmt` flatten only that redundant wrapper when no statement or comment changes its
-scope or attachment. This records the language cutover implemented on main after v0.13.0
-and not yet released, not new engine semantics: v0.13.0 still reads a Boolean `any` and has
+scope or attachment. This records the language cutover in v0.14.0,
+not new engine semantics: v0.13.0 reads a Boolean `any` and has
 no `exists` keyword or multi-arm bound `any`.
 
 ## Motivation

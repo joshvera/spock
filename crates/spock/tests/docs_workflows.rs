@@ -53,7 +53,7 @@ fn migration_project_preserves_actual_failures_while_grading_expected_bugs() {
         &["check", "spec/main.spock", "--model", "bug", "--ignore-expect", "--json", "--no-cache"],
     );
     assert_eq!(raw.status.code(), Some(12), "{raw:?}");
-    let quiet = run(dir.path(), &["test", "spec/", "--quiet", "--no-cache"]);
+    let quiet = run(dir.path(), &["check", "spec/", "--quiet", "--no-cache"]);
     assert!(quiet.status.success(), "{quiet:?}");
     assert!(quiet.stdout.starts_with(b".."), "{quiet:?}");
 }

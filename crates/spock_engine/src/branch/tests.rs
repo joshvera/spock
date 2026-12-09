@@ -47,7 +47,11 @@ fn exact_on_every_three_state_graph_and_labelling() {
                 for s in 0..N {
                     let (mut some_hit, mut every_hit, mut every_safe, mut some_safe) =
                         (false, true, true, false);
+                    let mut shortest = None;
                     paths(&edges, &mut vec![s as u32], bound, &mut |path| {
+                        if let Some(i) = path.iter().copied().position(holds) {
+                            shortest = Some(shortest.map_or(i, |d: usize| d.min(i)));
+                        }
                         some_hit |= path.iter().copied().any(holds);
                         every_hit &= path.iter().copied().any(holds);
                         every_safe &= path.iter().copied().all(holds);
@@ -58,6 +62,26 @@ fn exact_on_every_three_state_graph_and_labelling() {
                         (some_hit, every_safe, every_hit),
                         "edges {edges:?}, labels {labels}, start {s}, bound {k:?}"
                     );
+                    let ef_query =
+                        Formula::Paths(BranchOp::Possibly(k), Box::new(Formula::State(FnId(0))));
+                    let decision = check.decide(&ef_query, &[s as u32], |_, t| holds(t));
+                    match (shortest, decision) {
+                        (None, Decision::Fails(f)) => assert_eq!(f.states, [s as u32]),
+                        (
+                            Some(d),
+                            Decision::Witness { kind: WitnessKind::Reachability, states },
+                        ) => {
+                            assert_eq!(states.len(), d + 1);
+                            assert_eq!(states[0], s as u32);
+                            assert!(holds(*states.last().unwrap()));
+                            assert!(
+                                states
+                                    .windows(2)
+                                    .all(|e| e[0] != e[1] && edges.contains(&(e[0], e[1])))
+                            );
+                        }
+                        _ => panic!("wrong EF evidence for {edges:?}, {labels}, {s}, {k:?}"),
+                    }
                     if k.is_none() {
                         assert_eq!(eg[s], some_safe);
                         assert_eq!(

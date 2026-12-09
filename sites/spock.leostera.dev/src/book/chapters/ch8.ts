@@ -537,7 +537,7 @@ the spec's State::enter(p2) isn't enabled`,
       aCode: {
         look: 'editor',
         text: `[dev-dependencies]
-spock_trace = { version = "0.13", features = ["tracing"] }`,
+spock_trace = { version = "0.14", features = ["tracing"] }`,
       },
     },
     {

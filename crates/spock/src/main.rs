@@ -1,14 +1,16 @@
-//! The `spock` command. `check`, `prove`, `test` and bare `spock` run the same model suite
+//! The `spock` command. `check` (also bare `spock`) and `prove` run the same model suite
 //! (RFD0021): recursive `./spec` discovery or explicit paths, selection, one worker budget,
 //! and typed expectation assessment. `--ignore-expect` gives raw actual-outcome exits.
-//! `check`/`prove --json` keep each engine's actual report as JSON lines; `test --json` keeps
-//! the version-1 aggregate contract. `trace` never grades conformance by model expectations.
+//! `--json` keeps each engine's actual report as JSON lines. `trace` never grades
+//! conformance by model expectations.
 
 mod arms;
 mod cases;
+mod config;
 mod cover_walks;
 mod fmt_cmd;
 mod generate;
+mod init_cmd;
 mod inputs;
 mod lint_arms;
 mod lint_cmd;
@@ -19,7 +21,6 @@ mod reach_cmd;
 mod source;
 mod specs;
 mod suite;
-mod test_cmd;
 mod trace;
 mod types_cmd;
 mod types_rust;
@@ -28,7 +29,7 @@ mod walk_cmd;
 
 use std::{path::PathBuf, process::ExitCode};
 
-use clap::Parser as _;
+use clap::{CommandFactory as _, Parser as _};
 use spock_engine::{Options, Outcome};
 use spock_ir::Program;
 use spock_report::{Sources, json};
@@ -42,9 +43,8 @@ const SKILL: &str = include_str!("../SKILL.md");
 
 /// 🖖 Spock: a modern, statically typed, natively compiled model checking and proof language.
 ///
-/// With no subcommand, runs `spock test` across `.spock` files under `./spec`
-/// (or any paths and test options passed directly, as `spock`, `spock specs/`, or
-/// `spock --filter foo`).
+/// With no subcommand, runs `spock check` with the same arguments: every model under `./spec`,
+/// or the paths and options passed directly, as `spock`, `spock specs/`, or `spock --filter foo`.
 #[derive(clap::Parser)]
 #[command(
     name = "spock",
@@ -55,11 +55,13 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     #[command(flatten)]
-    test: test_cmd::TestArgs,
+    check: CheckArgs,
 }
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Create a commented spock.toml without replacing an existing file.
+    Init(init_cmd::Args),
     /// Check every selected model against its expectation; defaults to recursive ./spec.
     ///
     /// --ignore-expect gives raw actual-outcome exits. --symbolic runs bounded symbolic
@@ -98,22 +100,29 @@ enum Command {
     Cases(cases::CasesArgs),
     /// Discover model-derived test opportunities; search explicitly or select one ID.
     Generate(generate::Args),
-    /// Check every model in `.spock` files and directories against its `expect` setting.
-    ///
-    /// Models run in parallel, with the cache. Without `expect = ..;`, a model expects `ok`;
-    /// bug models can declare `expect = invariant(State::safe);`, `expect = property;`,
-    /// `expect = deadlock;`, and so on. Exits 0 when every model matches and 1 when any fails.
-    Test(test_cmd::TestArgs),
     /// List what in a model may make its answers wrong or its search needlessly large, each
     /// with a fix, how to verify it, and what it breaks. `--measure N` checks each suggested
     /// change against the model, both stopped at N distinct states. Exits 0 unless the spec
     /// doesn't load.
     Lint(lint_cmd::LintArgs),
+    /// Removed: `spock check` runs a suite. Parsed only so that `spock test ..` is a usage
+    /// error naming its replacement, not a suite path named `test`.
+    #[command(hide = true, disable_help_flag = true)]
+    Test {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
     /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
     /// it: mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md
     Skill,
+    /// Serve the language server on standard input and output (RFD0023).
+    ///
+    /// Speaks the Language Server Protocol for editing `.spock` files: the compiler's syntax
+    /// and type diagnostics, hover, inlay hints, formatting, symbols and go to definition.
+    /// It does not model-check or prove. Standard output is the protocol, and nothing else.
+    Lsp,
 }
 
 /// What `spock check --cover` covers.
@@ -136,6 +145,8 @@ enum Cover {
 struct CheckArgs {
     #[command(flatten)]
     suite: suite::SuiteArgs,
+    #[command(flatten)]
+    config: config::Args,
     /// Stop with an error once N distinct states are found.
     #[arg(long, value_name = "N")]
     max_distinct: Option<u64>,
@@ -144,8 +155,11 @@ struct CheckArgs {
     ir: bool,
     /// Run GPU-accelerated bit-packed exact-state model checking when eligible (RFD0010),
     /// falling back to the CPU engine otherwise.
-    #[arg(long, conflicts_with = "symbolic")]
+    #[arg(long, conflicts_with_all = ["symbolic", "no_gpu"])]
     gpu: bool,
+    /// Use CPU checking even when spock.toml requests GPU acceleration.
+    #[arg(long)]
+    no_gpu: bool,
     /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
     #[arg(long)]
     symbolic: bool,
@@ -237,6 +251,7 @@ struct CheckArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Init(args)) => init_cmd::run(args),
         Some(Command::Check(args)) => check(args),
         Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Prove(args)) => prove::run(args),
@@ -247,13 +262,24 @@ fn main() -> ExitCode {
         Some(Command::Lint(args)) => lint_cmd::run(args),
         Some(Command::Cases(args)) => cases::run(args),
         Some(Command::Generate(args)) => generate::run(args),
-        Some(Command::Test(args)) => test_cmd::run(args),
+        Some(Command::Test { .. }) => removed_test(),
         Some(Command::Skill) => {
             print!("{SKILL}");
             ExitCode::SUCCESS
         }
-        None => test_cmd::run(cli.test),
+        Some(Command::Lsp) => spock_lsp::serve_stdio(),
+        None => check(cli.check),
     }
+}
+
+/// `spock test` is gone (docs/migration.md): exit 2 with a usage error naming `spock check`.
+fn removed_test() -> ExitCode {
+    Cli::command()
+        .error(
+            clap::error::ErrorKind::InvalidSubcommand,
+            "`spock test` was removed; run `spock check` with the same arguments",
+        )
+        .exit()
 }
 
 /// A spec that didn't load: what to print for people, and the first error, for a report.
@@ -363,8 +389,16 @@ fn load_with(
 }
 
 fn check(args: CheckArgs) -> ExitCode {
+    let defaults = match config::load(&args.config) {
+        Ok(defaults) => defaults,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
     if !args.cover.is_empty() || args.arms {
-        return check_one(args);
+        let max_distinct = args.max_distinct.or(defaults.max_distinct);
+        return check_one(args, max_distinct);
     }
     if args.ir {
         return suite::inspect(args.suite, args.symbolic);
@@ -378,8 +412,8 @@ fn check(args: CheckArgs) -> ExitCode {
         })
     } else {
         suite::run::Engine::Explicit {
-            gpu: args.gpu,
-            max_distinct: args.max_distinct,
+            gpu: defaults.gpu(args.gpu, args.no_gpu, args.symbolic),
+            max_distinct: args.max_distinct.or(defaults.max_distinct),
             proof: suite::run::ProofSettings::default(),
         }
     };
@@ -389,7 +423,7 @@ fn check(args: CheckArgs) -> ExitCode {
 /// `spock check --cover` and `--arms`: one model of one file, with raw exit codes. These
 /// modes report coverage, not an answer to grade against `expect` (RFD0021 suites don't run
 /// them).
-fn check_one(args: CheckArgs) -> ExitCode {
+fn check_one(args: CheckArgs, max_distinct: Option<u64>) -> ExitCode {
     let suite = args.suite;
     let [spec] = suite.paths.as_slice() else {
         eprintln!("spock check: --cover and --arms check one .spock file");
@@ -403,7 +437,7 @@ fn check_one(args: CheckArgs) -> ExitCode {
     let options = Options {
         workers: suite.workers.map_or(defaults.workers, |n| n as usize),
         progress: true,
-        max_distinct: args.max_distinct,
+        max_distinct,
         expected_distinct: None,
     };
     let loaded = load_with(

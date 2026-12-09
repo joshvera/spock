@@ -15,7 +15,7 @@ changed); the first run in a fresh checkout compiles everything, 5 to 7 minutes.
 
 0. Nothing, if the branch changes nothing under `crates/`, `specs/`, `examples/`, `Cargo.*`.
 1. `cargo clippy -D warnings` on the workspace without `spock_smt` and `spock_gpu`.
-2. `cargo test` on the workspace without `spock_smt`, `spock_gpu` and the two `spock test`
+2. `cargo test` on the workspace without `spock_smt`, `spock_gpu` and the three `check_suite`
    tests that need z3, in the background while 3 to 5 run. Nothing in it needs a solver, a
    GPU or a baseline, so every failure is real. Most of its time is compiling and linking
    the test binaries; `check.rs` is the slowest to run (~55 s).

@@ -23,6 +23,24 @@ test("the VM checks branching, change bounds and past-time histories in wasm", (
   assert.equal(missingSignoff.trace.length, 3);
 });
 
+test("a fair target must admit a fair continuation after the shortest prefix", () => {
+  const recovery = source("fair_recovery");
+  const report = check(recovery, { model: "fair" });
+  assert.equal(report.outcome.kind, "ok");
+  assert.deepEqual(report.trace, []);
+  assert.deepEqual(report.unchecked, []);
+  assert.deepEqual(report.witnesses, [{
+    kind: "fair_reachability", name: "State::fair_repair", trace: [
+      { action: null, args: [], state: { phase: 0 } },
+      { action: "State::move_to", args: [2], state: { phase: 2 } },
+    ],
+  }]);
+  const fails = check(recovery, { model: "unfair_parking" });
+  assert.equal(fails.outcome.name, "State::fair_park");
+  assert.equal(fails.trace_kind, "branching_prefix");
+  assert.equal(fails.witnesses, undefined);
+});
+
 test("a random retry is not a scheduler choice to idle", () => {
   const retry = source("retrying_delivery");
   assert.equal(check(retry, { model: "retry" }).outcome.kind, "ok");

@@ -41,6 +41,7 @@ fn reports_keep_fixed_width_state_values_and_map_keys_exact() {
         depth: 2,
         elapsed: Duration::ZERO,
         outcome: Outcome::InvariantViolated { name: "safe".into(), trace: vec![pre, post] },
+        witnesses: vec![],
         unchecked: vec![],
         search: None,
     };

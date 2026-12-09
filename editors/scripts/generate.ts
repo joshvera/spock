@@ -30,9 +30,9 @@ export const settings = literals(
 );
 const declarations = ['action', 'const', 'fn', 'impl', 'model', 'spec', 'struct', 'type', 'use'];
 const control = ['all', 'any', 'as', 'choose', 'else', 'exists', 'for', 'if', 'in', 'let', 'match', 'require'];
-const types = ['Bool', 'Int', 'Nat', 'Set', 'Map', 'Seq', 'Option', 'Temporal', 'Fairness', 'Self',
+export const types = ['Bool', 'Int', 'Nat', 'Set', 'Map', 'Seq', 'Option', 'Temporal', 'Fairness', 'Self',
   'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64'];
-const builtins = ['always', 'eventually', 'leads_to', 'weakly_fair', 'strongly_fair', 'enabled',
+export const builtins = ['always', 'eventually', 'leads_to', 'weakly_fair', 'strongly_fair', 'enabled',
   'steps_to', 'maps', 'one_of', 'possibly', 'possibly_fair', 'inevitably', 'within',
   'once', 'historically', 'previously', 'weak_previously', 'prev_distinct', 'since', 'almost_surely'];
 const identifier = '[A-Za-z_][A-Za-z0-9_]*';
@@ -138,6 +138,11 @@ export function generatedFiles(): Record<string, string> {
   return {
     'vscode-spock/syntaxes/spock.tmLanguage.json': JSON.stringify(textmate(), null, 2) + '\n',
     'spock.nvim/syntax/spock.vim': vimSyntax(),
+    ...Object.fromEntries(['highlights', 'folds', 'indents', 'locals', 'injections'].map(name => [
+      `spock.nvim/queries/spock/${name}.scm`,
+      '; Generated from editors/tree-sitter-spock/queries; edit the source there.\n'
+        + readFileSync(resolve(root, `tree-sitter-spock/queries/${name}.scm`), 'utf8'),
+    ])),
   };
 }
 
