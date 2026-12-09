@@ -236,10 +236,14 @@ pub fn cover_by_walks(
     let mut augmented = augment(program, &goals);
     // A walk takes only the model's own steps (`pick_below`), so the states it passes are
     // the model's and their checks apply: the walk checks them as the search would. Goal
-    // steps are only noted, never taken, so no goal state is checked.
+    // steps are only noted, never taken, so no goal state is checked. The properties' safety
+    // parts are invariants and step properties of the walk too, and the parts only a whole
+    // graph decides (liveness, branching, past) are reported unchecked.
     let model = &mut augmented.program.model;
     model.invariants.clone_from(&program.model.invariants);
     model.step_properties.clone_from(&program.model.step_properties);
+    model.properties.clone_from(&program.model.properties);
+    model.fairness.clone_from(&program.model.fairness);
     let base = augmented.base;
     let picking: Vec<crate::walk::Walk> = walks
         .iter()
