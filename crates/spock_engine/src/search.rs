@@ -16,9 +16,10 @@
 //! violation doesn't cut the level then; the first problem is chosen after it.
 
 use std::{
+    any::Any,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Barrier, Condvar, Mutex,
+        Arc, Barrier, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::Scope,
@@ -165,11 +166,71 @@ struct InitUnits {
 }
 
 /// Lets a worker grow the tables while every other one waits.
+/// Whether the workers may start: `None` while their threads are being made, then whether
+/// they all were. A worker waits here before its first barrier, so a thread that can't be
+/// made leaves the others to stop, not to wait at a barrier they can never pass.
+#[derive(Default)]
+struct Launch {
+    started: Mutex<Option<bool>>,
+    cv: Condvar,
+}
+
+impl Launch {
+    fn open(&self, started: bool) {
+        *self.started.lock().unwrap_or_else(PoisonError::into_inner) = Some(started);
+        self.cv.notify_all();
+    }
+
+    /// Whether every worker thread started.
+    fn wait(&self) -> bool {
+        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(started) = *started {
+                return started;
+            }
+            started = self.cv.wait(started).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
 struct Grow {
     requested: AtomicBool,
-    /// Workers in the level, workers waiting, and how many times the tables grew.
-    state: Mutex<(usize, usize, u64)>,
+    state: Mutex<GrowState>,
     cv: Condvar,
+    /// A test's injected failure: every grow fails, as when memory runs out.
+    #[cfg(test)]
+    fail: bool,
+}
+
+impl Grow {
+    fn new() -> Self {
+        Grow {
+            requested: AtomicBool::new(false),
+            state: Mutex::new(GrowState::new(0)),
+            cv: Condvar::new(),
+            #[cfg(test)]
+            fail: threads::tests::FAIL_GROW.get(),
+        }
+    }
+}
+
+/// Who is in the task, and how its grows went. Read and written under the grow lock.
+struct GrowState {
+    /// Workers still in the task.
+    active: usize,
+    /// Workers waiting in `park` for the tables to grow.
+    parked: usize,
+    /// How many times the tables grew, or failed to: a parked worker waits for it to change.
+    generation: u64,
+    /// Why growing the tables failed, if it did: every worker that parks then stops with it,
+    /// so the task ends with the error instead of waiting for a grow that won't come.
+    failed: Option<String>,
+}
+
+impl GrowState {
+    fn new(active: usize) -> Self {
+        GrowState { active, parked: 0, generation: 0, failed: None }
+    }
 }
 
 struct Shared<'a> {
@@ -184,6 +245,8 @@ struct Shared<'a> {
     init: InitUnits,
     found: Mutex<Vec<Found>>,
     grow: Grow,
+    /// Opened once every worker thread has started, or shut if one couldn't be.
+    launch: Launch,
     done: AtomicBool,
     /// Whether to record the steps explored, for the liveness check (RFD0006).
     record: bool,
@@ -252,24 +315,65 @@ impl<'s> Shared<'s> {
         }
     }
 
-    /// Waits for every worker in the level to stop, and grows the tables.
+    /// The grow lock. A panic while it is held can't leave it poisoned for good: the grows
+    /// catch their own panics, and what the lock guards stays consistent between steps.
+    fn grow_state(&self) -> MutexGuard<'_, GrowState> {
+        self.grow.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Grows the tables while every other worker in the task waits in `park`, and wakes them.
+    /// If growing fails, as when memory runs out, records why, so each of them stops with it,
+    /// and returns the panic.
+    ///
+    /// # Safety
+    ///
+    /// As [`Shared::grow_tables`]: every other worker in the task waits in `park`, and the
+    /// rest are done.
+    unsafe fn grow_parked(&self, state: &mut GrowState) -> Result<(), Box<dyn Any + Send>> {
+        let grown = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.grow.fail {
+                panic!("out of memory for a bigger table (injected)");
+            }
+            // SAFETY: the caller's.
+            unsafe { self.grow_tables() }
+        }));
+        match &grown {
+            Ok(()) => self.grow.requested.store(false, Ordering::Release),
+            Err(panic) => state.failed = Some(panic_why(&**panic)),
+        }
+        state.parked = 0;
+        state.generation += 1;
+        self.grow.cv.notify_all();
+        grown
+    }
+
+    /// Waits for every worker in the level to stop, and grows the tables. Panics, for
+    /// `perform` to report, if growing them failed.
     fn park(&self) {
-        let mut state = self.grow.state.lock().expect("the grow lock");
+        let mut state = self.grow_state();
+        if let Some(why) = state.failed.clone() {
+            drop(state);
+            panic!("{why}");
+        }
         if !self.grow.requested.load(Ordering::Acquire) {
             return;
         }
-        state.1 += 1;
-        if state.1 == state.0 {
+        state.parked += 1;
+        if state.parked == state.active {
             // SAFETY: every other worker in the level waits here, and the rest are done.
-            unsafe { self.grow_tables() };
-            self.grow.requested.store(false, Ordering::Release);
-            state.1 = 0;
-            state.2 += 1;
-            self.grow.cv.notify_all();
+            if let Err(panic) = unsafe { self.grow_parked(&mut state) } {
+                drop(state);
+                std::panic::resume_unwind(panic);
+            }
         } else {
-            let generation = state.2;
-            while state.2 == generation {
-                state = self.grow.cv.wait(state).expect("the grow lock");
+            let generation = state.generation;
+            while state.generation == generation {
+                state = self.grow.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+            if let Some(why) = state.failed.clone() {
+                drop(state);
+                panic!("{why}");
             }
         }
     }
@@ -278,7 +382,7 @@ impl<'s> Shared<'s> {
     /// worker `crew` on this one.
     fn run_task<'c>(&'c self, task: Task, crew: Option<&mut Worker<'c, 's>>) {
         *self.task.lock().expect("the task") = task.clone();
-        *self.grow.state.lock().expect("the grow lock") = (self.workers, 0, 0);
+        *self.grow_state() = GrowState::new(self.workers);
         match crew {
             None => {
                 self.start.wait();
@@ -293,16 +397,19 @@ impl<'s> Shared<'s> {
     }
 
     /// A worker is done with the level. If the others wait to grow the tables, it grows them.
+    /// It never panics: it runs outside `perform`, and a worker that died here would leave
+    /// the others waiting at the end of the task. A failed grow is reported by the workers
+    /// it wakes, which there is at least one of.
     fn leave(&self) {
-        let mut state = self.grow.state.lock().expect("the grow lock");
-        state.0 -= 1;
-        if self.grow.requested.load(Ordering::Acquire) && state.0 > 0 && state.1 == state.0 {
+        let mut state = self.grow_state();
+        state.active -= 1;
+        if self.grow.requested.load(Ordering::Acquire)
+            && state.failed.is_none()
+            && state.active > 0
+            && state.parked == state.active
+        {
             // SAFETY: every worker still in the level waits in `park`.
-            unsafe { self.grow_tables() };
-            self.grow.requested.store(false, Ordering::Release);
-            state.1 = 0;
-            state.2 += 1;
-            self.grow.cv.notify_all();
+            let _ = unsafe { self.grow_parked(&mut state) };
         }
     }
 }
@@ -720,21 +827,22 @@ fn seed_here(program: &Program, options: &Options, backend: Backend) -> Seed {
         task: Mutex::new(Task::Init),
         init: InitUnits { next: AtomicU64::new(0), cut: AtomicU64::new(u64::MAX) },
         found: Mutex::new(Vec::new()),
-        grow: Grow {
-            requested: AtomicBool::new(false),
-            state: Mutex::new((0, 0, 0)),
-            cv: Condvar::new(),
-        },
+        grow: Grow::new(),
+        launch: Launch::default(),
         done: AtomicBool::new(false),
         record: false,
         firsts: None,
     };
     std::thread::scope(|s| {
+        let crew = match crew(s, &shared) {
+            Ok(crew) => crew,
+            Err(message) => return Seed::Done(report(0, 0, 0, internal(message))),
+        };
         let mut search = Search {
             shared: &shared,
             heap,
             walk: Vm::new(&compiled.code, vars),
-            crew: crew(s, &shared),
+            crew,
             frontiers: Vec::new(),
             steps: Vec::new(),
             distinct: 0,
@@ -808,22 +916,26 @@ fn first_seen_log2(expected: Option<u64>) -> u32 {
 
 /// The report of a bug in the engine: a panic, caught so a check ends instead of hanging.
 fn failed(panic: &(dyn std::any::Any + Send)) -> Outcome {
-    Outcome::Error {
-        message: panic_message(panic),
-        span: None,
-        trace: Vec::new(),
-        kind: ErrorKind::Internal,
-    }
+    internal(panic_message(panic))
+}
+
+/// A bug in the engine, or a resource it ran out of, reported with `message`.
+fn internal(message: String) -> Outcome {
+    Outcome::Error { message, span: None, trace: Vec::new(), kind: ErrorKind::Internal }
 }
 
 /// What to report of a panic in the engine.
 pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    let why = panic
+    format!("{ENGINE_FAILED}: {}", panic_why(panic))
+}
+
+/// A panic's message.
+fn panic_why(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "a panic".to_string());
-    format!("{ENGINE_FAILED}: {why}")
+        .unwrap_or_else(|| "a panic".to_string())
 }
 
 fn temporal_error(err: Error) -> Outcome {
@@ -950,21 +1062,22 @@ fn run(
         task: Mutex::new(Task::Init),
         init: InitUnits { next: AtomicU64::new(0), cut: AtomicU64::new(u64::MAX) },
         found: Mutex::new(Vec::new()),
-        grow: Grow {
-            requested: AtomicBool::new(false),
-            state: Mutex::new((0, 0, 0)),
-            cv: Condvar::new(),
-        },
+        grow: Grow::new(),
+        launch: Launch::default(),
         done: AtomicBool::new(false),
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
         firsts: matches!(mode, Mode::Cover).then(|| Firsts::new(program.actions.len())),
     };
     let ran = std::thread::scope(|s| {
+        let crew = match crew(s, &shared) {
+            Ok(crew) => crew,
+            Err(message) => return (report(0, 0, 0, internal(message)), false, None),
+        };
         let mut search = Search {
             shared: &shared,
             heap,
             walk: Vm::new(&compiled.code, vars),
-            crew: crew(s, &shared),
+            crew,
             frontiers: Vec::new(),
             steps: Vec::new(),
             distinct: 0,
@@ -1339,7 +1452,7 @@ impl<'a> Search<'a, '_> {
                 && prev_generated <= INLINE_GEN_MAX
                 && prev_level_us <= INLINE_LEVEL_US_MAX
             {
-                *shared.grow.state.lock().expect("the grow lock") = (1, 0, 0);
+                *shared.grow_state() = GrowState::new(1);
                 let mut one = Found::default();
                 expand_level(
                     shared,
@@ -2643,27 +2756,39 @@ impl<'c, 's> Worker<'c, 's> {
 }
 
 /// The workers of a search: a thread each, or the one worker the coordinator runs itself,
-/// which it returns.
+/// which it returns. `Err` if a worker's thread couldn't be made, as when memory runs out:
+/// then the threads made end at once.
 fn crew<'c, 's, 'scope>(
     s: &'scope Scope<'scope, '_>,
     shared: &'c Shared<'s>,
-) -> Option<Worker<'c, 's>>
+) -> Result<Option<Worker<'c, 's>>, String>
 where
     'c: 'scope,
 {
     if threads::inline(shared.workers) {
-        return Some(Worker::new(shared, 0));
+        return Ok(Some(Worker::new(shared, 0)));
     }
     for w in 0..shared.workers {
-        std::thread::Builder::new()
+        let made = std::thread::Builder::new()
             .stack_size(256 << 20)
-            .spawn_scoped(s, move || worker(shared, w))
-            .expect("a worker thread");
+            .spawn_scoped(s, move || worker(shared, w));
+        if let Err(err) = made {
+            shared.launch.open(false);
+            return Err(format!(
+                "{ENGINE_FAILED}: can't start worker {} of {}: {err}",
+                w + 1,
+                shared.workers
+            ));
+        }
     }
-    None
+    shared.launch.open(true);
+    Ok(None)
 }
 
 fn worker(shared: &Shared, w: usize) {
+    if !shared.launch.wait() {
+        return;
+    }
     let mut me = Worker::new(shared, w);
     loop {
         shared.start.wait();
@@ -3202,5 +3327,72 @@ mod hint_tests {
         assert_eq!(first_seen_log2(Some(7_866_982)), 24);
         assert_eq!(first_seen_log2(Some(1 << 23)), 24, "exactly half full is room enough");
         assert_eq!(first_seen_log2(Some(u64::MAX)), MAX_HINTED_LOG2);
+    }
+}
+
+#[cfg(test)]
+mod grow_failure_tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use crate::{Options, Outcome, threads::tests::FAIL_GROW};
+
+    /// Level 2 has 200 × 4,000 states, more than half the seen set a search starts with, so
+    /// the workers grow it in the middle of the level.
+    const WIDE: &str = "
+        struct State { a: Int, b: Int }
+        impl State {
+            action init() -> State { State { a: 0, b: 0 } }
+            action next(self) -> State {
+                if self.a == 0 {
+                    any v in 1..201 { Self { ..self, a: v } }
+                } else if self.b == 0 {
+                    any u in 1..4001 { Self { ..self, b: u } }
+                } else {
+                    self
+                }
+            }
+        }
+        model m { init = State::init; next = State::next; }
+    ";
+
+    /// The outcome of checking `WIDE` with `workers` workers when every grow fails, or `None`
+    /// if the check doesn't end within a minute.
+    fn check_failing_grows(workers: usize) -> Option<Outcome> {
+        let program = spock_types::load("wide.spock", WIDE, Some("m")).expect("the spec loads");
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            FAIL_GROW.set(true);
+            let options =
+                Options { workers, progress: false, max_distinct: None, expected_distinct: None };
+            let _ = send.send(crate::check(&program, &options).outcome);
+        });
+        receive.recv_timeout(Duration::from_secs(60)).ok()
+    }
+
+    #[test]
+    fn a_grow_that_fails_ends_the_check_with_why() {
+        for workers in [1, 2, 4] {
+            for _ in 0..3 {
+                let outcome = check_failing_grows(workers)
+                    .unwrap_or_else(|| panic!("the check hangs with {workers} workers"));
+                let Outcome::Error { message, .. } = &outcome else {
+                    panic!("{workers} workers: expected an error, got {outcome:?}");
+                };
+                assert!(
+                    message.contains("out of memory"),
+                    "{workers} workers: the error names the cause: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn growing_still_works() {
+        let program = spock_types::load("wide.spock", WIDE, Some("m")).expect("the spec loads");
+        let options =
+            Options { workers: 4, progress: false, max_distinct: None, expected_distinct: None };
+        let report = crate::check(&program, &options);
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert_eq!(report.distinct, 1 + 200 + 200 * 4000);
     }
 }

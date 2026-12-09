@@ -437,6 +437,15 @@ pub fn entry_hash(kind: Kind, words: &[Word]) -> u64 {
     crate::hash::words64(seed, words.len(), |i| words[i].raw())
 }
 
+/// A writer's `in_intern` flag while it probes, cleared when dropped.
+struct Probing<'a>(&'a AtomicBool);
+
+impl Drop for Probing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl<'s> StoreWriter<'s> {
     pub fn store(&self) -> &'s Store {
         self.store
@@ -459,8 +468,11 @@ impl<'s> StoreWriter<'s> {
                 store.wait_for_grow();
             }
             arena.in_intern.store(true, Ordering::SeqCst);
+            // Cleared however the probe ends, a panic included: a flag left set would have
+            // the next `grow_live` wait for this writer forever.
+            let probing = Probing(&arena.in_intern);
             if store.growing.load(Ordering::SeqCst) {
-                arena.in_intern.store(false, Ordering::Release);
+                drop(probing);
                 store.wait_for_grow();
                 continue;
             }
@@ -515,7 +527,7 @@ impl<'s> StoreWriter<'s> {
             };
 
             let target_log2 = slots.len().trailing_zeros() + 1;
-            arena.in_intern.store(false, Ordering::Release);
+            drop(probing);
 
             if need_grow && store.grow_live(target_log2).is_err() {
                 can_grow = false;
