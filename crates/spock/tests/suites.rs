@@ -84,22 +84,20 @@ fn actual_reports_survive_grading_and_expected_counterexamples_are_visible() {
         assert_eq!(raw_rows[1]["trace"], rows[1]["trace"]);
         assert_eq!(raw_rows[1]["failures"], rows[1]["failures"]);
     }
-    for spelling in [vec!["test", "--json"], vec!["--json"]] {
-        let output = run(dir.path(), &spelling);
-        assert!(output.status.success(), "{output:?}");
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["version"], 1);
-        assert_eq!(report["passed"], 2);
-        assert_eq!(report["failed"], 0);
-        assert_eq!(report["results"][1]["actual"], "invariant(State::positive)");
-    }
+    // Bare `spock --json` is `spock check --json`: the same actual reports, graded.
+    let bare = run(dir.path(), &["--json"]);
+    assert!(bare.status.success(), "{bare:?}");
+    let bare = rows(&bare);
+    assert_eq!(bare.len(), 2);
+    assert_eq!(bare[1]["outcome"]["kind"], "invariant");
+    assert_eq!(bare[1]["passed"], true);
 }
 
 #[test]
 fn unexpected_success_is_a_failure_without_an_invented_counterexample() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "spec/missing.spock", &SPEC.replace("self.x > 0", "self.x >= 0"));
-    for name in ["check", "prove", "test"] {
+    for name in ["check", "prove"] {
         let output = run(dir.path(), &[name, "--quiet"]);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let text = String::from_utf8_lossy(&output.stdout);

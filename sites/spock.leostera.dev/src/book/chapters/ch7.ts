@@ -504,7 +504,7 @@ a shortest behavior to a state that violates it, 6 states:`,
       id: 'f45b',
       q: ['How can we keep the broken model in the suite as a bug we know about?'],
       a: [
-        'Give it an expectation. `spock check` still prints the whole counterexample, but it and `spock test` count the model as passing, and `--quiet` prints a dot for it.',
+        'Give it an expectation. `spock check` still prints the whole counterexample, but it counts the model as passing, and `--quiet` prints a dot for it.',
       ],
       aCode: {
         look: 'editor',

@@ -62,7 +62,7 @@ impl<'a> Printer<'a> {
     }
 
     pub fn document(&self) -> Doc<'a> {
-        self.sequence(0, self.stream.pieces.len(), 0, Group::Block)
+        self.sequence(0, self.stream.pieces.len(), 0, Group::Block, None)
     }
 
     fn text(&self, piece: Piece, depth: usize) -> Doc<'a> {
@@ -84,49 +84,107 @@ impl<'a> Printer<'a> {
         doc
     }
 
-    fn sequence(&self, start: usize, end: usize, depth: usize, group: Group) -> Doc<'a> {
+    fn sequence(
+        &self,
+        start: usize,
+        end: usize,
+        depth: usize,
+        group: Group,
+        opened: Option<usize>,
+    ) -> Doc<'a> {
         let mut document = self.arena.nil();
         let mut segment = self.arena.nil();
-        let mut previous: Option<usize> = None;
+        let mut previous = None;
         let mut i = start;
+        // A row is independently flattenable. Soft collections and if arms must instead
+        // share the enclosing group's decision, so they do not pack several items per line.
+        let regroup = matches!(group, Group::Block | Group::Rows);
         while i < end {
-            if let Some(left) = previous {
+            if let Some(left) = previous
+                && !self.opens_broken_group(i, end, opened)
+            {
                 let gap = self.gap(left, i, group);
+                if self.nest_after(i) && gap == Gap::Soft {
+                    let rest = self.sequence(i, end, depth + 1, group, None);
+                    segment = segment.append(self.arena.line().append(rest).nest(4));
+                    return document.append(if regroup { segment.group() } else { segment });
+                }
                 if gap == Gap::Line || gap == Gap::Blank {
-                    let newline = self.arena.hardline();
-                    let separator = if gap == Gap::Blank {
-                        // An empty line has no structural indentation of its own.
-                        newline.clone().append(newline).nest(-(depth as isize * 4))
-                    } else {
-                        newline
-                    };
-                    document = document.append(segment.group()).append(separator);
+                    document = document
+                        .append(if regroup { segment.group() } else { segment })
+                        .append(self.separator(gap, depth));
                     segment = self.arena.nil();
                 } else {
                     segment = segment.append(match gap {
                         Gap::Tight => self.arena.nil(),
                         Gap::Space => self.arena.space(),
                         Gap::Soft => self.arena.line(),
-                        Gap::Line | Gap::Blank => self.arena.nil(),
+                        Gap::Line | Gap::Blank => unreachable!("handled forced breaks"),
                     });
                 }
             }
-            let piece = self.stream.pieces[i];
-            if let Kind::Token(token) = piece.kind
-                && let Some(Container { close, style }) = self.layout.tokens[token].container
-                && self.stream.token_pieces[close] < end
-            {
-                let close = self.stream.token_pieces[close];
-                segment = segment.append(self.group(i, close, depth, style));
-                previous = Some(close);
-                i = close + 1;
-            } else {
-                segment = segment.append(self.text(piece, depth));
-                previous = Some(i);
-                i += 1;
-            }
+            let (doc, last) = self.element(i, end, depth, opened);
+            segment = segment.append(doc);
+            previous = Some(last);
+            i = last + 1;
         }
-        document.append(segment.group())
+        document.append(if regroup { segment.group() } else { segment })
+    }
+
+    fn separator(&self, gap: Gap, depth: usize) -> Doc<'a> {
+        let line = self.arena.hardline();
+        if gap == Gap::Blank {
+            // An empty line has no structural indentation of its own.
+            line.clone().append(line).nest(-(depth as isize * 4))
+        } else {
+            line
+        }
+    }
+
+    fn element(
+        &self,
+        piece: usize,
+        end: usize,
+        depth: usize,
+        opened: Option<usize>,
+    ) -> (Doc<'a>, usize) {
+        let Kind::Token(token) = self.stream.pieces[piece].kind else {
+            return (self.text(self.stream.pieces[piece], depth), piece);
+        };
+        let info = self.layout.tokens[token];
+        if opened != Some(token)
+            && let Some(group_end) = info.group_end
+            && self.stream.token_pieces[group_end] < end
+        {
+            let last = self.stream.token_pieces[group_end];
+            let inner_depth = depth + usize::from(info.group_break);
+            let inner = self.sequence(piece, last + 1, inner_depth, Group::Clause, Some(token));
+            let body =
+                if info.group_break { self.arena.hardline().append(inner).nest(4) } else { inner };
+            return (body.group(), last);
+        }
+        if let Some(Container { close, style, .. }) = info.container
+            && self.stream.token_pieces[close] < end
+        {
+            let close = self.stream.token_pieces[close];
+            return (self.group(piece, close, depth, style), close);
+        }
+        (self.text(self.stream.pieces[piece], depth), piece)
+    }
+
+    fn nest_after(&self, piece: usize) -> bool {
+        let Kind::Token(token) = self.stream.pieces[piece].kind else { return false };
+        self.layout.tokens[token].nest_after
+    }
+
+    fn opens_broken_group(&self, piece: usize, end: usize, opened: Option<usize>) -> bool {
+        let Kind::Token(token) = self.stream.pieces[piece].kind else { return false };
+        if opened == Some(token) || !self.layout.tokens[token].group_break {
+            return false;
+        }
+        self.layout.tokens[token].group_end.is_some_and(|group_end| {
+            self.stream.token_pieces.get(group_end).is_some_and(|p| *p < end)
+        })
     }
 
     fn group(&self, open: usize, close: usize, depth: usize, kind: Group) -> Doc<'a> {
@@ -135,11 +193,15 @@ impl<'a> Printer<'a> {
         if close == open + 1 {
             return self.text(first, depth).append(self.text(last, depth));
         }
-        let body = self.sequence(open + 1, close, depth + 1, kind);
+        let body = self.sequence(open + 1, close, depth + 1, kind, None);
         let rows = matches!(kind, Group::Block | Group::Rows);
-        let left = if rows {
+        let clause = kind == Group::Clause;
+        let hug = kind == Group::Tight && self.hugs_struct(open, close);
+        let left = if hug {
+            self.arena.nil()
+        } else if rows {
             self.arena.hardline()
-        } else if kind == Group::Spaced {
+        } else if kind == Group::Spaced || clause {
             self.arena.line()
         } else {
             self.arena.line_()
@@ -153,27 +215,62 @@ impl<'a> Printer<'a> {
             }
             _ => None,
         };
-        let right = if rows || previous.kind == Kind::LineComment {
+        let right = if hug {
+            self.arena.nil()
+        } else if rows || previous.kind == Kind::LineComment {
             self.arena.hardline()
         } else if edge == Some(true) {
             self.arena.nil()
         } else if edge == Some(false) {
             self.arena.space()
-        } else if kind == Group::Spaced {
+        } else if kind == Group::Spaced || clause {
             self.arena.line()
         } else {
             self.arena.line_()
         };
-        self.text(first, depth)
-            .append(left.append(body).nest(4))
+        let doc = self
+            .text(first, depth)
+            .append(if hug { body } else { left.append(body).nest(4) })
             .append(right)
-            .append(self.text(last, depth))
-            .group()
+            .append(self.text(last, depth));
+        // Clause breaks belong to the enclosing `if`, not to a group of their own.
+        if clause { doc } else { doc.group() }
+    }
+
+    /// Parentheses around a breaking record stay on the braces: `(Self {\n ... \n}).probe()`.
+    fn hugs_struct(&self, open: usize, close: usize) -> bool {
+        let Some(token) = self.stream.token(self.stream.pieces[open]) else { return false };
+        if self.stream.tokens[token].tok != Tok::Punct(LParen) {
+            return false;
+        }
+        let mut i = open + 1;
+        let mut saw_name = false;
+        while i < close {
+            let piece = self.stream.pieces[i];
+            let Kind::Token(token) = piece.kind else {
+                i += 1;
+                continue;
+            };
+            if let Some(Container { style, .. }) = self.layout.tokens[token].container
+                && matches!(style, Group::Rows | Group::Spaced)
+                && saw_name
+            {
+                return true;
+            }
+            let tok = &self.stream.tokens[token].tok;
+            if matches!(tok, Tok::Ident(_) | Tok::Keyword(Keyword::SelfValue)) {
+                saw_name = true;
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        false
     }
 
     fn line(&self, right: usize, minimum: Break) -> Gap {
         if self.before[right] == Break::Blank
-            || (minimum != Break::None && self.stream.pieces[right].before_newlines >= 2)
+            || (minimum > Break::Adjacent && self.stream.pieces[right].before_newlines >= 2)
         {
             Gap::Blank
         } else {
@@ -184,7 +281,7 @@ impl<'a> Printer<'a> {
     fn gap(&self, left: usize, right: usize, group: Group) -> Gap {
         let a = self.stream.pieces[left];
         let b = self.stream.pieces[right];
-        if self.before[right] != Break::None {
+        if self.before[right] > Break::Soft {
             return self.line(right, self.before[right]);
         }
         if !matches!(b.kind, Kind::Token(_)) {
@@ -199,6 +296,9 @@ impl<'a> Printer<'a> {
             } else {
                 Gap::Space
             };
+        }
+        if self.before[right] == Break::Soft {
+            return Gap::Soft;
         }
         let (Some(ai), Some(bi)) = (self.stream.token(a), self.stream.token(b)) else {
             return Gap::Space;

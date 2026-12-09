@@ -51,7 +51,8 @@ def raw_command(cmd):
     """Ask check/prove for actual exits; older baseline binaries already return them.
 
     Probe once per executable, so differential runs can compare pre-RFD0021 baselines
-    without sending them an unsupported flag. Never change test/trace grading.
+    without sending them an unsupported flag. Never change trace grading; a run that wants
+    the suite's `expect` grading passes `raw=False` to `run`.
     """
     if len(cmd) < 2 or cmd[1] not in ("check", "prove") or "--ignore-expect" in cmd or "--help" in cmd:
         return cmd
@@ -64,15 +65,16 @@ def raw_command(cmd):
             _RAW[binary] = False
     return [*cmd, "--ignore-expect"] if _RAW[binary] else cmd
 
-def run(cmd, timeout, env=None, max_rss_mb=None):
+def run(cmd, timeout, env=None, max_rss_mb=None, raw=True):
     """Runs cmd in a process group of its own; returns (exit code or 'timeout', stdout, stderr).
 
     On a timeout the whole group is killed, so the z3 processes spock started die with it: z3
     can run past its own :timeout, and killing spock alone leaves it spinning at full CPU.
     With max_rss_mb, the command is also killed once its resident memory passes that many MiB
     (polled every 0.1 s; macOS doesn't enforce `ulimit -v`), and the code is 'rss': a lowering
-    that materializes 2^31 elements reaches 3 GB in 0.2 s (P1-S)."""
-    p = subprocess.Popen(raw_command(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    that materializes 2^31 elements reaches 3 GB in 0.2 s (P1-S). With raw=False, check and
+    prove keep grading `expect` instead of getting --ignore-expect."""
+    p = subprocess.Popen(raw_command(cmd) if raw else cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                          start_new_session=True)
     if max_rss_mb is None:
         try:
@@ -134,6 +136,18 @@ def run_json(cmd, timeout, env=None):
         return report, code, err
     except ValueError:
         return None, code, err
+
+def run_graded_rows(cmd, timeout):
+    """Runs a suite command (`spock check .. --json`) graded by each model's `expect`; returns
+    (its JSON lines as dicts, exit code, stderr). Rows keep `expected` and `passed`."""
+    code, out, err = run(cmd, timeout, raw=False)
+    rows = []
+    for line in out.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    return rows, code, err
 
 def check_only_error(message):
     """An evaluation error that only spock check reports, by design: RFD0009 ("Integer

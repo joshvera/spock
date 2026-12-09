@@ -15,12 +15,12 @@ For a complete project with a spec, an implementation, and a test you can delibe
 
 ## CLI version and model checks
 
-Keep the package and native CLI from the same release or checkout. Registry installation
-currently gives 0.13.0; unreleased main specs may use `exists`, `Nat` and rooted imports
-that older binaries cannot parse. See the [migration guide](../../docs/migration.md).
+This guide targets 0.14.0. Keep the package, native CLI and specs from the same release
+or checkout. Specs using `exists`, `Nat` and rooted imports need the 0.14.0 CLI, not
+0.13.0. See the [migration guide](../../docs/migration.md).
 
-Model-regression checks and runtime conformance answer different questions. On main,
-`spock check` / `prove` / `test` grade `expect`; an expected bug can pass that suite while
+Model-regression checks and runtime conformance answer different questions. In 0.14.0,
+`spock check` / `prove` grade `expect`; an expected bug can pass that suite while
 its actual report remains a violation. The Node `runSpockCheck` and `runSpockProve`
 transports request `--ignore-expect` and return raw actual statuses/reports. They do not
 convert a known counterexample into an implementation pass. `runSpockTrace` and

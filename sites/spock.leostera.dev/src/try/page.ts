@@ -59,7 +59,7 @@ export function playground(): string {
 </header>
 <main class="panes">
   <section class="pane spec" aria-labelledby="file">
-    <div class="pane-head"><h1 id="file">${esc(first.file)}</h1><p id="blurb">${esc(first.blurb)}</p><button id="kept" class="quiet" type="button" hidden>Back to my draft</button></div>
+    <div class="pane-head"><h1 id="file">${esc(first.file)}</h1><p id="blurb">${esc(first.blurb)}</p><span id="format-status" role="status" aria-live="polite"></span><button id="format" class="quiet" type="button" aria-keyshortcuts="Alt+Shift+F" title="Format (Shift+Alt+F). Also formats edits when you leave the editor.">Format</button><button id="kept" class="quiet" type="button" hidden>Back to my draft</button></div>
     <div class="code">
       <div class="gutter" aria-hidden="true"></div>
       <pre class="paint" aria-hidden="true"><code></code></pre>
@@ -71,7 +71,7 @@ export function playground(): string {
     <pre id="output" tabindex="0"><span class="d"><span id="version">spock</span> runs here as WebAssembly, in your browser: the spec is not sent anywhere.
 Check runs the model you pick, as \`spock check --model\` does, and stops at the number of
 distinct states you pick. It reports what the check finds and doesn't grade the model's
-\`expect\`. Esc cancels a check.</span><noscript>
+\`expect\`. Esc cancels a check. Edits autoformat when you leave the editor;\nFormat (Shift+Alt+F) uses the same formatter as \`spock fmt\`.</span><noscript>
 The playground needs JavaScript, to run spock's WebAssembly build.</noscript></pre>
   </section>
 </main>

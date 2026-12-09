@@ -12,7 +12,7 @@ verify the rendered token/trivia stream before returning it. The command discove
 the same project-local `./spec` tree as the other suite commands, supports explicit
 files/directories, and prepares every selected source before writing any of them.
 Keep formatting separate from checking models, proving properties and grading
-`expect`. This is implemented on main after v0.13.0 and not yet released; v0.13.0
+`expect`. This ships in v0.14.0; v0.13.0
 has no `spock fmt`.
 
 ## Guide-level explanation
@@ -25,11 +25,19 @@ spock fmt -                      # stdin to stdout, for editor integrations
 ```
 
 Formatting uses four spaces, LF endings, a final newline for nonempty files and a
-100-column target. Declarations and statement blocks are multiline; short sets,
-maps, records, argument lists and choices can remain compact. It preserves literal
-spelling, parentheses, optional commas, item order and comments. The one explicit
-canonicalization in RFD0019 removes a redundant inner choice wrapper from a bound
-`any`, with strict scope and comment exclusions. It does not sort declarations,
+100-column target. Declarations and statement blocks are multiline. Consecutive
+constants stay on adjacent lines. A variant is one constructor per line. An `if`,
+a record and a list stay on one line when they fit; otherwise the arms, fields or
+items break together. A broken collection gains a trailing comma. A record update
+with fields is always multiline, and a following call stays on the closing
+brace. Multi-element model lists always use one entry per line. Short sets, maps,
+records, argument lists and choices can remain compact. It preserves literal
+spelling, item order and comments. Existing optional commas remain, and multiline
+collections may gain a trailing comma. Redundant parentheses around a literal
+record receiver are removed when `Self { ... }.probe()` parses; parentheses beside
+comments or required by an `if` condition remain. The canonicalization in RFD0019
+removes a redundant inner choice wrapper from a bound `any`, with strict scope
+and comment exclusions. It does not sort declarations,
 rewrite predicates or normalize numeric values.
 
 Missing/empty selections, invalid syntax and I/O errors exit 150. Check mode
@@ -37,6 +45,25 @@ exits 0 when every selected file is formatted and 1 when any needs formatting.
 Stdin cannot be combined with paths; stdin check mode emits no source and returns
 the same 0/1 grading. Type errors and unresolved imports do not prevent formatting:
 the formatter parses each file, not the project or its state space.
+
+### Playground
+
+The playground calls the same formatter through `spock_wasm`'s `format(source)`.
+Edits format when the editor loses focus; Format and Shift+Alt+F request it explicitly.
+Typing and IME composition never trigger formatting. Invalid syntax leaves the buffer
+untouched, with feedback only for an explicit request.
+
+Formatting uses a separate, lazily created Worker, sharing the compiled wasm module
+but not an instance with the checker. Long checks cannot queue ahead of authoring,
+and cancelling a check cannot cancel formatting. A timeout terminates only the
+formatting Worker; the next request can restart it. Replies apply only to the exact
+buffer revision that requested them. Returning focus to the editor cancels an
+automatic edit. Applying formatting preserves scroll and restores focus, provides
+one format undo/redo boundary, repaints highlights and saves the draft. Native
+textarea history is kept, with an explicit format boundary until the next ordinary
+input so WebKit cannot merge formatting with the preceding typing.
+Reports remain visible, but stale source locations cannot jump into a changed buffer.
+No formatting request sends source off the page or invokes a model check.
 
 ## Reference-level explanation
 
@@ -63,7 +90,14 @@ Re-lex and reparse the result and reject it before any write if these invariants
 do not hold. Before layout, RFD0019's narrowly checked canonicalizer may remove
 exactly the three tokens of a redundant inner choice wrapper. It verifies the
 remaining token/trivia stream and parser-sensitive adjacency and reparses; layout
-then preserves that canonicalized source by the same identity guard. Tests
+then preserves that canonicalized source by the same identity guard. Record receiver
+parentheses use the same removal guard and must reparse without them. Trailing
+commas are added only to AST-marked nonempty collections after rendering; ignoring
+only those added comma tokens must recover every original lexeme, comment and
+parser-sensitive edge, and the result must parse. Render again after adding commas
+so their width is measured too; each round adds only missing trailing commas to
+existing collections. In particular, a comma inside a
+quantifier block must not make that block look like a collection. Tests
 additionally cover idempotence, grammar constructs, semantic equivalence of the
 allowed rewrite and the repository's parseable ordinary corpus.
 

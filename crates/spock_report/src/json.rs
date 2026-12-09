@@ -214,6 +214,8 @@ struct Json<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     distinct_by_depth: Option<&'a [u64]>,
     trace: Vec<Step<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    witnesses: Vec<ReachabilityWitness<'a>>,
     /// A branching prefix or an initial state outside a probability region is not a violating run.
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_kind: Option<&'static str>,
@@ -230,6 +232,13 @@ struct Json<'a> {
     /// it, always present.
     #[serde(skip_serializing_if = "Option::is_none")]
     warnings: Option<&'a serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct ReachabilityWitness<'a> {
+    name: &'a str,
+    kind: spock_engine::WitnessKind,
+    trace: Vec<Step<'a>>,
 }
 
 #[derive(Serialize)]
@@ -338,6 +347,15 @@ fn reported(
         seen_set: report.search.as_ref().map(|s| s.seen.as_str()),
         distinct_by_depth: report.search.as_ref().map(|s| &s.distinct_by_depth[..]),
         trace: report.outcome.trace().iter().map(|state| Step { program, state }).collect(),
+        witnesses: report
+            .witnesses
+            .iter()
+            .map(|w| ReachabilityWitness {
+                name: &w.name,
+                kind: w.kind,
+                trace: w.trace.iter().map(|state| Step { program, state }).collect(),
+            })
+            .collect(),
         trace_kind: match report.outcome {
             Outcome::TemporalViolated { ending: Ending::Branch, .. } => Some("branching_prefix"),
             Outcome::TemporalViolated { ending: Ending::Probability, .. } => {
@@ -621,6 +639,7 @@ pub fn spec_error_assessed(
         distinct_by_depth: None,
         trace: Vec::new(),
         trace_kind: None,
+        witnesses: Vec::new(),
         back_to: None,
         back_step: None,
         assessment,

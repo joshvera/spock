@@ -354,6 +354,12 @@ Under `eventually`, a step counts only if it changes the state, as in TLA+'s `<<
 and `next.hr != s.hr` narrows that to `hr`. A step predicate needs `always` or `eventually`
 around it.
 
+To ask about alternative paths instead, `possibly(P)` asks if a target is reachable
+and `possibly_fair(P)` additionally requires a fair continuation after visiting it.
+Both check every initial state; a successful top-level query can show one shortest
+prefix. See [RFD0012](RFD0012-branching-and-bounded-properties.md) for bounds, examples
+and the supported combinations. Neither operator is linear `eventually(P)`.
+
 Fairness says which actions must eventually happen:
 
 ```rust
@@ -398,7 +404,7 @@ model name {
     deadlock = false;              // true by default
     terminal = State::is_done;     // states where stopping isn't a deadlock
     hidden = [State::lose];        // steps a system's traces don't log
-    expect = ok;                   // what `spock test` expects (default: ok)
+    expect = ok;                   // what `spock check` expects (default: ok)
 }
 ```
 
@@ -425,8 +431,8 @@ A model may start from another in the same file with `..base;` first:
 `model bug { ..fixed; const CHECK = false; }` keeps `fixed`'s types, constants and
 settings, and replaces any it sets itself.
 
-On unreleased main, `spock check [PATHS...]`, `spock prove [PATHS...]` and `spock test`
-select every model under `./spec` by default, or under explicit files/directories.
+On unreleased main, `spock check [PATHS...]` and `spock prove [PATHS...]` select every model
+under `./spec` by default, or under explicit files/directories.
 `--model NAME` selects matching names across files; `--filter SUBSTR` narrows `FILE MODEL`.
 A file with several models needs no selector to run them all. `--workers N` is one total
 search/solver budget; its default is `$SPOCK_WORKERS`, otherwise the available cores.
@@ -437,8 +443,8 @@ obligation counts on stderr; quiet and JSON suppress it.
 Default check/prove exits are 0/all expectations match completely, 1/unexpected semantic
 answer, 15/incomplete or unknown, and 150/source/checker/infrastructure error. For raw
 actual-outcome exits (0, 10/assumption, 11/deadlock, 12/invariant, 13/property), pass
-`--ignore-expect`. `--json` emits actual-report JSONL with additive assessment fields;
-`test --json` retains its version-1 aggregate. RFD0021 is the authoritative suite contract;
+`--ignore-expect`. `--json` emits actual-report JSONL with additive assessment fields.
+RFD0021 is the authoritative suite contract;
 [the migration guide](../migration.md) separates main from published 0.13.0 behavior.
 
 `spock trace spec.spock run.jsonl --model name` checks a trace of a system's run against the
@@ -447,12 +453,11 @@ behavior of the model matches the trace, 12/13 for a checked invariant/step-prop
 violation, 14 when none matches, 16 for a matching trace that fails coverage gates, and
 150 for a source/trace/checker error. Trace never grades `expect`.
 
-`spock test [PATHS...]` checks every model in the given `.spock` files and directories in
-parallel, comparing each outcome against its `expect` setting (`ok` by default, or
-`deadlock`, `assumption`, `invariant`, `step_property` or `property`, the last four
-optionally naming one of the model's items, as `expect = invariant(State::safe);`). It
-exits 0 when every model matches and 1 when a case fails; selection/discovery or
-infrastructure failures exit 150. Main's check and prove use the same expectation grading.
+`spock check [PATHS...]` checks every selected model in parallel, comparing each outcome
+against its `expect` setting (`ok` by default, or `deadlock`, `assumption`, `invariant`,
+`step_property` or `property`, the last four optionally naming one of the model's items, as
+`expect = invariant(State::safe);`), and `spock prove` grades the same way. Bare `spock` is
+`spock check` with the same arguments; main removed `spock test` and its 0/1 exits.
 An expected counterexample is a passing regression, not a claim that the model is safe.
 Unknown, unchecked scope and empty proof scope never become complete proof successes.
 
@@ -743,7 +748,7 @@ decision, 2026-11-29).
    known, so this RFD doesn't require them. Should they be required anyway?
 2. **Strings.** Spock has no `String`, because variants and atoms replace every use the
    corpus has. Should it have one?
-3. **Several files (resolved on main).** [RFD0020](RFD0020-rooted-modules.md) specifies
+3. **Several files (resolved in v0.14.0).** [RFD0020](RFD0020-rooted-modules.md) specifies
    rooted, acyclic `use lib/other` module paths, aliases and instantiation givens.
    RFD0005 separately proposes refinement.
 4. **Division.** `/` and `%` round toward zero, as in Rust. TLA+'s `\div` and `%` round

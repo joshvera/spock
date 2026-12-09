@@ -5,6 +5,8 @@
   "scripts": {
     "generate": "bun scripts/generate.ts",
     "test": "bun test",
+    "test:neovim": "node scripts/test-neovim.mjs",
+    "test:grammar": "cd tree-sitter-spock && tree-sitter test",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

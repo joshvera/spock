@@ -123,7 +123,7 @@ impl Actual {
         }
     }
 
-    /// The actual outcome in a few words, as `spock test` writes it.
+    /// The actual outcome in a few words, as a suite's `ok`/`FAIL` line writes it.
     pub(crate) fn describe(&self) -> String {
         match self {
             Actual::NotRun(not) => {

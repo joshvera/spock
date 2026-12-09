@@ -4,7 +4,8 @@
 // `eventually(State::done)` as unchecked, and spock test prints "ok every (proved 3/3
 // obligations)". The property is false: nothing sets done, and check on the concrete
 // sibling two finds it violated (two expects that, and passes).
-// differential.py: P0 TEST-OK-BUT-UNCHECKED.
+// differential.py: P0 TEST-OK-BUT-UNCHECKED. `spock test` is removed; rerun with
+// `spock check FILE`, which grades `expect`: every fails as unchecked, exit 15.
 type Node;
 struct State { s: Set<Node>, done: Bool }
 impl State {

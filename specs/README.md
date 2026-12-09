@@ -5,11 +5,11 @@ Specs written in spock. Most are ports of TLA+ specs in
 config it was ported from.
 
 The corpus deliberately lives in plural `specs/`; the CLI's project default is singular
-`./spec`. Select this corpus explicitly, for example `spock test specs/ --filter hanoi`.
-Current main syntax requires a CLI from the same checkout. For a published 0.13.0 binary,
+`./spec`. Select this corpus explicitly, for example `spock check specs/ --filter hanoi`.
+Use the 0.14.0 CLI with the `v0.14.0` corpus. For a 0.13.0 binary,
 use the `v0.13.0` files instead; see the [migration guide](../docs/migration.md).
 
-Check/prove/test now share selectors and expectation grading. For raw outcomes (including
+Check and prove now share selectors and expectation grading. For raw outcomes (including
 12/13 on expected counterexamples), use `spock check FILE --model NAME --ignore-expect`.
 `spock_oracle` selects this raw interface automatically when the binary supports it;
 its comparison is of actual verdicts and states, not whether a regression was expected.

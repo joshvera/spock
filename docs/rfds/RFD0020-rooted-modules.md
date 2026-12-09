@@ -13,8 +13,8 @@
 once for its whole source graph: `--root DIR` if given, else the entry file's nearest
 ancestor directory named `spec`, else the entry file's own directory. Every module is read
 once, by its file's identity, and a module that uses itself, directly or through others, is
-an error that names the cycle: `b -> lib/a -> b`. This is implemented on main after v0.13.0
-and not yet released; v0.13.0 reads `use m;` next to the importing file (RFD0005).
+an error that names the cycle: `b -> lib/a -> b`. This ships in v0.14.0;
+v0.13.0 reads `use m;` next to the importing file (RFD0005).
 
 ## Motivation
 
@@ -166,7 +166,7 @@ read from `Disk` under `SourceRoot::infer(path)`. The published `load_all_with` 
 using their supplied `Files` reader and `SourceRoot::infer(path)`; they do not retain the
 old importer-relative resolver. The commands make their root with
 `SourceRoot::new` or `SourceRoot::infer_on_disk` and call `load_entry`, so that one root
-reaches `check`, `test`, `prove`, `trace`, `types` and `generate` alike. An in-memory
+reaches `check`, `prove`, `trace`, `types` and `generate` alike. An in-memory
 reader inherits `Files::identity`'s lexical default and never falls back to the disk.
 That default preserves existing read-only implementations for logical paths without aliases.
 Readers with links or aliases must override `identity` to unify aliases and check containment
@@ -207,7 +207,7 @@ names it from the root.
   one `use`, and which one depends on where the importer is. One root, no fallback.
 - **A manifest (`spock.toml`) that names the root:** explicit, and editors could find it,
   but it is a new file format and a dependency, and the root it would name is the one the
-  `spec` rule infers for a project laid out as `spock test` expects. A manifest would
+  `spec` rule infers for a project laid out as `spock check` expects. A manifest would
   change only how the boundary makes a `SourceRoot`.
 - **Recomputing the root per importer** (each file's nearest `spec`): a module used from
   two entries could resolve its own `use`s two ways.

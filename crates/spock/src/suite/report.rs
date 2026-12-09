@@ -1,14 +1,13 @@
 //! Suite reporting (RFD0021). The reporter sees completions but never changes their grading.
 //! Full output shows every actual report, including expected counterexamples. Quiet output
-//! shows completion marks, then unexpected details. JSON stays in discovery order; test's
-//! version-1 aggregate and check/prove's actual report per model are separate wire contracts.
+//! shows completion marks, then unexpected details. JSON is one actual report per model, as
+//! JSON lines in discovery order.
 
 use std::{
     io::{self, Write},
     sync::Mutex,
 };
 
-use serde::Serialize;
 use spock_report::{Sources, json};
 
 use super::{
@@ -22,7 +21,6 @@ pub(crate) enum Output {
     Full,
     Quiet,
     JsonLines,
-    TestJson,
 }
 
 #[derive(Clone, Copy)]
@@ -77,11 +75,6 @@ impl Reporter {
                     writeln!(out, "{}", actual_json(case, run, self.presentation))?;
                 }
             }
-            Output::TestJson => {
-                let report = aggregate(cases, runs, self.presentation.grading, elapsed);
-                serde_json::to_writer_pretty(&mut out, &report)?;
-                writeln!(out)?;
-            }
             Output::Quiet => {
                 if state.marks > 0 {
                     writeln!(out)?;
@@ -120,7 +113,7 @@ impl Reporter {
                 let mut out = io::stdout().lock();
                 write!(out, "{mark}").and_then(|_| out.flush())
             }
-            Output::JsonLines | Output::TestJson => Ok(()),
+            Output::JsonLines => Ok(()),
         };
         if let Err(error) = result {
             state.error = Some(error);
@@ -298,75 +291,4 @@ fn actual_json(case: &Case, run: &CaseRun, presentation: Presentation) -> String
             }
         }
     }
-}
-
-#[derive(Serialize)]
-struct Aggregate {
-    version: u32,
-    passed: usize,
-    failed: usize,
-    seconds: f64,
-    results: Vec<JsonCase>,
-}
-
-#[derive(Serialize)]
-struct JsonCase {
-    spec: String,
-    model: String,
-    passed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expected: Option<String>,
-    actual: String,
-    distinct: u64,
-    generated: u64,
-    depth: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    obligations: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    proved: Option<usize>,
-    seconds: f64,
-    cached: bool,
-}
-
-fn aggregate(cases: &[Case], runs: &[CaseRun], grading: Grading, seconds: f64) -> Aggregate {
-    let results: Vec<_> =
-        cases.iter().zip(runs).map(|(case, run)| aggregate_case(case, run, grading)).collect();
-    let passed = results.iter().filter(|r| r.passed).count();
-    Aggregate { version: 1, passed, failed: results.len() - passed, seconds, results }
-}
-
-fn aggregate_case(case: &Case, run: &CaseRun, grading: Grading) -> JsonCase {
-    let assessment = run.actual.assess();
-    let mut row = JsonCase {
-        spec: case.spec.clone(),
-        model: case.model().unwrap_or("").to_owned(),
-        passed: assessment.passed(grading),
-        expected: assessment.expected.as_ref().map(ToString::to_string),
-        actual: run.actual.describe(),
-        distinct: 0,
-        generated: 0,
-        depth: 0,
-        obligations: None,
-        proved: None,
-        seconds: 0.0,
-        cached: false,
-    };
-    if let Actual::Answered { answer, .. } = &run.actual {
-        match answer {
-            Answer::Checked { report, cached, .. } => {
-                row.distinct = report.distinct;
-                row.generated = report.generated;
-                row.depth = report.depth;
-                row.seconds = report.elapsed.as_secs_f64();
-                row.cached = *cached;
-            }
-            Answer::Symbolic { report, .. } => row.seconds = report.elapsed.as_secs_f64(),
-            Answer::Proved { report, .. } => {
-                row.obligations = Some(report.obligations);
-                row.proved = Some(report.proved);
-                row.seconds = report.elapsed.as_secs_f64();
-            }
-        }
-    }
-    row
 }

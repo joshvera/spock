@@ -5,7 +5,7 @@ Objects and browsers (RFD0011). It checks a spec, or a trace of a system's run a
 spec, from JavaScript, and returns the report `spock check --json` or `spock trace --json`
 prints, by the same code, and if asked, what `spock check` or `spock trace` prints. A check's
 report is the actual one: it grades no `expect`, so it has none of the `expected`,
-`expectation_matched` and `passed` fields `spock check --json` adds on main (RFD0021).
+`expectation_matched` and `passed` fields `spock check --json` adds in 0.14.0 (RFD0021).
 
 ```js
 import { initSync, check } from "./pkg/spock.js";
@@ -18,6 +18,9 @@ const report = check(source, { model: "small", maxDistinct: 200_000 });
 - **`check(source, options)`:** checks a model of `source`, a `.spock` file's text.
   `options`: `path`, the spec's path in the report (`spec.spock` unless given), `model`,
   which a spec with one model needn't name, `maxDistinct`, and `text`.
+- **`format(source)`:** returns the same comment-preserving source as `spock fmt`,
+  without loading imports, selecting a model or exploring states. Invalid syntax throws
+  a `SpockError`, so an editor can leave an incomplete buffer untouched.
 - **`trace(source, trace, options)`:** checks `trace`, JSON lines as `spock trace` reads
   them, against a model of `source` (RFD0008). `options`: `path`, `tracePath`
   (`trace.jsonl` unless given), `model`, `maxStates` and `text`.

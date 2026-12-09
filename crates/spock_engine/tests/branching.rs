@@ -37,6 +37,8 @@ const SOURCE: &str = r#"
         fn ex() -> Temporal { always_branch(possibly_next(State::safe)) }
         fn eg() -> Temporal { potentially_always(|s: State| s.x != 2) }
         fn af() -> Temporal { inevitably(State::goal) }
+        fn fair_goal() -> Temporal { possibly_fair(State::goal) }
+        action bad_action(self) -> State { Self { x: 1 / self.x } }
         fn evaluation_error() -> Temporal { possibly(State::broken) }
         fn linear() -> Temporal { eventually(State::safe) }
         fn linear_false() -> Temporal { eventually(State::goal) }
@@ -66,6 +68,17 @@ const SOURCE: &str = r#"
     model projected { ..base; view = State::goal; properties = [State::af]; }
     model quotient { ..base; symmetry = [Token]; properties = [State::af]; }
     model mixed_false { ..base; properties = [State::recovery, State::linear_false]; }
+    model witnesses_then_failure { ..base; properties = [State::reach_two, State::zero, State::af]; }
+    model bad_fairness {
+        ..base; fairness = [weakly_fair(State::bad_action)]; properties = [State::fair_goal];
+    }
+    model mixed_paths {
+        ..base; fairness = [weakly_fair(State::next)]; properties = [State::fair_goal, State::af];
+    }
+    model fair_quantified {
+        ..base; fairness = [all i in 0..=1 { weakly_fair(|s: State| s.next()) }];
+        properties = [State::fair_goal];
+    }
     model dead { ..base; const INITIAL_TRAP = true; properties = [State::af]; }
 "#;
 
@@ -82,6 +95,7 @@ fn compare(source: &str, model: &str, max_distinct: Option<u64>) -> Report {
     );
     assert_eq!(vm.outcome, machine.outcome);
     assert_eq!(vm.unchecked, machine.unchecked);
+    assert_eq!(vm.witnesses, machine.witnesses);
     vm
 }
 
@@ -105,6 +119,7 @@ fn change_budgets_existential_failures_and_all_initial_states() {
     assert_eq!(compare(SOURCE, "base", None).outcome, Outcome::Ok);
     assert_eq!(compare(SOURCE, "more_bounds", None).outcome, Outcome::Ok);
     let empty = compare(SOURCE, "empty", None);
+    assert!(empty.witnesses.is_empty());
     assert_eq!((empty.distinct, empty.outcome), (0, Outcome::Ok));
     assert_eq!(violated(compare(SOURCE, "one", None), "one"), (vec![0, 1], Ending::Branch));
     assert_eq!(violated(compare(SOURCE, "zero", None), "zero"), (vec![0], Ending::Branch));
@@ -135,13 +150,40 @@ fn errors_and_partial_searches_are_not_verdicts() {
         );
         assert_eq!(refused.unchecked, ["State::af"]);
     }
+    for (model, reason, unchecked) in [
+        ("bad_fairness", "fairness", vec!["State::fair_goal"]),
+        ("mixed_paths", "model fairness", vec!["State::fair_goal", "State::af"]),
+    ] {
+        let r = compare(SOURCE, model, None);
+        assert!(
+            matches!(&r.outcome, Outcome::Error { message, .. } if message.contains(reason)),
+            "{r:?}"
+        );
+        assert_eq!(r.unchecked, unchecked);
+        assert!(r.witnesses.is_empty());
+    }
     let err = compare(SOURCE, "err", None);
     assert!(
         matches!(err.outcome, Outcome::Error { message, .. } if message.contains("State::evaluation_error"))
     );
     let capped = compare(SOURCE, "base", Some(1));
     assert!(matches!(capped.outcome, Outcome::Error { message, .. } if message.contains("limit")));
+    assert!(capped.witnesses.is_empty());
     assert_eq!(capped.unchecked, ["State::recovery", "State::two", "State::linear"]);
+}
+
+#[test]
+fn witnesses_are_not_counterexamples_or_verdicts_for_later_properties() {
+    let r = compare(SOURCE, "witnesses_then_failure", None);
+    assert_eq!(r.unchecked, ["State::af"]);
+    assert_eq!(r.witnesses.len(), 1);
+    assert_eq!(r.witnesses[0].name, "State::reach_two");
+    assert_eq!(r.witnesses[0].trace.len(), 3);
+    assert_eq!(violated(r, "zero"), (vec![0], Ending::Branch));
+
+    let r = compare(SOURCE, "fair_quantified", None);
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert_eq!(r.witnesses[0].trace.len(), 3);
 }
 
 #[test]

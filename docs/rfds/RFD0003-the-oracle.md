@@ -167,7 +167,7 @@ expected violation can exit 0 without changing `outcome`. A raw-outcome consumer
 13/property and 150/error. `spock_oracle` selects that flag when supported and preserves
 older baselines' raw interface. It compares actual reports, not regression grades.
 The following is the underlying version-1 engine payload; CLI assessment fields are
-additive. `spock test --json` is a separate version-1 aggregate contract.
+additive.
 
 ```json
 {
@@ -203,7 +203,13 @@ additive. `spock test --json` is a separate version-1 aggregate contract.
 - `back_step` is that step's `action` and `args`, as a trace entry has them, when the
   behavior loops back to an earlier state. It is left out when the behavior ends stuttering
   or has no `back_to`.
-- `trace` is the counterexample, a shortest one for a safety problem, from an initial state.
+- Successful top-level EF queries may have a separate `witnesses` array. Each item has
+  a property `name`, a `kind` (`reachability` or `fair_reachability`), and a `trace` of
+  steps in the same wire format. It shows one shortest path to the target, not a
+  counterexample; for a fair query the endpoint admits a fair continuation. If there
+  are no witnesses, the key is omitted.
+- On failure, `trace` is a counterexample, or a diagnostic if labelled `trace_kind`
+  (for instance `branching_prefix`). A safety counterexample is a shortest one from Init.
   Each entry has the state, its fields in declared order, the action that reached it
   (`null` for an initial state or when the engine doesn't say), and the action's arguments
   after `self`. The action is the innermost one the step reaches through tail calls on

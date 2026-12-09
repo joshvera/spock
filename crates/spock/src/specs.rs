@@ -1,4 +1,4 @@
-//! Recursive source discovery shared by the suite commands (`check`, `prove`, `test`) and `fmt`.
+//! Recursive source discovery shared by the suite commands (`check`, `prove`) and `fmt`.
 
 use std::{
     fs,

@@ -242,7 +242,7 @@ fn file_symlinks_can_be_checked_but_are_not_replaced_or_followed_for_writes() {
 #[test]
 fn real_checker_results_are_equal_before_and_after_formatting() {
     let dir = tempfile::tempdir().unwrap();
-    let source = "struct State{x:0..=3}impl State{action init()->State{State{x:0}}action next(self)->State{Self{x:(self.x+1)%4}}fn safe(self)->Bool{self.x<3}}model bug{init=State::init;next=State::next;invariants=[State::safe];expect=invariant(State::safe);}";
+    let source = "struct State{x:0..=3,y:Int}impl State{action init()->State{State{x:0,y:0}}action next(self)->State{(Self{..self,x:(self.x+1)%4,y:if self.x==0{0}else{0}}).probe()}fn probe(self)->State{self}fn safe(self)->Bool{self.x<3}}model bug{init=State::init;next=State::next;invariants=[State::safe];expect=invariant(State::safe);}";
     write(dir.path(), "bug.spock", source);
     let peer = source
         .replace("self.x<3", "self.x<=3")

@@ -15,9 +15,9 @@ changes on main. There, a Boolean existential is written `exists` and `any` only
 ([RFD0019](../docs/rfds/RFD0019-choice-and-existentials.md)); `Nat` is a reserved, unbounded
 nonnegative type, so a user alias named `Nat` must be renamed
 ([RFD0018](../docs/rfds/RFD0018-natural-numbers.md)); `use` names a module path from one
-source root ([RFD0020](../docs/rfds/RFD0020-rooted-modules.md)); and `check`, `prove` and
-`test` share discovery and grade `expect`, with `--ignore-expect` for the actual-outcome
-exit codes the papers quote
+source root ([RFD0020](../docs/rfds/RFD0020-rooted-modules.md)); and `check` (which bare
+`spock` runs) and `prove` share discovery and grade `expect`, with `--ignore-expect` for
+the actual-outcome exit codes the papers quote
 ([RFD0021](../docs/rfds/RFD0021-unified-suites-and-proof-progress.md)). See the
 [migration guide](../docs/migration.md). The Lean mechanization adds no theorem for these
 changes ([formal/TypedTLA](../formal/TypedTLA/README.md#scope)).

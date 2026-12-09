@@ -1,5 +1,5 @@
 /**
- * The install guide's "Unreleased: Spock main" section, run against a binary built from main:
+ * The install guide's Spock 0.14.0 section, run against a matching native binary:
  * every behavior it states about `exists`/`any`, `Nat`, rooted `use`, suite grading and proof
  * progress is checked here on small specs, so the guide can't drift from the CLI it describes.
  */
@@ -16,7 +16,7 @@ function spockBin(): string {
   return bin;
 }
 
-const root = mkdtempSync(join(tmpdir(), 'spock-unreleased-'));
+const root = mkdtempSync(join(tmpdir(), 'spock-release-guide-'));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 /** Writes `files` under a fresh project directory and returns it. */
@@ -88,7 +88,7 @@ model lights {
 }
 `;
 
-describe('install guide: unreleased changes on Spock main', () => {
+describe('install guide: Spock 0.14.0 features', () => {
   test('`exists` asks a Boolean question; `any` is rejected there and lists flat arms in actions', () => {
     const dir = project('choice', {
       'flat.spock': LIGHTS('any p: P { self.up(p), self.down(p) }'),
@@ -221,7 +221,7 @@ fn cap() -> Int {
     expect(escape.out).toContain('without `/` first, `.` or `..`');
   });
 
-  test('check, prove and test grade expectations; quiet, raw and JSON modes report the same answers', () => {
+  test('check, bare spock and prove grade expectations; quiet, raw and JSON modes report the same answers', () => {
     const dir = project('suite', { ...SUITE, 'empty/.keep': '' });
 
     const full = spock(dir, 'check');
@@ -240,8 +240,13 @@ fn cap() -> Int {
 
     expect(spock(dir, 'check', '--model', 'surprise', '--ignore-expect').exit).toBe(12);
     expect(spock(dir, 'check', '--model', 'known_bug', '--ignore-expect').exit).toBe(12);
-    expect(spock(dir, 'test').exit).toBe(1);
-    expect(spock(dir, 'test', '--filter', 'bank.spock known').exit).toBe(0);
+    // Bare `spock` is `spock check` with the same arguments; `spock test` is removed.
+    expect(spock(dir).exit).toBe(1);
+    expect(spock(dir, '--filter', 'bank.spock known').exit).toBe(0);
+    const removed = spock(dir, 'test');
+    expect(removed.exit).toBe(2);
+    expect(removed.stdout).toBe('');
+    expect(removed.stderr).toContain('`spock test` was removed; run `spock check` with the same arguments');
     expect(spock(dir, 'check', 'empty').exit).toBe(150);
 
     const lines = spock(dir, 'check', '--json').stdout.trim().split('\n').map((l) => JSON.parse(l));
@@ -252,9 +257,8 @@ fn cap() -> Int {
     ]);
     expect(lines[1].outcome).toEqual({ kind: 'invariant', name: 'State::small' });
 
-    const aggregate = JSON.parse(spock(dir, 'test', '--json').stdout);
-    expect(aggregate.version).toBe(1);
-    expect([aggregate.passed, aggregate.failed]).toEqual([2, 1]);
+    const bare = spock(dir, '--json').stdout.trim().split('\n').map((l) => JSON.parse(l));
+    expect(bare.map((r) => [r.model, r.passed])).toEqual(lines.map((r) => [r.model, r.passed]));
   });
 
   test('proof progress names the model and phase on stderr, and quiet and JSON modes turn it off', () => {

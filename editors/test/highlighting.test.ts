@@ -120,9 +120,11 @@ describe('Spock editor support', () => {
     }
   });
 
-  test('VS Code contributes only declarative language support with real packaged paths', () => {
+  test('VS Code keeps its declarative language support alongside the client', () => {
     const extension = JSON.parse(readFileSync(resolve(root, 'vscode-spock/package.json'), 'utf8'));
-    expect(extension.main).toBeUndefined();
+    expect(extension.main).toBe('./out/extension.js');
+    expect(extension.private).toBe(true);
+    expect(extension.contributes.configuration.properties['spock.server.path'].default).toBe('spock');
     expect(extension.contributes.languages[0].extensions).toEqual(['.spock']);
     expect(extension.contributes.grammars[0].scopeName).toBe('source.spock');
     expect(existsSync(resolve(root, 'vscode-spock', extension.contributes.grammars[0].path))).toBe(true);

@@ -1,0 +1,267 @@
+================================================================================
+Use declarations
+================================================================================
+
+use consensus;
+use lib/paxos/acceptor as acc;
+use lib/queue as q {
+    type Item = Int;
+    const CAPACITY = 2;
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (use_declaration
+    path: (module_path
+      (identifier)))
+  (use_declaration
+    path: (module_path
+      (identifier)
+      (identifier)
+      (identifier))
+    alias: (identifier))
+  (use_declaration
+    path: (module_path
+      (identifier)
+      (identifier))
+    alias: (identifier)
+    givens: (use_givens
+      (type_given
+        name: (type_identifier)
+        type: (type_identifier))
+      (const_given
+        name: (constant_identifier)
+        value: (integer_literal)))))
+
+================================================================================
+Constants
+================================================================================
+
+const N: Int;
+const LIMIT: Nat = 1_000;
+const WIDTH: u8 = 255u8;
+const SPAN: 0..=N = 2;
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (const_declaration
+    name: (constant_identifier)
+    type: (type_identifier))
+  (const_declaration
+    name: (constant_identifier)
+    type: (type_identifier)
+    value: (integer_literal))
+  (const_declaration
+    name: (constant_identifier)
+    type: (type_identifier)
+    value: (fixed_width_literal))
+  (const_declaration
+    name: (constant_identifier)
+    type: (range_type
+      start: (integer_literal)
+      end: (identifier))
+    value: (integer_literal)))
+
+================================================================================
+Type declarations
+================================================================================
+
+type Proc;
+type Pid = 0..N;
+type Inbox = Set<Msg>;
+type Single = Done;
+type Pc = Idle | Read | Write;
+type Msg =
+    | Prepare(Int, Pid)
+    | Promise { ballot: Int, from: Pid, }
+    | Nack
+type Opt = | Only;
+type Args = One(Key) | Two(Key, Val);
+type Point = P { x: Int }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (type_declaration
+    name: (type_identifier))
+  (type_declaration
+    name: (type_identifier)
+    type: (range_type
+      start: (integer_literal)
+      end: (identifier)))
+  (type_declaration
+    name: (type_identifier)
+    type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (type_identifier))))
+  (type_declaration
+    name: (type_identifier)
+    type: (type_identifier))
+  (type_declaration
+    name: (type_identifier)
+    variants: (variant_list
+      (constructor_declaration
+        name: (identifier))
+      (constructor_declaration
+        name: (identifier))
+      (constructor_declaration
+        name: (identifier))))
+  (type_declaration
+    name: (type_identifier)
+    variants: (variant_list
+      (constructor_declaration
+        name: (identifier)
+        payload: (ordered_field_declaration_list
+          (type_identifier)
+          (type_identifier)))
+      (constructor_declaration
+        name: (identifier)
+        payload: (field_declaration_list
+          (field_declaration
+            name: (field_identifier)
+            type: (type_identifier))
+          (field_declaration
+            name: (field_identifier)
+            type: (type_identifier))))
+      (constructor_declaration
+        name: (identifier))))
+  (type_declaration
+    name: (type_identifier)
+    variants: (variant_list
+      (constructor_declaration
+        name: (identifier))))
+  (type_declaration
+    name: (type_identifier)
+    variants: (variant_list
+      (constructor_declaration
+        name: (identifier)
+        payload: (ordered_field_declaration_list
+          (type_identifier)))
+      (constructor_declaration
+        name: (identifier)
+        payload: (ordered_field_declaration_list
+          (type_identifier)
+          (type_identifier)))))
+  (type_declaration
+    name: (type_identifier)
+    variants: (variant_list
+      (constructor_declaration
+        name: (identifier)
+        payload: (field_declaration_list
+          (field_declaration
+            name: (field_identifier)
+            type: (type_identifier)))))))
+
+================================================================================
+Structs and impls
+================================================================================
+
+struct State { pc: Map<Proc, Pc>, log: Seq<(Int, Bool)>, }
+
+impl State {
+    action init() -> State { State { pc: {}, log: [] } }
+    action step(self, p: Proc,) -> State { self }
+    fn ok(self) -> Bool { true }
+    fn twice(x: Int, y: Int) -> Int { x + y }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (struct_declaration
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (field_identifier)
+        type: (generic_type
+          type: (type_identifier)
+          type_arguments: (type_arguments
+            (type_identifier)
+            (type_identifier))))
+      (field_declaration
+        name: (field_identifier)
+        type: (generic_type
+          type: (type_identifier)
+          type_arguments: (type_arguments
+            (tuple_type
+              (type_identifier)
+              (type_identifier)))))))
+  (impl_declaration
+    type: (type_identifier)
+    body: (declaration_list
+      (action_declaration
+        name: (identifier)
+        parameters: (parameters)
+        return_type: (type_identifier)
+        body: (block
+          value: (struct_expression
+            name: (type_identifier)
+            body: (field_initializer_list
+              (field_initializer
+                field: (field_identifier)
+                value: (set_expression))
+              (field_initializer
+                field: (field_identifier)
+                value: (sequence_expression))))))
+      (action_declaration
+        name: (identifier)
+        parameters: (parameters
+          (self_parameter)
+          (parameter
+            name: (identifier)
+            type: (type_identifier)))
+        return_type: (type_identifier)
+        body: (block
+          value: (self)))
+      (function_declaration
+        name: (identifier)
+        parameters: (parameters
+          (self_parameter))
+        return_type: (type_identifier)
+        body: (block
+          value: (boolean_literal)))
+      (function_declaration
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            name: (identifier)
+            type: (type_identifier))
+          (parameter
+            name: (identifier)
+            type: (type_identifier)))
+        return_type: (type_identifier)
+        body: (block
+          value: (binary_expression
+            left: (identifier)
+            right: (identifier)))))))
+
+================================================================================
+Top-level functions and actions
+================================================================================
+
+fn enough() -> Bool { N >= 1 }
+action tick(s: State) -> State { s }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (binary_expression
+        left: (identifier)
+        right: (integer_literal))))
+  (action_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (type_identifier)))
+    return_type: (type_identifier)
+    body: (block
+      value: (identifier))))

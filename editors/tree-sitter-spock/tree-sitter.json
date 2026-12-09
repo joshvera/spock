@@ -1,0 +1,34 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "spock",
+      "camelcase": "Spock",
+      "title": "Spock",
+      "scope": "source.spock",
+      "file-types": ["spock"],
+      "injection-regex": "^spock$",
+      "highlights": "queries/highlights.scm",
+      "locals": "queries/locals.scm",
+      "injections": "queries/injections.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Spock grammar for tree-sitter",
+    "authors": [{ "name": "Leo Ostera" }],
+    "links": { "repository": "https://github.com/leostera/spock" }
+  },
+  "bindings": {
+    "c": false,
+    "go": false,
+    "java": false,
+    "kotlin": false,
+    "node": false,
+    "python": false,
+    "rust": false,
+    "swift": false,
+    "zig": false
+  }
+}

@@ -132,6 +132,16 @@ pub(crate) fn lower_graph(
     })
 }
 
+/// Typechecks `file` and the modules it uses without a model. Abstract types and constants
+/// stay unbound. This is not a check: there is no state space, and a missing model is not an
+/// error. A failure is a syntax, import or declaration error, in source order.
+pub(crate) fn lower_declarations(
+    file: &ast::File,
+    origin: &Origin<'_>,
+) -> Result<ir::Program, Vec<Diagnostic>> {
+    lower_prepared(file, origin, None, true).map(|loaded| loaded.program)
+}
+
 fn lower_files(
     file: &ast::File,
     origin: &Origin<'_>,
@@ -140,7 +150,18 @@ fn lower_files(
 ) -> Result<crate::Loaded, Vec<Diagnostic>> {
     let one = |d: Diagnostic| vec![d];
     let model = resolve_model(file, model).map_err(one)?;
-    let symmetry_site = SymmetrySite::of(file, &model);
+    lower_prepared(file, origin, Some(model), allow_abstract)
+}
+
+fn lower_prepared(
+    file: &ast::File,
+    origin: &Origin<'_>,
+    model: Option<ResolvedModel<'_>>,
+    allow_abstract: bool,
+) -> Result<crate::Loaded, Vec<Diagnostic>> {
+    let one = |d: Diagnostic| vec![d];
+    let checking_model = model.is_some();
+    let symmetry_site = model.as_ref().map(|model| SymmetrySite::of(file, model));
     let graph =
         crate::files::read_graph(file, origin.path, origin.root, origin.files).map_err(one)?;
     let units = units(file, origin.path, &graph).map_err(one)?;
@@ -182,7 +203,9 @@ fn lower_files(
     };
     lowerer.run()?;
     let program = &mut lowerer.program;
-    if let Err(message) = program.probability_model() {
+    // A library has no model to validate. Checking one still rejects a probability shape the
+    // engine would refuse, before the constant order the engine evaluates.
+    if checking_model && let Err(message) = program.probability_model() {
         let span = program.model.span;
         let mut diagnostic = Diagnostic::new(Span { lo: span.lo, hi: span.hi }, message);
         if let Some(path) = program.files.get(span.file as usize) {
@@ -191,13 +214,14 @@ fn lower_files(
         return Err(one(diagnostic));
     }
     crate::order::order_consts(program).map_err(one)?;
-    if let Err(invalid) = program.validate() {
+    if checking_model && let Err(invalid) = program.validate() {
+        let file = program.files.get(invalid.span.file as usize).cloned().unwrap_or_default();
         let span = Span { lo: invalid.span.lo, hi: invalid.span.hi };
-        let d = Diagnostic::new(span, format!("internal error: {invalid}"))
-            .in_file(&program.files[invalid.span.file as usize]);
+        let d = Diagnostic::new(span, format!("internal error: {invalid}")).in_file(&file);
         return Err(vec![d]);
     }
-    let warnings = symmetry_site.warnings(&lowerer.program);
+    let warnings =
+        symmetry_site.map(|site| site.warnings(&lowerer.program)).unwrap_or_default();
     Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect, warnings })
 }
 
@@ -550,7 +574,9 @@ struct Lowerer<'a> {
     units: Vec<Unit<'a>>,
     /// The unit being lowered, whose names unqualified names mean.
     cur: usize,
-    model: ResolvedModel<'a>,
+    /// None when checking declarations only: a library has no model, and authoring still
+    /// typechecks what is written (RFD0023). Checking a model always has one.
+    model: Option<ResolvedModel<'a>>,
     allow_abstract: bool,
     program: ir::Program,
     expect: crate::Expect,
@@ -741,10 +767,21 @@ impl<'a> Lowerer<'a> {
     }
 
     fn model_has_inductive(&self) -> bool {
-        self.model
-            .entries
-            .iter()
-            .any(|e| matches!(e, ast::ModelEntry::Set { key, .. } if key.text == "inductive"))
+        self.model.as_ref().is_some_and(|model| {
+            model
+                .entries
+                .iter()
+                .any(|e| matches!(e, ast::ModelEntry::Set { key, .. } if key.text == "inductive"))
+        })
+    }
+
+    /// The model this check is lowering. Declaration-only checking has none; a caller that
+    /// reaches a model-shaped error without one has mixed the two modes.
+    fn require_model(&self) -> R<&ResolvedModel<'a>> {
+        match &self.model {
+            Some(model) => Ok(model),
+            None => err(Span::default(), "internal error: this check has no model"),
+        }
     }
 
     /// Runs `f` with `unit`'s names, and says that its error is in `unit`'s file.
@@ -819,8 +856,10 @@ impl<'a> Lowerer<'a> {
             });
             return Err(errors);
         }
-        self.in_unit(0, |this| this.lower_model()).map_err(one)?;
-        self.observe_derived().map_err(one)?;
+        if self.model.is_some() {
+            self.in_unit(0, |this| this.lower_model()).map_err(one)?;
+            self.observe_derived().map_err(one)?;
+        }
         self.mark_recursion().map_err(one)
     }
 
@@ -879,7 +918,8 @@ impl<'a> Lowerer<'a> {
 
     fn declare_types(&mut self) -> R<()> {
         let mut atoms_given: HashMap<&'a str, &'a ast::ModelEntry> = HashMap::new();
-        for &entry in &self.model.entries {
+        let entries = self.model.as_ref().map(|model| model.entries.clone()).unwrap_or_default();
+        for &entry in &entries {
             if let ast::ModelEntry::Atoms { ty, .. } = entry
                 && atoms_given.insert(&ty.text, entry).is_some()
             {
@@ -935,20 +975,22 @@ impl<'a> Lowerer<'a> {
                                 self.declare_type_name(&t.name, TypeName::Def(id))?;
                                 continue;
                             }
-                            let msg = if self.model_has_inductive() {
+                            let inductive = self.model_has_inductive();
+                            let model = self.require_model()?;
+                            let msg = if inductive {
                                 format!(
                                     "model {} leaves type {} unbound: bind `type {} = {{a, b}};` \
                                      for `spock check`, or run `spock prove` / `spock check \
                                      --symbolic`",
-                                    self.model.name.text, t.name.text, t.name.text
+                                    model.name.text, t.name.text, t.name.text
                                 )
                             } else {
                                 format!(
                                     "model {} needs atoms for {}: `type {} = {{a, b}};`",
-                                    self.model.name.text, t.name.text, t.name.text
+                                    model.name.text, t.name.text, t.name.text
                                 )
                             };
-                            return err(self.model.name.span, msg);
+                            return err(model.name.span, msg);
                         };
                         let names = atoms.iter().map(|a| a.text.clone()).collect();
                         (&t.name, TypeDefKind::Atoms(names), t.span)
@@ -1640,10 +1682,10 @@ impl<'a> Lowerer<'a> {
     // Constants.
 
     fn declare_consts(&mut self) -> R<()> {
-        let model_name = self.model.name;
         let main_items: Vec<&'a ast::ConstItem> = const_items(self.units[0].file).collect();
         let mut given: HashMap<&'a str, &'a Expr> = HashMap::new();
-        for &entry in &self.model.entries {
+        let entries = self.model.as_ref().map(|model| model.entries.clone()).unwrap_or_default();
+        for &entry in &entries {
             if let ast::ModelEntry::Const { name, value, .. } = entry {
                 let Some(item) = main_items.iter().find(|c| c.name.text == name.text) else {
                     return err(name.span, format!("there's no constant {}", name.text));
@@ -1679,20 +1721,24 @@ impl<'a> Lowerer<'a> {
                             (None, Some(v)) => (Some(*v), unit, true),
                             (None, None) if this.allow_abstract => (None, unit, false),
                             (None, None) => {
-                                let msg = if this.model_has_inductive() {
+                                let inductive = this.model_has_inductive();
+                                let model = this.require_model()?;
+                                let name = model.name.text.clone();
+                                let span = model.name.span;
+                                let msg = if inductive {
                                     format!(
-                                        "model {} leaves constant {} unbound: bind `const {} = \
+                                        "model {name} leaves constant {} unbound: bind `const {} = \
                                          ..;` for `spock check`, or run `spock prove` / `spock \
                                          check --symbolic`",
-                                        model_name.text, item.name.text, item.name.text
+                                        item.name.text, item.name.text
                                     )
                                 } else {
                                     format!(
-                                        "model {} needs a value for {}: `const {} = ..;`",
-                                        model_name.text, item.name.text, item.name.text
+                                        "model {name} needs a value for {}: `const {} = ..;`",
+                                        item.name.text, item.name.text
                                     )
                                 };
-                                return err(model_name.span, msg);
+                                return err(span, msg);
                             }
                         };
                     defs.push(ConstDef { item, unit, value, value_unit, from_model });
@@ -4530,15 +4576,17 @@ impl<'a> Lowerer<'a> {
         settings: &HashMap<&str, &'a Expr>,
         refinements: &[ast::Refinement],
     ) -> R<(ActionId, ActionId, Ty)> {
-        let model = &self.model.name;
+        let (model_text, model_span) = {
+            let model = self.require_model()?;
+            (model.name.text.clone(), model.span)
+        };
         for key in SETTINGS.iter().filter(|key| **key != "assumptions" && **key != "expect") {
             if let Some(e) = settings.get(key) {
                 return err(
                     e.span,
                     format!(
-                        "model {} has no states without init and next, so its {key} would check \
-                         nothing",
-                        model.text
+                        "model {model_text} has no states without init and next, so its {key} \
+                         would check nothing"
                     ),
                 );
             }
@@ -4547,12 +4595,12 @@ impl<'a> Lowerer<'a> {
             return err(
                 r.span,
                 format!(
-                    "model {} has no states without init and next, so refines would check nothing",
-                    model.text
+                    "model {model_text} has no states without init and next, so refines would \
+                     check nothing"
                 ),
             );
         }
-        let span = self.sp(self.model.span);
+        let span = self.sp(model_span);
         let state = match self.types.get("State") {
             Some(TypeName::Def(id))
                 if matches!(self.program.def(*id).kind, TypeDefKind::Struct(_)) =>
@@ -4601,12 +4649,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_model(&mut self) -> R<()> {
-        let model_name = self.model.name;
-        let model_span = self.model.span;
+        let (model_name, model_span, entries) = {
+            let model = self.require_model()?;
+            (model.name, model.span, model.entries.clone())
+        };
         let mut settings: HashMap<&'a str, &'a Expr> = HashMap::new();
         let mut spec = None;
         let mut refinements: &'a [ast::Refinement] = &[];
-        for &entry in &self.model.entries {
+        for &entry in &entries {
             match entry {
                 ast::ModelEntry::Set { key, value, .. } => {
                     if !SETTINGS.contains(&key.text.as_str()) {
@@ -4893,7 +4943,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// `expect = ok | deadlock | assumption[(f)] | invariant[(f)] | step_property[(f)]
-    /// | property[(f)]`: what `spock test` expects the model to produce.
+    /// | property[(f)]`: what a suite (`spock check`, `spock prove`) expects the model to produce.
     fn expect_setting(&self, value: &Expr, m: &ir::Model) -> R<crate::Expect> {
         let help = "expect is `ok`, `deadlock`, `assumption`, `invariant`, `step_property` or \
                     `property`";

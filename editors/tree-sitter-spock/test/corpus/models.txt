@@ -1,0 +1,213 @@
+================================================================================
+Settings, base models, atoms and constants
+================================================================================
+
+model small {
+    ..base;
+    type Proc = {p1, p2, p3,};
+    const N = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [enough];
+    invariants = [State::safe, State::no_overflow];
+    inductive = [State::inv];
+    step_properties = [State::grows];
+    constraints = [State::bounded];
+    step_constraints = [State::fair_step];
+    properties = [State::termination];
+    fairness = [weakly_fair(|s: State| s.next()), all p: Proc { strongly_fair(|s: State| s.step(p)) }];
+    symmetry = [Proc];
+    view = State::view;
+    deadlock = false;
+    terminal = State::is_done;
+    hidden = [State::lose];
+    expect = invariant(State::safe);
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (model_declaration
+    name: (identifier)
+    body: (model_body
+      (model_base
+        name: (identifier))
+      (atoms_entry
+        type: (type_identifier)
+        atoms: (atom_list
+          (identifier)
+          (identifier)
+          (identifier)))
+      (const_entry
+        name: (constant_identifier)
+        value: (integer_literal))
+      (setting
+        name: (identifier)
+        value: (scoped_identifier
+          path: (identifier)
+          name: (identifier)))
+      (setting
+        name: (identifier)
+        value: (scoped_identifier
+          path: (identifier)
+          name: (identifier)))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (identifier)))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (scoped_identifier
+            path: (identifier)
+            name: (identifier))
+          (scoped_identifier
+            path: (identifier)
+            name: (identifier))))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (scoped_identifier
+            path: (identifier)
+            name: (identifier))))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (scoped_identifier
+            path: (identifier)
+            name: (identifier))))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (scoped_identifier
+            path: (identifier)
+            name: (identifier))))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (scoped_identifier
+            path: (identifier)
+            name: (identifier))))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (scoped_identifier
+            path: (identifier)
+            name: (identifier))))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (call_expression
+            function: (identifier)
+            arguments: (arguments
+              (closure_expression
+                parameters: (closure_parameters
+                  (parameter
+                    name: (identifier)
+                    type: (type_identifier)))
+                body: (method_call_expression
+                  receiver: (identifier)
+                  method: (field_identifier)
+                  arguments: (arguments)))))
+          (quantifier_expression
+            binder: (binder
+              pattern: (identifier)
+              type: (type_identifier))
+            body: (block
+              value: (call_expression
+                function: (identifier)
+                arguments: (arguments
+                  (closure_expression
+                    parameters: (closure_parameters
+                      (parameter
+                        name: (identifier)
+                        type: (type_identifier)))
+                    body: (method_call_expression
+                      receiver: (identifier)
+                      method: (field_identifier)
+                      arguments: (arguments
+                        (identifier))))))))))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (identifier)))
+      (setting
+        name: (identifier)
+        value: (scoped_identifier
+          path: (identifier)
+          name: (identifier)))
+      (setting
+        name: (identifier)
+        value: (boolean_literal))
+      (setting
+        name: (identifier)
+        value: (scoped_identifier
+          path: (identifier)
+          name: (identifier)))
+      (setting
+        name: (identifier)
+        value: (sequence_expression
+          (scoped_identifier
+            path: (identifier)
+            name: (identifier))))
+      (setting
+        name: (identifier)
+        value: (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (scoped_identifier
+              path: (identifier)
+              name: (identifier))))))))
+
+================================================================================
+Specs, spec entries and refinements
+================================================================================
+
+spec main {
+    init = State::init;
+    next = State::next;
+    fairness = [];
+}
+
+model impl_checks {
+    spec = consensus::main;
+    refines = [consensus::main via State::as_consensus, other via to_other,];
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (spec_declaration
+    name: (identifier)
+    body: (spec_body
+      (setting
+        name: (identifier)
+        value: (scoped_identifier
+          path: (identifier)
+          name: (identifier)))
+      (setting
+        name: (identifier)
+        value: (scoped_identifier
+          path: (identifier)
+          name: (identifier)))
+      (setting
+        name: (identifier)
+        value: (sequence_expression))))
+  (model_declaration
+    name: (identifier)
+    body: (model_body
+      (spec_entry
+        spec: (scoped_identifier
+          path: (identifier)
+          name: (identifier)))
+      (refines_entry
+        (refinement
+          spec: (scoped_identifier
+            path: (identifier)
+            name: (identifier))
+          map: (scoped_identifier
+            path: (identifier)
+            name: (identifier)))
+        (refinement
+          spec: (identifier)
+          map: (identifier))))))

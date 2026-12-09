@@ -51,7 +51,7 @@ pub(crate) struct ProofSettings {
 }
 
 impl Default for ProofSettings {
-    /// What `spock check` and `spock test` prove abstract models with.
+    /// What `spock check` proves abstract models with.
     fn default() -> Self {
         let defaults = ProveOptions::default();
         ProofSettings {

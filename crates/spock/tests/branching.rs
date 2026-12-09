@@ -39,6 +39,75 @@ fn recovery_is_a_branching_question_even_when_a_gpu_is_requested() {
 }
 
 #[test]
+fn successful_witnesses_replay_with_actions_arguments_and_states() {
+    use serde_json::{Value, json};
+    use std::process::Command;
+    let spec = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/fair_recovery.spock");
+    let check = |model: &str, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_spock"))
+            .args(["check", spec, "--model", model, "--no-cache"])
+            .arg("--ignore-expect")
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("witness.jsonl");
+    for (model, name, kind, dest) in [
+        ("ordinary", "State::can_park", "reachability", 1),
+        ("fair", "State::fair_repair", "fair_reachability", 2),
+    ] {
+        let r = check(model, &["--json", "--gpu"]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(String::from_utf8_lossy(&r.stderr).contains("falling back to CPU"));
+        let r: Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(r["outcome"]["kind"], "ok");
+        assert_eq!((&r["trace"], &r["unchecked"]), (&json!([]), &json!([])));
+        let [w] = r["witnesses"].as_array().unwrap().as_slice() else { panic!("{r}") };
+        assert_eq!(w["name"], name);
+        assert_eq!(w["kind"], kind);
+        let steps = w["trace"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(
+            steps[1],
+            json!({"action":"State::move_to","args":[dest],"state":{"phase":dest}})
+        );
+        let replay = |steps: &[Value]| {
+            std::fs::write(
+                &path,
+                steps.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+            )
+            .unwrap();
+            // Same Init and Next, no graph properties: replay checks the prefix, not fairness.
+            Command::new(env!("CARGO_BIN_EXE_spock"))
+                .args(["trace", spec])
+                .arg(&path)
+                .args(["--model", "plant", "--json"])
+                .output()
+                .unwrap()
+        };
+        let replayed = replay(steps);
+        assert!(replayed.status.success(), "{}", String::from_utf8_lossy(&replayed.stdout));
+        let report: Value = serde_json::from_slice(&replayed.stdout).unwrap();
+        assert_eq!(report["matched"], 2);
+        let mut wrong = steps.clone();
+        wrong[1]["args"] = json!([99]);
+        assert_eq!(replay(&wrong).status.code(), Some(14));
+
+        let human = check(model, &[]);
+        assert!(human.status.success());
+        let text = String::from_utf8(human.stdout).unwrap();
+        assert!(text.contains(&format!("{name}: a shortest path from Init")), "{text}");
+        assert_eq!(text.contains("with a fair continuation"), model == "fair");
+    }
+    let out = check("unfair_parking", &["--json"]);
+    assert_eq!(out.status.code(), Some(13));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["trace_kind"], "branching_prefix");
+    assert!(r.get("witnesses").is_none());
+}
+
+#[test]
 fn smt_does_not_claim_a_branching_result() {
     if !Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()) {
         return;

@@ -1,0 +1,53 @@
+================================================================================
+Line comments
+================================================================================
+
+// a whole line
+const N: Int = 3; // after an item
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (line_comment)
+  (const_declaration
+    name: (constant_identifier)
+    type: (type_identifier)
+    value: (integer_literal))
+  (line_comment))
+
+================================================================================
+Nested block comments
+================================================================================
+
+/* outer /* inner */ still outer */
+const N: Int = /* in /* an */ expression */ 3;
+/**/ /* * / */ /*/ */
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (block_comment)
+  (const_declaration
+    name: (constant_identifier)
+    type: (type_identifier)
+    (block_comment)
+    value: (integer_literal))
+  (block_comment)
+  (block_comment)
+  (block_comment))
+
+================================================================================
+Comment markers inside a block comment
+================================================================================
+
+/* // not a line comment
+   /* model x { } */
+*/
+type T;
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (block_comment)
+  (type_declaration
+    name: (type_identifier)))

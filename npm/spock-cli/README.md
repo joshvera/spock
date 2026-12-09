@@ -14,9 +14,8 @@ No `postinstall` scripts, no `trustedDependencies`, no platform subpackages, and
 
 ## Usage
 
-These installation commands currently select published 0.13.0. The syntax/command changes
-below describe **unreleased main** and require a package built with its matching native
-binary; they are not a new npm release. See the [migration guide](../../docs/migration.md).
+This guide describes **0.14.0**. Keep the npm package, native CLI and specs at the same
+release. See the [migration guide](../../docs/migration.md) when upgrading from 0.13.0.
 
 Run every model recursively under the project's `./spec` directory, in parallel and cached.
 Each model is graded against its `expect`, including expected failures:
@@ -48,12 +47,15 @@ bun run spock check spec/counter.spock --model bug --ignore-expect --json
 bun run spock trace spec/counter.spock run.jsonl --model safe
 bun run spock fmt --check spec/              # formatting only; no model checking
 bun run spock generate spec/counter.spock --model safe --json
+bun run spock init                          # create spock.toml without overwriting
+bun run spock lsp                           # stdio authoring language server
 bun run spock skill                         # print coding-agent SKILL.md
 ```
 
 Full reports retain expected counterexamples. `--quiet` changes presentation, not grading.
 Check/prove `--json` emits actual-report JSONL with `expected`, `expectation_matched` and
-`passed`; test keeps its version-1 aggregate. Use `--ignore-expect` for raw engine exits.
+`passed`; bare `spock` is `spock check`, and `spock test` is removed. Use `--ignore-expect`
+for raw engine exits.
 The default check/prove exits are 0/matched, 1/unexpected, 15/incomplete and 150/error.
 Unknown/unchecked work or an empty proof scope does not become a proof success. A CTI can
 be unreachable; proof progress counts real obligations, not explored states.
@@ -62,7 +64,13 @@ Modules resolve from one containing `spec` root, otherwise the entry directory, 
 explicit `--root DIR`. Boolean quantification uses `exists`; `any` chooses steps. `Nat`
 includes zero, with unbounded SMT arithmetic and explicit CPU i64 overflow limits.
 
-## Save a model-selected regression input (unreleased main)
+`spock init [DIR]` creates a commented `spock.toml`. Bare `spock` and `spock check`
+load the nearest config up to the Git root: `[check].max_distinct` caps exploration and
+`[check].gpu` requests GPU with CPU fallback. CLI flags override fields independently;
+`--config FILE` selects one config and `--no-config` ignores it. Unknown keys are errors.
+Other commands do not load this configuration; it does not relocate `./spec` or imports.
+
+## Save a model-selected regression input
 
 When you want an implementation to exercise a particular behavior, keep the search separate from the model used to check the implementation. For example, a stream model can define `late_replay` as “after three publishes and completion, the late subscriber got the last two and then completion.” Only the search model adds `State::no_late_replay` (the negation of that goal) as an invariant. A counterexample to **that exact invariant** supplies the test inputs. An unrelated violation is not a test case.
 

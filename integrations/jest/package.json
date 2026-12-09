@@ -1,0 +1,18 @@
+{
+  "name": "spock-jest-integration",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Thin Jest helper that checks one observed run with the spock trace CLI. Not published.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "jest --runInBand tests/conformance.test.js",
+    "test:divergence": "jest --runInBand tests/intentional-divergence.test.js",
+    "test:show": "node scripts/show.js"
+  },
+  "devDependencies": {
+    "jest": "30.5.2"
+  }
+}

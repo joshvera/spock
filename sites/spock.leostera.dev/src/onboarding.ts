@@ -8,7 +8,7 @@ import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource }
 export const ORIGIN = 'https://spock.leostera.dev';
 
 export const INSTALL_GUIDE_PATH = '/install.md';
-/** The user-facing guide from the latest release to Spock main's unreleased changes. */
+/** The user-facing guide for upgrading existing specs to Spock 0.14.0. */
 export const MIGRATION_GUIDE = 'https://github.com/leostera/spock/blob/main/docs/migration.md';
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}${INSTALL_GUIDE_PATH} to set up spock in this project.`;
 
@@ -120,10 +120,12 @@ destructive operations, or unbounded work. Ask separately when those are needed.
    needs. A counterexample might reveal a spec error: establish the documented contract
    before calling it an implementation bug.
 3. **Drive the real implementation.** Select and save concrete actions and arguments from
-   the model, excluding predicted state. With released versions, a derived search model
-   can negate a goal as an invariant: accept its counterexample only for that exact named
-   violation, with no unchecked obligations or exceeded limits. Replay against the base
-   conformance model, not the search invariant. Use only features the installed CLI supports.
+   the model, excluding predicted state. Use \`spock generate FILE --model NAME --json\`
+   to list action, guard and write opportunities without searching; add \`--search\` or
+   \`--test ID\` to search within a budget. Keep unreached, unsupported and truncated work
+   visible. Alternatively, a derived search model can negate a goal as an invariant:
+   accept only that exact named violation, with no unchecked obligations or exceeded limits.
+   Replay against the base conformance model, not a search invariant or synthetic probe.
 4. **Turn a discrepancy into a test.** Observe replies and post-state immediately, including
    unchanged neighbors, from the real code — never from model predictions. Minimize the
    failing input, reproduce it on fresh state, and keep the nearest passing control. Confirm
@@ -152,13 +154,13 @@ destructive operations, or unbounded work. Ask separately when those are needed.
 2. Run every spec and model in one command:
 
 \`\`\`sh
-spock test spec/
+spock spec/
 \`\`\`
 
-   \`spock test\` runs concrete models through the compiled model checker and abstract models
-   through \`spock prove\`, caching unchanged results automatically. Passing \`spec/\`
-   explicitly also works with releases that do not default to \`./spec\`. Consult the
-   installed \`spock skill\` before relying on bare commands.
+   Bare \`spock\` is \`spock check\` with the same arguments and defaults to \`./spec\`,
+   recursively. It runs concrete models through the compiled model checker and abstract
+   models through \`spock prove\`, caching unchanged results automatically. Both grade
+   each model's \`expect\`; an expected counterexample is not a claim that the model is safe.
 
 3. Check a single model on CPU, GPU (Metal on macOS / CUDA on Linux), or symbolically:
 
@@ -169,8 +171,8 @@ spock prove spec/protocol.spock --model any_n --triage-depth 6
 spock check spec/protocol.spock --model any_n --symbolic --depth 8
 \`\`\`
 
-   With 0.13.0 these exit with the actual outcome's code. A binary built from main grades
-   them against each model's \`expect\` instead; see the unreleased changes below.
+   In 0.14.0 these grade each model's \`expect\`. Add \`--ignore-expect\` for raw
+   actual-outcome exits, or \`--quiet\` for dots/E and unexpected details.
 
 4. Instrument the real implementation, then connect its logs to the test plugin.
 
@@ -195,7 +197,7 @@ console.info({ action: "cancel", args: [], state: { free: stock.free, held: stoc
 
 5. Check the captured trace against the model:
 
-- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.13", features = ["tracing"] }\`
+- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.14", features = ["tracing"] }\`
   under \`[dev-dependencies]\` (zero production dependency). Hook existing \`tracing\` / \`log\`
   events, OTLP/JSON spans, or JSON logs and enforce coverage with
   \`Coverage::new().require_all_actions().require_all_fields()\`.
@@ -207,22 +209,20 @@ console.info({ action: "cancel", args: [], state: { free: stock.free, held: stoc
 
 ## Keep verifying
 
-Run \`spock test spec/\` whenever a protocol, state machine, or implementation changes. If a
+Run \`spock spec/\` whenever a protocol, state machine, or implementation changes. If a
 trace diverges from the spec, fix the code or update and re-prove the spec first—never weaken
 an invariant to hide a bug. When a modeled action or field changes, update its instrumentation
 and trace test in the same change. Add this rule to the project's \`AGENTS.md\`.
 
-## Unreleased: Spock main after ${EXAMPLES_VERSION}
+## New in Spock ${EXAMPLES_VERSION}
 
-Everything above works with the published ${EXAMPLES_VERSION} release. Spock's main branch has
-changes that no release contains yet. Use them only with a binary built from main whose
-\`spock skill\` describes them, or in a project that explicitly targets a main checkout. The
-[migration guide](${MIGRATION_GUIDE}) covers moving existing specs.
+These features ship in ${EXAMPLES_VERSION}. Keep the CLI and specs at the same release;
+the [migration guide](${MIGRATION_GUIDE}) covers moving existing 0.13.0 specs.
 
 - **\`exists\` and \`any\`.** \`exists x: T { .. }\` is the Boolean "there is" quantifier. \`any\`
-  only chooses steps in actions; main rejects it in a \`Bool\` expression. One binder can list
+  only chooses steps in actions; 0.14.0 rejects it in a \`Bool\` expression. One binder can list
   several arms: \`any p: Proc { self.a(p), self.b(p) }\` takes either step for each \`p\`, from
-  the same state. ${EXAMPLES_VERSION} has no \`exists\` and writes the Boolean question with \`any\`.
+  the same state. 0.13.0 has no \`exists\` and writes the Boolean question with \`any\`.
 - **\`Nat\`.** \`0, 1, 2, …\`, including zero. \`+\`, \`*\`, \`/\` and \`%\` of two naturals give a
   \`Nat\`; subtraction and negation give an \`Int\`. An \`Int\` crossing into a \`Nat\` (or
   \`.to_nat()\`) is checked: a negative value is an error, never clamped or wrapped.
@@ -234,29 +234,46 @@ changes that no release contains yet. Use them only with a binary built from mai
   nearest ancestor directory named \`spec\`, else the entry file's own directory. Items take
   the last segment's prefix, \`ledger::Account\`, or an alias: \`use lib/ledger as l;\`.
   Absolute paths, \`..\`, symlinks that escape the root and import cycles are errors; shared
-  dependencies are fine. In ${EXAMPLES_VERSION}, \`use name;\` reads \`name.spock\` next to the importing file.
-- **One suite for \`check\`, \`prove\` and \`test\`.** Each takes files or directories (by
-  default \`./spec\`, recursively, as bare \`spock\` does), an exact \`--model NAME\` across
-  files, a substring \`--filter\`, and one total \`--workers N\` budget (else \`SPOCK_WORKERS\`,
-  else one per core). Each model is graded against its \`expect\`, \`ok\` by default. Exit 0
-  means every model matched and 1 that one gave an unexpected answer; \`check\` and \`prove\`
-  exit 15 for unknown or incomplete solver work and 150 for errors or an empty selection.
+  dependencies are fine. In 0.13.0, \`use name;\` reads \`name.spock\` next to the importing file.
+- **One suite for \`check\` and \`prove\`.** Each takes files or directories (by default
+  \`./spec\`, recursively), an exact \`--model NAME\` across files, a substring \`--filter\`,
+  and one total \`--workers N\` budget (else \`SPOCK_WORKERS\`, else one per core). Bare
+  \`spock\` is \`spock check\` with the same arguments. \`spock test\` is removed: run
+  \`spock check\` with the same arguments. Each model is graded against its \`expect\`, \`ok\`
+  by default. Exit 0 means every model matched, 1 that one gave an unexpected answer, 15
+  unknown or incomplete solver work and 150 errors or an empty selection.
   Unknown and unchecked results, errors, and proofs with no obligations never match.
   - Full output prints every report, including counterexamples a model expects.
     \`--quiet\` prints \`.\` or \`E\` per model, then the unexpected details and a summary.
   - \`--ignore-expect\` gives raw actual-outcome exits (12 for a violated invariant, and so
     on), for debugging and oracle comparisons.
   - \`spock check --json\` and \`spock prove --json\` print one report per model as JSON lines,
-    with \`expected\`, \`expectation_matched\` and \`passed\`. \`spock test --json\` keeps its
-    version-1 aggregate document.
-  - In ${EXAMPLES_VERSION}, \`check\` and \`prove\` exit with the raw outcome codes and bare \`spock\`
+    with \`expected\`, \`expectation_matched\` and \`passed\`.
+  - In 0.13.0, \`check\` and \`prove\` exit with the raw outcome codes and bare \`spock\`
     tests the current directory.
 - **Proof progress.** \`spock prove\` shows each model's phase and elapsed time on stderr and,
   once its obligations are planned, how many have finished. It counts obligations, never
   states; \`--quiet\` and \`--json\` turn it off. A counterexample to induction may start in an
-  unreachable state. It never matches \`expect = invariant(..)\`, even when triage reaches its
-  pre-state (\`spock prove\` exits 15): that expectation needs a reachable violation, which
-  \`spock check\` shows on a finite model.
-- **\`spock fmt\`** formats specs (by default \`./spec\`); \`spock fmt --check\` exits 1 if any
-  would change.
+  unreachable state. A consecution CTI never matches \`expect = invariant(..)\`, even when
+  triage reaches its pre-state (\`spock prove\` exits 15). A matching initiation failure
+  is a reachable violation; a finite \`spock check\` can also exhibit one.
+- **\`spock fmt\`** formats specs and helper libraries (by default \`./spec\`);
+  \`spock fmt --check\` exits 1 if any would change. \`spock fmt -\` formats stdin.
+  Comments are preserved; variants are vertical, small \`if\` expressions stay compact,
+  record updates with fields and multi-element model property lists are multiline.
+  Invalid syntax prevents batch writes; formatting is not a model check.
+- **\`spock init\` and project defaults.** \`spock init [DIR]\` creates a commented
+  \`spock.toml\` without overwriting. Set \`[check].max_distinct\` to cap exploration and
+  \`[check].gpu = true\` to try GPU with CPU fallback. Bare \`spock\` and \`spock check\`
+  load the nearest config up to the Git root. Explicit flags override each field;
+  \`--config FILE\` selects one file and \`--no-config\` opts out. Unknown keys are errors.
+  Other commands do not load this config, and it does not relocate \`./spec\` or imports.
+- **Authoring tools.** \`spock lsp\` supplies compiler diagnostics, hover, inlay types,
+  formatting, symbols and definitions without model checking or proving. Neovim install:
+  \`return { { "leostera/spock", lazy = false } }\`. Tree-sitter and regex highlighting
+  work without the CLI. The repository's VS Code extension is not on the Marketplace.
+- **Ten test-runner demos.** The [integration examples](https://github.com/leostera/spock/tree/v${EXAMPLES_VERSION}/integrations)
+  cover Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift. They are
+  unpublished examples, not new integration packages; each checks independently observed
+  implementation state with \`spock trace\`.
 `;

@@ -1,0 +1,56 @@
+================================================================================
+Let and require statements
+================================================================================
+
+action step(self) -> State { let x = 1; let (a, b): (Int, Int) = (x, 2); require a < b; require let Some(v) = self.slot; let Promise { ballot, .. } = self.last; Self { ..self, x: v } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (action_declaration
+    name: (identifier)
+    parameters: (parameters
+      (self_parameter))
+    return_type: (type_identifier)
+    body: (block
+      (let_statement
+        pattern: (identifier)
+        value: (integer_literal))
+      (let_statement
+        pattern: (tuple_pattern
+          (identifier)
+          (identifier))
+        type: (tuple_type
+          (type_identifier)
+          (type_identifier))
+        value: (tuple_expression
+          (identifier)
+          (integer_literal)))
+      (require_statement
+        condition: (binary_expression
+          left: (identifier)
+          right: (identifier)))
+      (require_let_statement
+        pattern: (tuple_struct_pattern
+          type: (identifier)
+          (identifier))
+        value: (field_expression
+          value: (self)
+          field: (field_identifier)))
+      (let_statement
+        pattern: (struct_pattern
+          type: (identifier)
+          (field_pattern
+            name: (field_identifier))
+          (remaining_field_pattern))
+        value: (field_expression
+          value: (self)
+          field: (field_identifier)))
+      value: (struct_expression
+        name: (type_identifier)
+        body: (field_initializer_list
+          (base_field_initializer
+            (self))
+          (field_initializer
+            field: (field_identifier)
+            value: (identifier)))))))

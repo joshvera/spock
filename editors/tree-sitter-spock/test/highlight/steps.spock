@@ -1,0 +1,19 @@
+impl State {
+    action next(self) -> State {
+        any p: Proc {
+//      ^ keyword.operator
+//          ^ variable
+//             ^ type
+            { require self.pc[p] == Idle; self.start(p) },
+//                         ^ variable.member
+//                               ^ operator
+//                                  ^ constructor
+//                                             ^ function.method.call
+            random ack in {false, true} { Self { ..self, acked: ack } },
+//          ^ keyword.operator
+//                 ^ variable
+//                     ^ keyword.operator
+//                                                       ^ variable.member
+        }
+    }
+}

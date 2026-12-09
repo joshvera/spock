@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use serde::Serialize;
 
 use spock_ir::{
-    Action, ActionId, BinOp, Builtin, Domain, Expr, ExprKind, Fairness, FnId, Function, Local,
+    Action, BranchOp, ActionId, BinOp, Builtin, Domain, Expr, ExprKind, Fairness, FnId, Function, Local,
     LocalId, Model, PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
 };
 
@@ -138,11 +138,17 @@ impl Needs {
         let symmetry = !model.symmetry.is_empty();
         let constraints = !model.constraints.is_empty() || !model.step_constraints.is_empty();
         let fairness = !model.fairness.is_empty();
+        // `possibly_fair` reads the model's fairness (RFD0012); the other path operators
+        // would silently ignore it, so fairness refuses only a model that uses one of those.
+        let unfair_paths = model.properties.iter().any(|p| match &p.formula {
+            Temporal::Branch(f) => f.path_ops().any(|op| !matches!(op, BranchOp::PossiblyFair(_))),
+            _ => false,
+        });
         match self {
             Needs::Liveness if symmetry && renames => Some(Setting::Symmetry),
             Needs::Liveness | Needs::Probability => None,
             Needs::Branching if symmetry => Some(Setting::Symmetry),
-            Needs::Branching if fairness => Some(Setting::Fairness),
+            Needs::Branching if fairness && unfair_paths => Some(Setting::Fairness),
             Needs::Branching if constraints => Some(Setting::Constraints),
             Needs::Branching => None,
             Needs::Past if symmetry => Some(Setting::Symmetry),
@@ -354,7 +360,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live.properties.push(Liveness { name, locals, parts: liveness });
         }
     }
-    if !live.properties.is_empty() {
+    if !live.properties.is_empty() || branch.uses_fair_paths() {
         for fairness in &program.model.fairness {
             let fair = fair(&mut lowered, fairness, &mut live.fns);
             live.fairness.push(fair);

@@ -1,0 +1,69 @@
+use lib/queue as q;
+// <- keyword.import
+//  ^ module
+//     ^ punctuation.delimiter
+//      ^ module
+//            ^ keyword.import
+//               ^ module
+const CAPACITY: Nat = 1_000;
+// <- keyword
+//    ^ constant
+//              ^ type.builtin
+//                  ^ operator
+//                    ^ number
+//                         ^ punctuation.delimiter
+type Visitor;
+// <- keyword.type
+//   ^ type
+type Pc = | Idle | Busy(u8) | Done { at: i64 };
+//   ^ type
+//        ^ punctuation.delimiter
+//          ^ constructor
+//                 ^ constructor
+//                      ^ type.builtin
+//                                   ^ variable.member
+//                                       ^ type.builtin
+struct State { inside: Set<Visitor>, ticks: u64 }
+// <- keyword.type
+//     ^ type
+//             ^ variable.member
+//                     ^ type.builtin
+//                        ^ punctuation.bracket
+//                         ^ type
+//                                ^ punctuation.bracket
+//           ^ punctuation.bracket
+impl State {
+// <- keyword.type
+//   ^ type
+    action enter(self, who: Visitor) -> State {
+//  ^ keyword.function
+//         ^ function
+//               ^ variable.builtin
+//                     ^ variable.parameter
+//                                   ^ operator
+        require !(who in self.inside);
+//      ^ keyword
+//              ^ operator
+//                ^ variable
+//                    ^ keyword.operator
+//                       ^ variable.builtin
+//                            ^ variable.member
+        Self { ..self, ticks: self.ticks.wrapping_add(1u64) }
+//      ^ type.builtin
+//             ^ operator
+//                     ^ variable.member
+//                                       ^ function.method.call
+//                                                    ^ number
+    }
+    fn safe() -> Temporal { always(State::fits) }
+//  ^ keyword.function
+//     ^ function
+//               ^ type.builtin
+//                          ^ function.builtin
+//                                 ^ type
+//                                      ^ punctuation.delimiter
+//                                        ^ function
+    fn soon() -> Temporal { within(2) { eventually(State::fits) } }
+//                          ^ function.builtin
+//                                 ^ number
+}

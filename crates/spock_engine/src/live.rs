@@ -42,12 +42,15 @@ use spock_ir::FnId;
 
 use crate::{
     code::Param,
-    properties::{Formula, Live},
+    properties::{Fair, Formula, Live},
     rt::{Error, Heap},
     store::Store,
     vm::Vm,
     word::Word,
 };
+
+mod continuations;
+pub(crate) use continuations::Continuations;
 
 /// The states the search found and the steps between them, by the states' numbers.
 pub(crate) struct Graph {
@@ -303,11 +306,15 @@ impl Planner {
     }
 }
 
-/// The plan for checking `live`: its parts, in order, and the predicates they need.
-pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
-    let mut planner = Planner { what: "the fairness".to_owned(), ..Planner::default() };
+/// Instantiate the model clauses (including quantified actions) for either path logic.
+fn model_fairness(
+    clauses: &[Fair],
+    planner: &mut Planner,
+    env: &mut Env,
+) -> Result<Vec<FairInstance>, Error> {
+    planner.what = "the fairness".to_owned();
     let mut fair = Vec::new();
-    for f in &live.fairness {
+    for f in clauses {
         let mut args = vec![Word::FALSE; f.locals];
         let mut all = Vec::new();
         combinations(&f.binders, &mut args, env, &mut all)?;
@@ -323,6 +330,13 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             });
         }
     }
+    Ok(fair)
+}
+
+/// The plan for checking `live`: its parts, in order, and the predicates they need.
+pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
+    let mut planner = Planner::default();
+    let fair = model_fairness(&live.fairness, &mut planner, env)?;
     let mut parts = Vec::new();
     planner.formula = true;
     for property in &live.properties {
@@ -342,10 +356,20 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             parts.push(Part { name: property.name.clone(), automaton, fair: part_fair });
         }
     }
-    let Planner { states, steps, formula_states, formula_steps, .. } = planner;
-    let (formula_states, formula_steps) =
-        (formula_states.into_iter().collect(), formula_steps.into_iter().collect());
-    Ok(Plan { parts, states, steps, formula_states, formula_steps })
+    Ok(planner.finish(parts))
+}
+
+impl Planner {
+    fn finish(self, parts: Vec<Part>) -> Plan {
+        let Self { states, steps, formula_states, formula_steps, .. } = self;
+        Plan {
+            parts,
+            states,
+            steps,
+            formula_states: formula_states.into_iter().collect(),
+            formula_steps: formula_steps.into_iter().collect(),
+        }
+    }
 }
 
 /// A predicate-only plan for CTL and past safety. The workers use the same

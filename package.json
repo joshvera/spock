@@ -1,0 +1,9 @@
+{
+  "name": "spock-maintenance",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "release": "bun scripts/release.ts",
+    "test:release": "bun test ./scripts/release/ ./.github/scripts/"
+  }
+}

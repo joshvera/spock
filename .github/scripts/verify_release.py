@@ -32,7 +32,7 @@ ARCHIVES = {f"spock-{t}.{'zip' if 'windows' in t else 'tar.gz'}" for t in TARGET
 SUMS = "SHA256SUMS.txt"
 NPM = ("spock-cli", "vitest-spock")
 CRATES = ("spock-cli", "spock_cache", "spock_check", "spock_engine", "spock_gpu",
-          "spock_ir", "spock_report", "spock_smt", "spock_syntax", "spock_trace", "spock_types")
+          "spock_ir", "spock_lsp", "spock_report", "spock_smt", "spock_syntax", "spock_trace", "spock_types")
 MIB = 1024 * 1024
 
 
@@ -222,13 +222,12 @@ def smoke_native(version, sha, native, work):
     require(run("--version") == f"spock {version}", "wrong binary version")
     spec = work / "recovery_routes.spock"
     get(f"https://raw.githubusercontent.com/{REPO}/{sha}/examples/{spec.name}", spec, 64 * 1024)
-    report = json.loads(run("test", spec.name, "--json", "--workers", "1", "--max-distinct", "100", "--no-cache"))
-    expected = {"every_site_recoverable": "ok", "can_wait_forever": "ok",
-                "recovery_not_inevitable": "property(State::must_recover)"}
-    cases = report["results"]
-    require(report["version"] == 1 and report["passed"] == len(expected) and report["failed"] == 0
-            and len(cases) == len(expected) and all(c["passed"] is True for c in cases)
-            and {c["model"]: c["actual"] for c in cases} == expected,
+    out = run("check", spec.name, "--json", "--workers", "1", "--max-distinct", "100", "--no-cache")
+    cases = [json.loads(line) for line in out.splitlines()]
+    expected = {"every_site_recoverable": {"kind": "ok"}, "can_wait_forever": {"kind": "ok"},
+                "recovery_not_inevitable": {"kind": "property", "name": "State::must_recover"}}
+    require(len(cases) == len(expected) and all(c["passed"] is True for c in cases)
+            and {c["model"]: c["outcome"] for c in cases} == expected,
             "branching smoke sample did not match the expected three outcomes")
     print(f"macOS ARM64 vendor bytes identical; spock {version}; branching sample 3/3", flush=True)
 

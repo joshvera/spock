@@ -9,8 +9,8 @@ spock is a modern, statically typed, natively compiled model checking and proof 
 A spec says what state a system has and which steps it may take. `spock check` tries every
 behavior of a model of the spec, and reports the shortest one that breaks an invariant or a
 property. `spock prove` proves invariants by induction across unbounded types and constants.
-`spock` (or `spock test`) runs a directory of models in parallel against each model's
-`expect` (including bug models and unbounded proofs). `spock trace` checks a log of a real
+`spock` (bare, the same as `spock check`) runs a directory of models in parallel against
+each model's `expect` (including bug models and unbounded proofs). `spock trace` checks a log of a real
 run against the spec and its invariants. A separate parity oracle compares actual answers
 with TLC on the translated corpus; historical runs do not validate a newer build by themselves.
 
@@ -20,26 +20,26 @@ with TLC on the translated corpus; historical runs do not validate a newer build
 $ cargo install --locked spock-cli
 ```
 
-That command installs the published release. The main-only sections and `Nat` example
-below need a CLI built from the matching checkout; do not mix them with a 0.13.0 binary.
+This skill targets Spock 0.14.0. Keep the CLI and specs at that release; do not mix the
+`Nat`, `exists` or rooted-import examples below with a 0.13.0 binary.
 
 Or from npm / Bun (prebuilt binaries for macOS, Linux and Windows): `bun add -D spock-cli`
 and then `bun run spock`.
 
-The command is `spock`. Bare `spock` runs `spock test` recursively under `./spec`.
-On main, `spock check`, `spock prove` and `spock test` share recursive file/directory
+The command is `spock`. Bare `spock` runs `spock check` recursively under `./spec`.
+In 0.14.0, `spock check` and `spock prove` share recursive file/directory
 selection, exact `--model`, substring `--filter`, one total `--workers` budget and grading
 against `expect`. Full output includes expected failing traces; `--quiet` prints dots/E,
 then unexpected details and a summary. Check/prove `--json` emits actual reports as JSON
-lines with `expected`, `expectation_matched` and `passed`; test keeps its version-1 aggregate.
+lines with `expected`, `expectation_matched` and `passed`. `spock test` was removed:
+use `spock check` with the same arguments.
 Use `--ignore-expect` for raw actual-outcome exits in debugging and oracle comparisons.
 Unknown, unchecked, empty proof scope and errors do not pass expectation grading.
 Proof progress reports phases, elapsed time and real obligation counts on stderr, never
 states explored; quiet/JSON suppress it. An induction CTI may be unreachable, not a bug.
-These suite changes, `Nat`, `exists` and rooted imports are not in published 0.13.0.
+These suite changes, `Nat`, `exists` and rooted imports are new in 0.14.0.
 `spock skill` prints this file. `spock check --help`, `spock prove --help`,
-`spock test --help`, `spock trace --help`, `spock generate --help` and `spock fmt --help`
-list every option. [Moving from 0.13.0 to main](../../docs/migration.md) explains the syntax,
+`spock trace --help`, `spock generate --help` and `spock fmt --help` list every option. [Moving from 0.13.0 to 0.14.0](../../docs/migration.md) explains the syntax,
 import and exit-code migration.
 
 ## Work in this order
@@ -252,7 +252,7 @@ For wrapping rather than checked addition, write `n.wrapping_add(1u8)` on a `u8`
 Fixed-width operations, bitwise operators and shifts preserve their type; enumerate
 an explicit set, not the full type. The CPU VM and machine-code paths are supported;
 SMT and packed GPU lowering are not. JSON uses `{"type":"u8","value":"255"}` rather
-than a number. Try `spock test specs/packet_sequence.spock`.
+than a number. Try `spock check specs/packet_sequence.spock`.
 
 ### Functions and actions
 
@@ -349,8 +349,14 @@ initial state** on the complete graph. `possibly(P)` means some path reaches `P`
 remains possible at every reachable state, not that every run recovers. `possibly_next(P)`
 requires one step that actually changes the state. `within(2) { inevitably(P) }` allows at
 most two state changes, not two seconds or two checks. A deadlock outside `P` fails even
-with a large bound. Try `spock test specs/recovery_choices.spock`. For the supported
+with a large bound. Try `spock check specs/recovery_choices.spock`. For the supported
 fragment and restrictions see RFD0012. These operators are available starting in v0.13.0.
+
+In 0.14.0, `possibly_fair(P)` asks for a path to P that can **continue fairly**.
+Try `spock check specs/fair_recovery.spock --model fair --json`. Successful top-level
+`possibly` and `possibly_fair` queries show one shortest prefix in `witnesses`, not
+in the counterexample `trace`. Every initial is checked even though only one example
+is shown. The prefix alone does not prove an infinite run is fair.
 
 To check a history, write `always(State::shipped ==> once(State::signed))`. The sign-off
 must have happened on the very path that shipped the item. `since(P, Q)` starts at Q;
@@ -364,7 +370,7 @@ For a finite random choice, write `random x in SET { STATE_EXPR }` in a direct a
 `next`. A scheduler picks an arm of `any`; it does not pick the outcome of a draw.
 Ask `almost_surely(eventually(State::delivered))` about every scheduler, or
 `positively_all` / `positively_exists` about a positive chance. No weights or sampling:
-`spock test specs/retrying_delivery.spock` contrasts retry, parking, and permanent loss.
+`spock check specs/retrying_delivery.spock` contrasts retry, parking, and permanent loss.
 
 ## Models
 
@@ -387,7 +393,7 @@ A model picks the values to check with and what must hold. A file may have sever
 | `deadlock = false;` | a state with no step isn't a violation; it is by default |
 | `terminal = State::is_done;` | valid terminal states (`fn(self) -> Bool`) when `deadlock` is true |
 | `hidden = [State::lose];` | steps that a system's traces don't log |
-| `expect = invariant(State::safe);` | what `spock test` expects (`ok` by default) |
+| `expect = invariant(State::safe);` | what `spock check` expects (`ok` by default) |
 | `spec = main;`, `refines = [other::main via State::as_other];` | see Refinement, below |
 
 - **Model inheritance.** Start a bug or variant model from a base model with `..fixed;`
@@ -410,7 +416,7 @@ A model picks the values to check with and what must hold. A file may have sever
 - **Inductive invariants and unbounded proof models.** Set `inductive = [State::inv1, ..];`
   when an inductive invariant is stronger than `invariants`. Models checked by `spock prove`
   or `spock check --symbolic` may leave abstract types (`type RM;`) and constants
-  (`const N: Int;`) unbound to prove safety for all sizes. `spock` / `spock test`
+  (`const N: Int;`) unbound to prove safety for all sizes. `spock check` (and bare `spock`)
   automatically dispatches models with unbound types or constants to `spock prove` (matching
   `expect`, and requiring `deadlock = false;` and no unchecked liveness properties to pass
   `expect = ok`), so finite checks and unbounded proofs can live side by side in one `.spock`
@@ -420,27 +426,48 @@ A model picks the values to check with and what must hold. A file may have sever
 
 ## Formatting
 
-`spock fmt` uses four spaces, a 100-column target and LF endings. It preserves comments,
+`spock fmt` uses four spaces, a 100-column target and LF endings. Variants are vertical;
+small `if` expressions stay compact, while record updates with fields and multi-element
+model property lists are multiline. It preserves comments,
 literal spellings, parentheses and item order, except for checked canonicalization of
 redundant bound choices (`any p: P { any { a(p), b(p) } }` to flat arms when scope/comments
 permit). It does not migrate Boolean `any` to `exists`, sort imports or require models to
 type-check. Invalid syntax in a selected file prevents
 batch writes. Write mode refuses changed read-only files and file symlinks; check mode
 can inspect them. Each replacement is atomic, but the batch is not a transaction. These
-commands are available on main, not in the published 0.13.0 release.
+commands are available in 0.14.0, not in 0.13.0.
+
+## Project setup and editors
+
+`spock init [DIR]` creates a commented `spock.toml` without overwriting an existing file.
+Bare `spock` and `spock check` read the nearest config up to the Git root. The only settings
+are `[check].max_distinct` (positive state budget) and `[check].gpu` (try GPU, with CPU
+fallback). Explicit CLI flags override each field; `--no-gpu` forces CPU, `--config FILE`
+selects one file and `--no-config` ignores configuration. Unknown keys are errors. Other
+commands do not read this configuration, and it does not relocate `./spec` or import roots.
+
+`spock lsp` runs a stdio authoring server: compiler diagnostics, hover, inlay types,
+formatting, document symbols and definitions, including unsaved imported buffers. It never
+checks or proves models. Neovim one-line install:
+`return { { "leostera/spock", lazy = false } }`. Highlighting works without the binary;
+the repository's VS Code integration is not a published Marketplace package.
+
+The [ten integration demos](../../integrations/README.md) cover Go, pytest, Jest, Ruby,
+Elixir, Erlang, Gleam, Kotlin, C# and Swift. They are unpublished examples, not integration
+packages. Replay model-selected inputs and record independently observed implementation
+post-state; never use model predictions as observations.
 
 ## Running checks
 
 | Command | Does |
 |---|---|
-| `spock` | defaults to `spock test` recursively under `./spec` |
+| `spock` | runs `spock check` with the same arguments: recursively under `./spec` by default |
 | `spock check` | recursively checks every model under `./spec`; `--model NAME` selects matching names across files |
 | `spock check [PATHS...]` | checks every selected model in files/directories against `expect`, including multi-model files |
 | `spock check FILE --model NAME` | checks one model of several |
 | `spock check FILE --gpu` | GPU-accelerated exact-state check (Apple Silicon Metal / Linux CUDA; automatic CPU fallback) |
 | `spock check FILE --symbolic --depth N` | bounded symbolic model checking via SMT up to N steps |
 | `spock prove [PATHS...] [--model NAME]` | proves the selected models' applicable obligations (in-process EPR + Z3/cvc5), then grades their expectations |
-| `spock test [PATHS...]` | runs every model in files/dirs in parallel against its `expect`; defaults to `./spec` |
 | `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) against a model |
 | `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout; `--driver` adds an `Action` union, an async `Driver` interface, `dispatch` and `Action.all()`; `--lang rust` writes Rust types and a `Driver` trait |
 | `spock fmt [PATHS...]` | formats files/directories recursively; defaults to `./spec`, including helper libraries |
@@ -448,21 +475,20 @@ commands are available on main, not in the published 0.13.0 release.
 | `spock fmt -` | formats stdin to stdout, without loading imports or checking models |
 | `spock generate FILE --model NAME --json` | lists model-derived action/guard/write opportunities without searching |
 | `spock generate FILE --model NAME --search --json` | searches within its state budget; unreached/unsupported work remains visible |
-| `--filter SUBSTR` | check/prove/test: select models whose `FILE MODEL` contains SUBSTR |
+| `--filter SUBSTR` | check/prove: select models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | one total suite search/solver budget; default `$SPOCK_WORKERS`, otherwise available cores |
-| `--root DIR` | fixed module root for check/prove/test/trace/types/generate; without suite paths, also selects DIR |
-| `--quiet` | check/prove/test: dots/E, unexpected details and summary; grading is unchanged |
-| `--ignore-expect` | check/prove/test: use raw actual-outcome exits instead of expectation grading |
+| `--root DIR` | fixed module root for check/prove/trace/types/generate; without suite paths, also selects DIR |
+| `--quiet` | check/prove: dots/E, unexpected details and summary; grading is unchanged |
+| `--ignore-expect` | check/prove: use raw actual-outcome exits instead of expectation grading |
 | `--max-distinct N` | stops with an error after N distinct states |
-| `--json` | check/prove: actual-report JSONL plus assessment metadata; test: one version-1 aggregate; trace/generate emit their own document formats; types writes TypeScript |
+| `--json` | check/prove: actual-report JSONL plus assessment metadata; trace/generate emit their own document formats; types writes TypeScript |
 | `--no-cache` | checks again, even when the cache has the answer |
 
-| Default interface | Exit policy on main |
+| Default interface | Exit policy in 0.14.0 |
 |---|---|
 | `check` / `prove` | 0: all expectations match completely; 1: unexpected semantic answer; 15: unknown/incomplete scope; 150: source/checker/infrastructure error |
-| `test` | 0: all cases match; 1: a case fails (including case errors); 150: selection/discovery/infrastructure failure |
 | `fmt --check` | 0: already formatted; 1: differs; 150: selection/syntax/I/O failure |
-| Invalid command line | 2 |
+| Invalid command line, including the removed `spock test` | 2 |
 
 For raw check/prove exits, pass `--ignore-expect`: 0/actual success, 10/false assumptions,
 11/deadlock (check), 12/invariant or inductive obligation, 13/property, 15/unknown and
@@ -554,7 +580,7 @@ still pass the recorded lines to `spock trace`.
   (with a concrete witness) or not found within N steps. The latter leaves reachability
   beyond the bound unresolved; it does not prove the CTI unreachable.
 
-In a Rust test, with `spock_trace = "0.13"` and `serde_json = "1"`:
+In a Rust test, with `spock_trace = "0.14"` and `serde_json = "1"`:
 
 ```rust
 use serde_json::json;

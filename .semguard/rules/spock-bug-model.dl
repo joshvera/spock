@@ -2,7 +2,7 @@
 %
 % crates/spock/SKILL.md, Work in this order, 5: "Make sure the check can fail." An
 % invariant that no model breaks may check nothing. Break the design on purpose in a model
-% that inherits the fixed one (`..fixed; expect = invariant(State::safe);`), so `spock test`
+% that inherits the fixed one (`..fixed; expect = invariant(State::safe);`), so `spock check`
 % fails if the check stops catching it.
 model_in(File, M, Line) :-
   spock:node(M, "model_item", _, _, _), spock:decl_node(S, M), defined_at(S, File, Line).

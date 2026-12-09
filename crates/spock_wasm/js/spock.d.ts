@@ -47,3 +47,9 @@ export function check(source: string, options?: CheckOptions): Report;
  * `check` does.
  */
 export function trace(source: string, trace: string, options?: TraceOptions): Report;
+
+/**
+ * Format a complete file as `spock fmt` does, without loading imports or checking a model.
+ * Throws a SpockError for invalid syntax or a non-string argument; keeps the instance.
+ */
+export function format(source: string): string;
