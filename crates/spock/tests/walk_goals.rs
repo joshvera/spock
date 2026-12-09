@@ -286,7 +286,13 @@ fn a_walk_lists_the_properties_it_cannot_decide() {
     for line in batch {
         assert_eq!(line["unchecked"], serde_json::json!(["State::ends"]), "{line}");
     }
-    // The search decides it.
+    // A branching property with model fairness: `spock check` refuses the model; a walk,
+    // which decides no branching property, lists it unchecked instead.
+    let (code, report) = alone(spec, 0, &["--model", "branching_fair"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["outcome"]["kind"], "ok", "{report}");
+    assert_eq!(report["unchecked"], serde_json::json!(["State::can_end"]), "{report}");
+    // The search decides `ends`.
     let (code, lines) = spock(&["--model", "liveness", spec], None);
     assert_eq!(lines[0]["outcome"]["kind"], "property", "{:?}", lines[0]);
     assert_ne!(code, 0);

@@ -1,7 +1,8 @@
 // A model whose walks break its checks (tests/walk_goals.rs): `small` fails at x = 5, which
 // every walk of `later` reaches; `start` fails at the initial state; `steady` is a step
 // property `jump` breaks. The `property_*` models say the same as properties, whose safety
-// parts a walk checks too; `ends` is liveness, which no walk decides.
+// parts a walk checks too; `ends` is liveness and `can_end` branching, which no walk decides
+// (`spock check` refuses `can_end` with fairness; a walk lists it unchecked).
 struct State { x: 0..9, }
 impl State {
     action init() -> State { State { x: 0 } }
@@ -15,6 +16,7 @@ impl State {
     fn stays_small() -> Temporal { always(|s: State| s.small()) }
     fn moves_steadily() -> Temporal { always(|s: State, next: State| s.steady(next)) }
     fn ends() -> Temporal { eventually(|s: State| s.x == 9) }
+    fn can_end() -> Temporal { possibly(|s: State| s.x == 9) }
 }
 model later { init = State::init; next = State::next; invariants = [State::small]; deadlock = false; }
 model initial { init = State::init; next = State::next; invariants = [State::start]; deadlock = false; }
@@ -22,3 +24,4 @@ model stepped { init = State::init; next = State::both; step_properties = [State
 model property_later { init = State::init; next = State::next; properties = [State::stays_small]; deadlock = false; }
 model property_stepped { init = State::init; next = State::both; properties = [State::moves_steadily]; deadlock = false; }
 model liveness { init = State::init; next = State::next; fairness = [weakly_fair(State::incr)]; properties = [State::ends]; deadlock = false; }
+model branching_fair { init = State::init; next = State::next; fairness = [weakly_fair(State::incr)]; properties = [State::can_end]; deadlock = false; }
