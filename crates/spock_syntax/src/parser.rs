@@ -132,13 +132,27 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
-    no_paren_range_before: usize,
+    /// For each `(`, the index of its matching `)`, if it has one.
+    paren_close: Vec<Option<usize>>,
     too_deep: Option<(Span, &'static str)>,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Parser { tokens, pos: 0, depth: 0, no_paren_range_before: 0, too_deep: None }
+        let mut paren_close = vec![None; tokens.len()];
+        let mut open = Vec::new();
+        for (i, t) in tokens.iter().enumerate() {
+            match t.tok {
+                Tok::Punct(Punct::LParen) => open.push(i),
+                Tok::Punct(Punct::RParen) => {
+                    if let Some(o) = open.pop() {
+                        paren_close[o] = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Parser { tokens, pos: 0, depth: 0, paren_close, too_deep: None }
     }
 
     /// Records a depth-limit error with zero allocation or formatting at the deepest frame;
@@ -504,12 +518,14 @@ impl Parser {
             return Ok(TypeItem { name, def: TypeDef::Atoms, span: start.to(self.prev_span()) });
         }
         self.expect(Punct::Eq).map_err(|_| self.unexpected("`=` or `;`"))?;
+        // `f(1)..3` is a range alias, not a constructor `f`.
         let variant = self.at(Punct::Pipe)
             || (matches!(self.peek(), Tok::Ident(_))
                 && matches!(
                     self.peek_at(1),
                     Tok::Punct(Punct::Pipe | Punct::LBrace | Punct::LParen)
-                ));
+                )
+                && !self.paren_range_at(self.pos + 1));
         if variant {
             self.eat(Punct::Pipe);
             let mut ctors = vec![self.ctor_decl()?];
@@ -744,52 +760,25 @@ impl Parser {
         Ok(TypeExpr { span: start.to(self.prev_span()), kind: TypeExprKind::Path(path, args) })
     }
 
-    /// Whether a `(` at `self.pos` can start a parenthesized range bound like `(N - 1)..=N`.
-    fn looks_like_paren_range(&mut self) -> bool {
-        if self.pos < self.no_paren_range_before {
-            return false;
-        }
-        let mut depth = 0usize;
-        let mut saw_rparen = false;
-        for i in self.pos..self.tokens.len() {
-            match self.tokens[i].tok {
-                Tok::Punct(Punct::LParen) => depth += 1,
-                Tok::Punct(Punct::RParen) => {
-                    saw_rparen = true;
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return matches!(
-                            self.tokens.get(i + 1).map(|t| &t.tok),
-                            Some(Tok::Punct(
-                                Punct::DotDot
-                                    | Punct::DotDotEq
-                                    | Punct::Plus
-                                    | Punct::Minus
-                                    | Punct::Star
-                                    | Punct::Slash
-                                    | Punct::Percent
-                            ))
-                        );
-                    }
-                }
-                Tok::Punct(
-                    Punct::Comma
-                    | Punct::DotDot
-                    | Punct::DotDotEq
-                    | Punct::Semi
-                    | Punct::LBrace
-                    | Punct::RBrace,
+    /// Whether the `(` at `at` starts a range type's bound, or a call or parentheses in one:
+    /// its matching `)` is followed by a range operator or an arithmetic one, as in
+    /// `(N - 1)..=N` or `f(1) + 1..3`.
+    fn paren_range_at(&self, at: usize) -> bool {
+        matches!(self.tokens[at].tok, Tok::Punct(Punct::LParen))
+            && self.paren_close[at].is_some_and(|close| {
+                matches!(
+                    self.tokens.get(close + 1).map(|t| &t.tok),
+                    Some(Tok::Punct(
+                        Punct::DotDot
+                            | Punct::DotDotEq
+                            | Punct::Plus
+                            | Punct::Minus
+                            | Punct::Star
+                            | Punct::Slash
+                            | Punct::Percent
+                    ))
                 )
-                | Tok::Eof => {
-                    if !saw_rparen {
-                        self.no_paren_range_before = i;
-                    }
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        false
+            })
     }
 
     /// `lo..hi` or `lo..=hi` in a type, if that's what comes next.
@@ -800,7 +789,7 @@ impl Parser {
         ) {
             return Ok(None);
         }
-        if matches!(self.peek(), Tok::Punct(Punct::LParen)) && !self.looks_like_paren_range() {
+        if matches!(self.peek(), Tok::Punct(Punct::LParen)) && !self.paren_range_at(self.pos) {
             return Ok(None);
         }
         // Only a range type starts with an integer literal or `-`; if we're out of depth budget,
@@ -812,26 +801,46 @@ impl Parser {
         }
         let save = self.pos;
         let saved_too_deep = self.too_deep;
-        let attempt = (|| {
-            let lo = self.binary(SUM_LEVEL, NO_STRUCT).ok()?;
-            let inclusive = match self.peek() {
-                Tok::Punct(Punct::DotDot) => false,
-                Tok::Punct(Punct::DotDotEq) => true,
-                _ => return None,
-            };
-            self.bump();
-            let hi = self.binary(SUM_LEVEL, NO_STRUCT).ok()?;
-            let span = lo.span.to(hi.span);
-            Some(TypeExpr {
-                kind: TypeExprKind::Range { lo: Box::new(lo), hi: Box::new(hi), inclusive },
-                span,
+        let lo = match self.binary(SUM_LEVEL, NO_STRUCT) {
+            Ok(lo) => lo,
+            Err(e) => {
+                // `(..)..` is a range whatever the bound holds, so its error is the bound's.
+                if self.at_paren_range(save) {
+                    return Err(e);
+                }
+                self.pos = save;
+                self.too_deep = saved_too_deep;
+                return Ok(None);
+            }
+        };
+        let inclusive = match self.peek() {
+            Tok::Punct(Punct::DotDot) => false,
+            Tok::Punct(Punct::DotDotEq) => true,
+            _ => {
+                self.pos = save;
+                self.too_deep = saved_too_deep;
+                return Ok(None);
+            }
+        };
+        self.bump();
+        // After the range operator this is a range type: an error in the bound is the error.
+        let hi = self.binary(SUM_LEVEL, NO_STRUCT)?;
+        let span = lo.span.to(hi.span);
+        Ok(Some(TypeExpr {
+            kind: TypeExprKind::Range { lo: Box::new(lo), hi: Box::new(hi), inclusive },
+            span,
+        }))
+    }
+
+    /// Whether the `(` at `at` closes just before a range operator.
+    fn at_paren_range(&self, at: usize) -> bool {
+        matches!(self.tokens[at].tok, Tok::Punct(Punct::LParen))
+            && self.paren_close[at].is_some_and(|c| {
+                matches!(
+                    self.tokens.get(c + 1).map(|t| &t.tok),
+                    Some(Tok::Punct(Punct::DotDot | Punct::DotDotEq))
+                )
             })
-        })();
-        if attempt.is_none() {
-            self.pos = save;
-            self.too_deep = saved_too_deep;
-        }
-        Ok(attempt)
     }
 
     // Blocks and statements.
@@ -996,6 +1005,14 @@ impl Parser {
         let start = self.bump().span;
         if op == UnaryOp::Neg && matches!(self.peek(), Tok::Int(n) if *n == I64_MIN_MAG) {
             let end = self.bump().span;
+            // `-x.m()` is `-(x.m())`, and this `x` fits only once negated.
+            if self.at(Punct::Dot) || self.at(Punct::LBracket) || self.at(Punct::LParen) {
+                return Err(Diagnostic::new(
+                    start.to(end),
+                    "9223372036854775808 fits in 64 bits only negated, and a prefix `-` applies \
+                     after `.`, `[..]` and `(..)`: write `(-9223372036854775808)`",
+                ));
+            }
             return Ok(Expr { kind: ExprKind::Int(i64::MIN), span: start.to(end) });
         }
         self.with_depth(start, "expression", COST_PREFIX, |p| {
@@ -1190,6 +1207,12 @@ impl Parser {
                     return Ok(first);
                 }
                 self.expect(Punct::Comma).map_err(|_| self.unexpected("`,` or `)`"))?;
+                if self.at(Punct::RParen) {
+                    return Err(Diagnostic::new(
+                        start.to(self.span()),
+                        "spock has no one-element tuple: write the value without `(..,)`",
+                    ));
+                }
                 let mut items = vec![first];
                 items.extend(self.list(Punct::Comma, Punct::RParen, |p| p.expr())?);
                 Ok(expr(ExprKind::Tuple(items), self.prev_span()))
@@ -1221,7 +1244,7 @@ impl Parser {
                 self.bump();
                 self.braces(start)
             }
-            Tok::Punct(Punct::Pipe) => self.closure(),
+            Tok::Punct(Punct::Pipe) => self.closure(r),
             Tok::Keyword(Keyword::If) => self.if_expr(),
             Tok::Keyword(Keyword::Match) => self.match_expr(),
             Tok::Keyword(Keyword::All) => {
@@ -1354,10 +1377,12 @@ impl Parser {
         Ok(Expr { kind: ExprKind::Struct { path, fields, base }, span })
     }
 
-    fn closure(&mut self) -> Result<Expr> {
+    /// `|params| body`. The body ends where the closure's context ends, so after `if` or
+    /// `match` a `{` after a name in it starts the block, as everywhere in a scrutinee.
+    fn closure(&mut self, r: Restrict) -> Result<Expr> {
         let start = self.expect(Punct::Pipe)?;
         let params = self.list(Punct::Comma, Punct::Pipe, |p| p.param())?;
-        let body = self.expr()?;
+        let body = self.expr_restricted(r)?;
         Ok(Expr {
             span: start.to(body.span),
             kind: ExprKind::Closure { params, body: Box::new(body) },

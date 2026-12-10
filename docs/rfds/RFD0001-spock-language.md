@@ -467,10 +467,16 @@ Unknown, unchecked scope and empty proof scope never become complete proof succe
 
 - Whitespace and comments (`// ..` and `/* .. */`, which nest) separate tokens. Newlines
   mean nothing.
-- Identifiers are `[A-Za-z_][A-Za-z0-9_]*`. Keywords can't be identifiers: `action all
-  any as choose const else exists false fn for if impl in let match model require self
-  Self spec struct true type use`.
-- Integers are decimal, with optional `_` separators.
+- Identifiers are `[A-Za-z][A-Za-z0-9_]*` or `_` and at least one more character (`_`
+  alone is a punctuation). Keywords can't be identifiers: `action all any as choose const
+  else exists false fn for if impl in let match model require self spec struct true type
+  use`. `Self` is a name, which the checker reads as the impl's type. `sum`, `random`,
+  `within` and `via` are keywords only where they start their construct, and stay names
+  elsewhere.
+- Integers are decimal, with optional `_` separators. A fixed-width literal ends in
+  `i8`..`u64`, as `5u8`; a `-` written right before one is part of it, so `-5u8` is a
+  literal and `- 5u8` the negation of `5u8`. `-9223372036854775808` is `i64::MIN`, and
+  takes `.`, `[..]` or `(..)` after it only in parentheses.
 - Punctuation: `{ } ( ) [ ] < > , ; : :: . .. ..= -> => ==> == != <= >= = ! && || | & + ++
   - * / % _`.
 
@@ -496,6 +502,8 @@ type_expr   = path [ "<" type_expr { "," type_expr } ">" ]
             | "(" type_expr "," type_expr { "," type_expr } ")"
             | range ;
 range       = sum ( ".." | "..=" ) sum ;                         (* constant bounds *)
+                (* the first bound starts with an integer, a name, `-`, or `(` whose
+                   `)` a range or arithmetic operator follows *)
 block       = "{" { "let" pattern "=" expr ";" } expr "}" ;
 step_block  = "{" { statement } step "}" ;
 statement   = "require" expr ";" | "require" "let" pattern "=" expr ";"
@@ -510,7 +518,7 @@ model_item  = "type" IDENT "=" "{" IDENT { "," IDENT } "}" ";"
             | "const" IDENT "=" expr ";"
             | IDENT "=" expr ";" ;
 binders     = binder { "," binder } ;
-binder      = pattern ( "in" expr | ":" type_expr ) ;
+binder      = pattern ( "in" union | ":" type_expr ) ;     (* union: level 5 or tighter *)
 ```
 
 Expressions, from loosest to tightest:
@@ -522,20 +530,24 @@ Expressions, from loosest to tightest:
 | 3 | `&&` | left |
 | 4 | `== != < <= > >= in` | none |
 | 5 | `\|` | left |
-| 6 | `&` | left |
-| 7 | `..` `..=` | none |
-| 8 | `+ - ++` | left |
-| 9 | `* / %` | left |
-| 10 | `! -` (prefix) | |
-| 11 | `.f` `.0` `.m(..)` `[i]` `(..)` (postfix) | left |
+| 6 | `^` | left |
+| 7 | `&` | left |
+| 8 | `..` `..=` | none |
+| 9 | `<<` `>>` | left |
+| 10 | `+ - ++` | left |
+| 11 | `* / %` | left |
+| 12 | `! -` (prefix) | |
+| 13 | `.f` `.0` `.m(..)` `[i]` `(..)` (postfix) | left |
 
 Primary expressions: literals, paths (`x`, `N`, `Read`, `Pc::Read`, `State::init`),
-`self`, `( e )`, tuples, set, map and sequence literals and comprehensions, struct
+`self`, `( e )`, tuples of two or more (`(a, b)`; `(e,)` is an error, as a pattern or a
+type `(x,)` is `x`), set, map and sequence literals and comprehensions, struct
 literals `S { f: e, .. }` and `S { ..base, f: e, .. }`, constructor calls `Some(e)` and
 `Prepared { rm }`, blocks, `if`, `match`, `all`/`exists`/`choose` with binders and a block,
 `any` with arms or with binders and a block, and closures `|s: State| e`. As in Rust, a
 struct literal can't be an `if` or `match` scrutinee, or a binder's domain, without
-parentheses.
+parentheses, and that holds inside a closure there too. A closure's body is the rest of the
+expression, so a closure that an operator follows needs parentheses.
 
 ### Names
 
