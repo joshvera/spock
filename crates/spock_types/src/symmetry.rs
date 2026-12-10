@@ -312,3 +312,20 @@ pub fn candidates(program: &Program) -> Vec<Candidate> {
         .map(|(ty, atoms)| Candidate { ty, atoms })
         .collect()
 }
+
+/// The types the model's `symmetry` names that have fewer than two atoms in this model: a
+/// renaming of one atom is the identity, so the declaration merges no states. In
+/// declaration order of the `symmetry` list.
+pub fn inert(program: &Program) -> Vec<Candidate> {
+    program
+        .model
+        .symmetry
+        .iter()
+        .filter_map(|&ty| match &program.def(ty).kind {
+            ir::TypeDefKind::Atoms(atoms) if atoms.len() < 2 => {
+                Some(Candidate { ty, atoms: atoms.len() })
+            }
+            _ => None,
+        })
+        .collect()
+}

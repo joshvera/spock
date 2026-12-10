@@ -1,0 +1,28 @@
+// A symmetry over a type of one atom merges no states (`spock lint`'s `symmetry-inert`).
+type P;
+type W;
+
+struct State { owner: Option<P>, done: Bool }
+
+impl State {
+    action init() -> State { State { owner: None, done: false } }
+
+    action take(self, p: P, w: W) -> State {
+        require self.owner == None;
+        Self { owner: Some(p), done: true }
+    }
+
+    action next(self) -> State { any p: P { any w: W { self.take(p, w) } } }
+
+    fn ok(self) -> Bool { !self.done || self.owner != None }
+}
+
+model sym {
+    type P = {a, b};
+    type W = {w1};
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+    deadlock = false;
+    symmetry = [P, W];
+}

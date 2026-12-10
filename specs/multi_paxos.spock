@@ -7,7 +7,7 @@
 // TLA+ keeps one set of records with a `type` field; here each kind of message has its own
 // set, which determines the same state graph. TypeOK is the declared types and type_ok.
 // "nil" and "none" are None. The configs' symmetry, ConditionalPerm of each set, is
-// `symmetry = [Replica, Write, Read]`: a type of one atom adds only the identity.
+// `symmetry = [Replica]` here: Write and Read, as configured, add only the identity.
 
 type Replica;
 
@@ -513,7 +513,8 @@ model small {
     next = State::next;
     assumptions = [replicas_assumption, writes_assumption, max_ballot_assumption];
     invariants = [State::type_ok, State::linearizable];
-    symmetry = [Replica, Write, Read];
+    // Write and Read have one atom each: a symmetry over them merges no states.
+    symmetry = [Replica];
 }
 
 model mc {

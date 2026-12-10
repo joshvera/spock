@@ -211,3 +211,21 @@ fn an_arm_no_model_takes_is_a_spec_bug_and_one_another_model_takes_is_configurat
     // `ON`'s `else` arm: model `off` takes it.
     assert_eq!(arms("on"), [note(18), bug]);
 }
+
+#[test]
+fn a_symmetry_over_one_atom_is_inert() {
+    let (code, report) = lint(&[
+        "crates/spock/tests/fixtures/symmetry_inert.spock",
+        "--model",
+        "sym",
+        "--no-search",
+    ]);
+    assert_eq!(code, 0, "{report}");
+    let lints = report["lints"].as_array().unwrap();
+    assert_eq!(lints.len(), 1, "{report}");
+    let l = &lints[0];
+    assert_eq!(l["code"], "symmetry-inert");
+    assert_eq!(l["class"], "simplify");
+    assert!(l["message"].as_str().unwrap().contains("names W, which has 1 atom"), "{l}");
+    assert_eq!(l["fix"], "declare `symmetry = [P];` in sym");
+}
