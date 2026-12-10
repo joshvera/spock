@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{hash, pack::Codec};
 
+use drive::Ev;
 use raw::{Inner, TAG_SHIFT, Table};
 
 /// A stored state: the worker that found it and its position in that worker's arena.
@@ -196,7 +197,8 @@ pub trait Seen: Inner + Sync {
         let (slots, mask) = self.table().slots();
         let tag = (hash.0 >> TAG_SHIFT) | 1;
         let mut i = hash.0 as usize & mask;
-        loop {
+        // Each slot once: in a full table no empty slot ends the probe.
+        for _ in 0..=mask {
             let slot = slots[i].load(Ordering::Acquire);
             if slot == 0 {
                 return None;
@@ -209,6 +211,7 @@ pub trait Seen: Inner + Sync {
             }
             i = (i + 1) & mask;
         }
+        None
     }
 
     /// Loads the slot `hash` starts probing at into the cache, ahead of an insert.
@@ -328,29 +331,29 @@ impl<S: Seen + ?Sized> Writer<'_, S> {
         let table = set.table();
         debug_assert_eq!(state.len(), table.width);
         debug_assert_eq!(key.len(), table.entry_width);
-        let (slots, mask) = table.slots();
+        let (slots, mask) = drive::step(|| table.slots(), |&(_, m)| Ev::Cap(m + 1));
         let tag = (hash.0 >> TAG_SHIFT) | 1;
         let mut i = hash.0 as usize & mask;
         let mut copied = false;
         let mut probes = 0;
         loop {
-            let mut slot = slots[i].load(Ordering::Acquire);
+            let mut slot = drive::step(|| slots[i].load(Ordering::Acquire), |&s| Ev::Load(i, s));
             if slot == 0 {
                 let id = StateId::new(self.worker, self.len);
                 if !copied {
-                    table.append(id, key, mark);
+                    drive::step(|| table.append(id, key, mark), |_| Ev::Append(id.0));
                     set.appended(id, key, state);
                     copied = true;
                 }
-                match slots[i].compare_exchange(
-                    0,
-                    (tag << TAG_SHIFT) | id.0,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
+                let new = (tag << TAG_SHIFT) | id.0;
+                match drive::step(
+                    || slots[i].compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire),
+                    |r| Ev::Cas(i, new, r.unwrap_or_else(|w| w)),
                 ) {
                     Ok(_) => {
                         self.len += 1;
-                        table.publish(self.worker, self.len);
+                        let len = self.len;
+                        drive::step(|| table.publish(self.worker, len), |_| Ev::Publish);
                         return Inserted::New(id);
                     }
                     Err(winner) => slot = winner,
@@ -492,13 +495,16 @@ impl Inner for PackedSeen {
 
     #[inline]
     fn matches(&self, id: StateId, key: &[u32], state: &[u32]) -> bool {
-        if self.table.published(id) != key {
+        if drive::step(|| self.table.published(id), |w| Ev::Read(id.0, w.to_vec())) != key {
             return false;
         }
         if !Codec::escaped(as_u64(key)) {
             return true;
         }
-        let spill = self.spill.lock().unwrap_or_else(PoisonError::into_inner);
+        let spill = drive::step(
+            || self.spill.lock().unwrap_or_else(PoisonError::into_inner),
+            |g| Ev::SpillGet(id.0, g.get(&id.0).map(|k| k.to_vec())),
+        );
         spill.get(&id.0).is_some_and(|kept| **kept == *state)
     }
 
@@ -506,17 +512,23 @@ impl Inner for PackedSeen {
     fn appended(&self, id: StateId, key: &[u32], state: &[u32]) {
         if Codec::escaped(as_u64(key)) {
             // Kept aside before the slot publishes the entry, under the lock readers take.
-            self.spill.lock().unwrap_or_else(PoisonError::into_inner).insert(id.0, state.into());
+            drive::step(
+                || self.spill.lock().unwrap_or_else(PoisonError::into_inner).insert(id.0, state.into()),
+                |_| Ev::SpillPut(id.0, state.to_vec()),
+            );
         }
     }
 
     fn rehash(&self, id: StateId) -> u64 {
-        let key = self.table.published(id);
+        let key = drive::step(|| self.table.published(id), |w| Ev::Read(id.0, w.to_vec()));
         if Codec::escaped(as_u64(key)) {
-            let spill = self.spill.lock().unwrap_or_else(PoisonError::into_inner);
-            return hash::words(&spill[&id.0]);
+            let spill = drive::step(
+                || self.spill.lock().unwrap_or_else(PoisonError::into_inner),
+                |g| Ev::SpillGet(id.0, g.get(&id.0).map(|k| k.to_vec())),
+            );
+            return drive::hash(&spill[&id.0]);
         }
-        hash::words(key)
+        drive::hash(key)
     }
 }
 
@@ -727,6 +739,72 @@ fn as_u64(words: &[u32]) -> &[u64] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u64>(), words.len() / 2) }
 }
 
+/// The seen set's yield points: each access to the table's slots, an arena or the spill.
+/// A build for tests lets a driver (`driven`) schedule the threads at these points and log
+/// each access; any other build runs the access and nothing else.
+pub(crate) mod drive {
+    /// One access and what it saw.
+    #[derive(Debug, Clone)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub enum Ev {
+        Cap(usize),
+        Load(usize, u64),
+        Append(u64),
+        SpillPut(u64, Vec<u32>),
+        Cas(usize, u64, u64),
+        Publish,
+        Read(u64, Vec<u32>),
+        SpillGet(u64, Option<Vec<u32>>),
+        BeginGrow,
+        Len(usize, usize),
+        Put(u64, u64),
+        EndGrow,
+    }
+
+    #[cfg(test)]
+    pub trait Hook {
+        /// Before the access: waits for this thread's turn.
+        fn before(&self);
+        /// After it: what it saw.
+        fn after(&self, ev: Ev);
+        /// The hash a rehash gives the entry's words.
+        fn hash(&self, words: &[u32]) -> u64;
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        pub static HOOK: std::cell::RefCell<Option<std::rc::Rc<dyn Hook>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn hook() -> Option<std::rc::Rc<dyn Hook>> {
+        HOOK.with(|h| h.borrow().clone())
+    }
+
+    #[inline(always)]
+    pub fn step<R>(op: impl FnOnce() -> R, ev: impl FnOnce(&R) -> Ev) -> R {
+        #[cfg(test)]
+        if let Some(h) = hook() {
+            h.before();
+            let r = op();
+            h.after(ev(&r));
+            return r;
+        }
+        let _ = ev;
+        op()
+    }
+
+    #[inline(always)]
+    pub fn hash(words: &[u32]) -> u64 {
+        #[cfg(test)]
+        if let Some(h) = hook() {
+            return h.hash(words);
+        }
+        crate::hash::words(words)
+    }
+}
+
 /// The table both kinds of set share, and the hooks by which a kind compares, keeps aside
 /// and rehashes its entries. Public only inside this module, so no one outside implements
 /// [`Seen`] or reaches the table.
@@ -737,6 +815,7 @@ mod raw {
     };
 
     use super::StateId;
+    use super::drive::{self, Ev};
     use crate::store::{REHASH_RUN, in_parallel, put_rehashed, zeroed_slots};
 
     /// Asks the CPU to load the cache line at `at`. A prefetch reads nothing and can't fault,
@@ -924,12 +1003,15 @@ mod raw {
         /// No other thread may use the set until it returns.
         pub unsafe fn grow(&self, threads: usize, rehash: &(dyn Fn(StateId) -> u64 + Sync)) {
             let log2 = (self.slots().1 + 1).trailing_zeros() + 1;
-            let slots = zeroed_slots(log2);
+            let slots = drive::step(|| zeroed_slots(log2), |_| Ev::BeginGrow);
             let mask = (1usize << log2) - 1;
             // Runs of each arena's states, in order.
             let runs: Vec<(usize, usize, usize)> = (self.arenas.iter().enumerate())
                 .flat_map(|(worker, arena)| {
-                    let n = arena.published.load(Ordering::Acquire);
+                    let n = drive::step(
+                        || arena.published.load(Ordering::Acquire),
+                        |&n| Ev::Len(worker, n),
+                    );
                     (0..n).step_by(REHASH_RUN).map(move |at| (worker, at, (at + REHASH_RUN).min(n)))
                 })
                 .collect();
@@ -939,14 +1021,18 @@ mod raw {
                     let id = StateId::new(worker, index);
                     let hash = rehash(id);
                     let tag = (hash >> TAG_SHIFT) | 1;
-                    put_rehashed(&slots, mask, hash, (tag << TAG_SHIFT) | id.0);
+                    let raw = (tag << TAG_SHIFT) | id.0;
+                    drive::step(|| put_rehashed(&slots, mask, hash, raw), |_| Ev::Put(hash, raw));
                 }
             });
             // SAFETY: the caller guarantees no one else uses the set.
-            unsafe {
-                *self.slots.get() = slots;
-                *self.mask.get() = mask;
-            }
+            drive::step(
+                || unsafe {
+                    *self.slots.get() = slots;
+                    *self.mask.get() = mask;
+                },
+                |_| Ev::EndGrow,
+            );
         }
     }
 
@@ -975,6 +1061,9 @@ mod raw {
         }
     }
 }
+
+#[cfg(test)]
+mod driven;
 
 #[cfg(test)]
 mod tests {
@@ -1087,6 +1176,18 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_in_a_full_set_ends() {
+        let set = PlainSeen::new(2, 2, 1);
+        let mut w = set.writer(0);
+        for i in 0..4 {
+            assert!(matches!(w.put(&[i, 0], 0), Inserted::New(_)));
+        }
+        assert_eq!(set.capacity(), 4, "every slot is taken");
+        assert_eq!(set.find(&[9, 0]), None);
+        assert!(set.find(&[3, 0]).is_some());
+    }
+
+    #[test]
     fn marks_only_go_down_and_growing_keeps_every_state() {
         let set = PlainSeen::new(4, 4, 2);
         let mut w = set.writer(1);
@@ -1165,7 +1266,7 @@ mod tests {
         assert!(any.keyed().is_some());
     }
 
-    fn packable(n: i64, atom: u32) -> Vec<u64> {
+    pub(super) fn packable(n: i64, atom: u32) -> Vec<u64> {
         use crate::word::Word;
         [
             Word::small(n).unwrap(),
@@ -1259,5 +1360,141 @@ mod tests {
         let set = PlainSeen::new(2, 4, 1);
         let _a = set.writer(0);
         let _b = set.writer(0);
+    }
+
+    // Racing inserts, small enough for Miri (`cargo +nightly miri test -p spock_engine race_`)
+    // and ThreadSanitizer; the big ones are for a native run.
+
+    /// Threads racing to insert states whose hashes all collide into a few home slots, each
+    /// state by several threads; each state must be new exactly once, findable, and keep the
+    /// least mark.
+    fn race_plain(threads: usize, states: u32, log2: u32, rounds: u32) {
+        let set = PlainSeen::new(2, log2, threads);
+        let results: Vec<Vec<(u32, bool, StateId)>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..threads)
+                .map(|t| {
+                    let set = &set;
+                    s.spawn(move || {
+                        let mut w = set.writer(t);
+                        let mut out = Vec::new();
+                        for r in 0..rounds {
+                            for i in 0..states {
+                                let k = (i * 7 + t as u32 * 3 + r) % states;
+                                let st = [k, !k];
+                                // Three home slots for every state.
+                                let h = EntryHash(u64::from(k % 3) | (u64::from(k % 2) << 63));
+                                let mark = u64::from(t as u32 * 1000 + i);
+                                let ins = w.insert_key(&st, &st, h, mark);
+                                let (new, id) = match ins {
+                                    Inserted::New(id) => (true, id),
+                                    Inserted::Seen(id) => {
+                                        set.lower_mark(id, mark);
+                                        (false, id)
+                                    }
+                                };
+                                out.push((k, new, id));
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut ids = std::collections::HashMap::new();
+        let mut news = 0;
+        for (k, new, id) in results.iter().flatten() {
+            if *new {
+                news += 1;
+            }
+            let prev = ids.insert(*k, *id);
+            assert!(prev.is_none_or(|p| p == *id), "state {k} has two ids");
+        }
+        assert_eq!(news, states as usize, "each state new once");
+        assert_eq!(set.len(), states as usize);
+        for (k, id) in &ids {
+            // SAFETY: the id came from this set.
+            assert_eq!(&*unsafe { set.state(*id) }, &[*k, !*k]);
+        }
+    }
+
+    #[test]
+    fn racing_inserts_store_each_state_once() {
+        race_plain(3, 12, 5, 2);
+    }
+
+    #[test]
+    #[ignore = "long: a native stress run"]
+    fn racing_inserts_store_each_state_once_big() {
+        for _ in 0..200 {
+            race_plain(8, 1500, 12, 3);
+        }
+    }
+
+    /// Escape entries raced by several threads: two states that pack alike to the escape
+    /// entry and share a hash must stay two states, each new once.
+    fn race_packed(threads: usize, rounds: usize) {
+        let codec = crate::pack::tests::codec();
+        let set: SeenSet = PackedSeen::new(14, codec, 6, threads).into();
+        // In range, and out of range (escapes), with the same atom.
+        let states: Vec<Vec<u64>> =
+            [1, 2, 100, 200, 300, 3, 400].iter().map(|n| packable(*n, 0)).collect();
+        let results: Vec<Vec<(usize, bool, StateId)>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..threads)
+                .map(|t| {
+                    let (set, states) = (&set, &states);
+                    s.spawn(move || {
+                        let mut w = set.writer(t);
+                        let mut out = Vec::new();
+                        for r in 0..rounds {
+                            for j in 0..states.len() {
+                                let i = (j + t + r) % states.len();
+                                let st = as_u32(&states[i]);
+                                let mut buf = Vec::new();
+                                let key = set.key(st, &mut buf);
+                                // All escapes in one home slot.
+                                let h = if Codec::escaped(as_u64(key)) {
+                                    EntryHash(7)
+                                } else {
+                                    set.hash(key, st)
+                                };
+                                let ins = w.insert_key(key, st, h, 0);
+                                out.push(match ins {
+                                    Inserted::New(id) => (i, true, id),
+                                    Inserted::Seen(id) => (i, false, id),
+                                });
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut ids = std::collections::HashMap::new();
+        let mut news = 0;
+        for (i, new, id) in results.iter().flatten() {
+            news += usize::from(*new);
+            let prev = ids.insert(*i, *id);
+            assert!(prev.is_none_or(|p| p == *id), "state {i} has two ids");
+        }
+        assert_eq!(news, states.len());
+        for (i, id) in &ids {
+            // SAFETY: the id came from this set.
+            assert_eq!(&*unsafe { set.state(*id) }, as_u32(&states[*i]));
+        }
+    }
+
+    #[test]
+    fn racing_escape_entries_stay_apart() {
+        race_packed(3, 1);
+    }
+
+    #[test]
+    #[ignore = "long: a native stress run"]
+    fn racing_escape_entries_stay_apart_big() {
+        for _ in 0..2000 {
+            race_packed(8, 3);
+        }
     }
 }
