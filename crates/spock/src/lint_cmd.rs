@@ -13,6 +13,8 @@
 //!   `--measure`, the model is checked with and without it, and the answers compared; when
 //!   the budget stops either search, the states each found within the deepest level both
 //!   finished are compared instead (`at_depth`).
+//! - `symmetry-inert` (note, `simplify`): a type the model's `symmetry` names that has
+//!   fewer than two atoms in this model, so the symmetry over it merges no states.
 //! - `dead-action` (warning, `spec-bug`): an action of `next` no reachable state takes, from
 //!   the `unreachable` list of `spock check --cover guards`. Its implementation goes untested.
 //! - `redundant-guard` (note, `simplify`): a `require` that never alone refuses its action in
@@ -99,6 +101,10 @@ pub fn run(args: LintArgs) -> ExitCode {
     for candidate in spock_types::symmetry::candidates(&program) {
         lints.push(undeclared(&program, &candidate, args.measure));
     }
+    let inert = spock_types::symmetry::inert(&program);
+    for one in &inert {
+        lints.push(inert_symmetry(&program, one, &inert));
+    }
     if !args.no_search {
         lints.extend(coverage_lints(spec, &program, args.max_distinct));
         lints.extend(crate::lint_arms::lints(spec, &source, &program, args.max_distinct));
@@ -179,6 +185,47 @@ fn undeclared(
             "liveness isn't checked under a symmetry".into(),
         ],
         measured,
+    }
+}
+
+/// `symmetry-inert` for `inert`, one of `all`; the fix removes all of them at once.
+fn inert_symmetry(
+    program: &Program,
+    inert: &spock_types::symmetry::Candidate,
+    all: &[spock_types::symmetry::Candidate],
+) -> Lint {
+    let ty = &program.def(inert.ty).name;
+    let model = &program.model.name;
+    let kept: Vec<&str> = program
+        .model
+        .symmetry
+        .iter()
+        .filter(|id| all.iter().all(|c| c.ty != **id))
+        .map(|id| program.def(*id).name.as_str())
+        .collect();
+    let fix = if kept.is_empty() {
+        format!("delete `symmetry` from {model}")
+    } else {
+        format!("declare `symmetry = [{}];` in {model}", kept.join(", "))
+    };
+    Lint {
+        code: "symmetry-inert",
+        severity: "note",
+        class: "simplify",
+        message: format!(
+            "{model}'s symmetry names {ty}, which has {} atom{} in {model}: the only renaming \
+             of it is the identity, so it merges no states",
+            inert.atoms,
+            if inert.atoms == 1 { "" } else { "s" }
+        ),
+        location: None,
+        fix,
+        verify: format!(
+            "`spock check` of {model} finds the same distinct states with and without {ty} in \
+             the symmetry"
+        ),
+        breaks: Vec::new(),
+        measured: None,
     }
 }
 
