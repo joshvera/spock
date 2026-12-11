@@ -28,6 +28,7 @@ import TypedTLA.Views
 import TypedTLA.ClosuresTry
 import TypedTLA.CoverageTransforms
 import TypedTLA.GpuLowering
+import TypedTLA.CollectionDomains
 import TypedTLA.TypeDirectedOpts
 import TypedTLA.TemporalOps
 import TypedTLA.TemporalContracts
@@ -59,6 +60,13 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.neg_eventuallyStep
 #print axioms TypedTLA.weakFair_iff_formula
 #print axioms TypedTLA.strongFair_iff_formula
+#print axioms TypedTLA.mem_flattenSets
+#print axioms TypedTLA.flattenSets_isSome
+#print axioms TypedTLA.mem_powersetVals
+#print axioms TypedTLA.mem_mapsVals
+#print axioms TypedTLA.mem_powersetMasks
+#print axioms TypedTLA.powersetVals_gpu_iff
+#print axioms TypedTLA.maps_empty_witness
 #print axioms TypedTLA.wd_adequacy
 #print axioms TypedTLA.wd_inv_sound
 #print axioms TypedTLA.reachable_wd_induction

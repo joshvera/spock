@@ -104,6 +104,7 @@ for related work.
 | Concrete view traces and conditional quotient safety and depth | `TypedTLA/Views.lean` | `view_explorer_concrete_trace_sound`, `view_congruence_reach_iff`, `view_congruence_safety_sound_and_complete`, `view_congruence_shortest_depth_exact`, `view_symmetry_equivariant_congruence`, `view_symmetry_commuting_rep_congruence`, `view_noncongruent_drops_violation_counterexample`, `view_noncongruent_breaks_liveness_counterexample` |
 | Registered closures at equal fuel and fresh `Result` hoisting | `TypedTLA/ClosuresTry.lean` | `defunc_eval_equiv`, `hof_beta_reduce_equiv`, `defunc_capture_preservation`, `try_hoist_equiv_gen`, `try_hoist_equiv`, `try_short_circuit_skips_rhs`, `try_hygiene_no_capture` |
 | Execution of stuttering guard and write probes and transfer of minimality | `TypedTLA/CoverageTransforms.lean` | `probe_augment_reach_iff`, `probe_augment_minDist_iff`, `probe_augment_safety_iff`, `probe_first_witness_is_shortest`, `probe_step_property_counterexample`, `splitRequire_eval_eq`, `splitRequire_atomic`, `uniqueCause_goal_iff`, `uniqueCause_any_goal_iff`, `shortCircuit_goal_iff`, `uniqueCause_implies_shortCircuit`, `shortCircuit_avoids_undef_witness`, `tailCall_wrapper_sound_and_complete`, `writeGoal_sound_and_complete`, `writeGoal_vs_guardGoal_separation_witness`, `writeGoal_blame_drop_preserves_remaining` |
+| Finite unions, powersets, total maps and agreement with mask enumeration | `TypedTLA/CollectionDomains.lean` | `mem_flattenSets`, `mem_powersetVals`, `mem_mapsVals`, `powersetVals_gpu_iff`, `maps_empty_witness` |
 | Balanced short-circuit folding and masked set operations | `TypedTLA/GpuLowering.lean` | `foldBalancedBin_sound`, `packWideSet_in_domain_exact`, `packWideSet_skip_zero_possible_counterexample` |
 | Constructor tags and bounded bit packing | `TypedTLA/TypeDirectedOpts.lean` | `smallCtor1_ne_emptySet`, `packBitFields_roundtrip`, `hybridSeenPack_injective` |
 | Safety and general temporal guarantees, fair prefixes and step endpoints | `TypedTLA/TemporalOps.lean` | `guarantees_composition`, `safety_guarantees_iff_monitor`, `guarantees_general_ltl_iff`, `StepNBA.withValuation_prefix_iff`, `StepNBA.guarantees_iff`, `fair_prefix_iff`, `guarantees_on_fair_paths_iff` |
@@ -113,4 +114,6 @@ for related work.
 
 The proof-scope corrections in `Inductive` and `BitVec` adapt
 [Josh Vera’s review](https://github.com/vrai-lang/vrai/commit/3a1bcf00655993f9b0efcc30153efc09ded02462)
-under the [MIT license](VRAI-LICENSE).
+and the finite collection enumerators in `CollectionDomains` come from
+[his Typed TLA set operations](https://github.com/vrai-lang/vrai/commit/da09445151e6ad21d1bcf332657987f37ad24f5a).
+Both contributions use the [MIT license](VRAI-LICENSE).

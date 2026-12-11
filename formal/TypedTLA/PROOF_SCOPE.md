@@ -271,6 +271,12 @@ exhaustion.
   a shortest witness assumes no earlier witness. The proof excludes arbitrary step-property
   preservation and leaves queue ordering and [probe generation](../../docs/rfds/RFD0016-test-generation.md)
   to the checker.
+* [CollectionDomains](TypedTLA/CollectionDomains.lean) characterizes membership for
+  union, powersets and total maps over finite lists. The empty domain has one map
+  even if the codomain is empty. The size-first powerset and the GPU mask model
+  select the same sublists. They may enumerate them in different orders. Interpreting
+  the lists as sets and maps requires canonical inputs with distinct keys. These
+  theorems leave representation limits and evaluation order to the implementation.
 * [GpuLowering](TypedTLA/GpuLowering.lean) proves the balanced Boolean fold preserves
   short-circuit results, including errors. Wide-set packing preserves the input **masked**
   by the supplied possible bits. If analysis drops bit zero of a singleton mask, a live

@@ -47,6 +47,7 @@ unfolding the leading local definitions. This check cannot tell whether
 the observations capture every case in the source language. -/
 run_cmd do
   let cases := [
+    (``TypedTLA.mem_mapsVals, ``TypedTLA.maps_empty_witness),
     (``TypedTLA.math_int_refines_i64, ``TypedTLA.empty_overflow_region_counterexample),
     (``TypedTLA.tlaWhilePlus_of_safety, ``TypedTLA.whilePlus_progress_counterexample),
     (``TypedTLA.safety_guarantees_iff_monitor, ``TypedTLA.vacuity_requires_definedness),
