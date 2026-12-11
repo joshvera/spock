@@ -68,9 +68,9 @@ for related work.
 | `WF` and `SF` are formulas of the logic | `TypedTLA/Temporal.lean` | `weakFair_iff_formula`, `strongFair_iff_formula` |
 | Adequacy of expression `wd` | `TypedTLA/Inductive.lean` | `wd_adequacy` |
 | Reachable invariant definedness and safety under the induction obligations | `TypedTLA/Inductive.lean` | `wd_inv_sound`, `reachable_wd_induction` |
-| Two-stage premise strengthening | `TypedTLA/Inductive.lean` | `two_stage_strengthening_sound` |
+| Two-stage strengthening as premise weakening for arbitrary predicates | `TypedTLA/Inductive.lean` | `two_stage_strengthening_sound` |
 | Inductive total-map and interval discharge | `TypedTLA/Inductive.lean` | `total_map_interval_discharge_sound` |
-| Trace transfer under overflow freedom and initial and step agreement | `TypedTLA/Inductive.lean` | `math_int_refines_i64` |
+| Trace transfer under overflow freedom and initial and step agreement | `TypedTLA/Inductive.lean` | `math_int_refines_i64`, `empty_overflow_region_counterexample` |
 | Frontier characterization for nonempty observation prefixes | `TypedTLA/Trace.lean` | `frontier_sound_and_complete` |
 | Monotonicity of Frontier Emptiness | `TypedTLA/Trace.lean` | `frontier_empty_monotone` |
 | Label inclusion, strictness and disabled labels | `TypedTLA/Trace.lean` | `unenabled_label_cannot_step`, `frontier_forget_labels`, `trace_strict_label_witness` |
@@ -108,3 +108,9 @@ for related work.
 | Constructor tags and bounded bit packing | `TypedTLA/TypeDirectedOpts.lean` | `smallCtor1_ne_emptySet`, `packBitFields_roundtrip`, `hybridSeenPack_injective` |
 | Safety and general temporal guarantees, fair prefixes and step endpoints | `TypedTLA/TemporalOps.lean` | `guarantees_composition`, `safety_guarantees_iff_monitor`, `guarantees_general_ltl_iff`, `StepNBA.withValuation_prefix_iff`, `StepNBA.guarantees_iff`, `fair_prefix_iff`, `guarantees_on_fair_paths_iff` |
 | Hidden-variable beliefs, projection and complementation under their respective hypotheses | `TypedTLA/TemporalOps.lean` | `safety_existsVar_iff_belief_nonempty`, `projNba_accepts_iff_exists_witness`, `miyano_hayashi_weak_complement_iff`, `kv_ranking_complete` |
+
+## Contributions from Vrai
+
+The proof-scope corrections in `Inductive` and `BitVec` adapt
+[Josh Vera’s review](https://github.com/vrai-lang/vrai/commit/3a1bcf00655993f9b0efcc30153efc09ded02462)
+under the [MIT license](VRAI-LICENSE).

@@ -65,6 +65,7 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.two_stage_strengthening_sound
 #print axioms TypedTLA.total_map_interval_discharge_sound
 #print axioms TypedTLA.math_int_refines_i64
+#print axioms TypedTLA.empty_overflow_region_counterexample
 #print axioms TypedTLA.frontier_sound_and_complete
 #print axioms TypedTLA.frontier_empty_monotone
 #print axioms TypedTLA.unenabled_label_cannot_step

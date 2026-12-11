@@ -57,7 +57,9 @@ sections with RFD0001 and the [compiled engine](../../docs/rfds/RFD0004-compiled
   unreachable states. `reachable_wd_induction` permits current definedness when proving
   successor definedness. The abstract predicates must still be connected to the
   [generated obligations](../../docs/rfds/RFD0009-contracts-and-proofs.md).
-  `math_int_refines_i64` takes overflow freedom and initial and transition agreement as inputs.
+  `math_int_refines_i64` assumes overflow freedom and initial and transition agreement.
+  In `empty_overflow_region_counterexample`, both agreement obligations hold trivially
+  because the region is empty, even though the concrete system violates the invariant.
 * [EPR](TypedTLA/EPR.lean) decides satisfiability for the encoded function-free, sorted,
   existential-universal fragment with nonempty carriers. The proof starts with the matrix.
   The source-to-matrix translation of maps, domains, records and definedness obligations
