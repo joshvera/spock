@@ -98,6 +98,7 @@ struct Options {
     workers: usize,
     filter: Option<String>,
     smt: Option<smt::SmtConfig>,
+    min_compared: usize,
     against: Against,
 }
 
@@ -152,6 +153,10 @@ struct Cli {
     /// Check the pairs whose paths, or spec and model, contain TEXT.
     #[arg(long, value_name = "TEXT")]
     filter: Option<String>,
+    /// Require at least N explicit pairs to pass or partly pass, or N distinct models to
+    /// agree with --baseline. Skipped pairs do not count. Use 0 to permit an empty run.
+    #[arg(long, value_name = "N", default_value_t = 1, conflicts_with_all = ["tlc_only", "smt_only"])]
+    min_compared: usize,
     /// Print TLC's answers, filling its cache, and check nothing.
     #[arg(long)]
     tlc_only: bool,
@@ -414,7 +419,8 @@ fn against_tla(
     if options.smt.as_ref().is_some_and(|s| s.wasm.is_some()) {
         println!("SMT wasm:     {} pass, {} fail", wasm_tally[0], wasm_tally[1]);
     }
-    if tally[2] > 0 || prove_tally[1] > 0 || sym_tally[1] > 0 || wasm_tally[1] > 0 {
+    let too_few = !only && !smt_only && below_minimum(tally[0] + tally[1], options.min_compared);
+    if too_few || tally[2] > 0 || prove_tally[1] > 0 || sym_tally[1] > 0 || wasm_tally[1] > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -443,13 +449,25 @@ fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> E
         }
     }
     println!("{} models: {} the same, {different} different", seen.len(), seen.len() - different);
-    if different > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if below_minimum(seen.len() - different, options.min_compared) || different > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn below_minimum(compared: usize, minimum: usize) -> bool {
+    if compared < minimum {
+        eprintln!("FAIL: {compared} compared, below --min-compared {minimum}");
+        return true;
+    }
+    false
 }
 
 /// What to check against what, from the command line, with the defaults that clap can't give:
 /// TLC's files, which may be missing, and absolute paths.
 fn options(cli: Cli) -> Result<Options, String> {
-    let Cli { pairs, spock, filter, .. } = cli;
+    let Cli { pairs, spock, filter, min_compared, .. } = cli;
     let workers = cli.workers as usize;
     if cli.smt_wasm.is_some() && (!(cli.smt || cli.smt_only) || cli.smt_solver != "native") {
         return Err("--smt-wasm requires --smt or --smt-only with --smt-solver native".into());
@@ -464,7 +482,7 @@ fn options(cli: Cli) -> Result<Options, String> {
     });
     if let Some(baseline) = cli.baseline {
         let against = Against::Baseline(baseline);
-        return Ok(Options { pairs, spock, workers, filter, smt: None, against });
+        return Ok(Options { pairs, spock, workers, filter, min_compared, smt: None, against });
     }
     let examples = cli.examples.ok_or("--examples names a checkout of tlaplus/Examples")?;
     let jar = cli.tlc.or_else(|| home(TLC_JAR)).ok_or(format!(
@@ -499,7 +517,7 @@ fn options(cli: Cli) -> Result<Options, String> {
     let cache = (!cli.no_cache)
         .then(|| cli.cache_dir.unwrap_or_else(|| PathBuf::from("target/spock-oracle")));
     let against = Against::Tla { examples, tlc, everystate, cache, only: cli.tlc_only };
-    Ok(Options { pairs, spock, workers, filter, smt, against })
+    Ok(Options { pairs, spock, workers, filter, min_compared, smt, against })
 }
 
 /// TLC's default jar, relative to the home directory: the rolling build that tlaplus/Examples'
