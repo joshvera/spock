@@ -141,3 +141,15 @@ fn recording_round_trip_distinguishes_config_edits_and_action_composition() {
         assert!(!answers.contains_key(&Key::new(&changed)));
     }
 }
+
+#[test]
+fn every_checked_in_configuration_has_exactly_one_recorded_answer() {
+    let pairs: Vec<Pair> = serde_json::from_str(include_str!("../../../specs/pairs.json")).unwrap();
+    let recorded: Recorded =
+        serde_json::from_str(include_str!("../../../specs/tlc_answers.json")).unwrap();
+    let mut answers = recorded.index().unwrap();
+    for pair in pairs {
+        assert!(answers.remove(&Key::new(&pair)).is_some(), "missing or repeated {}", pair.cfg);
+    }
+    assert!(answers.is_empty(), "stale recorded answers");
+}
