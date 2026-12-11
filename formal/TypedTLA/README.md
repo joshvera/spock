@@ -61,6 +61,7 @@ for related work.
 | Strict total order `≺_τ` & `DecidableEq Val` | `TypedTLA/Order.lean` | `Val.cmp_eq_iff`, `Val.cmp_swap`, `Val.cmp_lt_trans`, `Val.lt_trichotomy` |
 | Minimum of a nonempty finite subset | `TypedTLA/Order.lean` | `well_order_fin`, `chooseMin_ext` |
 | Order independence for a total Boolean predicate | `TypedTLA/Order.lean` | `forall_order_indep` |
+| Structural typing of core expressions and actions with untrusted hints | `TypedTLA/TypeCheck.lean` | `infer_sound`, `checkAction_sound`, `infer_hint_witness`, `checkAction_error_witness` |
 | Widened type of successful evaluations and canonical set equality | `TypedTLA/Eval.lean` | `type_soundness`, `mapLookup_updateMapEntries_same`, `canonSet_strict`, `canonSet_eq_iff` |
 | Comprehension filter counterexample | `TypedTLA/Eval.lean` | `comprehension_filter_counterexample` |
 | Stuttering invariance for the core temporal logic | `TypedTLA/Temporal.lean` | `stuttering_invariance` |

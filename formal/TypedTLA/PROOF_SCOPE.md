@@ -26,6 +26,13 @@ sections with RFD0001 and the [compiled engine](../../docs/rfds/RFD0004-compiled
   Under `wdAction`, enumeration reports no error and candidate membership agrees with
   `semAction`. The type theorem widens candidate types. The engine still has to check the
   declared state bounds when admitting candidates.
+* [TypeCheck](TypedTLA/TypeCheck.lean) turns a successful structural check into
+  a derivation of `HasType` or `HasActionType`. `infer_hint_witness` accepts an
+  integer insertion with a matching empty-set hint and rejects a Boolean hint.
+  `checkAction_error_witness` rejects a mistyped second branch and accepts an
+  integer action that yields both a successor and a division error. Definedness
+  remains a separate obligation. The checker skips subtyping and covers only
+  this Lean syntax. There is no proof of equivalence to Rust type inference.
 * [Structs](TypedTLA/Structs.lean) covers positional record operations and nested binary sums.
   `matchArmsExpr_hasType` checks both branches, including the final unused alternative.
   Arm evaluation assumes freshness for internal bindings such as `__sum`. A source-level name
