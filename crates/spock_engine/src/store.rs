@@ -297,6 +297,8 @@ impl Store {
             return Ok(());
         }
         let new = try_zeroed_slots(log2)?;
+        #[cfg(test)]
+        assert!(!tests::PANIC_IN_GROW.get(), "a grow that fails");
         let mask = new.len() - 1;
         let old = self.slots();
         in_parallel(threads, old.len().div_ceil(REHASH_RUN), |run| {
@@ -318,9 +320,10 @@ impl Store {
 
     /// Blocks while another thread is running [`Self::grow_live`].
     fn wait_for_grow(&self) {
-        let mut guard = self.grow_mu.lock().expect("store grow lock");
+        // A grow that panicked poisons the lock, and has already cleared `growing`.
+        let mut guard = self.grow_mu.lock().unwrap_or_else(PoisonError::into_inner);
         while self.growing.load(Ordering::Acquire) {
-            guard = self.grow_cv.wait(guard).expect("store grow lock");
+            guard = self.grow_cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -329,11 +332,15 @@ impl Store {
     /// probes (bounded hash lookups, never VM loops or barriers), so this cannot deadlock.
     /// With no memory for the bigger table, the store is as it was, and other writers go on.
     fn grow_live(&self, target_log2: u32) -> Result<(), NoMemory> {
-        let _guard = self.grow_mu.lock().expect("store grow lock");
+        let _guard = self.grow_mu.lock().unwrap_or_else(PoisonError::into_inner);
         if self.slots().len() >= (1usize << target_log2) {
             return Ok(());
         }
         self.growing.store(true, Ordering::SeqCst);
+        // Cleared, and the writers woken, however this ends, a panic included: `growing` left
+        // set would have every writer wait for this grow forever. A grow that panics does so
+        // before it swaps the table in, so the old one is still whole.
+        let _growing = Growing(self);
         for arena in &self.arenas {
             while arena.in_intern.load(Ordering::SeqCst) {
                 std::hint::spin_loop();
@@ -342,10 +349,7 @@ impl Store {
         let threads = self.arenas.len().min(8);
         // SAFETY: `growing` is true (blocking new entries into `intern`) and every arena has
         // `in_intern == false`, so no other thread can access `self.slots`.
-        let grown = unsafe { self.try_grow(target_log2, threads) };
-        self.growing.store(false, Ordering::Release);
-        self.grow_cv.notify_all();
-        grown
+        unsafe { self.try_grow(target_log2, threads) }
     }
 }
 
@@ -439,6 +443,16 @@ pub fn entry_hash(kind: Kind, words: &[Word]) -> u64 {
 
 /// A writer's `in_intern` flag while it probes, cleared when dropped.
 struct Probing<'a>(&'a AtomicBool);
+
+/// A live grow under way: `growing`, cleared and the waiting writers woken when dropped.
+struct Growing<'a>(&'a Store);
+
+impl Drop for Growing<'_> {
+    fn drop(&mut self) {
+        self.0.growing.store(false, Ordering::Release);
+        self.0.grow_cv.notify_all();
+    }
+}
 
 impl Drop for Probing<'_> {
     fn drop(&mut self) {
@@ -600,13 +614,76 @@ impl<'s> StoreWriter<'s> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{cell::Cell, collections::HashMap, panic::AssertUnwindSafe};
 
     thread_local! {
         /// The table this thread's stores find no memory for, by what it holds.
         pub(crate) static NO_MEMORY: Cell<Option<&'static str>> = const { Cell::new(None) };
         /// How many cells of their chunk tables this thread's stores read as they drop.
         pub(crate) static READ: Cell<usize> = const { Cell::new(0) };
+        /// This thread's grows panic.
+        pub(crate) static PANIC_IN_GROW: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[test]
+    fn a_grow_that_panics_leaves_the_store_usable() {
+        let store = Store::new(4, 1);
+        let mut w = store.writer(0);
+        let a = w.intern(Kind::Seq, &[Word::int(1)]);
+        PANIC_IN_GROW.set(true);
+        let grow = std::panic::catch_unwind(AssertUnwindSafe(|| store.grow_live(6)));
+        PANIC_IN_GROW.set(false);
+        assert!(grow.is_err());
+        assert!(!store.growing.load(Ordering::Acquire), "writers aren't held back");
+        assert_eq!(w.intern(Kind::Seq, &[Word::int(1)]), a, "the old table is whole");
+        let b = w.intern(Kind::Seq, &[Word::int(2)]);
+        assert!(store.grow_live(6).is_ok(), "the poisoned lock doesn't stop the next grow");
+        assert_eq!(store.capacity(), 64);
+        assert_eq!(w.intern(Kind::Seq, &[Word::int(2)]), b);
+        assert_eq!(store.words(a), &[Word::int(1)]);
+    }
+
+    /// Writers interning values, each by several of them, while the table grows under them
+    /// (`grow_live`): each value gets one word. Small enough for Miri.
+    fn race_intern(writers: usize, values: i32, log2: u32) {
+        let store = Store::new(log2, writers);
+        let words: Vec<Vec<(i32, Word)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..writers)
+                .map(|t| {
+                    let store = &store;
+                    s.spawn(move || {
+                        let mut w = store.writer(t);
+                        (0..values)
+                            .map(|i| {
+                                let k = (i * 7 + t as i32 * 11) % values;
+                                (k, w.intern(Kind::Seq, &[Word::int(k), Word::int(k % 3)]))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut by = HashMap::new();
+        for (k, w) in words.iter().flatten() {
+            let prev = by.insert(*k, *w);
+            assert!(prev.is_none_or(|p| p == *w), "value {k} has two words");
+            assert_eq!(store.words(*w), &[Word::int(*k), Word::int(k % 3)]);
+        }
+        assert_eq!(store.len(), values as usize, "each value stored once");
+    }
+
+    #[test]
+    fn racing_writers_store_each_value_once_as_the_table_grows() {
+        race_intern(3, 40, 2);
+    }
+
+    #[test]
+    #[ignore = "long: a native stress run"]
+    fn racing_writers_store_each_value_once_as_the_table_grows_big() {
+        for _ in 0..300 {
+            race_intern(8, 5000, 2);
+        }
     }
 
     #[test]
