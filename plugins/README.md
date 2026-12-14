@@ -21,6 +21,9 @@ Publishable ecosystem packages organized by package registry (`plugins/<registry
 | `nuget` | `Spock.Xunit` | [`nuget/Spock.Xunit`](nuget/Spock.Xunit/) | xUnit adapter (`SpockAssert.Conforms`, `SpockCoverageFixture`) |
 | `maven` | `spock-trace` | [`maven/spock-trace`](maven/spock-trace/) | Shared Kotlin/JVM core (SLF4J, OTel, Coroutines) |
 | `maven` | `spock-junit5` | [`maven/spock-junit5`](maven/spock-junit5/) | JUnit 5 Extension (`@SpockSpec`, `SpockExtension`) |
+| `c` | `spock_trace.h` | [`c`](c/) | Zero-dependency single-header C11 SDK (`trace`, `drive`, `dst`, WASI + `/dev/spock_ctl`) |
+| `cpp` | `spock_trace.hpp` | [`cpp`](cpp/) | Zero-dependency single-header C++20 SDK (`trace`, `drive`, `dst`, WASI + `/dev/spock_ctl`) |
+| `zig` | `spock_trace` | [`zig/spock_trace`](zig/spock_trace/) | Zero-dependency Zig 0.17 package (`trace`, `drive`, `dst`, WASI + `/dev/spock_ctl`) |
 
 ## Requirements
 

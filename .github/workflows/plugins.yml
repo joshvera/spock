@@ -302,8 +302,35 @@ jobs:
           swift test --package-path plugins/swiftpm/xctest-spock/examples/stock_ledger --enable-xctest --disable-swift-testing
           ! SPOCK_FAILING_EXAMPLES=1 swift test --package-path plugins/swiftpm/xctest-spock/examples/stock_ledger --enable-xctest --disable-swift-testing --filter FailingExamplesTests
 
+  c-cpp-zig:
+    name: C / C++ / Zig
+    needs: build-spock
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x86_64
+          path: target/release
+      - run: chmod +x target/release/spock
+      - name: Run C11 SDK unit tests
+        run: make -C plugins/c test
+      - name: Run C++20 SDK unit tests
+        run: make -C plugins/cpp test
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Run Zig SDK unit tests and WASI DST examples (C, C++, Zig)
+        run: |
+          export PATH="$PWD/target/release:$PATH"
+          (cd plugins/zig/spock_trace && zig build test && zig build wasi-example)
+          (cd plugins/zig/spock_trace/examples && spock test counter.spock --local)
+          make -C plugins/c wasi-example
+          make -C plugins/cpp wasi-example
+
   plugins:
-    needs: [beam, go, python, js, ruby, kotlin, csharp, swift]
+    needs: [beam, go, python, js, ruby, kotlin, csharp, swift, c-cpp-zig]
     runs-on: ubuntu-24.04
     steps:
       - run: echo "All plugin ecosystems passed."
