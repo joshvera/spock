@@ -2645,8 +2645,76 @@ async function handleReproPromptFinding(c: AppContext) {
   });
 }
 
+async function handleBatchProcessFindings(c: AppContext) {
+  const storage = c.get("storage");
+  const publish = c.get("publish");
+  let body: { mode?: "all" | "pending_verify" | "untriaged" | "retriage_all"; limit?: number } = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    // optional body
+  }
+  const mode = body.mode ?? "all";
+  const limit = Math.min(25, Math.max(1, Number(body.limit ?? 10) || 10));
+
+  await storage.reapStaleVerifyingFindings().catch(() => undefined);
+  const all = await storage.listFindings({ limit: 200 });
+
+  const toVerify =
+    mode === "all" || mode === "pending_verify"
+      ? all.filter(
+          (f) =>
+            f.status === "pending_verify" &&
+            (Boolean(f.repoArtifactHash) || f.visibility === "public"),
+        )
+      : [];
+  const toTriage =
+    mode === "all" || mode === "untriaged"
+      ? all.filter(
+          (f) =>
+            (f.status === "verified" || f.status === "review") &&
+            (!f.securityTriage || Boolean(f.securityTriage.error)),
+        )
+      : mode === "retriage_all"
+        ? all.filter((f) => f.status === "verified" || f.status === "review")
+        : [];
+
+  let verified = 0;
+  let rejected = 0;
+  let triaged = 0;
+  const errors: { id: string; error: string }[] = [];
+  let processed = 0;
+
+  for (const f of toVerify) {
+    if (processed >= limit) break;
+    processed += 1;
+    try {
+      const out = await verifyFindingService(c.env, storage, publish, f.id, {});
+      if (out.verified) verified += 1;
+      else rejected += 1;
+    } catch (err) {
+      errors.push({ id: f.id, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  for (const f of toTriage) {
+    if (processed >= limit) break;
+    processed += 1;
+    try {
+      await runFindingSecurityTriageService(c.env, storage, publish, f.id);
+      triaged += 1;
+    } catch (err) {
+      errors.push({ id: f.id, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  const remaining = Math.max(0, toVerify.length + toTriage.length - processed);
+  return c.json({ processed, verified, rejected, triaged, remaining, errors });
+}
+
 app.get("/v1/findings", handleListFindings);
 app.post("/v1/findings", handleCreateFinding);
+app.post("/v1/findings/batch-process", handleBatchProcessFindings);
 app.get("/v1/findings/:id", handleGetFinding);
 app.post("/v1/findings/:id/verify", handleVerifyFinding);
 app.post("/v1/findings/:id/triage", handleSecurityTriageFinding);
@@ -2654,6 +2722,7 @@ app.post("/v1/findings/:id/repro-prompt", handleReproPromptFinding);
 app.patch("/v1/findings/:id", handlePatchFinding);
 app.get("/api/findings", handleListFindings);
 app.post("/api/findings", handleCreateFinding);
+app.post("/api/findings/batch-process", handleBatchProcessFindings);
 app.get("/api/findings/:id", handleGetFinding);
 app.post("/api/findings/:id/verify", handleVerifyFinding);
 app.post("/api/findings/:id/triage", handleSecurityTriageFinding);

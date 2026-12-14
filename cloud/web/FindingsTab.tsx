@@ -260,6 +260,7 @@ export function FindingsTab({
   const [promptCopied, setPromptCopied] = useState(false);
   const [promptNotice, setPromptNotice] = useState<string | null>(null);
   const [triageBusy, setTriageBusy] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const [editingAttr, setEditingAttr] = useState(false);
   const [attrDraft, setAttrDraft] = useState("");
 
@@ -268,6 +269,30 @@ export function FindingsTab({
     for (const f of findings) map[f.status] = (map[f.status] ?? 0) + 1;
     return map;
   }, [findings]);
+
+  const pendingToVerify = useMemo(
+    () =>
+      findings.filter(
+        (f) =>
+          (f.status === "pending_verify" || f.status === "verifying") &&
+          (Boolean(f.repoArtifactHash) || f.visibility === "public"),
+      ),
+    [findings],
+  );
+  const untriagedFindings = useMemo(
+    () =>
+      findings.filter(
+        (f) =>
+          (f.status === "verified" || f.status === "review") &&
+          (!f.securityTriage || Boolean(f.securityTriage.error)),
+      ),
+    [findings],
+  );
+  const allTriageableFindings = useMemo(
+    () => findings.filter((f) => f.status === "verified" || f.status === "review"),
+    [findings],
+  );
+  const pendingCount = pendingToVerify.length + untriagedFindings.length;
 
   const filtered = useMemo(() => {
     const q = repoQuery.trim().toLowerCase();
@@ -386,6 +411,85 @@ export function FindingsTab({
     }
   }
 
+  async function runBatchPending(retriageAll = false) {
+    if (batchProgress) return;
+    setActionError(null);
+    setPromptNotice(null);
+    const verifyQueue = retriageAll ? [] : [...pendingToVerify];
+    const triageQueue = retriageAll ? [...allTriageableFindings] : [...untriagedFindings];
+    const total = verifyQueue.length + triageQueue.length;
+    if (total === 0) return;
+
+    let done = 0;
+    let verified = 0;
+    let rejected = 0;
+    let triaged = 0;
+    let failed = 0;
+
+    setBatchProgress({
+      done: 0,
+      total,
+      label: retriageAll ? "Re-triaging" : "Processing",
+    });
+
+    try {
+      for (const f of verifyQueue) {
+        try {
+          const res = await fetch(`/api/findings/${encodeURIComponent(f.id)}/verify`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          const json = (await res.json()) as { finding?: FindingRecord; verified?: boolean };
+          if (res.ok && json.finding) {
+            onFindingUpdated(json.finding);
+            if (json.verified || json.finding.status === "verified") verified += 1;
+            else rejected += 1;
+          } else {
+            failed += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+        done += 1;
+        setBatchProgress({ done, total, label: "Processing" });
+      }
+
+      for (const f of triageQueue) {
+        try {
+          const res = await fetch(`/api/findings/${encodeURIComponent(f.id)}/triage`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+          });
+          const json = (await res.json()) as { finding?: FindingRecord };
+          if (res.ok && json.finding) {
+            onFindingUpdated(json.finding);
+            triaged += 1;
+          } else {
+            failed += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+        done += 1;
+        setBatchProgress({
+          done,
+          total,
+          label: retriageAll ? "Re-triaging" : "Processing",
+        });
+      }
+
+      const parts: string[] = [];
+      if (verified > 0) parts.push(`${verified} verified`);
+      if (rejected > 0) parts.push(`${rejected} rejected`);
+      if (triaged > 0) parts.push(`${triaged} triaged`);
+      if (failed > 0) parts.push(`${failed} failed`);
+      setPromptNotice(`Batch complete: ${parts.join(", ") || "0 updated"}`);
+    } finally {
+      setBatchProgress(null);
+    }
+  }
+
   async function runClefTriage(id: string) {
     setTriageBusy(true);
     setActionError(null);
@@ -501,6 +605,41 @@ export function FindingsTab({
             })}
           </select>
         </div>
+
+        {(pendingCount > 0 || allTriageableFindings.length > 0) && (
+          <div className="px-2.5 py-1.5 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] flex items-center justify-between gap-1.5 shrink-0">
+            {pendingCount > 0 ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={Boolean(batchProgress) || busy}
+                icon={<PlayIcon size={12} />}
+                onClick={() => void runBatchPending(false)}
+              >
+                {batchProgress
+                  ? `${batchProgress.label} ${batchProgress.done}/${batchProgress.total}…`
+                  : `Verify & triage pending (${pendingCount})`}
+              </Button>
+            ) : (
+              <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                All findings verified &amp; triaged
+              </span>
+            )}
+            {allTriageableFindings.length > 0 && (
+              <button
+                type="button"
+                disabled={Boolean(batchProgress) || busy}
+                onClick={() => void runBatchPending(true)}
+                title="Re-run Clef-2 security triage & category tags on all verified/review findings"
+                className="text-[11px] font-mono text-[var(--spock-ink-3)] hover:text-[var(--spock-teal)] disabled:opacity-40 transition-colors shrink-0"
+              >
+                {batchProgress?.label === "Re-triaging"
+                  ? `${batchProgress.done}/${batchProgress.total}…`
+                  : "Re-triage all"}
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--spock-hair)]">
           {filtered.length === 0 ? (
