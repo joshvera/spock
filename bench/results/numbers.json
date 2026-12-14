@@ -1,68 +1,68 @@
 {
-  "repeats": 5,
+  "repeats": 3,
   "workers": 12,
   "track1": [
     {
       "id": "token_bucket_bfs",
       "name": "Dual Token Bucket (Rational 5/3 & 7/4)",
       "distinctStates": 13094,
-      "spock1wMs": 15.900791000000002,
-      "spockMultiMs": 15.580165999999991,
-      "tlc1wMs": 951.1625829999998,
-      "tlcMultiMs": 772.1538329999994,
-      "speedup1w": 59.818570220814784
+      "spock1wMs": 16.429375,
+      "spockMultiMs": 16.555624999999992,
+      "tlc1wMs": 983.4578339999998,
+      "tlcMultiMs": 805.4093329999996,
+      "speedup1w": 59.859722843991314
     },
     {
       "id": "fee_split_bfs",
       "name": "Fee-Split Ledger (Rational 3/1000)",
       "distinctStates": 9433,
-      "spock1wMs": 25.870958000000428,
-      "spockMultiMs": 14.963874999999462,
-      "tlc1wMs": 1530.8006249999999,
-      "tlcMultiMs": 894.9282500000008,
-      "speedup1w": 59.170620005643954
+      "spock1wMs": 28.215374999999767,
+      "spockMultiMs": 16.31287500000053,
+      "tlc1wMs": 1534.0345420000012,
+      "tlcMultiMs": 897.0112079999999,
+      "speedup1w": 54.36874548008006
     },
     {
       "id": "quorum_bft_bfs",
       "name": "BFT Quorum Intersection (N=8, > 2/3)",
       "distinctStates": 50690,
-      "spock1wMs": 43.74891600000046,
-      "spockMultiMs": 50.34966699999859,
-      "tlc1wMs": 1450.4698329999992,
-      "tlcMultiMs": 1219.6942090000011,
-      "speedup1w": 33.15441765459935
+      "spock1wMs": 51.08250000000044,
+      "spockMultiMs": 58.613916999998764,
+      "tlc1wMs": 1192.3980410000004,
+      "tlcMultiMs": 1207.0044589999998,
+      "speedup1w": 23.34259366710694
     }
   ],
   "track2": [
     {
       "id": "fee_split_prove",
       "name": "Fee-Split Conservation (3/1000, unbounded)",
-      "spockZ3Ms": 22.352624999999534,
-      "spockCvc5Ms": 23.203667000001587,
-      "dafnyMs": 982.3847919999971,
-      "rawZ3Ms": 8.104124999998021,
-      "rawCvc5Ms": 7.99237500000163,
-      "speedupVsDafny": 43.94941497922582
+      "spockZ3Ms": 25.015959000000294,
+      "spockCvc5Ms": 25.033792000001995,
+      "dafnyMs": 973.7872500000012,
+      "rawZ3Ms": 8.215457999998762,
+      "rawCvc5Ms": 8.338916999993671,
+      "speedupVsDafny": 38.92664078958515
     },
     {
       "id": "token_bucket_prove",
       "name": "Token Bucket Capacity (5/3 refill, unbounded)",
-      "spockZ3Ms": 21.813916999999492,
-      "spockCvc5Ms": 22.51866699999664,
-      "dafnyMs": 937.783583000004,
-      "rawZ3Ms": 7.73504099999991,
-      "rawCvc5Ms": 8.370957999999519,
-      "speedupVsDafny": 42.99015087478447
+      "spockZ3Ms": 24.506124999999884,
+      "spockCvc5Ms": 25.30808299999626,
+      "dafnyMs": 1012.0387499999997,
+      "rawZ3Ms": 19.18662499999482,
+      "rawCvc5Ms": 15.482000000003609,
+      "speedupVsDafny": 41.297379736698666
     },
     {
       "id": "revenue_split_prove",
       "name": "3-Way Revenue Split (1/6 + 1/3 + 1/2 = 1)",
-      "spockZ3Ms": 21.330042000001413,
-      "spockCvc5Ms": 22.277665999994497,
-      "dafnyMs": 949.8066659999968,
-      "rawZ3Ms": 7.914125000002969,
-      "rawCvc5Ms": 7.909832999997889,
-      "speedupVsDafny": 44.52905746739429
+      "spockZ3Ms": 29.68633399999817,
+      "spockCvc5Ms": 44.73408300000301,
+      "dafnyMs": 986.2408750000031,
+      "rawZ3Ms": 8.933334000001196,
+      "rawCvc5Ms": 8.51483300000109,
+      "speedupVsDafny": 33.22205008540509
     }
   ],
   "track3": [
@@ -70,28 +70,28 @@
       "id": "fp_thermostat_safe",
       "name": "Guarded f32 Thermostat (safe, 12 steps / inductive)",
       "expectSafe": true,
-      "spockCheckMs": 7.517916000004334,
-      "spockProveZ3Ms": 21.57562499999767,
-      "cbmcMs": 224.6828749999986,
-      "speedupCheckVsCbmc": 29.88632421536355
+      "spockCheckMs": 7.714749999999185,
+      "spockProveZ3Ms": 23.76208300000144,
+      "cbmcMs": 699.630707999997,
+      "speedupCheckVsCbmc": 90.68741151690863
     },
     {
       "id": "fp_drift_bug",
       "name": "IEEE f32 0.1×10 Drift (bug-finding)",
       "expectSafe": false,
-      "spockCheckMs": 6.78808299999946,
+      "spockCheckMs": 15.907290999995894,
       "spockProveZ3Ms": null,
-      "cbmcMs": 42.556541999998444,
-      "speedupCheckVsCbmc": 6.269301951670571
+      "cbmcMs": 94.87512499999866,
+      "speedupCheckVsCbmc": 5.964254064379859
     },
     {
       "id": "fp_overflow_nan_bug",
       "name": "IEEE f32 Overflow → NaN (bug-finding)",
       "expectSafe": false,
-      "spockCheckMs": 7.1721249999973224,
+      "spockCheckMs": 12.77287499999511,
       "spockProveZ3Ms": null,
-      "cbmcMs": 259.24095799999486,
-      "speedupCheckVsCbmc": 36.14562741169342
+      "cbmcMs": 481.4448340000017,
+      "speedupCheckVsCbmc": 37.692753902327084
     }
   ]
 }
