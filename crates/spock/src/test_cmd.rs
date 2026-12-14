@@ -2203,6 +2203,19 @@ fn resolve_launch(
                 cwd: Some(project_dir),
             })
         }
+        "wasm" => {
+            let entry_arg = resolve_entry_path(&project_dir, &test.entry);
+            if let Some(plugin) = find_dst_plugin("wasm") {
+                let mut args = vec![entry_arg];
+                args.extend(test.args.iter().cloned());
+                return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
+            }
+            // Built-in deterministic WASI DST host embedded in the `spock` binary.
+            let exe = find_self_spock_binary();
+            let mut args = vec!["x".into(), "dst-wasm".into(), entry_arg];
+            args.extend(test.args.iter().cloned());
+            Ok(LaunchSpec { program: exe, args, cwd: Some(project_dir) })
+        }
         other => {
             let plugin = find_dst_plugin(other).unwrap_or_else(|| format!("spock-dst-{other}"));
             let entry_arg = resolve_entry_path(&project_dir, &test.entry);
@@ -2211,6 +2224,24 @@ fn resolve_launch(
             Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) })
         }
     }
+}
+
+fn find_self_spock_binary() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem == "spock" {
+            return exe.display().to_string();
+        }
+        if let Some(dir) = exe.parent() {
+            for d in [Some(dir), dir.parent()].into_iter().flatten() {
+                let candidate = d.join(if cfg!(windows) { "spock.exe" } else { "spock" });
+                if candidate.is_file() {
+                    return candidate.display().to_string();
+                }
+            }
+        }
+    }
+    "spock".into()
 }
 
 fn project_root_for(spec_path: &Path) -> PathBuf {

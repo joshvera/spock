@@ -7,6 +7,7 @@
 mod cloud_cmd;
 mod config;
 mod daemon_cmd;
+mod dst_wasm;
 mod fmt_cmd;
 mod init_cmd;
 mod lint_cmd;
@@ -66,9 +67,9 @@ enum Command {
     Prove(prove::ProveArgs),
     /// Run `test name { .. }` blocks against real code (WASI DST or model-driven testing).
     ///
-    /// Defaults to recursive `./spec`. Supports `mode = dst` (universal deterministic WASI
-    /// simulation via `spock-dst-wasm` for Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, and C,
-    /// plus native Rust `spock_dst`) and `mode = drive` (closed-loop model-driven testing over
+    /// Defaults to recursive `./spec`. Supports `mode = dst` (universal deterministic WASI P1/P2
+    /// simulation built into `spock` for Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, and C,
+    /// plus native runtimes) and `mode = drive` (closed-loop model-driven testing over
     /// JSON stdio with automatic ddmin counterexample shrinking).
     Test(test_cmd::TestArgs),
     /// Validate or generate implementation traces against a `.spock` model.

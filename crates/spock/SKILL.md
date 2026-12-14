@@ -642,15 +642,15 @@ Declare `test name { .. }` blocks alongside models in `.spock` files and run the
 
 ### `mode = dst` (universal WASI / deterministic simulation)
 
-Compile your service (or a thin simulation harness) to WASI Preview 1 (`.wasm`) — or use a
-native runtime (`rust`, `go`, `bun`, `python`, `ruby`, `beam`, `exec`) — and point `entry` at it
-relative to the project root (the parent of `spec/` or manifest directory):
+Compile your service (or a thin simulation harness) to WASI Preview 1 or Preview 2 (`.wasm`) —
+or use a built-in native runtime (`rust`, `go`, `bun`, `node`, `python`, `ruby`, `beam`, `exec`)
+— and point `entry` at it relative to the project root (the parent of `spec/` or manifest dir):
 
 ```spock
 test wal_wasi_dst {
     model = wal_durable;
     mode = dst;
-    runtime = wasm;               // runs inside `spock-dst-wasm` (WASI Preview 1)
+    runtime = wasm;               // built-in deterministic WASI P1/P2 host inside `spock`
     entry = "build/wal.wasm";     // path from project root
     seeds = 50;
     steps = 30;
@@ -668,13 +668,15 @@ test wal_bug_no_fsync {
 
 How `mode = dst` runs each seed:
 - Spock injects `SPOCK_SEED`, `SPOCK_STEPS`, and `SPOCK_FAULTS` (JSON object) into the guest.
-- Inside `runtime = wasm`, `spock-dst-wasm` exposes deterministic virtual clocks, VFS (power loss,
-  torn writes, corruption), virtual network (partitions, drops, reordering), host SQLite snapshots,
-  and the `/dev/spock_ctl` JSON-lines control plane (`{"op":"ping"}`, `{"op":"time.advance","ms":100}`,
+- Inside `runtime = wasm`, Spock's built-in WASI host (`spock x dst-wasm`, no separate binary
+  needed) exposes deterministic virtual clocks, VFS (power loss, torn writes, corruption),
+  virtual network (partitions, drops, reordering), host SQLite snapshots, and the
+  `/dev/spock_ctl` JSON-lines control plane (`{"op":"ping"}`, `{"op":"time.advance","ms":100}`,
   `{"op":"vfs.power_loss"}`, `{"op":"faults.chaos","intensity":"medium"}`, etc.).
 - Your simulation writes observed NDJSON lines to stdout (`{"state":{...}}` for init, then
   `{"action":"...","args":[...],"state":{...}}` per step); Spock validates every seed against
-  the model. Replay any seed deterministically with `spock test FILE --filter NAME --seed N`.
+  the model. Replay any seed deterministically with
+  `spock test FILE --test NAME --local --seed N --steps S`.
 
 ### `mode = drive` (model-driven stdio testing + `ddmin` shrinking)
 

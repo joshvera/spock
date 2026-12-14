@@ -55,6 +55,12 @@ enum XCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run the built-in deterministic WASI sandbox host (`spock test` `runtime = wasm`).
+    DstWasm {
+        /// Arguments forwarded directly to the deterministic WASI host.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 pub fn run(args: XArgs) -> ExitCode {
@@ -82,6 +88,13 @@ pub fn run(args: XArgs) -> ExitCode {
             }
         }
         XCmd::Memory { json } => run_memory(json),
+        XCmd::DstWasm { args } => match crate::dst_wasm::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("spock dst-wasm: {err:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

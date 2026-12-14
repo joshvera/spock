@@ -376,7 +376,8 @@ pub fn sanitize_node_id(raw: &str) -> String {
 pub fn detect_capabilities(extra_tags: &[String]) -> NodeCapabilities {
     let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let spock_version = env!("CARGO_PKG_VERSION").to_owned();
-    let spock_dst_wasm_version = detect_tool_version("spock-dst-wasm");
+    let spock_dst_wasm_version =
+        detect_tool_version("spock-dst-wasm").or_else(|| Some(spock_version.clone()));
     let has_z3 = Command::new("z3")
         .arg("--version")
         .stdout(Stdio::null())
