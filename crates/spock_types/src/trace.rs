@@ -823,10 +823,12 @@ impl Reader<'_> {
                 whole(Value::BitVec(bits))
             }
             (J::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
-            (J::Number(n), Type::Float(ft)) => match spock_ir::float::parse_literal(&n.to_string(), *ft) {
-                Ok(v) => whole(Value::Float(v)),
-                Err(_) => Err(format!("{path}: expected {ft}, found {n}")),
-            },
+            (J::Number(n), Type::Float(ft)) => {
+                match spock_ir::float::parse_literal(&n.to_string(), *ft) {
+                    Ok(v) => whole(Value::Float(v)),
+                    Err(_) => Err(format!("{path}: expected {ft}, found {n}")),
+                }
+            }
             (J::String(s), Type::Float(ft)) => match s.as_str() {
                 "NaN" => whole(Value::Float(spock_ir::float::FloatVal::nan(*ft))),
                 "Infinity" | "Inf" => {

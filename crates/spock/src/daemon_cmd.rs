@@ -142,7 +142,10 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                 );
             } else {
                 let term = crate::ui::Term::stdout();
-                term.check_line(&format!("spockd stopped {}", term.dim(&format!("({})", socket.display()))));
+                term.check_line(&format!(
+                    "spockd stopped {}",
+                    term.dim(&format!("({})", socket.display()))
+                ));
             }
             ExitCode::SUCCESS
         }

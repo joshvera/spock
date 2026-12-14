@@ -159,10 +159,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         let had_newline = src[prev_hi..span.lo].contains('\n');
         let raw = res.map_err(|_| {
             let (line, col) = line_col(src, span.lo);
-            format!(
-                "quint lex error at {line}:{col}: unexpected `{}`",
-                &src[span.lo..span.hi]
-            )
+            format!("quint lex error at {line}:{col}: unexpected `{}`", &src[span.lo..span.hi])
         })?;
         let kind = match raw {
             RawTok::BlockComment => continue,

@@ -137,11 +137,7 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
     }
 }
 
-fn contains_temporal_or_stutter(
-    expr: &Expr,
-    defs: &HashMap<&str, &OpDef>,
-    depth: usize,
-) -> bool {
+fn contains_temporal_or_stutter(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth: usize) -> bool {
     if depth > 10 {
         return false;
     }
@@ -149,10 +145,12 @@ fn contains_temporal_or_stutter(
         ExprKind::Stutter { .. }
         | ExprKind::Fairness { .. }
         | ExprKind::Prefix(PrefixOp::Always | PrefixOp::Eventually, _) => true,
-        ExprKind::Ident(name) => defs
-            .get(name.as_str())
-            .is_some_and(|d| d.params.is_empty() && contains_temporal_or_stutter(&d.body, defs, depth + 1)),
-        ExprKind::ConjList(xs) => xs.iter().any(|x| contains_temporal_or_stutter(x, defs, depth + 1)),
+        ExprKind::Ident(name) => defs.get(name.as_str()).is_some_and(|d| {
+            d.params.is_empty() && contains_temporal_or_stutter(&d.body, defs, depth + 1)
+        }),
+        ExprKind::ConjList(xs) => {
+            xs.iter().any(|x| contains_temporal_or_stutter(x, defs, depth + 1))
+        }
         ExprKind::Infix(InfixOp::And, a, b) => {
             contains_temporal_or_stutter(a, defs, depth + 1)
                 || contains_temporal_or_stutter(b, defs, depth + 1)
@@ -433,9 +431,7 @@ fn subst_expr_inner(
             xs.iter().map(|x| subst_expr_inner(x, bindings, rhs_frees)).collect(),
         ),
         ExprKind::RecordLit(fs) => ExprKind::RecordLit(
-            fs.iter()
-                .map(|(k, v)| (k.clone(), subst_expr_inner(v, bindings, rhs_frees)))
-                .collect(),
+            fs.iter().map(|(k, v)| (k.clone(), subst_expr_inner(v, bindings, rhs_frees))).collect(),
         ),
         ExprKind::FieldAccess(b, f) => {
             ExprKind::FieldAccess(Box::new(subst_expr_inner(b, bindings, rhs_frees)), f.clone())
@@ -592,15 +588,16 @@ fn subst_expr_inner(
             codomain: Box::new(subst_expr_inner(codomain, bindings, rhs_frees)),
         },
         ExprKind::RecordSet(fs) => ExprKind::RecordSet(
-            fs.iter()
-                .map(|(k, v)| (k.clone(), subst_expr_inner(v, bindings, rhs_frees)))
-                .collect(),
+            fs.iter().map(|(k, v)| (k.clone(), subst_expr_inner(v, bindings, rhs_frees))).collect(),
         ),
         ExprKind::Case { arms, other } => ExprKind::Case {
             arms: arms
                 .iter()
                 .map(|(g, v)| {
-                    (subst_expr_inner(g, bindings, rhs_frees), subst_expr_inner(v, bindings, rhs_frees))
+                    (
+                        subst_expr_inner(g, bindings, rhs_frees),
+                        subst_expr_inner(v, bindings, rhs_frees),
+                    )
                 })
                 .collect(),
             other: other.as_ref().map(|o| Box::new(subst_expr_inner(o, bindings, rhs_frees))),
@@ -725,8 +722,7 @@ pub fn analyze_tag_set_splitting(
                         || has_unsplit_use(else_br, var)
                 }
                 ExprKind::Let { defs, body } => {
-                    defs.iter().any(|d| has_unsplit_use(&d.body, var))
-                        || has_unsplit_use(body, var)
+                    defs.iter().any(|d| has_unsplit_use(&d.body, var)) || has_unsplit_use(body, var)
                 }
                 ExprKind::Apply { callee, args } => {
                     has_unsplit_use(callee, var) || args.iter().any(|a| has_unsplit_use(a, var))

@@ -1959,7 +1959,7 @@ impl State {
     fn inv(self) -> Bool { self.x != 2 }
     fn inv_err(self) -> Bool { 10 / (self.x - 1) >= 0 }
     fn ok_inv(self) -> Bool { self.x <= 3 }
-    fn reach3() -> Temporal { eventually(|s: State| s.x == 3) }
+    fn reach3() -> Temporal { eventually(fn(s: State) { s.x == 3 }) }
 }
 model viol { init = State::init; next = State::step; invariants = [State::inv]; properties = [State::reach3]; fairness = [weakly_fair(State::step)]; deadlock = false; }
 model err { init = State::init; next = State::step; invariants = [State::inv_err]; properties = [State::reach3]; fairness = [weakly_fair(State::step)]; deadlock = false; }

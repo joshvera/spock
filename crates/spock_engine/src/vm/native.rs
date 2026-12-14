@@ -2300,7 +2300,10 @@ mod tests {
         assert_eq!(HELPERS[H::Text as usize], ("spock_text", h_text as *const u8, 1));
         assert_eq!(HELPERS[H::Float as usize], ("spock_float", h_float as *const u8, 1));
         assert_eq!(HELPERS[H::Rational as usize], ("spock_rational", h_rational as *const u8, 1));
-        assert_eq!(HELPERS[H::Op3InMaps as usize], ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3));
+        assert_eq!(
+            HELPERS[H::Op3InMaps as usize],
+            ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3)
+        );
         assert_eq!(HELPERS.len(), H::Op3InMaps as usize + 1);
     }
 }

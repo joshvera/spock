@@ -1,7 +1,7 @@
 //! Lowering every spec in `specs/`, and what the checker rejects.
 
 use spock_ir::{Step, Temporal, TypeDefKind};
-use spock_types::{load, models};
+use spock_types::{load, load_abstract, models};
 
 fn specs() -> Vec<(String, String)> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs");
@@ -22,7 +22,16 @@ fn every_model_of_every_spec_lowers() {
         let file = spock_syntax::parse(&source).unwrap();
         for model in models(&file) {
             if let Err(e) = load(&path, &source, Some(&model)) {
-                panic!("{}", e.render(&path, &source));
+                let rendered = e.render(&path, &source);
+                if rendered.contains("leaves constant ") && rendered.contains(" unbound:") {
+                    if let Err(abs_err) = load_abstract(&path, &source, Some(&model)) {
+                        let msgs: Vec<String> =
+                            abs_err.iter().map(|d| d.render(&path, &source)).collect();
+                        panic!("{}", msgs.join("\n"));
+                    }
+                } else {
+                    panic!("{rendered}");
+                }
             }
         }
     }

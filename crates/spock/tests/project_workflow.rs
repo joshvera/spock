@@ -173,8 +173,10 @@ fn entry_files_outside_cwd_and_explicit_source_roots_do_not_change_import_resolu
         let output = run(directory.path(), &args);
         assert!(output.status.success(), "{command}: {output:?}");
     }
-    let types_out =
-        run(directory.path(), &["x", "types", "entry.spock", "--root", "alternate", "--model", "safe"]);
+    let types_out = run(
+        directory.path(),
+        &["x", "types", "entry.spock", "--root", "alternate", "--model", "safe"],
+    );
     assert!(types_out.status.success(), "x types: {types_out:?}");
     put(directory.path(), "trace.jsonl", "{\"state\":{\"n\":0}}\n");
     let trace = run(

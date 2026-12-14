@@ -76,10 +76,8 @@ pub fn parse_size(raw: &str) -> Result<u64, String> {
         return Err("empty memory size".to_owned());
     }
     if let Some(pct_str) = s.strip_suffix('%') {
-        let pct: f64 = pct_str
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid memory percentage `{raw}`"))?;
+        let pct: f64 =
+            pct_str.trim().parse().map_err(|_| format!("invalid memory percentage `{raw}`"))?;
         if !(1.0..=99.0).contains(&pct) {
             return Err(format!("memory percentage `{raw}` must be between 1% and 99%"));
         }
@@ -89,13 +87,9 @@ pub fn parse_size(raw: &str) -> Result<u64, String> {
         return Ok(((total as f64) * (pct / 100.0)) as u64);
     }
 
-    let split = s
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
     let (num_part, unit_part) = s.split_at(split);
-    let value: f64 = num_part
-        .parse()
-        .map_err(|_| format!("invalid memory size `{raw}`"))?;
+    let value: f64 = num_part.parse().map_err(|_| format!("invalid memory size `{raw}`"))?;
     if !value.is_finite() || value <= 0.0 {
         return Err(format!("memory size `{raw}` must be positive"));
     }
@@ -141,9 +135,8 @@ impl Budget {
     /// automatic safety reserve.
     pub fn from_max(max_bytes: Option<u64>) -> Self {
         let max_bytes = max_bytes.or_else(env_max_memory);
-        let min_free_bytes = Snapshot::current()
-            .map(|s| default_min_free_bytes(s.total_bytes))
-            .unwrap_or(0);
+        let min_free_bytes =
+            Snapshot::current().map(|s| default_min_free_bytes(s.total_bytes)).unwrap_or(0);
         Self { max_bytes, min_free_bytes }
     }
 
@@ -316,7 +309,10 @@ mod platform {
         let total_bytes = total_kib?.saturating_mul(1024);
         let available_bytes = avail_kib.or(free_kib)?.saturating_mul(1024).min(total_bytes);
 
-        let page_size = unsafe { sysconf(30 /* _SC_PAGESIZE */) }.max(4096) as u64;
+        let page_size = unsafe {
+            sysconf(30 /* _SC_PAGESIZE */)
+        }
+        .max(4096) as u64;
         let process_bytes = std::fs::read_to_string("/proc/self/statm")
             .ok()
             .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())

@@ -56,11 +56,7 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
     }
     let mut mods = Vec::new();
     collect_modules(root, source, &mut mods);
-    if mods.is_empty() {
-        Err("no TLA+ module found in source".to_string())
-    } else {
-        Ok(mods)
-    }
+    if mods.is_empty() { Err("no TLA+ module found in source".to_string()) } else { Ok(mods) }
 }
 
 pub fn parse_tla(source: &str) -> Result<TlaModule, String> {
@@ -138,7 +134,10 @@ fn load_rec(
     load_module_deps(main_mod, dir, visited, ordered, inline_mods)
 }
 
-fn find_inline_module_in_dir(mod_name: &str, dir: &Path) -> Option<(TlaModule, HashMap<String, TlaModule>)> {
+fn find_inline_module_in_dir(
+    mod_name: &str,
+    dir: &Path,
+) -> Option<(TlaModule, HashMap<String, TlaModule>)> {
     let entries = std::fs::read_dir(dir).ok()?;
     for ent in entries.flatten() {
         let p = ent.path();
@@ -334,8 +333,10 @@ fn expand_aliased_instances_rec(
                     nd.params = new_params;
                     to_emit.push((prefixed, nd));
                 } else {
-                    sub_map
-                        .insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
+                    sub_map.insert(
+                        d.name.clone(),
+                        Expr::new(ExprKind::Ident(prefixed.clone()), d.span),
+                    );
                     alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
                     to_emit.push((prefixed, d.clone()));
                 }
@@ -423,7 +424,10 @@ fn expand_primed_arg_calls(
             let mut val_map: HashMap<String, Expr> = HashMap::new();
             let fn_map: HashMap<String, Expr> = HashMap::new();
             for (p, a) in def.params.iter().zip(args.iter()) {
-                val_map.insert(p.name.clone(), expand_primed_arg_calls(a, op_defs, overrides, depth + 1));
+                val_map.insert(
+                    p.name.clone(),
+                    expand_primed_arg_calls(a, op_defs, overrides, depth + 1),
+                );
             }
             let subst = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
             return expand_primed_arg_calls(&subst, op_defs, overrides, depth + 1);
@@ -551,7 +555,8 @@ fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize)
         && let Some(def) = ho_defs.get(name)
         && def.params.len() == args.len()
     {
-        let rew_args: Vec<Expr> = args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1)).collect();
+        let rew_args: Vec<Expr> =
+            args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1)).collect();
         let mut val_map: HashMap<String, Expr> = HashMap::new();
         let mut fn_map: HashMap<String, Expr> = HashMap::new();
         for (p, a) in def.params.iter().zip(rew_args) {
@@ -800,7 +805,8 @@ pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
             );
         }
         let outer_params: Vec<String> = d.params.iter().map(|p| p.name.clone()).collect();
-        d.body = hoist_rec_let_in_expr(&d.body, &d.name, &outer_params, &mut used_names, &mut hoisted);
+        d.body =
+            hoist_rec_let_in_expr(&d.body, &d.name, &outer_params, &mut used_names, &mut hoisted);
     }
     for (ai, a) in module.assumes.iter_mut().enumerate() {
         let pname = format!("assume_{}", ai + 1);
@@ -853,7 +859,9 @@ fn hoist_rec_let_in_expr(
                 };
                 let captured: Vec<String> = outer_params
                     .iter()
-                    .filter(|op| !param_names.contains(*op) && expr_mentions_ident(&fbody_inlined, op))
+                    .filter(|op| {
+                        !param_names.contains(*op) && expr_mentions_ident(&fbody_inlined, op)
+                    })
                     .cloned()
                     .collect();
                 let mut new_fbody =
@@ -900,7 +908,9 @@ fn hoist_rec_let_in_expr(
                 };
                 let captured: Vec<String> = outer_params
                     .iter()
-                    .filter(|op| !param_names.contains(*op) && expr_mentions_ident(&body_inlined, op))
+                    .filter(|op| {
+                        !param_names.contains(*op) && expr_mentions_ident(&body_inlined, op)
+                    })
                     .cloned()
                     .collect();
                 let mut new_fbody =
@@ -926,7 +936,8 @@ fn hoist_rec_let_in_expr(
                 op_rewrites.push((ld.name.clone(), fn_name, captured));
             } else {
                 let mut nd = ld.clone();
-                nd.body = hoist_rec_let_in_expr(&nd.body, parent_name, outer_params, used_names, hoisted);
+                nd.body =
+                    hoist_rec_let_in_expr(&nd.body, parent_name, outer_params, used_names, hoisted);
                 for (old_f, new_f, cap) in &rewrites {
                     nd.body = rewrite_func_apply_to_call(&nd.body, old_f, new_f, cap);
                 }
@@ -1013,10 +1024,7 @@ fn hoist_rec_let_in_expr(
             }
         }
         let new_body = hoist_rec_let_in_expr(body, parent_name, &inner_params, used_names, hoisted);
-        return Expr::new(
-            ExprKind::FuncLit { bounds: new_bounds, body: Box::new(new_body) },
-            sp,
-        );
+        return Expr::new(ExprKind::FuncLit { bounds: new_bounds, body: Box::new(new_body) }, sp);
     }
     map_expr_children_mut(expr, &mut |c| {
         hoist_rec_let_in_expr(c, parent_name, outer_params, used_names, hoisted)
@@ -1038,13 +1046,16 @@ fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
         ExprKind::Prefix(_, a) | ExprKind::Postfix(_, a) | ExprKind::FieldAccess(a, _) => {
             expr_mentions_ident(a, target)
         }
-        ExprKind::Infix(_, a, b) => expr_mentions_ident(a, target) || expr_mentions_ident(b, target),
+        ExprKind::Infix(_, a, b) => {
+            expr_mentions_ident(a, target) || expr_mentions_ident(b, target)
+        }
         ExprKind::ConjList(xs)
         | ExprKind::DisjList(xs)
         | ExprKind::SetLit(xs)
         | ExprKind::TupleLit(xs) => xs.iter().any(|x| expr_mentions_ident(x, target)),
         ExprKind::Apply { callee, args } | ExprKind::FuncApply { base: callee, args } => {
-            expr_mentions_ident(callee, target) || args.iter().any(|a| expr_mentions_ident(a, target))
+            expr_mentions_ident(callee, target)
+                || args.iter().any(|a| expr_mentions_ident(a, target))
         }
         ExprKind::If { cond, then_br, else_br } => {
             expr_mentions_ident(cond, target)
@@ -1052,11 +1063,13 @@ fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
                 || expr_mentions_ident(else_br, target)
         }
         ExprKind::Case { arms, other } => {
-            arms.iter().any(|(c, v)| expr_mentions_ident(c, target) || expr_mentions_ident(v, target))
+            arms.iter()
+                .any(|(c, v)| expr_mentions_ident(c, target) || expr_mentions_ident(v, target))
                 || other.as_ref().is_some_and(|o| expr_mentions_ident(o, target))
         }
         ExprKind::Let { defs, body } => {
-            defs.iter().any(|d| expr_mentions_ident(&d.body, target)) || expr_mentions_ident(body, target)
+            defs.iter().any(|d| expr_mentions_ident(&d.body, target))
+                || expr_mentions_ident(body, target)
         }
         ExprKind::Quant { bounds, body, .. }
         | ExprKind::FuncLit { bounds, body }
@@ -1083,7 +1096,9 @@ fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
                 || updates.iter().any(|u| {
                     expr_mentions_ident(&u.value, target)
                         || u.path.iter().any(|p| match p {
-                            ExceptStep::Index(es) => es.iter().any(|e| expr_mentions_ident(e, target)),
+                            ExceptStep::Index(es) => {
+                                es.iter().any(|e| expr_mentions_ident(e, target))
+                            }
                             ExceptStep::Field(_) => false,
                         })
                 })
@@ -1146,10 +1161,8 @@ fn rewrite_op_apply_to_call(
         && let ExprKind::Ident(n) = &callee.kind
         && n == old_name
     {
-        let mut new_args: Vec<Expr> = args
-            .iter()
-            .map(|a| rewrite_op_apply_to_call(a, old_name, new_fn, captured))
-            .collect();
+        let mut new_args: Vec<Expr> =
+            args.iter().map(|a| rewrite_op_apply_to_call(a, old_name, new_fn, captured)).collect();
         for c in captured {
             new_args.push(Expr::new(ExprKind::Ident(c.clone()), sp));
         }
@@ -1225,11 +1238,9 @@ fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mut F) -> Exp
                 .collect(),
             body: Box::new(f(body)),
         },
-        ExprKind::UnboundedQuant { kind, vars, body } => ExprKind::UnboundedQuant {
-            kind: *kind,
-            vars: vars.clone(),
-            body: Box::new(f(body)),
-        },
+        ExprKind::UnboundedQuant { kind, vars, body } => {
+            ExprKind::UnboundedQuant { kind: *kind, vars: vars.clone(), body: Box::new(f(body)) }
+        }
         ExprKind::Choose { pat, domain, body } => ExprKind::Choose {
             pat: pat.clone(),
             domain: domain.as_ref().map(|d| Box::new(f(d))),
@@ -1340,10 +1351,8 @@ fn rewrite_param_inst_internal(
     match &expr.kind {
         ExprKind::Ident(n) => {
             if let Some(prefixed) = op_map.get(n) {
-                let args: Vec<Expr> = inst_params
-                    .iter()
-                    .map(|p| Expr::new(ExprKind::Ident(p.clone()), sp))
-                    .collect();
+                let args: Vec<Expr> =
+                    inst_params.iter().map(|p| Expr::new(ExprKind::Ident(p.clone()), sp)).collect();
                 return Expr::new(
                     ExprKind::Apply {
                         callee: Box::new(Expr::new(ExprKind::Ident(prefixed.clone()), sp)),
@@ -1358,10 +1367,8 @@ fn rewrite_param_inst_internal(
             if let ExprKind::Ident(n) = &callee.kind
                 && let Some(prefixed) = op_map.get(n)
             {
-                let mut new_args: Vec<Expr> = inst_params
-                    .iter()
-                    .map(|p| Expr::new(ExprKind::Ident(p.clone()), sp))
-                    .collect();
+                let mut new_args: Vec<Expr> =
+                    inst_params.iter().map(|p| Expr::new(ExprKind::Ident(p.clone()), sp)).collect();
                 for a in args {
                     new_args.push(rewrite_param_inst_internal(a, op_map, inst_params));
                 }

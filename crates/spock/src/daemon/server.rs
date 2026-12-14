@@ -257,12 +257,8 @@ pub fn serve_stdio(opts: ServeOptions) -> Result<(), String> {
         Duration::from_millis(150),
         Arc::clone(&shutdown),
     );
-    let (tx, engine_handle) = spawn_engine(
-        opts.socket,
-        opts.initial_watch,
-        opts.max_memory_bytes,
-        Arc::clone(&shutdown),
-    );
+    let (tx, engine_handle) =
+        spawn_engine(opts.socket, opts.initial_watch, opts.max_memory_bytes, Arc::clone(&shutdown));
     let io = build_rpc_handler(tx.clone(), Arc::clone(&shutdown));
 
     let stdin = io::stdin();

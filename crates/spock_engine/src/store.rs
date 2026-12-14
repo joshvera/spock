@@ -115,11 +115,8 @@ struct SmallL1 {
 }
 
 impl SmallL1 {
-    const EMPTY: SmallL1 = SmallL1 {
-        meta: 0,
-        word: Word::ABSENT,
-        w: [Word::ABSENT; SMALL_L1_MAX_LEN],
-    };
+    const EMPTY: SmallL1 =
+        SmallL1 { meta: 0, word: Word::ABSENT, w: [Word::ABSENT; SMALL_L1_MAX_LEN] };
 }
 
 #[inline(always)]

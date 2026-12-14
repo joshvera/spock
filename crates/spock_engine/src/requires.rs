@@ -251,12 +251,7 @@ pub(crate) fn augment_with(
     }
     let targets: Vec<ProbeTarget> = goals
         .iter()
-        .map(|g| ProbeTarget {
-            action: g.action,
-            goal: g.goal,
-            state_ty: g.state_ty,
-            span: g.span,
-        })
+        .map(|g| ProbeTarget { action: g.action, goal: g.goal, state_ty: g.state_ty, span: g.span })
         .collect();
     bind_goal_probes(&mut out, &targets);
     (out, goals)
@@ -574,7 +569,9 @@ pub(crate) fn bind_goal_probes(out: &mut Program, targets: &[ProbeTarget]) {
                 Step::Match { scrutinee, arms } => {
                     let rewritten: Vec<_> = arms
                         .iter()
-                        .map(|(pat, body)| (pat.clone(), self.rewrite_callee(body, self_locals, target)))
+                        .map(|(pat, body)| {
+                            (pat.clone(), self.rewrite_callee(body, self_locals, target))
+                        })
                         .collect();
                     if rewritten.iter().all(|(_, b)| matches!(b, Step::Stop)) {
                         Step::Stop

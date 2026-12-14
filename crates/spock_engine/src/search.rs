@@ -1090,7 +1090,10 @@ fn seed_here<R: Send>(
 
     let vars = compiled.vars;
     let (seen, key_at) = if compiled.keyed() {
-        (SeenSet::keyed(2 * compiled.entry_words().max(1), 2 * vars, FIRST_LOG2, workers + 1), 2 * vars)
+        (
+            SeenSet::keyed(2 * compiled.entry_words().max(1), 2 * vars, FIRST_LOG2, workers + 1),
+            2 * vars,
+        )
     } else {
         (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0)
     };
@@ -1614,11 +1617,7 @@ impl Search<'_, '_> {
                     && let Err(err) = shared.compiled.code.promote_native(shared.store)
                 {
                     return (
-                        Outcome::Error {
-                            message: err.message,
-                            span: err.span,
-                            trace: Vec::new(),
-                        },
+                        Outcome::Error { message: err.message, span: err.span, trace: Vec::new() },
                         depth,
                     );
                 }
@@ -2346,8 +2345,7 @@ impl Search<'_, '_> {
             self.generated += before(mark) + (mark & SUCC_MASK) + 1;
             let mut trace = self.trace(depth, parent_of(mark));
             // SAFETY: the id came from this set.
-            let words =
-                as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars].to_vec();
+            let words = as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars].to_vec();
             let fields = self.fields(&words);
             trace.push(self.step_at(&level.frontier, mark, Some(&words), fields));
             let outcome = match result {
@@ -2727,9 +2725,8 @@ impl<'s> Look<'_, '_, '_, 's> {
         let checks = &mut *self.checks;
         // Worked out only for the checks that need it: most successors are seen.
         let mut changed_cache: Option<Fields> = None;
-        let mut get_changed = || {
-            *changed_cache.get_or_insert_with(|| changes(compiled, succ, Some(cur)))
-        };
+        let mut get_changed =
+            || *changed_cache.get_or_insert_with(|| changes(compiled, succ, Some(cur)));
         // A state already seen held the constraints, without an error, when it was stored,
         // and they read only the state: most successors are seen, so this saves running them.
         // Under a symmetry or view, the state stored may differ from this one and may not
@@ -2741,8 +2738,15 @@ impl<'s> Look<'_, '_, '_, 's> {
             || compiled.constraints.is_empty()
             || failing(checks, heap, &compiled.constraints, succ, None, get_changed())?.is_none())
             && (compiled.step_constraints.is_empty()
-                || failing(checks, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?
-                    .is_none());
+                || failing(
+                    checks,
+                    heap,
+                    &compiled.step_constraints,
+                    cur,
+                    Some(succ),
+                    Fields::ALL,
+                )?
+                .is_none());
         // RFD0001, as TLC: a successor the constraints exclude is checked, and so is the step
         // to it, below, but it isn't counted or explored.
         if !in_model
@@ -2868,9 +2872,9 @@ fn expand_level<'s>(
                     let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
                         Ok(e) => e,
                         Err(err) => {
-                            stop = look.flush(heap, batch).or(Some(Stop {
-                                event: Some((at, Problem::Error(err))),
-                            }));
+                            stop = look
+                                .flush(heap, batch)
+                                .or(Some(Stop { event: Some((at, Problem::Error(err))) }));
                             break;
                         }
                     };
@@ -2922,9 +2926,9 @@ fn expand_level<'s>(
                     let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
                         Ok(e) => e,
                         Err(err) => {
-                            stop = look.flush(heap, batch).or(Some(Stop {
-                                event: Some((at, Problem::Error(err))),
-                            }));
+                            stop = look
+                                .flush(heap, batch)
+                                .or(Some(Stop { event: Some((at, Problem::Error(err))) }));
                             return Ok(false);
                         }
                     };

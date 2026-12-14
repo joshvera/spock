@@ -52,10 +52,7 @@ fn eq_u32(a: &[u32], b: &[u32]) -> bool {
     if len != b.len() {
         return false;
     }
-    if len & 1 == 0
-        && (a.as_ptr() as usize & 7) == 0
-        && (b.as_ptr() as usize & 7) == 0
-    {
+    if len & 1 == 0 && (a.as_ptr() as usize & 7) == 0 && (b.as_ptr() as usize & 7) == 0 {
         let n = len >> 1;
         let pa = a.as_ptr().cast::<u64>();
         let pb = b.as_ptr().cast::<u64>();

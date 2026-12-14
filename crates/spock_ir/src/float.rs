@@ -925,7 +925,10 @@ mod tests {
         assert_eq!(b.bits, 0x39, "f8 literal double-rounded to 1.0 (0x38)");
 
         // Negative mirrors.
-        assert_eq!(parse_literal("-1.0004882812500000001f16", FloatType::F64).unwrap().bits, 0xBC01);
+        assert_eq!(
+            parse_literal("-1.0004882812500000001f16", FloatType::F64).unwrap().bits,
+            0xBC01
+        );
         assert_eq!(parse_literal("-1.0625000000000000001f8", FloatType::F64).unwrap().bits, 0xB9);
 
         // Exact midpoints still tie to even.
@@ -933,7 +936,10 @@ mod tests {
         assert_eq!(parse_literal("1.0625", FloatType::F8).unwrap().bits, 0x38);
 
         // Overflow boundaries.
-        assert_eq!(parse_literal("65519.9999999999999999999", FloatType::F16).unwrap().bits, 0x7BFF);
+        assert_eq!(
+            parse_literal("65519.9999999999999999999", FloatType::F16).unwrap().bits,
+            0x7BFF
+        );
         assert_eq!(parse_literal("65520", FloatType::F16).unwrap().bits, 0x7C00);
         assert_eq!(parse_literal("-65520", FloatType::F16).unwrap().bits, 0xFC00);
         assert_eq!(parse_literal("464", FloatType::F8).unwrap().bits, 0x7E);
@@ -943,8 +949,14 @@ mod tests {
         // Signed zeros, specials, underscores, huge/tiny exponents, and invalid syntax.
         assert_eq!(parse_literal("-0.0f16", FloatType::F64).unwrap().bits, 0x8000);
         assert_eq!(parse_literal("-0.0f8", FloatType::F64).unwrap().bits, 0x80);
-        assert_eq!(parse_literal("0.000000000000000000000000000001e30f16", FloatType::F64).unwrap().bits, 0x3C00);
-        assert_eq!(parse_literal("1_0.5e-1f8", FloatType::F64).unwrap().bits, FloatVal::from_f64(FloatType::F8, 1.05).bits);
+        assert_eq!(
+            parse_literal("0.000000000000000000000000000001e30f16", FloatType::F64).unwrap().bits,
+            0x3C00
+        );
+        assert_eq!(
+            parse_literal("1_0.5e-1f8", FloatType::F64).unwrap().bits,
+            FloatVal::from_f64(FloatType::F8, 1.05).bits
+        );
         assert_eq!(parse_literal("-1e-1000000000000000f16", FloatType::F64).unwrap().bits, 0x8000);
         assert_eq!(parse_literal("1e1000000000000000f16", FloatType::F64).unwrap().bits, 0x7C00);
         assert!(parse_literal("1e1000000000000000f8", FloatType::F64).unwrap().is_nan());
@@ -997,7 +1009,8 @@ mod tests {
             let mid_scaled = q_mid * pow5;
             let mid_str = format_scaled_dec(mid_scaled, 10);
             let above_str = format!("{mid_str}00000000000000000001");
-            let below_str = format!("{}99999999999999999999", format_scaled_dec(mid_scaled - 1, 10));
+            let below_str =
+                format!("{}99999999999999999999", format_scaled_dec(mid_scaled - 1, 10));
 
             let tie_expected = if (lo & 1) == 0 { lo } else { hi };
             assert_eq!(parse_literal(&mid_str, FloatType::F8).unwrap().bits, tie_expected as u64);
@@ -1035,7 +1048,8 @@ mod tests {
             let mid_scaled = q_mid * pow5;
             let mid_str = format_scaled_dec(mid_scaled, 25);
             let above_str = format!("{mid_str}00000000000000000001");
-            let below_str = format!("{}99999999999999999999", format_scaled_dec(mid_scaled - 1, 25));
+            let below_str =
+                format!("{}99999999999999999999", format_scaled_dec(mid_scaled - 1, 25));
 
             let tie_expected = if (lo & 1) == 0 { lo } else { hi };
             assert_eq!(parse_literal(&mid_str, FloatType::F16).unwrap().bits, tie_expected as u64);

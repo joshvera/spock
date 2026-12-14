@@ -65,11 +65,11 @@ pub fn load_mesh_config() -> Option<MeshConfig> {
 
 pub fn save_mesh_config(cfg: &MeshConfig) -> Result<(), String> {
     let dir = default_mesh_state_dir();
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let path = dir.join("mesh.json");
     let tmp = dir.join(format!("mesh.json.tmp.{}", std::process::id()));
-    let body = serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize mesh.json: {e}"))?;
+    let body =
+        serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize mesh.json: {e}"))?;
     fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     #[cfg(unix)]
     {
@@ -106,8 +106,7 @@ pub fn load_or_init_mesh_config() -> MeshConfig {
 /// Persist a seed peer URL in `~/.config/spock/peers.json` so `spockd` joins it automatically on boot.
 pub fn save_seed_peer_url(peer_url: &str) -> Result<(), String> {
     let dir = default_mesh_state_dir();
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let normalized = peer_url.trim().trim_end_matches('/').to_owned();
     if normalized.is_empty() {
         return Err("peer URL cannot be empty".into());
@@ -130,8 +129,7 @@ pub fn save_seed_peer_url(peer_url: &str) -> Result<(), String> {
             last_seen_ms: now_ms(),
         });
     }
-    let persisted =
-        PersistedPeers { version: MESH_PROTOCOL_VERSION, incarnation, peers: existing };
+    let persisted = PersistedPeers { version: MESH_PROTOCOL_VERSION, incarnation, peers: existing };
     let tmp = dir.join(format!("peers.json.tmp.{}", std::process::id()));
     let body = serde_json::to_string_pretty(&persisted)
         .map_err(|e| format!("serialize peers.json: {e}"))?;
@@ -150,11 +148,7 @@ fn detect_routable_ip() -> Option<std::net::IpAddr> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
     let ip = sock.local_addr().ok()?.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
-        None
-    } else {
-        Some(ip)
-    }
+    if ip.is_loopback() || ip.is_unspecified() { None } else { Some(ip) }
 }
 /// Protocol version for P2P mesh gossip & execution wire compatibility.
 pub const MESH_PROTOCOL_VERSION: u32 = 1;
@@ -463,10 +457,7 @@ fn enriched_tool_path() -> std::ffi::OsString {
 }
 
 fn detect_tool_version(bin: &str) -> Option<String> {
-    let candidate = extra_tool_search_dirs()
-        .into_iter()
-        .map(|d| d.join(bin))
-        .find(|p| p.is_file());
+    let candidate = extra_tool_search_dirs().into_iter().map(|d| d.join(bin)).find(|p| p.is_file());
     let mut cmd = match candidate {
         Some(ref p) => Command::new(p),
         None => Command::new(bin),
@@ -591,10 +582,7 @@ impl GossipTable {
     }
 
     pub fn self_record(&self) -> PeerRecord {
-        self.peers
-            .get(&self.self_id)
-            .cloned()
-            .expect("self peer record must always exist")
+        self.peers.get(&self.self_id).cloned().expect("self peer record must always exist")
     }
 
     pub fn update_self_telemetry(&mut self, active_jobs: u32, drained: Option<bool>) {
@@ -631,9 +619,8 @@ impl GossipTable {
             // Evict any local bootstrap seed placeholder that matches this real peer's URL.
             let norm_url = rec.url.trim_end_matches('/');
             let before = self.peers.len();
-            self.peers.retain(|_, p| {
-                !(p.incarnation == 0 && p.url.trim_end_matches('/') == norm_url)
-            });
+            self.peers
+                .retain(|_, p| !(p.incarnation == 0 && p.url.trim_end_matches('/') == norm_url));
             if self.peers.len() != before {
                 changed = true;
             }
@@ -700,9 +687,7 @@ impl GossipTable {
         next.status = PeerStatus::Alive;
         next.last_seen_ms = now;
         let norm_url = next.url.trim_end_matches('/');
-        self.peers.retain(|_, p| {
-            !(p.incarnation == 0 && p.url.trim_end_matches('/') == norm_url)
-        });
+        self.peers.retain(|_, p| !(p.incarnation == 0 && p.url.trim_end_matches('/') == norm_url));
         match self.peers.get(&sender.node_id) {
             Some(cur) if cur.incarnation > next.incarnation => {
                 // Keep higher incarnation only if remote hasn't caught up yet, but still mark alive.
@@ -806,12 +791,7 @@ impl GossipTable {
         let data = PersistedPeers {
             version: MESH_PROTOCOL_VERSION,
             incarnation: me.incarnation,
-            peers: self
-                .peers
-                .values()
-                .filter(|p| p.node_id != self.self_id)
-                .cloned()
-                .collect(),
+            peers: self.peers.values().filter(|p| p.node_id != self.self_id).cloned().collect(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             let tmp = self.peers_file.with_extension("json.tmp");
@@ -976,11 +956,7 @@ impl MeshState {
             GossipExchange {
                 protocol_version: MESH_PROTOCOL_VERSION,
                 sender: tbl.self_record(),
-                peers: tbl
-                    .snapshot()
-                    .into_iter()
-                    .filter(|p| p.incarnation > 0)
-                    .collect(),
+                peers: tbl.snapshot().into_iter().filter(|p| p.incarnation > 0).collect(),
             }
         };
         let agent = self.http_agent(Duration::from_secs(4));
@@ -990,10 +966,8 @@ impl MeshState {
             .send_json(&payload)
             .map_err(|e| format!("gossip POST {base} failed: {e}"))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("gossip read body: {e}"))?;
+        let body =
+            resp.body_mut().read_to_string().map_err(|e| format!("gossip read body: {e}"))?;
         if !(200..300).contains(&status) {
             return Err(format!("gossip {base} returned HTTP {status}: {body}"));
         }
@@ -1038,10 +1012,10 @@ impl MeshState {
             return Ok(actual);
         }
         fs::create_dir_all(&self.opts.cas_dir).map_err(|e| format!("mkdir cas: {e}"))?;
-        let tmp = self.opts.cas_dir.join(format!(
-            "{actual}.{}.tmp",
-            self.job_seq.fetch_add(1, Ordering::Relaxed)
-        ));
+        let tmp = self
+            .opts
+            .cas_dir
+            .join(format!("{actual}.{}.tmp", self.job_seq.fetch_add(1, Ordering::Relaxed)));
         fs::write(&tmp, bytes).map_err(|e| format!("write cas tmp: {e}"))?;
         if let Err(e) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
@@ -1129,12 +1103,8 @@ impl MeshState {
         if peer.node_id == self.opts.node_id || files.is_empty() {
             return Ok(());
         }
-        let hashes: Vec<String> = files
-            .iter()
-            .map(|f| f.hash.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let hashes: Vec<String> =
+            files.iter().map(|f| f.hash.clone()).collect::<BTreeSet<_>>().into_iter().collect();
         let base = peer.url.trim_end_matches('/');
         let agent = self.http_agent(Duration::from_secs(60));
         let mut check_resp = agent
@@ -1143,10 +1113,8 @@ impl MeshState {
             .send_json(json!({ "hashes": hashes }))
             .map_err(|e| format!("peer {} artifact check failed: {e}", peer.node_id))?;
         let status = check_resp.status().as_u16();
-        let body = check_resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("read check body: {e}"))?;
+        let body =
+            check_resp.body_mut().read_to_string().map_err(|e| format!("read check body: {e}"))?;
         if !(200..300).contains(&status) {
             return Err(format!("peer {} artifact check HTTP {status}: {body}", peer.node_id));
         }
@@ -1158,8 +1126,8 @@ impl MeshState {
 
         for hash in missing {
             let local_path = self.cas_path(&hash)?;
-            let bytes = fs::read(&local_path)
-                .map_err(|e| format!("missing local CAS blob {hash}: {e}"))?;
+            let bytes =
+                fs::read(&local_path).map_err(|e| format!("missing local CAS blob {hash}: {e}"))?;
             let mut put_resp = agent
                 .put(&format!("{base}/cas/{hash}"))
                 .header("Authorization", &format!("Bearer {}", self.opts.token))
@@ -1169,10 +1137,7 @@ impl MeshState {
             let st = put_resp.status().as_u16();
             if !(200..300).contains(&st) {
                 let err_body = put_resp.body_mut().read_to_string().unwrap_or_default();
-                return Err(format!(
-                    "peer {} CAS push {hash} HTTP {st}: {err_body}",
-                    peer.node_id
-                ));
+                return Err(format!("peer {} CAS push {hash} HTTP {st}: {err_body}", peer.node_id));
             }
         }
         Ok(())
@@ -1239,9 +1204,7 @@ pub fn spawn_mesh_server(opts: MeshOptions) -> Result<MeshHandle, String> {
 
     let listener = TcpListener::bind(&opts.listen_addr)
         .map_err(|e| format!("failed to bind mesh server on {}: {e}", opts.listen_addr))?;
-    listener
-        .set_nonblocking(false)
-        .map_err(|e| format!("set_nonblocking: {e}"))?;
+    listener.set_nonblocking(false).map_err(|e| format!("set_nonblocking: {e}"))?;
     let local_addr = listener.local_addr().map_err(|e| format!("local_addr: {e}"))?;
 
     let advertise_url = match &opts.advertise_url {
@@ -1259,10 +1222,8 @@ pub fn spawn_mesh_server(opts: MeshOptions) -> Result<MeshHandle, String> {
         }
     };
 
-    let capabilities = opts
-        .capabilities_override
-        .clone()
-        .unwrap_or_else(|| detect_capabilities(&opts.tags));
+    let capabilities =
+        opts.capabilities_override.clone().unwrap_or_else(|| detect_capabilities(&opts.tags));
     let now = now_ms();
     let self_record = PeerRecord {
         node_id: opts.node_id.clone(),
@@ -1327,12 +1288,7 @@ pub fn spawn_mesh_server(opts: MeshOptions) -> Result<MeshHandle, String> {
         }
     });
 
-    Ok(MeshHandle {
-        state,
-        local_addr,
-        advertise_url,
-        threads: vec![accept_thread, gossip_thread],
-    })
+    Ok(MeshHandle { state, local_addr, advertise_url, threads: vec![accept_thread, gossip_thread] })
 }
 
 fn run_gossip_loop(state: Arc<MeshState>) {
@@ -1344,7 +1300,9 @@ fn run_gossip_loop(state: Arc<MeshState>) {
         // Sleep in small increments so shutdown is responsive.
         let deadline = Instant::now() + tick;
         while Instant::now() < deadline && !state.shutdown.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
+            thread::sleep(
+                Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
         if state.shutdown.load(Ordering::SeqCst) {
             break;
@@ -1574,11 +1532,8 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
     if req.method == "GET" && path_only == "/v1/config" {
         let tbl = state.table.read().unwrap();
         let peers = tbl.snapshot();
-        let total_slots: u32 = peers
-            .iter()
-            .filter(|p| p.is_schedulable())
-            .map(|p| p.telemetry.slots)
-            .sum();
+        let total_slots: u32 =
+            peers.iter().filter(|p| p.is_schedulable()).map(|p| p.telemetry.slots).sum();
         return write_http_json(
             stream,
             200,
@@ -1602,9 +1557,8 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
     if req.method == "POST" && path_only == "/v1/artifacts" {
         return route_artifacts_upload(stream, &req, state);
     }
-    if let Some(hash) = path_only
-        .strip_prefix("/cas/")
-        .or_else(|| path_only.strip_prefix("/v1/artifacts/"))
+    if let Some(hash) =
+        path_only.strip_prefix("/cas/").or_else(|| path_only.strip_prefix("/v1/artifacts/"))
     {
         return route_cas_blob(stream, &req.method, hash, &req.body, state);
     }
@@ -1638,7 +1592,11 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
         let jobs = state.jobs.read().unwrap();
         return match jobs.iter().find(|j| j.id == job_id) {
             Some(j) => write_http_json(stream, 200, &json!({ "job_id": j.id, "logs": j.logs })),
-            None => write_http_json(stream, 404, &json!({ "error": format!("job '{job_id}' not found") })),
+            None => write_http_json(
+                stream,
+                404,
+                &json!({ "error": format!("job '{job_id}' not found") }),
+            ),
         };
     }
     if req.method == "POST"
@@ -1651,13 +1609,23 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
         return route_local_findings(stream, &req.method, path_only, &req.body, state);
     }
 
-    write_http_json(stream, 404, &json!({ "error": format!("not found: {} {path_only}", req.method) }))
+    write_http_json(
+        stream,
+        404,
+        &json!({ "error": format!("not found: {} {path_only}", req.method) }),
+    )
 }
 
 fn route_gossip(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
     let incoming: GossipExchange = match serde_json::from_slice(body) {
         Ok(g) => g,
-        Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid gossip: {e}") })),
+        Err(e) => {
+            return write_http_json(
+                stream,
+                400,
+                &json!({ "error": format!("invalid gossip: {e}") }),
+            );
+        }
     };
     let now = now_ms();
     let reply = {
@@ -1680,7 +1648,9 @@ fn route_gossip(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result
 fn route_join(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
     let val: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid JSON: {e}") })),
+        Err(e) => {
+            return write_http_json(stream, 400, &json!({ "error": format!("invalid JSON: {e}") }));
+        }
     };
     let Some(url) = val["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return write_http_json(stream, 400, &json!({ "error": "missing 'url'" }));
@@ -1716,7 +1686,11 @@ fn route_node_drain(stream: TcpStream, path: &str, state: &MeshState) -> io::Res
 
     let peer = state.table.read().unwrap().get_peer(node_id);
     let Some(peer) = peer else {
-        return write_http_json(stream, 404, &json!({ "error": format!("unknown node '{node_id}'") }));
+        return write_http_json(
+            stream,
+            404,
+            &json!({ "error": format!("unknown node '{node_id}'") }),
+        );
     };
     let action = if drain { "drain" } else { "undrain" };
     let agent = state.http_agent(Duration::from_secs(5));
@@ -1731,20 +1705,25 @@ fn route_node_drain(stream: TcpStream, path: &str, state: &MeshState) -> io::Res
             let text = resp.body_mut().read_to_string().unwrap_or_default();
             if (200..300).contains(&status) {
                 let _ = state.gossip_with_url(&peer.url);
-                let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "ok": true }));
+                let val: Value =
+                    serde_json::from_str(&text).unwrap_or_else(|_| json!({ "ok": true }));
                 write_http_json(stream, 200, &val)
             } else {
                 write_http_json(stream, status, &json!({ "error": text }))
             }
         }
-        Err(e) => write_http_json(stream, 502, &json!({ "error": format!("forward drain failed: {e}") })),
+        Err(e) => {
+            write_http_json(stream, 502, &json!({ "error": format!("forward drain failed: {e}") }))
+        }
     }
 }
 
 fn route_artifacts_check(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
     let val: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid JSON: {e}") })),
+        Err(e) => {
+            return write_http_json(stream, 400, &json!({ "error": format!("invalid JSON: {e}") }));
+        }
     };
     let hashes: Vec<String> = val["hashes"]
         .as_array()
@@ -1764,7 +1743,11 @@ fn route_artifacts_check(stream: TcpStream, body: &[u8], state: &MeshState) -> i
     write_http_json(stream, 200, &json!({ "present": present, "missing": missing }))
 }
 
-fn route_artifacts_upload(stream: TcpStream, req: &HttpRequest, state: &MeshState) -> io::Result<()> {
+fn route_artifacts_upload(
+    stream: TcpStream,
+    req: &HttpRequest,
+    state: &MeshState,
+) -> io::Result<()> {
     let expected = req.headers.get("x-spock-sha256").map(String::as_str);
     match state.put_cas_bytes(expected, &req.body) {
         Ok(hash) => write_http_json(
@@ -1814,7 +1797,13 @@ fn route_cas_blob(
 fn route_internal_exec_shard(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
     let req: ExecShardRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
-        Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid shard req: {e}") })),
+        Err(e) => {
+            return write_http_json(
+                stream,
+                400,
+                &json!({ "error": format!("invalid shard req: {e}") }),
+            );
+        }
     };
     match execute_shard_locally(state, &req) {
         Ok(res) => write_http_json(stream, 200, &serde_json::to_value(res).unwrap()),
@@ -1822,7 +1811,11 @@ fn route_internal_exec_shard(stream: TcpStream, body: &[u8], state: &MeshState) 
     }
 }
 
-fn route_internal_cancel_shard(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
+fn route_internal_cancel_shard(
+    stream: TcpStream,
+    body: &[u8],
+    state: &MeshState,
+) -> io::Result<()> {
     let val: Value = serde_json::from_slice(body).unwrap_or_default();
     let shard_id = val["shard_id"].as_str().unwrap_or("");
     let killed = cancel_local_shard(state, shard_id);
@@ -1832,7 +1825,13 @@ fn route_internal_cancel_shard(stream: TcpStream, body: &[u8], state: &MeshState
 fn route_internal_exec_cmd(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
     let req: ExecCmdRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
-        Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid cmd req: {e}") })),
+        Err(e) => {
+            return write_http_json(
+                stream,
+                400,
+                &json!({ "error": format!("invalid cmd req: {e}") }),
+            );
+        }
     };
     match execute_cmd_locally(state, &req) {
         Ok(val) => write_http_json(stream, 200, &val),
@@ -1859,7 +1858,10 @@ impl Drop for ActiveJobGuard<'_> {
     }
 }
 
-fn execute_shard_locally(state: &MeshState, req: &ExecShardRequest) -> Result<ShardResponse, String> {
+fn execute_shard_locally(
+    state: &MeshState,
+    req: &ExecShardRequest,
+) -> Result<ShardResponse, String> {
     let _guard = ActiveJobGuard::enter(state);
     let started = Instant::now();
     let work = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
@@ -1966,8 +1968,13 @@ fn execute_cmd_locally(state: &MeshState, req: &ExecCmdRequest) -> Result<Value,
     }
     args.extend(req.args.iter().cloned());
 
-    let (exit_code, stdout, stderr) =
-        run_spock_subprocess(state, None, work.path(), &args, Duration::from_millis(DEFAULT_SHARD_TIMEOUT_MS))?;
+    let (exit_code, stdout, stderr) = run_spock_subprocess(
+        state,
+        None,
+        work.path(),
+        &args,
+        Duration::from_millis(DEFAULT_SHARD_TIMEOUT_MS),
+    )?;
 
     Ok(json!({
         "exit_code": exit_code,
@@ -2121,16 +2128,24 @@ fn kill_process_group(pid: i32) {
 fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
     let req: CloudTestRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
-        Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid test req: {e}") })),
+        Err(e) => {
+            return write_http_json(
+                stream,
+                400,
+                &json!({ "error": format!("invalid test req: {e}") }),
+            );
+        }
     };
     if !req.runtime_cmds.is_empty() {
-        return write_http_json(stream, 400, &json!({ "error": "runtime_cmds is disabled for security" }));
+        return write_http_json(
+            stream,
+            400,
+            &json!({ "error": "runtime_cmds is disabled for security" }),
+        );
     }
 
-    let require_wasi = req
-        .files
-        .iter()
-        .any(|f| f.kind.as_deref() == Some("wasm") || f.path.ends_with(".wasm"));
+    let require_wasi =
+        req.files.iter().any(|f| f.kind.as_deref() == Some("wasm") || f.path.ends_with(".wasm"));
     let filter = PlacementFilter {
         node: req.node.clone(),
         min_spock_version: req.min_spock_version.clone(),
@@ -2207,10 +2222,14 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                         } else {
                             active_remote.lock().unwrap().push((peer.clone(), shard_id.clone()));
                             let timeout = Duration::from_millis(
-                                req_ref.shard_timeout_ms.unwrap_or(DEFAULT_SHARD_TIMEOUT_MS) + 10_000,
+                                req_ref.shard_timeout_ms.unwrap_or(DEFAULT_SHARD_TIMEOUT_MS)
+                                    + 10_000,
                             );
                             let agent = state.http_agent(timeout);
-                            let url = format!("{}/v1/internal/exec-shard", peer.url.trim_end_matches('/'));
+                            let url = format!(
+                                "{}/v1/internal/exec-shard",
+                                peer.url.trim_end_matches('/')
+                            );
                             let rpc = agent
                                 .post(&url)
                                 .header("Authorization", &format!("Bearer {}", state.opts.token))
@@ -2354,7 +2373,13 @@ fn route_distributed_cmd(
             // Also accept CloudCheckRequest / CloudProveRequest without `command` field.
             let val: Value = match serde_json::from_slice(body) {
                 Ok(v) => v,
-                Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid JSON: {e}") })),
+                Err(e) => {
+                    return write_http_json(
+                        stream,
+                        400,
+                        &json!({ "error": format!("invalid JSON: {e}") }),
+                    );
+                }
             };
             ExecCmdRequest {
                 command: command.to_owned(),
@@ -2384,12 +2409,8 @@ fn route_distributed_cmd(
         Err(e) => return write_http_json(stream, 503, &json!({ "error": e })),
     };
 
-    let spec_label = req
-        .paths
-        .first()
-        .cloned()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| req.spec.clone());
+    let spec_label =
+        req.paths.first().cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| req.spec.clone());
     let started = Instant::now();
     let (job_id, _cancel) = state.create_job(command, spec_label, req.model.clone(), 1);
 
@@ -2428,7 +2449,8 @@ fn route_distributed_cmd(
             Ok(mut resp) => {
                 let st = resp.status().as_u16();
                 let text = resp.body_mut().read_to_string().unwrap_or_default();
-                let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "error": text }));
+                let val: Value =
+                    serde_json::from_str(&text).unwrap_or_else(|_| json!({ "error": text }));
                 state.increment_job_shards(&job_id);
                 let ok = (200..300).contains(&st) && val["exit_code"].as_i64() == Some(0);
                 state.finish_job(
@@ -2482,7 +2504,9 @@ fn route_job_cancel(stream: TcpStream, job_id: &str, state: &MeshState) -> io::R
             }
             write_http_json(stream, 200, &json!({ "cancelled": cancelled, "job": j }))
         }
-        None => write_http_json(stream, 404, &json!({ "error": format!("job '{job_id}' not found") })),
+        None => {
+            write_http_json(stream, 404, &json!({ "error": format!("job '{job_id}' not found") }))
+        }
     }
 }
 
@@ -2505,7 +2529,13 @@ fn route_local_findings(
     if method == "POST" && path_only == "/v1/findings" {
         let mut incoming: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
-            Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid JSON: {e}") })),
+            Err(e) => {
+                return write_http_json(
+                    stream,
+                    400,
+                    &json!({ "error": format!("invalid JSON: {e}") }),
+                );
+            }
         };
         let id = format!("local-{}", now_ms());
         if let Some(obj) = incoming.as_object_mut() {
@@ -2523,7 +2553,11 @@ fn route_local_findings(
         if method == "GET" {
             return match items.iter().find(|f| f["id"].as_str() == Some(id)) {
                 Some(f) => write_http_json(stream, 200, &json!({ "finding": f })),
-                None => write_http_json(stream, 404, &json!({ "error": format!("finding '{id}' not found") })),
+                None => write_http_json(
+                    stream,
+                    404,
+                    &json!({ "error": format!("finding '{id}' not found") }),
+                ),
             };
         }
         if method == "PATCH" {
@@ -2538,7 +2572,11 @@ fn route_local_findings(
                 }
                 return write_http_json(stream, 200, &json!({ "finding": updated }));
             }
-            return write_http_json(stream, 404, &json!({ "error": format!("finding '{id}' not found") }));
+            return write_http_json(
+                stream,
+                404,
+                &json!({ "error": format!("finding '{id}' not found") }),
+            );
         }
     }
     write_http_json(stream, 404, &json!({ "error": format!("not found: {method} {path_only}") }))
@@ -2600,10 +2638,8 @@ fn aggregate_shard_results(shards: &[ShardResponse]) -> Value {
     }
 
     // Intersect coverage missing_actions / missing_fields across all shards that reported coverage.
-    let covs: Vec<&Value> = parsed
-        .iter()
-        .filter_map(|r| r.get("coverage").filter(|c| c.is_object()))
-        .collect();
+    let covs: Vec<&Value> =
+        parsed.iter().filter_map(|r| r.get("coverage").filter(|c| c.is_object())).collect();
     if !covs.is_empty() {
         let mut missing_actions: Option<BTreeSet<String>> = None;
         let mut missing_fields: Option<BTreeSet<String>> = None;
@@ -2627,10 +2663,14 @@ fn aggregate_shard_results(shards: &[ShardResponse]) -> Value {
         }
         if let Some(cov_obj) = base.get_mut("coverage").and_then(Value::as_object_mut) {
             if let Some(ma) = missing_actions {
-                cov_obj.insert("missing_actions".to_owned(), json!(ma.into_iter().collect::<Vec<_>>()));
+                cov_obj.insert(
+                    "missing_actions".to_owned(),
+                    json!(ma.into_iter().collect::<Vec<_>>()),
+                );
             }
             if let Some(mf) = missing_fields {
-                cov_obj.insert("missing_fields".to_owned(), json!(mf.into_iter().collect::<Vec<_>>()));
+                cov_obj
+                    .insert("missing_fields".to_owned(), json!(mf.into_iter().collect::<Vec<_>>()));
             }
         }
     }
@@ -2660,7 +2700,8 @@ fn materialize_files(
         } else {
             let dest = safe_join(work_dir, &f.path)?;
             if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             }
             // Prefer hardlink from CAS for zero-copy speed; fall back to copy across filesystems.
             if fs::hard_link(&blob, &dest).is_err() {
@@ -2773,9 +2814,8 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| (500, e.to_string()))?);
     let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .map_err(|e| (400, format!("read request line: {e}")))?;
+    let n =
+        reader.read_line(&mut req_line).map_err(|e| (400, format!("read request line: {e}")))?;
     if n == 0 {
         return Err((400, "empty request".to_owned()));
     }
@@ -2787,9 +2827,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     let mut header_count = 0usize;
     loop {
         let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| (400, format!("read header: {e}")))?;
+        let read = reader.read_line(&mut line).map_err(|e| (400, format!("read header: {e}")))?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -2802,18 +2840,13 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
         }
     }
 
-    if headers
-        .get("expect")
-        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
-    {
+    if headers.get("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = stream.flush();
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let content_len: usize =
+        headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let max_allowed = if path.starts_with("/cas/") || path.starts_with("/v1/artifacts") {
         MAX_ARTIFACT_BYTES
     } else {
@@ -2825,9 +2858,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
 
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        reader
-            .read_exact(&mut body)
-            .map_err(|e| (400, format!("read body: {e}")))?;
+        reader.read_exact(&mut body).map_err(|e| (400, format!("read body: {e}")))?;
     }
 
     Ok(HttpRequest { method, path, headers, body })
@@ -2873,10 +2904,7 @@ fn write_http_raw(
 // ---------------------------------------------------------------------------
 
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn is_hex_sha256(s: &str) -> bool {

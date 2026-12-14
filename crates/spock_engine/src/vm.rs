@@ -363,7 +363,8 @@ impl<'c, 's> Vm<'c, 's> {
             let bs = self.saved_builders.len();
             self.saved_regs.extend_from_slice(&self.regs[r.0 as usize..r.1 as usize]);
             for k in i.0..i.1 {
-                self.saved_iters.push(std::mem::replace(&mut self.iters[k as usize], Iter::empty()));
+                self.saved_iters
+                    .push(std::mem::replace(&mut self.iters[k as usize], Iter::empty()));
             }
             for k in b.0..b.1 {
                 let mut fresh = self.free_builders.pop().unwrap_or_default();

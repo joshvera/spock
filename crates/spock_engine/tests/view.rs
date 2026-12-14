@@ -52,7 +52,8 @@ fn view_keeps_first_found_state_and_reports_real_trace_on_violation() {
         fn v(self) -> Int { 0 }
         fn ok(self) -> Bool { !self.bad }
     }";
-    let model = "init = State::init; next = State::next; invariants = [State::ok]; view = State::v;";
+    let model =
+        "init = State::init; next = State::next; invariants = [State::ok]; view = State::v;";
     assert_eq!(counts(&check_both(&spec(body, model))), (1, 1));
 
     let body_fail = "struct State { tag: Int, bad: Bool }
@@ -91,7 +92,8 @@ fn view_combines_with_symmetry_by_viewing_least_renaming() {
         }
         fn v(self) -> P { self.who }
     }";
-    let model = "type P = {a, b}; init = State::init; next = State::next; symmetry = [P]; view = State::v;";
+    let model =
+        "type P = {a, b}; init = State::init; next = State::next; symmetry = [P]; view = State::v;";
     assert_eq!(counts(&check_both(&spec(body, model))), (1, 1));
 }
 

@@ -95,11 +95,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ident_or_hole(&mut self) -> Result<String, String> {
-        if self.eat(&Tok::Underscore) {
-            Ok("_".to_string())
-        } else {
-            self.parse_qual_id()
-        }
+        if self.eat(&Tok::Underscore) { Ok("_".to_string()) } else { self.parse_qual_id() }
     }
 
     fn parse_qual_id(&mut self) -> Result<String, String> {
@@ -217,8 +213,7 @@ impl<'a> Parser<'a> {
             return true;
         }
         // `Label | ...` or `Label(T)` (possibly followed by `| ...`).
-        matches!(self.peek(), Tok::Ident(_))
-            && matches!(self.peek_at(1), Tok::Pipe | Tok::LParen)
+        matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Pipe | Tok::LParen)
     }
 
     fn parse_import_or_instance(&mut self) -> Result<QDecl, String> {
@@ -343,10 +338,7 @@ impl<'a> Parser<'a> {
             while matches!(self.peek_at(idx), Tok::ColonColon) {
                 idx += 2;
             }
-            matches!(
-                self.peek_at(idx),
-                Tok::Eq | Tok::Colon | Tok::LParen
-            )
+            matches!(self.peek_at(idx), Tok::Eq | Tok::Colon | Tok::LParen)
         } else {
             false
         }
@@ -616,7 +608,9 @@ impl<'a> Parser<'a> {
                     let cur = &self.tokens[self.pos];
                     let next = self.tokens.get(self.pos + 1);
                     if cur.had_newline
-                        && next.is_some_and(|n| n.span.lo == cur.span.hi && !matches!(n.kind, Tok::Eof))
+                        && next.is_some_and(|n| {
+                            n.span.lo == cur.span.hi && !matches!(n.kind, Tok::Eof)
+                        })
                     {
                         break;
                     }

@@ -36,11 +36,7 @@ fn to_spock_ident(raw: &str) -> String {
 fn to_spock_const(raw: &str) -> String {
     let clean = raw.replace("::", "_");
     let snake = to_snake(&clean).to_ascii_uppercase();
-    if SPOCK_KEYWORDS.contains(&snake.as_str()) {
-        format!("Q_{snake}")
-    } else {
-        snake
-    }
+    if SPOCK_KEYWORDS.contains(&snake.as_str()) { format!("Q_{snake}") } else { snake }
 }
 
 /// Emit idiomatic, formatted, type-checked Spock code from a resolved Quint module.
@@ -409,10 +405,12 @@ impl<'a> QuintEmitter<'a> {
                 match op.qualifier {
                     QQualifier::Action => {
                         let is_init = self.init_op.as_deref() == Some(op.name.as_str());
-                        impl_buf.push_str(&self.emit_action_method(&mname, op, &sig, body, is_init));
+                        impl_buf
+                            .push_str(&self.emit_action_method(&mname, op, &sig, body, is_init));
                     }
                     QQualifier::Temporal => {
-                        if let Some(code) = self.emit_temporal_fn(&mname, body, &skipped_temporals) {
+                        if let Some(code) = self.emit_temporal_fn(&mname, body, &skipped_temporals)
+                        {
                             impl_buf.push_str(&code);
                             temporal_props.push(format!("State::{mname}"));
                         } else {
@@ -499,17 +497,14 @@ impl<'a> QuintEmitter<'a> {
                 model_buf.push_str("    next = State::next;\n");
             }
             if !assumption_fns.is_empty() {
-                model_buf.push_str(&format!(
-                    "    assumptions = [{}];\n",
-                    assumption_fns.join(", ")
-                ));
+                model_buf
+                    .push_str(&format!("    assumptions = [{}];\n", assumption_fns.join(", ")));
             }
             if !invariants.is_empty() {
                 model_buf.push_str(&format!("    invariants = [{}];\n", invariants.join(", ")));
             }
             if !temporal_props.is_empty() {
-                model_buf
-                    .push_str(&format!("    properties = [{}];\n", temporal_props.join(", ")));
+                model_buf.push_str(&format!("    properties = [{}];\n", temporal_props.join(", ")));
             }
             model_buf.push_str("}\n");
         }
@@ -587,10 +582,7 @@ impl<'a> QuintEmitter<'a> {
             params_str.push(format!("{sp}: {}", pty.render()));
         }
         let step_str = self.emit_action_step(body, &scope, is_init, &[], "self");
-        format!(
-            "    action {mname}({}) -> State {{\n{step_str}\n    }}\n\n",
-            params_str.join(", ")
-        )
+        format!("    action {mname}({}) -> State {{\n{step_str}\n    }}\n\n", params_str.join(", "))
     }
 
     // -------------------------------------------------------------------------
@@ -708,7 +700,9 @@ impl<'a> QuintEmitter<'a> {
                     let any_step = format!("any {{\n{}\n}}", rendered_branches.join(",\n"));
                     return join_stmts_and_tail(&stmts, &any_step);
                 }
-                QExpr::IfElse { cond, then_br, else_br } if self.is_action_expr(&then_br) || self.is_action_expr(&else_br) => {
+                QExpr::IfElse { cond, then_br, else_br }
+                    if self.is_action_expr(&then_br) || self.is_action_expr(&else_br) =>
+                {
                     let remaining: Vec<QExpr> = queue.drain(i..).collect();
                     let mut branch_assigns = assigns.clone();
                     let mut extra_actions = Vec::new();
@@ -761,7 +755,9 @@ impl<'a> QuintEmitter<'a> {
                     let if_step = format!("if {cond_str} {{\n{t_str}\n}} else {{\n{e_str}\n}}");
                     return join_stmts_and_tail(&stmts, &if_step);
                 }
-                QExpr::Match { scrutinee, arms } if arms.iter().any(|a| self.is_action_expr(&a.body)) => {
+                QExpr::Match { scrutinee, arms }
+                    if arms.iter().any(|a| self.is_action_expr(&a.body)) =>
+                {
                     let remaining: Vec<QExpr> = queue.drain(i..).collect();
                     let mut branch_assigns = assigns.clone();
                     for rem in remaining {
@@ -809,7 +805,11 @@ impl<'a> QuintEmitter<'a> {
                         queue.extend(tail);
                         continue;
                     }
-                    let sp_method = self.op_names.get(&act_name).cloned().unwrap_or_else(|| to_spock_ident(&act_name));
+                    let sp_method = self
+                        .op_names
+                        .get(&act_name)
+                        .cloned()
+                        .unwrap_or_else(|| to_spock_ident(&act_name));
                     let sig_params = self
                         .env
                         .oper_sigs
@@ -913,7 +913,8 @@ impl<'a> QuintEmitter<'a> {
                     .map(|qt| self.env.lower_qtype(qt, &HashMap::new(), Some(&op.name)));
                 let inferred = infer_expr_only(rhs, &mut self.env, &scope.local_tys);
                 let ty = expected.unwrap_or(inferred);
-                let val_str = self.emit_expr(rhs, scope, if ty.is_known() { Some(&ty) } else { None });
+                let val_str =
+                    self.emit_expr(rhs, scope, if ty.is_known() { Some(&ty) } else { None });
                 if needs_let_annotation(&val_str) && ty.is_fully_known() {
                     stmts.push(format!("let {sp_name}: {} = {val_str};", ty.render()));
                 } else {
@@ -1016,7 +1017,9 @@ impl<'a> QuintEmitter<'a> {
 
     fn as_action_call(&self, expr: &QExpr) -> Option<(String, Vec<QExpr>)> {
         match expr {
-            QExpr::Ident(name) if self.env.action_ops.contains(name) => Some((name.clone(), vec![])),
+            QExpr::Ident(name) if self.env.action_ops.contains(name) => {
+                Some((name.clone(), vec![]))
+            }
             QExpr::Call { callee, args } if self.env.action_ops.contains(callee) => {
                 Some((callee.clone(), args.clone()))
             }
@@ -1082,7 +1085,9 @@ impl<'a> QuintEmitter<'a> {
                 let inner = self.emit_temporal_arg(&args[0], scope);
                 format!("eventually({inner})")
             }
-            QExpr::Call { callee, args } if (callee == "weakFair" || callee == "strongFair") && !args.is_empty() => {
+            QExpr::Call { callee, args }
+                if (callee == "weakFair" || callee == "strongFair") && !args.is_empty() =>
+            {
                 let kind = if callee == "weakFair" { "weakly_fair" } else { "strongly_fair" };
                 let act_ref = self.emit_fairness_action(&args[0], scope);
                 format!("{kind}({act_ref})")
@@ -1096,12 +1101,16 @@ impl<'a> QuintEmitter<'a> {
             }
             // Quantified temporal formulas: `Nodes.forall(i => always(eventually(...)))`
             QExpr::DotCall { recv, method, args: Some(args) }
-                if (method == "forall" || method == "exists") && args.len() == 1 && is_temporal_formula(&args[0]) =>
+                if (method == "forall" || method == "exists")
+                    && args.len() == 1
+                    && is_temporal_formula(&args[0]) =>
             {
                 self.emit_temporal_quant(method == "forall", recv, &args[0], scope)
             }
             QExpr::Call { callee, args }
-                if (callee == "forall" || callee == "exists") && args.len() == 2 && is_temporal_formula(&args[1]) =>
+                if (callee == "forall" || callee == "exists")
+                    && args.len() == 2
+                    && is_temporal_formula(&args[1]) =>
             {
                 self.emit_temporal_quant(callee == "forall", &args[0], &args[1], scope)
             }
@@ -1360,11 +1369,7 @@ impl<'a> QuintEmitter<'a> {
                     cur_body = next_b;
                 }
                 let tail = self.emit_expr(cur_body, &block_scope, expected);
-                if stmts.is_empty() {
-                    tail
-                } else {
-                    format!("{{ {} {tail} }}", stmts.join(" "))
-                }
+                if stmts.is_empty() { tail } else { format!("{{ {} {tail} }}", stmts.join(" ")) }
             }
             QExpr::Call { callee, args } => self.emit_call(callee, args, scope, expected),
             QExpr::DotCall { recv, method, args } => {
@@ -1431,7 +1436,9 @@ impl<'a> QuintEmitter<'a> {
             Some(v) => v.to_string(),
             None => {
                 self.diagnostics.push(Diagnostic {
-                    message: format!("integer literal `{raw}` exceeds 64-bit `Int`; clamped to i64::MAX"),
+                    message: format!(
+                        "integer literal `{raw}` exceeds 64-bit `Int`; clamped to i64::MAX"
+                    ),
                     span: None,
                 });
                 i64::MAX.to_string()
@@ -1504,7 +1511,8 @@ impl<'a> QuintEmitter<'a> {
                 })
             })
             .or_else(|| {
-                let mut keys: Vec<String> = field_elems.iter().map(|(f, _)| (*f).to_string()).collect();
+                let mut keys: Vec<String> =
+                    field_elems.iter().map(|(f, _)| (*f).to_string()).collect();
                 keys.sort();
                 self.env
                     .fields_to_struct
@@ -1512,10 +1520,8 @@ impl<'a> QuintEmitter<'a> {
                     .and_then(|sn| self.env.struct_map.get(sn).cloned())
             });
 
-        let struct_name = struct_info
-            .as_ref()
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "Record".to_string());
+        let struct_name =
+            struct_info.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Record".to_string());
 
         let mut parts = Vec::new();
         if let Some(sp) = spread_expr {
@@ -1837,7 +1843,8 @@ impl<'a> QuintEmitter<'a> {
                     _ => QSpockTy::Unknown,
                 };
                 let dom = self.emit_expr(&args[0], scope, None);
-                let (binder, body) = self.emit_unary_callback(&args[1], &elem_ty, scope, Some(&QSpockTy::Bool));
+                let (binder, body) =
+                    self.emit_unary_callback(&args[1], &elem_ty, scope, Some(&QSpockTy::Bool));
                 let kw = if callee == "forall" { "all" } else { "exists" };
                 format!("{kw} {binder} in {dom} {{ {body} }}")
             }
@@ -1907,8 +1914,12 @@ impl<'a> QuintEmitter<'a> {
                     "{{ let {stmp} = {s_str}; {{ {k} -> (choose {q} in {stmp} {{ {q}.0 == {k} }}).1 for {k} in {{ {p}.0 for {p} in {stmp} }} }} }}"
                 )
             }
-            "fold" if args.len() == 3 => self.emit_set_fold(&args[0], &args[1], &args[2], scope, expected),
-            "foldl" if args.len() == 3 => self.emit_seq_fold(&args[0], &args[1], &args[2], scope, expected),
+            "fold" if args.len() == 3 => {
+                self.emit_set_fold(&args[0], &args[1], &args[2], scope, expected)
+            }
+            "foldl" if args.len() == 3 => {
+                self.emit_seq_fold(&args[0], &args[1], &args[2], scope, expected)
+            }
 
             // Map operations
             "get" if args.len() == 2 => {
@@ -1947,10 +1958,16 @@ impl<'a> QuintEmitter<'a> {
                 let k_str = self.emit_expr(&args[1], scope, None);
                 let m_tmp = self.fresh_temp("m");
                 let k_tmp = self.fresh_temp("k");
-                let (binder, body) =
-                    self.emit_unary_callback(&args[2], &val_ty, scope, if val_ty.is_known() { Some(&val_ty) } else { None });
+                let (binder, body) = self.emit_unary_callback(
+                    &args[2],
+                    &val_ty,
+                    scope,
+                    if val_ty.is_known() { Some(&val_ty) } else { None },
+                );
                 if binder == "_" {
-                    format!("{{ let {m_tmp} = {m_str}; let {k_tmp} = {k_str}; {m_tmp}.update({k_tmp}, {body}) }}")
+                    format!(
+                        "{{ let {m_tmp} = {m_str}; let {k_tmp} = {k_str}; {m_tmp}.update({k_tmp}, {body}) }}"
+                    )
                 } else {
                     format!(
                         "{{ let {m_tmp} = {m_str}; let {k_tmp} = {k_str}; let {binder} = {m_tmp}[{k_tmp}]; {m_tmp}.update({k_tmp}, {body}) }}"
@@ -2038,10 +2055,8 @@ impl<'a> QuintEmitter<'a> {
                     .as_struct(&rec_ty)
                     .cloned()
                     .or_else(|| expected.and_then(|t| self.env.as_struct(t).cloned()));
-                let sname = sinfo
-                    .as_ref()
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| "Record".into());
+                let sname =
+                    sinfo.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Record".into());
                 let f_exp = sinfo
                     .as_ref()
                     .and_then(|s| s.fields.iter().find(|(sf, _)| sf == &field_name))
@@ -2104,12 +2119,8 @@ impl<'a> QuintEmitter<'a> {
                 }
 
                 // Top-level or state-method operator call.
-                let sig_params = self
-                    .env
-                    .oper_sigs
-                    .get(callee)
-                    .map(|s| s.params.clone())
-                    .unwrap_or_default();
+                let sig_params =
+                    self.env.oper_sigs.get(callee).map(|s| s.params.clone()).unwrap_or_default();
                 let arg_strs: Vec<String> = args
                     .iter()
                     .enumerate()
@@ -2171,14 +2182,22 @@ impl<'a> QuintEmitter<'a> {
                 // Predicate/function passed by name: `s.forall(isEmpty)` -> `all __x in s { self.is_empty(__x) }`
                 let x = self.fresh_temp("x");
                 let call = if self.env.state_ops.contains(op_name) {
-                    let m = self.op_names.get(op_name).cloned().unwrap_or_else(|| to_spock_ident(op_name));
+                    let m = self
+                        .op_names
+                        .get(op_name)
+                        .cloned()
+                        .unwrap_or_else(|| to_spock_ident(op_name));
                     if let Some(recv) = &scope.state_recv {
                         format!("{recv}.{m}({x})")
                     } else {
                         format!("{m}({x})")
                     }
                 } else {
-                    let f = self.op_names.get(op_name).cloned().unwrap_or_else(|| to_spock_ident(op_name));
+                    let f = self
+                        .op_names
+                        .get(op_name)
+                        .cloned()
+                        .unwrap_or_else(|| to_spock_ident(op_name));
                     format!("{f}({x})")
                 };
                 (x, call)
@@ -2204,9 +2223,9 @@ impl<'a> QuintEmitter<'a> {
             QSpockTy::Seq(e) => *e,
             _ => QSpockTy::Unknown,
         };
-        let mut acc_ty = expected.cloned().unwrap_or_else(|| {
-            infer_expr_only(init_expr, &mut self.env, &scope.local_tys)
-        });
+        let mut acc_ty = expected
+            .cloned()
+            .unwrap_or_else(|| infer_expr_only(init_expr, &mut self.env, &scope.local_tys));
         // If `init` is `Set()` or `List()`, infer concrete accumulator type from the fold body!
         if !acc_ty.is_fully_known()
             && let QExpr::Lambda { params, body } = cb
@@ -2226,7 +2245,11 @@ impl<'a> QuintEmitter<'a> {
         }
 
         let seq_s = self.emit_expr(seq_expr, scope, None);
-        let raw_init = self.emit_expr(init_expr, scope, if acc_ty.is_fully_known() { Some(&acc_ty) } else { None });
+        let raw_init = self.emit_expr(
+            init_expr,
+            scope,
+            if acc_ty.is_fully_known() { Some(&acc_ty) } else { None },
+        );
         let init_s = if needs_let_annotation(&raw_init) && acc_ty.is_fully_known() {
             let tmp = self.fresh_temp("init");
             format!("{{ let {tmp}: {} = {raw_init}; {tmp} }}", acc_ty.render())
@@ -2235,10 +2258,7 @@ impl<'a> QuintEmitter<'a> {
         };
 
         let (p_acc, p_elem, body_s) = self.emit_binary_fold_cb(cb, &acc_ty, &elem_ty, scope);
-        format!(
-            "{}.fold({init_s}, fn({p_acc}, {p_elem}) {{ {body_s} }})",
-            wrap_recv(&seq_s)
-        )
+        format!("{}.fold({init_s}, fn({p_acc}, {p_elem}) {{ {body_s} }})", wrap_recv(&seq_s))
     }
 
     fn emit_set_fold(
@@ -2254,9 +2274,9 @@ impl<'a> QuintEmitter<'a> {
             QSpockTy::Set(e) => *e,
             _ => QSpockTy::Unknown,
         };
-        let mut acc_ty = expected.cloned().unwrap_or_else(|| {
-            infer_expr_only(init_expr, &mut self.env, &scope.local_tys)
-        });
+        let mut acc_ty = expected
+            .cloned()
+            .unwrap_or_else(|| infer_expr_only(init_expr, &mut self.env, &scope.local_tys));
         if !acc_ty.is_fully_known()
             && let QExpr::Lambda { params, body } = cb
             && params.len() == 2
@@ -2275,7 +2295,11 @@ impl<'a> QuintEmitter<'a> {
         }
 
         let set_s = self.emit_expr(set_expr, scope, None);
-        let init_s = self.emit_expr(init_expr, scope, if acc_ty.is_fully_known() { Some(&acc_ty) } else { None });
+        let init_s = self.emit_expr(
+            init_expr,
+            scope,
+            if acc_ty.is_fully_known() { Some(&acc_ty) } else { None },
+        );
 
         // Build a standalone recursive helper function that captures `self` (if needed) and any
         // referenced locals from the enclosing scope!
@@ -2304,22 +2328,22 @@ impl<'a> QuintEmitter<'a> {
             }
         }
 
-        let (p_acc, p_elem, body_s) = self.emit_binary_fold_cb(cb, &acc_ty, &elem_ty, &helper_scope);
+        let (p_acc, p_elem, body_s) =
+            self.emit_binary_fold_cb(cb, &acc_ty, &elem_ty, &helper_scope);
         let elem_r = elem_ty.render();
         let acc_r = acc_ty.render();
 
         let mut all_params = vec![format!("__s: Set<{elem_r}>"), format!("__acc: {acc_r}")];
         all_params.extend(extra_params);
         let mut rec_args = vec!["__s - {__el}".to_string(), "__next".to_string()];
-        rec_args.extend(
-            extra_args
-                .iter()
-                .enumerate()
-                .map(|(idx, a)| if idx == 0 && scope.state_recv.is_some() { "__state".to_string() } else { a.clone() }),
-        );
+        rec_args.extend(extra_args.iter().enumerate().map(|(idx, a)| {
+            if idx == 0 && scope.state_recv.is_some() { "__state".to_string() } else { a.clone() }
+        }));
 
-        let bind_acc = if p_acc == "_" { String::new() } else { format!("let {p_acc} = __acc;\n        ") };
-        let bind_elem = if p_elem == "_" { String::new() } else { format!("let {p_elem} = __el;\n        ") };
+        let bind_acc =
+            if p_acc == "_" { String::new() } else { format!("let {p_acc} = __acc;\n        ") };
+        let bind_elem =
+            if p_elem == "_" { String::new() } else { format!("let {p_elem} = __el;\n        ") };
         let tps = format_type_params(&scope.type_params);
 
         let helper = format!(
@@ -2437,11 +2461,7 @@ fn join_stmts_and_tail(stmts: &[String], tail: &str) -> String {
 }
 
 fn format_type_params(tvs: &[String]) -> String {
-    if tvs.is_empty() {
-        String::new()
-    } else {
-        format!("<{}>", tvs.join(", "))
-    }
+    if tvs.is_empty() { String::new() } else { format!("<{}>", tvs.join(", ")) }
 }
 
 fn alloc_unique(base: String, used: &mut HashSet<String>) -> String {
@@ -2559,9 +2579,9 @@ fn expr_uses_unsupported_temporal(expr: &QExpr, skipped: &HashSet<String>) -> bo
         QExpr::DotCall { recv, method, args } => {
             matches!(method.as_str(), "orKeep" | "mustChange")
                 || expr_uses_unsupported_temporal(recv, skipped)
-                || args
-                    .as_ref()
-                    .is_some_and(|as_| as_.iter().any(|a| expr_uses_unsupported_temporal(a, skipped)))
+                || args.as_ref().is_some_and(|as_| {
+                    as_.iter().any(|a| expr_uses_unsupported_temporal(a, skipped))
+                })
         }
         QExpr::Binary(_, a, b) => {
             expr_uses_unsupported_temporal(a, skipped) || expr_uses_unsupported_temporal(b, skipped)
@@ -2574,11 +2594,7 @@ fn expr_uses_unsupported_temporal(expr: &QExpr, skipped: &HashSet<String>) -> bo
 }
 
 fn sanitize_variant_label(label: &str) -> String {
-    if SPOCK_KEYWORDS.contains(&label) {
-        format!("Q{label}")
-    } else {
-        label.to_string()
-    }
+    if SPOCK_KEYWORDS.contains(&label) { format!("Q{label}") } else { label.to_string() }
 }
 
 /// Compute transitively referenced operator names starting from non-external declarations.

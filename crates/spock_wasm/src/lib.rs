@@ -366,7 +366,11 @@ struct DiagnosticJson {
     span: [u32; 2],
 }
 
-fn diagnostics_to_json(path: &str, source: &str, diagnostics: &[Diagnostic]) -> Vec<DiagnosticJson> {
+fn diagnostics_to_json(
+    path: &str,
+    source: &str,
+    diagnostics: &[Diagnostic],
+) -> Vec<DiagnosticJson> {
     diagnostics
         .iter()
         .map(|d| {
@@ -402,10 +406,8 @@ pub fn validate_report(source: &str, options: &ValidateOptions) -> String {
         }
     };
     let models = spock_types::models(&parsed);
-    let target_model: Option<&str> = options
-        .model
-        .as_deref()
-        .or_else(|| models.first().map(String::as_str));
+    let target_model: Option<&str> =
+        options.model.as_deref().or_else(|| models.first().map(String::as_str));
     match spock_types::load_all(path, source, target_model) {
         Ok(program) => serde_json::to_string(&serde_json::json!({
             "ok": true,
@@ -434,9 +436,7 @@ pub fn lint_report(source: &str, options: &LintWasmOptions) -> String {
     let target_model_owned = if options.model.is_some() {
         options.model.clone()
     } else {
-        spock_syntax::parse(source)
-            .ok()
-            .and_then(|f| spock_types::models(&f).into_iter().next())
+        spock_syntax::parse(source).ok().and_then(|f| spock_types::models(&f).into_iter().next())
     };
     let program = match spock_types::load_all(path, source, target_model_owned.as_deref()) {
         Ok(program) => program,

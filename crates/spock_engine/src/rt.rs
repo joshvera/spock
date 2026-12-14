@@ -384,7 +384,12 @@ impl<'s> Heap<'s> {
 
     /// Where `x` is among the set `s`'s elements, or (with `Position::Insert`) where it would go.
     #[inline]
-    fn search_set(&self, s: Word, x: Word, position: Position) -> std::result::Result<usize, usize> {
+    fn search_set(
+        &self,
+        s: Word,
+        x: Word,
+        position: Position,
+    ) -> std::result::Result<usize, usize> {
         let store = self.store;
         let elements = store.words(s);
         if let Some(i) = guess(elements, x, |e| *e) {

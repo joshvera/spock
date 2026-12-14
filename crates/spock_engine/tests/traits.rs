@@ -716,8 +716,10 @@ model bug {
         };
         assert_eq!(name, "State::a_below_two");
         assert_eq!(trace.len(), 3, "{backend:?}: expected shortest 3-state trace, got {trace:?}");
-        let action_names: Vec<Option<&str>> =
-            trace.iter().map(|s| s.action.map(|id| prog.actions[id.0 as usize].name.as_str())).collect();
+        let action_names: Vec<Option<&str>> = trace
+            .iter()
+            .map(|s| s.action.map(|id| prog.actions[id.0 as usize].name.as_str()))
+            .collect();
         assert_eq!(action_names, vec![None, Some("State::inc_a"), Some("State::inc_a")]);
         assert_eq!(por.outcome, exact.outcome, "{backend:?}: POR outcome must match exact");
         assert_eq!(

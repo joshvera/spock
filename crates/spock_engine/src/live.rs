@@ -1708,8 +1708,8 @@ impl<'v> Product<'v> {
         for set in &self.automaton.accepting {
             if !cycle_nodes.iter().any(|&n| set[self.nodes[n as usize].1 as usize]) {
                 let at = *cycle_nodes.last().expect("a node");
-                let (nodes, edges) =
-                    self.walk_to_edge(at, component, |_, m, _| set[self.nodes[m as usize].1 as usize]);
+                let (nodes, edges) = self
+                    .walk_to_edge(at, component, |_, m, _| set[self.nodes[m as usize].1 as usize]);
                 cycle_nodes.extend(nodes);
                 cycle_edges.extend(edges);
             }

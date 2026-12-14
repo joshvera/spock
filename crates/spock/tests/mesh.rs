@@ -198,10 +198,7 @@ fn p2p_gossip_converges_survives_seed_failure_and_rejoins_on_reboot() {
 
     assert!(
         wait_until(Duration::from_secs(4), || {
-            node_c
-                .peers()
-                .iter()
-                .any(|p| p.node_id == "node-a" && p.status == PeerStatus::Dead)
+            node_c.peers().iter().any(|p| p.node_id == "node-a" && p.status == PeerStatus::Dead)
         }),
         "node-c should mark dead seed node-a as Dead; peers={:?}",
         node_c.peers()
@@ -284,10 +281,9 @@ fn p2p_gossip_converges_survives_seed_failure_and_rejoins_on_reboot() {
 
     assert!(
         wait_until(Duration::from_secs(4), || {
-            node_c
-                .peers()
-                .iter()
-                .any(|p| p.node_id == "node-a" && p.status == PeerStatus::Alive && p.incarnation >= 2)
+            node_c.peers().iter().any(|p| {
+                p.node_id == "node-a" && p.status == PeerStatus::Alive && p.incarnation >= 2
+            })
         }),
         "rebooted node-a should auto-rejoin & refute Dead with bumped incarnation; c peers={:?}",
         node_c.peers()

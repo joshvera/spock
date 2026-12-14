@@ -498,9 +498,7 @@ pub(crate) fn compile_with_options(
         .collect::<Vec<_>>();
     c.code.wants_native = c.backend == Backend::MachineCode;
     c.code.init_heavy = c.code.insts.len() <= 2_500
-        && c.code.insts[init_start..init_end]
-            .iter()
-            .any(|i| matches!(i, Inst::IterMaps { .. }));
+        && c.code.insts[init_start..init_end].iter().any(|i| matches!(i, Inst::IterMaps { .. }));
     c.code.native_entries = entries;
     if c.code.wants_native && !tiered {
         c.code.promote_native(c.heap.store)?;
@@ -867,7 +865,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     && updates.iter().all(|(path, val)| {
                         path.iter().all(|step| match step {
                             PathStep::Field(_) | PathStep::Component(_) => true,
-                            PathStep::Index(k) => self.is_closed_const(k, bound, seen_fns, depth + 1),
+                            PathStep::Index(k) => {
+                                self.is_closed_const(k, bound, seen_fns, depth + 1)
+                            }
                         }) && self.is_closed_const(val, bound, seen_fns, depth + 1)
                     })
             }
@@ -931,7 +931,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
                 ok
             }
-            ExprKind::Choose { local, domain, body } | ExprKind::MapOf { local, domain, value: body } => {
+            ExprKind::Choose { local, domain, body }
+            | ExprKind::MapOf { local, domain, value: body } => {
                 if let Domain::Set(s) = domain.as_ref()
                     && !self.is_closed_const(s, bound, seen_fns, depth + 1)
                 {
@@ -1870,14 +1871,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     inner.set(LocalId(idx as u32), bind);
                 }
                 self.inlined += 1;
-                let res = self.emit_slot_update(
-                    i,
-                    write,
-                    &func.body,
-                    &mut inner,
-                    active_src,
-                    depth + 1,
-                );
+                let res =
+                    self.emit_slot_update(i, write, &func.body, &mut inner, active_src, depth + 1);
                 self.inlined -= 1;
                 res
             }
@@ -2627,9 +2622,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 if filter.is_none()
                     && let ExprKind::Tuple(elems) = &value.kind
                     && elems.len() == binders.len()
-                    && elems.iter().zip(binders).all(|(e, (l, _))| {
-                        matches!(e.kind, ExprKind::Local(el) if el == *l)
-                    })
+                    && elems
+                        .iter()
+                        .zip(binders)
+                        .all(|(e, (l, _))| matches!(e.kind, ExprKind::Local(el) if el == *l))
                     && binders.iter().enumerate().all(|(idx, (_, dom))| {
                         let prev = &binders[..idx];
                         let Domain::Set(ds) = dom else { return false };
@@ -2985,7 +2981,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             )
         };
         let (x_local_opt, branch_expr) = match &otherwise.kind {
-            ExprKind::Let { local, value, body } if is_choose_s(value) => (Some(*local), body.as_ref()),
+            ExprKind::Let { local, value, body } if is_choose_s(value) => {
+                (Some(*local), body.as_ref())
+            }
             _ => (None, otherwise),
         };
         let ExprKind::If { cond, then, otherwise: els } = &branch_expr.kind else {
@@ -3022,14 +3020,46 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         };
         // Determine whether this computes max or min over `(elem, rec)`.
         let is_max = match cmp_op {
-            BinOp::Ge | BinOp::Gt if is_elem(lhs) && is_rec(rhs) && is_elem(then) && is_rec(els) => true,
-            BinOp::Le | BinOp::Lt if is_rec(lhs) && is_elem(rhs) && is_elem(then) && is_rec(els) => true,
-            BinOp::Le | BinOp::Lt if is_elem(lhs) && is_rec(rhs) && is_rec(then) && is_elem(els) => true,
-            BinOp::Ge | BinOp::Gt if is_rec(lhs) && is_elem(rhs) && is_rec(then) && is_elem(els) => true,
-            BinOp::Le | BinOp::Lt if is_elem(lhs) && is_rec(rhs) && is_elem(then) && is_rec(els) => false,
-            BinOp::Ge | BinOp::Gt if is_rec(lhs) && is_elem(rhs) && is_elem(then) && is_rec(els) => false,
-            BinOp::Ge | BinOp::Gt if is_elem(lhs) && is_rec(rhs) && is_rec(then) && is_elem(els) => false,
-            BinOp::Le | BinOp::Lt if is_rec(lhs) && is_elem(rhs) && is_rec(then) && is_elem(els) => false,
+            BinOp::Ge | BinOp::Gt
+                if is_elem(lhs) && is_rec(rhs) && is_elem(then) && is_rec(els) =>
+            {
+                true
+            }
+            BinOp::Le | BinOp::Lt
+                if is_rec(lhs) && is_elem(rhs) && is_elem(then) && is_rec(els) =>
+            {
+                true
+            }
+            BinOp::Le | BinOp::Lt
+                if is_elem(lhs) && is_rec(rhs) && is_rec(then) && is_elem(els) =>
+            {
+                true
+            }
+            BinOp::Ge | BinOp::Gt
+                if is_rec(lhs) && is_elem(rhs) && is_rec(then) && is_elem(els) =>
+            {
+                true
+            }
+            BinOp::Le | BinOp::Lt
+                if is_elem(lhs) && is_rec(rhs) && is_elem(then) && is_rec(els) =>
+            {
+                false
+            }
+            BinOp::Ge | BinOp::Gt
+                if is_rec(lhs) && is_elem(rhs) && is_elem(then) && is_rec(els) =>
+            {
+                false
+            }
+            BinOp::Ge | BinOp::Gt
+                if is_elem(lhs) && is_rec(rhs) && is_rec(then) && is_elem(els) =>
+            {
+                false
+            }
+            BinOp::Le | BinOp::Lt
+                if is_rec(lhs) && is_elem(rhs) && is_rec(then) && is_elem(els) =>
+            {
+                false
+            }
             _ => return Ok(None),
         };
         let mut base_ok = true;
@@ -3080,12 +3110,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Compiles a recursive set-fold function
     /// `fn F(a0.., s) { if s.is_empty() { base } else { let x = choose x in s { true }; term(x) <op> F(a0.., s - {x}) } }`
     /// into a zero-allocation inline `IterStart(s)` accumulator loop.
-    fn try_set_fold_loop(
-        &mut self,
-        f: FnId,
-        args: &[Expr],
-        scope: &mut Scope,
-    ) -> R<Option<Reg>> {
+    fn try_set_fold_loop(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Option<Reg>> {
         let func = &self.p.fns[f.index()];
         let ExprKind::If { cond, then: base_expr, otherwise } = &func.body.kind else {
             return Ok(None);
@@ -3127,7 +3152,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         // `if s.is_empty() { base } else if choose(s) >= f(s - {choose(s)}) { choose(s) } else { f(s - {choose(s)}) }`
         // (with or without `let x = choose(s)`), which is O(2^|s|) if left unoptimized!
         // Reduces directly to O(1) `if s.is_empty() { base } else { max(s.max(), base) }`.
-        if let Some(res) = self.try_set_extremum_fold(f, args, s_idx, s_local, base_expr, otherwise, scope)? {
+        if let Some(res) =
+            self.try_set_extremum_fold(f, args, s_idx, s_local, base_expr, otherwise, scope)?
+        {
             return Ok(Some(res));
         }
         let ExprKind::Let { local: x_local, value: x_val, body: step_body } = &otherwise.kind
@@ -3275,11 +3302,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             && self.arms.is_none()
             && args.iter().all(|a| self.is_closed_const_root(a))
         {
-            let synthetic = Expr {
-                kind: ExprKind::Call(f, args.to_vec()),
-                ty: func.ret,
-                span: self.span,
-            };
+            let synthetic =
+                Expr { kind: ExprKind::Call(f, args.to_vec()), ty: func.ret, span: self.span };
             if self.is_closed_const_root(&synthetic)
                 && let Some(w) = self.eval_const_expr(&synthetic, scope.locals.len())
             {
@@ -3371,12 +3395,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Compiles recursive sequence builders of the shape
     /// `fn f(n: Int, ...) -> Seq<T> { if n <= 0 { [] } else { f(n - 1, ...).push(elem(n)) } }`
     /// into a zero-recursion `BuildStart(Seq)` + `IterRange(1..=n)` + `BuildPush` + `BuildFinish(Seq)`.
-    fn try_seq_from_loop(
-        &mut self,
-        f: FnId,
-        args: &[Expr],
-        scope: &mut Scope,
-    ) -> R<Option<Reg>> {
+    fn try_seq_from_loop(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Option<Reg>> {
         if args.iter().any(|a| self.state_of(a, scope).is_some()) {
             return Ok(None);
         }
@@ -3482,12 +3501,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     /// Compiles 100% tail-recursive functions (e.g. `_fold_seq_0`, `_fold_seq_1`) into a flat
     /// inline register-update `Jump` loop with zero `CallFn`/`RetFn` frame overhead.
-    fn try_tail_rec_loop(
-        &mut self,
-        f: FnId,
-        args: &[Expr],
-        scope: &mut Scope,
-    ) -> R<Option<Reg>> {
+    fn try_tail_rec_loop(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Option<Reg>> {
         fn has_call(e: &Expr, f: FnId) -> bool {
             let mut found = false;
             e.visit(&mut |n| {
@@ -3895,27 +3909,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 && inner_binders.len() == 1
             {
                 let mut inner_scope = scope.clone();
-                return self.nest_unordered(
-                    inner_binders,
-                    &[],
-                    &mut inner_scope,
-                    &mut |c, s| {
-                        let skip = c.label();
-                        if let Some(f) = filter {
-                            let t = c.expr(f, s)?;
-                            c.emit(Inst::Test { cond: t, when: false, to: skip });
-                        }
-                        let elem = c.expr(value, s)?;
-                        let mut outer_scope = scope.clone();
-                        outer_scope.set(*local, Bind::Reg(elem));
-                        c.active_quant_locals.push(*local);
-                        let r = inner(c, &mut outer_scope);
-                        c.active_quant_locals.pop();
-                        r?;
-                        c.place(skip);
-                        Ok(())
-                    },
-                );
+                return self.nest_unordered(inner_binders, &[], &mut inner_scope, &mut |c, s| {
+                    let skip = c.label();
+                    if let Some(f) = filter {
+                        let t = c.expr(f, s)?;
+                        c.emit(Inst::Test { cond: t, when: false, to: skip });
+                    }
+                    let elem = c.expr(value, s)?;
+                    let mut outer_scope = scope.clone();
+                    outer_scope.set(*local, Bind::Reg(elem));
+                    c.active_quant_locals.push(*local);
+                    let r = inner(c, &mut outer_scope);
+                    c.active_quant_locals.pop();
+                    r?;
+                    c.place(skip);
+                    Ok(())
+                });
             }
             if let ExprKind::Call(f, args) = &set.kind
                 && self.inlined < MAX_INLINED
@@ -3935,11 +3944,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     }
                     self.inlined += 1;
                     let saved_active = std::mem::take(&mut self.active_quant_locals);
-                    let res = self.nest_unordered(
-                        inner_binders,
-                        &[],
-                        &mut fn_scope,
-                        &mut |c, s| {
+                    let res =
+                        self.nest_unordered(inner_binders, &[], &mut fn_scope, &mut |c, s| {
                             let skip = c.label();
                             if let Some(fl) = filter {
                                 let t = c.expr(fl, s)?;
@@ -3955,8 +3961,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                             r?;
                             c.place(skip);
                             Ok(())
-                        },
-                    );
+                        });
                     self.active_quant_locals = saved_active;
                     self.inlined -= 1;
                     return res;

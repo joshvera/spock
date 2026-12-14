@@ -550,8 +550,10 @@ impl Code {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            let built = crate::vm::Native::compile(self, &self.native_entries, store)
-                .map_err(|e| crate::rt::Error::new(format!("the engine couldn't make machine code: {e}")))?;
+            let built =
+                crate::vm::Native::compile(self, &self.native_entries, store).map_err(|e| {
+                    crate::rt::Error::new(format!("the engine couldn't make machine code: {e}"))
+                })?;
             let _ = self.native.set(built);
             Ok(())
         }

@@ -982,12 +982,7 @@ fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
 pub(crate) fn bind_goals(program: &mut Program, goals: &[&Goal]) {
     let targets: Vec<ProbeTarget> = goals
         .iter()
-        .map(|g| ProbeTarget {
-            action: g.action,
-            goal: g.goal,
-            state_ty: g.state_ty,
-            span: g.span,
-        })
+        .map(|g| ProbeTarget { action: g.action, goal: g.goal, state_ty: g.state_ty, span: g.span })
         .collect();
     bind_goal_probes(program, &targets);
 }

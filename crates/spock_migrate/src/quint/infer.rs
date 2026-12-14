@@ -35,7 +35,11 @@ impl QSpockTy {
     pub fn is_fully_known(&self) -> bool {
         match self {
             QSpockTy::Unknown => false,
-            QSpockTy::Int | QSpockTy::Bool | QSpockTy::Str | QSpockTy::Unit | QSpockTy::TypeParam(_) => true,
+            QSpockTy::Int
+            | QSpockTy::Bool
+            | QSpockTy::Str
+            | QSpockTy::Unit
+            | QSpockTy::TypeParam(_) => true,
             QSpockTy::Set(t) | QSpockTy::Seq(t) | QSpockTy::Option(t) => t.is_fully_known(),
             QSpockTy::Map(k, v) => k.is_fully_known() && v.is_fully_known(),
             QSpockTy::Tuple(ts) => ts.iter().all(QSpockTy::is_fully_known),
@@ -170,14 +174,14 @@ impl QTypeEnv {
     /// Look up struct info by type name (following aliases).
     pub fn as_struct(&self, ty: &QSpockTy) -> Option<&QStructInfo> {
         let r = self.resolve_alias(ty);
-        if let QSpockTy::Named(name, _) = r {
-            self.struct_map.get(&name)
-        } else {
-            None
-        }
+        if let QSpockTy::Named(name, _) = r { self.struct_map.get(&name) } else { None }
     }
 
-    fn register_anon_struct(&mut self, fields: Vec<(String, QSpockTy)>, hint: Option<&str>) -> String {
+    fn register_anon_struct(
+        &mut self,
+        fields: Vec<(String, QSpockTy)>,
+        hint: Option<&str>,
+    ) -> String {
         let mut key: Vec<String> = fields.iter().map(|(f, _)| f.clone()).collect();
         key.sort();
         // Check if an identical struct already exists (same sorted field names & compatible types).
@@ -188,7 +192,8 @@ impl QTypeEnv {
                 let smap: HashMap<&str, &QSpockTy> =
                     s.fields.iter().map(|(f, t)| (f.as_str(), t)).collect();
                 if fields.iter().all(|(f, t)| {
-                    smap.get(f.as_str()).is_some_and(|st| *st == t || !t.is_known() || !st.is_known())
+                    smap.get(f.as_str())
+                        .is_some_and(|st| *st == t || !t.is_known() || !st.is_known())
                 }) {
                     return s.name.clone();
                 }
@@ -196,7 +201,8 @@ impl QTypeEnv {
         }
         let name = if let Some(h) = hint {
             let base = sanitize_type_name(h);
-            if !self.struct_map.contains_key(&base) && !self.type_names.values().any(|v| v == &base) {
+            if !self.struct_map.contains_key(&base) && !self.type_names.values().any(|v| v == &base)
+            {
                 base
             } else {
                 self.anon_struct_counter += 1;
@@ -252,7 +258,8 @@ impl QTypeEnv {
                 if is_type_var_name(n) && !self.type_names.contains_key(n) {
                     return QSpockTy::TypeParam(type_param_name(n));
                 }
-                let mapped = self.type_names.get(n).cloned().unwrap_or_else(|| sanitize_type_name(n));
+                let mapped =
+                    self.type_names.get(n).cloned().unwrap_or_else(|| sanitize_type_name(n));
                 // Inline bare `str` type aliases to `String` directly.
                 if let Some(target) = self.alias_map.get(&mapped)
                     && self.resolve_alias(target) == QSpockTy::Str
@@ -267,7 +274,8 @@ impl QTypeEnv {
                 if n == "Option" && lowered_args.len() == 1 {
                     return QSpockTy::Option(Box::new(lowered_args.into_iter().next().unwrap()));
                 }
-                let mapped = self.type_names.get(n).cloned().unwrap_or_else(|| sanitize_type_name(n));
+                let mapped =
+                    self.type_names.get(n).cloned().unwrap_or_else(|| sanitize_type_name(n));
                 QSpockTy::Named(mapped, lowered_args)
             }
         }
@@ -323,7 +331,8 @@ pub fn infer_module(module: &ResolvedModule) -> QTypeEnv {
                 let is_builtin_option = is_builtin_option_sum(name, type_vars, variants);
                 let mut lowered_variants = Vec::new();
                 for v in variants {
-                    let payload = v.payload.as_ref().map(|t| env.lower_qtype(t, &tv_map, Some(&v.label)));
+                    let payload =
+                        v.payload.as_ref().map(|t| env.lower_qtype(t, &tv_map, Some(&v.label)));
                     env.variants.entry(v.label.clone()).or_default().push(VariantCtorInfo {
                         sum_name: sn.clone(),
                         type_vars: spock_tvs.clone(),
@@ -349,7 +358,8 @@ pub fn infer_module(module: &ResolvedModule) -> QTypeEnv {
                         .iter()
                         .map(|(f, t)| (f.clone(), env.lower_qtype(t, &tv_map, Some(f))))
                         .collect();
-                    let mut key: Vec<String> = lowered_fields.iter().map(|(f, _)| f.clone()).collect();
+                    let mut key: Vec<String> =
+                        lowered_fields.iter().map(|(f, _)| f.clone()).collect();
                     key.sort();
                     let info = QStructInfo { name: sn.clone(), fields: lowered_fields };
                     env.fields_to_struct.insert(key, sn.clone());
@@ -452,7 +462,10 @@ pub fn infer_module(module: &ResolvedModule) -> QTypeEnv {
     while changed {
         changed = false;
         for op in &ops {
-            if env.state_ops.contains(&op.name) || op.qualifier.is_pure() || op.qualifier == QQualifier::Run {
+            if env.state_ops.contains(&op.name)
+                || op.qualifier.is_pure()
+                || op.qualifier == QQualifier::Run
+            {
                 continue;
             }
             if let Some(body) = &op.body
@@ -515,13 +528,8 @@ pub fn infer_module(module: &ResolvedModule) -> QTypeEnv {
             // Infer body type & collect constraints on params + callees.
             let mut param_hints: HashMap<String, QSpockTy> = HashMap::new();
             let mut callee_arg_hints: Vec<(String, Vec<QSpockTy>)> = Vec::new();
-            let inferred_ret = infer_expr_ty(
-                body,
-                &mut env,
-                &locals,
-                &mut param_hints,
-                &mut callee_arg_hints,
-            );
+            let inferred_ret =
+                infer_expr_ty(body, &mut env, &locals, &mut param_hints, &mut callee_arg_hints);
 
             // Update return type if unknown or partially unknown.
             if let Some(cur_sig) = env.oper_sigs.get_mut(&op.name) {
@@ -570,7 +578,11 @@ pub fn infer_module(module: &ResolvedModule) -> QTypeEnv {
 }
 
 /// Infer the Spock type of an expression given current `env` and `locals`.
-pub fn infer_expr_only(expr: &QExpr, env: &mut QTypeEnv, locals: &HashMap<String, QSpockTy>) -> QSpockTy {
+pub fn infer_expr_only(
+    expr: &QExpr,
+    env: &mut QTypeEnv,
+    locals: &HashMap<String, QSpockTy>,
+) -> QSpockTy {
     let mut param_hints = HashMap::new();
     let mut callee_hints = Vec::new();
     infer_expr_ty(expr, env, locals, &mut param_hints, &mut callee_hints)
@@ -682,7 +694,12 @@ fn infer_expr_ty(
             let ta = infer_expr_ty(a, env, locals, param_hints, callee_hints);
             let tb = infer_expr_ty(b, env, locals, param_hints, callee_hints);
             match op {
-                QBinOp::Add | QBinOp::Sub | QBinOp::Mul | QBinOp::Div | QBinOp::Mod | QBinOp::Pow => {
+                QBinOp::Add
+                | QBinOp::Sub
+                | QBinOp::Mul
+                | QBinOp::Div
+                | QBinOp::Mod
+                | QBinOp::Pow => {
                     hint_ident(a, &QSpockTy::Int, param_hints);
                     hint_ident(b, &QSpockTy::Int, param_hints);
                     QSpockTy::Int
@@ -993,12 +1010,24 @@ fn infer_call_ty(
             for a in args {
                 match a {
                     QExpr::Pair(k, v) => {
-                        kt = merge_ty(&kt, &infer_expr_ty(k, env, locals, param_hints, callee_hints));
-                        vt = merge_ty(&vt, &infer_expr_ty(v, env, locals, param_hints, callee_hints));
+                        kt = merge_ty(
+                            &kt,
+                            &infer_expr_ty(k, env, locals, param_hints, callee_hints),
+                        );
+                        vt = merge_ty(
+                            &vt,
+                            &infer_expr_ty(v, env, locals, param_hints, callee_hints),
+                        );
                     }
                     QExpr::Tuple(ts) if ts.len() == 2 => {
-                        kt = merge_ty(&kt, &infer_expr_ty(&ts[0], env, locals, param_hints, callee_hints));
-                        vt = merge_ty(&vt, &infer_expr_ty(&ts[1], env, locals, param_hints, callee_hints));
+                        kt = merge_ty(
+                            &kt,
+                            &infer_expr_ty(&ts[0], env, locals, param_hints, callee_hints),
+                        );
+                        vt = merge_ty(
+                            &vt,
+                            &infer_expr_ty(&ts[1], env, locals, param_hints, callee_hints),
+                        );
                     }
                     _ => {
                         let pt = infer_expr_ty(a, env, locals, param_hints, callee_hints);
@@ -1306,7 +1335,8 @@ fn infer_call_ty(
             QSpockTy::Set(Box::new(QSpockTy::Str))
         }
         // Temporal
-        "always" | "eventually" | "weakFair" | "strongFair" | "orKeep" | "mustChange" | "enabled" => {
+        "always" | "eventually" | "weakFair" | "strongFair" | "orKeep" | "mustChange"
+        | "enabled" => {
             for a in args {
                 infer_expr_ty(a, env, locals, param_hints, callee_hints);
             }
@@ -1617,8 +1647,7 @@ fn expr_uses_state(expr: &QExpr, vars: &HashSet<&str>, state_ops: &HashSet<Strin
         }
         QExpr::Unary(_, e) => expr_uses_state(e, vars, state_ops),
         QExpr::Call { callee, args } => {
-            state_ops.contains(callee)
-                || args.iter().any(|a| expr_uses_state(a, vars, state_ops))
+            state_ops.contains(callee) || args.iter().any(|a| expr_uses_state(a, vars, state_ops))
         }
         QExpr::DotCall { recv, method, args } => {
             expr_uses_state(recv, vars, state_ops)

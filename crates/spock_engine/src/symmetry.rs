@@ -126,7 +126,9 @@ impl Symmetry {
             let f = layout.fields[i];
             let slots = f.slot as usize..f.slot as usize + layout.width(i);
             let (keys, values, val_ty) = match (program.ty(field.ty), f.keys) {
-                (Type::Map(k, v), Some(_)) => (mentions.ty(program, *k), mentions.ty(program, *v), *v),
+                (Type::Map(k, v), Some(_)) => {
+                    (mentions.ty(program, *k), mentions.ty(program, *v), *v)
+                }
                 _ => (false, mentions.ty(program, field.ty), field.ty),
             };
             renamed[slots.clone()].fill(values);
@@ -143,9 +145,7 @@ impl Symmetry {
                     | Type::Char
                     | Type::String,
                 ) => 0,
-                (true, Type::Def(id))
-                    if matches!(program.def(*id).kind, TypeDefKind::Atoms(_)) =>
-                {
+                (true, Type::Def(id)) if matches!(program.def(*id).kind, TypeDefKind::Atoms(_)) => {
                     1
                 }
                 (false, _) => 2,
@@ -282,9 +282,9 @@ fn has_renamed_set_or_map(
             seen_defs[idx] = true;
             let res = match &program.def(*id).kind {
                 TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
-                TypeDefKind::Struct(fields) => {
-                    fields.iter().any(|f| has_renamed_set_or_map(program, mentions, f.ty, seen_defs))
-                }
+                TypeDefKind::Struct(fields) => fields
+                    .iter()
+                    .any(|f| has_renamed_set_or_map(program, mentions, f.ty, seen_defs)),
                 TypeDefKind::Variant(ctors) => ctors.iter().any(|c| {
                     c.fields
                         .iter()
@@ -605,7 +605,8 @@ impl Renamer {
             let sources = &sym.varying_sources[first];
             for j in prefix..varying_len {
                 let w = state[sources[j] as usize];
-                let w = if sym.varying_renamed[j] { self.value(heap, perm, Some(first), w) } else { w };
+                let w =
+                    if sym.varying_renamed[j] { self.value(heap, perm, Some(first), w) } else { w };
                 self.best.push(w);
             }
         }

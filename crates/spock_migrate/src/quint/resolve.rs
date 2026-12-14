@@ -300,7 +300,8 @@ fn flatten_module(
                 }
             }
             QDecl::Export(exp) => {
-                let target_mod = import_aliases.get(&exp.module).map(String::as_str).unwrap_or(&exp.module);
+                let target_mod =
+                    import_aliases.get(&exp.module).map(String::as_str).unwrap_or(&exp.module);
                 match &exp.kind {
                     QImportKind::Star => {
                         let sub = flatten_module(
@@ -389,9 +390,7 @@ fn flatten_module(
             }
             other => {
                 let rewritten = rewrite_decl(other, prefix, &local_names, overrides);
-                if is_external
-                    && let QDecl::Oper(op) = &rewritten
-                {
+                if is_external && let QDecl::Oper(op) = &rewritten {
                     external_ops.insert(op.name.clone());
                 }
                 // If this is a `const` with an override value, record its binding!
@@ -487,14 +486,12 @@ fn rewrite_decl(
     }
     let bound = HashSet::new();
     match decl {
-        QDecl::Const { name, ty } => QDecl::Const {
-            name: qualify(prefix, name),
-            ty: rewrite_type(ty, prefix, local_names),
-        },
-        QDecl::Var { name, ty } => QDecl::Var {
-            name: qualify(prefix, name),
-            ty: rewrite_type(ty, prefix, local_names),
-        },
+        QDecl::Const { name, ty } => {
+            QDecl::Const { name: qualify(prefix, name), ty: rewrite_type(ty, prefix, local_names) }
+        }
+        QDecl::Var { name, ty } => {
+            QDecl::Var { name: qualify(prefix, name), ty: rewrite_type(ty, prefix, local_names) }
+        }
         QDecl::Assume { name, expr } => QDecl::Assume {
             name: qualify(prefix, name),
             expr: rewrite_expr(expr, prefix, local_names, overrides, &bound),
@@ -527,7 +524,9 @@ fn rewrite_decl(
                 params: op
                     .params
                     .iter()
-                    .map(|(p, t)| (p.clone(), t.as_ref().map(|ty| rewrite_type(ty, prefix, local_names))))
+                    .map(|(p, t)| {
+                        (p.clone(), t.as_ref().map(|ty| rewrite_type(ty, prefix, local_names)))
+                    })
                     .collect(),
                 ret_ty: op.ret_ty.as_ref().map(|ty| rewrite_type(ty, prefix, local_names)),
                 body: op
@@ -615,9 +614,10 @@ fn rewrite_expr(
             elems
                 .iter()
                 .map(|el| match el {
-                    QRecElem::Field(f, v) => {
-                        QRecElem::Field(f.clone(), rewrite_expr(v, prefix, local_names, overrides, bound))
-                    }
+                    QRecElem::Field(f, v) => QRecElem::Field(
+                        f.clone(),
+                        rewrite_expr(v, prefix, local_names, overrides, bound),
+                    ),
                     QRecElem::Spread(v) => {
                         QRecElem::Spread(rewrite_expr(v, prefix, local_names, overrides, bound))
                     }
@@ -667,9 +667,7 @@ fn rewrite_expr(
             recv: Box::new(rewrite_expr(recv, prefix, local_names, overrides, bound)),
             method: method.clone(),
             args: args.as_ref().map(|as_| {
-                as_.iter()
-                    .map(|a| rewrite_expr(a, prefix, local_names, overrides, bound))
-                    .collect()
+                as_.iter().map(|a| rewrite_expr(a, prefix, local_names, overrides, bound)).collect()
             }),
         },
         QExpr::Index { target, index } => QExpr::Index {
@@ -732,7 +730,10 @@ fn rewrite_expr(
                             .params
                             .iter()
                             .map(|(p, t)| {
-                                (p.clone(), t.as_ref().map(|ty| rewrite_type(ty, prefix, local_names)))
+                                (
+                                    p.clone(),
+                                    t.as_ref().map(|ty| rewrite_type(ty, prefix, local_names)),
+                                )
                             })
                             .collect(),
                         ret_ty: op.ret_ty.as_ref().map(|ty| rewrite_type(ty, prefix, local_names)),

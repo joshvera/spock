@@ -706,13 +706,13 @@ fn run_connect(
                 pool.max_instances.map_or_else(|| "unlimited".to_owned(), |n| format!("up to {n}"));
             term.kv(
                 "pool",
-                &format!("{cap} containers ({}, {})", pool.default_instance_type, pool.scheduling_policy),
+                &format!(
+                    "{cap} containers ({}, {})",
+                    pool.default_instance_type, pool.scheduling_policy
+                ),
             );
         }
-        term.kv(
-            "default",
-            if cfg.default { "enabled (auto-cloud)" } else { "off (use --cloud)" },
-        );
+        term.kv("default", if cfg.default { "enabled (auto-cloud)" } else { "off (use --cloud)" });
         term.kv("config", &format!("{} (0600)", path.display()));
     }
     ExitCode::SUCCESS
@@ -759,9 +759,7 @@ fn run_status(as_json: bool) -> ExitCode {
                 .ok()
                 .and_then(|v| v["nodes"].as_array().cloned())
                 .map(|arr| {
-                    arr.into_iter()
-                        .filter_map(|item| serde_json::from_value(item).ok())
-                        .collect()
+                    arr.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect()
                 })
                 .unwrap_or_default();
 
@@ -782,11 +780,8 @@ fn run_status(as_json: bool) -> ExitCode {
                 );
             } else {
                 let term = crate::ui::Term::stdout();
-                let title = if health.service == "spockd-mesh" {
-                    "spock mesh"
-                } else {
-                    "spock cloud"
-                };
+                let title =
+                    if health.service == "spockd-mesh" { "spock mesh" } else { "spock cloud" };
                 let badge = if health.ok {
                     term.ok_badge(&term.bold(title))
                 } else {
@@ -837,7 +832,11 @@ fn run_status(as_json: bool) -> ExitCode {
                 );
             } else {
                 let term = crate::ui::Term::stdout();
-                println!("{}  {}", term.err_badge(&term.bold("spock cloud: unreachable")), term.dim(&cfg.endpoint));
+                println!(
+                    "{}  {}",
+                    term.err_badge(&term.bold("spock cloud: unreachable")),
+                    term.dim(&cfg.endpoint)
+                );
                 term.kv("error", &term.red(&e));
             }
             ExitCode::from(1)
@@ -1007,7 +1006,10 @@ fn run_cancel(job_id: &str, reason: Option<String>, as_json: bool) -> ExitCode {
                 if cancelled {
                     term.check_line(&format!("Cancelled job {} ({status})", term.bold(job_id)));
                 } else {
-                    println!("{}", term.warn_badge(&format!("Job {job_id} is not running ({status})")));
+                    println!(
+                        "{}",
+                        term.warn_badge(&format!("Job {job_id} is not running ({status})"))
+                    );
                 }
             }
             ExitCode::SUCCESS
@@ -1042,7 +1044,10 @@ fn run_mesh_join(
         .or_else(|| load_config().ok().flatten().and_then(|c| c.token))
         .or_else(|| existing_mesh.as_ref().map(|m| m.token.clone()));
     let Some(cluster_token) = resolved_token else {
-        emit_error(as_json, "cluster token required (pass --token <TOKEN> or set $SPOCK_MESH_TOKEN)");
+        emit_error(
+            as_json,
+            "cluster token required (pass --token <TOKEN> or set $SPOCK_MESH_TOKEN)",
+        );
         return ExitCode::from(2);
     };
 
@@ -1100,10 +1105,8 @@ fn run_mesh_join(
                 term.dim(&format!("(local spockd at {local_base})")),
             ));
             if let Some(arr) = val["peers"].as_array() {
-                let peers: Vec<mesh::PeerRecord> = arr
-                    .iter()
-                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                    .collect();
+                let peers: Vec<mesh::PeerRecord> =
+                    arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
                 if !peers.is_empty() {
                     println!();
                     print_peer_table(&peers);
@@ -1113,7 +1116,8 @@ fn run_mesh_join(
     };
 
     if local_client.get_json("/health").is_ok()
-        && let Ok(val) = local_client.post_json("/v1/mesh/join", &serde_json::json!({ "url": peer_url }))
+        && let Ok(val) =
+            local_client.post_json("/v1/mesh/join", &serde_json::json!({ "url": peer_url }))
     {
         emit_joined(&val);
         return ExitCode::SUCCESS;
@@ -1226,15 +1230,7 @@ fn print_peer_table(peers: &[spock_cli::daemon::mesh::PeerRecord]) {
             let os_arch = format!("{}/{}", p.capabilities.os, p.capabilities.arch);
             let slots = format!("{}/{}", p.free_slots(), p.telemetry.slots);
             let tags = term.dim(&p.capabilities.tags.join(","));
-            vec![
-                term.bold(&p.node_id),
-                status,
-                ver,
-                os_arch,
-                slots,
-                tags,
-                term.dim(&p.url),
-            ]
+            vec![term.bold(&p.node_id), status, ver, os_arch, slots, tags, term.dim(&p.url)]
         })
         .collect();
     term.table(&["NODE", "STATUS", "SPOCK", "OS/ARCH", "SLOTS", "TAGS", "URL"], &rows);
@@ -1350,9 +1346,11 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
                         if let Some(log) = val["verifier_log"].as_str()
                             && !log.is_empty()
                         {
-                            println!("
+                            println!(
+                                "
 --- verifier.log ---
-{log}");
+{log}"
+                            );
                         }
                     }
                     ExitCode::SUCCESS
@@ -1420,13 +1418,14 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 };
-                let tar_bytes = match build_directories_tar(&abs_dir, std::slice::from_ref(&abs_dir)) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        emit_error(json, &e);
-                        return ExitCode::from(2);
-                    }
-                };
+                let tar_bytes =
+                    match build_directories_tar(&abs_dir, std::slice::from_ref(&abs_dir)) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            emit_error(json, &e);
+                            return ExitCode::from(2);
+                        }
+                    };
                 let art = LocalArtifact {
                     rel_path: format!("{bug_slug}-repo.tar"),
                     disk_path: abs_dir,
@@ -2016,7 +2015,10 @@ impl CloudClient {
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
         if !(200..300).contains(&status) {
-            return Err(format!("PATCH {path} failed (HTTP {status}): {}", extract_error_message(&body)));
+            return Err(format!(
+                "PATCH {path} failed (HTTP {status}): {}",
+                extract_error_message(&body)
+            ));
         }
         serde_json::from_str(&body).map_err(|e| format!("invalid {path} JSON: {e}"))
     }
@@ -2234,7 +2236,9 @@ pub(crate) fn collect_test_artifacts(
 
     let mut register_candidate = |raw: &Path, default_kind: &'static str| -> Result<(), String> {
         let candidate = if raw.is_absolute() { raw.to_path_buf() } else { abs_project.join(raw) };
-        if let Some(bad) = has_sensitive_component(raw).or_else(|| has_sensitive_component(&candidate)) {
+        if let Some(bad) =
+            has_sensitive_component(raw).or_else(|| has_sensitive_component(&candidate))
+        {
             return Err(format!(
                 "refusing to upload sensitive path '{}' (matched '{bad}') to spock cloud",
                 candidate.display()

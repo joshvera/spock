@@ -376,7 +376,6 @@ test drive_cov_buggy_unguarded {{
         "ddmin sent a disabled action to unguarded driver: {}",
         cov_res[0]
     );
-
 }
 
 #[test]

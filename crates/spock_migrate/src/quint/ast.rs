@@ -16,37 +16,14 @@ pub struct QModule {
 /// A top-level or local declaration in Quint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QDecl {
-    Const {
-        name: String,
-        ty: QType,
-    },
-    Var {
-        name: String,
-        ty: QType,
-    },
-    Assume {
-        name: String,
-        expr: QExpr,
-    },
-    TypeAbstract {
-        name: String,
-    },
-    TypeAlias {
-        name: String,
-        type_vars: Vec<String>,
-        ty: QType,
-    },
-    TypeSum {
-        name: String,
-        type_vars: Vec<String>,
-        variants: Vec<QVariant>,
-    },
+    Const { name: String, ty: QType },
+    Var { name: String, ty: QType },
+    Assume { name: String, expr: QExpr },
+    TypeAbstract { name: String },
+    TypeAlias { name: String, type_vars: Vec<String>, ty: QType },
+    TypeSum { name: String, type_vars: Vec<String>, variants: Vec<QVariant> },
     Oper(QOperDef),
-    ValDestruct {
-        is_pure: bool,
-        pattern: QDestructPat,
-        expr: QExpr,
-    },
+    ValDestruct { is_pure: bool, pattern: QDestructPat, expr: QExpr },
     Import(QImport),
     Export(QExport),
     Instance(QInstance),

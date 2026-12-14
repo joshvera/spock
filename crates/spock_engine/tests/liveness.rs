@@ -515,7 +515,12 @@ model three_weak {
         panic!("expected temporal violation, got {:?}", report.outcome);
     };
     assert_eq!(name, "State::progress");
-    assert_eq!(trace.len(), 4, "expected minimal 4-state lasso, got {} states: {trace:?}", trace.len());
+    assert_eq!(
+        trace.len(),
+        4,
+        "expected minimal 4-state lasso, got {} states: {trace:?}",
+        trace.len()
+    );
     let Ending::Back { to: 1, step } = ending else {
         panic!("expected loop back to state index 1, got {ending:?}");
     };
