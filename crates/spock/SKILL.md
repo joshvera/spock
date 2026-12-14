@@ -640,12 +640,50 @@ and engine, depend on `spock_trace` with `default-features = false`.
 Declare `test name { .. }` blocks alongside models in `.spock` files and run them with
 `spock test` (defaults to recursive `./spec`). `..base;` inherits from another `test` block.
 
+### `mode = dst` (universal WASI / deterministic simulation)
+
+Compile your service (or a thin simulation harness) to WASI Preview 1 (`.wasm`) — or use a
+native runtime (`rust`, `go`, `bun`, `python`, `ruby`, `beam`, `exec`) — and point `entry` at it
+relative to the project root (the parent of `spec/` or manifest directory):
+
+```spock
+test wal_wasi_dst {
+    model = wal_durable;
+    mode = dst;
+    runtime = wasm;               // runs inside `spock-dst-wasm` (WASI Preview 1)
+    entry = "build/wal.wasm";     // path from project root
+    seeds = 50;
+    steps = 30;
+    faults = { crash: 20, drop: 15 };
+    coverage = strict;            // `strict` (all actions + non-ghost fields) or `partial`
+    expect = ok;                  // ok | diverges | coverage | invariant(Name) | property(Name)
+}
+
+test wal_bug_no_fsync {
+    ..wal_wasi_dst;               // inherit base test and inject a bug flag
+    args = ["--bug-no-fsync"];
+    expect = diverges;
+}
+```
+
+How `mode = dst` runs each seed:
+- Spock injects `SPOCK_SEED`, `SPOCK_STEPS`, and `SPOCK_FAULTS` (JSON object) into the guest.
+- Inside `runtime = wasm`, `spock-dst-wasm` exposes deterministic virtual clocks, VFS (power loss,
+  torn writes, corruption), virtual network (partitions, drops, reordering), host SQLite snapshots,
+  and the `/dev/spock_ctl` JSON-lines control plane (`{"op":"ping"}`, `{"op":"time.advance","ms":100}`,
+  `{"op":"vfs.power_loss"}`, `{"op":"faults.chaos","intensity":"medium"}`, etc.).
+- Your simulation writes observed NDJSON lines to stdout (`{"state":{...}}` for init, then
+  `{"action":"...","args":[...],"state":{...}}` per step); Spock validates every seed against
+  the model. Replay any seed deterministically with `spock test FILE --filter NAME --seed N`.
+
+### `mode = drive` (model-driven stdio testing + `ddmin` shrinking)
+
 ```spock
 test ledger_drive {
     model = conserved;
-    mode = drive;               // `dst` (default) or `drive` (model-driven + ddmin shrink)
+    mode = drive;               // model-driven search + automatic ddmin counterexample shrinking
     runtime = bun;              // rust | js | bun | node | python | ruby | go | beam | exec
-    entry = "driver/ledger.ts"; // resolved from project root (parent of `spec/` or manifest dir)
+    entry = "driver/ledger.ts"; // resolved from project root
     args = ["--flag"];          // optional extra args passed to entry
     strategy = coverage;        // `coverage` (state-novelty + epsilon-random) or `random`
     seeds = 50;
@@ -657,8 +695,6 @@ test ledger_drive {
     expect = ok;                // ok | diverges | refused_enabled | coverage | invariant(Name) | property(Name)
 }
 ```
-
-### `mode = drive` JSON stdio wire protocol
 
 In `mode = drive`, `spock test` spawns your driver once and exchanges
 one JSON object per line on stdin/stdout:
@@ -682,6 +718,26 @@ one JSON object per line on stdin/stdout:
   only replays model-enabled actions (`require` guards hold) and truncates to the minimal
   failing prefix preserving the original failure class.
 - Replay any failing seed deterministically with `spock test FILE --filter NAME --seed N`.
+
+### Language SDKs & how to install them
+
+Every language plugin supports `spock trace`, `mode = drive`, and `mode = dst` (`DstEnv`,
+SplitMix64 `DstRng`, NDJSON `DstEmitter`, and `/dev/spock_ctl` `DstCtl`). Only `spock_trace`
+(crates.io) and `spock-cli` / `vitest-spock` / `tear-spock` (npm) are published to registries
+today; install the rest directly from `https://github.com/leostera/spock`:
+
+| Language | Package / SDK | How to install |
+|---|---|---|
+| **Rust** | `spock_trace` (`spock_trace::dst`) | `cargo add spock_trace` (crates.io) |
+| **JS / TS** | `vitest-spock`, `tear-spock`, `spock-trace`, `jest-spock` | `npm i -D vitest-spock` (npm); `spock-trace`/`jest-spock` from `plugins/npm/*` on GitHub |
+| **Go** | `spocktest` + `spocktest/dst` | Clone/vendor `plugins/go/spocktest` (or `replace` in `go.mod`) |
+| **Python** | `spock-trace` + `pytest-spock` (`spock_trace.dst`) | `pip install "git+https://github.com/leostera/spock.git#subdirectory=plugins/pypi/spock-trace"` (and `pytest-spock`) |
+| **Ruby** | `spock-trace` + `minitest-spock` (`Spock::Dst`) | `gem "spock-trace", git: "https://github.com/leostera/spock", glob: "plugins/rubygems/spock-trace/*.gemspec"` |
+| **Elixir / Erlang** | `spock` + `ex_unit_spock` (`spock_dst`) | `{:ex_unit_spock, git: "https://github.com/leostera/spock", sparse: "plugins/hexpm/ex_unit_spock"}` |
+| **Gleam** | `gleeunit_spock` (`gleeunit_spock/dst`) | Local path dep to `plugins/hexpm/gleeunit_spock` from a checkout |
+| **Swift** | `xctest-spock` (`SpockTrace`, `SpockDrive`, `DstCtl`) | Local SwiftPM package path to `plugins/swiftpm/xctest-spock` |
+| **Kotlin / JVM** | `spock-trace` + `spock-junit5` (`SpockDrive`, `DstCtl`) | Clone & run `./gradlew :spock-trace:publishToMavenLocal :spock-junit5:publishToMavenLocal` in `plugins/maven/` |
+| **C# / .NET** | `Spock.Trace` + `Spock.Xunit` (`SpockDrive`, `DstCtl`) | Clone & `dotnet pack` or `dotnet add reference` to `plugins/nuget/Spock.Trace` |
 
 ## Coming from TLA+
 

@@ -5,6 +5,7 @@ import gleeunit_spock.{
   Coverage, Diverges, DriveIgnore, DriveReply, DriveStop, Invariant, JsonInt,
   JsonString, ProtocolError,
 } as spock
+import gleeunit_spock/dst
 
 const spec_path = "examples/stock_ledger/spec/stock_ledger.spock"
 
@@ -245,4 +246,41 @@ pub fn drive_line_protocol_roundtrip_test() {
   // Quit terminates the driver loop
   let assert DriveStop = spock.drive_line(driver, Some(s4), "{\"op\":\"quit\"}")
   Nil
+}
+
+pub fn dst_sdk_rng_format_and_ctl_test() {
+  let r1 = dst.rng_new(42)
+  let r2 = dst.rng_new(42)
+  let #(a1, r1) = dst.rng_next_u32(r1)
+  let #(a2, _r2) = dst.rng_next_u32(r2)
+  assert a1 == a2
+  let #(n, r1) = dst.rng_int(r1, 10)
+  assert n >= 0 && n < 10
+  let #(always, _r1) = dst.rng_chance_pct(r1, 100)
+  assert always == True
+
+  let init_line = dst.format_init([#("free", JsonInt(2)), #("held", JsonInt(0))])
+  assert init_line == "{\"state\":{\"free\":2,\"held\":0}}"
+  let step_line =
+    dst.format_step("reserve", [#("free", JsonInt(1)), #("held", JsonInt(1))])
+  assert step_line == "{\"action\":\"reserve\",\"state\":{\"free\":1,\"held\":1}}"
+
+  let assert Ok(reply) =
+    dst.ctl_exchange(
+      fn(req) {
+        assert string.contains(req, "\"op\":\"ping\"")
+        Ok("{\"ok\":true,\"host\":\"spock-dst-wasm\"}")
+      },
+      "ping",
+      [],
+    )
+  assert string.contains(reply, "spock-dst-wasm")
+
+  let assert Error(err) =
+    dst.ctl_exchange(
+      fn(_req) { Ok("{\"ok\":false,\"error\":\"boom\"}") },
+      "vfs.power_loss",
+      [],
+    )
+  assert string.contains(err, "vfs.power_loss")
 }

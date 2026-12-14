@@ -464,4 +464,46 @@ final class XCTestSpockTests: XCTestCase {
         XCTAssertEqual(decodedOutputs[4], .object(["error": .string("unknown op: unknown_op")]))
         XCTAssertTrue(decodedOutputs[5].objectValue?["error"]?.stringValue?.contains("invalid JSON") == true)
     }
+
+    func testSpockDstSdk() throws {
+        let env = ["SPOCK_SEED": "42", "SPOCK_STEPS": "30", "SPOCK_FAULTS": #"{"crash":25,"drop":10}"#]
+        XCTAssertEqual(DstEnv.seed(environment: env), 42)
+        XCTAssertEqual(DstEnv.steps(environment: env), 30)
+        XCTAssertEqual(DstEnv.faultPct("crash", environment: env), 25)
+        XCTAssertEqual(DstEnv.faultPct("missing", environment: env), 0)
+        XCTAssertTrue(DstEnv.isDst(environment: env))
+
+        var rngA = DstRng(seed: 42)
+        var rngB = DstRng(seed: 42)
+        XCTAssertEqual(rngA.nextUInt64(), rngB.nextUInt64())
+        var items = [1, 2, 3, 4, 5]
+        rngA.shuffle(&items)
+        XCTAssertEqual(Set(items), Set([1, 2, 3, 4, 5]))
+
+        var lines: [String] = []
+        let emitter = DstEmitter { lines.append($0) }
+        try emitter.emitInit(WarehouseState(free: 2, held: 0))
+        try emitter.emitStep("reserve", state: WarehouseState(free: 1, held: 1))
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertTrue(lines[0].contains(#""free":2"#))
+        XCTAssertTrue(lines[1].contains(#""action":"reserve""#))
+
+        var seenOps: [String] = []
+        let ctl = DstCtl { req in
+            seenOps.append(req)
+            if req.contains(#""op":"ping""#) {
+                return #"{"ok":true,"host":"spock-dst-wasm","version":"0.18.0"}"#
+            }
+            if req.contains(#""op":"time.advance""#) {
+                return #"{"ok":true,"wall_ms":100}"#
+            }
+            return #"{"ok":false,"error":"unsupported"}"#
+        }
+        let pong = try ctl.ping()
+        XCTAssertEqual(pong["host"]?.stringValue, "spock-dst-wasm")
+        let adv = try ctl.timeAdvance(ms: 100)
+        XCTAssertEqual(adv["wall_ms"]?.intValue, 100)
+        XCTAssertThrowsError(try ctl.vfsPowerLoss())
+        XCTAssertEqual(seenOps.count, 3)
+    }
 }
