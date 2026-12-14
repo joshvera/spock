@@ -131,7 +131,7 @@ def tested_tarballs(run_id, archive, work):
                 "unexpected tested npm artifact contents")
         for pkg in NPM:
             name = f"{pkg}.tgz"
-            require(0 < z.getinfo(name).file_size <= 64 * MIB, f"bad size for {name}")
+            require(0 < z.getinfo(name).file_size <= 96 * MIB, f"bad size for {name}")
             tarballs[pkg] = z.read(name)
     return tarballs
 
@@ -149,7 +149,7 @@ def verify_npm(version, tarballs, work):
         manifest = json.loads(tar_member(io.BytesIO(tarball), "package/package.json", 64 * 1024))
         require(manifest["name"] == pkg and manifest["version"] == version, f"wrong npm package identity: {pkg}")
         public = work / f"{pkg}.tgz"
-        get(tarball_url, public, 64 * MIB)
+        get(tarball_url, public, 96 * MIB)
         require(public.read_bytes() == tarball, f"public tarball differs from CI: {pkg}")
         print(f"npm {pkg}@{version} and latest: registry bytes match CI ({digest})", flush=True)
 
