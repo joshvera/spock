@@ -224,9 +224,10 @@ function buildTelemetryForSlug(
     });
   }
 
+  const useFallbackBars = scalingBars.length < 2;
   const gpuNote =
     t.gpuUsed && typeof t.gpuMs === 'number'
-      ? `GPU ${fmtMs(t.gpuMs)} vs 12w ${fmtMs(w12Ms)}`
+      ? `GPU ${fmtMs(t.gpuMs)}${scalingBars.length >= 2 ? ` vs 12w ${fmtMs(w12Ms)}` : ' (Metal)'}`
       : `${fmtSpeedup(multiScale)} (1w → 12w · ${t.peakCpuPct.toFixed(0)}% CPU)`;
 
   const memVal = t.runnerUp
@@ -254,12 +255,18 @@ function buildTelemetryForSlug(
       {
         label: t.gpuUsed ? 'GPU vs CPU' : 'Scaling & Load',
         value: gpuNote,
-        good: t.gpuUsed ? (t.gpuMs ?? Infinity) < w12Ms : multiScale >= 2,
+        good: t.gpuUsed ? (scalingBars.length < 2 || (t.gpuMs ?? Infinity) < w12Ms) : multiScale >= 2,
       },
     ],
-    barsTitle: t.gpuUsed ? 'Worker scaling & Metal GPU (vs 1w)' : 'Multi-core worker scaling (vs 1w)',
-    barsCaption: `JIT + parse overhead: ${t.compileOverheadMs.toFixed(0)} ms · exact BFS`,
-    bars: scalingBars,
+    barsTitle: useFallbackBars
+      ? fallback.barsTitle
+      : t.gpuUsed
+        ? 'Worker scaling & Metal GPU (vs 1w)'
+        : 'Multi-core worker scaling (vs 1w)',
+    barsCaption: useFallbackBars
+      ? `Exact BFS · Metal GPU wall ${fmtMs(t.gpuMs ?? t.wallMs12w)}`
+      : `JIT + parse overhead: ${t.compileOverheadMs.toFixed(0)} ms · exact BFS`,
+    bars: useFallbackBars ? fallback.bars : scalingBars,
     memoryPlot: buildMemoryPlot(t),
     utilPlot: buildUtilPlot(t),
   };
@@ -713,6 +720,7 @@ const matrixGroups: CheckerMatrixGroup[] = MATRIX_DEF.map((g) => ({
 const proofRows: CheckerMatrixRow[] = proofs.proofs.map((p) => {
   const cachedMs = Number(p.cachedLabel.match(/(\d+)/)?.[1] ?? 10);
   const coldMs = p.coldSecs * 1000;
+  const tel = telemetry.entries[p.slug];
   return {
     slug: p.slug,
     rubric: p.rubric,
@@ -732,7 +740,7 @@ const proofRows: CheckerMatrixRow[] = proofs.proofs.map((p) => {
         { label: 'Obligations', value: `${p.vcs} VCs (any N)` },
         { label: 'Cold proof', value: fmtMs(coldMs), good: true },
         { label: 'Cached proof', value: p.cachedLabel, good: true },
-        { label: 'Solvers', value: 'In-process EPR + Z3 / cvc5' },
+        { label: 'Peak RSS', value: tel ? `${tel.peakRssMb.toFixed(1)} MB` : 'In-process EPR + Z3/cvc5' },
       ],
       barsTitle: 'Cold vs incremental cached proof',
       barsCaption: `Per-VC avg: ${(coldMs / Math.max(p.vcs, 1)).toFixed(2)} ms cold · unbounded induction`,
@@ -740,106 +748,142 @@ const proofRows: CheckerMatrixRow[] = proofs.proofs.map((p) => {
         { label: 'Cached (content-addressed)', secs: cachedMs / 1000, ours: true, ratioLabel: fmtSpeedup(coldMs / cachedMs) },
         { label: 'Cold (full SMT discharge)', secs: p.coldSecs, ratioLabel: '1.0×' },
       ],
+      ...(tel ? { memoryPlot: buildMemoryPlot(tel), utilPlot: buildUtilPlot(tel) } : {}),
     },
   };
 });
 
 // 5. Numeric & GPU
 const numericRows: NumericBenchRow[] = [
-  ...numbers.track1.map((t): NumericBenchRow => ({
-    slug: `num-${t.id}`,
-    group: 'Exact Rational BFS — Spock (1w) vs. TLC hand-encoded [num, den] + GCD',
-    name: t.name.replace(/\s*\([^)]*\)$/, ''),
-    detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'Rational',
-    scale: fmtInt(t.distinctStates),
-    spockVal: fmtMs(t.spock1wMs),
-    ...(t.spockMultiMs < t.spock1wMs * 0.9 ? { spockSub: `${fmtMs(t.spockMultiMs)} (12w)` } : {}),
-    baselineVal: fmtMs(t.tlc1wMs),
-    baselineName: 'TLC',
-    speedup: fmtSpeedup(t.speedup1w),
-    summary: `Exact Rational BFS across ${fmtInt(t.distinctStates)} states — ${fmtSpeedup(t.speedup1w)} faster than TLC hand-encoded [num, den] + GCD.`,
-    sourcePath: 'bench/results/numbers.json',
-    reproduceCmd: 'bun bench/numbers/run.ts',
-    telemetry: {
-      facts: [
-        { label: 'Exact states', value: fmtInt(t.distinctStates) },
-        { label: 'Throughput (1w)', value: fmtRate(t.distinctStates / (t.spock1wMs / 1000)), good: true },
-        { label: '12w wall time', value: fmtMs(t.spockMultiMs), good: true },
-        { label: 'Representation', value: 'Inline 64-bit reduced Q' },
-      ],
-      barsTitle: 'Spock (1w & 12w) vs TLC',
-      bars: [
-        { label: 'Spock (12w)', secs: Number((t.spockMultiMs / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.tlc1wMs / t.spockMultiMs) },
-        { label: 'Spock (1w)', secs: Number((t.spock1wMs / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.speedup1w) },
-        { label: 'TLC (1w)', secs: Number((t.tlc1wMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
-      ],
-    },
-  })),
-  ...numbers.track2.slice(0, 2).map((t): NumericBenchRow => ({
-    slug: `num-${t.id}`,
-    group: 'Unbounded Inductive Rational (LIRA) Proofs — Spock prove vs. Dafny real',
-    name: t.name.replace(/\s*\([^)]*\)$/, ''),
-    detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'unbounded LIRA',
-    scale: 'inductive',
-    spockVal: fmtMs(t.spockZ3Ms),
-    spockSub: `cvc5: ${fmtMs(t.spockCvc5Ms)}`,
-    baselineVal: fmtMs(t.dafnyMs),
-    baselineName: 'Dafny',
-    speedup: fmtSpeedup(t.speedupVsDafny),
-    summary: `Unbounded inductive proof over exact rationals via Z3/cvc5 real arithmetic — ${fmtSpeedup(t.speedupVsDafny)} faster than Dafny.`,
-    sourcePath: 'bench/results/numbers.json',
-    reproduceCmd: 'bun bench/numbers/run.ts',
-    telemetry: {
-      facts: [
-        { label: 'Z3 wall time', value: fmtMs(t.spockZ3Ms), good: true },
-        { label: 'cvc5 wall time', value: fmtMs(t.spockCvc5Ms), good: true },
-        { label: 'Dafny real', value: fmtMs(t.dafnyMs) },
-        { label: 'Theory', value: 'QF_LIRA / LRA (exact)' },
-      ],
-      barsTitle: 'Spock prove (Z3 / cvc5) vs Dafny',
-      bars: [
-        { label: 'Spock prove (Z3)', secs: Number((t.spockZ3Ms / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.speedupVsDafny) },
-        { label: 'Spock prove (cvc5)', secs: Number((t.spockCvc5Ms / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.dafnyMs / t.spockCvc5Ms) },
-        { label: 'Dafny (real)', secs: Number((t.dafnyMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
-      ],
-    },
-  })),
-  ...numbers.track3.map((t): NumericBenchRow => ({
-    slug: `num-${t.id}`,
-    group: 'IEEE-754 f32 Verification — Spock check (1w) vs. CBMC float',
-    name: t.name.replace(/\s*\([^)]*\)$/, ''),
-    detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'f32',
-    scale: t.expectSafe ? 'safe' : 'bug found',
-    spockVal: fmtMs(t.spockCheckMs),
-    ...(t.spockProveZ3Ms ? { spockSub: `prove: ${fmtMs(t.spockProveZ3Ms)}` } : {}),
-    baselineVal: fmtMs(t.cbmcMs),
-    baselineName: 'CBMC',
-    speedup: fmtSpeedup(t.speedupCheckVsCbmc),
-    summary: `Strict IEEE-754 binary32 verification — ${fmtSpeedup(t.speedupCheckVsCbmc)} faster than CBMC float.`,
-    sourcePath: 'bench/results/numbers.json',
-    reproduceCmd: 'bun bench/numbers/run.ts',
-    telemetry: {
-      facts: [
-        { label: 'Verdict', value: t.expectSafe ? 'Safe (verified)' : 'Shortest bug trace', good: true },
-        { label: 'Spock check (1w)', value: fmtMs(t.spockCheckMs), good: true },
-        { label: 'CBMC float', value: fmtMs(t.cbmcMs) },
-        { label: 'Arithmetic', value: 'IEEE 754 binary32 (no fast-math)' },
-      ],
-      barsTitle: 'Spock vs CBMC float',
-      bars: [
-        { label: 'Spock check (1w)', secs: Number((t.spockCheckMs / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.speedupCheckVsCbmc) },
-        ...(t.spockProveZ3Ms
-          ? [{ label: 'Spock prove (Z3)', secs: Number((t.spockProveZ3Ms / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.cbmcMs / t.spockProveZ3Ms) }]
-          : []),
-        { label: 'CBMC (float)', secs: Number((t.cbmcMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
-      ],
-    },
-  })),
+  ...numbers.track1.map((t): NumericBenchRow => {
+    const slug = `num-${t.id}`;
+    const tel = telemetry.entries[slug];
+    return {
+      slug,
+      group: 'Exact Rational BFS — Spock (1w) vs. TLC hand-encoded [num, den] + GCD',
+      name: t.name.replace(/\s*\([^)]*\)$/, ''),
+      detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'Rational',
+      scale: fmtInt(t.distinctStates),
+      spockVal: fmtMs(t.spock1wMs),
+      ...(t.spockMultiMs < t.spock1wMs * 0.9 ? { spockSub: `${fmtMs(t.spockMultiMs)} (12w)` } : {}),
+      baselineVal: fmtMs(t.tlc1wMs),
+      baselineName: 'TLC',
+      speedup: fmtSpeedup(t.speedup1w),
+      summary: `Exact Rational BFS across ${fmtInt(t.distinctStates)} states — ${fmtSpeedup(t.speedup1w)} faster than TLC hand-encoded [num, den] + GCD.`,
+      sourcePath: 'bench/results/numbers.json',
+      reproduceCmd: 'bun bench/numbers/run.ts',
+      telemetry: {
+        facts: [
+          { label: 'Exact states', value: fmtInt(t.distinctStates) },
+          { label: 'Throughput (1w)', value: fmtRate(t.distinctStates / (t.spock1wMs / 1000)), good: true },
+          {
+            label: tel?.runnerUp ? `Peak RSS (vs ${tel.runnerUp.name})` : '12w wall time',
+            value: tel?.runnerUp
+              ? `${tel.peakRssMb.toFixed(0)} MB vs ${tel.runnerUp.peakRssMb.toFixed(0)} MB`
+              : fmtMs(t.spockMultiMs),
+            good: true,
+          },
+          { label: 'Representation', value: 'Inline 64-bit reduced Q' },
+        ],
+        barsTitle: 'Spock (1w & 12w) vs TLC',
+        bars: [
+          { label: 'Spock (12w)', secs: Number((t.spockMultiMs / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.tlc1wMs / t.spockMultiMs) },
+          { label: 'Spock (1w)', secs: Number((t.spock1wMs / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.speedup1w) },
+          { label: 'TLC (1w)', secs: Number((t.tlc1wMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
+        ],
+        ...(tel ? { memoryPlot: buildMemoryPlot(tel), utilPlot: buildUtilPlot(tel) } : {}),
+      },
+    };
+  }),
+  ...numbers.track2.slice(0, 2).map((t): NumericBenchRow => {
+    const slug = `num-${t.id}`;
+    const tel = telemetry.entries[slug];
+    return {
+      slug,
+      group: 'Unbounded Inductive Rational (LIRA) Proofs — Spock prove vs. Dafny real',
+      name: t.name.replace(/\s*\([^)]*\)$/, ''),
+      detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'unbounded LIRA',
+      scale: 'inductive',
+      spockVal: fmtMs(t.spockZ3Ms),
+      spockSub: `cvc5: ${fmtMs(t.spockCvc5Ms)}`,
+      baselineVal: fmtMs(t.dafnyMs),
+      baselineName: 'Dafny',
+      speedup: fmtSpeedup(t.speedupVsDafny),
+      summary: `Unbounded inductive proof over exact rationals via Z3/cvc5 real arithmetic — ${fmtSpeedup(t.speedupVsDafny)} faster than Dafny.`,
+      sourcePath: 'bench/results/numbers.json',
+      reproduceCmd: 'bun bench/numbers/run.ts',
+      telemetry: {
+        facts: [
+          { label: 'Z3 wall time', value: fmtMs(t.spockZ3Ms), good: true },
+          { label: 'cvc5 wall time', value: fmtMs(t.spockCvc5Ms), good: true },
+          {
+            label: tel?.runnerUp ? `Peak RSS (vs ${tel.runnerUp.name})` : 'Dafny real',
+            value: tel?.runnerUp
+              ? `${tel.peakRssMb.toFixed(0)} MB vs ${tel.runnerUp.peakRssMb.toFixed(0)} MB`
+              : fmtMs(t.dafnyMs),
+            good: Boolean(tel?.runnerUp && tel.peakRssMb < tel.runnerUp.peakRssMb),
+          },
+          { label: 'Theory', value: 'QF_LIRA / LRA (exact)' },
+        ],
+        barsTitle: 'Spock prove (Z3 / cvc5) vs Dafny',
+        bars: [
+          { label: 'Spock prove (Z3)', secs: Number((t.spockZ3Ms / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.speedupVsDafny) },
+          { label: 'Spock prove (cvc5)', secs: Number((t.spockCvc5Ms / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.dafnyMs / t.spockCvc5Ms) },
+          { label: 'Dafny (real)', secs: Number((t.dafnyMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
+        ],
+        ...(tel ? { memoryPlot: buildMemoryPlot(tel), utilPlot: buildUtilPlot(tel) } : {}),
+      },
+    };
+  }),
+  ...numbers.track3.map((t): NumericBenchRow => {
+    const slug = `num-${t.id}`;
+    const tel = telemetry.entries[slug];
+    return {
+      slug,
+      group: 'IEEE-754 f32 Verification — Spock check (1w) vs. CBMC float',
+      name: t.name.replace(/\s*\([^)]*\)$/, ''),
+      detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'f32',
+      scale: t.expectSafe ? 'safe' : 'bug found',
+      spockVal: fmtMs(t.spockCheckMs),
+      ...(t.spockProveZ3Ms ? { spockSub: `prove: ${fmtMs(t.spockProveZ3Ms)}` } : {}),
+      baselineVal: fmtMs(t.cbmcMs),
+      baselineName: 'CBMC',
+      speedup: fmtSpeedup(t.speedupCheckVsCbmc),
+      summary: `Strict IEEE-754 binary32 verification — ${fmtSpeedup(t.speedupCheckVsCbmc)} faster than CBMC float.`,
+      sourcePath: 'bench/results/numbers.json',
+      reproduceCmd: 'bun bench/numbers/run.ts',
+      telemetry: {
+        facts: [
+          { label: 'Verdict', value: t.expectSafe ? 'Safe (verified)' : 'Shortest bug trace', good: true },
+          { label: 'Spock check (1w)', value: fmtMs(t.spockCheckMs), good: true },
+          {
+            label: tel?.runnerUp ? `Peak RSS (vs ${tel.runnerUp.name})` : 'CBMC float',
+            value: tel?.runnerUp
+              ? `${tel.peakRssMb.toFixed(0)} MB vs ${tel.runnerUp.peakRssMb.toFixed(0)} MB`
+              : fmtMs(t.cbmcMs),
+            good: Boolean(tel?.runnerUp && tel.peakRssMb < tel.runnerUp.peakRssMb),
+          },
+          { label: 'Arithmetic', value: 'IEEE 754 binary32 (no fast-math)' },
+        ],
+        barsTitle: 'Spock vs CBMC float',
+        bars: [
+          { label: 'Spock check (1w)', secs: Number((t.spockCheckMs / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.speedupCheckVsCbmc) },
+          ...(t.spockProveZ3Ms
+            ? [{ label: 'Spock prove (Z3)', secs: Number((t.spockProveZ3Ms / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(t.cbmcMs / t.spockProveZ3Ms) }]
+            : []),
+          { label: 'CBMC (float)', secs: Number((t.cbmcMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
+        ],
+        ...(tel ? { memoryPlot: buildMemoryPlot(tel), utilPlot: buildUtilPlot(tel) } : {}),
+      },
+    };
+  }),
   ...gpuNums.gpuNumeric.map((g, i): NumericBenchRow => {
+    const slug = i === 0 ? 'gpu-rational-3bucket' : 'gpu-f32-grid';
+    const tel = telemetry.entries[slug];
     const gpuPct = Math.round((g.metalBfsMs / g.metalWallMs) * 100);
     const hostMs = Number((g.metalWallMs - g.metalBfsMs).toFixed(1));
     return {
-      slug: i === 0 ? 'gpu-rational-3bucket' : 'gpu-f32-grid',
+      slug,
       group: 'Metal GPU Numeric Search — Spock --gpu vs. CPU (1w)',
       name: g.label.replace(/\s*\([^)]*\)$/, ''),
       detail: `${g.label.match(/\(([^)]+)\)$/)?.[1] ?? ''} (${(g.generated / 1e6).toFixed(2)}M gen)`,
@@ -867,6 +911,7 @@ const numericRows: NumericBenchRow[] = [
           { label: 'Spock CPU (12w)', secs: Number((g.cpu12wMs / 1000).toFixed(4)), ratioLabel: fmtSpeedup(g.cpu1wMs / g.cpu12wMs) },
           { label: 'Spock CPU (1w)', secs: Number((g.cpu1wMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
         ],
+        ...(tel ? { memoryPlot: buildMemoryPlot(tel), utilPlot: buildUtilPlot(tel) } : {}),
       },
     };
   }),

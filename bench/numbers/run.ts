@@ -101,7 +101,7 @@ function parseTlcDistinct(out: string): number {
 // TRACK 1: Explicit-State Rational BFS (Spock vs TLC hand-encoded rationals)
 // ============================================================================
 
-const TLA_RAT_MODULE = `
+export const TLA_RAT_MODULE = `
 ---- MODULE Rat ----
 EXTENDS Integers
 
@@ -127,7 +127,7 @@ RLt(a, b)  == a[1] * b[2] <  b[1] * a[2]
 ====
 `;
 
-const TRACK1_CASES = [
+export const TRACK1_CASES = [
   {
     id: "token_bucket_bfs",
     name: "Dual Token Bucket (Rational 5/3 & 7/4)",
@@ -344,7 +344,7 @@ Ok == qa = {} \\/ Cardinality((qa \\cap qb) \\ byz) >= 1
 // TRACK 2: Unbounded Inductive Rational Proofs (Spock prove vs Dafny vs Z3/cvc5)
 // ============================================================================
 
-const TRACK2_CASES = [
+export const TRACK2_CASES = [
   {
     id: "fee_split_prove",
     name: "Fee-Split Conservation (3/1000, unbounded)",
@@ -566,7 +566,7 @@ lemma NextPreserves(s: State, s': State) requires Balanced(s) && Next(s, s') ens
 // TRACK 3: IEEE-754 f32 Verification (Spock check & prove vs CBMC)
 // ============================================================================
 
-const TRACK3_CASES = [
+export const TRACK3_CASES = [
   {
     id: "fp_thermostat_safe",
     name: "Guarded f32 Thermostat (safe, 12 steps / inductive)",
@@ -678,6 +678,7 @@ int main(void) {
 // RUN ALL 3 TRACKS
 // ============================================================================
 
+if (import.meta.main) {
 const work = mkdtempSync(join(tmpdir(), "spock-numbers-bench-"));
 const results: Record<string, unknown> = {
   repeats: REPEATS,
@@ -857,4 +858,5 @@ try {
   console.log(`\nSaved results to ${outPath}`);
 } finally {
   rmSync(work, { recursive: true, force: true });
+}
 }
