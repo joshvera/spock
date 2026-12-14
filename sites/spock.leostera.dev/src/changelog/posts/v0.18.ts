@@ -7,13 +7,13 @@ export const V0_18: ReleasePost = {
   prevTag: 'v0.17.0',
   date: '2026-12-14',
   dateLabel: 'Dec. 14, 2026',
-  title: 'Faster model checking, deterministic simulation, TLA+ migration, and spec linting',
+  title: 'Closing the loop on formal verification with agents',
   summary:
-    'Spock 0.18.0 takes #1 on the 158-spec TLA+ Arena leaderboard with exact TLC parity, adds universal WASI deterministic simulation testing (spock test), migrates TLA+ and Quint specs with spock migrate, introduces spock lint, unifies spock daemon, and protects your machine from OOMs.',
+    'Spock 0.18.0 closes the end-to-end verification loop for humans and coding agents: #1 speed on the 158-spec TLA+ Arena, universal WASI deterministic simulation (spock test), TLA+/Quint migration (spock migrate), spock lint, unified spock daemon + 16-tool spock mcp, and host OOM protection.',
   ogImage: 'https://spock.leostera.dev/og/v0.18.png',
   intro: [
-    'Spock 0.18.0 is out. Across the 158 real-world specifications of the TLA+ Arena leaderboard, Spock is now the **fastest exact-state TLA+ model checker** — finishing the entire corpus in **21.33 s** on multiple cores and **89.23 s** on a single core, with exact TLC state-count parity on all 158 specs.',
-    'This release also bridges the gap between modeling and running real systems. You can now test production code inside a deterministic WASI sandbox (`spock test`), bring over existing TLA+ and Quint specs automatically (`spock migrate`), catch subtle modeling mistakes before they waste hours (`spock lint`), and explore large state spaces without ever freezing your laptop.',
+    'Spock 0.18.0 is out. Most formal tools stop at a green checkmark on a toy model and leave you — or your coding agent — to hope the real implementation agrees. This release closes that loop end to end: migrate existing specs (`spock migrate`), lint modeling mistakes (`spock lint`), check designs fast enough to stay in flow, test production code in a deterministic WASI sandbox (`spock test`), and drive every step through a unified `spock daemon` and 16-tool `spock mcp` server.',
+    'Along the way, Spock became the **fastest exact-state TLA+ model checker** on the 158 real-world specifications of the TLA+ Arena leaderboard — finishing the entire corpus in **21.33 s** on multiple cores and **89.23 s** on a single core, with exact TLC state-count parity on all 158 specs and automatic host OOM protection so an unbounded model never freezes your machine.',
     'If you already have Spock installed, you can upgrade to 0.18.0 with:',
   ],
   installCmd: 'curl -fsSL https://spock.leostera.dev/install.sh | sh',
