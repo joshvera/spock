@@ -235,17 +235,17 @@
         "memoryPlot": {
           "title": "Multi-core speedup curve (1w → 12w)",
           "unit": "×",
-          "peak": 4.11,
+          "peak": 4.72,
           "points": [
             1,
-            2.69,
-            3.97,
-            4.11
+            3.09,
+            4.39,
+            4.72
           ],
           "xStart": "1 worker",
           "xMid": "4–8 workers",
           "xEnd": "12 workers",
-          "caption": "Measured aggregate CPU scaling across protocol suite (1× → 4.11× on 12 cores)"
+          "caption": "Measured aggregate CPU scaling across protocol suite (1× → 4.72× on 12 cores)"
         }
       }
     }
@@ -827,69 +827,93 @@
               },
               {
                 "label": "Throughput",
-                "value": "1.70M states/s",
+                "value": "2.31M states/s",
                 "good": true
               },
               {
                 "label": "Peak Memory",
-                "value": "268 MB · 429 B/st"
+                "value": "270 MB · 433 B/st",
+                "good": false
               },
               {
                 "label": "Scaling & Load",
-                "value": "3.02× (1w → 12w · 103% CPU)",
+                "value": "3.01× (1w → 12w · 25% CPU)",
                 "good": true
               }
             ],
             "barsTitle": "Multi-core worker scaling (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 25 ms · exact BFS",
+            "barsCaption": "JIT + parse overhead: 13 ms · exact BFS",
             "bars": [
               {
                 "label": "1 worker",
-                "secs": 1.1638,
+                "secs": 0.8544,
                 "ours": false,
                 "ratioLabel": "1.0×"
               },
               {
                 "label": "4 workers",
-                "secs": 0.4674,
+                "secs": 0.2986,
                 "ours": false,
-                "ratioLabel": "2.49×"
+                "ratioLabel": "2.86×"
               },
               {
                 "label": "8 workers",
-                "secs": 0.3778,
+                "secs": 0.2432,
                 "ours": false,
-                "ratioLabel": "3.08×"
+                "ratioLabel": "3.51×"
               },
               {
                 "label": "12 workers",
-                "secs": 0.385,
+                "secs": 0.2838,
                 "ours": true,
-                "ratioLabel": "3.02×"
+                "ratioLabel": "3.01×"
               }
             ],
             "memoryPlot": {
               "title": "Live RSS across exploration",
               "unit": "MB",
-              "peak": 267.9,
+              "peak": 270.4,
               "points": [
-                22.4,
-                63.1,
-                82.8,
-                111.7,
-                132.6,
-                161.4,
-                197.7,
-                216.4,
-                230.9,
-                257.8,
-                257.8,
-                257.8
+                25.4,
+                108.1,
+                108.1,
+                134,
+                178.4,
+                219,
+                219,
+                226.7,
+                254,
+                265.8,
+                265.8,
+                270.4
               ],
-              "xStart": "0 ms",
-              "xMid": "582 ms",
-              "xEnd": "1.16 s",
-              "caption": "Sampled live process RSS · peak 267.9 MB (429 B/state)"
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 270 MB · 433 B/state"
+            },
+            "utilPlot": {
+              "title": "CPU utilization (% of 12 cores)",
+              "unit": "%",
+              "peak": 100,
+              "points": [
+                0,
+                0,
+                0,
+                0,
+                15.8,
+                15.8,
+                15.8,
+                15.8,
+                15.8,
+                15.8,
+                15.8,
+                24.8
+              ],
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 25% (avg 12%)"
             }
           }
         },
@@ -933,75 +957,133 @@
               },
               {
                 "label": "Throughput",
-                "value": "2.46M states/s",
+                "value": "5.97M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "133 MB · 193 B/st"
+                "label": "Peak RSS (vs TLC (12w))",
+                "value": "134 MB vs 1790 MB",
+                "good": true
               },
               {
                 "label": "GPU vs CPU",
-                "value": "GPU 461 ms vs 12w 295 ms",
-                "good": false
+                "value": "GPU 121 ms vs 12w 149 ms",
+                "good": true
               }
             ],
             "barsTitle": "Worker scaling & Metal GPU (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 19 ms · exact BFS",
+            "barsCaption": "JIT + parse overhead: 10 ms · exact BFS",
             "bars": [
               {
                 "label": "1 worker",
-                "secs": 0.9637,
+                "secs": 0.7865,
                 "ours": false,
                 "ratioLabel": "1.0×"
               },
               {
                 "label": "4 workers",
-                "secs": 0.3393,
+                "secs": 0.2719,
                 "ours": false,
-                "ratioLabel": "2.84×"
+                "ratioLabel": "2.89×"
               },
               {
                 "label": "8 workers",
-                "secs": 0.2692,
+                "secs": 0.1745,
                 "ours": false,
-                "ratioLabel": "3.58×"
+                "ratioLabel": "4.51×"
               },
               {
                 "label": "12 workers",
-                "secs": 0.2947,
-                "ours": true,
-                "ratioLabel": "3.27×"
+                "secs": 0.1491,
+                "ours": false,
+                "ratioLabel": "5.27×"
               },
               {
                 "label": "Metal GPU",
-                "secs": 0.4606,
-                "ours": false,
-                "ratioLabel": "2.09×"
+                "secs": 0.1214,
+                "ours": true,
+                "ratioLabel": "6.48×"
               }
             ],
             "memoryPlot": {
               "title": "Live RSS across exploration",
               "unit": "MB",
-              "peak": 133.2,
+              "peak": 1790.3,
               "points": [
-                31.3,
-                44.3,
-                55.2,
-                62.2,
-                71,
-                80.3,
-                83.8,
-                90.3,
-                110.3,
-                110.7,
-                117.5,
-                124
+                47.8,
+                47.8,
+                70,
+                70,
+                70,
+                88.5,
+                88.5,
+                121.8,
+                121.8,
+                121.8,
+                134.4,
+                134.4
               ],
-              "xStart": "0 ms",
-              "xMid": "482 ms",
-              "xEnd": "964 ms",
-              "caption": "Sampled live process RSS · peak 133.2 MB (193 B/state)"
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  40.3,
+                  98.3,
+                  199.3,
+                  250.9,
+                  472,
+                  689.3,
+                  885.4,
+                  1148.2,
+                  1373.2,
+                  1446.8,
+                  1665.3,
+                  1789.3
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 134 MB vs TLC (12w) 1790 MB · 13.3× less RAM than TLC (12w)"
+            },
+            "utilPlot": {
+              "title": "CPU utilization (% of 12 cores)",
+              "unit": "%",
+              "peak": 100,
+              "points": [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                24.4,
+                24.4
+              ],
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  0,
+                  15.7,
+                  54,
+                  78.4,
+                  70.5,
+                  60.9,
+                  71.1,
+                  75.1,
+                  73.1,
+                  67,
+                  70.3,
+                  4.3
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 24% (avg 5%) vs TLC (12w) peak 79% · Metal GPU mode finishes in 121 ms"
             }
           }
         },
@@ -1045,75 +1127,133 @@
               },
               {
                 "label": "Throughput",
-                "value": "1.78M states/s",
+                "value": "8.17M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "206 MB · 164 B/st"
+                "label": "Peak RSS (vs TLC (12w))",
+                "value": "207 MB vs 3076 MB",
+                "good": true
               },
               {
                 "label": "GPU vs CPU",
-                "value": "GPU 743 ms vs 12w 843 ms",
+                "value": "GPU 162 ms vs 12w 502 ms",
                 "good": true
               }
             ],
             "barsTitle": "Worker scaling & Metal GPU (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 27 ms · exact BFS",
+            "barsCaption": "JIT + parse overhead: 12 ms · exact BFS",
             "bars": [
               {
                 "label": "1 worker",
-                "secs": 3.6092,
+                "secs": 2.8874,
                 "ours": false,
                 "ratioLabel": "1.0×"
               },
               {
                 "label": "4 workers",
-                "secs": 1.4065,
+                "secs": 0.9534,
                 "ours": false,
-                "ratioLabel": "2.57×"
+                "ratioLabel": "3.03×"
               },
               {
                 "label": "8 workers",
-                "secs": 1.015,
+                "secs": 0.5624,
                 "ours": false,
-                "ratioLabel": "3.56×"
+                "ratioLabel": "5.13×"
               },
               {
                 "label": "12 workers",
-                "secs": 0.8432,
+                "secs": 0.5024,
                 "ours": false,
-                "ratioLabel": "4.28×"
+                "ratioLabel": "5.75×"
               },
               {
                 "label": "Metal GPU",
-                "secs": 0.7434,
+                "secs": 0.1618,
                 "ours": true,
-                "ratioLabel": "4.85×"
+                "ratioLabel": "17.8×"
               }
             ],
             "memoryPlot": {
               "title": "Live RSS across exploration",
               "unit": "MB",
-              "peak": 206.3,
+              "peak": 3076.4,
               "points": [
-                33.3,
-                49.2,
-                61,
-                72.1,
-                97.1,
-                107.6,
-                117.4,
-                129.8,
-                171.2,
-                179.2,
-                188.1,
-                194.1
+                37.1,
+                61.2,
+                69.7,
+                82.4,
+                106.9,
+                124.3,
+                132.7,
+                150.5,
+                186.4,
+                195.7,
+                200.9,
+                206.8
               ],
-              "xStart": "0 ms",
-              "xMid": "1.80 s",
-              "xEnd": "3.61 s",
-              "caption": "Sampled live process RSS · peak 206.3 MB (164 B/state)"
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  40.3,
+                  674.2,
+                  1628.2,
+                  2065.5,
+                  2528,
+                  2966.5,
+                  2980.5,
+                  3003,
+                  3036.1,
+                  3056.2,
+                  3067.3,
+                  3074.8
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 207 MB vs TLC (12w) 3076 MB · 14.9× less RAM than TLC (12w)"
+            },
+            "utilPlot": {
+              "title": "CPU utilization (% of 12 cores)",
+              "unit": "%",
+              "peak": 100,
+              "points": [
+                0,
+                0,
+                17.4,
+                17.4,
+                17.4,
+                40.9,
+                40.9,
+                40.9,
+                55.9,
+                55.9,
+                55.9,
+                63.8
+              ],
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  0,
+                  76.6,
+                  82.1,
+                  77.3,
+                  89.8,
+                  92.7,
+                  89.8,
+                  87.3,
+                  90.2,
+                  82.6,
+                  53.8,
+                  7
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 64% (avg 33%) vs TLC (12w) peak 93% · Metal GPU mode finishes in 162 ms"
             }
           }
         },
@@ -1159,69 +1299,127 @@
               },
               {
                 "label": "Throughput",
-                "value": "718k states/s",
+                "value": "2.12M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "1658 MB · 845 B/st"
+                "label": "Peak RSS (vs TLC (12w))",
+                "value": "1538 MB vs 3303 MB",
+                "good": true
               },
               {
                 "label": "Scaling & Load",
-                "value": "1.50× (1w → 12w · 199% CPU)",
-                "good": false
+                "value": "3.85× (1w → 12w · 54% CPU)",
+                "good": true
               }
             ],
             "barsTitle": "Multi-core worker scaling (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 71 ms · exact BFS",
+            "barsCaption": "JIT + parse overhead: 32 ms · exact BFS",
             "bars": [
               {
                 "label": "1 worker",
-                "secs": 4.2958,
+                "secs": 3.7329,
                 "ours": false,
                 "ratioLabel": "1.0×"
               },
               {
                 "label": "4 workers",
-                "secs": 3.9977,
+                "secs": 1.3975,
                 "ours": false,
-                "ratioLabel": "1.07×"
+                "ratioLabel": "2.67×"
               },
               {
                 "label": "8 workers",
-                "secs": 2.172,
+                "secs": 1.0538,
                 "ours": false,
-                "ratioLabel": "1.98×"
+                "ratioLabel": "3.54×"
               },
               {
                 "label": "12 workers",
-                "secs": 2.8662,
+                "secs": 0.9697,
                 "ours": true,
-                "ratioLabel": "1.50×"
+                "ratioLabel": "3.85×"
               }
             ],
             "memoryPlot": {
               "title": "Live RSS across exploration",
               "unit": "MB",
-              "peak": 1657.8,
+              "peak": 3303.3,
               "points": [
-                18.9,
-                179.6,
-                299.4,
-                396.2,
-                565.2,
-                696.5,
-                803.9,
-                920.6,
-                1044,
-                1416.2,
-                1560.5,
-                905.5
+                48.3,
+                214.7,
+                396.3,
+                534.6,
+                680.9,
+                821.1,
+                983.3,
+                1106.6,
+                1483.1,
+                1498.4,
+                1498.4,
+                1537.7
               ],
-              "xStart": "0 ms",
-              "xMid": "2.15 s",
-              "xEnd": "4.30 s",
-              "caption": "Sampled live process RSS · peak 1657.8 MB (845 B/state)"
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  39.6,
+                  1623.4,
+                  2914.3,
+                  2954.7,
+                  3019.2,
+                  3069.8,
+                  3121.2,
+                  3154.5,
+                  3187.2,
+                  3250.8,
+                  3279.8,
+                  3302.6
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 1538 MB vs TLC (12w) 3303 MB · 2.1× less RAM than TLC (12w)"
+            },
+            "utilPlot": {
+              "title": "CPU utilization (% of 12 cores)",
+              "unit": "%",
+              "peak": 100,
+              "points": [
+                0,
+                15.4,
+                15.4,
+                30,
+                45.1,
+                45.1,
+                48.9,
+                54.4,
+                54.4,
+                37.1,
+                26.2,
+                26.2
+              ],
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  0.1,
+                  79.4,
+                  75.5,
+                  73.1,
+                  82,
+                  77.9,
+                  74,
+                  73.8,
+                  73.8,
+                  75.2,
+                  83.6,
+                  7
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 54% (avg 34%) vs TLC (12w) peak 85%"
             }
           }
         },
@@ -1267,69 +1465,93 @@
               },
               {
                 "label": "Throughput",
-                "value": "2.45M states/s",
+                "value": "3.92M states/s",
                 "good": true
               },
               {
                 "label": "Peak Memory",
-                "value": "1663 MB · 222 B/st"
+                "value": "1661 MB · 221 B/st",
+                "good": false
               },
               {
                 "label": "Scaling & Load",
-                "value": "9.10× (1w → 12w · 485% CPU)",
+                "value": "5.39× (1w → 12w · 79% CPU)",
                 "good": true
               }
             ],
             "barsTitle": "Multi-core worker scaling (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 44 ms · exact BFS",
+            "barsCaption": "JIT + parse overhead: 36 ms · exact BFS",
             "bars": [
               {
                 "label": "1 worker",
-                "secs": 29.1867,
+                "secs": 10.8109,
                 "ours": false,
                 "ratioLabel": "1.0×"
               },
               {
                 "label": "4 workers",
-                "secs": 6.4247,
+                "secs": 3.2005,
                 "ours": false,
-                "ratioLabel": "4.54×"
+                "ratioLabel": "3.38×"
               },
               {
                 "label": "8 workers",
-                "secs": 3.4437,
+                "secs": 2.1905,
                 "ours": false,
-                "ratioLabel": "8.48×"
+                "ratioLabel": "4.94×"
               },
               {
                 "label": "12 workers",
-                "secs": 3.2058,
+                "secs": 2.0074,
                 "ours": true,
-                "ratioLabel": "9.10×"
+                "ratioLabel": "5.39×"
               }
             ],
             "memoryPlot": {
               "title": "Live RSS across exploration",
               "unit": "MB",
-              "peak": 1663,
+              "peak": 1661.3,
               "points": [
-                22.1,
-                263.7,
-                417.3,
-                575,
-                624.1,
-                678.3,
-                715.9,
-                758.6,
-                859.6,
-                1218.8,
-                1457.5,
-                1655.7
+                32.8,
+                205.3,
+                390.2,
+                578.9,
+                709.8,
+                839.8,
+                1119.2,
+                1197.1,
+                1323.4,
+                1449.3,
+                1567.8,
+                1232.4
               ],
-              "xStart": "0 ms",
-              "xMid": "14.59 s",
-              "xEnd": "29.19 s",
-              "caption": "Sampled live process RSS · peak 1663.0 MB (222 B/state)"
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 1661 MB · 221 B/state"
+            },
+            "utilPlot": {
+              "title": "CPU utilization (% of 12 cores)",
+              "unit": "%",
+              "peak": 100,
+              "points": [
+                0.7,
+                26.1,
+                54.7,
+                58.9,
+                62.5,
+                70.9,
+                66.8,
+                63.1,
+                71,
+                77,
+                77.6,
+                1.4
+              ],
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 79% (avg 59%)"
             }
           }
         },
@@ -1375,69 +1597,127 @@
               },
               {
                 "label": "Throughput",
-                "value": "3.32M states/s",
+                "value": "4.88M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "2133 MB · 226 B/st"
+                "label": "Peak RSS (vs TLC (12w))",
+                "value": "2128 MB vs 3735 MB",
+                "good": true
               },
               {
                 "label": "Scaling & Load",
-                "value": "4.04× (1w → 12w · 547% CPU)",
+                "value": "4.98× (1w → 12w · 76% CPU)",
                 "good": true
               }
             ],
             "barsTitle": "Multi-core worker scaling (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 47 ms · exact BFS",
+            "barsCaption": "JIT + parse overhead: 46 ms · exact BFS",
             "bars": [
               {
                 "label": "1 worker",
-                "secs": 12.0274,
+                "secs": 10.0921,
                 "ours": false,
                 "ratioLabel": "1.0×"
               },
               {
                 "label": "4 workers",
-                "secs": 4.3029,
+                "secs": 3.1787,
                 "ours": false,
-                "ratioLabel": "2.80×"
+                "ratioLabel": "3.17×"
               },
               {
                 "label": "8 workers",
-                "secs": 3.1543,
+                "secs": 2.3099,
                 "ours": false,
-                "ratioLabel": "3.81×"
+                "ratioLabel": "4.37×"
               },
               {
                 "label": "12 workers",
-                "secs": 2.9758,
+                "secs": 2.0266,
                 "ours": true,
-                "ratioLabel": "4.04×"
+                "ratioLabel": "4.98×"
               }
             ],
             "memoryPlot": {
               "title": "Live RSS across exploration",
               "unit": "MB",
-              "peak": 2133.3,
+              "peak": 3734.6,
               "points": [
-                25.9,
-                210,
-                385.6,
-                607.9,
-                762.1,
-                1043.2,
-                1213.4,
-                1365,
-                1512.2,
-                1883.6,
-                2038.6,
-                1586.6
+                47.4,
+                281.7,
+                521.2,
+                666.6,
+                798.6,
+                1100.4,
+                1232.1,
+                1353.7,
+                1487.4,
+                1637,
+                2004.9,
+                1422.1
               ],
-              "xStart": "0 ms",
-              "xMid": "6.01 s",
-              "xEnd": "12.03 s",
-              "caption": "Sampled live process RSS · peak 2133.3 MB (226 B/state)"
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  39.6,
+                  1703.3,
+                  3023.1,
+                  3137,
+                  3274.4,
+                  3406.3,
+                  3478.8,
+                  3543.2,
+                  3600.9,
+                  3651.3,
+                  3695.9,
+                  3733.6
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 2128 MB vs TLC (12w) 3735 MB · 1.8× less RAM than TLC (12w)"
+            },
+            "utilPlot": {
+              "title": "CPU utilization (% of 12 cores)",
+              "unit": "%",
+              "peak": 100,
+              "points": [
+                0,
+                33.3,
+                45.7,
+                60.3,
+                67.8,
+                68.6,
+                74,
+                75.7,
+                71,
+                74.3,
+                68.8,
+                1.6
+              ],
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  0.3,
+                  82.2,
+                  82.8,
+                  75.7,
+                  86.4,
+                  86.5,
+                  83.9,
+                  77.8,
+                  83.5,
+                  80.5,
+                  82.6,
+                  12.9
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 76% (avg 60%) vs TLC (12w) peak 90%"
             }
           }
         },
@@ -1481,75 +1761,133 @@
               },
               {
                 "label": "Throughput",
-                "value": "40.83M states/s",
+                "value": "96.24M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "5999 MB · 189 B/st"
+                "label": "Peak RSS (vs TLC (12w))",
+                "value": "5994 MB vs 4047 MB",
+                "good": false
               },
               {
                 "label": "GPU vs CPU",
-                "value": "GPU 815 ms vs 12w 7.71 s",
+                "value": "GPU 346 ms vs 12w 4.88 s",
                 "good": true
               }
             ],
             "barsTitle": "Worker scaling & Metal GPU (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 213 ms · exact BFS",
+            "barsCaption": "JIT + parse overhead: 108 ms · exact BFS",
             "bars": [
               {
                 "label": "1 worker",
-                "secs": 25.3681,
+                "secs": 21.8633,
                 "ours": false,
                 "ratioLabel": "1.0×"
               },
               {
                 "label": "4 workers",
-                "secs": 10.8364,
+                "secs": 7.2158,
                 "ours": false,
-                "ratioLabel": "2.34×"
+                "ratioLabel": "3.03×"
               },
               {
                 "label": "8 workers",
-                "secs": 8.331,
+                "secs": 5.0833,
                 "ours": false,
-                "ratioLabel": "3.05×"
+                "ratioLabel": "4.30×"
               },
               {
                 "label": "12 workers",
-                "secs": 7.7136,
+                "secs": 4.8774,
                 "ours": false,
-                "ratioLabel": "3.29×"
+                "ratioLabel": "4.48×"
               },
               {
                 "label": "Metal GPU",
-                "secs": 0.8152,
+                "secs": 0.3459,
                 "ours": true,
-                "ratioLabel": "31.1×"
+                "ratioLabel": "63.2×"
               }
             ],
             "memoryPlot": {
               "title": "Live RSS across exploration",
               "unit": "MB",
-              "peak": 5999.2,
+              "peak": 5993.6,
               "points": [
-                29.8,
-                889.3,
-                1496.7,
-                2288.9,
-                2798.6,
-                3761,
-                4286.3,
-                4745.7,
-                5068.4,
-                5243.1,
-                5634.3,
-                1357.5
+                53.9,
+                768.6,
+                1397,
+                2134.1,
+                2613.3,
+                3151.2,
+                3994.2,
+                4460.4,
+                4876.6,
+                5299.6,
+                5698.6,
+                1872.5
               ],
-              "xStart": "0 ms",
-              "xMid": "12.68 s",
-              "xEnd": "25.37 s",
-              "caption": "Sampled live process RSS · peak 5999.2 MB (189 B/state)"
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  15.1,
+                  3083.1,
+                  3522.6,
+                  3700.9,
+                  3818.3,
+                  3901.3,
+                  3951.9,
+                  3984.7,
+                  4008,
+                  4022,
+                  4037.4,
+                  4045.7
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 5994 MB vs TLC (12w) 4047 MB · 189 B/state"
+            },
+            "utilPlot": {
+              "title": "CPU utilization (% of 12 cores)",
+              "unit": "%",
+              "peak": 100,
+              "points": [
+                0.2,
+                46.8,
+                63.4,
+                64.4,
+                65.6,
+                56.1,
+                65,
+                59.9,
+                69,
+                66.7,
+                63.8,
+                2.2
+              ],
+              "baseline": {
+                "label": "TLC (12w)",
+                "points": [
+                  0,
+                  66.7,
+                  66.9,
+                  66.3,
+                  67.4,
+                  66.7,
+                  67.6,
+                  66.7,
+                  64.3,
+                  68,
+                  66.4,
+                  14.5
+                ]
+              },
+              "xStart": "0%",
+              "xMid": "50% run",
+              "xEnd": "100%",
+              "caption": "Spock peak 70% (avg 58%) vs TLC (12w) peak 70% · Metal GPU mode finishes in 346 ms"
             }
           }
         },

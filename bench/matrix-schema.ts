@@ -23,11 +23,15 @@ export interface TelemetryFact {
   readonly good?: boolean;
 }
 
-export interface MemoryPlot {
+export interface SeriesPlot {
   readonly title: string;
   readonly unit: string;
   readonly peak: number;
   readonly points: readonly number[];
+  readonly baseline?: {
+    readonly label: string;
+    readonly points: readonly number[];
+  };
   readonly xStart: string;
   readonly xMid: string;
   readonly xEnd: string;
@@ -39,7 +43,8 @@ export interface DrawerTelemetry {
   readonly barsTitle: string;
   readonly barsCaption?: string;
   readonly bars: readonly BarEntry[];
-  readonly memoryPlot?: MemoryPlot;
+  readonly memoryPlot?: SeriesPlot;
+  readonly utilPlot?: SeriesPlot;
 }
 
 export interface HeroBar {

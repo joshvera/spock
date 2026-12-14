@@ -20,8 +20,8 @@ import type {
   DrawerTelemetry,
   HeroTab,
   MatrixCell,
-  MemoryPlot,
   NumericBenchRow,
+  SeriesPlot,
 } from './matrix-schema.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
@@ -76,6 +76,16 @@ function rawToCell(
   return na(opts?.naLabel ?? 'no port');
 }
 
+interface RunnerTelemetry {
+  name: string;
+  wallMs: number;
+  peakRssMb: number;
+  avgCpuPct: number;
+  peakCpuPct: number;
+  rssSeriesMb: number[];
+  cpuSeriesPct: number[];
+}
+
 interface TelemetryEntry {
   distinct: number;
   generated: number;
@@ -84,13 +94,16 @@ interface TelemetryEntry {
   bytesPerState: number;
   peakRssMb: number;
   avgCpuPct: number;
+  peakCpuPct: number;
   compileOverheadMs: number;
   rssSeriesMb: number[];
+  cpuSeriesPct: number[];
   wallMs12w: number;
   scaling: { label: string; ms: number; workers: number }[];
   gpuMs?: number;
   cpuBestMs: number;
   gpuUsed?: boolean;
+  runnerUp?: RunnerTelemetry;
 }
 
 interface TelemetryJson {
@@ -103,17 +116,58 @@ const telemetry: TelemetryJson = existsSync(resolve(RESULTS_DIR, 'telemetry.json
   ? readJson<TelemetryJson>('telemetry.json')
   : { date: '2026-12-14', machine: 'Apple M4 Pro', entries: {} };
 
-function buildMemoryPlot(t: TelemetryEntry): MemoryPlot {
-  const durMs = t.scaling[0]?.ms ?? t.wallMs12w;
+function buildMemoryPlot(t: TelemetryEntry): SeriesPlot {
+  const base = t.runnerUp;
+  const peak = Math.max(t.peakRssMb, base?.peakRssMb ?? 0);
+  const ratioNote =
+    base && base.peakRssMb > t.peakRssMb
+      ? `${(base.peakRssMb / Math.max(t.peakRssMb, 1)).toFixed(1)}× less RAM than ${base.name}`
+      : t.bytesPerState > 0
+        ? `${t.bytesPerState} B/state`
+        : 'exact state table';
   return {
     title: 'Live RSS across exploration',
     unit: 'MB',
-    peak: t.peakRssMb,
+    peak,
     points: t.rssSeriesMb,
-    xStart: '0 ms',
-    xMid: fmtMs(durMs / 2),
-    xEnd: fmtMs(durMs),
-    caption: `Sampled live process RSS · peak ${t.peakRssMb.toFixed(1)} MB (${t.bytesPerState > 0 ? `${t.bytesPerState} B/state` : 'compact'})`,
+    ...(base
+      ? {
+          baseline: {
+            label: base.name,
+            points: base.rssSeriesMb,
+          },
+        }
+      : {}),
+    xStart: '0%',
+    xMid: '50% run',
+    xEnd: '100%',
+    caption: `Spock peak ${t.peakRssMb.toFixed(0)} MB${base ? ` vs ${base.name} ${base.peakRssMb.toFixed(0)} MB` : ''} · ${ratioNote}`,
+  };
+}
+
+function buildUtilPlot(t: TelemetryEntry): SeriesPlot {
+  const base = t.runnerUp;
+  const gpuExtra =
+    t.gpuUsed && typeof t.gpuMs === 'number'
+      ? ` · Metal GPU mode finishes in ${fmtMs(t.gpuMs)}`
+      : '';
+  return {
+    title: 'CPU utilization (% of 12 cores)',
+    unit: '%',
+    peak: 100,
+    points: t.cpuSeriesPct,
+    ...(base
+      ? {
+          baseline: {
+            label: base.name,
+            points: base.cpuSeriesPct,
+          },
+        }
+      : {}),
+    xStart: '0%',
+    xMid: '50% run',
+    xEnd: '100%',
+    caption: `Spock peak ${t.peakCpuPct.toFixed(0)}% (avg ${t.avgCpuPct.toFixed(0)}%)${base ? ` vs ${base.name} peak ${base.peakCpuPct.toFixed(0)}%` : ''}${gpuExtra}`,
   };
 }
 
@@ -173,7 +227,13 @@ function buildTelemetryForSlug(
   const gpuNote =
     t.gpuUsed && typeof t.gpuMs === 'number'
       ? `GPU ${fmtMs(t.gpuMs)} vs 12w ${fmtMs(w12Ms)}`
-      : `${fmtSpeedup(multiScale)} (1w → 12w · ${t.avgCpuPct}% CPU)`;
+      : `${fmtSpeedup(multiScale)} (1w → 12w · ${t.peakCpuPct.toFixed(0)}% CPU)`;
+
+  const memVal = t.runnerUp
+    ? `${t.peakRssMb.toFixed(0)} MB vs ${t.runnerUp.peakRssMb.toFixed(0)} MB`
+    : t.bytesPerState > 0 && t.distinct >= 1000
+      ? `${t.peakRssMb.toFixed(0)} MB · ${t.bytesPerState} B/st`
+      : `${t.peakRssMb.toFixed(1)} MB`;
 
   return {
     facts: [
@@ -187,11 +247,9 @@ function buildTelemetryForSlug(
         good: true,
       },
       {
-        label: 'Peak Memory',
-        value:
-          t.bytesPerState > 0 && t.distinct >= 1000
-            ? `${t.peakRssMb.toFixed(0)} MB · ${t.bytesPerState} B/st`
-            : `${t.peakRssMb.toFixed(1)} MB`,
+        label: t.runnerUp ? `Peak RSS (vs ${t.runnerUp.name})` : 'Peak Memory',
+        value: memVal,
+        good: Boolean(t.runnerUp && t.peakRssMb < t.runnerUp.peakRssMb),
       },
       {
         label: t.gpuUsed ? 'GPU vs CPU' : 'Scaling & Load',
@@ -203,6 +261,7 @@ function buildTelemetryForSlug(
     barsCaption: `JIT + parse overhead: ${t.compileOverheadMs.toFixed(0)} ms · exact BFS`,
     bars: scalingBars,
     memoryPlot: buildMemoryPlot(t),
+    utilPlot: buildUtilPlot(t),
   };
 }
 

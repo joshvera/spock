@@ -6,8 +6,8 @@ import type {
   CheckerMatrixRow,
   DrawerTelemetry,
   MatrixCell,
-  MemoryPlot,
   NumericBenchRow,
+  SeriesPlot,
 } from '../../../bench/matrix-schema.ts';
 import matrixJson from '../../../bench/results/matrix.json' with { type: 'json' };
 import { pageBand, pageHead, pillBar } from './components.ts';
@@ -79,35 +79,73 @@ function renderBarPanel(title: string, bars: readonly BarEntry[], caption?: stri
   </div>`;
 }
 
-function renderMemoryPlot(plot: MemoryPlot): string {
+function renderSeriesPlot(plot: SeriesPlot): string {
   const pts = plot.points.length >= 2 ? plot.points : [0, plot.peak];
-  const maxVal = Math.max(...pts, plot.peak, 1) * 1.12;
-  const x0 = 46;
-  const x1 = 310;
+  const basePts = plot.baseline && plot.baseline.points.length >= 2 ? plot.baseline.points : null;
+  const rawMax = Math.max(
+    ...pts,
+    ...(basePts ?? []),
+    plot.peak,
+    1,
+  );
+  const maxVal = plot.unit === '%' ? 100 : rawMax * 1.12;
+  const x0 = 50;
+  const x1 = 304;
   const yTop = 18;
   const yBot = 112;
   const yMid = (yTop + yBot) / 2;
 
-  const coords = pts.map((v, i) => {
-    const x = x0 + (i / (pts.length - 1)) * (x1 - x0);
-    const y = yBot - (v / maxVal) * (yBot - yTop);
-    return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), v };
-  });
+  const toCoords = (series: readonly number[]) =>
+    series.map((v, i) => {
+      const x = x0 + (i / (series.length - 1)) * (x1 - x0);
+      const y = yBot - (Math.min(v, maxVal) / maxVal) * (yBot - yTop);
+      return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), v };
+    });
+
+  const coords = toCoords(pts);
+  const baseCoords = basePts ? toCoords(basePts) : null;
 
   const polyPoints = coords.map((c) => `${c.x},${c.y}`).join(' ');
   const areaPoints = `${x0},${yBot} ${polyPoints} ${x1},${yBot}`;
   const last = coords[coords.length - 1]!;
-  const fmtY = (val: number): string =>
-    plot.unit === '×'
-      ? `${val.toFixed(2)}×`
-      : val >= 100
-        ? `${Math.round(val)} ${plot.unit}`
-        : `${val.toFixed(1)} ${plot.unit}`;
+  const baseLast = baseCoords ? baseCoords[baseCoords.length - 1]! : null;
+
+  // Prevent right-hand endpoint text labels from colliding vertically.
+  let oursLabelY = last.y + 3.5;
+  let baseLabelY = baseLast ? baseLast.y + 3.5 : 0;
+  if (baseLast && Math.abs(oursLabelY - baseLabelY) < 12) {
+    if (last.y <= baseLast.y) {
+      oursLabelY = Math.max(yTop + 4, last.y - 4);
+      baseLabelY = Math.min(yBot + 2, baseLast.y + 9);
+    } else {
+      baseLabelY = Math.max(yTop + 4, baseLast.y - 4);
+      oursLabelY = Math.min(yBot + 2, last.y + 9);
+    }
+  }
+
+  const fmtY = (val: number): string => {
+    if (plot.unit === '×') return `${val.toFixed(2)}×`;
+    if (plot.unit === '%') return `${Math.round(val)}%`;
+    if (val >= 1000) return `${(val / 1000).toFixed(1)} GB`;
+    if (val >= 100) return `${Math.round(val)} ${plot.unit}`;
+    return `${val.toFixed(1)} ${plot.unit}`;
+  };
+
+  const legendHtml = plot.baseline
+    ? `<span class="umatrix-viz-legend"><i class="umatrix-dot is-base"></i>${esc(plot.baseline.label)} <i class="umatrix-dot is-ours"></i>Spock 0.18</span>`
+    : `<span class="umatrix-viz-legend"><i class="umatrix-dot is-ours"></i>Spock 0.18</span>`;
+
+  const baseSvg =
+    baseCoords && baseLast
+      ? `<polyline points="${baseCoords.map((c) => `${c.x},${c.y}`).join(' ')}" class="umatrix-plot-line-base" />
+      <circle cx="${baseLast.x}" cy="${baseLast.y}" r="3.2" class="umatrix-plot-dot-base" />
+      <text x="${baseLast.x + 7}" y="${baseLabelY.toFixed(1)}" class="umatrix-plot-end-base">${esc(fmtY(baseLast.v))}</text>`
+      : '';
 
   return `<div class="umatrix-viz-box">
     <div class="umatrix-viz-head">
       <span class="umatrix-viz-title">${esc(plot.title)}</span>
-      <span class="umatrix-viz-legend"><i class="umatrix-dot is-ours"></i>Spock 0.18</span>
+      ${legendHtml}
     </div>
     <svg class="umatrix-plot-svg" viewBox="0 0 368 136" role="img" aria-label="${esc(plot.title)}">
       <line x1="${x0}" y1="${yTop}" x2="${x1}" y2="${yTop}" class="umatrix-gridline" />
@@ -116,12 +154,13 @@ function renderMemoryPlot(plot: MemoryPlot): string {
 
       <text x="${x0 - 6}" y="${yTop + 3}" text-anchor="end" class="umatrix-tick">${esc(fmtY(maxVal))}</text>
       <text x="${x0 - 6}" y="${yMid + 3}" text-anchor="end" class="umatrix-tick">${esc(fmtY(maxVal / 2))}</text>
-      <text x="${x0 - 6}" y="${yBot + 3}" text-anchor="end" class="umatrix-tick">${esc(plot.unit === '×' ? '1.0×' : `0 ${plot.unit}`)}</text>
+      <text x="${x0 - 6}" y="${yBot + 3}" text-anchor="end" class="umatrix-tick">${esc(plot.unit === '×' ? '1.0×' : plot.unit === '%' ? '0%' : `0 ${plot.unit}`)}</text>
 
+      ${baseSvg}
       <polygon points="${areaPoints}" class="umatrix-plot-area" />
       <polyline points="${polyPoints}" class="umatrix-plot-line" />
       <circle cx="${last.x}" cy="${last.y}" r="3.5" class="umatrix-plot-dot" />
-      <text x="${last.x + 7}" y="${last.y + 3.5}" class="umatrix-plot-end">${esc(fmtY(last.v))}</text>
+      <text x="${last.x + 7}" y="${oursLabelY.toFixed(1)}" class="umatrix-plot-end">${esc(fmtY(last.v))}</text>
 
       <text x="${x0}" y="130" text-anchor="start" class="umatrix-tick">${esc(plot.xStart)}</text>
       <text x="${((x0 + x1) / 2).toFixed(1)}" y="130" text-anchor="middle" class="umatrix-tick">${esc(plot.xMid)}</text>
@@ -151,11 +190,19 @@ function renderDrawer(opts: {
     )
     .join('');
 
-  const vizClass = telemetry.memoryPlot ? 'umatrix-viz-grid' : 'umatrix-viz-grid is-single';
-  const vizHtml = `<div class="${vizClass}">
-    ${renderBarPanel(telemetry.barsTitle, telemetry.bars, telemetry.barsCaption)}
-    ${telemetry.memoryPlot ? renderMemoryPlot(telemetry.memoryPlot) : ''}
-  </div>`;
+  const vizHtml =
+    telemetry.memoryPlot && telemetry.utilPlot
+      ? `<div class="umatrix-viz-grid is-single">
+          ${renderBarPanel(telemetry.barsTitle, telemetry.bars, telemetry.barsCaption)}
+        </div>
+        <div class="umatrix-viz-grid">
+          ${renderSeriesPlot(telemetry.memoryPlot)}
+          ${renderSeriesPlot(telemetry.utilPlot)}
+        </div>`
+      : `<div class="${telemetry.memoryPlot ? 'umatrix-viz-grid' : 'umatrix-viz-grid is-single'}">
+          ${renderBarPanel(telemetry.barsTitle, telemetry.bars, telemetry.barsCaption)}
+          ${telemetry.memoryPlot ? renderSeriesPlot(telemetry.memoryPlot) : ''}
+        </div>`;
 
   return `<tr class="umatrix-detail-row" data-detail-for="${esc(opts.slug)}"${opts.open ? '' : ' hidden'}>
     <td colspan="${opts.colSpan}">
