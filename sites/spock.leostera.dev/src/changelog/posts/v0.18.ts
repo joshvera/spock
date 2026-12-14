@@ -7,13 +7,13 @@ export const V0_18: ReleasePost = {
   prevTag: 'v0.17.0',
   date: '2026-12-14',
   dateLabel: 'Dec. 14, 2026',
-  title: '#1 fastest TLA+ model checker, universal WASI DST, TLA+/Quint migration, and host OOM protection',
+  title: 'Fastest on the 158-spec TLA+ Arena, universal WASI DST, TLA+/Quint migration, and host OOM protection',
   summary:
-    'Spock 0.18.0 takes #1 overall on the 158-spec TLA+ Arena real-specs leaderboard (21.33 s auto / 89.23 s 1-worker, 158/158 exact TLC parity), adds universal WASI deterministic simulation testing (spock test), TLA+/Quint migration (spock migrate), static & state-space linting (spock lint), unified spock daemon + 16-tool spock mcp, and zero-OOM host memory protection.',
+    'Spock 0.18.0 takes #1 on the 158-spec TLA+ Arena leaderboard with exact TLC parity, adds universal WASI deterministic simulation testing (spock test), migrates TLA+ and Quint specs with spock migrate, introduces spock lint, unifies spock daemon, and protects your machine from OOMs.',
   ogImage: 'https://spock.leostera.dev/og/v0.18.png',
   intro: [
-    'Spock 0.18.0 is out — and it is now the **fastest exact-state TLA+ model checker** across the 158 real-world specifications of the TLA+ Arena leaderboard, finishing all 158 specs in **21.33 s** (multi-core) and **89.23 s** (single-threaded) with **158/158 exact TLC state-count parity** and zero mismatches.',
-    'Beyond raw speed (a **1.26× geomean** single-threaded CPU speedup over 0.17 across our core protocol suite), 0.18 ships four major workflow leaps: universal **WASI Deterministic Simulation Testing** (`spock test`), automated **TLA+ and Quint migration** (`spock migrate`), a **spec linter** (`spock lint`), a unified local **`spock daemon` + 16-tool `spock mcp`** server, and automatic **host OOM protection** across CPU, Metal GPU, and daemon.',
+    'Spock 0.18.0 is out. Across the 158 real-world specifications of the TLA+ Arena leaderboard, Spock is now the **fastest exact-state TLA+ model checker** — finishing the entire corpus in **21.33 s** on multiple cores and **89.23 s** on a single core, with exact TLC state-count parity on all 158 specs.',
+    'This release also bridges the gap between modeling and running real systems. You can now test production code inside a deterministic WASI sandbox (`spock test`), bring over existing TLA+ and Quint specs automatically (`spock migrate`), catch subtle modeling mistakes before they waste hours (`spock lint`), and explore large state spaces without ever freezing your laptop.',
     'If you already have Spock installed, you can upgrade to 0.18.0 with:',
   ],
   installCmd: 'curl -fsSL https://spock.leostera.dev/install.sh | sh',
@@ -24,16 +24,20 @@ export const V0_18: ReleasePost = {
       blocks: [
         {
           kind: 'p',
-          text: 'Every real-world spec in [tlaplus/Examples](https://github.com/tlaplus/Examples) exercises a different hot path: bit-packed state hashing, tiny nested maps and sets, quantized action loops, and mixed-size BFS frontiers. Over 13 targeted engine waves in 0.18, we redesigned the CPU hot loop from the ground up — without changing a single semantic answer or giving up exact canonical state storage:',
+          text: 'Real protocols stress very different parts of a model checker. Some spend almost all their time hashing small bit-packed records; others churn through nested maps, sets, and quantified action loops. In 0.18, we spent thirteen focused rounds tightening the CPU engine without relaxing exact canonical state storage or changing a single answer:',
         },
         {
-          kind: 'items',
+          kind: 'bullets',
           items: [
-            '**Wyhash fold + 4-lane state hashing:** replaced byte-by-byte state mixing with 128-bit multiply-fold hashing and 4-lane unrolling for states with 8+ words.',
-            '**Synchronous hybrid Tier-1 promotion:** promotes hot models to Cranelift native machine code synchronously with a narrow `init_heavy` threshold so small specs pay zero JIT startup overhead while large specs hit native speed immediately.',
-            '**Direct value-passing infallible JIT helpers (`helper_fast`):** eliminates frame/error-channel marshalling across pure helper calls inside hot transitions.',
-            '**Cache-line-aligned `SmallL1` (512 × 64 B) & `empty_words`:** keeps small-state insertion and deduplication inside L1 cache without touching the main open-addressed table.',
+            '*Faster state hashing:* replaced byte-by-byte mixing with a 128-bit wyhash fold and 4-lane unrolling for wider states.',
+            '*Synchronous Tier-1 promotion:* tiny specs finish immediately in the interpreter with zero JIT startup cost, while larger models promote to Cranelift native machine code right away.',
+            '*Direct JIT helpers:* pure helper calls inside hot transitions pass values directly without setting up frame or error-channel plumbing.',
+            '*L1-friendly small-state table:* a cache-line-aligned `SmallL1` front table keeps compact states hot in L1 cache before spilling to the main seen set.',
           ],
+        },
+        {
+          kind: 'p',
+          text: 'On Apple M4 Pro with caching disabled, Spock finishes the full 158-spec [tlaplus/Examples](https://github.com/tlaplus/Examples) corpus ahead of `ttla 0.12.0` in both multi-core and single-worker runs:',
         },
         {
           kind: 'table',
@@ -48,7 +52,7 @@ export const V0_18: ReleasePost = {
         },
         {
           kind: 'p',
-          text: 'Across our 9-spec single-threaded CPU regression suite, 0.18.0 is **1.26× faster (geomean)** than 0.17.0 (up to **1.49×** faster on `btree.spock` and **1.43×** on `allocator_implementation.spock`):',
+          text: 'Compared against Spock 0.17.0 on our 9-spec single-threaded regression suite, 0.18.0 is **1.26× faster** (geometric mean), reaching **1.49×** on `btree.spock` and **1.43×** on `allocator_implementation.spock`:',
         },
         {
           kind: 'table',
@@ -71,18 +75,21 @@ export const V0_18: ReleasePost = {
     },
     {
       id: 'wasi-dst',
-      heading: 'Universal WASI DST and model-driven testing (spock test)',
+      heading: 'Deterministic simulation testing with spock test',
       blocks: [
         {
           kind: 'p',
-          text: 'Model checking proves the design; **`spock test`** closes the loop against real production code. Declare `test name { .. }` blocks alongside models in any `.spock` file and run them deterministically across seeds, schedules, and injected faults:',
+          text: 'Model checking tells you your *design* holds. It cannot tell you whether your implementation dropped a lock, misordered a retry, or corrupted a write-ahead log on power loss. In 0.18, **`spock test`** lets you declare executable `test` blocks right beside your models and run them deterministically across seeds, schedules, and injected faults.',
         },
         {
-          kind: 'items',
+          kind: 'p',
+          text: 'There are two modes depending on how your code is built:',
+        },
+        {
+          kind: 'bullets',
           items: [
-            '**Universal WASI DST (`mode = dst`):** compile your code to WASI Preview 1 (Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, or C) and run it inside `spock-dst-wasm` with a deterministic virtual filesystem (power loss, torn writes, corruption), virtual clock, virtual network (partitions, drops, reordering), and deterministic host SQLite with sub-millisecond snapshot/restore.',
-            '**Closed-loop model-driven testing (`mode = drive`):** Spock drives any executable over line-delimited JSON stdio, explores novel states with coverage-guided search, probes strictly-disabled actions, and shrinks any divergence or invariant violation down to a minimal failing prefix with `ddmin`.',
-            '**Existing test-suite plugins stay first-class:** if you already have a Jest, Vitest, Go, pytest, Ruby, Elixir, Erlang, Gleam, Kotlin, C#, or Swift test suite, keep running it and pipe independently observed NDJSON traces to `spock trace <spec> - --json`.',
+            '*Universal WASI DST (`mode = dst`):* compile your service to WASI Preview 1 (from Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, or C) and run it inside `spock-dst-wasm`. Every clock tick, disk write, network packet, and SQLite query goes through a deterministic host that can inject torn writes, crashes, partitions, drops, and reordering — then replay any failure byte-for-byte.',
+            '*Model-driven stdio testing (`mode = drive`):* point Spock at any executable speaking line-delimited JSON. Spock drives actions using coverage-guided exploration, probes actions that *should* be refused, and shrinks any counterexample down to a minimal failing trace with `ddmin`.',
           ],
         },
         {
@@ -103,15 +110,19 @@ export const V0_18: ReleasePost = {
     expect = ok;
 }`,
         },
+        {
+          kind: 'p',
+          text: 'Existing test-suite integrations stay first-class. If you already test with Jest, Vitest, Go, pytest, Ruby, Elixir, Erlang, Gleam, Kotlin, C#, or Swift, keep your suite and pipe observed NDJSON traces straight into `spock trace <spec> - --json`.',
+        },
       ],
     },
     {
       id: 'migrate',
-      heading: 'Migrate TLA+ and Quint specs with spock migrate',
+      heading: 'Migrating TLA+ and Quint specs with spock migrate',
       blocks: [
         {
           kind: 'p',
-          text: 'Teams with existing TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`) specifications no longer need to port them by hand. **`spock migrate`** parses TLA+ (via Tree-sitter) and Quint into idiomatic, statically typed `.spock` — inferring struct/enum/range/map types, translating primed actions and `UNCHANGED` clauses into clean record updates, and verifying 1:1 state parity.',
+          text: 'If your team already has TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`) models, you no longer have to port them by hand. **`spock migrate`** parses TLA+ and Quint into idiomatic, statically typed `.spock` — inferring struct, enum, range, and map types, turning primed formulas and `UNCHANGED` clauses into clean record updates, and preserving exact model semantics.',
         },
         {
           kind: 'code',
@@ -122,43 +133,85 @@ $ spock check two_phase.spock --exact`,
         },
         {
           kind: 'p',
-          text: 'Core compiler crates (`spock_syntax`, `spock_types`, `spock_ir`, `spock_engine`) remain strictly `.spock`-only; all migration logic is cleanly isolated in the new `spock_migrate` crate.',
+          text: 'We hardened `spock migrate` against all 158 real-world specs in the TLA+ Arena leaderboard until every single one migrated cleanly and matched TLC state-for-state. The core compiler crates (`spock_syntax`, `spock_types`, `spock_ir`, `spock_engine`) stay strictly `.spock`-only; all migration code lives in the new `spock_migrate` crate.',
         },
       ],
     },
     {
-      id: 'lint-daemon-cli',
-      heading: 'spock lint, unified spock daemon, 16-tool spock mcp, and a cleaner CLI',
+      id: 'lint',
+      heading: 'Catching modeling mistakes early with spock lint',
       blocks: [
         {
-          kind: 'items',
-          items: [
-            '**`spock lint`:** detects modeling bugs (vacuous invariants, shadowed bindings, unused actions, missing fairness) and state-space bloat (unbounded counters, missing symmetry), with concrete fix hints — wired directly into `spock lint`, `spock lsp`, and `spock mcp`.',
-            '**Single binary (`spock daemon`):** removed the separate `spockd` executable. `spock daemon` (`start | status | watch | stop | serve`) keeps a warm Cranelift JIT cache, watches files to pre-warm checks, and runs a 150 ms host memory watchdog.',
-            '**16-tool `spock mcp`:** exposes check, prove, lint, migrate, trace, fmt, and daemon tools over stdio for coding agents.',
-            '**Tightened 12-command CLI + hidden `spock x`:** dropped redundant `spock generate` and `spock trace drive`, removed no-op check flags (`--coi`, `--por`, `--reduce`), and grouped developer diagnostics (`ir`, `types`, `dump-smt`, `memory`) under hidden `spock x`.',
-          ],
+          kind: 'p',
+          text: 'Some of the worst spec bugs still pass `spock check` — an invariant that is vacuously true, an action that can never fire, a shadowed binding, or an unbounded counter that quietly blows up the state space. **`spock lint`** combines static analysis with lightweight state-space checks to flag these patterns and suggest concrete fixes.',
+        },
+        {
+          kind: 'p',
+          text: 'The same lint engine runs in the CLI (`spock lint`), inside your editor via `spock lsp`, and as a tool in `spock mcp`.',
+        },
+      ],
+    },
+    {
+      id: 'daemon-cli',
+      heading: 'One binary, a unified daemon, and a smaller CLI',
+      blocks: [
+        {
+          kind: 'p',
+          text: 'Spock 0.18 drops the separate `spockd` executable. Everything now lives under a single `spock` binary, and **`spock daemon`** (`start`, `status`, `watch`, `stop`, `serve`) manages the warm Cranelift JIT cache, watches `.spock` files for edits, and serves background checks across your editor and test runners.',
+        },
+        {
+          kind: 'p',
+          text: 'For coding agents, **`spock mcp`** exposes 16 tools over stdio covering checking, proofs, linting, migration, trace validation, formatting, and daemon status. At the same time, we trimmed the top-level CLI down to 12 focused commands — removing redundant `spock generate` and `spock trace drive`, dropping no-op flags (`--coi`, `--por`, `--reduce`), and moving internal diagnostics (`ir`, `types`, `dump-smt`, `memory`) under a hidden `spock x` toolbox.',
         },
       ],
     },
     {
       id: 'oom-gpu',
-      heading: 'Zero-OOM host memory protection and Metal GPU hardening',
+      heading: 'Host OOM protection and Metal GPU hardening',
       blocks: [
         {
           kind: 'p',
-          text: 'Exploring an unbounded spec should never freeze your laptop or trigger the OS OOM killer. Spock 0.18 enforces a zero-dependency automatic host RAM safety floor (10% of host RAM, clamped to 512 MiB–4 GiB) plus an optional explicit **`--max-memory`** / `$SPOCK_MAX_MEMORY` cap (e.g. `16G`, `4096M`, `75%`) across CPU BFS, Apple Silicon Metal GPU (85% `recommended_max_working_set_size`), and `spock daemon`.',
+          text: 'Exploring a huge or accidentally unbounded model should *never* freeze your laptop or wake the OS OOM killer. Spock 0.18 enforces an automatic host RAM safety floor — reserving 10% of host memory (clamped between 512 MiB and 4 GiB) — across CPU search, Apple Silicon Metal GPU search (capped at 85% of the GPU working set), and `spock daemon`.',
         },
         {
           kind: 'p',
-          text: 'When a check hits the budget, it stops cleanly in milliseconds with exit code 150 and `Out of available memory` (never polluting the result cache). Inspect live host memory stats anytime with `spock x memory`. We also fixed recursive call-argument unrolling cycles in Metal GPU lowering (`MCbtree --gpu` now finishes in 0.70 s instead of hanging, with 158/158 Arena specs completing cleanly under `--gpu`).',
+          text: 'You can also set an explicit cap with **`--max-memory`** or `$SPOCK_MAX_MEMORY` (for example `16G`, `4096M`, or `75%`). When a run hits the ceiling, Spock stops cleanly in milliseconds with exit code `150` and `Out of available memory`, without polluting the result cache. You can inspect live host memory readings anytime via `spock x memory`.',
+        },
+        {
+          kind: 'p',
+          text: 'Finally, we fixed a cycle in recursive call-argument unrolling during Metal GPU lowering. `MCbtree --gpu` now completes in 0.70 s instead of hanging, and all 158 Arena specs complete cleanly under `--gpu`.',
         },
       ],
     },
-  ],
-  footerLinks: [
-    { label: 'Explore the new interactive /benchmarks matrix', href: '/benchmarks' },
-    { label: 'Read the full SKILL.md guide (spock skill)', href: '/install.md' },
-    { label: 'Browse v0.18.0 on GitHub', href: 'https://github.com/leostera/spock/releases/tag/v0.18.0' },
+    {
+      id: 'upgrading',
+      heading: 'Upgrading to 0.18.0',
+      blocks: [
+        {
+          kind: 'p',
+          text: 'Install or upgrade with the shell installer, Cargo, or npm:',
+        },
+        {
+          kind: 'code',
+          lang: 'terminal',
+          code: `# Shell installer
+$ curl -fsSL https://spock.leostera.dev/install.sh | sh
+
+# Cargo
+$ cargo install --locked spock-cli --version 0.18.0
+
+# npm
+$ npm install -D spock-cli@0.18.0`,
+        },
+        {
+          kind: 'links',
+          items: [
+            { label: 'Explore the interactive /benchmarks matrix', href: '/benchmarks' },
+            { label: 'Read the full install & workflow guide', href: '/install.md' },
+            { label: 'Browse v0.18.0 on GitHub', href: 'https://github.com/leostera/spock/releases/tag/v0.18.0' },
+          ],
+        },
+      ],
+    },
   ],
 };
