@@ -2080,6 +2080,8 @@ body:not(.play) > main {
   margin: 0;
   padding: 15px 16px;
   overflow-x: auto;
+  color-scheme: dark;
+  scrollbar-color: var(--code-border) var(--code-bg);
   font: 13px/1.62 var(--font-mono);
   color: var(--code-ink);
 }

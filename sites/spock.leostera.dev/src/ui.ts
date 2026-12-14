@@ -16,7 +16,7 @@ import { paintCode, paintTerminal } from './sessions.ts';
 export const REPO = 'https://github.com/leostera/spock';
 export const LATEST_CHANGELOG_PATH = `/changelog/v${EXAMPLES_VERSION.replace(/\.0$/, '')}`;
 /** Cache-busting revision for /site.css, /site.js, and /changelog-viz.js. */
-const ASSET_REV = '20261214i';
+const ASSET_REV = '20261214j';
 
 export type NavSection =
   | 'home'
@@ -39,14 +39,32 @@ const PRIMARY_NAV: readonly { readonly id: NavSection | 'try'; readonly href: st
 ];
 
 const SPOCK_KEYWORDS =
-  /\b(type|trait|struct|impl|action|spec|fn|model|const|use|let|require|any|all|exists|choose|as|in|if|else|match|for|self|Self|true|false)\b/g;
+  /\b(type|trait|struct|impl|action|spec|test|fn|model|const|use|let|require|any|all|exists|choose|as|in|if|else|match|for|self|Self|true|false)\b/g;
+
+function splitSpockComment(line: string): [string, string] {
+  let inStr = false;
+  for (let i = 0; i < line.length - 1; i++) {
+    const ch = line[i];
+    if (ch === '\\' && inStr) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = !inStr;
+    } else if (!inStr && ch === '/' && line[i + 1] === '/') {
+      return [line.slice(0, i), line.slice(i)];
+    }
+  }
+  return [line, ''];
+}
 
 export function paintSpock(text: string): string {
   return text
     .split('\n')
     .map((line) => {
-      if (line.trimStart().startsWith('//')) return `<span class="c">${esc(line)}</span>`;
-      return esc(line).replace(SPOCK_KEYWORDS, '<span class="k">$1</span>');
+      const [code, comment] = splitSpockComment(line);
+      const paintedCode = esc(code).replace(SPOCK_KEYWORDS, '<span class="k">$1</span>');
+      return comment ? `${paintedCode}<span class="c">${esc(comment)}</span>` : paintedCode;
     })
     .join('\n');
 }

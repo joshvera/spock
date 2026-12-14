@@ -33,26 +33,35 @@ export const V0_18: ReleasePost = {
         {
           kind: 'bullets',
           items: [
-            '*Universal WASI simulation (`mode = dst`):* compile your service to WASI (from Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, or C) and run it inside a deterministic sandbox. Clocks, filesystems, networks, and SQLite all run under a controlled seed — so Spock can inject torn writes, crashes, partitions, packet drops, and reordering, then replay any failure byte-for-byte.',
-            '*Model-driven testing (`mode = drive`):* point Spock at any executable speaking line-delimited JSON. Spock steers your code toward unexplored states, probes actions that *should* be rejected, and shrinks any bug down to a minimal reproducing trace automatically.',
+            '*Universal WASI simulation (`mode = dst`):* compile your service to WASI (from Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, or C) and point `entry` at the `.wasm` binary with `runtime = wasm`. Clocks, filesystems, networks, and SQLite all run under a controlled seed — so Spock can inject torn writes, crashes, partitions, packet drops, and reordering, then replay any failure byte-for-byte.',
+            '*Model-driven testing (`mode = drive`):* point `entry` at any script or binary speaking line-delimited JSON. Spock steers your code toward unexplored states, probes actions that *should* be rejected, and shrinks any bug down to a minimal reproducing trace automatically.',
           ],
         },
         {
           kind: 'code',
           lang: 'spock',
-          caption: 'Declare deterministic simulation or model-driven tests right next to the model',
-          code: `test ledger_drive {
+          caption: 'Point `spock test` at a WASI `.wasm` binary (`mode = dst`) or a stdio driver (`mode = drive`)',
+          code: `test wal_wasi_dst {
+    model = wal_durable;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/wal.wasm";   // path from project root
+    seeds = 50;
+    steps = 30;
+    faults = { crash: 20, drop: 15 };
+    coverage = strict;
+}
+
+test ledger_drive {
     model = conserved;
-    mode = drive;               // or \`dst\` for deterministic WASI simulation
-    runtime = bun;              // rust | js | bun | node | python | ruby | go | beam | exec
+    mode = drive;
+    runtime = bun;         // rust | bun | node | python | ruby | go | exec
     entry = "driver/ledger.ts";
     strategy = coverage;
     seeds = 50;
     steps = 30;
-    faults = { drop: 10, reorder: 20 };
     shrink = true;
     coverage = strict;
-    expect = ok;
 }`,
         },
         {
