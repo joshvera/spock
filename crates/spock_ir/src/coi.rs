@@ -77,6 +77,7 @@ pub fn project_dead_fields(program: &Program) -> Option<CoiProgram> {
         state_ty_id,
         field_ranges,
         local_ranges: HashMap::new(),
+        safe_locals: HashSet::new(),
         live: vec![false; nfields],
         changed: false,
     };
@@ -194,6 +195,7 @@ struct CoiAnalyzer<'p> {
     state_ty_id: TypeId,
     field_ranges: Vec<Option<(i64, i64)>>,
     local_ranges: HashMap<LocalId, (i64, i64)>,
+    safe_locals: HashSet<LocalId>,
     live: Vec<bool>,
     changed: bool,
 }
@@ -435,9 +437,14 @@ impl<'p> CoiAnalyzer<'p> {
             Step::OneOf { local, domain, then } => {
                 let mut sf = HashSet::new();
                 self.mark_domain_reads(domain, state_locals, &mut sf);
-                let prev = domain_range(self.p, domain)
+                let prev = domain_range(self.p, domain, self.state_ty, state_locals)
                     .map(|r| (*local, self.local_ranges.insert(*local, r)));
+                let added_safe =
+                    matches!(domain, Domain::Type(_)) && self.safe_locals.insert(*local);
                 self.seed_step_hazards(act, then, state_locals, local_defs, seen_actions);
+                if added_safe {
+                    self.safe_locals.remove(local);
+                }
                 if let Some((l, old)) = prev {
                     match old {
                         Some(r) => {
@@ -660,6 +667,7 @@ impl<'p> CoiAnalyzer<'p> {
             state_locals,
             &self.field_ranges,
             &self.local_ranges,
+            &self.safe_locals,
             local_defs,
             0,
         )
@@ -696,89 +704,354 @@ impl<'p> CoiAnalyzer<'p> {
             }
             let act = &self.p.actions[id.index()];
             let state_locals = state_action_locals(act, self.state_ty);
-            for step in act.body.nodes() {
-                match step {
-                    Step::Bind { action, .. } => stack.push(*action),
-                    Step::Yield(e) => {
-                        self.mark_ghost_only_yield_expr(e, &state_locals, state_fields);
-                    }
-                    _ => {}
+            let mut local_defs: HashMap<LocalId, &Expr> = HashMap::new();
+            let mut conds: Vec<(&Expr, bool)> = Vec::new();
+            self.mark_ghost_only_step(
+                &act.body,
+                &state_locals,
+                state_fields,
+                &mut local_defs,
+                &mut conds,
+                &mut stack,
+            );
+        }
+    }
+
+    fn mark_ghost_only_step<'a>(
+        &mut self,
+        step: &'a Step,
+        state_locals: &HashSet<LocalId>,
+        state_fields: &[crate::Field],
+        local_defs: &mut HashMap<LocalId, &'a Expr>,
+        conds: &mut Vec<(&'a Expr, bool)>,
+        stack: &mut Vec<ActionId>,
+    ) {
+        match step {
+            Step::Stop | Step::Random { .. } => {}
+            Step::Bind { action, then, .. } => {
+                stack.push(*action);
+                self.mark_ghost_only_step(then, state_locals, state_fields, local_defs, conds, stack);
+            }
+            Step::Yield(e) => {
+                self.mark_ghost_only_yield_expr(e, state_locals, state_fields, local_defs, conds);
+            }
+            Step::Let { local, value, then } => {
+                let prev = local_defs.insert(*local, value);
+                self.mark_ghost_only_step(then, state_locals, state_fields, local_defs, conds, stack);
+                if let Some(old) = prev {
+                    local_defs.insert(*local, old);
+                } else {
+                    local_defs.remove(local);
+                }
+            }
+            Step::OneOf { then, .. } => {
+                self.mark_ghost_only_step(then, state_locals, state_fields, local_defs, conds, stack);
+            }
+            Step::Any(bs) => {
+                for b in bs {
+                    self.mark_ghost_only_step(b, state_locals, state_fields, local_defs, conds, stack);
+                }
+            }
+            Step::If { cond, then, otherwise } => {
+                conds.push((cond, true));
+                self.mark_ghost_only_step(then, state_locals, state_fields, local_defs, conds, stack);
+                conds.pop();
+                conds.push((cond, false));
+                self.mark_ghost_only_step(otherwise, state_locals, state_fields, local_defs, conds, stack);
+                conds.pop();
+            }
+            Step::Match { arms, .. } => {
+                for (_, b) in arms {
+                    self.mark_ghost_only_step(b, state_locals, state_fields, local_defs, conds, stack);
                 }
             }
         }
     }
 
-    fn mark_ghost_only_yield_expr(
+    fn is_self_field_expr(&self, val: &Expr, idx: usize, state_locals: &HashSet<LocalId>) -> bool {
+        matches!(
+            &val.kind,
+            ExprKind::Field(base, f)
+                if *f as usize == idx
+                    && base.ty == self.state_ty
+                    && matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l))
+        )
+    }
+
+    /// Returns `true` iff `val` is statically guaranteed to differ from `self.<idx>` under the
+    /// active path conditions `conds`.
+    fn expr_provably_differs_from_field<'a>(
+        &self,
+        val: &'a Expr,
+        idx: usize,
+        state_locals: &HashSet<LocalId>,
+        local_defs: &HashMap<LocalId, &'a Expr>,
+        conds: &[(&'a Expr, bool)],
+        depth: usize,
+    ) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        match &val.kind {
+            ExprKind::Local(l) => local_defs.get(l).is_some_and(|def| {
+                self.expr_provably_differs_from_field(
+                    def,
+                    idx,
+                    state_locals,
+                    local_defs,
+                    conds,
+                    depth + 1,
+                )
+            }),
+            ExprKind::Unary(UnOp::Not, inner) => self.is_self_field_expr(inner, idx, state_locals),
+            ExprKind::Binary(BinOp::Add | BinOp::Sub, lhs, rhs) => {
+                self.is_self_field_expr(lhs, idx, state_locals)
+                    && matches!(rhs.kind, ExprKind::Int(k) if k != 0)
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                let mut c_then = conds.to_vec();
+                c_then.push((cond, true));
+                let mut c_else = conds.to_vec();
+                c_else.push((cond, false));
+                self.expr_provably_differs_from_field(
+                    then,
+                    idx,
+                    state_locals,
+                    local_defs,
+                    &c_then,
+                    depth + 1,
+                ) && self.expr_provably_differs_from_field(
+                    otherwise,
+                    idx,
+                    state_locals,
+                    local_defs,
+                    &c_else,
+                    depth + 1,
+                )
+            }
+            ExprKind::Let { local, value, body } => {
+                let mut defs2 = local_defs.clone();
+                defs2.insert(*local, value);
+                self.expr_provably_differs_from_field(
+                    body,
+                    idx,
+                    state_locals,
+                    &defs2,
+                    conds,
+                    depth + 1,
+                )
+            }
+            ExprKind::Int(c) => conds.iter().any(|&(cond, branch)| {
+                self.cond_excludes_int(cond, branch, idx, *c, state_locals)
+            }),
+            ExprKind::Bool(b) => conds.iter().any(|&(cond, branch)| {
+                self.cond_excludes_bool(cond, branch, idx, *b, state_locals)
+            }),
+            ExprKind::Atom(tid, a) => conds.iter().any(|&(cond, branch)| {
+                self.cond_excludes_atom(cond, branch, idx, *tid, *a, state_locals)
+            }),
+            _ => false,
+        }
+    }
+
+    fn cond_excludes_int(
+        &self,
+        cond: &Expr,
+        branch: bool,
+        idx: usize,
+        c: i64,
+        state_locals: &HashSet<LocalId>,
+    ) -> bool {
+        match &cond.kind {
+            ExprKind::Unary(UnOp::Not, inner) => {
+                self.cond_excludes_int(inner, !branch, idx, c, state_locals)
+            }
+            ExprKind::Binary(BinOp::And, a, b) if branch => {
+                self.cond_excludes_int(a, true, idx, c, state_locals)
+                    || self.cond_excludes_int(b, true, idx, c, state_locals)
+            }
+            ExprKind::Binary(op, lhs, rhs)
+                if self.is_self_field_expr(lhs, idx, state_locals) =>
+            {
+                let ExprKind::Int(k) = rhs.kind else {
+                    return false;
+                };
+                match (op, branch) {
+                    (BinOp::Eq, true) | (BinOp::Ne, false) => c != k,
+                    (BinOp::Ne, true) | (BinOp::Eq, false) => c == k,
+                    (BinOp::Lt, true) | (BinOp::Ge, false) => c >= k,
+                    (BinOp::Le, true) | (BinOp::Gt, false) => c > k,
+                    (BinOp::Gt, true) | (BinOp::Le, false) => c <= k,
+                    (BinOp::Ge, true) | (BinOp::Lt, false) => c < k,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn cond_excludes_bool(
+        &self,
+        cond: &Expr,
+        branch: bool,
+        idx: usize,
+        b: bool,
+        state_locals: &HashSet<LocalId>,
+    ) -> bool {
+        match &cond.kind {
+            ExprKind::Unary(UnOp::Not, inner) => {
+                self.cond_excludes_bool(inner, !branch, idx, b, state_locals)
+            }
+            ExprKind::Binary(BinOp::And, a, x) if branch => {
+                self.cond_excludes_bool(a, true, idx, b, state_locals)
+                    || self.cond_excludes_bool(x, true, idx, b, state_locals)
+            }
+            _ if self.is_self_field_expr(cond, idx, state_locals) => branch != b,
+            ExprKind::Binary(BinOp::Eq, lhs, rhs)
+                if self.is_self_field_expr(lhs, idx, state_locals) =>
+            {
+                matches!(rhs.kind, ExprKind::Bool(k) if (branch && k != b) || (!branch && k == b))
+            }
+            ExprKind::Binary(BinOp::Ne, lhs, rhs)
+                if self.is_self_field_expr(lhs, idx, state_locals) =>
+            {
+                matches!(rhs.kind, ExprKind::Bool(k) if (branch && k == b) || (!branch && k != b))
+            }
+            _ => false,
+        }
+    }
+
+    fn cond_excludes_atom(
+        &self,
+        cond: &Expr,
+        branch: bool,
+        idx: usize,
+        tid: TypeId,
+        a: u32,
+        state_locals: &HashSet<LocalId>,
+    ) -> bool {
+        match &cond.kind {
+            ExprKind::Unary(UnOp::Not, inner) => {
+                self.cond_excludes_atom(inner, !branch, idx, tid, a, state_locals)
+            }
+            ExprKind::Binary(BinOp::And, l, r) if branch => {
+                self.cond_excludes_atom(l, true, idx, tid, a, state_locals)
+                    || self.cond_excludes_atom(r, true, idx, tid, a, state_locals)
+            }
+            ExprKind::Binary(BinOp::Eq, lhs, rhs)
+                if self.is_self_field_expr(lhs, idx, state_locals) =>
+            {
+                matches!(rhs.kind, ExprKind::Atom(t2, a2) if t2 == tid && ((branch && a2 != a) || (!branch && a2 == a)))
+            }
+            ExprKind::Binary(BinOp::Ne, lhs, rhs)
+                if self.is_self_field_expr(lhs, idx, state_locals) =>
+            {
+                matches!(rhs.kind, ExprKind::Atom(t2, a2) if t2 == tid && ((branch && a2 == a) || (!branch && a2 != a)))
+            }
+            _ => false,
+        }
+    }
+
+    fn mark_ghost_only_yield_expr<'a>(
         &mut self,
-        e: &Expr,
+        e: &'a Expr,
         state_locals: &HashSet<LocalId>,
         state_fields: &[crate::Field],
+        local_defs: &mut HashMap<LocalId, &'a Expr>,
+        conds: &mut Vec<(&'a Expr, bool)>,
     ) {
-        let is_self_field = |val: &Expr, idx: usize| -> bool {
-            matches!(
-                &val.kind,
-                ExprKind::Field(base, f)
-                    if *f as usize == idx
-                        && base.ty == self.state_ty
-                        && matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l))
-            )
-        };
         match &e.kind {
             ExprKind::Update { base, updates }
                 if base.ty == self.state_ty
                     && matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l)) =>
             {
-                let mut writes_non_ghost = false;
+                let mut provably_changes_non_ghost = false;
                 let mut ghost_indices = Vec::new();
                 for (path, val) in updates {
                     if let Some(PathStep::Field(f)) = path.first() {
                         let idx = *f as usize;
                         if state_fields[idx].is_ghost() {
-                            if !is_self_field(val, idx) {
+                            if !self.is_self_field_expr(val, idx, state_locals) {
                                 ghost_indices.push(idx);
                             }
-                        } else if path.len() > 1 || !is_self_field(val, idx) {
-                            writes_non_ghost = true;
+                        } else if path.len() == 1
+                            && self.expr_provably_differs_from_field(
+                                val,
+                                idx,
+                                state_locals,
+                                local_defs,
+                                conds,
+                                0,
+                            )
+                        {
+                            provably_changes_non_ghost = true;
                         }
-                    } else {
-                        writes_non_ghost = true;
                     }
                 }
-                if !writes_non_ghost {
+                if !provably_changes_non_ghost {
                     for idx in ghost_indices {
                         self.mark_live(idx);
                     }
                 }
             }
             ExprKind::Struct(tid, fields) if *tid == self.state_ty_id => {
-                let mut writes_non_ghost = false;
+                let mut provably_changes_non_ghost = false;
                 let mut ghost_indices = Vec::new();
                 for (idx, val) in fields.iter().enumerate() {
-                    if is_self_field(val, idx) {
+                    if self.is_self_field_expr(val, idx, state_locals) {
                         continue;
                     }
                     if state_fields[idx].is_ghost() {
                         ghost_indices.push(idx);
-                    } else {
-                        writes_non_ghost = true;
+                    } else if self.expr_provably_differs_from_field(
+                        val,
+                        idx,
+                        state_locals,
+                        local_defs,
+                        conds,
+                        0,
+                    ) {
+                        provably_changes_non_ghost = true;
                     }
                 }
-                if !writes_non_ghost {
+                if !provably_changes_non_ghost {
                     for idx in ghost_indices {
                         self.mark_live(idx);
                     }
                 }
             }
-            ExprKind::If { then, otherwise, .. } => {
-                self.mark_ghost_only_yield_expr(then, state_locals, state_fields);
-                self.mark_ghost_only_yield_expr(otherwise, state_locals, state_fields);
+            ExprKind::If { cond, then, otherwise } => {
+                conds.push((cond, true));
+                self.mark_ghost_only_yield_expr(then, state_locals, state_fields, local_defs, conds);
+                conds.pop();
+                conds.push((cond, false));
+                self.mark_ghost_only_yield_expr(
+                    otherwise,
+                    state_locals,
+                    state_fields,
+                    local_defs,
+                    conds,
+                );
+                conds.pop();
             }
-            ExprKind::Let { body, .. } => {
-                self.mark_ghost_only_yield_expr(body, state_locals, state_fields);
+            ExprKind::Let { local, value, body } => {
+                let prev = local_defs.insert(*local, value);
+                self.mark_ghost_only_yield_expr(body, state_locals, state_fields, local_defs, conds);
+                if let Some(old) = prev {
+                    local_defs.insert(*local, old);
+                } else {
+                    local_defs.remove(local);
+                }
             }
             ExprKind::Match { arms, .. } => {
                 for (_, body) in arms {
-                    self.mark_ghost_only_yield_expr(body, state_locals, state_fields);
+                    self.mark_ghost_only_yield_expr(
+                        body,
+                        state_locals,
+                        state_fields,
+                        local_defs,
+                        conds,
+                    );
                 }
             }
             _ => {}
@@ -1375,6 +1648,7 @@ fn expr_in_range(
 ) -> bool {
     match &expr.kind {
         ExprKind::Int(v) => *v >= lo && *v <= hi,
+        ExprKind::Const(cid) => matches!(const_int(p, *cid), Some(v) if v >= lo && v <= hi),
         ExprKind::Local(l) => {
             if let Some(&(a, b)) = local_ranges.get(l)
                 && a >= lo
@@ -1395,7 +1669,9 @@ fn expr_in_range(
                     local_defs,
                 )
             } else {
-                matches!(range_bounds(p, expr.ty), Some((a, b)) if a >= lo && b <= hi)
+                // Parameters with Range/Nat types behave as Int at call sites (RFD0001) and are
+                // NOT runtime-validated at call entry, so never trust `expr.ty` alone.
+                false
             }
         }
         ExprKind::Field(base, idx) if base.ty == state_ty => {
@@ -1462,7 +1738,7 @@ fn expr_in_range(
                 &defs2,
             )
         }
-        _ => matches!(range_bounds(p, expr.ty), Some((a, b)) if a >= lo && b <= hi),
+        _ => false,
     }
 }
 
@@ -1538,7 +1814,12 @@ fn expr_in_range_under_cond(
     false
 }
 
-fn domain_range(p: &Program, dom: &Domain) -> Option<(i64, i64)> {
+fn domain_range(
+    p: &Program,
+    dom: &Domain,
+    state_ty: Ty,
+    state_locals: &HashSet<LocalId>,
+) -> Option<(i64, i64)> {
     match dom {
         Domain::Type(ty) => range_bounds(p, *ty),
         Domain::Set(e) => match &e.kind {
@@ -1556,10 +1837,16 @@ fn domain_range(p: &Program, dom: &Domain) -> Option<(i64, i64)> {
                     None
                 }
             }
-            _ => match p.ty(e.ty) {
-                Type::Set(elem) => range_bounds(p, *elem),
-                _ => None,
-            },
+            ExprKind::Field(base, _)
+                if base.ty == state_ty
+                    && matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l)) =>
+            {
+                match p.ty(e.ty) {
+                    Type::Set(elem) => range_bounds(p, *elem),
+                    _ => None,
+                }
+            }
+            _ => None,
         },
     }
 }
@@ -2262,6 +2549,7 @@ fn expr_is_type_safe(
     state_locals: &HashSet<LocalId>,
     field_ranges: &[Option<(i64, i64)>],
     local_ranges: &HashMap<LocalId, (i64, i64)>,
+    safe_locals: &HashSet<LocalId>,
     local_defs: &HashMap<LocalId, &Expr>,
     depth: usize,
 ) -> bool {
@@ -2279,8 +2567,9 @@ fn expr_is_type_safe(
     {
         return true;
     }
-    // A local bound by a parameter / `any` / quantifier domain (not an untyped `let` RHS)
-    // is already validated against its declared type `val.ty`.
+    // Only locals explicitly validated by a typed domain binder (`any x: T`) or whose `let` RHS
+    // is proven type-safe can be trusted against `fty`. Function/action parameters behave as
+    // unchecked `Int` per RFD0001 and must NOT be trusted from `val.ty == fty` alone.
     if let ExprKind::Local(l) = &val.kind {
         if let Some(def) = local_defs.get(l) {
             return expr_is_type_safe(
@@ -2291,11 +2580,12 @@ fn expr_is_type_safe(
                 state_locals,
                 field_ranges,
                 local_ranges,
+                safe_locals,
                 local_defs,
                 depth + 1,
             );
         }
-        if val.ty == fty {
+        if val.ty == fty && safe_locals.contains(l) {
             return true;
         }
     }
@@ -2310,6 +2600,7 @@ fn expr_is_type_safe(
             state_locals,
             field_ranges,
             local_ranges,
+            safe_locals,
             local_defs,
             depth + 1,
         ) && expr_is_type_safe(
@@ -2320,6 +2611,7 @@ fn expr_is_type_safe(
             state_locals,
             field_ranges,
             local_ranges,
+            safe_locals,
             local_defs,
             depth + 1,
         );
@@ -2365,6 +2657,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 )
@@ -2378,6 +2671,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 ) && expr_is_type_safe(
@@ -2388,6 +2682,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 )
@@ -2401,6 +2696,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 )
@@ -2414,6 +2710,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 ) && expr_is_type_safe(
@@ -2424,6 +2721,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 )
@@ -2440,6 +2738,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 )
@@ -2453,6 +2752,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 ) && expr_is_type_safe(
@@ -2463,6 +2763,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 )
@@ -2479,6 +2780,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 ) && expr_is_type_safe(
@@ -2489,6 +2791,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 )
@@ -2502,6 +2805,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 ) && updates.iter().all(|(path, v)| {
@@ -2514,6 +2818,7 @@ fn expr_is_type_safe(
                             state_locals,
                             field_ranges,
                             local_ranges,
+                            safe_locals,
                             local_defs,
                             depth + 1,
                         ) && expr_is_type_safe(
@@ -2524,6 +2829,7 @@ fn expr_is_type_safe(
                             state_locals,
                             field_ranges,
                             local_ranges,
+                            safe_locals,
                             local_defs,
                             depth + 1,
                         )
@@ -2544,6 +2850,7 @@ fn expr_is_type_safe(
                     state_locals,
                     field_ranges,
                     local_ranges,
+                    safe_locals,
                     local_defs,
                     depth + 1,
                 )

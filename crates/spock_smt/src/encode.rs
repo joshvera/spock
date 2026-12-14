@@ -2336,8 +2336,8 @@ impl<'p> Encoder<'p> {
                 let empty = format!("((as const {sort}) OptNone_{cv})");
                 let mut out = Vec::with_capacity(total);
                 for size in 0..=keys.len() {
-                    let mut k_idxs = Vec::with_capacity(size);
-                    emit_map_combinations(&keys, &vals, cv, size, 0, &mut k_idxs, &empty, &mut out);
+                    let mut chosen = Vec::with_capacity(size);
+                    emit_map_entries(&keys, &vals, cv, size, 0, &mut chosen, &empty, &mut out);
                 }
                 Some(out)
             }
@@ -2470,50 +2470,33 @@ fn emit_combinations(
     }
 }
 
+/// Emits all `remaining`-entry maps in exact RFD0001 canonical order: lexicographically by
+/// sorted `(key, value)` pairs (so `{0 -> false, 2 -> false}` precedes `{0 -> true, 1 -> false}`).
 #[allow(clippy::too_many_arguments)]
-fn emit_map_combinations(
+fn emit_map_entries(
     keys: &[String],
     vals: &[String],
     cv: u32,
     remaining: usize,
-    start: usize,
-    chosen_keys: &mut Vec<usize>,
+    start_key: usize,
+    chosen: &mut Vec<(usize, usize)>,
     empty: &str,
     out: &mut Vec<String>,
 ) {
     if remaining == 0 {
-        let mut chosen_vals = Vec::with_capacity(chosen_keys.len());
-        emit_map_val_tuples(keys, vals, cv, chosen_keys, &mut chosen_vals, empty, out);
-        return;
-    }
-    for i in start..=keys.len().saturating_sub(remaining) {
-        chosen_keys.push(i);
-        emit_map_combinations(keys, vals, cv, remaining - 1, i + 1, chosen_keys, empty, out);
-        chosen_keys.pop();
-    }
-}
-
-fn emit_map_val_tuples(
-    keys: &[String],
-    vals: &[String],
-    cv: u32,
-    chosen_keys: &[usize],
-    chosen_vals: &mut Vec<usize>,
-    empty: &str,
-    out: &mut Vec<String>,
-) {
-    if chosen_vals.len() == chosen_keys.len() {
         let mut acc = empty.to_owned();
-        for (&ki, &vi) in chosen_keys.iter().zip(chosen_vals.iter()) {
+        for &(ki, vi) in chosen.iter() {
             acc = format!("(store {acc} {} (OptSome_{cv} {}))", keys[ki], vals[vi]);
         }
         out.push(acc);
         return;
     }
-    for vi in 0..vals.len() {
-        chosen_vals.push(vi);
-        emit_map_val_tuples(keys, vals, cv, chosen_keys, chosen_vals, empty, out);
-        chosen_vals.pop();
+    for ki in start_key..=keys.len().saturating_sub(remaining) {
+        for vi in 0..vals.len() {
+            chosen.push((ki, vi));
+            emit_map_entries(keys, vals, cv, remaining - 1, ki + 1, chosen, empty, out);
+            chosen.pop();
+        }
     }
 }
 

@@ -506,19 +506,34 @@ fn replay_coi_trace(
     report: &mut Report,
     backend: Backend,
 ) {
-    let trace = match &mut report.outcome {
-        Outcome::Ok | Outcome::AssumptionViolated { .. } => return,
+    match &mut report.outcome {
+        Outcome::Ok | Outcome::AssumptionViolated { .. } => (),
+        Outcome::TemporalViolated { trace, ending, .. } => {
+            if trace.is_empty() {
+                return;
+            }
+            if let Some((replayed, new_ending)) =
+                replay_projected_trace(original, live_fields, trace, Some(ending), backend)
+            {
+                *trace = replayed;
+                if let Some(e) = new_ending {
+                    *ending = e;
+                }
+            }
+        }
         Outcome::InvariantViolated { trace, .. }
         | Outcome::PropertyViolated { trace, .. }
-        | Outcome::TemporalViolated { trace, .. }
         | Outcome::Deadlock { trace }
-        | Outcome::Error { trace, .. } => trace,
-    };
-    if trace.is_empty() {
-        return;
-    }
-    if let Some(replayed) = replay_projected_trace(original, live_fields, trace, backend) {
-        *trace = replayed;
+        | Outcome::Error { trace, .. } => {
+            if trace.is_empty() {
+                return;
+            }
+            if let Some((replayed, _)) =
+                replay_projected_trace(original, live_fields, trace, None, backend)
+            {
+                *trace = replayed;
+            }
+        }
     }
 }
 
@@ -526,8 +541,9 @@ fn replay_projected_trace(
     original: &Program,
     live_fields: &[usize],
     projected: &[State],
+    ending: Option<&Ending>,
     backend: Backend,
-) -> Option<Vec<State>> {
+) -> Option<(Vec<State>, Option<Ending>)> {
     threads::on_big_stack(|| {
         let store = Store::new(FIRST_LOG2, 2);
         let mut heap = Heap::new(store.writer(0));
@@ -563,13 +579,15 @@ fn replay_projected_trace(
         });
         let mut cur = cur_words?;
         let mut out = Vec::with_capacity(projected.len());
+        let mut visited: Vec<Vec<Word>> = Vec::with_capacity(projected.len());
         out.push(cur_state?);
+        visited.push(cur.clone());
 
-        for target in &projected[1..] {
+        let mut step_to = |cur: &[Word], target: &State| -> Option<(Vec<Word>, State)> {
             let mut next_words: Option<Vec<Word>> = None;
             let mut next_fields: Option<Vec<Value>> = None;
             let mut site: Option<u32> = None;
-            let _ = vm.run(&mut heap, &compiled.next, &cur, &mut |heap, words, emit| {
+            let _ = vm.run(&mut heap, &compiled.next, cur, &mut |heap, words, emit| {
                 if emit.overflow.is_some() {
                     return Ok(true);
                 }
@@ -589,7 +607,7 @@ fn replay_projected_trace(
                 let params = &action.locals[skip..action.params as usize];
                 let layout = &compiled.code.layout;
                 let parent =
-                    Value::Struct(original.state, decode_fields(original, layout, &store, &cur));
+                    Value::Struct(original.state, decode_fields(original, layout, &store, cur));
                 let args = s.args.iter().zip(params).map(|(arg, param)| match arg {
                     Arg::Reg(reg) => decode(original, &store, vm.regs[*reg as usize], param.ty),
                     Arg::Cur => parent.clone(),
@@ -599,10 +617,49 @@ fn replay_projected_trace(
             } else {
                 State { action: None, args: Vec::new(), fields }
             };
-            cur = next_words?;
+            Some((next_words?, state))
+        };
+
+        for target in &projected[1..] {
+            let (nw, state) = step_to(&cur, target)?;
+            cur = nw;
             out.push(state);
+            visited.push(cur.clone());
         }
-        Some(out)
+
+        // For a lasso ending (`Ending::Back`), also replay the closing edge on `original`.
+        // Dead/ghost fields can evolve with a longer period than the live projection, so unroll
+        // the projected cycle until the full concrete state closes cleanly onto a prior state at
+        // the same cycle phase.
+        let new_ending = if let Some(Ending::Back { to, .. }) = ending {
+            let cycle_base = *to;
+            let cycle = &projected[cycle_base..];
+            if cycle.is_empty() {
+                return None;
+            }
+            let max_unroll = 10_000usize;
+            let mut phase = 0usize;
+            let mut closed: Option<Ending> = None;
+            for _ in 0..max_unroll {
+                let target = &cycle[phase];
+                let (nw, state) = step_to(&cur, target)?;
+                if let Some(match_idx) = (cycle_base..visited.len())
+                    .find(|&idx| (idx - cycle_base) % cycle.len() == phase && visited[idx] == nw)
+                {
+                    closed = Some(Ending::Back { to: match_idx, step: state });
+                    break;
+                }
+                cur = nw;
+                out.push(state);
+                visited.push(cur.clone());
+                phase = (phase + 1) % cycle.len();
+            }
+            Some(closed?)
+        } else {
+            None
+        };
+
+        Some((out, new_ending))
     })
     .ok()
     .flatten()
@@ -620,8 +677,13 @@ fn unflatten_report(report: &mut Report, plan: &spock_ir::sroa::UnflattenPlan) {
             *name = plan.remap_type_violation(name);
             remap_trace(trace);
         }
+        Outcome::TemporalViolated { trace, ending, .. } => {
+            remap_trace(trace);
+            if let Ending::Back { step, .. } = ending {
+                step.fields = plan.unflatten_fields(&step.fields);
+            }
+        }
         Outcome::PropertyViolated { trace, .. }
-        | Outcome::TemporalViolated { trace, .. }
         | Outcome::Deadlock { trace }
         | Outcome::Error { trace, .. } => {
             remap_trace(trace);

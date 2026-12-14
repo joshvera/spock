@@ -1236,6 +1236,7 @@ fn count_expr_bounds(
             // Effective quantifier under polarity: `pos == *exists` is existential, else universal.
             let is_existential = pos == *exists;
             let mut next_under_univ = under_univ;
+            let mut concrete_univ_mult: Option<usize> = Some(1);
             for (_, dom) in binders {
                 let binder_ty = match dom {
                     Domain::Type(ty) => *ty,
@@ -1244,8 +1245,16 @@ fn count_expr_bounds(
                         _ => return false,
                     },
                 };
-                if !is_existential && ty_contains_abstract(program, binder_ty) {
-                    next_under_univ = true;
+                if !is_existential {
+                    if ty_contains_abstract(program, binder_ty) {
+                        next_under_univ = true;
+                    } else {
+                        // A finite concrete universal quantifier `∀x: C. body(x)` expands into
+                        // `|C|` concrete instantiations, so any inner existential witnesses over
+                        // `Abstract` sorts must be counted once per instantiation of `C`.
+                        concrete_univ_mult = concrete_univ_mult
+                            .and_then(|acc| concrete_ty_cardinality(program, binder_ty).and_then(|c| acc.checked_mul(c)));
+                    }
                 }
                 if let Domain::Set(se) = dom
                     && !count_expr_bounds_both(program, se, next_under_univ, bounds)
@@ -1261,7 +1270,15 @@ fn count_expr_bounds(
                     }
                 }
             }
-            count_expr_bounds(program, body, pos, next_under_univ, bounds)
+            if !is_existential && !next_under_univ {
+                let mut body_bounds = FxHashMap::default();
+                if !count_expr_bounds(program, body, pos, next_under_univ, &mut body_bounds) {
+                    return false;
+                }
+                merge_scaled_bounds(bounds, &body_bounds, concrete_univ_mult)
+            } else {
+                count_expr_bounds(program, body, pos, next_under_univ, bounds)
+            }
         }
         ExprKind::If { cond, then, otherwise } => {
             count_expr_bounds_both(program, cond, under_univ, bounds)
@@ -1325,6 +1342,7 @@ fn count_expr_bounds(
                 ([(lid, Domain::Type(_))], ExprKind::Local(v)) if lid == v
             );
             let mut next_univ = under_univ;
+            let mut concrete_univ_mult: Option<usize> = Some(1);
             if !is_identity {
                 for (_, d) in binders {
                     let binder_ty = match d {
@@ -1334,8 +1352,15 @@ fn count_expr_bounds(
                             _ => return false,
                         },
                     };
-                    if !pos && ty_contains_abstract(program, binder_ty) {
-                        next_univ = true;
+                    if !pos {
+                        if ty_contains_abstract(program, binder_ty) {
+                            next_univ = true;
+                        } else {
+                            concrete_univ_mult = concrete_univ_mult.and_then(|acc| {
+                                concrete_ty_cardinality(program, binder_ty)
+                                    .and_then(|c| acc.checked_mul(c))
+                            });
+                        }
                     }
                     if let Domain::Set(se) = d
                         && !count_expr_bounds_both(program, se, next_univ, bounds)
@@ -1352,8 +1377,19 @@ fn count_expr_bounds(
                     }
                 }
             }
-            filter.as_ref().is_none_or(|f| count_expr_bounds(program, f, pos, next_univ, bounds))
-                && count_stored_value_bounds(program, value, next_univ, bounds)
+            if !is_identity && !pos && !next_univ {
+                let mut body_bounds = FxHashMap::default();
+                let ok = filter
+                    .as_ref()
+                    .is_none_or(|f| count_expr_bounds(program, f, pos, next_univ, &mut body_bounds))
+                    && count_stored_value_bounds(program, value, next_univ, &mut body_bounds);
+                ok && merge_scaled_bounds(bounds, &body_bounds, concrete_univ_mult)
+            } else {
+                filter
+                    .as_ref()
+                    .is_none_or(|f| count_expr_bounds(program, f, pos, next_univ, bounds))
+                    && count_stored_value_bounds(program, value, next_univ, bounds)
+            }
         }
         ExprKind::MapOf { domain, value, .. } => {
             let next_univ = under_univ || domain_has_abstract(program, domain);
@@ -1376,6 +1412,104 @@ fn count_expr_bounds_both(
 ) -> bool {
     count_expr_bounds(program, e, true, under_univ, bounds)
         && count_expr_bounds(program, e, false, under_univ, bounds)
+}
+
+/// Upper-bound finite cardinality of a concrete (non-Abstract) type for scaling inner
+/// existential witness counts under a universal quantifier. Returns `None` if unbounded or
+/// overflowed.
+fn concrete_ty_cardinality(program: &Program, ty: Ty) -> Option<usize> {
+    match &program.tys[ty.index()] {
+        Type::Bool => Some(2),
+        Type::Range { lo, hi } => {
+            let a = match program.consts[lo.index()].value.as_ref()?.kind {
+                ExprKind::Int(v) => v,
+                _ => return None,
+            };
+            let b = match program.consts[hi.index()].value.as_ref()?.kind {
+                ExprKind::Int(v) => v,
+                _ => return None,
+            };
+            if b < a {
+                Some(0)
+            } else {
+                usize::try_from(b.checked_sub(a)?.checked_add(1)?).ok()
+            }
+        }
+        Type::Tuple(tys) => {
+            let mut acc = 1usize;
+            for &t in tys {
+                acc = acc.checked_mul(concrete_ty_cardinality(program, t)?)?;
+            }
+            Some(acc)
+        }
+        Type::Set(et) => {
+            let n = concrete_ty_cardinality(program, *et)?;
+            if n >= usize::BITS as usize {
+                None
+            } else {
+                1usize.checked_shl(n as u32)
+            }
+        }
+        Type::Map(kt, vt) => {
+            let k = concrete_ty_cardinality(program, *kt)?;
+            let v = concrete_ty_cardinality(program, *vt)?.checked_add(1)?;
+            let mut acc = 1usize;
+            for _ in 0..k {
+                acc = acc.checked_mul(v)?;
+            }
+            Some(acc)
+        }
+        Type::Def(tid) => match &program.types[tid.index()].kind {
+            TypeDefKind::Atoms(names) => Some(names.len()),
+            TypeDefKind::Struct(fields) => {
+                let mut acc = 1usize;
+                for f in fields {
+                    acc = acc.checked_mul(concrete_ty_cardinality(program, f.ty)?)?;
+                }
+                Some(acc)
+            }
+            TypeDefKind::Variant(ctors) => {
+                let mut total = 0usize;
+                for c in ctors {
+                    let mut prod = 1usize;
+                    for f in &c.fields {
+                        prod = prod.checked_mul(concrete_ty_cardinality(program, f.ty)?)?;
+                    }
+                    total = total.checked_add(prod)?;
+                }
+                Some(total)
+            }
+            TypeDefKind::Abstract => None,
+        },
+        _ => None,
+    }
+}
+
+fn merge_scaled_bounds(
+    bounds: &mut FxHashMap<TypeId, usize>,
+    body_bounds: &FxHashMap<TypeId, usize>,
+    mult: Option<usize>,
+) -> bool {
+    if body_bounds.is_empty() {
+        return true;
+    }
+    let Some(m) = mult else {
+        return false;
+    };
+    for (&tid, &cnt) in body_bounds {
+        let Some(scaled) = cnt.checked_mul(m) else {
+            return false;
+        };
+        let entry = bounds.entry(tid).or_insert(0);
+        let Some(next) = entry.checked_add(scaled) else {
+            return false;
+        };
+        if next > MAX_ABSTRACT_BOUND {
+            return false;
+        }
+        *entry = next;
+    }
+    true
 }
 
 fn domain_has_abstract(program: &Program, dom: &Domain) -> bool {

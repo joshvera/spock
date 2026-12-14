@@ -2116,7 +2116,9 @@ fn attach_transcript_on_err<T>(res: Result<T, String>, session: &Session) -> Res
     })
 }
 
-/// Replaces whole-identifier occurrences of `from` with `to` in an SMT-LIB2 string.
+/// Replaces whole-identifier occurrences of `from` with `to` in an SMT-LIB2 string,
+/// skipping string literals (`"..."` with `""` escapes), quoted symbols (`|...|`), and
+/// line comments (`;...\n`).
 pub(crate) fn replace_ident(input: &str, from: &str, to: &str) -> String {
     let bytes = input.as_bytes();
     let fbytes = from.as_bytes();
@@ -2124,6 +2126,47 @@ pub(crate) fn replace_ident(input: &str, from: &str, to: &str) -> String {
     let mut i = 0;
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     while i < bytes.len() {
+        if bytes[i] == b'"' {
+            // SMT-LIB2 string literal: `""` is an escaped quote inside the literal.
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        if bytes[i] == b'|' {
+            // SMT-LIB2 quoted symbol: verbatim until matching `|`.
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if b == b'|' {
+                    break;
+                }
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        if bytes[i] == b';' {
+            // SMT-LIB2 line comment.
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
         if bytes[i..].starts_with(fbytes) {
             let before_ok = i == 0 || !is_id(bytes[i - 1]);
             let after_i = i + fbytes.len();
@@ -2134,8 +2177,10 @@ pub(crate) fn replace_ident(input: &str, from: &str, to: &str) -> String {
                 continue;
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        // Preserve multi-byte UTF-8 characters safely.
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out.into_string()
 }

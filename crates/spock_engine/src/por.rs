@@ -92,9 +92,10 @@ pub(crate) fn plan(program: &Program) -> Vec<PorStepPlan> {
         obs_reads |= analyzer.fn_reads(fid);
     }
 
-    // Per-arm (reads, writes, can_error).
+    // Per-arm (reads, writes, can_error, invisible).
     let mut reads = Vec::with_capacity(arms.len());
     let mut writes = Vec::with_capacity(arms.len());
+    let mut can_error = Vec::with_capacity(arms.len());
     let mut invisible = Vec::with_capacity(arms.len());
     let state_locals: HashSet<LocalId> = [LocalId(0)].into_iter().collect();
     for arm in &arms {
@@ -109,6 +110,7 @@ pub(crate) fn plan(program: &Program) -> Vec<PorStepPlan> {
         let inv = (w & obs_reads) == 0 && !can_err && w != 0;
         reads.push(r);
         writes.push(w);
+        can_error.push(can_err);
         invisible.push(inv);
     }
 
@@ -137,12 +139,13 @@ pub(crate) fn plan(program: &Program) -> Vec<PorStepPlan> {
             let mut b_reads = 0u64;
             for (j, &in_b) in b.iter().enumerate() {
                 if in_b {
-                    b_reads |= reads[j];
+                    // Non-interference (`ghost.rs`): `#field` ghost fields cannot affect boolean
+                    // guard enablement, EXCEPT an arm that can raise a runtime error (e.g.
+                    // `1 / self.#d` before a later `require false`) depends on the ghost fields
+                    // it reads for error behavior. Preserve ghost reads for error-capable arms.
+                    b_reads |= if can_error[j] { reads[j] } else { reads[j] & !ghost_mask };
                 }
             }
-            // Non-interference (`ghost.rs`): `#field` ghost fields can never affect any action's
-            // guard/enablement, so another arm writing a `#field` cannot enable or disable `B`.
-            b_reads &= !ghost_mask;
             let mut grew = false;
             for j in 0..k {
                 if j != i && !b[j] && (writes[j] & b_reads) != 0 {
