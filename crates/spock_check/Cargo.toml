@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+exclude = ["examples/spock_check_dst.rs"]
 
 [dependencies]
 humantime = { workspace = true }
@@ -17,6 +18,6 @@ spock_ir = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-spock_trace = { workspace = true, default-features = false }
+spock_trace = { path = "../spock_trace", default-features = false }
 spock_types = { workspace = true }
 tempfile = { workspace = true }

@@ -87,10 +87,10 @@ function workspaceMembers(root: string, version: string): Member[] {
 }
 
 /** Only inline path requirements are rewritten; a new TOML layout requires catalog review. */
-function planRequirements(file: FilePlan, groups: Record<string, unknown>[], root: string, members: Member[], current: string, next: string): void {
+function planRequirements(file: FilePlan, groups: Array<{ kind: string; deps: Record<string, unknown> }>, root: string, members: Member[], current: string, next: string): void {
   const counts = new Map<string, number>();
-  for (const group of groups) {
-    for (const [alias, raw] of Object.entries(group)) {
+  for (const { kind, deps } of groups) {
+    for (const [alias, raw] of Object.entries(deps)) {
       if (typeof raw !== "object" || raw === null) {
         requireThat(!MEMBERS.includes(alias), `${file.path}: internal dependency ${alias} needs an explicit workspace/path contract`);
         continue;
@@ -105,6 +105,9 @@ function planRequirements(file: FilePlan, groups: Record<string, unknown>[], roo
       const member = members.find(candidate => candidate.name === name);
       requireThat(member && typeof dep.path === "string", `${file.path}: unknown local dependency ${alias}`);
       requireThat(resolve(root, dirname(file.path), dep.path) === resolve(root, dirname(member.path)), `${file.path}: unexpected dependency path for ${alias}`);
+      // Path-only dev-dependencies (without `version`) are stripped by Cargo on package/publish
+      // to break cyclic dev-dependency edges across workspace crates.
+      if (kind === "dev-dependencies" && dep.version === undefined) continue;
       requireThat(dep.version === minorRequirement(current), `${file.path}: wrong internal requirement for ${alias}`);
       counts.set(alias, (counts.get(alias) ?? 0) + 1);
     }
@@ -114,9 +117,9 @@ function planRequirements(file: FilePlan, groups: Record<string, unknown>[], roo
   }
 }
 
-function dependencyGroups(doc: Record<string, unknown>): Record<string, unknown>[] {
+function dependencyGroups(doc: Record<string, unknown>): Array<{ kind: string; deps: Record<string, unknown> }> {
   const targets = Object.values(object(doc.target ?? {}, "target")).map(value => object(value, "target group"));
-  return [doc, ...targets].flatMap(group => DEPENDENCY_KINDS.map(kind => object(group[kind] ?? {}, kind)));
+  return [doc, ...targets].flatMap(group => DEPENDENCY_KINDS.map(kind => ({ kind, deps: object(group[kind] ?? {}, kind) })));
 }
 
 function planCargo(root: string, current: string, next: string): FilePlan[] {
@@ -128,8 +131,8 @@ function planCargo(root: string, current: string, next: string): FilePlan[] {
   const requirements = object(workspace.dependencies, "workspace.dependencies");
   const names = new Set(members.map(member => member.name));
   for (const member of members) {
-    for (const group of dependencyGroups(member.doc)) {
-      for (const [alias, raw] of Object.entries(group)) {
+    for (const { deps } of dependencyGroups(member.doc)) {
+      for (const [alias, raw] of Object.entries(deps)) {
         if (typeof raw !== "object" || raw === null || object(raw, alias).workspace !== true) continue;
         requireThat(requirements[alias] !== undefined, `${member.path}: missing workspace dependency ${alias}`);
         if (names.has(alias)) requireThat(object(requirements[alias], alias).path !== undefined, `internal workspace dependency ${alias} has no path`);
@@ -137,7 +140,7 @@ function planCargo(root: string, current: string, next: string): FilePlan[] {
     }
   }
   changeField(rootFile, /(^\[workspace\.package\]\r?\nversion\s*=\s*")([^"]+)(")/gm, current, next);
-  planRequirements(rootFile, [requirements], root, members, current, next);
+  planRequirements(rootFile, [{ kind: "dependencies", deps: requirements }], root, members, current, next);
   const files = [rootFile];
   for (const member of members) {
     const file = new FilePlan(root, member.path);

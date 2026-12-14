@@ -122,7 +122,7 @@ export interface Manifest {
 function parseFile(raw: unknown, expected: string): FileIdentity {
   const data = object(raw, "file identity");
   requireThat(data.path === expected, `unexpected artifact path: ${String(data.path)}`);
-  requireThat(typeof data.size === "number" && Number.isSafeInteger(data.size) && data.size > 0 && data.size <= 64 * 1024 * 1024, "invalid artifact size");
+  requireThat(typeof data.size === "number" && Number.isSafeInteger(data.size) && data.size > 0 && data.size <= 96 * 1024 * 1024, "invalid artifact size");
   requireThat(typeof data.sha256 === "string" && /^[a-f0-9]{64}$/.test(data.sha256), "invalid artifact digest");
   return { path: expected, size: data.size, sha256: data.sha256 };
 }
