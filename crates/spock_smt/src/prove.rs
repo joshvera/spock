@@ -887,30 +887,29 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
         let branch_name = format!("{}#{}", enc.program.actions[b.action.index()].name, bi + 1);
         let init_prefix = branch_smt(enc, b, false);
 
-        if !b.choose_defined.is_empty() {
-            let mut body = Source::from(init_prefix.clone());
-            writeln!(body, "(assert (not {}))", crate::encode::smt_and(&b.choose_defined));
-            tasks.push(VcTask {
-                kind: ObligationKind::WellDefined,
-                label: format!("{branch_name} satisfies choose witness"),
-                action: Some(b.action),
-                target: "choose witness".to_owned(),
-                fast_bodies: Vec::new(),
-                body: body.into_string(),
-                has_pre: false,
-                has_post: true,
-                step_args: b.args.clone(),
-                uncertain_order: false,
-            });
-        }
-
-        if !b.eval_checks.is_empty() {
+        if !b.choose_defined.is_empty() || !b.eval_checks.is_empty() {
             let mut eval_prefix = Source::default();
             for sk in &b.skolems {
                 sk.declare(&mut eval_prefix);
             }
             for ax in &b.axioms {
                 writeln!(eval_prefix, "(assert {ax})");
+            }
+            if !b.choose_defined.is_empty() {
+                let mut body = eval_prefix.clone();
+                writeln!(body, "(assert (not {}))", crate::encode::smt_and(&b.choose_defined));
+                tasks.push(VcTask {
+                    kind: ObligationKind::WellDefined,
+                    label: format!("{branch_name} satisfies choose witness"),
+                    action: Some(b.action),
+                    target: "choose witness".to_owned(),
+                    fast_bodies: Vec::new(),
+                    body: body.into_string(),
+                    has_pre: false,
+                    has_post: false,
+                    step_args: b.args.clone(),
+                    uncertain_order: false,
+                });
             }
             for ev in &b.eval_checks {
                 if ev_proved_total(ev) {
@@ -1098,31 +1097,7 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             step_prefix.clone()
         };
 
-        if !b.choose_defined.is_empty() {
-            let goal = crate::encode::smt_and(&b.choose_defined);
-            let fast_bodies = wd_fast_bodies(
-                has_pre_wd.then_some(step_prefix.as_str()),
-                &step_prefix_with_wd,
-                &goal,
-                None,
-            );
-            let mut body = Source::from(step_prefix_with_wd.clone());
-            writeln!(body, "(assert (not {goal}))");
-            tasks.push(VcTask {
-                kind: ObligationKind::WellDefined,
-                label: format!("{act_name} satisfies choose witness"),
-                action: Some(b.action),
-                target: "choose witness".to_owned(),
-                fast_bodies,
-                body: body.into_string(),
-                has_pre: true,
-                has_post: true,
-                step_args: b.args.clone(),
-                uncertain_order: false,
-            });
-        }
-
-        if !b.eval_checks.is_empty() {
+        if !b.choose_defined.is_empty() || !b.eval_checks.is_empty() {
             let mut eval_prefix_no_wd = pre_block.clone();
             let mut eval_prefix = Source::from(pre_block_with_wd.clone());
             for sk in &b.skolems {
@@ -1132,6 +1107,29 @@ fn build_tasks(enc: &Encoded<'_>, proved_dom_fns: &[String]) -> (Vec<VcTask>, us
             for ax in &b.axioms {
                 writeln!(eval_prefix_no_wd, "(assert {ax})");
                 writeln!(eval_prefix, "(assert {ax})");
+            }
+            if !b.choose_defined.is_empty() {
+                let goal = crate::encode::smt_and(&b.choose_defined);
+                let fast_bodies = wd_fast_bodies(
+                    has_pre_wd.then_some(eval_prefix_no_wd.as_str()),
+                    &eval_prefix,
+                    &goal,
+                    None,
+                );
+                let mut body = eval_prefix.clone();
+                writeln!(body, "(assert (not {goal}))");
+                tasks.push(VcTask {
+                    kind: ObligationKind::WellDefined,
+                    label: format!("{act_name} satisfies choose witness"),
+                    action: Some(b.action),
+                    target: "choose witness".to_owned(),
+                    fast_bodies,
+                    body: body.into_string(),
+                    has_pre: true,
+                    has_post: false,
+                    step_args: b.args.clone(),
+                    uncertain_order: false,
+                });
             }
             for ev in &b.eval_checks {
                 if ev_proved_total(ev) {

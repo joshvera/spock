@@ -2409,6 +2409,15 @@ impl<'a> Lowerer<'a> {
                         ),
                     );
                 }
+                if !f.body.stmts.is_empty() {
+                    return err(
+                        f.body.span,
+                        format!(
+                            "{} returns a formula, so it cannot have statements before its body",
+                            f.name.text
+                        ),
+                    );
+                }
                 self.callables.insert(key, Callable::Formula { item: f, fairness, unit: self.cur });
                 continue;
             }
@@ -2751,15 +2760,14 @@ impl<'a> Lowerer<'a> {
                 });
                 if items.is_empty() {
                     // `{}` is also the empty map.
-                    if let Some(w) = want
-                        && matches!(self.program.ty(w), Type::Map(..))
-                    {
-                        return Ok(self.mk(K::Map(Vec::new()), w, span));
-                    }
                     let Some(w) = want else {
                         return err(span, "an empty set needs a type here, such as a field's");
                     };
-                    return Ok(self.mk(K::Set(Vec::new()), w, span));
+                    return match self.program.ty(w) {
+                        Type::Map(..) => Ok(self.mk(K::Map(Vec::new()), w, span)),
+                        Type::Set(..) => Ok(self.mk(K::Set(Vec::new()), w, span)),
+                        _ => err(span, format!("expected {}, found an empty set", self.show(w))),
+                    };
                 }
                 let (items, elem) = self.same_type(b, items, elem)?;
                 let ty = self.intern(Type::Set(elem));
@@ -2774,6 +2782,12 @@ impl<'a> Lowerer<'a> {
                     let Some(w) = want else {
                         return err(span, "an empty sequence needs a type here, such as a field's");
                     };
+                    if !matches!(self.program.ty(w), Type::Seq(..)) {
+                        return err(
+                            span,
+                            format!("expected {}, found an empty sequence", self.show(w)),
+                        );
+                    }
                     return Ok(self.mk(K::Seq(Vec::new()), w, span));
                 }
                 let (items, elem) = self.same_type(b, items, elem)?;
@@ -3356,13 +3370,18 @@ impl<'a> Lowerer<'a> {
         let prefix = self.units[unit].prefix.clone();
         match rest.as_slice() {
             [name] => {
+                let unqualified = path.segments.len() == 1;
                 if let Some(w) = want
                     && let Some((id, ctors)) = self.variant_ctors(w)
                     && let Some(i) = ctors.iter().position(|c| c.name == *name)
+                    && (unqualified
+                        || self.ctors.get(&format!("{prefix}{name}")).is_some_and(|cs| {
+                            cs.iter().any(|&(cid, ci)| cid == id && ci == i as u32)
+                        }))
                 {
                     return Ok(Some((id, i as u32)));
                 }
-                if name == "None" || name == "Some" {
+                if unqualified && (name == "None" || name == "Some") {
                     return err(
                         span,
                         format!("{name} needs a type here, such as a field's or a parameter's"),
@@ -3384,7 +3403,7 @@ impl<'a> Lowerer<'a> {
                         )
                     }
                     _ => {
-                        if name == "Ok" || name == "Err" {
+                        if unqualified && (name == "Ok" || name == "Err") {
                             return err(
                                 span,
                                 format!(
@@ -7082,7 +7101,9 @@ impl<'a> Lowerer<'a> {
                         Some(Callable::Formula { item, fairness: false, unit })
                             if args.is_empty() =>
                         {
-                            self.in_unit(unit, |this| {
+                            let saved_scopes = std::mem::take(&mut b.scopes);
+                            b.enter();
+                            let res = self.in_unit(unit, |this| {
                                 this.temporal_in(
                                     b,
                                     &item.body.tail,
@@ -7091,14 +7112,20 @@ impl<'a> Lowerer<'a> {
                                     around,
                                     changes,
                                 )
-                            })
+                            });
+                            b.scopes = saved_scopes;
+                            res
                         }
                         Some(Callable::Formula { item, fairness: true, unit })
                             if args.is_empty() =>
                         {
-                            self.in_unit(unit, |this| {
+                            let saved_scopes = std::mem::take(&mut b.scopes);
+                            b.enter();
+                            let res = self.in_unit(unit, |this| {
                                 this.fair(b, &item.body.tail, state, depth + 1)
-                            })
+                            });
+                            b.scopes = saved_scopes;
+                            res
                         }
                         _ => err(e.span, format!("{name} isn't a temporal formula")),
                     },
@@ -7200,12 +7227,30 @@ impl<'a> Lowerer<'a> {
                         ),
                     }
                 }
-                Some(Callable::Formula { item, fairness: false, unit }) => self
-                    .in_unit(unit, |this| {
-                        this.temporal_in(b, &item.body.tail, state, depth + 1, around, changes)
-                    }),
+                Some(Callable::Formula { item, fairness: false, unit }) => {
+                    let saved_scopes = std::mem::take(&mut b.scopes);
+                    b.enter();
+                    let res = self.in_unit(unit, |this| {
+                        this.temporal_in(
+                            b,
+                            &item.body.tail,
+                            state,
+                            depth + 1,
+                            around,
+                            changes,
+                        )
+                    });
+                    b.scopes = saved_scopes;
+                    res
+                }
                 Some(Callable::Formula { item, fairness: true, unit }) => {
-                    self.in_unit(unit, |this| this.fair(b, &item.body.tail, state, depth + 1))
+                    let saved_scopes = std::mem::take(&mut b.scopes);
+                    b.enter();
+                    let res = self.in_unit(unit, |this| {
+                        this.fair(b, &item.body.tail, state, depth + 1)
+                    });
+                    b.scopes = saved_scopes;
+                    res
                 }
                 _ => err(e.span, format!("{} isn't a predicate or a formula", path.text())),
             },
@@ -7331,10 +7376,15 @@ impl<'a> Lowerer<'a> {
                 self.fairness_in(b, all, &body.tail, state, out, depth)
             }
             ExprKind::Path(path) => match self.callables.get(&self.qualify(path)).cloned() {
-                Some(Callable::Formula { item, fairness: true, unit }) => self
-                    .in_unit(unit, |this| {
+                Some(Callable::Formula { item, fairness: true, unit }) => {
+                    let saved_scopes = std::mem::take(&mut b.scopes);
+                    b.enter();
+                    let res = self.in_unit(unit, |this| {
                         this.fairness_in(b, binders, &item.body.tail, state, out, depth + 1)
-                    }),
+                    });
+                    b.scopes = saved_scopes;
+                    res
+                }
                 _ => err(e.span, format!("{} isn't a function to `Fairness`", path.text())),
             },
             ExprKind::Call { callee, args } => {
@@ -7349,7 +7399,9 @@ impl<'a> Lowerer<'a> {
                             Some(Callable::Formula { item, fairness: true, unit })
                                 if args.is_empty() =>
                             {
-                                self.in_unit(unit, |this| {
+                                let saved_scopes = std::mem::take(&mut b.scopes);
+                                b.enter();
+                                let res = self.in_unit(unit, |this| {
                                     this.fairness_in(
                                         b,
                                         binders,
@@ -7358,7 +7410,9 @@ impl<'a> Lowerer<'a> {
                                         out,
                                         depth + 1,
                                     )
-                                })
+                                });
+                                b.scopes = saved_scopes;
+                                res
                             }
                             _ => err(e.span, "a fairness is weakly_fair(..) or strongly_fair(..)"),
                         };

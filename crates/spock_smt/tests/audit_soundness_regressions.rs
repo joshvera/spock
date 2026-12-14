@@ -10,7 +10,10 @@ use spock_engine::{
     Ending, Options as EngineOptions, Outcome as EngineOutcome, check as engine_check,
 };
 use spock_ir::Program;
-use spock_smt::{ProveOptions, ProveOutcome, SymbolicOptions, SymbolicOutcome, check_symbolic, prove};
+use spock_smt::{
+    CtiReachability, ProveOptions, ProveOutcome, SymbolicOptions, SymbolicOutcome, TriageOptions,
+    check_symbolic, prove, triage_failure_ctis,
+};
 
 fn load(source: &str, model: &str) -> Program {
     spock_types::load_all("audit.spock", source, Some(model))
@@ -313,3 +316,624 @@ model right_inv {
         "prove should prove right_inv (least Map in RFD0001 order): {p_right:#?}"
     );
 }
+
+fn load_err(src: &str, model: &str) -> String {
+    let errs = spock_types::load_all("audit.spock", src, Some(model))
+        .expect_err("expected lowering error, but spec lowered cleanly");
+    errs.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn audit2_1a_ghost_steps_to_noninterference_rejected() {
+    let src = r#"
+struct State {
+    locked: Bool,
+    failed: Bool,
+    #d: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State { locked: false, failed: false, #d: 1 }
+    }
+    action lock(self) -> State {
+        Self { ..self, locked: true }
+    }
+    action clear(self) -> State {
+        Self { ..self, #d: 0 }
+    }
+    action test(self) -> State {
+        require !self.locked;
+        require steps_to(self.clear(), self);
+        Self { ..self, failed: true }
+    }
+    action next(self) -> State {
+        any {
+            self.lock(),
+            self.test(),
+            self.clear(),
+        }
+    }
+    fn inv(self) -> Bool { !self.failed }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let msg = load_err(src, "m");
+    assert!(
+        msg.to_lowercase().contains("ghost"),
+        "expected ghost non-interference error for steps_to on ghost state, got: {msg}"
+    );
+}
+
+#[test]
+fn audit2_1b_coi_fn_return_range_not_trusted() {
+    let src = r#"
+type Bit = 0..=1;
+
+struct State {
+    x: Bit,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+    fn bad(self) -> Bit {
+        2
+    }
+    action next(self) -> State {
+        let v = self.bad();
+        Self { x: v }
+    }
+    fn ok(self) -> Bool {
+        true
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+    deadlock = false;
+}
+"#;
+    let prog = load(src, "m");
+    let no_coi = engine_check(&prog, &EngineOptions { coi: false, ..EngineOptions::default() });
+    let with_coi = engine_check(&prog, &EngineOptions { coi: true, ..EngineOptions::default() });
+    assert!(
+        matches!(no_coi.outcome, EngineOutcome::InvariantViolated { .. } | EngineOutcome::Error { .. }),
+        "expected failure without COI, got: {:?}",
+        no_coi.outcome
+    );
+    assert!(
+        matches!(with_coi.outcome, EngineOutcome::InvariantViolated { .. } | EngineOutcome::Error { .. }),
+        "expected failure with COI (fn return Range type must not be trusted), got: {:?}",
+        with_coi.outcome
+    );
+}
+
+#[test]
+fn audit2_2a_epr_rejects_duplicate_bool_keys_in_init_map() {
+    let src = r#"
+type Node;
+
+struct State {
+    m: Map<Bool, Bool>,
+    seen: Set<Node>,
+}
+
+impl State {
+    action init() -> State {
+        State { m: { true -> true, true -> false }, seen: {} }
+    }
+    action next(self) -> State {
+        self
+    }
+    fn inv(self) -> Bool {
+        true
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog = load_abstract(src, "m");
+    let res = prove(&prog, &ProveOptions::default());
+    assert_ne!(
+        res.outcome,
+        ProveOutcome::Proved,
+        "EPR must not prove a model with duplicate Bool keys in init map: {res:#?}"
+    );
+}
+
+#[test]
+fn audit2_2b_epr_rejects_negative_nat_in_state_constraint() {
+    let src = r#"
+type Node;
+
+struct State {
+    seen: Set<Node>,
+}
+
+impl State {
+    action init() -> State {
+        State { seen: {} }
+    }
+    action next(self) -> State {
+        self
+    }
+    fn bad_cons(self) -> Bool {
+        let z = 0;
+        let x: Nat = z - 1;
+        x >= 0
+    }
+    fn inv(self) -> Bool {
+        true
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    constraints = [State::bad_cons];
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog = load_abstract(src, "m");
+    let res = prove(&prog, &ProveOptions::default());
+    assert_ne!(
+        res.outcome,
+        ProveOutcome::Proved,
+        "EPR must not prove a model with negative Nat coercion in state constraint: {res:#?}"
+    );
+}
+
+#[test]
+fn audit2_2c_epr_rejects_missing_key_index_in_step_property() {
+    let src = r#"
+type Node;
+
+struct State {
+    m: Map<Node, Bool>,
+    tick: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { m: {}, tick: false }
+    }
+    action next(self) -> State {
+        Self { ..self, tick: !self.tick }
+    }
+    fn step_ok(self, next: State) -> Bool {
+        all n: Node { next.m[n] == self.m[n] }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    step_properties = [State::step_ok];
+    deadlock = false;
+}
+"#;
+    let prog = load_abstract(src, "m");
+    let res = prove(&prog, &ProveOptions::default());
+    assert_ne!(
+        res.outcome,
+        ProveOutcome::Proved,
+        "EPR must not prove a model whose step property indexes a missing map key: {res:#?}"
+    );
+}
+
+#[test]
+fn audit2_3_empty_choose_followed_by_guard_fails_prove_and_symbolic() {
+    let src = r#"
+struct State {
+    x: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+    action next(self) -> State {
+        let k = choose i: 0..=1 { i > 2 };
+        require k == 0;
+        Self { x: 1 }
+    }
+    fn inv(self) -> Bool {
+        self.x <= 1
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog = load(src, "m");
+    let exact = engine_check(&prog, &EngineOptions::default());
+    assert!(
+        matches!(exact.outcome, EngineOutcome::Error { .. }),
+        "exact check should error on empty choose: {:?}",
+        exact.outcome
+    );
+    let p = prove(&prog, &ProveOptions::default());
+    assert_ne!(
+        p.outcome,
+        ProveOutcome::Proved,
+        "prove must NOT prove empty choose followed by a guard: {p:#?}"
+    );
+    let sym = check_symbolic(&prog, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() });
+    assert!(
+        matches!(sym.outcome, SymbolicOutcome::Error { .. }),
+        "symbolic check must report Error on empty choose followed by guard, got: {:?}",
+        sym.outcome
+    );
+}
+
+#[test]
+fn audit2_4_cti_triage_abstract_next_needing_two_atoms_is_reachable() {
+    let src = r#"
+type Node;
+
+struct State {
+    flag: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { flag: false }
+    }
+    action next(self) -> State {
+        any a: Node {
+            any b: Node {
+                require a != b;
+                Self { flag: true }
+            }
+        }
+    }
+    fn inv(self) -> Bool {
+        !self.flag
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog = load_abstract(src, "m");
+    let res = prove(&prog, &ProveOptions::default());
+    assert!(
+        matches!(res.outcome, ProveOutcome::Failed { .. }),
+        "invariant must fail: {res:#?}"
+    );
+    let triaged =
+        triage_failure_ctis(&prog, &res, &TriageOptions { max_depth: 6, ..TriageOptions::default() });
+    assert!(
+        triaged.iter().any(|r| matches!(r, Some(CtiReachability::Reachable { .. }))),
+        "CTI triage must find Reachable when next needs 2 abstract atoms absent from fields/args, got: {triaged:?}"
+    );
+}
+
+#[test]
+fn audit2_5_smt_int_rem_and_div_minus_one_no_i64_overflow() {
+    let src = r#"
+struct State {
+    x: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+    action next(self) -> State {
+        let r = self.x % -1;
+        let q = self.x / -1;
+        Self { x: r + q - q }
+    }
+    fn inv(self) -> Bool {
+        true
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog = load(src, "m");
+    let res = prove(&prog, &ProveOptions::default());
+    assert_eq!(
+        res.outcome,
+        ProveOutcome::Proved,
+        "unbounded SMT Int must not enforce i64::MIN / -1 or % -1 overflow: {res:#?}"
+    );
+}
+
+#[test]
+fn audit2_6_hof_and_defunc_coerce_nat_arguments() {
+    let src_all = r#"
+fn negative(x: Nat) -> Bool { x < 0 }
+
+struct State {
+    n: Nat,
+}
+
+impl State {
+    action init() -> State { State { n: 0 } }
+    action next(self) -> State { self }
+    fn inv(self) -> Bool {
+        {self.n - 1}.all(negative)
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog_all = load(src_all, "m");
+    let exact_all = engine_check(&prog_all, &EngineOptions::default());
+    assert!(
+        matches!(exact_all.outcome, EngineOutcome::Error { .. }),
+        "expected negative Nat error in {{self.n - 1}}.all(negative), got: {:?}",
+        exact_all.outcome
+    );
+    let prove_all = prove(&prog_all, &ProveOptions::default());
+    assert_ne!(
+        prove_all.outcome,
+        ProveOutcome::Proved,
+        "prove must not prove {{self.n - 1}}.all(negative): {prove_all:#?}"
+    );
+
+    let src_map = r#"
+fn id_nat(x: Nat) -> Nat { x }
+
+struct State {
+    n: Nat,
+}
+
+impl State {
+    action init() -> State {
+        State { n: {-1}.map(id_nat).min() }
+    }
+    action next(self) -> State { self }
+    fn inv(self) -> Bool { self.n >= 0 }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog_map = load(src_map, "m");
+    let exact_map = engine_check(&prog_map, &EngineOptions::default());
+    assert!(
+        matches!(exact_map.outcome, EngineOutcome::Error { .. }),
+        "expected negative Nat error in {{-1}}.map(id_nat).min(), got: {:?}",
+        exact_map.outcome
+    );
+
+    let src_closure = r#"
+struct State {
+    n: Nat,
+}
+
+impl State {
+    action init() -> State { State { n: 0 } }
+    action next(self) -> State { self }
+    fn inv(self) -> Bool {
+        {self.n - 1}.all(fn(x: Nat) { x < 0 })
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog_closure = load(src_closure, "m");
+    let exact_closure = engine_check(&prog_closure, &EngineOptions::default());
+    assert!(
+        matches!(exact_closure.outcome, EngineOutcome::Error { .. }),
+        "expected negative Nat error in beta-reduced closure fn(x: Nat), got: {:?}",
+        exact_closure.outcome
+    );
+}
+
+#[test]
+fn audit2_7_relation_join_option_nat_and_option_int_matches() {
+    let src = r#"
+struct State {
+    ok: Bool,
+}
+
+impl State {
+    action init() -> State {
+        let k1: Option<Nat> = Some(1);
+        let k2: Option<Int> = Some(1);
+        let r1 = {(1, k1)};
+        let r2 = {(k2, 2)};
+        let joined = r1.join(r2);
+        State { ok: joined == {(1, 2)} }
+    }
+    action next(self) -> State { self }
+    fn inv(self) -> Bool { self.ok }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog = load(src, "m");
+    let rep = engine_check(&prog, &EngineOptions::default());
+    assert!(
+        matches!(rep.outcome, EngineOutcome::Ok),
+        "join of Option<Nat> and Option<Int> keys must match Some(1), got: {:?}",
+        rep.outcome
+    );
+}
+
+#[test]
+fn audit2_8_temporal_formula_lexical_scope_and_no_ignored_stmts() {
+    let src_scope = r#"
+const K: Int = 1;
+
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State { State { x: 1 } }
+    action next(self) -> State { self }
+    fn target_is_global() -> Temporal {
+        always(fn(s: State) { s.x == K })
+    }
+    fn wrapped() -> Temporal {
+        all K in 0..=2 { State::target_is_global() }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    properties = [State::wrapped];
+    deadlock = false;
+}
+"#;
+    let prog = load(src_scope, "m");
+    let rep = engine_check(&prog, &EngineOptions::default());
+    assert!(
+        matches!(rep.outcome, EngineOutcome::Ok),
+        "named Temporal fn must resolve global K (= 1), not caller quantifier binder K: {:?}",
+        rep.outcome
+    );
+
+    let src_stmt = r#"
+struct State { x: 0..=1 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn prop() -> Temporal {
+        let X = 1;
+        eventually(fn(s: State) { s.x == 0 })
+    }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    properties = [State::prop];
+    deadlock = false;
+}
+"#;
+    let msg = load_err(src_stmt, "m");
+    assert!(
+        msg.contains("statement"),
+        "statements before temporal formula tail must be rejected, got: {msg}"
+    );
+}
+
+#[test]
+fn audit2_9_empty_set_and_seq_rejected_for_bool_and_int() {
+    let req_seq = r#"
+struct State { x: 0..=1 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { require []; Self { x: 1 } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+    let msg1 = load_err(req_seq, "m");
+    assert!(msg1.contains("sequence"), "require [] must fail typecheck: {msg1}");
+
+    let req_set = r#"
+struct State { x: 0..=1 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { require {}; Self { x: 1 } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+    let msg2 = load_err(req_set, "m");
+    assert!(msg2.contains("set"), "require {{}} must fail typecheck: {msg2}");
+
+    let seq_as_int = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { let v: Int = []; State { x: v } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+    let msg3 = load_err(seq_as_int, "m");
+    assert!(msg3.contains("sequence"), "let v: Int = [] must fail typecheck: {msg3}");
+}
+
+#[test]
+fn audit2_10_qualified_ctor_does_not_resolve_to_local_variant() {
+    let dir = std::env::temp_dir().join(format!("spock_audit2_10_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.spock"), "type Status = Online | Offline;\n").unwrap();
+    let main_src = r#"
+use lib;
+
+type Here = Red | Blue;
+
+struct State {
+    h: Here,
+}
+
+impl State {
+    action init() -> State {
+        State { h: lib::Red }
+    }
+    action next(self) -> State { self }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+    let main_path = dir.join("main.spock");
+    std::fs::write(&main_path, main_src).unwrap();
+    let errs = spock_types::load_all(main_path.to_str().unwrap(), main_src, Some("m"))
+        .expect_err("lib::Red must NOT resolve to local Here::Red");
+    let _ = std::fs::remove_dir_all(&dir);
+    let msg = errs.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n");
+    assert!(
+        msg.contains("lib::Red"),
+        "expected unknown lib::Red diagnostic, got: {msg}"
+    );
+}
+

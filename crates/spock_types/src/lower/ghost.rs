@@ -30,8 +30,8 @@ impl<'a> Lowerer<'a> {
             return Ok(());
         }
 
-        let ghost_info = compute_ghost_info(&self.program);
         let steps_to_ids: HashSet<ActionId> = self.steps_to.values().copied().collect();
+        let ghost_info = compute_ghost_info(&self.program, &steps_to_ids);
 
         for (idx, action) in self.program.actions.iter().enumerate() {
             let aid = ActionId(idx as u32);
@@ -98,14 +98,26 @@ struct GhostInfo {
     /// `__apply_*` reads a ghost field (transitively). Tracked per arm so a clean closure of
     /// the same `fn(...)` signature is never tainted by an invariant's ghost-reading closure.
     ghost_ctors: HashSet<(TypeId, u32)>,
+    /// Synthetic `steps_to` actions whose target comparison implicitly inspects `#ghost` fields.
+    steps_to_ghost: HashSet<ActionId>,
 }
 
 type CtorKey = (TypeId, u32);
 type GhostEdges = (Vec<FnId>, Vec<CtorKey>);
 
-fn compute_ghost_info(p: &Program) -> GhostInfo {
+fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInfo {
     let mut fn_reads_ghost: HashSet<FnId> = HashSet::new();
     let mut ghost_ctors: HashSet<CtorKey> = HashSet::new();
+    let mut steps_to_ghost: HashSet<ActionId> = HashSet::new();
+    for &aid in steps_to_ids {
+        if p.actions
+            .get(aid.index())
+            .and_then(|a| a.locals.last())
+            .is_some_and(|target| ty_has_ghost(p, target.ty, &mut HashSet::new()))
+        {
+            steps_to_ghost.insert(aid);
+        }
+    }
     let mut fn_edges: HashMap<FnId, GhostEdges> = HashMap::new();
     let mut ctor_edges: HashMap<CtorKey, GhostEdges> = HashMap::new();
 
@@ -118,7 +130,7 @@ fn compute_ghost_info(p: &Program) -> GhostInfo {
                         let mut reads = false;
                         let mut calls = Vec::new();
                         let mut ctors = Vec::new();
-                        scan_fn_expr(p, arm_body, &mut reads, &mut calls, &mut ctors);
+                        scan_fn_expr(p, &steps_to_ghost, arm_body, &mut reads, &mut calls, &mut ctors);
                         if reads {
                             ghost_ctors.insert((*tid, *ci));
                         }
@@ -132,7 +144,7 @@ fn compute_ghost_info(p: &Program) -> GhostInfo {
                 let mut reads = false;
                 let mut calls = Vec::new();
                 let mut ctors = Vec::new();
-                scan_fn_expr(p, &f.body, &mut reads, &mut calls, &mut ctors);
+                scan_fn_expr(p, &steps_to_ghost, &f.body, &mut reads, &mut calls, &mut ctors);
                 if reads {
                     ghost_ctors.insert((tid, 0));
                 }
@@ -143,7 +155,7 @@ fn compute_ghost_info(p: &Program) -> GhostInfo {
         let mut reads = false;
         let mut calls = Vec::new();
         let mut ctors = Vec::new();
-        scan_fn_expr(p, &f.body, &mut reads, &mut calls, &mut ctors);
+        scan_fn_expr(p, &steps_to_ghost, &f.body, &mut reads, &mut calls, &mut ctors);
         if reads {
             fn_reads_ghost.insert(fid);
         }
@@ -172,11 +184,12 @@ fn compute_ghost_info(p: &Program) -> GhostInfo {
             }
         }
     }
-    GhostInfo { fn_reads_ghost, ghost_ctors }
+    GhostInfo { fn_reads_ghost, ghost_ctors, steps_to_ghost }
 }
 
 fn scan_fn_expr(
     p: &Program,
+    steps_to_ghost: &HashSet<ActionId>,
     e: &Expr,
     reads: &mut bool,
     calls: &mut Vec<FnId>,
@@ -185,6 +198,11 @@ fn scan_fn_expr(
     e.visit(&mut |sub| match &sub.kind {
         K::Field(base, idx) => {
             if field_is_ghost(p, base.ty, *idx) {
+                *reads = true;
+            }
+        }
+        K::Enabled(aid, _) => {
+            if steps_to_ghost.contains(aid) {
                 *reads = true;
             }
         }
@@ -431,8 +449,10 @@ fn expr_is_tainted(p: &Program, info: &GhostInfo, e: &Expr, tainted: &HashSet<Lo
             builtin_inspects_ghost(p, *b, xs)
                 || xs.iter().any(|x| expr_is_tainted(p, info, x, tainted))
         }
-        K::Tuple(xs) | K::Seq(xs) | K::Enabled(_, xs) => {
-            xs.iter().any(|x| expr_is_tainted(p, info, x, tainted))
+        K::Tuple(xs) | K::Seq(xs) => xs.iter().any(|x| expr_is_tainted(p, info, x, tainted)),
+        K::Enabled(aid, xs) => {
+            info.steps_to_ghost.contains(aid)
+                || xs.iter().any(|x| expr_is_tainted(p, info, x, tainted))
         }
         K::Struct(id, field_exprs) => {
             // Only non-ghost fields can taint the observable part of a struct value.

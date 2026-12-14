@@ -62,10 +62,14 @@ impl<'a> Lowerer<'a> {
                         ),
                     );
                 }
+                let mut resolved_param_tys = Vec::with_capacity(params.len());
                 for (p, &want_ty) in params.iter().zip(param_tys) {
                     if let Some(t) = &p.ty {
                         let got = self.ty(t)?;
                         self.expect_ty(got, want_ty, p.span)?;
+                        resolved_param_tys.push(got);
+                    } else {
+                        resolved_param_tys.push(want_ty);
                     }
                 }
                 let explicit_ret = match ret {
@@ -87,7 +91,7 @@ impl<'a> Lowerer<'a> {
                 b.ctx = Ctx::Fn;
                 let res = (|| -> R<(ir::Expr, Ty)> {
                     let mut param_lets = Vec::new();
-                    for ((p, &pty), arg_ir) in params.iter().zip(param_tys).zip(arg_irs) {
+                    for ((p, &pty), arg_ir) in params.iter().zip(&resolved_param_tys).zip(arg_irs) {
                         let arg_ir = self.coerce_expr(b, arg_ir, pty);
                         param_lets.extend(self.let_pattern(b, &p.pattern, arg_ir, p.span)?);
                     }
@@ -112,8 +116,16 @@ impl<'a> Lowerer<'a> {
 
         let (f_val, ret_ty) = self.lower_callable_arg(b, callee, param_tys, ret_hint)?;
         let f_local = b.fresh("__hof_f", f_val.ty, span);
-        let applied =
-            self.lower_fn_value_call_ir(self.mk(K::Local(f_local), f_val.ty, span), arg_irs, span);
+        let applied = self.lower_fn_value_call_ir(
+            b,
+            self.mk(K::Local(f_local), f_val.ty, span),
+            arg_irs,
+            span,
+        );
+        let (applied, ret_ty) = match ret_hint {
+            Some(rh) => (self.coerce_expr(b, applied, rh), rh),
+            None => (applied, ret_ty),
+        };
         Ok(HofCall { prelude: Some((f_local, f_val)), expr: applied, ret_ty })
     }
 
@@ -832,6 +844,13 @@ impl<'a> Lowerer<'a> {
                 let p1 = self.mk(K::Component(Box::new(p_ref), 1), b_ty, span);
                 let q0 = self.mk(K::Component(Box::new(q_ref.clone()), 0), b2, span);
                 let q1 = self.mk(K::Component(Box::new(q_ref), 1), c, span);
+                let (p1, q0) = if self.needs_coerce(q0.ty, p1.ty) || self.needs_coerce(p1.ty, q0.ty)
+                {
+                    let common = self.erase(p1.ty);
+                    (self.coerce_expr(b, p1, common), self.coerce_expr(b, q0, common))
+                } else {
+                    (p1, q0)
+                };
                 let cond = self.mk(K::Binary(BinOp::Eq, Box::new(p1), Box::new(q0)), bool_ty, span);
                 let pair = self.mk(K::Tuple(vec![p0, q1]), out_elem, span);
                 Ok(Some(self.mk(
@@ -1257,23 +1276,21 @@ impl<'a> Lowerer<'a> {
         let bool_ty = self.bool_ty();
         let sp = self.sp(span);
         let id = FnId(self.program.fns.len() as u32);
-        // params: (xs: Seq<T>, i: Int, n: Int, acc: Seq<U>, f: F)
-        let locals = vec![
-            ir::Local { name: "xs".into(), ty: in_seq, span: sp },
-            ir::Local { name: "i".into(), ty: int_ty, span: sp },
-            ir::Local { name: "n".into(), ty: int_ty, span: sp },
-            ir::Local { name: "acc".into(), ty: out_seq, span: sp },
-            ir::Local { name: "f".into(), ty: fn_ty, span: sp },
-        ];
-        let xs = self.mk(K::Local(LocalId(0)), in_seq, span);
-        let i = self.mk(K::Local(LocalId(1)), int_ty, span);
-        let n = self.mk(K::Local(LocalId(2)), int_ty, span);
-        let acc = self.mk(K::Local(LocalId(3)), out_seq, span);
-        let f = self.mk(K::Local(LocalId(4)), fn_ty, span);
+        let mut fb = self.body(Ctx::Fn);
+        let xs_id = fb.bind("xs", in_seq, span);
+        let i_id = fb.bind("i", int_ty, span);
+        let n_id = fb.bind("n", int_ty, span);
+        let acc_id = fb.bind("acc", out_seq, span);
+        let f_id = fb.bind("f", fn_ty, span);
+        let xs = self.mk(K::Local(xs_id), in_seq, span);
+        let i = self.mk(K::Local(i_id), int_ty, span);
+        let n = self.mk(K::Local(n_id), int_ty, span);
+        let acc = self.mk(K::Local(acc_id), out_seq, span);
+        let f = self.mk(K::Local(f_id), fn_ty, span);
         let done =
             self.mk(K::Binary(BinOp::Ge, Box::new(i.clone()), Box::new(n.clone())), bool_ty, span);
         let elem_i = self.mk(K::Index(Box::new(xs.clone()), Box::new(i.clone())), in_elem, span);
-        let mapped = self.lower_fn_value_call_ir(f.clone(), vec![elem_i], span);
+        let mapped = self.lower_fn_value_call_ir(&mut fb, f.clone(), vec![elem_i], span);
         let next_acc = self.mk(K::Builtin(B::Push, vec![acc.clone(), mapped]), out_seq, span);
         let next_i = self.mk(
             K::Binary(BinOp::Add, Box::new(i), Box::new(self.mk(K::Int(1), int_ty, span))),
@@ -1289,7 +1306,7 @@ impl<'a> Lowerer<'a> {
         self.program.fns.push(ir::Function {
             name: key.clone(),
             params: 5,
-            locals,
+            locals: fb.locals,
             ret: out_seq,
             body,
             recursive: true,
@@ -1308,24 +1325,23 @@ impl<'a> Lowerer<'a> {
         let bool_ty = self.bool_ty();
         let sp = self.sp(span);
         let id = FnId(self.program.fns.len() as u32);
-        let locals = vec![
-            ir::Local { name: "xs".into(), ty: seq_ty, span: sp },
-            ir::Local { name: "i".into(), ty: int_ty, span: sp },
-            ir::Local { name: "n".into(), ty: int_ty, span: sp },
-            ir::Local { name: "acc".into(), ty: seq_ty, span: sp },
-            ir::Local { name: "p".into(), ty: pred_ty, span: sp },
-            ir::Local { name: "el".into(), ty: elem, span: sp },
-        ];
-        let xs = self.mk(K::Local(LocalId(0)), seq_ty, span);
-        let i = self.mk(K::Local(LocalId(1)), int_ty, span);
-        let n = self.mk(K::Local(LocalId(2)), int_ty, span);
-        let acc = self.mk(K::Local(LocalId(3)), seq_ty, span);
-        let p = self.mk(K::Local(LocalId(4)), pred_ty, span);
-        let el = self.mk(K::Local(LocalId(5)), elem, span);
+        let mut fb = self.body(Ctx::Fn);
+        let xs_id = fb.bind("xs", seq_ty, span);
+        let i_id = fb.bind("i", int_ty, span);
+        let n_id = fb.bind("n", int_ty, span);
+        let acc_id = fb.bind("acc", seq_ty, span);
+        let p_id = fb.bind("p", pred_ty, span);
+        let el_id = fb.bind("el", elem, span);
+        let xs = self.mk(K::Local(xs_id), seq_ty, span);
+        let i = self.mk(K::Local(i_id), int_ty, span);
+        let n = self.mk(K::Local(n_id), int_ty, span);
+        let acc = self.mk(K::Local(acc_id), seq_ty, span);
+        let p = self.mk(K::Local(p_id), pred_ty, span);
+        let el = self.mk(K::Local(el_id), elem, span);
         let done =
             self.mk(K::Binary(BinOp::Ge, Box::new(i.clone()), Box::new(n.clone())), bool_ty, span);
         let elem_i = self.mk(K::Index(Box::new(xs.clone()), Box::new(i.clone())), elem, span);
-        let keep = self.lower_fn_value_call_ir(p.clone(), vec![el.clone()], span);
+        let keep = self.lower_fn_value_call_ir(&mut fb, p.clone(), vec![el.clone()], span);
         let pushed = self.mk(K::Builtin(B::Push, vec![acc.clone(), el]), seq_ty, span);
         let next_acc = self.mk(
             K::If {
@@ -1343,7 +1359,7 @@ impl<'a> Lowerer<'a> {
         );
         let rec = self.mk(K::Call(id, vec![xs, next_i, n, next_acc, p]), seq_ty, span);
         let step = self.mk(
-            K::Let { local: LocalId(5), value: Box::new(elem_i), body: Box::new(rec) },
+            K::Let { local: el_id, value: Box::new(elem_i), body: Box::new(rec) },
             seq_ty,
             span,
         );
@@ -1355,7 +1371,7 @@ impl<'a> Lowerer<'a> {
         self.program.fns.push(ir::Function {
             name: key.clone(),
             params: 5,
-            locals,
+            locals: fb.locals,
             ret: seq_ty,
             body,
             recursive: true,
@@ -1381,22 +1397,23 @@ impl<'a> Lowerer<'a> {
         let bool_ty = self.bool_ty();
         let sp = self.sp(span);
         let id = FnId(self.program.fns.len() as u32);
-        let locals = vec![
-            ir::Local { name: "xs".into(), ty: seq_ty, span: sp },
-            ir::Local { name: "i".into(), ty: int_ty, span: sp },
-            ir::Local { name: "n".into(), ty: int_ty, span: sp },
-            ir::Local { name: "acc".into(), ty: acc_ty, span: sp },
-            ir::Local { name: "f".into(), ty: fn_ty, span: sp },
-        ];
-        let xs = self.mk(K::Local(LocalId(0)), seq_ty, span);
-        let i = self.mk(K::Local(LocalId(1)), int_ty, span);
-        let n = self.mk(K::Local(LocalId(2)), int_ty, span);
-        let acc = self.mk(K::Local(LocalId(3)), acc_ty, span);
-        let f = self.mk(K::Local(LocalId(4)), fn_ty, span);
+        let mut fb = self.body(Ctx::Fn);
+        let xs_id = fb.bind("xs", seq_ty, span);
+        let i_id = fb.bind("i", int_ty, span);
+        let n_id = fb.bind("n", int_ty, span);
+        let acc_id = fb.bind("acc", acc_ty, span);
+        let f_id = fb.bind("f", fn_ty, span);
+        let xs = self.mk(K::Local(xs_id), seq_ty, span);
+        let i = self.mk(K::Local(i_id), int_ty, span);
+        let n = self.mk(K::Local(n_id), int_ty, span);
+        let acc = self.mk(K::Local(acc_id), acc_ty, span);
+        let f = self.mk(K::Local(f_id), fn_ty, span);
         let done =
             self.mk(K::Binary(BinOp::Ge, Box::new(i.clone()), Box::new(n.clone())), bool_ty, span);
         let elem_i = self.mk(K::Index(Box::new(xs.clone()), Box::new(i.clone())), elem, span);
-        let next_acc = self.lower_fn_value_call_ir(f.clone(), vec![acc.clone(), elem_i], span);
+        let next_acc =
+            self.lower_fn_value_call_ir(&mut fb, f.clone(), vec![acc.clone(), elem_i], span);
+        let next_acc = self.coerce_expr(&mut fb, next_acc, acc_ty);
         let next_i = self.mk(
             K::Binary(BinOp::Add, Box::new(i), Box::new(self.mk(K::Int(1), int_ty, span))),
             int_ty,
@@ -1411,7 +1428,7 @@ impl<'a> Lowerer<'a> {
         self.program.fns.push(ir::Function {
             name: key.clone(),
             params: 5,
-            locals,
+            locals: fb.locals,
             ret: acc_ty,
             body,
             recursive: true,
@@ -1437,22 +1454,21 @@ impl<'a> Lowerer<'a> {
         let bool_ty = self.bool_ty();
         let sp = self.sp(span);
         let id = FnId(self.program.fns.len() as u32);
-        let locals = vec![
-            ir::Local { name: "xs".into(), ty: in_seq, span: sp },
-            ir::Local { name: "i".into(), ty: int_ty, span: sp },
-            ir::Local { name: "n".into(), ty: int_ty, span: sp },
-            ir::Local { name: "acc".into(), ty: out_seq, span: sp },
-            ir::Local { name: "f".into(), ty: fn_ty, span: sp },
-        ];
-        let xs = self.mk(K::Local(LocalId(0)), in_seq, span);
-        let i = self.mk(K::Local(LocalId(1)), int_ty, span);
-        let n = self.mk(K::Local(LocalId(2)), int_ty, span);
-        let acc = self.mk(K::Local(LocalId(3)), out_seq, span);
-        let f = self.mk(K::Local(LocalId(4)), fn_ty, span);
+        let mut fb = self.body(Ctx::Fn);
+        let xs_id = fb.bind("xs", in_seq, span);
+        let i_id = fb.bind("i", int_ty, span);
+        let n_id = fb.bind("n", int_ty, span);
+        let acc_id = fb.bind("acc", out_seq, span);
+        let f_id = fb.bind("f", fn_ty, span);
+        let xs = self.mk(K::Local(xs_id), in_seq, span);
+        let i = self.mk(K::Local(i_id), int_ty, span);
+        let n = self.mk(K::Local(n_id), int_ty, span);
+        let acc = self.mk(K::Local(acc_id), out_seq, span);
+        let f = self.mk(K::Local(f_id), fn_ty, span);
         let done =
             self.mk(K::Binary(BinOp::Ge, Box::new(i.clone()), Box::new(n.clone())), bool_ty, span);
         let elem_i = self.mk(K::Index(Box::new(xs.clone()), Box::new(i.clone())), in_elem, span);
-        let piece = self.lower_fn_value_call_ir(f.clone(), vec![elem_i], span);
+        let piece = self.lower_fn_value_call_ir(&mut fb, f.clone(), vec![elem_i], span);
         let next_acc = self.mk(
             K::Binary(BinOp::Concat, Box::new(acc.clone()), Box::new(piece)),
             out_seq,
@@ -1472,7 +1488,7 @@ impl<'a> Lowerer<'a> {
         self.program.fns.push(ir::Function {
             name: key.clone(),
             params: 5,
-            locals,
+            locals: fb.locals,
             ret: out_seq,
             body,
             recursive: true,
@@ -1499,23 +1515,22 @@ impl<'a> Lowerer<'a> {
         let Type::Def(opt_id) = *self.program.ty(opt_ty) else { unreachable!() };
         let sp = self.sp(span);
         let id = FnId(self.program.fns.len() as u32);
-        let locals = vec![
-            ir::Local { name: "xs".into(), ty: seq_ty, span: sp },
-            ir::Local { name: "i".into(), ty: int_ty, span: sp },
-            ir::Local { name: "n".into(), ty: int_ty, span: sp },
-            ir::Local { name: "p".into(), ty: pred_ty, span: sp },
-            ir::Local { name: "el".into(), ty: elem, span: sp },
-        ];
-        let xs = self.mk(K::Local(LocalId(0)), seq_ty, span);
-        let i = self.mk(K::Local(LocalId(1)), int_ty, span);
-        let n = self.mk(K::Local(LocalId(2)), int_ty, span);
-        let p = self.mk(K::Local(LocalId(3)), pred_ty, span);
-        let el = self.mk(K::Local(LocalId(4)), elem, span);
+        let mut fb = self.body(Ctx::Fn);
+        let xs_id = fb.bind("xs", seq_ty, span);
+        let i_id = fb.bind("i", int_ty, span);
+        let n_id = fb.bind("n", int_ty, span);
+        let p_id = fb.bind("p", pred_ty, span);
+        let el_id = fb.bind("el", elem, span);
+        let xs = self.mk(K::Local(xs_id), seq_ty, span);
+        let i = self.mk(K::Local(i_id), int_ty, span);
+        let n = self.mk(K::Local(n_id), int_ty, span);
+        let p = self.mk(K::Local(p_id), pred_ty, span);
+        let el = self.mk(K::Local(el_id), elem, span);
         let done =
             self.mk(K::Binary(BinOp::Ge, Box::new(i.clone()), Box::new(n.clone())), bool_ty, span);
         let none_e = self.mk(K::Ctor(opt_id, 0, vec![]), opt_ty, span);
         let elem_i = self.mk(K::Index(Box::new(xs.clone()), Box::new(i.clone())), elem, span);
-        let hit = self.lower_fn_value_call_ir(p.clone(), vec![el.clone()], span);
+        let hit = self.lower_fn_value_call_ir(&mut fb, p.clone(), vec![el.clone()], span);
         let some_el = self.mk(K::Ctor(opt_id, 1, vec![el]), opt_ty, span);
         let next_i = self.mk(
             K::Binary(BinOp::Add, Box::new(i), Box::new(self.mk(K::Int(1), int_ty, span))),
@@ -1529,7 +1544,7 @@ impl<'a> Lowerer<'a> {
             span,
         );
         let step = self.mk(
-            K::Let { local: LocalId(4), value: Box::new(elem_i), body: Box::new(check_el) },
+            K::Let { local: el_id, value: Box::new(elem_i), body: Box::new(check_el) },
             opt_ty,
             span,
         );
@@ -1541,7 +1556,7 @@ impl<'a> Lowerer<'a> {
         self.program.fns.push(ir::Function {
             name: key.clone(),
             params: 4,
-            locals,
+            locals: fb.locals,
             ret: opt_ty,
             body,
             recursive: true,

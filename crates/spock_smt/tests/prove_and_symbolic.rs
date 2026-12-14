@@ -1984,8 +1984,8 @@ impl State {
         }
     }
 
-    action modmin(self) -> State {
-        require (-9223372036854775807 - 1) % (self.x - 1) == 0;
+    action modzero(self) -> State {
+        require 10 % self.x == 0;
         self
     }
 
@@ -1994,7 +1994,7 @@ impl State {
     }
 
     fn mod_inv(self) -> Bool {
-        (-9223372036854775807 - 1) % (self.x - 1) == 0
+        10 % self.x == 0
     }
 
     fn ok(self) -> Bool {
@@ -2037,14 +2037,14 @@ model slice_action {
     invariants = [State::ok];
 }
 
-model modmin_guard {
+model modzero_guard {
     init = State::init;
-    next = State::modmin;
+    next = State::modzero;
     deadlock = false;
     invariants = [State::ok];
 }
 "#;
-    for m in ["div_inv", "mod_inv", "div_guard", "dup_action", "slice_action", "modmin_guard"] {
+    for m in ["div_inv", "mod_inv", "div_guard", "dup_action", "slice_action", "modzero_guard"] {
         let p = load_inline(p2l, Some(m));
         assert!(
             !matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Proved),

@@ -337,10 +337,13 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             | ExprKind::Seq(xs) => {
                 xs.iter().all(|x| expr_ok(program, x, proved, state_params, depth))
             }
-            ExprKind::Map(pairs) => pairs.iter().all(|(k, v)| {
-                expr_ok(program, k, proved, state_params, depth)
-                    && expr_ok(program, v, proved, state_params, depth)
-            }),
+            ExprKind::Map(pairs) => {
+                map_keys_statically_distinct(pairs)
+                    && pairs.iter().all(|(k, v)| {
+                        expr_ok(program, k, proved, state_params, depth)
+                            && expr_ok(program, v, proved, state_params, depth)
+                    })
+            }
             ExprKind::If { cond, then, otherwise } => {
                 expr_ok(program, cond, proved, state_params, depth)
                     && expr_ok(program, then, proved, state_params, depth)
@@ -556,7 +559,7 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             return false;
         }
     }
-    for &fid in &program.model.step_constraints {
+    for &fid in program.model.step_constraints.iter().chain(program.model.step_properties.iter()) {
         let f = &program.fns[fid.index()];
         let mut params = FxHashSet::default();
         if f.locals.first().is_some_and(|l| is_state_ty(l.ty)) {
@@ -593,10 +596,43 @@ fn is_pure_int_literal_const(program: &Program, c: &spock_ir::Const) -> bool {
         && matches!(&c.value, Some(Expr { kind: ExprKind::Int(_), .. }))
 }
 
+/// True when a map literal's keys are guaranteed distinct at compile time (0/1 entries, or
+/// distinct `Bool`/`Atom` literals). Dynamic or duplicate keys fall back to Z3 SMT so duplicate
+/// map key evaluation errors are checked soundly.
+fn map_keys_statically_distinct(pairs: &[(Expr, Expr)]) -> bool {
+    if pairs.len() < 2 {
+        return true;
+    }
+    let mut seen_bools = [false; 2];
+    let mut seen_atoms = FxHashSet::default();
+    for (k, _) in pairs {
+        match &k.kind {
+            ExprKind::Bool(b) => {
+                let idx = usize::from(*b);
+                if seen_bools[idx] {
+                    return false;
+                }
+                seen_bools[idx] = true;
+            }
+            ExprKind::Atom(tid, idx) => {
+                if !seen_atoms.insert((*tid, *idx)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Checks whether the program's types and functions stay inside the EPR fragment.
 fn program_in_epr(program: &Program, inductive: &[(&str, FnId, &Expr)]) -> bool {
     // Reject recursive functions.
     if program.fns.iter().any(|f| f.recursive) {
+        return false;
+    }
+    // EPR does not encode or WD-check state/step constraints; fall back to Z3 SMT.
+    if !program.model.constraints.is_empty() || !program.model.step_constraints.is_empty() {
         return false;
     }
     // Check `State` type and all `Const` types.

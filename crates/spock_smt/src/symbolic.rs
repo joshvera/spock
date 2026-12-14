@@ -240,31 +240,9 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
 
     let state_ty = enc.state_ty.index();
 
-    // Unroll step 0 (`s_0` from `init`).
-    let (init_step_skolems, init_choose_defs) =
-        append_step(&enc, &mut base_script, &enc.init_branches, None, 0);
-    let mut step_branch_args: Vec<StepBranchArgs> = vec![init_step_skolems];
-
-    match check_branch_choose_defined(
-        &enc,
-        options.solver,
-        &mut session,
-        &base_script,
-        &init_choose_defs,
-        0,
-        &step_branch_args,
-    ) {
-        Ok(None) => {}
-        Ok(Some(outcome)) => return finish(0, outcome, &session),
-        Err(message) => {
-            return finish(
-                0,
-                SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
-                &session,
-            );
-        }
-    }
-
+    // Check `init` branch partial operations & `choose` witnesses BEFORE asserting `init` guards
+    // so a later unsatisfiable guard (e.g. `let k = choose ...; require k == 0;`) cannot hide
+    // an empty-choice or evaluation failure.
     match check_branches_eval_checks(
         &enc,
         options.solver,
@@ -273,7 +251,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         &enc.init_branches,
         None,
         0,
-        &step_branch_args,
+        &[],
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
@@ -285,6 +263,10 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             );
         }
     }
+
+    // Unroll step 0 (`s_0` from `init`).
+    let init_step_skolems = append_step(&enc, &mut base_script, &enc.init_branches, None, 0);
+    let mut step_branch_args: Vec<StepBranchArgs> = vec![init_step_skolems];
 
     // Check depth 0 (State types, invariants, initial_props).
     match check_depth(
@@ -358,29 +340,8 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             return finish(options.depth, SymbolicOutcome::Ok, &session);
         }
         let prev = format!("s_{}", d - 1);
-        let (args, step_choose_defs) =
-            append_step(&enc, &mut base_script, &enc.next_branches, Some(&prev), d);
+        let args = append_step(&enc, &mut base_script, &enc.next_branches, Some(&prev), d);
         step_branch_args.push(args);
-
-        match check_branch_choose_defined(
-            &enc,
-            options.solver,
-            &mut session,
-            &base_script,
-            &step_choose_defs,
-            d,
-            &step_branch_args,
-        ) {
-            Ok(None) => {}
-            Ok(Some(outcome)) => return finish(d, outcome, &session),
-            Err(message) => {
-                return finish(
-                    d - 1,
-                    SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
-                    &session,
-                );
-            }
-        }
 
         match check_depth(
             &enc,
@@ -787,19 +748,18 @@ fn append_step_constraints(enc: &Encoded<'_>, script: &mut Source, d: usize) {
 
 /// Declares `s_{d}` and `act_{d}` and asserts that `(s_{d-1} -> s_{d})` is one of `branches`.
 /// Returns, per branch, the renamed argument `(name, ty, smt_expr)` for decoding, plus any
-/// `choose` witness-existence obligations guarded by `(= act_{d} bi)`.
+/// Appends symbolic step `d` (`s_d`, `act_d`, and per-branch axioms/guards/updates) to `script`.
 fn append_step(
     enc: &Encoded<'_>,
     script: &mut Source,
     branches: &[Branch],
     prev_state: Option<&str>,
     d: usize,
-) -> (StepBranchArgs, Vec<String>) {
+) -> StepBranchArgs {
     writeln!(script, "(declare-const s_{d} {})", enc.state_sort);
     writeln!(script, "(declare-const act_{d} Int)");
     let mut disj = Vec::with_capacity(branches.len());
     let mut per_branch_args = Vec::with_capacity(branches.len());
-    let mut choose_defs = Vec::new();
 
     for (bi, b) in branches.iter().enumerate() {
         let tag = format!("d{d}_b{bi}");
@@ -829,50 +789,13 @@ fn append_step(
         parts.push(enc.branch_state_eq(&format!("s_{d}"), &next, renamed_fields.as_deref()));
         disj.push(smt_and(&parts));
 
-        if !b.choose_defined.is_empty() {
-            let renamed_defs: Vec<String> =
-                b.choose_defined.iter().map(|c| rename_all(c.clone())).collect();
-            choose_defs.push(format!("(=> (= act_{d} {bi}) {})", smt_and(&renamed_defs)));
-        }
-
         let renamed_args =
             b.args.iter().map(|(n, ty, expr)| (n.clone(), *ty, rename_all(expr.clone()))).collect();
         per_branch_args.push(renamed_args);
     }
 
     writeln!(script, "(assert {})", smt_or(&disj));
-    (per_branch_args, choose_defs)
-}
-
-fn check_branch_choose_defined(
-    enc: &Encoded<'_>,
-    solver: Solver,
-    session: &mut Session,
-    base_script: &str,
-    choose_defs: &[String],
-    d: usize,
-    step_branch_args: &[StepBranchArgs],
-) -> Result<Option<SymbolicOutcome>, String> {
-    if choose_defs.is_empty() {
-        return Ok(None);
-    }
-    let extra = format!("(assert (not {}))\n", smt_and(choose_defs));
-    match run_query(enc, solver, session, base_script, &extra, true)? {
-        (CheckSat::Unsat, _) => Ok(None),
-        (CheckSat::Sat, card) => {
-            let trace = if d > 0 {
-                decode_trace(enc, session, d - 1, step_branch_args, card).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            Ok(Some(SymbolicOutcome::Error {
-                message: "choose found no element for which its condition holds".to_owned(),
-                span: None,
-                trace,
-            }))
-        }
-        (CheckSat::Unknown(reason), _) => Ok(Some(SymbolicOutcome::Unknown { depth: d, reason })),
-    }
+    per_branch_args
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -887,7 +810,7 @@ fn check_branches_eval_checks(
     step_branch_args: &[StepBranchArgs],
 ) -> Result<Option<SymbolicOutcome>, String> {
     for (bi, b) in branches.iter().enumerate() {
-        if b.eval_checks.is_empty() {
+        if b.eval_checks.is_empty() && b.choose_defined.is_empty() {
             continue;
         }
         let mut prefix = Source::default();
@@ -908,6 +831,30 @@ fn check_branches_eval_checks(
         };
         for ax in &b.axioms {
             writeln!(prefix, "(assert {})", rename_all(ax.clone()));
+        }
+        if !b.choose_defined.is_empty() {
+            let renamed_defs: Vec<String> =
+                b.choose_defined.iter().map(|c| rename_all(c.clone())).collect();
+            let cmd = format!("{prefix}(assert (not {}))\n", smt_and(&renamed_defs));
+            let need_model = state_var.is_some();
+            match run_query(enc, solver, session, base_script, &cmd, need_model)? {
+                (CheckSat::Unsat, _) => {}
+                (CheckSat::Sat, card) => {
+                    let trace = if state_var.is_some() {
+                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(Some(SymbolicOutcome::Error {
+                        message: "choose found no element for which its condition holds".to_owned(),
+                        span: None,
+                        trace,
+                    }));
+                }
+                (CheckSat::Unknown(reason), _) => {
+                    return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+                }
+            }
         }
         for ev in &b.eval_checks {
             if let Some(simple) = &ev.simple_smt {
@@ -1490,10 +1437,16 @@ fn triage_single_cti(
         return None;
     }
 
-    // For abstract models, instantiate abstract sorts to the smallest cardinality containing
-    // every atom index that occurs anywhere in `pre` or `post` (fields AND step arguments).
-    let abstract_card = if enc.abstract_sorts.is_empty() {
-        None
+    // For abstract models:
+    // - If `pre`/`post` contain no abstract atoms, keep the abstract sorts uninstantiated
+    //   (`None`) so Z3 can choose any cardinality (e.g. when `next` needs 2+ distinct atoms
+    //   absent from state fields/args), and UNSAT genuinely proves unreachability across ALL
+    //   cardinalities.
+    // - If `pre`/`post` reference concrete `A_{tid}_{idx}` atoms, try finite cardinalities from
+    //   `max_atom + 1` up to `(max_atom + 3).min(8)` to find reachable witnesses, and never
+    //   claim `Unreachable` from a fixed finite abstract cardinality alone.
+    let cards: Vec<Option<usize>> = if enc.abstract_sorts.is_empty() {
+        vec![None]
     } else {
         let mut max_atom: Option<u32> = None;
         for val in pre.fields.iter().chain(&pre.args) {
@@ -1504,11 +1457,17 @@ fn triage_single_cti(
                 collect_max_abstract_atom(val, &enc.abstract_sorts, &mut max_atom);
             }
         }
-        let card = max_atom.map_or(1, |m| (m as usize) + 1);
-        if card > 8 {
-            return None;
+        match max_atom {
+            None => vec![None],
+            Some(m) => {
+                let min_card = (m as usize) + 1;
+                if min_card > 8 {
+                    return None;
+                }
+                let max_card = (min_card + 2).min(8);
+                (min_card..=max_card).map(Some).collect()
+            }
         }
-        Some(card)
     };
 
     let mut pre_field_smts = Vec::with_capacity(state_fields.len());
@@ -1526,22 +1485,8 @@ fn triage_single_cti(
         None => None,
     };
 
-    let mut base_script = Source::from(match abstract_card {
-        Some(card) => enc.instantiate_abstract(&enc.preamble, card),
-        None => enc.preamble.clone(),
-    });
-    for (_, smt) in &enc.assumptions {
-        writeln!(base_script, "(assert {smt})");
-    }
-
     let state_ty_idx =
         enc.program.tys.iter().position(|t| *t == spock_ir::Type::Def(enc.program.state))?;
-
-    let (init_skolems, _) = append_step(enc, &mut base_script, &enc.init_branches, None, 0);
-    if enc.state_typeok {
-        writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))");
-    }
-    let mut step_branch_args: Vec<StepBranchArgs> = vec![init_skolems];
 
     // Branches allowed for the CTI's failing transition `s_d -> s_post`.
     let post_branches: Vec<crate::encode::Branch> = match failing_action {
@@ -1552,100 +1497,126 @@ fn triage_single_cti(
         return None;
     }
 
-    for d in 0..=options.max_depth {
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return None;
-        }
-        on_depth(d);
-        if d > 0 {
-            if enc.next_branches.is_empty() {
-                return Some(CtiReachability::Unreachable { depth: options.max_depth });
-            }
-            // Extending past `s_{d-1}` requires `s_{d-1}` (and the step into it, if `d > 1`) to
-            // satisfy constraints so exploration actually continues from `s_{d-1}`.
-            if d > 1 {
-                append_step_constraints(enc, &mut base_script, d - 1);
-            }
-            append_state_constraints(enc, &mut base_script, d - 1);
-            let prev = format!("s_{}", d - 1);
-            let (skolems, _) =
-                append_step(enc, &mut base_script, &enc.next_branches, Some(&prev), d);
-            if enc.state_typeok {
-                writeln!(base_script, "(assert (typeok_{state_ty_idx} s_{d}))");
-            }
-            step_branch_args.push(skolems);
+    for abstract_card in cards {
+        let mut base_script = Source::from(match abstract_card {
+            Some(card) => enc.instantiate_abstract(&enc.preamble, card),
+            None => enc.preamble.clone(),
+        });
+        for (_, smt) in &enc.assumptions {
+            writeln!(base_script, "(assert {smt})");
         }
 
-        let mut query_tail = Source::default();
-        let mut pre_eqs = Vec::with_capacity(pre_field_smts.len());
-        for (fi, val_smt) in pre_field_smts.iter().enumerate() {
-            pre_eqs.push(format!("(= (T_{}_f{fi} s_{d}) {val_smt})", program.state.0));
+        let init_skolems = append_step(enc, &mut base_script, &enc.init_branches, None, 0);
+        if enc.state_typeok {
+            writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))");
         }
-        writeln!(query_tail, "(assert {})", smt_and(&pre_eqs));
+        let mut step_branch_args: Vec<StepBranchArgs> = vec![init_skolems];
 
-        let s_d = format!("s_{d}");
-        if let Some(post_smts) = &post_field_smts {
-            // Taking the CTI's failing step `s_d -> s_post` requires `s_d` (and the step into it,
-            // if `d > 0`) to be explored; `s_post` itself is checked even if it violates
-            // constraints, per RFD0001. When `post` is `None` (`SafetyInvariant`), `s_d` itself is
-            // the checked violating state, so neither constraint is asserted on `s_d`.
-            if d > 0 {
-                append_step_constraints(enc, &mut query_tail, d);
-            }
-            append_state_constraints(enc, &mut query_tail, d);
-            let post_step = d + 1;
-            let _ = append_step(enc, &mut query_tail, &post_branches, Some(&s_d), post_step);
-            let checking_typeok = matches!(target, Some(TriageTarget::StateTypeOk));
-            if enc.state_typeok && !checking_typeok {
-                writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))");
-            }
-            let mut post_eqs = Vec::with_capacity(post_smts.len());
-            for (fi, val_smt) in post_smts.iter().enumerate() {
-                post_eqs.push(format!("(= (T_{}_f{fi} s_{post_step}) {val_smt})", program.state.0));
-            }
-            writeln!(query_tail, "(assert {})", smt_and(&post_eqs));
-            let s_post = format!("s_{post_step}");
-            match target {
-                Some(TriageTarget::StepPred(pred)) => {
-                    let smt =
-                        replace_ident(&replace_ident(&pred.smt, "s_cur", &s_d), "s_next", &s_post);
-                    writeln!(query_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))");
-                }
-                Some(TriageTarget::StatePred(pred)) => {
-                    let smt = replace_ident(&pred.smt, "s_cur", &s_post);
-                    writeln!(query_tail, "(assert (not {smt}))");
-                }
-                Some(TriageTarget::StateTypeOk) if enc.state_typeok => {
-                    writeln!(query_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))");
-                }
-                Some(TriageTarget::StateTypeOk) | None => {}
-            }
-        } else if let Some(TriageTarget::StatePred(pred)) = target {
-            let smt = replace_ident(&pred.smt, "s_cur", &s_d);
-            writeln!(query_tail, "(assert (not {smt}))");
-        }
-
-        let check = session
-            .reset()
-            .and_then(|()| session.send(&base_script))
-            .and_then(|()| session.send(&query_tail))
-            .and_then(|()| session.check_sat());
-        match check {
-            Ok(CheckSat::Sat) => {
-                let witness =
-                    decode_trace(enc, session, d, &step_branch_args, abstract_card).ok()?;
-                return Some(CtiReachability::Reachable { witness });
-            }
-            Ok(CheckSat::Unsat) => {}
-            Ok(CheckSat::Unknown(_)) | Err(_) => {
-                // Do not report `Unreachable` (with "strengthen inductive") when the solver
-                // was inconclusive at depth `d`: a witness may exist at depth `d`.
+        for d in 0..=options.max_depth {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return None;
             }
+            on_depth(d);
+            if d > 0 {
+                if enc.next_branches.is_empty() {
+                    return Some(CtiReachability::Unreachable { depth: options.max_depth });
+                }
+                // Extending past `s_{d-1}` requires `s_{d-1}` (and the step into it, if `d > 1`)
+                // to satisfy constraints so exploration actually continues from `s_{d-1}`.
+                if d > 1 {
+                    append_step_constraints(enc, &mut base_script, d - 1);
+                }
+                append_state_constraints(enc, &mut base_script, d - 1);
+                let prev = format!("s_{}", d - 1);
+                let skolems =
+                    append_step(enc, &mut base_script, &enc.next_branches, Some(&prev), d);
+                if enc.state_typeok {
+                    writeln!(base_script, "(assert (typeok_{state_ty_idx} s_{d}))");
+                }
+                step_branch_args.push(skolems);
+            }
+
+            let mut query_tail = Source::default();
+            let mut pre_eqs = Vec::with_capacity(pre_field_smts.len());
+            for (fi, val_smt) in pre_field_smts.iter().enumerate() {
+                pre_eqs.push(format!("(= (T_{}_f{fi} s_{d}) {val_smt})", program.state.0));
+            }
+            writeln!(query_tail, "(assert {})", smt_and(&pre_eqs));
+
+            let s_d = format!("s_{d}");
+            if let Some(post_smts) = &post_field_smts {
+                // Taking the CTI's failing step `s_d -> s_post` requires `s_d` (and the step into
+                // it, if `d > 0`) to be explored; `s_post` itself is checked even if it violates
+                // constraints, per RFD0001. When `post` is `None` (`SafetyInvariant`), `s_d` itself
+                // is the checked violating state, so neither constraint is asserted on `s_d`.
+                if d > 0 {
+                    append_step_constraints(enc, &mut query_tail, d);
+                }
+                append_state_constraints(enc, &mut query_tail, d);
+                let post_step = d + 1;
+                let _ = append_step(enc, &mut query_tail, &post_branches, Some(&s_d), post_step);
+                let checking_typeok = matches!(target, Some(TriageTarget::StateTypeOk));
+                if enc.state_typeok && !checking_typeok {
+                    writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))");
+                }
+                let mut post_eqs = Vec::with_capacity(post_smts.len());
+                for (fi, val_smt) in post_smts.iter().enumerate() {
+                    post_eqs
+                        .push(format!("(= (T_{}_f{fi} s_{post_step}) {val_smt})", program.state.0));
+                }
+                writeln!(query_tail, "(assert {})", smt_and(&post_eqs));
+                let s_post = format!("s_{post_step}");
+                match target {
+                    Some(TriageTarget::StepPred(pred)) => {
+                        let smt = replace_ident(
+                            &replace_ident(&pred.smt, "s_cur", &s_d),
+                            "s_next",
+                            &s_post,
+                        );
+                        writeln!(query_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))");
+                    }
+                    Some(TriageTarget::StatePred(pred)) => {
+                        let smt = replace_ident(&pred.smt, "s_cur", &s_post);
+                        writeln!(query_tail, "(assert (not {smt}))");
+                    }
+                    Some(TriageTarget::StateTypeOk) if enc.state_typeok => {
+                        writeln!(query_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))");
+                    }
+                    Some(TriageTarget::StateTypeOk) | None => {}
+                }
+            } else if let Some(TriageTarget::StatePred(pred)) = target {
+                let smt = replace_ident(&pred.smt, "s_cur", &s_d);
+                writeln!(query_tail, "(assert (not {smt}))");
+            }
+
+            let check = session
+                .reset()
+                .and_then(|()| session.send(&base_script))
+                .and_then(|()| session.send(&query_tail))
+                .and_then(|()| session.check_sat());
+            match check {
+                Ok(CheckSat::Sat) => {
+                    let witness =
+                        decode_trace(enc, session, d, &step_branch_args, abstract_card).ok()?;
+                    return Some(CtiReachability::Reachable { witness });
+                }
+                Ok(CheckSat::Unsat) => {}
+                Ok(CheckSat::Unknown(_)) | Err(_) => {
+                    // Do not report `Unreachable` (with "strengthen inductive") when the solver
+                    // was inconclusive at depth `d`: a witness may exist at depth `d`.
+                    return None;
+                }
+            }
+        }
+
+        // Only claim `Unreachable` when abstract sorts were not restricted to a fixed finite
+        // cardinality (concrete models, or abstract models solved uninstantiated across all sizes).
+        if abstract_card.is_none() {
+            return Some(CtiReachability::Unreachable { depth: options.max_depth });
         }
     }
 
-    Some(CtiReachability::Unreachable { depth: options.max_depth })
+    None
 }
 
 fn collect_max_abstract_atom(

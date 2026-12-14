@@ -1806,7 +1806,7 @@ impl<'p> Encoder<'p> {
                 let mut axioms = st.axioms.clone();
                 axioms.extend(ctx.axioms);
                 let mut choose_defined = st.choose_defined.clone();
-                choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut choose_defined);
                 let mut eval_checks = st.eval_checks.clone();
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut eval_checks);
                 out.push(Branch {
@@ -1845,7 +1845,7 @@ impl<'p> Encoder<'p> {
                 next_st.skolems.extend(skolems);
                 next_st.axioms.extend(axioms);
                 next_st.has_unbounded_choose |= has_uc;
-                next_st.choose_defined.extend(ch_def);
+                guard_choose_defined(&st.guards, ch_def, &mut next_st.choose_defined);
                 guard_eval_checks(&st.guards, ev_chk, &mut next_st.eval_checks);
                 next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 next_st.guards.push(format!("(= {vname} {val})"));
@@ -1881,7 +1881,7 @@ impl<'p> Encoder<'p> {
                 next_st.skolems.extend(ctx.skolems);
                 next_st.axioms.extend(ctx.axioms);
                 next_st.has_unbounded_choose |= ctx.has_unbounded_choose;
-                next_st.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut next_st.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut next_st.eval_checks);
                 next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 if cond != "true" {
@@ -1919,7 +1919,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(ctx.skolems);
                 base.axioms.extend(ctx.axioms);
                 base.has_unbounded_choose |= ctx.has_unbounded_choose;
-                base.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut base.eval_checks);
                 if !matches!(then.as_ref(), Step::Stop) {
                     let mut t_st = base.clone();
@@ -1953,7 +1953,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(skolems);
                 base.axioms.extend(axioms);
                 base.has_unbounded_choose |= has_uc;
-                base.choose_defined.extend(ch_def);
+                guard_choose_defined(&st.guards, ch_def, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ev_chk, &mut base.eval_checks);
                 base.skolems.push(Skolem::constant(sname.clone(), ssort));
                 base.guards.push(format!("(= {sname} {scr})"));
@@ -2004,7 +2004,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(ctx.skolems);
                 base.axioms.extend(ctx.axioms);
                 base.has_unbounded_choose |= ctx.has_unbounded_choose;
-                base.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut base.eval_checks);
 
                 let callee = &self.p.actions[action.index()];
@@ -2063,7 +2063,11 @@ impl<'p> Encoder<'p> {
                     cont_st.skolems.extend(mb.skolems);
                     cont_st.axioms.extend(mb.axioms);
                     cont_st.has_unbounded_choose |= mb.has_unbounded_choose;
-                    cont_st.choose_defined.extend(mb.choose_defined);
+                    guard_choose_defined(
+                        &base.guards,
+                        mb.choose_defined,
+                        &mut cont_st.choose_defined,
+                    );
                     guard_eval_checks(&base.guards, mb.eval_checks, &mut cont_st.eval_checks);
                     if mb.guard != "true" {
                         cont_st.guards.push(mb.guard);
@@ -2636,6 +2640,13 @@ fn step_may_eval_error_or_choose(p: &Program, step: &Step) -> bool {
         }
     }
     false
+}
+
+fn guard_choose_defined(prior_guards: &[String], checks: Vec<String>, out: &mut Vec<String>) {
+    let g = smt_and(prior_guards);
+    for cd in checks {
+        out.push(if g == "true" { cd } else { format!("(=> {g} {cd})") });
+    }
 }
 
 fn guard_eval_checks(prior_guards: &[String], checks: Vec<EvalCheck>, out: &mut Vec<EvalCheck>) {
@@ -3475,18 +3486,16 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     }
                     BinOp::Div => {
                         self.emit_eval_check("division by zero", format!("(not (= {sb} 0))"));
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!("(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"
+                        ));
                         format!("(spock_div {sa} {sb})")
                     }
                     BinOp::Rem => {
                         self.emit_eval_check("division by zero", format!("(not (= {sb} 0))"));
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!("(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"
+                        ));
                         format!("(spock_rem {sa} {sb})")
                     }
                     BinOp::Union => {
@@ -4353,7 +4362,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         self.emit_eval_check(&ev.reason, check_smt);
                     }
                     for cd in &b.choose_defined {
-                        let check_smt = close_over_branch(cd.clone(), true);
+                        let check_smt = close_over_branch(cd.clone(), false);
                         self.emit_eval_check(
                             "choose found no element for which its condition holds",
                             check_smt,

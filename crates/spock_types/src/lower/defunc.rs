@@ -428,19 +428,26 @@ impl<'a> Lowerer<'a> {
         Ok(self.mk(ir::ExprKind::Call(apply_fn, lowered), ret, span))
     }
 
-    /// Emits `Call(__apply_N, [callee_ir, arg_irs..])` for already-lowered IR arguments.
+    /// Emits `Call(__apply_N, [callee_ir, arg_irs..])` for already-lowered IR arguments,
+    /// coercing each argument to the function value's declared parameter type (e.g. `Int` -> `Nat`).
     pub(super) fn lower_fn_value_call_ir(
-        &self,
+        &mut self,
+        b: &mut Body,
         callee_ir: ir::Expr,
         arg_irs: Vec<ir::Expr>,
         span: Span,
     ) -> ir::Expr {
         let idx = self.fn_type_index(callee_ir.ty).expect("fn value");
-        let entry = &self.fn_types[idx];
+        let (apply_fn, params, ret) = {
+            let entry = &self.fn_types[idx];
+            (entry.apply_fn, entry.sig.params.clone(), entry.sig.ret)
+        };
         let mut lowered = Vec::with_capacity(1 + arg_irs.len());
         lowered.push(callee_ir);
-        lowered.extend(arg_irs);
-        self.mk(ir::ExprKind::Call(entry.apply_fn, lowered), entry.sig.ret, span)
+        for (arg, &param_ty) in arg_irs.into_iter().zip(params.iter()) {
+            lowered.push(self.coerce_expr(b, arg, param_ty));
+        }
+        self.mk(ir::ExprKind::Call(apply_fn, lowered), ret, span)
     }
 
     /// Lowers a callable argument (a closure `fn(x) { ... }` / `|x| ...`, a named function
