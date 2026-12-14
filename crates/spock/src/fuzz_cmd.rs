@@ -1,4 +1,4 @@
-//! `spock fuzz`: built-in differential fuzzer for the Spock compiler & checking engines.
+//! `spock x fuzz`: built-in differential fuzzer for the Spock compiler & checking engines.
 //!
 //! Synthesizes diverse, well-typed `.spock` specifications (or mutates an existing corpus)
 //! and cross-checks multiple engines for exact semantic agreement:

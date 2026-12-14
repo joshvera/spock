@@ -86,11 +86,6 @@ enum Command {
     /// relational actions into functional Spock actions, and applies semantics-preserving
     /// optimizations.
     Migrate(migrate_cmd::MigrateArgs),
-    /// Differential fuzzer: cross-check JIT vs VM, 1w vs Nw, exact vs COI+POR, GPU, and SMT.
-    ///
-    /// Synthesizes well-typed `.spock` specs from scratch (or mutates a corpus of `.spock`
-    /// files) and shrinks any disagreement or engine panic into a minimal reproducer.
-    Fuzz(fuzz_cmd::FuzzArgs),
     /// Format .spock files; without paths, recursively format ./spec.
     ///
     /// Use --check for CI, or - to format stdin to stdout. Invalid source is never written.
@@ -169,7 +164,6 @@ fn main() -> ExitCode {
         Some(Command::Trace(args)) => trace::run(args),
         Some(Command::Lint(args)) => lint_cmd::run(args),
         Some(Command::Migrate(args)) => migrate_cmd::run(args),
-        Some(Command::Fuzz(args)) => fuzz_cmd::run(args),
         Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Daemon(args)) => daemon_cmd::run(args),
         Some(Command::Mcp(args)) => mcp_cmd::run(args),
