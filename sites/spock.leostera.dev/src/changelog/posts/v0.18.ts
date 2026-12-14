@@ -9,35 +9,122 @@ export const V0_18: ReleasePost = {
   dateLabel: 'Dec. 14, 2026',
   title: 'Closing the loop on formal verification with agents',
   summary:
-    'Spock 0.18.0 closes the end-to-end verification loop for humans and coding agents: #1 speed on the 158-spec TLA+ Arena, universal WASI deterministic simulation (spock test), TLA+/Quint migration (spock migrate), spock lint, unified spock daemon + 16-tool spock mcp, and host OOM protection.',
+    'Spock 0.18.0 lets you and your coding agents close the verification loop end to end: test real production code deterministically (spock test), drive checks and proofs over spock mcp and a warm spock daemon, catch spec bugs early (spock lint), migrate TLA+ and Quint specs (spock migrate), check 158 real specs faster than any exact TLA+ checker, and explore safely without OOMing your laptop.',
   ogImage: 'https://spock.leostera.dev/og/v0.18.png',
   intro: [
-    'Spock 0.18.0 is out. Most formal tools stop at a green checkmark on a toy model and leave you — or your coding agent — to hope the real implementation agrees. This release closes that loop end to end: migrate existing specs (`spock migrate`), lint modeling mistakes (`spock lint`), check designs fast enough to stay in flow, test production code in a deterministic WASI sandbox (`spock test`), and drive every step through a unified `spock daemon` and 16-tool `spock mcp` server.',
-    'Along the way, Spock became the **fastest exact-state TLA+ model checker** on the 158 real-world specifications of the TLA+ Arena leaderboard — finishing the entire corpus in **21.33 s** on multiple cores and **89.23 s** on a single core, with exact TLC state-count parity on all 158 specs and automatic host OOM protection so an unbounded model never freezes your machine.',
+    'Spock 0.18.0 is out. Formal specs are usually disconnected from the code you ship: a model passes in isolation, and then you — or your coding agent — are left hoping the implementation actually matches it. This release closes that loop. You can now check a design in milliseconds, catch modeling mistakes early, test your real production code against the spec under injected faults, and let coding agents drive every step directly.',
+    'Everything in 0.18 is built to keep that loop tight enough to use on every change: deterministic simulation testing (`spock test`), a 16-tool MCP server backed by a warm local daemon (`spock mcp` + `spock daemon`), spec linting (`spock lint`), automatic TLA+ and Quint migration (`spock migrate`), **#1 exact-state speed** across all 158 real-world specs of the TLA+ Arena (**21.33 s** multi-core / **89.23 s** single-core), and automatic host OOM protection so an unbounded model never freezes your machine.',
     'If you already have Spock installed, you can upgrade to 0.18.0 with:',
   ],
   installCmd: 'curl -fsSL https://spock.leostera.dev/install.sh | sh',
   sections: [
     {
-      id: 'fastest-checker',
-      heading: '#1 on the 158-spec TLA+ Arena leaderboard',
+      id: 'wasi-dst',
+      heading: 'Test real production code against your spec with spock test',
       blocks: [
         {
           kind: 'p',
-          text: 'Real protocols stress very different parts of a model checker. Some spend almost all their time hashing small bit-packed records; others churn through nested maps, sets, and quantified action loops. In 0.18, we spent thirteen focused rounds tightening the CPU engine without relaxing exact canonical state storage or changing a single answer:',
+          text: 'Model checking tells you your *design* holds. It cannot tell you whether your implementation dropped a lock, misordered a retry, or corrupted a write-ahead log on power loss. **`spock test`** closes that gap by letting you put executable `test` blocks right next to your models and run real code across hundreds of deterministic seeds, schedules, and injected faults.',
+        },
+        {
+          kind: 'p',
+          text: 'Pick whichever mode fits your stack:',
         },
         {
           kind: 'bullets',
           items: [
-            '*Faster state hashing:* replaced byte-by-byte mixing with a 128-bit wyhash fold and 4-lane unrolling for wider states.',
-            '*Synchronous Tier-1 promotion:* tiny specs finish immediately in the interpreter with zero JIT startup cost, while larger models promote to Cranelift native machine code right away.',
-            '*Direct JIT helpers:* pure helper calls inside hot transitions pass values directly without setting up frame or error-channel plumbing.',
-            '*L1-friendly small-state table:* a cache-line-aligned `SmallL1` front table keeps compact states hot in L1 cache before spilling to the main seen set.',
+            '*Universal WASI simulation (`mode = dst`):* compile your service to WASI (from Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, or C) and run it inside a deterministic sandbox. Clocks, filesystems, networks, and SQLite all run under a controlled seed — so Spock can inject torn writes, crashes, partitions, packet drops, and reordering, then replay any failure byte-for-byte.',
+            '*Model-driven testing (`mode = drive`):* point Spock at any executable speaking line-delimited JSON. Spock steers your code toward unexplored states, probes actions that *should* be rejected, and shrinks any bug down to a minimal reproducing trace automatically.',
           ],
         },
         {
+          kind: 'code',
+          lang: 'spock',
+          caption: 'Declare deterministic simulation or model-driven tests right next to the model',
+          code: `test ledger_drive {
+    model = conserved;
+    mode = drive;               // or \`dst\` for deterministic WASI simulation
+    runtime = bun;              // rust | js | bun | node | python | ruby | go | beam | exec
+    entry = "driver/ledger.ts";
+    strategy = coverage;
+    seeds = 50;
+    steps = 30;
+    faults = { drop: 10, reorder: 20 };
+    shrink = true;
+    coverage = strict;
+    expect = ok;
+}`,
+        },
+        {
           kind: 'p',
-          text: 'On Apple M4 Pro with caching disabled, Spock finishes the full 158-spec [tlaplus/Examples](https://github.com/tlaplus/Examples) corpus ahead of `ttla 0.12.0` in both multi-core and single-worker runs:',
+          text: 'Already have a test suite? Keep running Jest, Vitest, Go, pytest, Ruby, Elixir, Erlang, Gleam, Kotlin, C#, or Swift as usual and pipe observed NDJSON traces straight into `spock trace <spec> - --json` for conformance checking.',
+        },
+      ],
+    },
+    {
+      id: 'agents-daemon',
+      heading: 'Built for coding agents: spock mcp, a warm daemon, and a cleaner CLI',
+      blocks: [
+        {
+          kind: 'p',
+          text: 'When a coding agent edits a protocol or fixes a bug, waiting on cold startups or parsing ad-hoc terminal output breaks the loop. **`spock mcp`** gives agents 16 structured tools over stdio — covering model checking, SMT proofs, linting, TLA+/Quint migration, trace validation, formatting, and live session stepping — so an agent can verify its own changes before asking you to review them.',
+        },
+        {
+          kind: 'p',
+          text: 'Underneath, **`spock daemon`** (`start`, `status`, `watch`, `stop`) replaces the old separate `spockd` binary. One binary keeps your compiled models warm in memory and pre-warms edits on save, so editor diagnostics, test-runner plugins, and agent tool calls answer in milliseconds instead of recompiling from scratch.',
+        },
+        {
+          kind: 'p',
+          text: 'We also tightened the CLI down to 12 clear commands so both humans and agents spend less time guessing flags: default reductions are always on (`--exact` turns them off when you want unreduced TLC state counts), redundant commands are gone, and low-level diagnostics live out of the way under `spock x`.',
+        },
+      ],
+    },
+    {
+      id: 'lint',
+      heading: 'Catch subtle spec mistakes early with spock lint',
+      blocks: [
+        {
+          kind: 'p',
+          text: 'Some of the costliest modeling mistakes still pass `spock check` — an invariant that is vacuously true, an action that can never fire, a shadowed variable, or an unbounded counter that silently balloons your state space. **`spock lint`** flags these patterns before you trust a false green check and prints concrete fix hints.',
+        },
+        {
+          kind: 'p',
+          text: 'The same checks run everywhere you work: in the terminal (`spock lint`), live in your editor (`spock lsp`), and automatically as a tool in `spock mcp`.',
+        },
+      ],
+    },
+    {
+      id: 'migrate',
+      heading: 'Bring existing TLA+ and Quint specs over with spock migrate',
+      blocks: [
+        {
+          kind: 'p',
+          text: 'If you already maintain TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`) models, you don’t have to rewrite them by hand to try Spock. **`spock migrate`** translates them into readable, statically typed `.spock` — inferring struct, enum, range, and map types and turning primed formulas and `UNCHANGED` clauses into clean record updates.',
+        },
+        {
+          kind: 'code',
+          lang: 'terminal',
+          caption: 'Translate a TLA+ spec and verify exact state parity immediately',
+          code: `$ spock migrate TwoPhase.tla TwoPhase.cfg -o two_phase.spock
+$ spock check two_phase.spock --exact`,
+        },
+        {
+          kind: 'p',
+          text: 'Every single one of the 158 real-world specs in the TLA+ Arena migrates cleanly and matches TLC state-for-state — so you can bring existing specs straight into `spock check`, `spock lint`, and `spock test` on day one.',
+        },
+      ],
+    },
+    {
+      id: 'fastest-checker',
+      heading: 'Fast enough to stay in flow: #1 on the 158-spec TLA+ Arena',
+      blocks: [
+        {
+          kind: 'p',
+          text: 'Speed is what turns formal verification from an overnight CI job into something you — and your agent — run after every edit. In 0.18, tiny specs finish immediately with zero compilation overhead while large models hit native machine speed right away, without relaxing exact canonical state storage or changing a single semantic answer.',
+        },
+        {
+          kind: 'p',
+          text: 'Across all 158 real-world specifications in [tlaplus/Examples](https://github.com/tlaplus/Examples), Spock 0.18.0 now finishes ahead of `ttla 0.12.0` on both multi-core and single-worker runs with exact TLC parity on every spec:',
         },
         {
           kind: 'table',
@@ -52,7 +139,7 @@ export const V0_18: ReleasePost = {
         },
         {
           kind: 'p',
-          text: 'Compared against Spock 0.17.0 on our 9-spec single-threaded regression suite, 0.18.0 is **1.26× faster** (geometric mean), reaching **1.49×** on `btree.spock` and **1.43×** on `allocator_implementation.spock`:',
+          text: 'On our 9-spec single-threaded regression suite, 0.18.0 is **1.26× faster** than 0.17.0 overall, with up to **1.49×** speedups on data-structure and allocator models:',
         },
         {
           kind: 'table',
@@ -74,112 +161,20 @@ export const V0_18: ReleasePost = {
       ],
     },
     {
-      id: 'wasi-dst',
-      heading: 'Deterministic simulation testing with spock test',
-      blocks: [
-        {
-          kind: 'p',
-          text: 'Model checking tells you your *design* holds. It cannot tell you whether your implementation dropped a lock, misordered a retry, or corrupted a write-ahead log on power loss. In 0.18, **`spock test`** lets you declare executable `test` blocks right beside your models and run them deterministically across seeds, schedules, and injected faults.',
-        },
-        {
-          kind: 'p',
-          text: 'There are two modes depending on how your code is built:',
-        },
-        {
-          kind: 'bullets',
-          items: [
-            '*Universal WASI DST (`mode = dst`):* compile your service to WASI Preview 1 (from Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, or C) and run it inside `spock-dst-wasm`. Every clock tick, disk write, network packet, and SQLite query goes through a deterministic host that can inject torn writes, crashes, partitions, drops, and reordering — then replay any failure byte-for-byte.',
-            '*Model-driven stdio testing (`mode = drive`):* point Spock at any executable speaking line-delimited JSON. Spock drives actions using coverage-guided exploration, probes actions that *should* be refused, and shrinks any counterexample down to a minimal failing trace with `ddmin`.',
-          ],
-        },
-        {
-          kind: 'code',
-          lang: 'spock',
-          caption: 'Declare deterministic simulation or model-driven tests right next to the model',
-          code: `test ledger_drive {
-    model = conserved;
-    mode = drive;               // or \`dst\` (universal WASI / native Rust DST)
-    runtime = bun;              // rust | js | bun | node | python | ruby | go | beam | exec
-    entry = "driver/ledger.ts";
-    strategy = coverage;
-    seeds = 50;
-    steps = 30;
-    faults = { drop: 10, reorder: 20 };
-    shrink = true;
-    coverage = strict;
-    expect = ok;
-}`,
-        },
-        {
-          kind: 'p',
-          text: 'Existing test-suite integrations stay first-class. If you already test with Jest, Vitest, Go, pytest, Ruby, Elixir, Erlang, Gleam, Kotlin, C#, or Swift, keep your suite and pipe observed NDJSON traces straight into `spock trace <spec> - --json`.',
-        },
-      ],
-    },
-    {
-      id: 'migrate',
-      heading: 'Migrating TLA+ and Quint specs with spock migrate',
-      blocks: [
-        {
-          kind: 'p',
-          text: 'If your team already has TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`) models, you no longer have to port them by hand. **`spock migrate`** parses TLA+ and Quint into idiomatic, statically typed `.spock` — inferring struct, enum, range, and map types, turning primed formulas and `UNCHANGED` clauses into clean record updates, and preserving exact model semantics.',
-        },
-        {
-          kind: 'code',
-          lang: 'terminal',
-          caption: 'Translate a TLA+ spec and its .cfg file into typed .spock',
-          code: `$ spock migrate TwoPhase.tla TwoPhase.cfg -o two_phase.spock
-$ spock check two_phase.spock --exact`,
-        },
-        {
-          kind: 'p',
-          text: 'We hardened `spock migrate` against all 158 real-world specs in the TLA+ Arena leaderboard until every single one migrated cleanly and matched TLC state-for-state. The core compiler crates (`spock_syntax`, `spock_types`, `spock_ir`, `spock_engine`) stay strictly `.spock`-only; all migration code lives in the new `spock_migrate` crate.',
-        },
-      ],
-    },
-    {
-      id: 'lint',
-      heading: 'Catching modeling mistakes early with spock lint',
-      blocks: [
-        {
-          kind: 'p',
-          text: 'Some of the worst spec bugs still pass `spock check` — an invariant that is vacuously true, an action that can never fire, a shadowed binding, or an unbounded counter that quietly blows up the state space. **`spock lint`** combines static analysis with lightweight state-space checks to flag these patterns and suggest concrete fixes.',
-        },
-        {
-          kind: 'p',
-          text: 'The same lint engine runs in the CLI (`spock lint`), inside your editor via `spock lsp`, and as a tool in `spock mcp`.',
-        },
-      ],
-    },
-    {
-      id: 'daemon-cli',
-      heading: 'One binary, a unified daemon, and a smaller CLI',
-      blocks: [
-        {
-          kind: 'p',
-          text: 'Spock 0.18 drops the separate `spockd` executable. Everything now lives under a single `spock` binary, and **`spock daemon`** (`start`, `status`, `watch`, `stop`, `serve`) manages the warm Cranelift JIT cache, watches `.spock` files for edits, and serves background checks across your editor and test runners.',
-        },
-        {
-          kind: 'p',
-          text: 'For coding agents, **`spock mcp`** exposes 16 tools over stdio covering checking, proofs, linting, migration, trace validation, formatting, and daemon status. At the same time, we trimmed the top-level CLI down to 12 focused commands — removing redundant `spock generate` and `spock trace drive`, dropping no-op flags (`--coi`, `--por`, `--reduce`), and moving internal diagnostics (`ir`, `types`, `dump-smt`, `memory`) under a hidden `spock x` toolbox.',
-        },
-      ],
-    },
-    {
       id: 'oom-gpu',
-      heading: 'Host OOM protection and Metal GPU hardening',
+      heading: 'Never freeze your machine: host OOM protection and GPU reliability',
       blocks: [
         {
           kind: 'p',
-          text: 'Exploring a huge or accidentally unbounded model should *never* freeze your laptop or wake the OS OOM killer. Spock 0.18 enforces an automatic host RAM safety floor — reserving 10% of host memory (clamped between 512 MiB and 4 GiB) — across CPU search, Apple Silicon Metal GPU search (capped at 85% of the GPU working set), and `spock daemon`.',
+          text: 'Exploring a large or accidentally unbounded model should *never* lock up your laptop or trigger the OS OOM killer — especially when an agent is iterating autonomously. Spock 0.18 automatically reserves a host RAM safety floor (10% of RAM, clamped between 512 MiB and 4 GiB) across CPU search, Apple Silicon Metal GPU search, and `spock daemon`.',
         },
         {
           kind: 'p',
-          text: 'You can also set an explicit cap with **`--max-memory`** or `$SPOCK_MAX_MEMORY` (for example `16G`, `4096M`, or `75%`). When a run hits the ceiling, Spock stops cleanly in milliseconds with exit code `150` and `Out of available memory`, without polluting the result cache. You can inspect live host memory readings anytime via `spock x memory`.',
+          text: 'Need a tighter ceiling on a shared machine or CI runner? Pass **`--max-memory`** or set `$SPOCK_MAX_MEMORY` (for example `16G`, `4096M`, or `75%`). When a run hits its budget, Spock stops cleanly in milliseconds with exit code `150` and `Out of available memory`, without caching a partial result.',
         },
         {
           kind: 'p',
-          text: 'Finally, we fixed a cycle in recursive call-argument unrolling during Metal GPU lowering. `MCbtree --gpu` now completes in 0.70 s instead of hanging, and all 158 Arena specs complete cleanly under `--gpu`.',
+          text: 'Metal GPU search also handles recursive helpers cleanly now: `MCbtree --gpu` finishes in 0.70 s instead of hanging, and all 158 Arena specs complete cleanly under `--gpu`.',
         },
       ],
     },
