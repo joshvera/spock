@@ -7231,14 +7231,7 @@ impl<'a> Lowerer<'a> {
                     let saved_scopes = std::mem::take(&mut b.scopes);
                     b.enter();
                     let res = self.in_unit(unit, |this| {
-                        this.temporal_in(
-                            b,
-                            &item.body.tail,
-                            state,
-                            depth + 1,
-                            around,
-                            changes,
-                        )
+                        this.temporal_in(b, &item.body.tail, state, depth + 1, around, changes)
                     });
                     b.scopes = saved_scopes;
                     res
@@ -7246,9 +7239,8 @@ impl<'a> Lowerer<'a> {
                 Some(Callable::Formula { item, fairness: true, unit }) => {
                     let saved_scopes = std::mem::take(&mut b.scopes);
                     b.enter();
-                    let res = self.in_unit(unit, |this| {
-                        this.fair(b, &item.body.tail, state, depth + 1)
-                    });
+                    let res =
+                        self.in_unit(unit, |this| this.fair(b, &item.body.tail, state, depth + 1));
                     b.scopes = saved_scopes;
                     res
                 }

@@ -730,14 +730,28 @@ impl<'p> CoiAnalyzer<'p> {
             Step::Stop | Step::Random { .. } => {}
             Step::Bind { action, then, .. } => {
                 stack.push(*action);
-                self.mark_ghost_only_step(then, state_locals, state_fields, local_defs, conds, stack);
+                self.mark_ghost_only_step(
+                    then,
+                    state_locals,
+                    state_fields,
+                    local_defs,
+                    conds,
+                    stack,
+                );
             }
             Step::Yield(e) => {
                 self.mark_ghost_only_yield_expr(e, state_locals, state_fields, local_defs, conds);
             }
             Step::Let { local, value, then } => {
                 let prev = local_defs.insert(*local, value);
-                self.mark_ghost_only_step(then, state_locals, state_fields, local_defs, conds, stack);
+                self.mark_ghost_only_step(
+                    then,
+                    state_locals,
+                    state_fields,
+                    local_defs,
+                    conds,
+                    stack,
+                );
                 if let Some(old) = prev {
                     local_defs.insert(*local, old);
                 } else {
@@ -745,24 +759,59 @@ impl<'p> CoiAnalyzer<'p> {
                 }
             }
             Step::OneOf { then, .. } => {
-                self.mark_ghost_only_step(then, state_locals, state_fields, local_defs, conds, stack);
+                self.mark_ghost_only_step(
+                    then,
+                    state_locals,
+                    state_fields,
+                    local_defs,
+                    conds,
+                    stack,
+                );
             }
             Step::Any(bs) => {
                 for b in bs {
-                    self.mark_ghost_only_step(b, state_locals, state_fields, local_defs, conds, stack);
+                    self.mark_ghost_only_step(
+                        b,
+                        state_locals,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        stack,
+                    );
                 }
             }
             Step::If { cond, then, otherwise } => {
                 conds.push((cond, true));
-                self.mark_ghost_only_step(then, state_locals, state_fields, local_defs, conds, stack);
+                self.mark_ghost_only_step(
+                    then,
+                    state_locals,
+                    state_fields,
+                    local_defs,
+                    conds,
+                    stack,
+                );
                 conds.pop();
                 conds.push((cond, false));
-                self.mark_ghost_only_step(otherwise, state_locals, state_fields, local_defs, conds, stack);
+                self.mark_ghost_only_step(
+                    otherwise,
+                    state_locals,
+                    state_fields,
+                    local_defs,
+                    conds,
+                    stack,
+                );
                 conds.pop();
             }
             Step::Match { arms, .. } => {
                 for (_, b) in arms {
-                    self.mark_ghost_only_step(b, state_locals, state_fields, local_defs, conds, stack);
+                    self.mark_ghost_only_step(
+                        b,
+                        state_locals,
+                        state_fields,
+                        local_defs,
+                        conds,
+                        stack,
+                    );
                 }
             }
         }
@@ -841,9 +890,9 @@ impl<'p> CoiAnalyzer<'p> {
                     depth + 1,
                 )
             }
-            ExprKind::Int(c) => conds.iter().any(|&(cond, branch)| {
-                self.cond_excludes_int(cond, branch, idx, *c, state_locals)
-            }),
+            ExprKind::Int(c) => conds
+                .iter()
+                .any(|&(cond, branch)| self.cond_excludes_int(cond, branch, idx, *c, state_locals)),
             ExprKind::Bool(b) => conds.iter().any(|&(cond, branch)| {
                 self.cond_excludes_bool(cond, branch, idx, *b, state_locals)
             }),
@@ -870,9 +919,7 @@ impl<'p> CoiAnalyzer<'p> {
                 self.cond_excludes_int(a, true, idx, c, state_locals)
                     || self.cond_excludes_int(b, true, idx, c, state_locals)
             }
-            ExprKind::Binary(op, lhs, rhs)
-                if self.is_self_field_expr(lhs, idx, state_locals) =>
-            {
+            ExprKind::Binary(op, lhs, rhs) if self.is_self_field_expr(lhs, idx, state_locals) => {
                 let ExprKind::Int(k) = rhs.kind else {
                     return false;
                 };
@@ -1022,7 +1069,13 @@ impl<'p> CoiAnalyzer<'p> {
             }
             ExprKind::If { cond, then, otherwise } => {
                 conds.push((cond, true));
-                self.mark_ghost_only_yield_expr(then, state_locals, state_fields, local_defs, conds);
+                self.mark_ghost_only_yield_expr(
+                    then,
+                    state_locals,
+                    state_fields,
+                    local_defs,
+                    conds,
+                );
                 conds.pop();
                 conds.push((cond, false));
                 self.mark_ghost_only_yield_expr(
@@ -1036,7 +1089,13 @@ impl<'p> CoiAnalyzer<'p> {
             }
             ExprKind::Let { local, value, body } => {
                 let prev = local_defs.insert(*local, value);
-                self.mark_ghost_only_yield_expr(body, state_locals, state_fields, local_defs, conds);
+                self.mark_ghost_only_yield_expr(
+                    body,
+                    state_locals,
+                    state_fields,
+                    local_defs,
+                    conds,
+                );
                 if let Some(old) = prev {
                     local_defs.insert(*local, old);
                 } else {

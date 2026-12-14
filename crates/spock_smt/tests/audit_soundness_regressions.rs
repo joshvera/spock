@@ -407,12 +407,18 @@ model m {
     let no_coi = engine_check(&prog, &EngineOptions { coi: false, ..EngineOptions::default() });
     let with_coi = engine_check(&prog, &EngineOptions { coi: true, ..EngineOptions::default() });
     assert!(
-        matches!(no_coi.outcome, EngineOutcome::InvariantViolated { .. } | EngineOutcome::Error { .. }),
+        matches!(
+            no_coi.outcome,
+            EngineOutcome::InvariantViolated { .. } | EngineOutcome::Error { .. }
+        ),
         "expected failure without COI, got: {:?}",
         no_coi.outcome
     );
     assert!(
-        matches!(with_coi.outcome, EngineOutcome::InvariantViolated { .. } | EngineOutcome::Error { .. }),
+        matches!(
+            with_coi.outcome,
+            EngineOutcome::InvariantViolated { .. } | EngineOutcome::Error { .. }
+        ),
         "expected failure with COI (fn return Range type must not be trusted), got: {:?}",
         with_coi.outcome
     );
@@ -621,12 +627,12 @@ model m {
 "#;
     let prog = load_abstract(src, "m");
     let res = prove(&prog, &ProveOptions::default());
-    assert!(
-        matches!(res.outcome, ProveOutcome::Failed { .. }),
-        "invariant must fail: {res:#?}"
+    assert!(matches!(res.outcome, ProveOutcome::Failed { .. }), "invariant must fail: {res:#?}");
+    let triaged = triage_failure_ctis(
+        &prog,
+        &res,
+        &TriageOptions { max_depth: 6, ..TriageOptions::default() },
     );
-    let triaged =
-        triage_failure_ctis(&prog, &res, &TriageOptions { max_depth: 6, ..TriageOptions::default() });
     assert!(
         triaged.iter().any(|r| matches!(r, Some(CtiReachability::Reachable { .. }))),
         "CTI triage must find Reachable when next needs 2 abstract atoms absent from fields/args, got: {triaged:?}"
@@ -931,10 +937,7 @@ model m {
         .expect_err("lib::Red must NOT resolve to local Here::Red");
     let _ = std::fs::remove_dir_all(&dir);
     let msg = errs.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n");
-    assert!(
-        msg.contains("lib::Red"),
-        "expected unknown lib::Red diagnostic, got: {msg}"
-    );
+    assert!(msg.contains("lib::Red"), "expected unknown lib::Red diagnostic, got: {msg}");
 }
 
 #[test]
@@ -1037,4 +1040,3 @@ model m {
         rep.distinct
     );
 }
-

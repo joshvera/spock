@@ -3541,8 +3541,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         && !mentions_local(&xs[1], acc)
                 }
                 ExprKind::Binary(BinOp::Concat, lhs, rhs) => {
-                    matches!(lhs.kind, ExprKind::Local(l) if l == acc)
-                        && !mentions_local(rhs, acc)
+                    matches!(lhs.kind, ExprKind::Local(l) if l == acc) && !mentions_local(rhs, acc)
                 }
                 ExprKind::If { cond, then, otherwise } => {
                     !mentions_local(cond, acc)
@@ -3638,7 +3637,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let done = self.label();
         self.place(top);
         self.inlined += 1;
-        let res = self.emit_tail_body(&func.body, f, &param_regs, seq_acc, top, done, dst, &mut sub);
+        let res =
+            self.emit_tail_body(&func.body, f, &param_regs, seq_acc, top, done, dst, &mut sub);
         self.inlined -= 1;
         res?;
         self.place(done);
@@ -3757,7 +3757,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     let next = self.label();
                     let mut arm_scope = scope.clone();
                     self.pattern(pat, v, scrutinee.ty, &mut arm_scope, next)?;
-                    self.emit_tail_body(arm, f, param_regs, seq_acc, top, done, dst, &mut arm_scope)?;
+                    self.emit_tail_body(
+                        arm,
+                        f,
+                        param_regs,
+                        seq_acc,
+                        top,
+                        done,
+                        dst,
+                        &mut arm_scope,
+                    )?;
                     self.place(next);
                 }
                 self.fail("no arm of the match matched");

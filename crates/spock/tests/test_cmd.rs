@@ -784,7 +784,11 @@ for line in sys.stdin:
             "--json",
         ],
     );
-    assert_eq!(max_one.code, 0, "--seed-start u64::MAX --seeds 1 must run 1 seed: {}", max_one.stdout);
+    assert_eq!(
+        max_one.code, 0,
+        "--seed-start u64::MAX --seeds 1 must run 1 seed: {}",
+        max_one.stdout
+    );
     let m1_res: Vec<Value> = serde_json::from_str(&max_one.stdout).unwrap();
     assert_eq!(m1_res[0]["seeds_run"], 1);
 
@@ -812,15 +816,7 @@ for line in sys.stdin:
     // 5. Local `--snapshot` rejected cleanly with exit code 2.
     let snap = run_spock(
         dir.path(),
-        &[
-            "test",
-            "spec/audit.spock",
-            "--test",
-            "case_a_extra",
-            "--snapshot",
-            "snap-123",
-            "--json",
-        ],
+        &["test", "spec/audit.spock", "--test", "case_a_extra", "--snapshot", "snap-123", "--json"],
     );
     assert_eq!(snap.code, 2, "local --snapshot must be rejected: {}", snap.stderr);
     assert!(snap.stderr.contains("--snapshot"), "stderr: {}", snap.stderr);

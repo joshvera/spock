@@ -475,21 +475,14 @@ model m { init = State::init; next = State::stay; }
 fn json_duplicate_key_check_handles_escaped_and_unescaped_keys_and_memoized_paths() {
     let program = lost_update();
     // Unescaped duplicate key must fail.
-    let err = spock_types::trace(
-        &program,
-        "dup.jsonl",
-        "{\"state\":{\"x\":0,\"x\":1}}\n",
-    )
-    .expect_err("duplicate unescaped key must fail");
+    let err = spock_types::trace(&program, "dup.jsonl", "{\"state\":{\"x\":0,\"x\":1}}\n")
+        .expect_err("duplicate unescaped key must fail");
     assert!(err[0].message.contains("duplicate JSON key `x`"), "{}", err[0].message);
 
     // Escaped duplicate key (`\u0078` == `x`) must still decode and fail.
-    let err = spock_types::trace(
-        &program,
-        "dup_esc.jsonl",
-        "{\"state\":{\"x\":0,\"\\u0078\":1}}\n",
-    )
-    .expect_err("duplicate escaped key must fail");
+    let err =
+        spock_types::trace(&program, "dup_esc.jsonl", "{\"state\":{\"x\":0,\"\\u0078\":1}}\n")
+            .expect_err("duplicate escaped key must fail");
     assert!(err[0].message.contains("duplicate JSON key `x`"), "{}", err[0].message);
 
     // Repeated dotted/indexed keys across multiple events reuse memoized paths cleanly.

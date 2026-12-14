@@ -82,8 +82,6 @@ def main():
         p_red = 0
 
         for mode, flag in [
-            ("coi", ["--coi", "--no-por"]),
-            ("por", ["--no-coi", "--por"]),
             ("default", []),
         ]:
             res = run_one(spock, spec, model, flag, args.timeout)

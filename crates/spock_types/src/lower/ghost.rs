@@ -130,7 +130,14 @@ fn compute_ghost_info(p: &Program, steps_to_ids: &HashSet<ActionId>) -> GhostInf
                         let mut reads = false;
                         let mut calls = Vec::new();
                         let mut ctors = Vec::new();
-                        scan_fn_expr(p, &steps_to_ghost, arm_body, &mut reads, &mut calls, &mut ctors);
+                        scan_fn_expr(
+                            p,
+                            &steps_to_ghost,
+                            arm_body,
+                            &mut reads,
+                            &mut calls,
+                            &mut ctors,
+                        );
                         if reads {
                             ghost_ctors.insert((*tid, *ci));
                         }

@@ -116,12 +116,8 @@ pub(crate) fn select(selection: &Selection, color: bool) -> Result<Vec<Case>, Se
 /// The selected models of `file`, or the problem that keeps it from having any.
 fn file_cases(file: &SpecFile, selection: &Selection, color: bool) -> Vec<Case> {
     let spec = specs::display_path(file.path());
-    let case = |source: Arc<str>, parsed, subject| Case {
-        spec: spec.clone(),
-        source,
-        parsed,
-        subject,
-    };
+    let case =
+        |source: Arc<str>, parsed, subject| Case { spec: spec.clone(), source, parsed, subject };
     let source: Arc<str> = match std::fs::read_to_string(file.path()) {
         Ok(source) => source.into(),
         Err(err) => {

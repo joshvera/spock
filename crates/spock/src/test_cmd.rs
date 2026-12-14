@@ -271,14 +271,8 @@ pub fn run(args: TestArgs) -> ExitCode {
         {
             let steps = args.steps.unwrap_or(item.test.steps);
             let spec_str = item.spec.to_string_lossy();
-            res.replay = Some(format_replay(
-                &spec_str,
-                &item.test.name,
-                seed,
-                steps,
-                is_local,
-                &args,
-            ));
+            res.replay =
+                Some(format_replay(&spec_str, &item.test.name, seed, steps, is_local, &args));
         } else {
             res.replay = None;
         }

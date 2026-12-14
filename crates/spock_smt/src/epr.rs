@@ -1288,8 +1288,10 @@ fn count_expr_bounds(
                         // A finite concrete universal quantifier `∀x: C. body(x)` expands into
                         // `|C|` concrete instantiations, so any inner existential witnesses over
                         // `Abstract` sorts must be counted once per instantiation of `C`.
-                        concrete_univ_mult = concrete_univ_mult
-                            .and_then(|acc| concrete_ty_cardinality(program, binder_ty).and_then(|c| acc.checked_mul(c)));
+                        concrete_univ_mult = concrete_univ_mult.and_then(|acc| {
+                            concrete_ty_cardinality(program, binder_ty)
+                                .and_then(|c| acc.checked_mul(c))
+                        });
                     }
                 }
                 if let Domain::Set(se) = dom
@@ -1415,10 +1417,10 @@ fn count_expr_bounds(
             }
             if !is_identity && !pos && !next_univ {
                 let mut body_bounds = FxHashMap::default();
-                let ok = filter
-                    .as_ref()
-                    .is_none_or(|f| count_expr_bounds(program, f, pos, next_univ, &mut body_bounds))
-                    && count_stored_value_bounds(program, value, next_univ, &mut body_bounds);
+                let ok =
+                    filter.as_ref().is_none_or(|f| {
+                        count_expr_bounds(program, f, pos, next_univ, &mut body_bounds)
+                    }) && count_stored_value_bounds(program, value, next_univ, &mut body_bounds);
                 ok && merge_scaled_bounds(bounds, &body_bounds, concrete_univ_mult)
             } else {
                 filter
@@ -1465,11 +1467,7 @@ fn concrete_ty_cardinality(program: &Program, ty: Ty) -> Option<usize> {
                 ExprKind::Int(v) => v,
                 _ => return None,
             };
-            if b < a {
-                Some(0)
-            } else {
-                usize::try_from(b.checked_sub(a)?.checked_add(1)?).ok()
-            }
+            if b < a { Some(0) } else { usize::try_from(b.checked_sub(a)?.checked_add(1)?).ok() }
         }
         Type::Tuple(tys) => {
             let mut acc = 1usize;
@@ -1480,11 +1478,7 @@ fn concrete_ty_cardinality(program: &Program, ty: Ty) -> Option<usize> {
         }
         Type::Set(et) => {
             let n = concrete_ty_cardinality(program, *et)?;
-            if n >= usize::BITS as usize {
-                None
-            } else {
-                1usize.checked_shl(n as u32)
-            }
+            if n >= usize::BITS as usize { None } else { 1usize.checked_shl(n as u32) }
         }
         Type::Map(kt, vt) => {
             let k = concrete_ty_cardinality(program, *kt)?;
