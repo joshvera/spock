@@ -1392,8 +1392,8 @@ fn load_or_compile_component(engine: &Engine, wasm_path: &Path) -> Result<(Compo
         }
     }
 
-    let wasm_bytes = fs::read(wasm_path)
-        .with_context(|| format!("failed to read {}", wasm_path.display()))?;
+    let wasm_bytes =
+        fs::read(wasm_path).with_context(|| format!("failed to read {}", wasm_path.display()))?;
     let key = crate::cwasm_cache_key(
         engine,
         &wasm_bytes,
@@ -1554,10 +1554,8 @@ mod tests {
 
     #[test]
     fn p2_component_detection_and_cwasm_precompile_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "spock-dst-wasm-p2-cwasm-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir()
+            .join(format!("spock-dst-wasm-p2-cwasm-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let core_path = dir.join("core.wasm");
         let comp_path = dir.join("empty.component.wasm");

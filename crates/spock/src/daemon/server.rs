@@ -31,7 +31,7 @@ use std::os::unix::{
 };
 
 use jsonrpc_core::{Error as RpcError, ErrorCode, IoHandler, Params, Value};
-use notify::{Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use serde_json::json;
 use spock_engine::trace::{
     GenerateOptions, GenerateStrategy, Options as TraceOptions, Outcome as TraceOutcome, Session,
@@ -366,7 +366,9 @@ fn spawn_engine(
         .spawn(move || {
             let watcher =
                 notify::recommended_watcher(move |res: Result<NotifyEvent, notify::Error>| {
-                    if let Ok(event) = res {
+                    if let Ok(event) = res
+                        && is_mutation_event(&event.kind)
+                    {
                         for p in event.paths {
                             if p.extension().and_then(|e| e.to_str()) == Some("spock") {
                                 let _ = watch_tx.send(EngineMsg::FileChanged(p));
@@ -629,12 +631,17 @@ impl EngineState {
             let _ = self.prewarm_spec_file(&canon);
             return;
         }
+        let Ok(fp) = file_fingerprint(&canon) else {
+            return;
+        };
         for key in matching_keys {
+            if self.cache.get(&key).is_some_and(|entry| entry.fingerprint == fp) {
+                continue;
+            }
             let spec_str = key.spec.to_string_lossy().to_string();
             let root_str = key.root.as_ref().map(|r| r.to_string_lossy().to_string());
-            if self
-                .get_or_compile(&spec_str, key.model.as_deref(), root_str.as_deref(), None)
-                .is_ok()
+            if let Ok((_, false)) =
+                self.get_or_compile(&spec_str, key.model.as_deref(), root_str.as_deref(), None)
             {
                 self.prewarmed_count += 1;
             }
@@ -1452,10 +1459,36 @@ fn collect_spock_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Returns true only for filesystem mutations (create/modify/remove).
+///
+/// On Linux `inotify`, `notify` also delivers `EventKind::Access` (`Open` / `Read` /
+/// `Close(NoWrite)`) whenever `spockd` itself or a client reads a watched `.spock` file.
+/// Forwarding access events would trigger an unbounded self-recompilation loop.
+fn is_mutation_event(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_))
+}
+
 fn from_val<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| format!("invalid RPC params: {e}"))
 }
 
 fn to_val<T: serde::Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| format!("encode RPC result: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
+
+    #[test]
+    fn watcher_ignores_read_access_events() {
+        assert!(!is_mutation_event(&EventKind::Access(AccessKind::Open(AccessMode::Any))));
+        assert!(!is_mutation_event(&EventKind::Access(AccessKind::Close(AccessMode::Read))));
+        assert!(!is_mutation_event(&EventKind::Access(AccessKind::Read)));
+        assert!(!is_mutation_event(&EventKind::Other));
+        assert!(is_mutation_event(&EventKind::Create(CreateKind::File)));
+        assert!(is_mutation_event(&EventKind::Modify(ModifyKind::Any)));
+        assert!(is_mutation_event(&EventKind::Remove(RemoveKind::File)));
+    }
 }

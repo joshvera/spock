@@ -110,8 +110,8 @@ fn load_or_compile_module(engine: &Engine, wasm_path: &Path) -> Result<(Module, 
         }
     }
 
-    let wasm_bytes = fs::read(wasm_path)
-        .with_context(|| format!("failed to read {}", wasm_path.display()))?;
+    let wasm_bytes =
+        fs::read(wasm_path).with_context(|| format!("failed to read {}", wasm_path.display()))?;
     let key = cwasm_cache_key(engine, &wasm_bytes, "p1:consume_fuel=true");
 
     let cache_dir = std::env::temp_dir().join("spock-dst-wasm-cache");
@@ -1870,10 +1870,7 @@ fn main() -> Result<()> {
         let out_path = PathBuf::from(&argv[2]);
         if is_wasm_component(&wasm_path) {
             let cwasm_bytes = wasi_p2::precompile_component(&wasm_path, &out_path)?;
-            println!(
-                "{}",
-                json!({ "ok": true, "kind": "component", "cwasm_bytes": cwasm_bytes })
-            );
+            println!("{}", json!({ "ok": true, "kind": "component", "cwasm_bytes": cwasm_bytes }));
             return Ok(());
         }
         let module = Module::from_file(&engine, &wasm_path)
@@ -2202,8 +2199,7 @@ mod tests {
             // fd_write(1, 0, 1, 8)
             0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0x00, 0x1a,
             // if seed == 0 { drop(memory.grow(1)) }
-            0x20, 0x00, 0x50, 0x04, 0x40, 0x41, 1, 0x40, 0x00, 0x1a, 0x0b,
-            0x0b, // end func
+            0x20, 0x00, 0x50, 0x04, 0x40, 0x41, 1, 0x40, 0x00, 0x1a, 0x0b, 0x0b, // end func
         ];
         let mut code = vec![1, body.len() as u8];
         code.extend_from_slice(&body);

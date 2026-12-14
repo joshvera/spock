@@ -189,6 +189,18 @@ jobs:
         with:
           name: spock-linux-x64
           path: ${{ runner.temp }}/spock-bin
+      - name: Install Z3 for runSpockProve integration tests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/z3.zip"
+          curl -q --fail --silent --show-error --location --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" --output "$archive" \
+            https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-x64-glibc-2.39.zip
+          echo "b548bac48ef2452b4e09ea2945cf4b011d5f43fcf39e4799df268ee7e0769d85  $archive" | sha256sum --check --strict
+          unzip -q "$archive" -d "$RUNNER_TEMP/z3"
+          echo "$RUNNER_TEMP/z3/z3-5.4.1-x64-glibc-2.39/bin" >> "$GITHUB_PATH"
       - name: Test vitest-spock against built spock binary
         working-directory: plugins/npm/vitest-spock
         env:
