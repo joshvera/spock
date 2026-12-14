@@ -7,7 +7,7 @@ export const V0_18: ReleasePost = {
   prevTag: 'v0.17.0',
   date: '2026-12-14',
   dateLabel: 'Dec. 14, 2026',
-  title: 'Fastest on the 158-spec TLA+ Arena, universal WASI DST, TLA+/Quint migration, and host OOM protection',
+  title: 'Faster model checking, deterministic simulation, TLA+ migration, and spec linting',
   summary:
     'Spock 0.18.0 takes #1 on the 158-spec TLA+ Arena leaderboard with exact TLC parity, adds universal WASI deterministic simulation testing (spock test), migrates TLA+ and Quint specs with spock migrate, introduces spock lint, unifies spock daemon, and protects your machine from OOMs.',
   ogImage: 'https://spock.leostera.dev/og/v0.18.png',
