@@ -78,8 +78,8 @@ function verificationLoop(): string {
           ${s.link ? `<a class="guide-link" href="${esc(s.link.href)}">${esc(s.link.label)}</a>` : ''}
         </div>`;
     const visual = `<div class="guide-art">
-          <figure class="panel terminal guide-terminal${reversed ? ' is-tilted-right' : ' is-tilted-left'}">
-            <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>${esc(s.chrome)}</span></div>
+          <figure class="panel terminal guide-terminal${reversed ? ' is-tilted-right' : ' is-tilted-left'}" data-term-animate>
+            <div class="chrome"><i></i><i></i><i></i><span>${esc(s.chrome)}</span><button type="button" class="term-replay" data-term-replay aria-label="Replay ${esc(s.name)} terminal animation">↻ Replay</button></div>
             <pre tabindex="0">${paintTerminal(s.text)}</pre>
           </figure>
         </div>`;

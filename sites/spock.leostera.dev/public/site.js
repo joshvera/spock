@@ -825,3 +825,136 @@ for (const stage of document.querySelectorAll('[data-code-stage]')) {
   }
 })();
 
+// ── Landing timeline terminal typing & streaming output animation ─────────
+(() => {
+  const terminals = Array.from(document.querySelectorAll('[data-term-animate]'));
+  if (terminals.length === 0) return;
+
+  const prefersReduced = () =>
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const escHtml = (s) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  const unescHtml = (s) => {
+    const tmp = document.createElement('textarea');
+    tmp.innerHTML = s;
+    return tmp.value;
+  };
+
+  for (const fig of terminals) {
+    const pre = fig.querySelector('pre');
+    if (!pre) continue;
+    const replayBtn = fig.querySelector('[data-term-replay]');
+    const fullHtml = pre.innerHTML;
+    const rawLines = fullHtml.split('\n');
+    const parsed = rawLines.map((html) => {
+      const cmdMatch = html.match(/^<span class="p">\$<\/span> <span class="cmd">([\s\S]*)<\/span>$/);
+      if (cmdMatch) {
+        return { kind: 'cmd', text: unescHtml(cmdMatch[1]), html };
+      }
+      const isDiff =
+        html.includes('class="d"') || html.includes('class="del"') || html.includes('class="add"');
+      const isHighlight =
+        html.includes('class="err"') || html.includes('class="ok"') || html.includes('🖖');
+      return { kind: isDiff ? 'diff' : 'out', html, isHighlight };
+    });
+
+    let runId = 0;
+    let lockedHeight = 0;
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    const play = async () => {
+      const id = ++runId;
+      if (prefersReduced()) {
+        pre.innerHTML = fullHtml;
+        return;
+      }
+      if (!lockedHeight) {
+        lockedHeight = pre.getBoundingClientRect().height;
+        if (lockedHeight > 40) pre.style.minHeight = Math.ceil(lockedHeight) + 'px';
+      }
+
+      const committed = [];
+      const render = (activeLineHtml) => {
+        if (id !== runId) return;
+        const lines = activeLineHtml !== null ? committed.concat([activeLineHtml]) : committed;
+        pre.innerHTML = lines.join('\n');
+      };
+
+      render('<span class="p">$</span> <span class="term-cursor"></span>');
+      await sleep(180);
+      if (id !== runId) return;
+
+      for (let i = 0; i < parsed.length; i++) {
+        if (id !== runId) return;
+        const line = parsed[i];
+        if (line.kind === 'cmd') {
+          if (i > 0 && committed.length > 0) {
+            render('<span class="p">$</span> <span class="term-cursor"></span>');
+            await sleep(260);
+            if (id !== runId) return;
+          }
+          const chars = Array.from(line.text);
+          let typed = '';
+          for (let c = 0; c < chars.length; c++) {
+            typed += chars[c];
+            render(
+              '<span class="p">$</span> <span class="cmd">' +
+                escHtml(typed) +
+                '</span><span class="term-cursor"></span>',
+            );
+            const delay = chars[c] === ' ' ? 42 : 20 + ((c * 7) % 14);
+            await sleep(delay);
+            if (id !== runId) return;
+          }
+          committed.push(line.html);
+          render(null);
+          await sleep(240);
+        } else if (line.kind === 'diff') {
+          committed.push(line.html);
+          render(null);
+          await sleep(75);
+        } else {
+          committed.push(line.html);
+          render(null);
+          const delay = line.html.trim() === '' ? 70 : line.isHighlight ? 85 : 32;
+          await sleep(delay);
+        }
+      }
+      if (id === runId) {
+        pre.innerHTML = fullHtml;
+      }
+    };
+
+    if (replayBtn) {
+      replayBtn.addEventListener('click', () => {
+        play();
+      });
+    }
+
+    if (prefersReduced()) continue;
+
+    let started = false;
+    if ('IntersectionObserver' in window) {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting && !started) {
+              started = true;
+              obs.disconnect();
+              play();
+            }
+          }
+        },
+        { threshold: 0.35 },
+      );
+      obs.observe(fig);
+    } else {
+      play();
+    }
+  }
+})();
+
