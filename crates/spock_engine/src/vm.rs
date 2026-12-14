@@ -769,6 +769,7 @@ impl<'c, 's> Vm<'c, 's> {
         loop {
             let at = pc;
             let inst = code.insts[pc];
+            crate::cov::record_vm_step(at, inst.cov_tag());
             pc += 1;
             // An operation that fails reports where its instruction came from.
             macro_rules! tri {

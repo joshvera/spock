@@ -9,7 +9,7 @@ mod config;
 mod daemon_cmd;
 mod dst_wasm;
 mod fmt_cmd;
-mod fuzz_cmd;
+mod fuzz;
 mod init_cmd;
 mod lint_cmd;
 mod mcp_cmd;

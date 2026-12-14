@@ -6,7 +6,7 @@
 use std::{process::ExitCode, time::Duration};
 
 use crate::{
-    fuzz_cmd,
+    fuzz,
     prove::SolverArg,
     suite::{
         self, CommandKind, SuiteArgs,
@@ -63,7 +63,7 @@ enum XCmd {
         args: Vec<String>,
     },
     /// Differential fuzzer: cross-check JIT vs VM, 1w vs Nw, exact vs COI+POR, GPU, and SMT.
-    Fuzz(fuzz_cmd::FuzzArgs),
+    Fuzz(fuzz::FuzzArgs),
 }
 
 pub fn run(args: XArgs) -> ExitCode {
@@ -98,7 +98,7 @@ pub fn run(args: XArgs) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        XCmd::Fuzz(args) => fuzz_cmd::run(args),
+        XCmd::Fuzz(args) => fuzz::run(args),
     }
 }
 

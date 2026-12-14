@@ -2,6 +2,7 @@
 //! register bytecode over machine words, and checks it breadth first on every core, with one
 //! lock-free set of the states seen so far.
 
+pub mod cov;
 pub mod hash;
 pub mod memory;
 pub mod probability;
@@ -84,6 +85,17 @@ pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
 /// [`check`], with the code run by `backend`.
 pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend) -> Report {
     search::check(program, options, backend)
+}
+
+/// Checks `program` on the bytecode VM (`Backend::Vm`) while recording AFL-style PC/opcode
+/// edge coverage into `bitmap`. Used by `spock x fuzz` for coverage-guided greybox fuzzing.
+pub fn check_vm_with_coverage(
+    program: &spock_ir::Program,
+    options: &Options,
+    bitmap: &mut [u8; cov::MAP_SIZE],
+) -> Report {
+    let single_thread = Options { workers: 1, ..*options };
+    cov::with_coverage_map(bitmap, || search::check(program, &single_thread, Backend::Vm))
 }
 
 /// [`check`], and then, if nothing was violated, the actions of `next` with a shortest

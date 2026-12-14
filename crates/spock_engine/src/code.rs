@@ -383,6 +383,27 @@ pub(crate) enum Inst {
 }
 
 impl Inst {
+    /// Compact opcode + sub-operation tag for AFL-style VM edge coverage (`crate::cov`).
+    #[inline]
+    pub(crate) fn cov_tag(&self) -> u16 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        std::mem::discriminant(self).hash(&mut h);
+        match *self {
+            Inst::Op1 { op, .. } => (op as u8).hash(&mut h),
+            Inst::Op2 { op, .. } => (op as u8).hash(&mut h),
+            Inst::Op3 { op, .. } => (op as u8).hash(&mut h),
+            Inst::BuildFinish { kind, .. } => (kind as u8).hash(&mut h),
+            Inst::BitVec { op, .. } => op.hash(&mut h),
+            Inst::Float { op, .. } => op.hash(&mut h),
+            Inst::Rational { op, .. } => op.hash(&mut h),
+            Inst::Text { op, .. } => op.hash(&mut h),
+            Inst::Test { when, .. } => when.hash(&mut h),
+            _ => {}
+        }
+        (h.finish() as u16) ^ ((h.finish() >> 16) as u16)
+    }
+
     /// The registers the instruction writes. A `CallFn` also sets its function's parameters,
     /// and a `RetFn` puts back the registers its call saved.
     fn writes(&self) -> impl Iterator<Item = Reg> {
