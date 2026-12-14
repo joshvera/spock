@@ -64,11 +64,15 @@ export interface TelemetryEntry {
   throughputPerSec: number;
   bytesPerState: number;
   peakRssMb: number;
+  peakGpuMemMb?: number;
   avgCpuPct: number;
   peakCpuPct: number;
+  avgGpuPct?: number;
+  peakGpuPct?: number;
   compileOverheadMs: number;
   rssSeriesMb: number[];
   cpuSeriesPct: number[];
+  gpuSeriesPct?: number[];
   wallMs12w: number;
   scaling: { label: string; ms: number; workers: number }[];
   gpuMs?: number;
@@ -108,14 +112,14 @@ async function runSpockCheck(
   return sampleCommand(
     tools.spock,
     ['check', '--root', resolve(REPO_ROOT, 'specs'), specPath, ...(model ? ['--model', model] : []), '--no-cache', '--json', ...extraArgs],
-    { cwd: REPO_ROOT, timeoutMs, parseSpockJson: true },
+    { cwd: REPO_ROOT, timeoutMs, parseSpockJson: true, sampleGpu: extraArgs.includes('--gpu') },
   );
 }
 
 async function runTlaAdversaries(
   tlaRel: string | undefined,
   cfgPathOrRel: string | undefined,
-  opts: { timeoutMs?: number; skipAdversaries?: boolean } = {},
+  opts: { timeoutMs?: number; skipAdversaries?: boolean; onlyWarpspec?: boolean } = {},
 ): Promise<Record<string, RunnerTelemetry>> {
   const out: Record<string, RunnerTelemetry> = {};
   if (opts.skipAdversaries || !tlaRel || !cfgPathOrRel || !tools.examplesDir) return out;
@@ -125,13 +129,36 @@ async function runTlaAdversaries(
   const timeoutMs = opts.timeoutMs ?? 45_000;
   const specDir = dirname(tlaPath);
 
-  // 1. warpspec (if installed)
+  // 1. warpspec (auto Metal GPU / CPU)
   if (tools.warpspec) {
-    const r = await sampleCommand(tools.warpspec, [tlaPath, '-config', cfgPath], { cwd: specDir, timeoutMs });
-    if (r) out['warpspec'] = toRunnerTelemetry('warpspec', r);
+    const r = await sampleCommand(tools.warpspec, ['check', tlaPath, cfgPath], {
+      cwd: specDir,
+      timeoutMs,
+      sampleGpu: true,
+    });
+    if (r) {
+      const label = r.gpuUsed ? 'warpspec (GPU)' : 'warpspec';
+      out[label] = toRunnerTelemetry(label, r);
+    }
   }
 
-  // 2. everystate (12w)
+  if (opts.onlyWarpspec) return out;
+
+  // 2. tla-ts (12w)
+  if (tools.tlaTs) {
+    const r = await sampleCommand(
+      tools.tlaTs,
+      ['-workers', String(MACHINE_CORES), '-deadlock', '-config', cfgPath, tlaPath],
+      {
+        cwd: specDir,
+        timeoutMs,
+        env: { TLA_LIBRARY: `${tools.tlapsShimDir}:${specDir}` },
+      },
+    );
+    if (r) out['tla-ts (12w)'] = toRunnerTelemetry('tla-ts (12w)', r);
+  }
+
+  // 3. everystate (12w)
   if (tools.everystate) {
     const r = await sampleCommand(
       tools.everystate,
@@ -143,15 +170,6 @@ async function runTlaAdversaries(
       },
     );
     if (r) out['everystate (12w)'] = toRunnerTelemetry('everystate (12w)', r);
-  }
-
-  // 3. tla-ts (if installed)
-  if (tools.tlaTs) {
-    const r = await sampleCommand(tools.tlaTs, ['-workers', String(MACHINE_CORES), '-config', cfgPath, tlaPath], {
-      cwd: specDir,
-      timeoutMs,
-    });
-    if (r) out['tla-ts (12w)'] = toRunnerTelemetry('tla-ts (12w)', r);
   }
 
   // 4. TLC (12w) with CommunityModules + TLAPS shim
@@ -204,6 +222,7 @@ interface MatrixTarget {
   cfg?: string;
   timeoutMs?: number;
   skipAdversaries?: boolean;
+  onlyWarpspec?: boolean;
 }
 
 const twoPhase9 = writeScaledSpock(
@@ -256,6 +275,14 @@ const twoPhase9Cfg = writeScaledCfg(
   'TwoPhase9.cfg',
   'INIT TPInit\nNEXT TPNext\nINVARIANT TPTypeOK\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9}\n',
 );
+const twoPhase10Cfg = writeScaledCfg(
+  'TwoPhase10.cfg',
+  'INIT TPInit\nNEXT TPNext\nINVARIANT TPTypeOK\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10}\n',
+);
+const twoPhase11Cfg = writeScaledCfg(
+  'TwoPhase11.cfg',
+  'INIT TPInit\nNEXT TPNext\nINVARIANT TPTypeOK\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11}\n',
+);
 const tcommit14Cfg = writeScaledCfg(
   'TCommit14.cfg',
   'INIT TCInit\nNEXT TCNext\nINVARIANT TCConsistent\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14}\n',
@@ -287,19 +314,19 @@ function saveCheckpoint(): void {
 }
 
 const MATRIX_TARGETS: MatrixTarget[] = [
-  { slug: 'two-phase-9', specPath: twoPhase9, model: 'nine_rms', tryGpu: true, tla: 'specifications/transaction_commit/TwoPhase.tla', cfg: twoPhase9Cfg, timeoutMs: 55_000 },
-  { slug: 'two-phase-10', specPath: twoPhase10, model: 'ten_rms', tryGpu: true, gpuOnly: true, skipAdversaries: true },
-  { slug: 'two-phase-11', specPath: twoPhase11, model: 'eleven_rms', tryGpu: true, gpuOnly: true, skipAdversaries: true },
-  { slug: 'tcommit-14', specPath: tcommit14, model: 'fourteen_rms', tryGpu: true, tla: 'specifications/transaction_commit/TCommit.tla', cfg: tcommit14Cfg, timeoutMs: 55_000 },
-  { slug: 'readers-writers-4', specPath: rw4, model: 'four', tryGpu: true, tla: 'specifications/ReadersWriters/MC.tla', cfg: rw4Cfg, timeoutMs: 25_000 },
-  { slug: 'ewd426-7', specPath: tokenRing7, model: 'seven', tla: 'specifications/ewd426/TokenRing.tla', cfg: tokenRing7Cfg, timeoutMs: 20_000 },
-  { slug: 'bakery-2', specPath: resolve(REPO_ROOT, 'specs/bakery.spock'), model: 'two_procs', tla: 'specifications/Bakery-Boulangerie/MCBakery.tla', cfg: 'specifications/Bakery-Boulangerie/MCBakery.cfg', timeoutMs: 20_000 },
-  { slug: 'lamport-mutex-3', specPath: resolve(REPO_ROOT, 'specs/lamport_mutex.spock'), model: 'three_procs', tryGpu: true, tla: 'specifications/lamport_mutex/MCLamportMutex.tla', cfg: 'specifications/lamport_mutex/MCLamportMutex.cfg', timeoutMs: 20_000 },
-  { slug: 'paxos-commit-2', specPath: resolve(REPO_ROOT, 'specs/paxos_commit.spock'), model: 'two_rms', tryGpu: true, tla: 'specifications/transaction_commit/PaxosCommit.tla', cfg: 'specifications/transaction_commit/PaxosCommit.cfg', timeoutMs: 35_000 },
-  { slug: 'cf1s-folklore-4', specPath: resolve(REPO_ROOT, 'specs/cf1s_folklore.spock'), model: 'four_procs', tla: 'specifications/cf1s-folklore/cf1s_folklore.tla', cfg: 'specifications/cf1s-folklore/cf1s_folklore.cfg', timeoutMs: 35_000 },
-  { slug: 'boulanger-3', specPath: resolve(REPO_ROOT, 'specs/boulanger.spock'), model: 'three_procs', tla: 'specifications/Bakery-Boulangerie/MCBoulanger.tla', cfg: 'specifications/Bakery-Boulangerie/MCBoulanger.cfg', timeoutMs: 45_000 },
-  { slug: 'slush-medium', specPath: resolve(REPO_ROOT, 'specs/slush.spock'), model: 'medium', tla: 'specifications/SlushProtocol/Slush.tla', cfg: 'specifications/SlushProtocol/SlushMedium.cfg', timeoutMs: 45_000 },
-  { slug: 'dijkstra-mutex-4', specPath: resolve(REPO_ROOT, 'specs/dijkstra_mutex.spock'), model: 'four', tryGpu: true, tla: 'specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.tla', cfg: 'specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg', timeoutMs: 55_000 },
+  { slug: 'two-phase-9', specPath: twoPhase9, model: 'nine_rms', tryGpu: true, tla: 'specifications/transaction_commit/TwoPhase.tla', cfg: twoPhase9Cfg, timeoutMs: 75_000 },
+  { slug: 'two-phase-10', specPath: twoPhase10, model: 'ten_rms', tryGpu: true, gpuOnly: true, tla: 'specifications/transaction_commit/TwoPhase.tla', cfg: twoPhase10Cfg, timeoutMs: 25_000, onlyWarpspec: true },
+  { slug: 'two-phase-11', specPath: twoPhase11, model: 'eleven_rms', tryGpu: true, gpuOnly: true, tla: 'specifications/transaction_commit/TwoPhase.tla', cfg: twoPhase11Cfg, timeoutMs: 30_000, onlyWarpspec: true },
+  { slug: 'tcommit-14', specPath: tcommit14, model: 'fourteen_rms', tryGpu: true, tla: 'specifications/transaction_commit/TCommit.tla', cfg: tcommit14Cfg, timeoutMs: 75_000 },
+  { slug: 'readers-writers-4', specPath: rw4, model: 'four', tryGpu: true, tla: 'specifications/ReadersWriters/MC.tla', cfg: rw4Cfg, timeoutMs: 30_000 },
+  { slug: 'ewd426-7', specPath: tokenRing7, model: 'seven', tla: 'specifications/ewd426/TokenRing.tla', cfg: tokenRing7Cfg, timeoutMs: 25_000 },
+  { slug: 'bakery-2', specPath: resolve(REPO_ROOT, 'specs/bakery.spock'), model: 'two_procs', tla: 'specifications/Bakery-Boulangerie/MCBakery.tla', cfg: 'specifications/Bakery-Boulangerie/MCBakery.cfg', timeoutMs: 25_000 },
+  { slug: 'lamport-mutex-3', specPath: resolve(REPO_ROOT, 'specs/lamport_mutex.spock'), model: 'three_procs', tryGpu: true, tla: 'specifications/lamport_mutex/MCLamportMutex.tla', cfg: 'specifications/lamport_mutex/MCLamportMutex.cfg', timeoutMs: 25_000 },
+  { slug: 'paxos-commit-2', specPath: resolve(REPO_ROOT, 'specs/paxos_commit.spock'), model: 'two_rms', tryGpu: true, tla: 'specifications/transaction_commit/PaxosCommit.tla', cfg: 'specifications/transaction_commit/PaxosCommit.cfg', timeoutMs: 40_000 },
+  { slug: 'cf1s-folklore-4', specPath: resolve(REPO_ROOT, 'specs/cf1s_folklore.spock'), model: 'four_procs', tla: 'specifications/cf1s-folklore/cf1s_folklore.tla', cfg: 'specifications/cf1s-folklore/cf1s_folklore.cfg', timeoutMs: 40_000 },
+  { slug: 'boulanger-3', specPath: resolve(REPO_ROOT, 'specs/boulanger.spock'), model: 'three_procs', tla: 'specifications/Bakery-Boulangerie/MCBoulanger.tla', cfg: 'specifications/Bakery-Boulangerie/MCBoulanger.cfg', timeoutMs: 50_000 },
+  { slug: 'slush-medium', specPath: resolve(REPO_ROOT, 'specs/slush.spock'), model: 'medium', tla: 'specifications/SlushProtocol/Slush.tla', cfg: 'specifications/SlushProtocol/SlushMedium.cfg', timeoutMs: 50_000 },
+  { slug: 'dijkstra-mutex-4', specPath: resolve(REPO_ROOT, 'specs/dijkstra_mutex.spock'), model: 'four', tryGpu: true, tla: 'specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.tla', cfg: 'specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg', timeoutMs: 65_000 },
   { slug: 'ewd998-4', specPath: ewd998_4, model: 'four_safety', tryGpu: true, gpuOnly: true, skipAdversaries: true },
   { slug: 'kvstore-k2v2t4', specPath: kvK2v2t4, model: 'k2v2t4', tryGpu: true, gpuOnly: true, skipAdversaries: true },
   { slug: 'lamport-mutex-4', specPath: lamport4, model: 'four_procs', tryGpu: true, gpuOnly: true, skipAdversaries: true },
@@ -319,6 +346,7 @@ try {
     const advs = await runTlaAdversaries(t.tla, t.cfg, {
       timeoutMs: t.timeoutMs,
       skipAdversaries: t.skipAdversaries,
+      onlyWarpspec: t.onlyWarpspec,
     });
 
     const primary = (rGpu && rGpu.gpuUsed ? rGpu : null) ?? r12 ?? r1;
@@ -329,10 +357,15 @@ try {
 
     const cpuRuns = [r1, r4, r8, r12].filter(Boolean) as SampledProc[];
     const cpuBest = cpuRuns.length > 0 ? Math.min(...cpuRuns.map((r) => r.wallMs)) : primary.wallMs;
-    const bestRun = rGpu && rGpu.gpuUsed && rGpu.wallMs < cpuBest ? rGpu : (r12 ?? primary);
+    const gpuWon = Boolean(rGpu && rGpu.gpuUsed && (cpuRuns.length === 0 || rGpu.wallMs <= cpuBest * 1.15));
+    const bestRun = gpuWon && rGpu ? rGpu : (r12 ?? primary);
+    const plotRun = bestRun;
+    const useUnified = plotRun.gpuUsed && plotRun.peakGpuMemMb > 10;
+    const plotPeakMemMb = useUnified ? plotRun.peakUnifiedMemMb : plotRun.peakRssMb;
+    const plotMemSeries = useUnified ? plotRun.unifiedMemSeriesMb : plotRun.rssSeriesMb;
     const throughput = Math.round(primary.distinct / Math.max(bestRun.wallMs / 1000, 0.001));
     const bytesPerState =
-      primary.distinct > 0 ? Math.round((bestRun.peakRssMb * 1024 * 1024) / primary.distinct) : 0;
+      primary.distinct > 0 ? Math.round((plotPeakMemMb * 1024 * 1024) / primary.distinct) : 0;
     const compileOverheadMs = Math.max(0, Number((bestRun.wallMs - bestRun.engineSecs * 1000).toFixed(1)));
 
     const scaling: { label: string; ms: number; workers: number }[] = [];
@@ -342,20 +375,27 @@ try {
     if (r12) scaling.push({ label: '12 workers', ms: r12.wallMs, workers: 12 });
 
     const runnerUp = pickFastestRunner(advs);
-    const plotRun = r12 ?? primary;
     bySlug[t.slug] = {
       distinct: primary.distinct,
       generated: primary.generated,
       depth: primary.depth,
       throughputPerSec: throughput,
       bytesPerState,
-      peakRssMb: plotRun.peakRssMb,
+      peakRssMb: plotPeakMemMb,
+      ...(plotRun.gpuUsed ? { peakGpuMemMb: plotRun.peakGpuMemMb } : {}),
       avgCpuPct: plotRun.avgCpuPct,
       peakCpuPct: plotRun.peakCpuPct,
+      ...(rGpu && rGpu.gpuUsed && rGpu.gpuSeriesPct.length > 0
+        ? {
+            avgGpuPct: rGpu.avgGpuPct,
+            peakGpuPct: rGpu.peakGpuPct,
+            gpuSeriesPct: rGpu.gpuSeriesPct,
+          }
+        : {}),
       compileOverheadMs,
-      rssSeriesMb: plotRun.rssSeriesMb,
+      rssSeriesMb: plotMemSeries,
       cpuSeriesPct: plotRun.cpuSeriesPct,
-      wallMs12w: plotRun.wallMs,
+      wallMs12w: r12?.wallMs ?? plotRun.wallMs,
       scaling,
       cpuBestMs: cpuBest,
       ...(rGpu && rGpu.gpuUsed ? { gpuMs: rGpu.wallMs, gpuUsed: true } : {}),
@@ -364,10 +404,10 @@ try {
     };
 
     const advSummary = Object.values(advs)
-      .map((a) => `${a.name}=${a.wallMs}ms/${a.peakRssMb}MB`)
+      .map((a) => `${a.name}=${a.wallMs}ms/${a.peakRssMb}MB${a.peakGpuPct ? `/${a.peakGpuPct}%gpu` : ''}`)
       .join(', ');
     console.log(
-      `ok (states=${primary.distinct.toLocaleString()}, spock=${bestRun.wallMs}ms/${plotRun.peakRssMb}MB/${plotRun.peakCpuPct}%cpu${advSummary ? ` | ${advSummary}` : ''})`,
+      `ok (states=${primary.distinct.toLocaleString()}, spock=${bestRun.wallMs}ms/${plotPeakMemMb}MB/${plotRun.peakCpuPct}%cpu${rGpu?.gpuUsed ? `/${rGpu.peakGpuPct}%gpu` : ''}${advSummary ? ` | ${advSummary}` : ''})`,
     );
     saveCheckpoint();
   }
@@ -651,19 +691,25 @@ model m { init = State::init; next = State::next; invariants = [State::safe]; de
     const advs: Record<string, RunnerTelemetry> = {};
     if (r12) advs['CPU (12w)'] = toRunnerTelemetry('CPU (12w)', r12);
     if (r1) advs['CPU (1w)'] = toRunnerTelemetry('CPU (1w)', r1);
+    const useUnified = primary.gpuUsed && primary.peakGpuMemMb > 10;
+    const peakMem = useUnified ? primary.peakUnifiedMemMb : primary.peakRssMb;
     bySlug[g.slug] = {
       distinct: primary.distinct,
       generated: primary.generated,
       depth: primary.depth,
       throughputPerSec: Math.round(primary.distinct / Math.max(primary.wallMs / 1000, 0.001)),
-      bytesPerState: primary.distinct > 0 ? Math.round((primary.peakRssMb * 1024 * 1024) / primary.distinct) : 0,
-      peakRssMb: primary.peakRssMb,
+      bytesPerState: primary.distinct > 0 ? Math.round((peakMem * 1024 * 1024) / primary.distinct) : 0,
+      peakRssMb: peakMem,
+      ...(primary.gpuUsed ? { peakGpuMemMb: primary.peakGpuMemMb } : {}),
       avgCpuPct: primary.avgCpuPct,
       peakCpuPct: primary.peakCpuPct,
+      ...(rGpu && rGpu.gpuUsed && rGpu.gpuSeriesPct.length > 0
+        ? { avgGpuPct: rGpu.avgGpuPct, peakGpuPct: rGpu.peakGpuPct, gpuSeriesPct: rGpu.gpuSeriesPct }
+        : {}),
       compileOverheadMs: Math.max(0, Number((primary.wallMs - primary.engineSecs * 1000).toFixed(1))),
-      rssSeriesMb: primary.rssSeriesMb,
+      rssSeriesMb: useUnified ? primary.unifiedMemSeriesMb : primary.rssSeriesMb,
       cpuSeriesPct: primary.cpuSeriesPct,
-      wallMs12w: primary.wallMs,
+      wallMs12w: r12?.wallMs ?? primary.wallMs,
       scaling: [
         ...(r1 ? [{ label: 'CPU (1w)', ms: r1.wallMs, workers: 1 }] : []),
         ...(r12 ? [{ label: 'CPU (12w)', ms: r12.wallMs, workers: 12 }] : []),
@@ -673,7 +719,7 @@ model m { init = State::init; next = State::next; invariants = [State::safe]; de
       ...(r12 ? { runnerUp: toRunnerTelemetry('CPU (12w)', r12) } : {}),
       adversaries: advs,
     };
-    console.log(`ok (gpu=${rGpu?.wallMs ?? '-'}ms/${primary.peakRssMb}MB | cpu12w=${r12?.wallMs ?? '-'}ms/${r12?.peakRssMb ?? '-'}MB)`);
+    console.log(`ok (gpu=${rGpu?.wallMs ?? '-'}ms/${peakMem}MB/${rGpu?.peakGpuPct ?? 0}%gpu | cpu12w=${r12?.wallMs ?? '-'}ms/${r12?.peakRssMb ?? '-'}MB)`);
     saveCheckpoint();
   }
 } finally {

@@ -23,11 +23,21 @@ export interface TelemetryFact {
   readonly good?: boolean;
 }
 
+export type SeriesTone = 'ours' | 'warpspec' | 'tlats' | 'everystate' | 'tlc' | 'other';
+
+export interface SeriesLine {
+  readonly label: string;
+  readonly tone: SeriesTone;
+  readonly points: readonly number[];
+}
+
 export interface SeriesPlot {
   readonly title: string;
   readonly unit: string;
   readonly peak: number;
   readonly points: readonly number[];
+  readonly primaryLabel?: string;
+  readonly baselines?: readonly SeriesLine[];
   readonly baseline?: {
     readonly label: string;
     readonly points: readonly number[];
@@ -45,6 +55,7 @@ export interface DrawerTelemetry {
   readonly bars: readonly BarEntry[];
   readonly memoryPlot?: SeriesPlot;
   readonly utilPlot?: SeriesPlot;
+  readonly gpuPlot?: SeriesPlot;
 }
 
 export interface HeroBar {

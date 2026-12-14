@@ -81,16 +81,23 @@ function renderBarPanel(title: string, bars: readonly BarEntry[], caption?: stri
 
 function renderSeriesPlot(plot: SeriesPlot): string {
   const pts = plot.points.length >= 2 ? plot.points : [0, plot.peak];
-  const basePts = plot.baseline && plot.baseline.points.length >= 2 ? plot.baseline.points : null;
+  const rawBaselines =
+    plot.baselines && plot.baselines.length > 0
+      ? plot.baselines
+      : plot.baseline
+        ? [{ label: plot.baseline.label, tone: 'other' as const, points: plot.baseline.points }]
+        : [];
+  const baselines = rawBaselines.filter((b) => b.points.length >= 2);
+
   const rawMax = Math.max(
     ...pts,
-    ...(basePts ?? []),
+    ...baselines.flatMap((b) => b.points),
     plot.peak,
     1,
   );
   const maxVal = plot.unit === '%' ? 100 : rawMax * 1.12;
-  const x0 = 50;
-  const x1 = 304;
+  const x0 = 48;
+  const x1 = 302;
   const yTop = 18;
   const yBot = 112;
   const yMid = (yTop + yBot) / 2;
@@ -103,25 +110,43 @@ function renderSeriesPlot(plot: SeriesPlot): string {
     });
 
   const coords = toCoords(pts);
-  const baseCoords = basePts ? toCoords(basePts) : null;
-
   const polyPoints = coords.map((c) => `${c.x},${c.y}`).join(' ');
   const areaPoints = `${x0},${yBot} ${polyPoints} ${x1},${yBot}`;
   const last = coords[coords.length - 1]!;
-  const baseLast = baseCoords ? baseCoords[baseCoords.length - 1]! : null;
 
-  // Prevent right-hand endpoint text labels from colliding vertically.
-  let oursLabelY = last.y + 3.5;
-  let baseLabelY = baseLast ? baseLast.y + 3.5 : 0;
-  if (baseLast && Math.abs(oursLabelY - baseLabelY) < 12) {
-    if (last.y <= baseLast.y) {
-      oursLabelY = Math.max(yTop + 4, last.y - 4);
-      baseLabelY = Math.min(yBot + 2, baseLast.y + 9);
-    } else {
-      baseLabelY = Math.max(yTop + 4, baseLast.y - 4);
-      oursLabelY = Math.min(yBot + 2, last.y + 9);
+  const baseRendered = baselines.map((b) => {
+    const bCoords = toCoords(b.points);
+    const bLast = bCoords[bCoords.length - 1]!;
+    return {
+      label: b.label,
+      tone: b.tone,
+      coords: bCoords,
+      last: bLast,
+    };
+  });
+
+  // Resolve right-hand endpoint text label Y positions without vertical overlap.
+  const endpoints = [
+    ...baseRendered.map((b, idx) => ({ key: `b-${idx}`, rawY: b.last.y + 3.5, y: b.last.y + 3.5 })),
+    { key: 'ours', rawY: last.y + 3.5, y: last.y + 3.5 },
+  ].sort((a, b) => a.rawY - b.rawY);
+
+  const minGap = 11;
+  for (let i = 1; i < endpoints.length; i++) {
+    if (endpoints[i]!.y - endpoints[i - 1]!.y < minGap) {
+      endpoints[i]!.y = endpoints[i - 1]!.y + minGap;
     }
   }
+  const overflow = endpoints.length > 0 ? endpoints[endpoints.length - 1]!.y - (yBot + 5) : 0;
+  if (overflow > 0) {
+    for (const e of endpoints) e.y -= overflow;
+    for (let i = endpoints.length - 2; i >= 0; i--) {
+      if (endpoints[i + 1]!.y - endpoints[i]!.y < minGap) {
+        endpoints[i]!.y = endpoints[i + 1]!.y - minGap;
+      }
+    }
+  }
+  const yByKey = new Map(endpoints.map((e) => [e.key, Math.max(yTop - 2, Math.min(yBot + 5, e.y))]));
 
   const fmtY = (val: number): string => {
     if (plot.unit === '×') return `${val.toFixed(2)}×`;
@@ -131,16 +156,25 @@ function renderSeriesPlot(plot: SeriesPlot): string {
     return `${val.toFixed(1)} ${plot.unit}`;
   };
 
-  const legendHtml = plot.baseline
-    ? `<span class="umatrix-viz-legend"><i class="umatrix-dot is-base"></i>${esc(plot.baseline.label)} <i class="umatrix-dot is-ours"></i>Spock 0.18</span>`
-    : `<span class="umatrix-viz-legend"><i class="umatrix-dot is-ours"></i>Spock 0.18</span>`;
+  const primaryLabel = plot.primaryLabel ?? 'Spock 0.18';
+  const legendItems = [
+    `<span class="umatrix-leg-item"><i class="umatrix-dot is-ours"></i>${esc(primaryLabel)}</span>`,
+    ...baseRendered.map(
+      (b) => `<span class="umatrix-leg-item"><i class="umatrix-dot is-tone-${esc(b.tone)}"></i>${esc(b.label)}</span>`,
+    ),
+  ].join('');
+  const legendHtml = `<span class="umatrix-viz-legend">${legendItems}</span>`;
 
-  const baseSvg =
-    baseCoords && baseLast
-      ? `<polyline points="${baseCoords.map((c) => `${c.x},${c.y}`).join(' ')}" class="umatrix-plot-line-base" />
-      <circle cx="${baseLast.x}" cy="${baseLast.y}" r="3.2" class="umatrix-plot-dot-base" />
-      <text x="${baseLast.x + 7}" y="${baseLabelY.toFixed(1)}" class="umatrix-plot-end-base">${esc(fmtY(baseLast.v))}</text>`
-      : '';
+  const baseSvg = baseRendered
+    .map((b, idx) => {
+      const ly = yByKey.get(`b-${idx}`) ?? b.last.y + 3.5;
+      return `<polyline points="${b.coords.map((c) => `${c.x},${c.y}`).join(' ')}" class="umatrix-plot-line-base is-tone-${esc(b.tone)}" />
+      <circle cx="${b.last.x}" cy="${b.last.y}" r="2.8" class="umatrix-plot-dot-base is-tone-${esc(b.tone)}" />
+      <text x="${b.last.x + 6}" y="${ly.toFixed(1)}" class="umatrix-plot-end-base is-tone-${esc(b.tone)}">${esc(fmtY(b.last.v))}</text>`;
+    })
+    .join('');
+
+  const oursLabelY = yByKey.get('ours') ?? last.y + 3.5;
 
   return `<div class="umatrix-viz-box">
     <div class="umatrix-viz-head">
@@ -159,8 +193,8 @@ function renderSeriesPlot(plot: SeriesPlot): string {
       ${baseSvg}
       <polygon points="${areaPoints}" class="umatrix-plot-area" />
       <polyline points="${polyPoints}" class="umatrix-plot-line" />
-      <circle cx="${last.x}" cy="${last.y}" r="3.5" class="umatrix-plot-dot" />
-      <text x="${last.x + 7}" y="${oursLabelY.toFixed(1)}" class="umatrix-plot-end">${esc(fmtY(last.v))}</text>
+      <circle cx="${last.x}" cy="${last.y}" r="3.4" class="umatrix-plot-dot" />
+      <text x="${last.x + 6}" y="${oursLabelY.toFixed(1)}" class="umatrix-plot-end">${esc(fmtY(last.v))}</text>
 
       <text x="${x0}" y="130" text-anchor="start" class="umatrix-tick">${esc(plot.xStart)}</text>
       <text x="${((x0 + x1) / 2).toFixed(1)}" y="130" text-anchor="middle" class="umatrix-tick">${esc(plot.xMid)}</text>
@@ -190,18 +224,20 @@ function renderDrawer(opts: {
     )
     .join('');
 
+  const seriesPlots = [telemetry.memoryPlot, telemetry.utilPlot, telemetry.gpuPlot].filter(
+    (p): p is SeriesPlot => Boolean(p),
+  );
   const vizHtml =
-    telemetry.memoryPlot && telemetry.utilPlot
+    seriesPlots.length >= 2
       ? `<div class="umatrix-viz-grid is-single">
           ${renderBarPanel(telemetry.barsTitle, telemetry.bars, telemetry.barsCaption)}
         </div>
-        <div class="umatrix-viz-grid">
-          ${renderSeriesPlot(telemetry.memoryPlot)}
-          ${renderSeriesPlot(telemetry.utilPlot)}
+        <div class="umatrix-viz-grid${seriesPlots.length === 3 ? ' is-three' : ''}">
+          ${seriesPlots.map((p) => renderSeriesPlot(p)).join('')}
         </div>`
-      : `<div class="${telemetry.memoryPlot ? 'umatrix-viz-grid' : 'umatrix-viz-grid is-single'}">
+      : `<div class="${seriesPlots.length === 1 ? 'umatrix-viz-grid' : 'umatrix-viz-grid is-single'}">
           ${renderBarPanel(telemetry.barsTitle, telemetry.bars, telemetry.barsCaption)}
-          ${telemetry.memoryPlot ? renderSeriesPlot(telemetry.memoryPlot) : ''}
+          ${seriesPlots[0] ? renderSeriesPlot(seriesPlots[0]) : ''}
         </div>`;
 
   return `<tr class="umatrix-detail-row" data-detail-for="${esc(opts.slug)}"${opts.open ? '' : ' hidden'}>

@@ -21,7 +21,9 @@ import type {
   HeroTab,
   MatrixCell,
   NumericBenchRow,
+  SeriesLine,
   SeriesPlot,
+  SeriesTone,
 } from './matrix-schema.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
@@ -80,10 +82,16 @@ interface RunnerTelemetry {
   name: string;
   wallMs: number;
   peakRssMb: number;
+  peakGpuMemMb?: number;
+  peakUnifiedMemMb?: number;
   avgCpuPct: number;
   peakCpuPct: number;
+  avgGpuPct?: number;
+  peakGpuPct?: number;
+  gpuUsed?: boolean;
   rssSeriesMb: number[];
   cpuSeriesPct: number[];
+  gpuSeriesPct?: number[];
 }
 
 interface TelemetryEntry {
@@ -93,17 +101,22 @@ interface TelemetryEntry {
   throughputPerSec: number;
   bytesPerState: number;
   peakRssMb: number;
+  peakGpuMemMb?: number;
   avgCpuPct: number;
   peakCpuPct: number;
+  avgGpuPct?: number;
+  peakGpuPct?: number;
   compileOverheadMs: number;
   rssSeriesMb: number[];
   cpuSeriesPct: number[];
+  gpuSeriesPct?: number[];
   wallMs12w: number;
   scaling: { label: string; ms: number; workers: number }[];
   gpuMs?: number;
   cpuBestMs: number;
   gpuUsed?: boolean;
   runnerUp?: RunnerTelemetry;
+  adversaries?: Record<string, RunnerTelemetry>;
 }
 
 interface TelemetryJson {
@@ -116,58 +129,98 @@ const telemetry: TelemetryJson = existsSync(resolve(RESULTS_DIR, 'telemetry.json
   ? readJson<TelemetryJson>('telemetry.json')
   : { date: '2026-12-14', machine: 'Apple M4 Pro', entries: {} };
 
+function toneForRunner(name: string): SeriesTone {
+  const low = name.toLowerCase();
+  if (low.includes('warpspec')) return 'warpspec';
+  if (low.includes('tla-ts')) return 'tlats';
+  if (low.includes('everystate')) return 'everystate';
+  if (low.includes('tlc')) return 'tlc';
+  return 'other';
+}
+
+function shortRunnerLabel(name: string): string {
+  return name.replace(/\s*\(12w\)$/i, '').replace(/\s*\(GPU\)$/i, ' (GPU)');
+}
+
+function allAdversaries(t: TelemetryEntry): RunnerTelemetry[] {
+  const map = t.adversaries ?? (t.runnerUp ? { [t.runnerUp.name]: t.runnerUp } : {});
+  return Object.values(map).sort((a, b) => a.wallMs - b.wallMs);
+}
+
 function buildMemoryPlot(t: TelemetryEntry): SeriesPlot {
-  const base = t.runnerUp;
-  const peak = Math.max(t.peakRssMb, base?.peakRssMb ?? 0);
-  const ratioNote =
-    base && base.peakRssMb > t.peakRssMb
-      ? `${(base.peakRssMb / Math.max(t.peakRssMb, 1)).toFixed(1)}× less RAM than ${base.name}`
-      : t.bytesPerState > 0
-        ? `${t.bytesPerState} B/state`
-        : 'exact state table';
+  const advs = allAdversaries(t);
+  const peak = Math.max(t.peakRssMb, ...advs.map((a) => a.peakRssMb), 1);
+  const baselines: SeriesLine[] = advs.map((a) => ({
+    label: shortRunnerLabel(a.name),
+    tone: toneForRunner(a.name),
+    points: a.rssSeriesMb,
+  }));
+  const isUnified = Boolean(t.gpuUsed && (t.peakGpuMemMb ?? 0) > 10);
+  const cmpParts = advs.map((a) => `${shortRunnerLabel(a.name)} ${a.peakRssMb >= 1000 ? `${(a.peakRssMb / 1000).toFixed(1)} GB` : `${a.peakRssMb.toFixed(0)} MB`}`);
+  const spockMemLabel = t.peakRssMb >= 1000 ? `${(t.peakRssMb / 1000).toFixed(2)} GB` : `${t.peakRssMb.toFixed(0)} MB`;
   return {
-    title: 'Live RSS across exploration',
+    title: isUnified ? 'Live unified memory (RSS + GPU)' : 'Live RSS across exploration',
     unit: 'MB',
     peak,
     points: t.rssSeriesMb,
-    ...(base
-      ? {
-          baseline: {
-            label: base.name,
-            points: base.rssSeriesMb,
-          },
-        }
-      : {}),
+    primaryLabel: t.gpuUsed ? 'Spock (GPU)' : 'Spock 0.18',
+    ...(baselines.length > 0 ? { baselines } : {}),
+    ...(advs[0] ? { baseline: { label: advs[0].name, points: advs[0].rssSeriesMb } } : {}),
     xStart: '0%',
     xMid: '50% run',
     xEnd: '100%',
-    caption: `Spock peak ${t.peakRssMb.toFixed(0)} MB${base ? ` vs ${base.name} ${base.peakRssMb.toFixed(0)} MB` : ''} · ${ratioNote}`,
+    caption: `Spock ${spockMemLabel}${cmpParts.length > 0 ? ` · ${cmpParts.join(' · ')}` : t.bytesPerState > 0 ? ` · ${t.bytesPerState} B/state` : ''}`,
   };
 }
 
 function buildUtilPlot(t: TelemetryEntry): SeriesPlot {
-  const base = t.runnerUp;
-  const gpuExtra =
-    t.gpuUsed && typeof t.gpuMs === 'number'
-      ? ` · Metal GPU mode finishes in ${fmtMs(t.gpuMs)}`
-      : '';
+  const advs = allAdversaries(t);
+  const baselines: SeriesLine[] = advs.map((a) => ({
+    label: shortRunnerLabel(a.name),
+    tone: toneForRunner(a.name),
+    points: a.cpuSeriesPct,
+  }));
+  const cmpParts = advs.map((a) => `${shortRunnerLabel(a.name)} ${a.peakCpuPct.toFixed(0)}%`);
   return {
     title: 'CPU utilization (% of 12 cores)',
     unit: '%',
     peak: 100,
     points: t.cpuSeriesPct,
-    ...(base
-      ? {
-          baseline: {
-            label: base.name,
-            points: base.cpuSeriesPct,
-          },
-        }
-      : {}),
+    primaryLabel: t.gpuUsed ? 'Spock (GPU)' : 'Spock 0.18',
+    ...(baselines.length > 0 ? { baselines } : {}),
+    ...(advs[0] ? { baseline: { label: advs[0].name, points: advs[0].cpuSeriesPct } } : {}),
     xStart: '0%',
     xMid: '50% run',
     xEnd: '100%',
-    caption: `Spock peak ${t.peakCpuPct.toFixed(0)}% (avg ${t.avgCpuPct.toFixed(0)}%)${base ? ` vs ${base.name} peak ${base.peakCpuPct.toFixed(0)}%` : ''}${gpuExtra}`,
+    caption: `Spock peak ${t.peakCpuPct.toFixed(0)}% (avg ${t.avgCpuPct.toFixed(0)}%)${cmpParts.length > 0 ? ` · ${cmpParts.join(' · ')}` : ''}`,
+  };
+}
+
+function buildGpuPlot(t: TelemetryEntry): SeriesPlot | undefined {
+  if (!t.gpuUsed || !t.gpuSeriesPct || t.gpuSeriesPct.length < 2) return undefined;
+  const advs = allAdversaries(t);
+  const gpuAdvs = advs.filter((a) => a.gpuUsed && a.gpuSeriesPct && a.gpuSeriesPct.length >= 2);
+  const cpuOnlyAdvs = advs.filter((a) => !a.gpuUsed);
+  const baselines: SeriesLine[] = gpuAdvs.map((a) => ({
+    label: shortRunnerLabel(a.name),
+    tone: toneForRunner(a.name),
+    points: a.gpuSeriesPct!,
+  }));
+  const gpuPeak = t.peakGpuPct ?? Math.max(...t.gpuSeriesPct);
+  const gpuAvg = t.avgGpuPct ?? Number((t.gpuSeriesPct.reduce((a, b) => a + b, 0) / t.gpuSeriesPct.length).toFixed(0));
+  const gpuAdvNote = gpuAdvs.map((a) => `${shortRunnerLabel(a.name)} peak ${(a.peakGpuPct ?? 0).toFixed(0)}%`).join(' · ');
+  const cpuNote = cpuOnlyAdvs.length > 0 ? ` · ${cpuOnlyAdvs.map((a) => shortRunnerLabel(a.name)).join(', ')}: 0% (CPU-only)` : '';
+  return {
+    title: 'Metal GPU utilization (% of 16 cores)',
+    unit: '%',
+    peak: 100,
+    points: t.gpuSeriesPct,
+    primaryLabel: 'Spock (GPU)',
+    ...(baselines.length > 0 ? { baselines } : {}),
+    xStart: '0%',
+    xMid: '50% run',
+    xEnd: '100%',
+    caption: `Spock peak ${gpuPeak.toFixed(0)}% (avg ${gpuAvg.toFixed(0)}%)${gpuAdvNote ? ` · ${gpuAdvNote}` : ''}${cpuNote}`,
   };
 }
 
@@ -225,9 +278,11 @@ function buildTelemetryForSlug(
   }
 
   const useFallbackBars = scalingBars.length < 2;
+  const gpuPlot = buildGpuPlot(t);
+  const has1w = t.scaling.some((s) => s.workers === 1);
   const gpuNote =
     t.gpuUsed && typeof t.gpuMs === 'number'
-      ? `GPU ${fmtMs(t.gpuMs)}${scalingBars.length >= 2 ? ` vs 12w ${fmtMs(w12Ms)}` : ' (Metal)'}`
+      ? `${t.peakGpuPct ? `${t.peakGpuPct.toFixed(0)}% GPU · ` : ''}${fmtMs(t.gpuMs)}${scalingBars.length >= 2 ? ` (${fmtMs(w12Ms)} CPU)` : ' (Metal)'}`
       : `${fmtSpeedup(multiScale)} (1w → 12w · ${t.peakCpuPct.toFixed(0)}% CPU)`;
 
   const memVal = t.runnerUp
@@ -248,12 +303,18 @@ function buildTelemetryForSlug(
         good: true,
       },
       {
-        label: t.runnerUp ? `Peak RSS (vs ${t.runnerUp.name})` : 'Peak Memory',
+        label: t.gpuUsed && (t.peakGpuMemMb ?? 0) > 10
+          ? t.runnerUp
+            ? `Unified Mem (vs ${shortRunnerLabel(t.runnerUp.name)})`
+            : 'Unified Memory'
+          : t.runnerUp
+            ? `Peak RSS (vs ${shortRunnerLabel(t.runnerUp.name)})`
+            : 'Peak Memory',
         value: memVal,
         good: Boolean(t.runnerUp && t.peakRssMb < t.runnerUp.peakRssMb),
       },
       {
-        label: t.gpuUsed ? 'GPU vs CPU' : 'Scaling & Load',
+        label: t.gpuUsed ? 'Metal GPU' : 'Scaling & Load',
         value: gpuNote,
         good: t.gpuUsed ? (scalingBars.length < 2 || (t.gpuMs ?? Infinity) < w12Ms) : multiScale >= 2,
       },
@@ -261,7 +322,9 @@ function buildTelemetryForSlug(
     barsTitle: useFallbackBars
       ? fallback.barsTitle
       : t.gpuUsed
-        ? 'Worker scaling & Metal GPU (vs 1w)'
+        ? has1w
+          ? 'Worker scaling & Metal GPU (vs 1w)'
+          : 'CPU workers vs Metal GPU'
         : 'Multi-core worker scaling (vs 1w)',
     barsCaption: useFallbackBars
       ? `Exact BFS · Metal GPU wall ${fmtMs(t.gpuMs ?? t.wallMs12w)}`
@@ -269,6 +332,7 @@ function buildTelemetryForSlug(
     bars: useFallbackBars ? fallback.bars : scalingBars,
     memoryPlot: buildMemoryPlot(t),
     utilPlot: buildUtilPlot(t),
+    ...(gpuPlot ? { gpuPlot } : {}),
   };
 }
 
@@ -911,7 +975,7 @@ const numericRows: NumericBenchRow[] = [
           { label: 'Spock CPU (12w)', secs: Number((g.cpu12wMs / 1000).toFixed(4)), ratioLabel: fmtSpeedup(g.cpu1wMs / g.cpu12wMs) },
           { label: 'Spock CPU (1w)', secs: Number((g.cpu1wMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
         ],
-        ...(tel ? { memoryPlot: buildMemoryPlot(tel), utilPlot: buildUtilPlot(tel) } : {}),
+        ...(tel ? { memoryPlot: buildMemoryPlot(tel), utilPlot: buildUtilPlot(tel), ...(buildGpuPlot(tel) ? { gpuPlot: buildGpuPlot(tel) } : {}) } : {}),
       },
     };
   }),

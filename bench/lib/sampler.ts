@@ -1,8 +1,11 @@
 /**
  * Shared live operational telemetry sampler & adversary auto-discovery for `bench/`.
  *
- * Samples `ps -o rss=,pcpu=` every 20 ms while running any model checker / prover
+ * Samples `ps -o rss=,pcpu=` every 25 ms while running any model checker / prover
  * (Spock, warpspec, everystate, tla-ts, ttla, TLC, Quint, Dafny, CBMC).
+ * When `sampleGpu: true` on macOS Apple Silicon, also samples `IOAccelerator`
+ * (`Device Utilization %` and unified GPU `In use system memory` delta) via `ioreg`
+ * with zero sudo required.
  */
 
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -19,10 +22,16 @@ export interface SampledProc {
   generated: number;
   depth: number;
   peakRssMb: number;
+  peakGpuMemMb: number;
+  peakUnifiedMemMb: number;
   avgCpuPct: number;
   peakCpuPct: number;
+  avgGpuPct: number;
+  peakGpuPct: number;
   rssSeriesMb: number[];
+  unifiedMemSeriesMb: number[];
   cpuSeriesPct: number[];
+  gpuSeriesPct: number[];
   gpuUsed: boolean;
   stdout: string;
   stderr: string;
@@ -33,10 +42,16 @@ export interface RunnerTelemetry {
   name: string;
   wallMs: number;
   peakRssMb: number;
+  peakGpuMemMb?: number;
+  peakUnifiedMemMb?: number;
   avgCpuPct: number;
   peakCpuPct: number;
+  avgGpuPct?: number;
+  peakGpuPct?: number;
+  gpuUsed?: boolean;
   rssSeriesMb: number[];
   cpuSeriesPct: number[];
+  gpuSeriesPct?: number[];
 }
 
 export interface DiscoveredTools {
@@ -84,7 +99,7 @@ export function discoverTools(repoRoot: string, spockOverride?: string): Discove
   const examplesCand = resolve(home, 'Developer/github.com/tlaplus/Examples/main');
 
   // Lightweight TLAPS.tla shim so specs like Bakery/Boulanger that `EXTENDS TLAPS`
-  // only for proof blocks can be model-checked cleanly by TLC & everystate.
+  // only for proof blocks can be model-checked cleanly by TLC, everystate & tla-ts.
   const tlapsShimDir = '/tmp/spock-bench-tlaps-shim';
   mkdirSync(tlapsShimDir, { recursive: true });
   writeFileSync(
@@ -100,11 +115,18 @@ export function discoverTools(repoRoot: string, spockOverride?: string): Discove
     tlapsShimDir,
     examplesDir: existsSync(examplesCand) ? examplesCand : null,
     everystate: whichBin('everystate', [
+      resolve(home, '.cache/spock/bench-tools/bin/everystate'),
       resolve(home, 'Developer/github.com/mattzcarey/everystate/main/target/release/everystate'),
       resolve(home, '.cargo/bin/everystate'),
     ]),
-    warpspec: whichBin('warpspec', [resolve(home, '.cargo/bin/warpspec')]),
-    tlaTs: whichBin('tla-ts', [resolve(home, '.bun/bin/tla-ts')]),
+    warpspec: whichBin('warpspec', [
+      resolve(home, '.cache/spock/bench-tools/bin/warpspec'),
+      resolve(home, '.cargo/bin/warpspec'),
+    ]),
+    tlaTs: whichBin('tla-ts', [
+      resolve(home, '.cache/spock/bench-tools/node_modules/.bin/tla'),
+      resolve(home, '.bun/bin/tla-ts'),
+    ]),
     ttla: whichBin('ttla', [resolve(home, '.cargo/bin/ttla')]),
     quint: whichBin('quint', ['/opt/homebrew/bin/quint']),
     dafny: whichBin('dafny', ['/opt/homebrew/bin/dafny']),
@@ -123,6 +145,20 @@ function sampleProc(pid: number): { rssMb: number; cpuPct: number } | null {
   return { rssMb: Number((rssKb / 1024).toFixed(1)), cpuPct: Number.isFinite(cpuPct) ? cpuPct : 0 };
 }
 
+function sampleGpuAccel(): { gpuPct: number; gpuMemMb: number } | null {
+  if (process.platform !== 'darwin') return null;
+  const r = spawnSync('ioreg', ['-r', '-d', '1', '-c', 'IOAccelerator'], { encoding: 'utf8' });
+  if (r.status !== 0 || !r.stdout) return null;
+  const line = r.stdout.split('\n').find((l) => l.includes('"PerformanceStatistics"'));
+  if (!line) return null;
+  const utilMatch = line.match(/"Device Utilization %"=(\d+)/);
+  const memMatch = line.match(/"In use system memory"=(\d+)/);
+  if (!utilMatch) return null;
+  const gpuPct = Number(utilMatch[1]);
+  const gpuMemMb = memMatch ? Number((Number(memMatch[1]) / (1024 * 1024)).toFixed(1)) : 0;
+  return { gpuPct: Math.min(100, Math.max(0, gpuPct)), gpuMemMb };
+}
+
 export function resample(arr: number[], points: number, fallbackPeak: number): number[] {
   if (arr.length >= 2) {
     const out: number[] = [];
@@ -131,6 +167,10 @@ export function resample(arr: number[], points: number, fallbackPeak: number): n
       out.push(Number(arr[idx]!.toFixed(1)));
     }
     return out;
+  }
+  if (arr.length === 1) {
+    const v = Number(arr[0]!.toFixed(1));
+    return Array.from({ length: points }, () => v);
   }
   const base = Number((fallbackPeak * 0.45).toFixed(1));
   return Array.from({ length: points }, (_, i) =>
@@ -145,10 +185,14 @@ export async function sampleCommand(
     cwd: string;
     timeoutMs?: number;
     parseSpockJson?: boolean;
+    sampleGpu?: boolean;
     acceptExitCodes?: number[];
     env?: Record<string, string>;
   },
 ): Promise<SampledProc | null> {
+  const preGpu = opts.sampleGpu ? sampleGpuAccel() : null;
+  const baseGpuMemMb = preGpu?.gpuMemMb ?? 0;
+
   return new Promise((resolveRun) => {
     const t0 = performance.now();
     const child = spawn(bin, cmdArgs, {
@@ -163,18 +207,29 @@ export async function sampleCommand(
     child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
 
     const rssSamples: number[] = [];
+    const unifiedSamples: number[] = [];
+    const gpuMemSamples: number[] = [];
     const cpuSamples: number[] = [];
+    const gpuSamples: number[] = [];
+
     const poll = () => {
       if (!child.pid) return;
       const s = sampleProc(child.pid);
+      const g = opts.sampleGpu ? sampleGpuAccel() : null;
       if (s && s.rssMb > 0) {
         rssSamples.push(s.rssMb);
         cpuSamples.push(Math.min(100, Number((s.cpuPct / MACHINE_CORES).toFixed(1))));
+        const gpuDeltaMb = g ? Math.max(0, Number((g.gpuMemMb - baseGpuMemMb).toFixed(1))) : 0;
+        gpuMemSamples.push(gpuDeltaMb);
+        unifiedSamples.push(Number((s.rssMb + gpuDeltaMb).toFixed(1)));
+      }
+      if (g) {
+        gpuSamples.push(g.gpuPct);
       }
     };
-    // Sample immediately and every 20 ms
+
     poll();
-    const timer = setInterval(poll, 20);
+    const timer = setInterval(poll, opts.sampleGpu ? 30 : 20);
 
     const killTimer = opts.timeoutMs
       ? setTimeout(() => {
@@ -220,12 +275,24 @@ export async function sampleCommand(
       }
 
       const peakRssMb = rssSamples.length > 0 ? Math.max(...rssSamples) : 14.0;
+      const peakGpuMemMb = gpuMemSamples.length > 0 ? Math.max(...gpuMemSamples) : 0;
+      const peakUnifiedMemMb = unifiedSamples.length > 0 ? Math.max(...unifiedSamples) : peakRssMb;
       const peakCpuPct = cpuSamples.length > 0 ? Math.max(...cpuSamples) : 8.3;
       const avgCpuPct =
         cpuSamples.length > 0
           ? Number((cpuSamples.reduce((a, b) => a + b, 0) / cpuSamples.length).toFixed(1))
           : 8.3;
-      const gpuUsed = cmdArgs.includes('--gpu') && !stderr.includes('falling back to CPU');
+      const peakGpuPct = gpuSamples.length > 0 ? Math.max(...gpuSamples) : 0;
+      const avgGpuPct =
+        gpuSamples.length > 0
+          ? Number((gpuSamples.reduce((a, b) => a + b, 0) / gpuSamples.length).toFixed(1))
+          : 0;
+      const combinedOut = `${stdout}\n${stderr}`;
+      const gpuUsed =
+        (cmdArgs.includes('--gpu') && !stderr.includes('falling back to CPU')) ||
+        (bin.endsWith('warpspec') &&
+          !cmdArgs.includes('--cpu') &&
+          (/metal|gpu/i.test(combinedOut) || peakGpuPct >= 35));
 
       resolveRun({
         wallMs: Number(wallMs.toFixed(1)),
@@ -234,10 +301,16 @@ export async function sampleCommand(
         generated,
         depth,
         peakRssMb: Number(peakRssMb.toFixed(1)),
+        peakGpuMemMb: Number(peakGpuMemMb.toFixed(1)),
+        peakUnifiedMemMb: Number(peakUnifiedMemMb.toFixed(1)),
         avgCpuPct,
         peakCpuPct: Number(peakCpuPct.toFixed(1)),
+        avgGpuPct,
+        peakGpuPct: Number(peakGpuPct.toFixed(1)),
         rssSeriesMb: resample(rssSamples, 12, peakRssMb),
+        unifiedMemSeriesMb: resample(unifiedSamples, 12, peakUnifiedMemMb),
         cpuSeriesPct: resample(cpuSamples, 12, peakCpuPct),
+        gpuSeriesPct: gpuSamples.length > 0 ? resample(gpuSamples, 12, peakGpuPct) : [],
         gpuUsed,
         stdout,
         stderr,
@@ -248,13 +321,23 @@ export async function sampleCommand(
 }
 
 export function toRunnerTelemetry(name: string, s: SampledProc): RunnerTelemetry {
+  const useUnified = s.gpuUsed && s.peakGpuMemMb > 10;
   return {
     name,
     wallMs: s.wallMs,
-    peakRssMb: s.peakRssMb,
+    peakRssMb: useUnified ? s.peakUnifiedMemMb : s.peakRssMb,
+    ...(s.gpuUsed ? { peakGpuMemMb: s.peakGpuMemMb, peakUnifiedMemMb: s.peakUnifiedMemMb } : {}),
     avgCpuPct: s.avgCpuPct,
     peakCpuPct: s.peakCpuPct,
-    rssSeriesMb: s.rssSeriesMb,
+    ...(s.gpuUsed && s.gpuSeriesPct.length > 0
+      ? {
+          avgGpuPct: s.avgGpuPct,
+          peakGpuPct: s.peakGpuPct,
+          gpuUsed: true,
+          gpuSeriesPct: s.gpuSeriesPct,
+        }
+      : {}),
+    rssSeriesMb: useUnified ? s.unifiedMemSeriesMb : s.rssSeriesMb,
     cpuSeriesPct: s.cpuSeriesPct,
   };
 }

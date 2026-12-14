@@ -2646,6 +2646,20 @@ body:not(.play) > main {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.umatrix-viz-grid.is-three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.umatrix-viz-grid.is-three .umatrix-viz-head {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.umatrix-viz-grid.is-three .umatrix-viz-legend {
+  justify-content: flex-start;
+}
+
 .umatrix-viz-box {
   padding: 14px 16px;
   border-radius: 10px;
@@ -2673,27 +2687,51 @@ body:not(.play) > main {
 
 .umatrix-viz-legend {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
+  gap: 4px 10px;
+  font-size: 11px;
   color: var(--ink-muted);
+}
+
+.umatrix-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
 }
 
 .umatrix-dot {
   display: inline-block;
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: 3px;
-  margin-left: 4px;
 }
 
 .umatrix-dot.is-ours {
   background: var(--teal);
 }
 
-.umatrix-dot.is-base {
-  background: var(--ink-muted);
-  opacity: 0.4;
+.umatrix-dot.is-base,
+.umatrix-dot.is-tone-other {
+  background: #64748b;
+}
+
+.umatrix-dot.is-tone-warpspec {
+  background: #7c3aed;
+}
+
+.umatrix-dot.is-tone-tlats {
+  background: #e11d48;
+}
+
+.umatrix-dot.is-tone-everystate {
+  background: #2563eb;
+}
+
+.umatrix-dot.is-tone-tlc {
+  background: #d97706;
 }
 
 .umatrix-bars {
@@ -2801,22 +2839,37 @@ body:not(.play) > main {
 
 .umatrix-plot-line-base {
   fill: none;
-  stroke: var(--ink-muted);
-  stroke-width: 2;
+  stroke: #64748b;
+  stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
-  opacity: 0.55;
+  opacity: 0.72;
 }
+
+.umatrix-plot-line-base.is-tone-warpspec { stroke: #7c3aed; }
+.umatrix-plot-line-base.is-tone-tlats { stroke: #e11d48; }
+.umatrix-plot-line-base.is-tone-everystate { stroke: #2563eb; }
+.umatrix-plot-line-base.is-tone-tlc { stroke: #d97706; }
 
 .umatrix-plot-dot-base {
-  fill: var(--ink-muted);
-  opacity: 0.7;
+  fill: #64748b;
+  opacity: 0.85;
 }
 
+.umatrix-plot-dot-base.is-tone-warpspec { fill: #7c3aed; }
+.umatrix-plot-dot-base.is-tone-tlats { fill: #e11d48; }
+.umatrix-plot-dot-base.is-tone-everystate { fill: #2563eb; }
+.umatrix-plot-dot-base.is-tone-tlc { fill: #d97706; }
+
 .umatrix-plot-end-base {
-  font: 600 10px/1 var(--font-mono);
-  fill: var(--ink-muted);
+  font: 600 9.5px/1 var(--font-mono);
+  fill: #64748b;
 }
+
+.umatrix-plot-end-base.is-tone-warpspec { fill: #7c3aed; }
+.umatrix-plot-end-base.is-tone-tlats { fill: #e11d48; }
+.umatrix-plot-end-base.is-tone-everystate { fill: #2563eb; }
+.umatrix-plot-end-base.is-tone-tlc { fill: #d97706; }
 
 .umatrix-viz-caption {
   margin-top: auto;
@@ -2845,11 +2898,18 @@ body:not(.play) > main {
   overflow-x: auto;
 }
 
+@media (max-width: 1120px) {
+  .umatrix-viz-grid.is-three {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 900px) {
   .umatrix-facts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .umatrix-viz-grid {
+  .umatrix-viz-grid,
+  .umatrix-viz-grid.is-three {
     grid-template-columns: minmax(0, 1fr);
   }
 }
