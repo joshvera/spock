@@ -8,8 +8,16 @@ import { esc } from './html.ts';
 export interface Step {
   id: string;
   name: string;
-  /** What the step does, after its name on the step button. */
+  /** Punchy editorial heading for the vertical timeline step. */
+  heading: string;
+  /** What the step does, in concise prose (HTML allowed for inline `<code>`). */
+  bodyHtml: string;
+  /** Short one-line summary. */
   summary: string;
+  /** Terminal window chrome label. */
+  chrome: string;
+  /** Optional contextual link below the copy. */
+  link?: { readonly href: string; readonly label: string };
   text: string;
 }
 
@@ -17,7 +25,12 @@ export const STEPS: Step[] = [
   {
     id: 'check',
     name: 'Check',
+    heading: 'Explore every reachable state in milliseconds',
     summary: 'explores every reachable state and returns a shortest counterexample.',
+    bodyHtml:
+      '<code>spock check</code> compiles your typed spec to native machine code or Metal GPU kernels, exhaustively exploring the state graph and returning a shortest counterexample the moment an invariant breaks.',
+    chrome: 'specs/tcommit.spock — check',
+    link: { href: '/try', label: 'Try it in the playground →' },
     text: `$ spock check specs/tcommit.spock
 error: invariant State::consistent is violated
   --> specs/tcommit.spock:47:8
@@ -43,7 +56,12 @@ three_rms: 32 distinct states, depth 6 (87 generated in 0.00 s)
   {
     id: 'prove',
     name: 'Prove',
+    heading: 'Prove invariants for any N and triage failures',
     summary: 'checks the invariant for any number of resource managers, and triages the failure as a real bug.',
+    bodyHtml:
+      '<code>spock prove</code> discharges inductive proof obligations across unbounded participants with in-process EPR and Z3/cvc5 — and automatically triages counterexamples to induction so you know whether a bug is real or needs a stronger invariant.',
+    chrome: 'specs/tcommit.spock — prove',
+    link: { href: '/features#proofs', label: 'Explore unbounded proofs →' },
     text: `$ spock prove specs/tcommit.spock --triage-depth 6
 error: State::decide doesn't preserve State::consistent
   --> specs/tcommit.spock:47:8
@@ -73,7 +91,11 @@ three_rms: failed (17/18 proved, 1 failed in 0.04 s)`,
   {
     id: 'fix',
     name: 'Fix',
+    heading: 'Restore the guard and re-verify instantly',
     summary: 'restores the missing guard: the proof goes through and the model has no violations.',
+    bodyHtml:
+      'Put <code>self.not_committed()</code> back on the abort arm. Content-addressed proof caching and the compiled BFS engine confirm all 5/5 obligations and every reachable state cleanly in milliseconds.',
+    chrome: 'specs/tcommit.spock — fix',
     text: `@@ -36,3 +36,3 @@ impl State {
              {
 -                require self.rm_state[rm] in {Working, Prepared};
@@ -89,7 +111,12 @@ three_rms: ok, 34 distinct states, depth 7 (94 generated in 0.00 s) 🖖`,
   {
     id: 'trace',
     name: 'Trace',
+    heading: 'Hold real implementations to the same spec',
     summary: 'checks recorded runs of the implementation against the same spec, with coverage.',
+    bodyHtml:
+      '<code>spock trace</code> validates recorded execution logs against the exact same model with action and field coverage gates — and <code>spock test</code> drives deterministic simulation directly inside Vitest, cargo test, Go, pytest, and WASI.',
+    chrome: 'specs/tcommit.spock — trace',
+    link: { href: '/benchmarks', label: 'See all benchmarks →' },
     text: `$ spock trace specs/tcommit.spock short.ndjson --require-all-actions
 three_rms: ok, a behavior matches all 4 states of short.ndjson (at most 1 candidate state, 16 generated in 0.00 s) 🖖
 error: trace coverage failed:

@@ -68,28 +68,29 @@ function onboardBlock(): string {
 }
 
 function verificationLoop(): string {
-  const buttons = STEPS.map((s, i) => {
-    const selected = i === 0;
-    const num = `<span class="n">${String(i + 1).padStart(2, '0')}</span>`;
-    return `<button type="button" role="tab" id="loop-tab-${s.id}" aria-controls="loop-panel-${s.id}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}">
-          ${num}<span class="step-copy"><b>${esc(s.name)}</b><span class="step-desc">${esc(s.summary)}</span></span>
-        </button>`;
-  }).join('\n        ');
+  const items = STEPS.map((s, i) => {
+    const num = String(i + 1).padStart(2, '0');
+    const reversed = i % 2 === 1;
+    const copy = `<div class="guide-copy">
+          <div class="guide-kicker"><span class="guide-num">${num}</span><span class="guide-tag">${esc(s.name)}</span></div>
+          <h3>${esc(s.heading)}</h3>
+          <p>${s.bodyHtml}</p>
+          ${s.link ? `<a class="guide-link" href="${esc(s.link.href)}">${esc(s.link.label)}</a>` : ''}
+        </div>`;
+    const visual = `<div class="guide-art">
+          <figure class="panel terminal guide-terminal${reversed ? ' is-tilted-right' : ' is-tilted-left'}">
+            <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>${esc(s.chrome)}</span></div>
+            <pre tabindex="0">${paintTerminal(s.text)}</pre>
+          </figure>
+        </div>`;
 
-  const panels = STEPS.map(
-    (s, i) => `<figure class="panel terminal" role="tabpanel" id="loop-panel-${s.id}" aria-labelledby="loop-tab-${s.id}"${i === 0 ? '' : ' hidden'}>
-          <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>specs/tcommit.spock</span></div>
-          <pre tabindex="0">${paintTerminal(s.text)}</pre>
-        </figure>`,
-  ).join('\n        ');
+    return `<article class="guide-step${reversed ? ' is-reversed' : ''}" id="loop-step-${esc(s.id)}">
+        ${reversed ? `${visual}\n        ${copy}` : `${copy}\n        ${visual}`}
+      </article>`;
+  }).join('\n      ');
 
-  return `<div class="turn">
-      <div class="steps" role="tablist" aria-label="Verification loop" aria-orientation="vertical">
-        ${buttons}
-      </div>
-      <div class="screen">
-        ${panels}
-      </div>
+  return `<div class="guide-timeline">
+      ${items}
     </div>`;
 }
 
