@@ -42,16 +42,13 @@ enum DaemonCmd {
         /// Path to a `.spock` file or directory.
         path: PathBuf,
     },
-    /// Run the daemon in the foreground (on Unix domain socket or `--stdio`).
+    /// Run the daemon in the foreground (on Unix domain socket + P2P mesh, or `--stdio`).
     Serve {
         /// Serve JSON-RPC 2.0 over stdin/stdout instead of a Unix domain socket.
         #[arg(long)]
         stdio: bool,
-        /// Enable the experimental P2P gossip mesh HTTP listener (also enabled by `SPOCK_MESH=1`).
-        #[arg(long, hide = true)]
-        mesh: bool,
         /// Disable the built-in P2P gossip mesh HTTP listener.
-        #[arg(long, hide = true)]
+        #[arg(long)]
         no_mesh: bool,
         /// Auto-exit after N seconds of inactivity (0 = run until stopped).
         #[arg(long, default_value_t = 0)]
@@ -237,7 +234,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        DaemonCmd::Serve { stdio, mesh, no_mesh, idle_secs, watch, max_memory } => {
+        DaemonCmd::Serve { stdio, no_mesh, idle_secs, watch, max_memory } => {
             let max_memory_bytes = match max_memory.as_deref() {
                 Some(raw) => match spock_engine::memory::parse_size(raw) {
                     Ok(bytes) => Some(bytes),
@@ -252,11 +249,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                 std::env::var("SPOCK_NO_MESH").ok().as_deref(),
                 Some("1" | "true" | "TRUE" | "yes" | "YES")
             );
-            let env_enabled = matches!(
-                std::env::var("SPOCK_MESH").ok().as_deref(),
-                Some("1" | "true" | "TRUE" | "yes" | "YES")
-            );
-            let _mesh_guard = if !stdio && !no_mesh && !env_disabled && (mesh || env_enabled) {
+            let _mesh_guard = if !stdio && !no_mesh && !env_disabled {
                 let cfg = mesh::load_or_init_mesh_config();
                 let listen_addr =
                     cfg.listen.clone().unwrap_or_else(|| format!("0.0.0.0:{DEFAULT_MESH_PORT}"));

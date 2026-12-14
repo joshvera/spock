@@ -102,8 +102,7 @@ enum Command {
     /// Developer and diagnostic utilities (IR inspection, TS trace types, SMT dumps, host memory).
     #[command(hide = true)]
     X(x_cmd::XArgs),
-    /// Connect to and manage a remote `spock cloud` deployment.
-    #[command(hide = true)]
+    /// Connect to and manage a remote `spock cloud` deployment (or P2P mesh cluster).
     Cloud(cloud_cmd::CloudArgs),
 }
 
