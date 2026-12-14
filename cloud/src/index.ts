@@ -1655,6 +1655,16 @@ async function submitFindingService(
     const verified = await verifyFindingService(env, storage, publish, saved.finding.id, {});
     return { finding: verified.finding, deduplicated: false };
   }
+  if (!saved.deduplicated && env.AI) {
+    try {
+      const triaged = await runFindingSecurityTriageService(env, storage, publish, saved.finding.id);
+      if (triaged?.finding) {
+        return { finding: triaged.finding, deduplicated: false };
+      }
+    } catch {
+      // Never block submission on advisory triage errors.
+    }
+  }
   return saved;
 }
 
@@ -2672,11 +2682,12 @@ async function handleBatchProcessFindings(c: AppContext) {
     mode === "all" || mode === "untriaged"
       ? all.filter(
           (f) =>
-            (f.status === "verified" || f.status === "review") &&
+            f.status !== "dismissed" &&
+            f.status !== "rejected" &&
             (!f.securityTriage || Boolean(f.securityTriage.error)),
         )
       : mode === "retriage_all"
-        ? all.filter((f) => f.status === "verified" || f.status === "review")
+        ? all.filter((f) => f.status !== "dismissed" && f.status !== "rejected")
         : [];
 
   let verified = 0;

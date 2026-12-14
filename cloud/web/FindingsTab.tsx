@@ -283,13 +283,24 @@ export function FindingsTab({
     () =>
       findings.filter(
         (f) =>
-          (f.status === "verified" || f.status === "review") &&
+          f.status !== "dismissed" &&
+          f.status !== "rejected" &&
           (!f.securityTriage || Boolean(f.securityTriage.error)),
       ),
     [findings],
   );
   const allTriageableFindings = useMemo(
-    () => findings.filter((f) => f.status === "verified" || f.status === "review"),
+    () => findings.filter((f) => f.status !== "dismissed" && f.status !== "rejected"),
+    [findings],
+  );
+  const pendingPrivateNoTarCount = useMemo(
+    () =>
+      findings.filter(
+        (f) =>
+          (f.status === "pending_verify" || f.status === "verifying") &&
+          f.visibility === "private" &&
+          !f.repoArtifactHash,
+      ).length,
     [findings],
   );
   const pendingCount = pendingToVerify.length + untriagedFindings.length;
@@ -607,36 +618,44 @@ export function FindingsTab({
         </div>
 
         {(pendingCount > 0 || allTriageableFindings.length > 0) && (
-          <div className="px-2.5 py-1.5 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] flex items-center justify-between gap-1.5 shrink-0">
-            {pendingCount > 0 ? (
+          <div className="px-2.5 py-2 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] flex flex-wrap items-center gap-1.5 shrink-0">
+            {pendingCount > 0 && (
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={Boolean(batchProgress) || busy}
+                icon={<PlayIcon size={12} weight="fill" />}
+                onClick={() => void runBatchPending(false)}
+              >
+                {batchProgress && batchProgress.label !== "Re-triaging"
+                  ? `${batchProgress.label} ${batchProgress.done}/${batchProgress.total}…`
+                  : pendingToVerify.length > 0 && untriagedFindings.length > 0
+                    ? `Verify (${pendingToVerify.length}) & triage (${untriagedFindings.length})`
+                    : pendingToVerify.length > 0
+                      ? `Verify pending (${pendingToVerify.length})`
+                      : `Triage pending (${untriagedFindings.length})`}
+              </Button>
+            )}
+            {allTriageableFindings.length > 0 && (
               <Button
                 size="sm"
                 variant="secondary"
                 disabled={Boolean(batchProgress) || busy}
-                icon={<PlayIcon size={12} />}
-                onClick={() => void runBatchPending(false)}
-              >
-                {batchProgress
-                  ? `${batchProgress.label} ${batchProgress.done}/${batchProgress.total}…`
-                  : `Verify & triage pending (${pendingCount})`}
-              </Button>
-            ) : (
-              <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
-                All findings verified &amp; triaged
-              </span>
-            )}
-            {allTriageableFindings.length > 0 && (
-              <button
-                type="button"
-                disabled={Boolean(batchProgress) || busy}
+                icon={<ShieldCheckIcon size={12} />}
                 onClick={() => void runBatchPending(true)}
-                title="Re-run Clef-2 security triage & category tags on all verified/review findings"
-                className="text-[11px] font-mono text-[var(--spock-ink-3)] hover:text-[var(--spock-teal)] disabled:opacity-40 transition-colors shrink-0"
               >
                 {batchProgress?.label === "Re-triaging"
-                  ? `${batchProgress.done}/${batchProgress.total}…`
+                  ? `Re-triaging ${batchProgress.done}/${batchProgress.total}…`
                   : "Re-triage all"}
-              </button>
+              </Button>
+            )}
+            {pendingPrivateNoTarCount > 0 && (
+              <span
+                title="Private repos without an uploaded repo_artifact_hash cannot be cloned by the airgapped VerifierSandbox; Clef-2 triage still runs on their patches/report."
+                className="text-[10px] font-mono text-[var(--spock-ink-3)] ml-auto"
+              >
+                {pendingPrivateNoTarCount} private (no tarball)
+              </span>
             )}
           </div>
         )}
@@ -779,12 +798,12 @@ export function FindingsTab({
                   ) : (
                     <button
                       type="button"
-                      title={`Attributed to ${active.attributedTo ?? active.user}${active.submittedBy && active.submittedBy !== (active.attributedTo ?? active.user) ? ` (submitted by ${active.submittedBy})` : ""} — click to edit`}
+                      title={`Attributed to ${active.attributedTo ?? active.user}${active.submittedBy && active.submittedBy !== (active.attributedTo ?? active.user) ? ` (submitted by ${active.submittedBy})` : ""} — click to change attribution`}
                       onClick={() => {
                         setAttrDraft(active.attributedTo ?? active.user);
                         setEditingAttr(true);
                       }}
-                      className="inline-flex items-center gap-1 text-[11px] text-[var(--spock-ink-2)] hover:text-[var(--spock-teal)] transition-colors"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[11px] text-[var(--spock-ink-2)] hover:border-[var(--spock-teal)] hover:text-[var(--spock-teal)] transition-colors cursor-pointer"
                     >
                       <UserIcon size={12} />
                       <span>{active.attributedTo ?? active.user}</span>
@@ -1010,11 +1029,12 @@ export function FindingsTab({
                       </Button>
                       <Button
                         size="sm"
-                        variant="ghost"
+                        variant="secondary"
                         disabled={triageBusy}
+                        icon={<ShieldCheckIcon size={12} />}
                         onClick={() => void runClefTriage(active.id)}
                       >
-                        {triageBusy ? "…" : "Re-triage"}
+                        {triageBusy ? "Triaging…" : "Re-triage"}
                       </Button>
                     </div>
                   </div>
@@ -1034,28 +1054,39 @@ export function FindingsTab({
                         </span>
                       )}
                     </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="secondary"
                         disabled={busy}
+                        icon={<ShieldWarningIcon size={12} />}
                         onClick={() => void patchFinding(active.id, { disclosure_path: "private_advisory" })}
-                        className="text-[11px] text-[var(--spock-ink-3)] hover:text-rose-600 transition-colors"
                       >
                         Flag Advisory
-                      </button>
-                      <span className="text-[var(--spock-hair-strong)]">·</span>
-                      <button
-                        type="button"
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
                         disabled={triageBusy}
+                        icon={<ShieldCheckIcon size={12} />}
                         onClick={() => void runClefTriage(active.id)}
-                        className="text-[11px] text-[var(--spock-ink-3)] hover:text-[var(--spock-teal)] transition-colors"
                       >
-                        {triageBusy ? "Running…" : "Re-triage"}
-                      </button>
+                        {triageBusy ? "Triaging…" : "Re-triage"}
+                      </Button>
                     </div>
                   </div>
                 )
               )}
+
+              {(active.status === "pending_verify" || active.status === "verifying") &&
+                active.visibility === "private" &&
+                !active.repoArtifactHash && (
+                  <div className="rounded-md border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+                    <span>
+                      <strong>Pending sandbox verification:</strong> private repo submitted without a source tarball (<code>repo_artifact_hash</code>). Upload a repo tarball to verify in the airgapped sandbox, or click <strong>Mark Ready</strong> after local verification.
+                    </span>
+                  </div>
+                )}
 
               {loadingDetail && !detail ? (
                 <div className="py-10 flex justify-center">
