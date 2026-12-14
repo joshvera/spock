@@ -150,3 +150,34 @@ fn a_sweep_of_more_checks_than_the_paired_models_keeps_every_report() {
         assert!(cached(&check(program, &options(1), Some(&f.cache))));
     }
 }
+
+#[test]
+fn session_batches_hits_and_misses_into_one_commit() {
+    let f = cache();
+    let models: Vec<Program> = (0..16)
+        .map(|n| {
+            load(
+                &SPEC.replace("model b { const N = 2;", &format!("model b {{ const N = {n};")),
+                "b",
+            )
+        })
+        .collect();
+    // Cold session: all misses, single commit populates the store.
+    {
+        let session = f.cache.session();
+        for program in &models {
+            assert!(!cached(&spock_check::check_in(program, &options(1), Some(&session))));
+        }
+        session.commit();
+    }
+    // Warm session: all hits answered from the single snapshot.
+    {
+        let session = f.cache.session();
+        for program in &models {
+            let hit = spock_check::check_in(program, &options(1), Some(&session));
+            assert!(cached(&hit));
+            assert_eq!(hit.report.outcome, Outcome::Ok);
+        }
+        session.commit();
+    }
+}

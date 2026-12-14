@@ -138,15 +138,19 @@ pub(crate) fn run(cases: &[Case], config: &RunConfig, observer: &dyn Observer) -
         .then(|| config.cache.dir.clone().or_else(Cache::default_path))
         .flatten()
         .and_then(|path| Cache::open(&path));
+    let cache_session = cache.as_ref().map(Cache::session);
     let work = |index, share| {
         let case = &cases[index];
         observer.started(index, case, share);
         let context = Context { index, case, observer };
-        let run = run_case(&context, share, config, cache.as_ref());
+        let run = run_case(&context, share, config, cache_session.as_ref());
         observer.finished(index, case, &run);
         run
     };
     let scheduled = schedule(cases.len(), config.budget, &work);
+    if let Some(session) = cache_session {
+        session.commit();
+    }
     let runs = scheduled
         .slots
         .into_iter()
@@ -229,7 +233,7 @@ fn run_case(
     context: &Context<'_>,
     workers: NonZeroUsize,
     config: &RunConfig,
-    cache: Option<&Cache>,
+    cache: Option<&spock_check::Session<'_>>,
 ) -> CaseRun {
     let case = context.case;
     let model = match &case.subject {
@@ -278,13 +282,18 @@ fn unbound_problem(case: &Case) -> FileProblem {
     FileProblem { detail: format!("{}: {message}\n", case.spec), message, location: None }
 }
 
-fn explicit(loaded: Loaded, options: &Options, cache: Option<&Cache>, gpu: bool) -> CaseRun {
+fn explicit(
+    loaded: Loaded,
+    options: &Options,
+    cache: Option<&spock_check::Session<'_>>,
+    gpu: bool,
+) -> CaseRun {
     let mut notes = Vec::new();
     let gpu_report = if gpu { check_on_gpu(&loaded.program, options, &mut notes) } else { None };
     let (report, cached) = match gpu_report {
         Some(report) => (report, false),
         None => {
-            let checked = spock_check::check(&loaded.program, options, cache);
+            let checked = spock_check::check_in(&loaded.program, options, cache);
             notes.extend(checked.source.note().map(|note| format!("spock: {note}")));
             (checked.report, matches!(checked.source, Source::Cache { .. }))
         }

@@ -937,3 +937,104 @@ model m {
     );
 }
 
+#[test]
+fn audit3_1_seq_map_filter_flat_map_builder_matches_vm_and_jit() {
+    let elems = (0..4096).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let src = format!(
+        r#"
+struct State {{
+    mapped_len: Int,
+    filtered_len: Int,
+    flat_len: Int,
+    sample_ok: Bool,
+}}
+
+impl State {{
+    action init() -> State {{
+        let xs = [{elems}];
+        let mapped = xs.map(fn(x: Int) {{ x + 1 }});
+        let filtered = xs.filter(fn(x: Int) {{ x % 2 == 0 }});
+        let flat = filtered.slice(0, 64).flat_map(fn(x: Int) {{ [x, x + 1] }});
+        State {{
+            mapped_len: mapped.len(),
+            filtered_len: filtered.len(),
+            flat_len: flat.len(),
+            sample_ok: mapped[0] == 1 && mapped[4095] == 4096 && filtered[10] == 20 && flat[3] == 3,
+        }}
+    }}
+    action next(self) -> State {{ self }}
+    fn inv(self) -> Bool {{
+        self.mapped_len == 4096
+            && self.filtered_len == 2048
+            && self.flat_len == 128
+            && self.sample_ok
+    }}
+}}
+
+model m {{
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}}
+"#
+    );
+    let prog = load(&src, "m");
+    let vm = spock_engine::check_on(&prog, &EngineOptions::default(), spock_engine::Backend::Vm);
+    assert!(matches!(vm.outcome, EngineOutcome::Ok), "VM seq HOF builder failed: {:?}", vm.outcome);
+    let jit = spock_engine::check_on(
+        &prog,
+        &EngineOptions::default(),
+        spock_engine::Backend::MachineCode,
+    );
+    assert!(
+        matches!(jit.outcome, EngineOutcome::Ok),
+        "MachineCode JIT seq HOF builder failed: {:?}",
+        jit.outcome
+    );
+}
+
+#[test]
+fn audit3_2_max_distinct_cuts_off_large_initial_space_early() {
+    let src = r#"
+struct State {
+    a: 0..=99,
+    b: 0..=99,
+}
+
+impl State {
+    action init() -> State {
+        any x in 0..=99 {
+            any y in 0..=99 {
+                State { a: x, b: y }
+            }
+        }
+    }
+    action next(self) -> State { self }
+    fn inv(self) -> Bool { true }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    deadlock = false;
+}
+"#;
+    let prog = load(src, "m");
+    let rep = engine_check(
+        &prog,
+        &EngineOptions { workers: 1, max_distinct: Some(1), ..EngineOptions::default() },
+    );
+    assert!(
+        matches!(rep.outcome, EngineOutcome::Error { ref message, .. } if message.contains("limit 1")),
+        "expected max-distinct limit 1 stop, got: {:?}",
+        rep.outcome
+    );
+    assert!(
+        rep.distinct <= 2,
+        "expected early cutoff at <= 2 distinct states instead of 10,000, got {}",
+        rep.distinct
+    );
+}
+

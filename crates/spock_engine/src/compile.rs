@@ -3499,8 +3499,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(Some(dst))
     }
 
-    /// Compiles 100% tail-recursive functions (e.g. `_fold_seq_0`, `_fold_seq_1`) into a flat
-    /// inline register-update `Jump` loop with zero `CallFn`/`RetFn` frame overhead.
+    /// Compiles 100% tail-recursive functions (e.g. `__seq_map`, `__seq_filter`, `__seq_flat_map`,
+    /// `_fold_seq_0`) into a flat inline register-update `Jump` loop with zero `CallFn`/`RetFn`
+    /// frame overhead. When a parameter is an empty-sequence accumulator that only receives
+    /// `push`/`concat` updates and is returned in every base case, it is promoted to a private
+    /// `Build::Seq` builder with a single final intern instead of copying/interning every prefix.
     fn try_tail_rec_loop(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Option<Reg>> {
         fn has_call(e: &Expr, f: FnId) -> bool {
             let mut found = false;
@@ -3510,6 +3513,72 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
             });
             found
+        }
+        fn mentions_local(e: &Expr, target: LocalId) -> bool {
+            let mut found = false;
+            e.visit(&mut |n| {
+                if matches!(n.kind, ExprKind::Local(l) if l == target) {
+                    found = true;
+                }
+            });
+            found
+        }
+        fn pat_binds_local(pat: &Pattern, target: LocalId) -> bool {
+            match pat {
+                Pattern::Bind(l) => *l == target,
+                Pattern::Struct(_, ps)
+                | Pattern::Tuple(ps)
+                | Pattern::Ctor(_, _, ps)
+                | Pattern::Or(ps) => ps.iter().any(|p| pat_binds_local(p, target)),
+                _ => false,
+            }
+        }
+        fn valid_seq_acc_update(e: &Expr, acc: LocalId) -> bool {
+            match &e.kind {
+                ExprKind::Local(l) => *l == acc,
+                ExprKind::Builtin(Builtin::Push, xs) if xs.len() == 2 => {
+                    matches!(xs[0].kind, ExprKind::Local(l) if l == acc)
+                        && !mentions_local(&xs[1], acc)
+                }
+                ExprKind::Binary(BinOp::Concat, lhs, rhs) => {
+                    matches!(lhs.kind, ExprKind::Local(l) if l == acc)
+                        && !mentions_local(rhs, acc)
+                }
+                ExprKind::If { cond, then, otherwise } => {
+                    !mentions_local(cond, acc)
+                        && valid_seq_acc_update(then, acc)
+                        && valid_seq_acc_update(otherwise, acc)
+                }
+                _ => false,
+            }
+        }
+        fn valid_seq_acc_body(e: &Expr, f: FnId, acc_idx: usize, acc: LocalId) -> bool {
+            match &e.kind {
+                ExprKind::Call(cf, cargs) if *cf == f => cargs.iter().enumerate().all(|(i, a)| {
+                    if i == acc_idx {
+                        valid_seq_acc_update(a, acc)
+                    } else {
+                        !mentions_local(a, acc)
+                    }
+                }),
+                ExprKind::If { cond, then, otherwise } => {
+                    !mentions_local(cond, acc)
+                        && valid_seq_acc_body(then, f, acc_idx, acc)
+                        && valid_seq_acc_body(otherwise, f, acc_idx, acc)
+                }
+                ExprKind::Let { local, value, body } => {
+                    !mentions_local(value, acc)
+                        && *local != acc
+                        && valid_seq_acc_body(body, f, acc_idx, acc)
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    !mentions_local(scrutinee, acc)
+                        && arms.iter().all(|(pat, arm)| {
+                            !pat_binds_local(pat, acc) && valid_seq_acc_body(arm, f, acc_idx, acc)
+                        })
+                }
+                _ => matches!(e.kind, ExprKind::Local(l) if l == acc),
+            }
         }
         fn only_tail_calls(e: &Expr, f: FnId, arity: usize) -> bool {
             match &e.kind {
@@ -3538,9 +3607,26 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if !has_call(&func.body, f) || !only_tail_calls(&func.body, f, args.len()) {
             return Ok(None);
         }
+        let seq_acc_idx = args.iter().enumerate().find_map(|(i, a)| {
+            if matches!(&a.kind, ExprKind::Seq(xs) if xs.is_empty())
+                && valid_seq_acc_body(&func.body, f, i, LocalId(i as u32))
+            {
+                Some(i)
+            } else {
+                None
+            }
+        });
+        let seq_acc = seq_acc_idx.map(|idx| (idx, self.builder()));
         let mut param_regs = Vec::with_capacity(args.len());
         let mut sub = Scope::new(func.locals.len());
         for (i, a) in args.iter().enumerate() {
+            if let Some((acc_idx, b)) = seq_acc
+                && i == acc_idx
+            {
+                self.emit(Inst::BuildStart { b });
+                param_regs.push(0);
+                continue;
+            }
             let init_r = self.expr(a, scope)?;
             let p_reg = self.reg();
             self.emit(Inst::Move { dst: p_reg, src: init_r });
@@ -3552,11 +3638,49 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let done = self.label();
         self.place(top);
         self.inlined += 1;
-        let res = self.emit_tail_body(&func.body, f, &param_regs, top, done, dst, &mut sub);
+        let res = self.emit_tail_body(&func.body, f, &param_regs, seq_acc, top, done, dst, &mut sub);
         self.inlined -= 1;
         res?;
         self.place(done);
         Ok(Some(dst))
+    }
+
+    fn emit_seq_acc_update(&mut self, e: &Expr, b: u32, scope: &mut Scope) -> R<()> {
+        match &e.kind {
+            ExprKind::Local(_) => Ok(()),
+            ExprKind::Builtin(Builtin::Push, xs) => {
+                let v = self.expr(&xs[1], scope)?;
+                self.emit(Inst::BuildPush { b, src: v });
+                Ok(())
+            }
+            ExprKind::Binary(BinOp::Concat, _, piece) => {
+                let seq_r = self.expr(piece, scope)?;
+                let it = self.code.iters;
+                self.code.iters += 1;
+                self.emit(Inst::IterStart { it, src: seq_r });
+                let (ltop, ldone) = (self.label(), self.label());
+                let el = self.reg();
+                self.place(ltop);
+                self.emit(Inst::IterNext { it, dst: el, done: ldone });
+                self.emit(Inst::BuildPush { b, src: el });
+                self.emit(Inst::Jump { to: ltop });
+                self.place(ldone);
+                Ok(())
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                let c = self.expr(cond, scope)?;
+                let els = self.label();
+                let end = self.label();
+                self.emit(Inst::Test { cond: c, when: false, to: els });
+                self.emit_seq_acc_update(then, b, &mut scope.clone())?;
+                self.emit(Inst::Jump { to: end });
+                self.place(els);
+                self.emit_seq_acc_update(otherwise, b, &mut scope.clone())?;
+                self.place(end);
+                Ok(())
+            }
+            _ => unreachable!("validated by valid_seq_acc_update"),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3565,6 +3689,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         e: &Expr,
         f: FnId,
         param_regs: &[Reg],
+        seq_acc: Option<(usize, u32)>,
         top: Label,
         done: Label,
         dst: Reg,
@@ -3573,10 +3698,20 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         match &e.kind {
             ExprKind::Call(cf, cargs) if *cf == f => {
                 let mut next_vals = Vec::with_capacity(cargs.len());
-                for ca in cargs {
-                    next_vals.push(self.expr(ca, scope)?);
+                for (i, ca) in cargs.iter().enumerate() {
+                    if let Some((acc_idx, b)) = seq_acc
+                        && i == acc_idx
+                    {
+                        self.emit_seq_acc_update(ca, b, scope)?;
+                        next_vals.push(0);
+                    } else {
+                        next_vals.push(self.expr(ca, scope)?);
+                    }
                 }
-                for (&p, v) in param_regs.iter().zip(next_vals) {
+                for (i, (&p, v)) in param_regs.iter().zip(next_vals).enumerate() {
+                    if seq_acc.is_some_and(|(acc_idx, _)| i == acc_idx) {
+                        continue;
+                    }
                     if p != v {
                         self.emit(Inst::Move { dst: p, src: v });
                     }
@@ -3588,15 +3723,33 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let c = self.expr(cond, scope)?;
                 let els = self.label();
                 self.emit(Inst::Test { cond: c, when: false, to: els });
-                self.emit_tail_body(then, f, param_regs, top, done, dst, &mut scope.clone())?;
+                self.emit_tail_body(
+                    then,
+                    f,
+                    param_regs,
+                    seq_acc,
+                    top,
+                    done,
+                    dst,
+                    &mut scope.clone(),
+                )?;
                 self.place(els);
-                self.emit_tail_body(otherwise, f, param_regs, top, done, dst, &mut scope.clone())
+                self.emit_tail_body(
+                    otherwise,
+                    f,
+                    param_regs,
+                    seq_acc,
+                    top,
+                    done,
+                    dst,
+                    &mut scope.clone(),
+                )
             }
             ExprKind::Let { local, value, body } => {
                 let mut inner = scope.clone();
                 let bind = self.bind_value(value, &mut inner)?;
                 inner.set(*local, bind);
-                self.emit_tail_body(body, f, param_regs, top, done, dst, &mut inner)
+                self.emit_tail_body(body, f, param_regs, seq_acc, top, done, dst, &mut inner)
             }
             ExprKind::Match { scrutinee, arms } => {
                 let v = self.expr(scrutinee, scope)?;
@@ -3604,15 +3757,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     let next = self.label();
                     let mut arm_scope = scope.clone();
                     self.pattern(pat, v, scrutinee.ty, &mut arm_scope, next)?;
-                    self.emit_tail_body(arm, f, param_regs, top, done, dst, &mut arm_scope)?;
+                    self.emit_tail_body(arm, f, param_regs, seq_acc, top, done, dst, &mut arm_scope)?;
                     self.place(next);
                 }
                 self.fail("no arm of the match matched");
                 Ok(())
             }
             _ => {
-                let v = self.expr(e, scope)?;
-                self.emit(Inst::Move { dst, src: v });
+                if let Some((_, b)) = seq_acc {
+                    self.emit(Inst::BuildFinish { b, dst, kind: Build::Seq });
+                } else {
+                    let v = self.expr(e, scope)?;
+                    self.emit(Inst::Move { dst, src: v });
+                }
                 self.emit(Inst::Jump { to: done });
                 Ok(())
             }

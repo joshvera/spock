@@ -163,8 +163,19 @@ pub fn load_entry(
     constants: Constants,
 ) -> Result<Loaded, Vec<Diagnostic>> {
     let file = spock_syntax::parse(entry.source).map_err(|d| vec![d])?;
+    load_parsed(&file, entry, model, constants)
+}
+
+/// Lowers `model` from an already-parsed `file` and its `entry` metadata, avoiding repeated
+/// parsing when lowering multiple models from the same source file.
+pub fn load_parsed(
+    file: &spock_syntax::ast::File,
+    entry: Entry<'_>,
+    model: Option<&str>,
+    constants: Constants,
+) -> Result<Loaded, Vec<Diagnostic>> {
     let origin = lower::Origin { path: entry.path, root: entry.root, files: entry.files };
-    lower::lower_graph(&file, &origin, model, constants == Constants::Abstract)
+    lower::lower_graph(file, &origin, model, constants == Constants::Abstract)
 }
 
 /// As [`load_all`], and also returns what the model's `expect` setting expects of it.

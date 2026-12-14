@@ -205,6 +205,10 @@ struct Shared<'a> {
     record: bool,
     /// Where a seen-set entry's key starts, in `u32`s: 0 when the key is the state.
     key_at: usize,
+    /// Optional `--max-distinct` cap for early cutoffs during initial and level expansion.
+    max_distinct: Option<u64>,
+    /// Running count of distinct states inserted so far (used only when `max_distinct` is set).
+    distinct_count: AtomicU64,
 }
 
 impl<'s> Shared<'s> {
@@ -1181,6 +1185,8 @@ fn seed_here<R: Send>(
         oom: AtomicBool::new(false),
         record: false,
         key_at,
+        max_distinct: options.max_distinct,
+        distinct_count: AtomicU64::new(0),
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -1391,6 +1397,8 @@ fn run(
         oom: AtomicBool::new(false),
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
         key_at,
+        max_distinct: options.max_distinct,
+        distinct_count: AtomicU64::new(0),
     };
     let por_active = !compiled.por_candidates.is_empty();
     let result = std::thread::scope(|s| {
@@ -2594,6 +2602,12 @@ fn find_initial<'c, 's>(
                         return Ok(false);
                     }
                 }
+                if let Some(max) = shared.max_distinct
+                    && shared.distinct_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+                {
+                    cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+                    return Ok(false);
+                }
             }
             Inserted::Seen(id) => {
                 if seen.lower_mark(id, emit.pos) && compiled.keyed() {
@@ -2818,6 +2832,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             let fields = shared.fields(heap.store, succ);
             return Ok(Flow::Problem(Problem::Invariant(violation, fields)));
         }
+        let mut exceeded_max_distinct = false;
         if in_model {
             let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
             let found = &mut *self.found;
@@ -2842,6 +2857,11 @@ impl<'s> Look<'_, '_, '_, 's> {
                             return Ok(Flow::Stop);
                         }
                     }
+                    if let Some(max) = shared.max_distinct
+                        && shared.distinct_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+                    {
+                        exceeded_max_distinct = true;
+                    }
                 }
                 Inserted::Seen(id) => {
                     if id.index() >= level.watermarks[id.worker()]
@@ -2864,6 +2884,10 @@ impl<'s> Look<'_, '_, '_, 's> {
                 failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
         {
             return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
+        }
+        if exceeded_max_distinct {
+            level.cut.fetch_min(p, Ordering::Relaxed);
+            return Ok(Flow::Stop);
         }
         Ok(Flow::Go)
     }
