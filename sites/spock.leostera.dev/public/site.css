@@ -2704,9 +2704,9 @@ body:not(.play) > main {
 
 .umatrix-bar-row {
   display: grid;
-  grid-template-columns: 124px minmax(72px, 1fr) 66px 52px;
+  grid-template-columns: 146px minmax(64px, 1fr) 62px 54px;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   font-size: 12.5px;
 }
 

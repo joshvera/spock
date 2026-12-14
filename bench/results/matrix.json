@@ -289,81 +289,63 @@
           "telemetry": {
             "facts": [
               {
-                "label": "Generated & Depth",
-                "value": "1.1k gen · depth 11"
+                "label": "Distinct states",
+                "value": "10,340,352"
               },
               {
                 "label": "Throughput",
-                "value": "6k states/s",
+                "value": "76.03M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "12.0 MB"
+                "label": "Parity",
+                "value": "100% exact · 0 collisions",
+                "good": true
               },
               {
-                "label": "GPU vs CPU",
-                "value": "GPU 498 ms vs 12w 47.1 ms",
-                "good": false
+                "label": "Backend",
+                "value": "Metal GPU / 12w CPU"
               }
             ],
-            "barsTitle": "Worker scaling & Metal GPU (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 40 ms · exact BFS",
+            "barsTitle": "Checker wall time (lower is better)",
             "bars": [
               {
-                "label": "1 worker",
-                "secs": 0.0188,
-                "ours": false,
-                "ratioLabel": "1.0×"
-              },
-              {
-                "label": "4 workers",
-                "secs": 0.0172,
-                "ours": false,
-                "ratioLabel": "1.09×"
-              },
-              {
-                "label": "8 workers",
-                "secs": 0.0501,
-                "ours": false,
-                "ratioLabel": "0.38×"
-              },
-              {
-                "label": "12 workers",
-                "secs": 0.0471,
+                "label": "Spock",
+                "secs": 0.136,
                 "ours": true,
-                "ratioLabel": "0.40×"
+                "ratioLabel": "best"
               },
               {
-                "label": "Metal GPU",
-                "secs": 0.4977,
+                "label": "warpspec",
+                "secs": 0.168,
                 "ours": false,
-                "ratioLabel": "0.04×"
+                "ratioLabel": "1.24×"
+              },
+              {
+                "label": "tla-ts",
+                "secs": 7.867,
+                "ours": false,
+                "ratioLabel": "57.8×"
+              },
+              {
+                "label": "everystate",
+                "secs": 15.776,
+                "ours": false,
+                "ratioLabel": "116×"
+              },
+              {
+                "label": "TLC",
+                "secs": 49.518,
+                "ours": false,
+                "ratioLabel": "364×"
+              },
+              {
+                "label": "Quint",
+                "secs": 107.958,
+                "ours": false,
+                "ratioLabel": "794×"
               }
-            ],
-            "memoryPlot": {
-              "title": "Live RSS across exploration",
-              "unit": "MB",
-              "peak": 12,
-              "points": [
-                8,
-                8.4,
-                8.7,
-                9.1,
-                9.5,
-                9.8,
-                10.2,
-                10.5,
-                10.9,
-                11.3,
-                11.6,
-                12
-              ],
-              "xStart": "0 ms",
-              "xMid": "9.4 ms",
-              "xEnd": "18.8 ms",
-              "caption": "Sampled live process RSS · peak 12.0 MB (43691 B/state)"
-            }
+            ]
           }
         },
         {
@@ -401,8 +383,13 @@
           "telemetry": {
             "facts": [
               {
-                "label": "States / VCs",
+                "label": "Distinct states",
                 "value": "61,515,776"
+              },
+              {
+                "label": "Throughput",
+                "value": "90.46M states/s",
+                "good": true
               },
               {
                 "label": "Parity",
@@ -410,13 +397,8 @@
                 "good": true
               },
               {
-                "label": "Spock time",
-                "value": "680 ms",
-                "good": true
-              },
-              {
                 "label": "Backend",
-                "value": "CPU JIT / Metal GPU"
+                "value": "Metal GPU / 12w CPU"
               }
             ],
             "barsTitle": "Checker wall time (lower is better)",
@@ -483,8 +465,13 @@
           "telemetry": {
             "facts": [
               {
-                "label": "States / VCs",
+                "label": "Distinct states",
                 "value": "366,993,408"
+              },
+              {
+                "label": "Throughput",
+                "value": "90.39M states/s",
+                "good": true
               },
               {
                 "label": "Parity",
@@ -492,13 +479,8 @@
                 "good": true
               },
               {
-                "label": "Spock time",
-                "value": "4.06 s",
-                "good": true
-              },
-              {
                 "label": "Backend",
-                "value": "CPU JIT / Metal GPU"
+                "value": "Metal GPU / 12w CPU"
               }
             ],
             "barsTitle": "Checker wall time (lower is better)",
@@ -553,81 +535,63 @@
           "telemetry": {
             "facts": [
               {
-                "label": "Generated & Depth",
-                "value": "94 gen · depth 7"
+                "label": "Distinct states",
+                "value": "4,799,352"
               },
               {
                 "label": "Throughput",
-                "value": "2k states/s",
+                "value": "54.54M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "12.0 MB"
+                "label": "Parity",
+                "value": "100% exact · 0 collisions",
+                "good": true
               },
               {
-                "label": "GPU vs CPU",
-                "value": "GPU 202 ms vs 12w 15.5 ms",
-                "good": false
+                "label": "Backend",
+                "value": "Metal GPU / 12w CPU"
               }
             ],
-            "barsTitle": "Worker scaling & Metal GPU (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 15 ms · exact BFS",
+            "barsTitle": "Checker wall time (lower is better)",
             "bars": [
               {
-                "label": "1 worker",
-                "secs": 0.0147,
-                "ours": false,
-                "ratioLabel": "1.0×"
-              },
-              {
-                "label": "4 workers",
-                "secs": 0.0148,
-                "ours": false,
-                "ratioLabel": "0.99×"
-              },
-              {
-                "label": "8 workers",
-                "secs": 0.0149,
-                "ours": false,
-                "ratioLabel": "0.99×"
-              },
-              {
-                "label": "12 workers",
-                "secs": 0.0155,
+                "label": "Spock",
+                "secs": 0.088,
                 "ours": true,
-                "ratioLabel": "0.95×"
+                "ratioLabel": "best"
               },
               {
-                "label": "Metal GPU",
-                "secs": 0.2018,
+                "label": "warpspec",
+                "secs": 0.268,
                 "ours": false,
-                "ratioLabel": "0.07×"
+                "ratioLabel": "3.05×"
+              },
+              {
+                "label": "tla-ts",
+                "secs": 12.987,
+                "ours": false,
+                "ratioLabel": "148×"
+              },
+              {
+                "label": "everystate",
+                "secs": 79.57,
+                "ours": false,
+                "ratioLabel": "904×"
+              },
+              {
+                "label": "TLC",
+                "secs": 45.249,
+                "ours": false,
+                "ratioLabel": "514×"
+              },
+              {
+                "label": "Quint",
+                "secs": 36.986,
+                "ours": false,
+                "ratioLabel": "420×"
               }
-            ],
-            "memoryPlot": {
-              "title": "Live RSS across exploration",
-              "unit": "MB",
-              "peak": 12,
-              "points": [
-                8,
-                8.4,
-                8.7,
-                9.1,
-                9.5,
-                9.8,
-                10.2,
-                10.5,
-                10.9,
-                11.3,
-                11.6,
-                12
-              ],
-              "xStart": "0 ms",
-              "xMid": "7.3 ms",
-              "xEnd": "14.7 ms",
-              "caption": "Sampled live process RSS · peak 12.0 MB (370086 B/state)"
-            }
+            ]
           }
         },
         {
@@ -665,75 +629,63 @@
           "telemetry": {
             "facts": [
               {
-                "label": "Generated & Depth",
-                "value": "59.7k gen · depth 13"
+                "label": "Distinct states",
+                "value": "2,192,020"
               },
               {
                 "label": "Throughput",
-                "value": "90k states/s",
+                "value": "10.24M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "57 MB · 2767 B/st"
+                "label": "Parity",
+                "value": "100% exact · 0 collisions",
+                "good": true
               },
               {
-                "label": "Scaling & Load",
-                "value": "1.77× (1w → 12w · 41% CPU)",
-                "good": false
+                "label": "Backend",
+                "value": "Metal GPU / 12w CPU"
               }
             ],
-            "barsTitle": "Multi-core worker scaling (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 12 ms · exact BFS",
+            "barsTitle": "Checker wall time (lower is better)",
             "bars": [
               {
-                "label": "1 worker",
-                "secs": 0.4233,
-                "ours": false,
-                "ratioLabel": "1.0×"
-              },
-              {
-                "label": "4 workers",
-                "secs": 0.2422,
-                "ours": false,
-                "ratioLabel": "1.75×"
-              },
-              {
-                "label": "8 workers",
-                "secs": 0.1786,
-                "ours": false,
-                "ratioLabel": "2.37×"
-              },
-              {
-                "label": "12 workers",
-                "secs": 0.2387,
+                "label": "Spock",
+                "secs": 0.214,
                 "ours": true,
-                "ratioLabel": "1.77×"
+                "ratioLabel": "best"
+              },
+              {
+                "label": "warpspec",
+                "secs": 0.254,
+                "ours": false,
+                "ratioLabel": "1.19×"
+              },
+              {
+                "label": "tla-ts",
+                "secs": 1.179,
+                "ours": false,
+                "ratioLabel": "5.51×"
+              },
+              {
+                "label": "everystate",
+                "secs": 8.607,
+                "ours": false,
+                "ratioLabel": "40.2×"
+              },
+              {
+                "label": "TLC",
+                "secs": 6.33,
+                "ours": false,
+                "ratioLabel": "29.6×"
+              },
+              {
+                "label": "Quint",
+                "secs": 22.973,
+                "ours": false,
+                "ratioLabel": "107×"
               }
-            ],
-            "memoryPlot": {
-              "title": "Live RSS across exploration",
-              "unit": "MB",
-              "peak": 56.8,
-              "points": [
-                36,
-                37.4,
-                40.1,
-                42.8,
-                47.2,
-                47.3,
-                49.8,
-                50,
-                50,
-                50,
-                50.5,
-                51.2
-              ],
-              "xStart": "0 ms",
-              "xMid": "212 ms",
-              "xEnd": "423 ms",
-              "caption": "Sampled live process RSS · peak 56.8 MB (2767 B/state)"
-            }
+            ]
           }
         },
         {
@@ -771,75 +723,63 @@
           "telemetry": {
             "facts": [
               {
-                "label": "Generated & Depth",
-                "value": "248.8k gen · depth 1"
+                "label": "Distinct states",
+                "value": "823,543"
               },
               {
                 "label": "Throughput",
-                "value": "757k states/s",
+                "value": "7.16M states/s",
                 "good": true
               },
               {
-                "label": "Peak Memory",
-                "value": "52 MB · 1157 B/st"
+                "label": "Parity",
+                "value": "100% exact · 0 collisions",
+                "good": true
               },
               {
-                "label": "Scaling & Load",
-                "value": "1.34× (1w → 12w · 4% CPU)",
-                "good": false
+                "label": "Backend",
+                "value": "Metal GPU / 12w CPU"
               }
             ],
-            "barsTitle": "Multi-core worker scaling (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 19 ms · exact BFS",
+            "barsTitle": "Checker wall time (lower is better)",
             "bars": [
               {
-                "label": "1 worker",
-                "secs": 0.0824,
-                "ours": false,
-                "ratioLabel": "1.0×"
-              },
-              {
-                "label": "4 workers",
-                "secs": 0.0702,
-                "ours": false,
-                "ratioLabel": "1.17×"
-              },
-              {
-                "label": "8 workers",
-                "secs": 0.0586,
-                "ours": false,
-                "ratioLabel": "1.41×"
-              },
-              {
-                "label": "12 workers",
-                "secs": 0.0616,
+                "label": "Spock",
+                "secs": 0.115,
                 "ours": true,
-                "ratioLabel": "1.34×"
+                "ratioLabel": "best"
+              },
+              {
+                "label": "warpspec",
+                "secs": 3.577,
+                "ours": false,
+                "ratioLabel": "31.1×"
+              },
+              {
+                "label": "tla-ts",
+                "secs": 0.803,
+                "ours": false,
+                "ratioLabel": "6.98×"
+              },
+              {
+                "label": "everystate",
+                "secs": 0.426,
+                "ours": false,
+                "ratioLabel": "3.70×"
+              },
+              {
+                "label": "TLC",
+                "secs": 1.745,
+                "ours": false,
+                "ratioLabel": "15.2×"
+              },
+              {
+                "label": "Quint",
+                "secs": 7.189,
+                "ours": false,
+                "ratioLabel": "62.5×"
               }
-            ],
-            "memoryPlot": {
-              "title": "Live RSS across exploration",
-              "unit": "MB",
-              "peak": 51.5,
-              "points": [
-                46.8,
-                46.8,
-                46.8,
-                46.8,
-                46.8,
-                46.8,
-                51.5,
-                51.5,
-                51.5,
-                51.5,
-                51.5,
-                51.5
-              ],
-              "xStart": "0 ms",
-              "xMid": "41.2 ms",
-              "xEnd": "82.4 ms",
-              "caption": "Sampled live process RSS · peak 51.5 MB (1157 B/state)"
-            }
+            ]
           }
         }
       ]
@@ -1648,8 +1588,13 @@
           "telemetry": {
             "facts": [
               {
-                "label": "States / VCs",
+                "label": "Distinct states",
                 "value": "248,006,200"
+              },
+              {
+                "label": "Throughput",
+                "value": "150.31M states/s",
+                "good": true
               },
               {
                 "label": "Parity",
@@ -1657,13 +1602,8 @@
                 "good": true
               },
               {
-                "label": "Spock time",
-                "value": "1.65 s",
-                "good": true
-              },
-              {
                 "label": "Backend",
-                "value": "CPU JIT / Metal GPU"
+                "value": "Metal GPU / 12w CPU"
               }
             ],
             "barsTitle": "Checker wall time (lower is better)",
@@ -1724,8 +1664,13 @@
           "telemetry": {
             "facts": [
               {
-                "label": "States / VCs",
+                "label": "Distinct states",
                 "value": "343,576,953"
+              },
+              {
+                "label": "Throughput",
+                "value": "75.68M states/s",
+                "good": true
               },
               {
                 "label": "Parity",
@@ -1733,13 +1678,8 @@
                 "good": true
               },
               {
-                "label": "Spock time",
-                "value": "4.54 s",
-                "good": true
-              },
-              {
                 "label": "Backend",
-                "value": "CPU JIT / Metal GPU"
+                "value": "Metal GPU / 12w CPU"
               }
             ],
             "barsTitle": "Checker wall time (lower is better)",
@@ -1794,8 +1734,13 @@
           "telemetry": {
             "facts": [
               {
-                "label": "States / VCs",
+                "label": "Distinct states",
                 "value": "561,679,480"
+              },
+              {
+                "label": "Throughput",
+                "value": "31.45M states/s",
+                "good": true
               },
               {
                 "label": "Parity",
@@ -1803,13 +1748,8 @@
                 "good": true
               },
               {
-                "label": "Spock time",
-                "value": "17.86 s",
-                "good": true
-              },
-              {
                 "label": "Backend",
-                "value": "CPU JIT / Metal GPU"
+                "value": "Metal GPU / 12w CPU"
               }
             ],
             "barsTitle": "Checker wall time (lower is better)",

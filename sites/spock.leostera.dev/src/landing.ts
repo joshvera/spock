@@ -2,7 +2,6 @@
  * The spock.leostera.dev landing page — focused split-hero with animated benchmark chart,
  * official ecosystem strip, and the end-to-end verification loop.
  */
-import { BUGHUNT_CATALOG, bughuntHeadlineCount, featuredBugs } from './bughunt.ts';
 import { esc } from './html.ts';
 import { onboardPrompt } from './onboarding.ts';
 import { heroBenchChart } from './results.ts';
@@ -283,46 +282,6 @@ function languageMatrix(): string {
   </section>`;
 }
 
-function bughuntBand(): string {
-  const c = BUGHUNT_CATALOG;
-  const countLabel = bughuntHeadlineCount(c.totalBugs);
-  const cards = featuredBugs()
-    .map(
-      (b) => `<a class="bh-card" href="/bughunt/${esc(b.id)}">
-        <div class="bh-card-top">
-          <span class="bh-card-repo">${esc(b.repo)}</span>
-          <span class="bh-sev is-${esc(b.severity)}">${esc(b.severity.toUpperCase())}</span>
-        </div>
-        <h3 class="bh-card-title">${esc(b.title)}</h3>
-        <div class="bh-card-meta">
-          <span class="bh-card-cat">${esc(b.category)}</span>
-          <span class="bh-card-link">Repro &amp; fix →</span>
-        </div>
-      </a>`,
-    )
-    .join('\n');
-
-  const langChips = c.languages
-    .slice(0, 8)
-    .map((l) => `<span class="bh-chip">${esc(l.label)} <b>${l.count}</b></span>`)
-    .join('');
-
-  return `<section class="band band-tinted bh-landing" id="bughunt" aria-labelledby="bughunt-heading">
-    <div class="container">
-      <div class="band-head">
-        <h2 id="bughunt-heading">${esc(countLabel)} real OSS bugs found &amp; fixed</h2>
-        <p>Spock deterministic simulation testing catches linearizability violations, memory corruption, deadlocks, and protocol bugs across <strong>${c.totalRepos}</strong> open-source repositories — every finding backed by a zero-Spock reproducer and minimal surgical fix. <a class="inline-link" href="/bughunt">Browse all ${c.totalBugs} verified bugs →</a></p>
-      </div>
-      <div class="bh-chips">${langChips}</div>
-      <div class="bh-card-grid">${cards}</div>
-      <div class="bh-landing-foot">
-        <a class="umatrix-btn umatrix-btn-primary" href="/bughunt">Explore all ${c.totalBugs} verified bugs &amp; diffs →</a>
-        <span class="bh-landing-note">${c.criticalCount} critical · ${c.highCount} high · 100% clean-checkout verified</span>
-      </div>
-    </div>
-  </section>`;
-}
-
 export function landing(): string {
   return pageShell({
     active: 'home',
@@ -350,8 +309,6 @@ export function landing(): string {
 ${worksWithStrip()}
 
 <main>
-  ${bughuntBand()}
-
   <section class="band" id="loop" aria-labelledby="loop-heading">
     <div class="container">
       <div class="band-head">

@@ -33,9 +33,8 @@ const PRIMARY_NAV: readonly { readonly id: NavSection | 'try'; readonly href: st
   { id: 'try', href: '/try', label: 'Playground' },
   { id: 'learn', href: '/learn', label: 'Learn' },
   { id: 'features', href: '/features', label: 'Features' },
-  { id: 'bughunt', href: '/bughunt', label: 'Bug Hunt' },
-  { id: 'benchmarks', href: '/benchmarks', label: 'Benchmarks' },
   { id: 'research', href: '/research', label: 'Research' },
+  { id: 'benchmarks', href: '/benchmarks', label: 'Benchmarks' },
   { id: 'changelog', href: '/changelog', label: 'Changelog' },
 ];
 
@@ -250,7 +249,6 @@ export function siteFooter(): string {
       <a href="https://www.npmjs.com/package/spock-cli">npm</a>
       <a href="/learn">Learn</a>
       <a href="/features">Features</a>
-      <a href="/bughunt">Bug Hunt</a>
       <a href="/compare">Compare</a>
       <a href="/research">Research</a>
       <a href="/benchmarks">Benchmarks</a>

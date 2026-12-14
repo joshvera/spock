@@ -4,7 +4,6 @@
  * assets.
  */
 import { benchmarksPage, isKnownBenchmarkSlug } from './benchmarks.ts';
-import { bughuntPage, isKnownBugId } from './bughunt.ts';
 import { resolveBook } from './book/index.ts';
 import { resolveChangelog } from './changelog/index.ts';
 import {
@@ -51,7 +50,6 @@ export function handle(request: Request): Response | null {
   const pages: Record<string, { body: () => string; headers: Record<string, string> }> = {
     '/': { body: landing, headers: HTML },
     '/benchmarks': { body: () => benchmarksPage(), headers: HTML },
-    '/bughunt': { body: () => bughuntPage(), headers: HTML },
     '/compare': { body: compareIndexPage, headers: HTML },
     '/compare/tla': { body: compareTlaPage, headers: HTML },
     '/compare/quint': { body: compareQuintPage, headers: HTML },
@@ -71,7 +69,6 @@ export function handle(request: Request): Response | null {
     pathname === '/features/' ||
     pathname === '/research/' ||
     pathname === '/benchmarks/' ||
-    pathname === '/bughunt/' ||
     pathname === '/compare/' ||
     pathname === '/compare/tla/' ||
     pathname === '/compare/quint/' ||
@@ -97,18 +94,6 @@ export function handle(request: Request): Response | null {
       if (request.method !== 'GET' && request.method !== 'HEAD')
         return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
       return new Response(request.method === 'HEAD' ? null : benchmarksPage(slug), { headers: HTML });
-    }
-  }
-  if (pathname.startsWith('/bughunt/')) {
-    const rawId = pathname.slice('/bughunt/'.length);
-    if (rawId.endsWith('/') && rawId.length > 1) {
-      return Response.redirect(new URL('/bughunt/' + rawId.slice(0, -1), request.url).toString(), 301);
-    }
-    const id = decodeURIComponent(rawId);
-    if (isKnownBugId(id)) {
-      if (request.method !== 'GET' && request.method !== 'HEAD')
-        return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
-      return new Response(request.method === 'HEAD' ? null : bughuntPage(id), { headers: HTML });
     }
   }
   const changelog = resolveChangelog(pathname);

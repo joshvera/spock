@@ -7,6 +7,7 @@
  */
 import { esc } from '../html.ts';
 import { paint } from '../sessions.ts';
+import { topbar } from '../ui.ts';
 import { CHAPTERS } from './chapters/index.ts';
 import type { Block, Chapter, CodeBlock, QaFrame } from './types.ts';
 
@@ -65,11 +66,14 @@ function shell(opts: {
 <meta property="og:title" content="${esc(opts.title)}">
 <meta property="og:description" content="${esc(opts.description)}">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="preload" href="/fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/site.css">
 <link rel="stylesheet" href="/book.css">
 <script src="/book.js" defer></script>
 <title>${esc(opts.title)}</title>
 </head>
 <body ${attrs}>
+${topbar('learn')}
 <div class="draft-ribbon"><span>DRAFT</span></div>
 <main class="book">
 ${opts.body}

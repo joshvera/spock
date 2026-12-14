@@ -10,6 +10,7 @@ import type {
   NumericBenchRow,
 } from '../../../bench/matrix-schema.ts';
 import matrixJson from '../../../bench/results/matrix.json' with { type: 'json' };
+import { pageBand, pageHead, pillBar } from './components.ts';
 import { esc } from './html.ts';
 import { pageShell } from './ui.ts';
 
@@ -419,27 +420,32 @@ function renderNumericSection(openSlug?: string): string {
 export function benchmarksPage(openSlug?: string): string {
   const effectiveOpen = openSlug && isKnownBenchmarkSlug(openSlug) ? openSlug : undefined;
 
-  const body = `<div class="container umatrix-page" data-benchmarks-root="1">
-    <header class="benchmarks-page-head">
-      <h1 id="bench-title">Benchmarks</h1>
-      <p>Spock v${esc(MATRIX.version)} vs. ttla, warpspec, tla-ts, everystate, TLC, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, and repro commands.</p>
-    </header>
+  const head = pageHead({
+    id: 'bench-title',
+    title: 'Benchmarks',
+    lede: `Spock v${esc(MATRIX.version)} vs. ttla, warpspec, tla-ts, everystate, TLC, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, and repro commands.`,
+  });
 
-    <div class="umatrix-toolbar">
-      <div class="umatrix-seg" role="tablist" aria-label="Benchmark category">
-        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="true" data-bench-tab="all">All</button>
-        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="false" data-bench-tab="arena">158-Spec Arena</button>
-        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="false" data-bench-tab="checkers">Model Checkers</button>
-        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="false" data-bench-tab="proofs">Unbounded Proofs</button>
-        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="false" data-bench-tab="numeric">Numeric &amp; GPU</button>
-      </div>
-    </div>
+  const tabs = pillBar({
+    ariaLabel: 'Benchmark category',
+    items: [
+      { label: 'All', active: true, dataAttr: 'data-bench-tab="all"' },
+      { label: '158-Spec Arena', dataAttr: 'data-bench-tab="arena"' },
+      { label: 'Model Checkers', dataAttr: 'data-bench-tab="checkers"' },
+      { label: 'Unbounded Proofs', dataAttr: 'data-bench-tab="proofs"' },
+      { label: 'Numeric & GPU', dataAttr: 'data-bench-tab="numeric"' },
+    ],
+  });
 
+  const body = pageBand(
+    `${head}
+    ${tabs}
     ${renderArenaTable(effectiveOpen)}
     ${renderCheckerMatrix(effectiveOpen)}
     ${renderProofsSection(effectiveOpen)}
-    ${renderNumericSection(effectiveOpen)}
-  </div>`;
+    ${renderNumericSection(effectiveOpen)}`,
+    { className: 'umatrix-page', attrs: 'data-benchmarks-root="1"' },
+  );
 
   return pageShell({
     active: 'benchmarks',

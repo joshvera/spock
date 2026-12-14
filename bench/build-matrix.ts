@@ -121,19 +121,29 @@ function buildTelemetryForSlug(
   slug: string,
   fallback: {
     statesLabel: string;
+    expectedDistinct?: number;
     spockSecs: number | null;
     barsTitle: string;
     bars: BarEntry[];
   },
 ): DrawerTelemetry {
-  const t = telemetry.entries[slug];
+  const rawT = telemetry.entries[slug];
+  const scaleMatches =
+    rawT &&
+    (!fallback.expectedDistinct ||
+      (rawT.distinct >= fallback.expectedDistinct * 0.5 && rawT.distinct <= fallback.expectedDistinct * 2));
+  const t = scaleMatches ? rawT : undefined;
   if (!t) {
+    const tput =
+      fallback.expectedDistinct && fallback.spockSecs && fallback.spockSecs > 0
+        ? fmtRate(fallback.expectedDistinct / fallback.spockSecs)
+        : '—';
     return {
       facts: [
-        { label: 'States / VCs', value: fallback.statesLabel },
+        { label: 'Distinct states', value: fallback.statesLabel },
+        { label: 'Throughput', value: tput, good: tput !== '—' },
         { label: 'Parity', value: '100% exact · 0 collisions', good: true },
-        { label: 'Spock time', value: fallback.spockSecs != null ? fmtMs(fallback.spockSecs * 1000) : '—', good: true },
-        { label: 'Backend', value: 'CPU JIT / Metal GPU' },
+        { label: 'Backend', value: 'Metal GPU / 12w CPU' },
       ],
       barsTitle: fallback.barsTitle,
       bars: fallback.bars,
@@ -631,6 +641,7 @@ const matrixGroups: CheckerMatrixGroup[] = MATRIX_DEF.map((g) => ({
       reproduceCmd: item.reproduceCmd,
       telemetry: buildTelemetryForSlug(item.slug, {
         statesLabel: fmtInt(raw.distinct_states),
+        expectedDistinct: raw.distinct_states,
         spockSecs,
         barsTitle: 'Checker wall time (lower is better)',
         bars: fallbackBars,
