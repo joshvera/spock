@@ -25,7 +25,7 @@ use std::{
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
     task::{Context as TaskContext, Poll, Waker},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -1392,33 +1392,30 @@ fn load_or_compile_component(engine: &Engine, wasm_path: &Path) -> Result<(Compo
         }
     }
 
-    let meta = fs::metadata(wasm_path)
-        .with_context(|| format!("failed to stat {}", wasm_path.display()))?;
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let len = meta.len();
+    let wasm_bytes = fs::read(wasm_path)
+        .with_context(|| format!("failed to read {}", wasm_path.display()))?;
+    let key = crate::cwasm_cache_key(
+        engine,
+        &wasm_bytes,
+        "p2:component_model=true,async_support=true,consume_fuel=true",
+    );
 
     let cache_dir = std::env::temp_dir().join("spock-dst-wasm-cache");
-    let stem = wasm_path.file_name().and_then(|n| n.to_str()).unwrap_or("comp");
-    let cache_file = cache_dir.join(format!("{stem}-p2-{len}-{mtime_ns}.cwasm"));
+    let cache_file = cache_dir.join(format!("{key}.cwasm"));
 
     if cache_file.exists() {
-        // SAFETY: cache file serialized by this exact wasmtime version and keyed by size+mtime.
+        // SAFETY: cache file is keyed by SHA-256 of component bytes, engine config, target, and wasmtime compat hash.
         if let Ok(comp) = unsafe { Component::deserialize_file(engine, &cache_file) } {
             return Ok((comp, true));
         }
     }
 
-    let comp = Component::from_file(engine, wasm_path)
+    let comp = Component::new(engine, &wasm_bytes)
         .with_context(|| format!("failed to compile component {}", wasm_path.display()))?;
     if fs::create_dir_all(&cache_dir).is_ok()
         && let Ok(bytes) = comp.serialize()
     {
-        let tmp = cache_dir.join(format!("{stem}-p2-{len}-{mtime_ns}.{}.tmp", std::process::id()));
+        let tmp = cache_dir.join(format!("{key}.{}.tmp", std::process::id()));
         if fs::write(&tmp, bytes).is_ok() {
             let _ = fs::rename(&tmp, &cache_file);
         }

@@ -42,7 +42,7 @@ use spock_syntax::{
 
 /// The trace `text`, of the file at `path`, read against `program`'s model.
 pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Diagnostic>> {
-    let reader = Reader { program };
+    let reader = Reader::new(program);
     let lines = lines(text);
     let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
     let read = if json { reader.json(&lines) } else { reader.spock(&lines) };
@@ -67,7 +67,7 @@ pub fn trace_json_event(
 ) -> Result<Event, Diagnostic> {
     let trimmed = text.trim();
     let line = Line { text: trimmed, at: 0, number: line_number };
-    let reader = Reader { program };
+    let reader = Reader::new(program);
     reader.json_line(&line, initial).map_err(|d| d.in_file(path))
 }
 
@@ -144,9 +144,14 @@ enum Given<'g> {
 
 struct Reader<'p> {
     program: &'p Program,
+    /// Memoized parsed JSON state field paths (`"x"`, `"pc[a]"`) reused across every event in a trace.
+    json_paths: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<[PathStep]>>>,
 }
 
-impl Reader<'_> {
+impl<'p> Reader<'p> {
+    fn new(program: &'p Program) -> Self {
+        Self { program, json_paths: std::cell::RefCell::new(std::collections::HashMap::new()) }
+    }
     /// A trace as spock writes it.
     fn spock(&self, lines: &[Line]) -> Result<Vec<Event>, Vec<Diagnostic>> {
         let mut events: Vec<Event> = Vec::new();
@@ -785,9 +790,15 @@ impl Reader<'_> {
     }
 
     /// The path a key of a JSON state names: a field, `x`, or a path, `pc[a]`.
-    fn json_path(&self, key: &str, span: Span) -> R<Vec<PathStep>> {
-        parse_path(key)
-            .map_err(|_| Diagnostic::new(span, format!("`{key}` isn't a field or a path")))
+    fn json_path(&self, key: &str, span: Span) -> R<std::rc::Rc<[PathStep]>> {
+        if let Some(cached) = self.json_paths.borrow().get(key) {
+            return Ok(cached.clone());
+        }
+        let parsed: std::rc::Rc<[PathStep]> = parse_path(key)
+            .map_err(|_| Diagnostic::new(span, format!("`{key}` isn't a field or a path")))?
+            .into();
+        self.json_paths.borrow_mut().insert(key.to_owned(), parsed.clone());
+        Ok(parsed)
     }
 
     /// What the JSON value `j`, at `path` of its line, says of a value of type `ty`.
@@ -1155,15 +1166,16 @@ fn joined(items: &[&str], last: &str) -> String {
 /// Rejects duplicate keys anywhere in a valid JSON text, since `serde_json::Map` silently
 /// keeps only the last value.
 fn check_no_duplicate_json_keys(text: &str) -> Result<(), String> {
+    use std::borrow::Cow;
     use std::collections::HashSet;
 
-    enum Frame {
-        Object { expect_key: bool, keys: HashSet<String> },
+    enum Frame<'a> {
+        Object { expect_key: bool, keys: HashSet<Cow<'a, str>> },
         Array,
     }
 
     let bytes = text.as_bytes();
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut stack: Vec<Frame<'_>> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -1194,12 +1206,16 @@ fn check_no_duplicate_json_keys(text: &str) -> Result<(), String> {
             }
             b'"' => {
                 let start = i;
+                let mut has_escape = false;
+                let mut closed = false;
                 i += 1;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' {
+                        has_escape = true;
                         i += 2;
                     } else if bytes[i] == b'"' {
                         i += 1;
+                        closed = true;
                         break;
                     } else {
                         i += 1;
@@ -1208,11 +1224,18 @@ fn check_no_duplicate_json_keys(text: &str) -> Result<(), String> {
                 if let Some(Frame::Object { expect_key, keys }) = stack.last_mut()
                     && *expect_key
                 {
-                    let key: String = serde_json::from_str(&text[start..i])
-                        .map_err(|e| format!("invalid JSON key: {e}"))?;
-                    if !keys.insert(key.clone()) {
+                    let key: Cow<'_, str> = if !has_escape && closed {
+                        Cow::Borrowed(&text[start + 1..i - 1])
+                    } else {
+                        let end = i.min(bytes.len());
+                        let decoded: String = serde_json::from_str(&text[start..end])
+                            .map_err(|e| format!("invalid JSON key: {e}"))?;
+                        Cow::Owned(decoded)
+                    };
+                    if keys.contains(&key) {
                         return Err(format!("duplicate JSON key `{key}`"));
                     }
+                    keys.insert(key);
                 }
             }
             _ => i += 1,

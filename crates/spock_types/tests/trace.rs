@@ -470,3 +470,36 @@ model m { init = State::init; next = State::stay; }
         .expect("empty object for Map is valid");
     assert_eq!(ok.events.len(), 1);
 }
+
+#[test]
+fn json_duplicate_key_check_handles_escaped_and_unescaped_keys_and_memoized_paths() {
+    let program = lost_update();
+    // Unescaped duplicate key must fail.
+    let err = spock_types::trace(
+        &program,
+        "dup.jsonl",
+        "{\"state\":{\"x\":0,\"x\":1}}\n",
+    )
+    .expect_err("duplicate unescaped key must fail");
+    assert!(err[0].message.contains("duplicate JSON key `x`"), "{}", err[0].message);
+
+    // Escaped duplicate key (`\u0078` == `x`) must still decode and fail.
+    let err = spock_types::trace(
+        &program,
+        "dup_esc.jsonl",
+        "{\"state\":{\"x\":0,\"\\u0078\":1}}\n",
+    )
+    .expect_err("duplicate escaped key must fail");
+    assert!(err[0].message.contains("duplicate JSON key `x`"), "{}", err[0].message);
+
+    // Repeated dotted/indexed keys across multiple events reuse memoized paths cleanly.
+    let ok = spock_types::trace(
+        &program,
+        "multi.jsonl",
+        "{\"state\":{\"x\":0,\"pc[a]\":\"Read\",\"reg[a]\":0}}\n\
+         {\"action\":\"State::read\",\"args\":[\"a\"],\"state\":{\"x\":0,\"pc[a]\":\"Write\",\"reg[a]\":0}}\n\
+         {\"action\":\"State::write\",\"args\":[\"a\"],\"state\":{\"x\":1,\"pc[a]\":\"Done\",\"reg[a]\":0}}\n",
+    )
+    .expect("multi-event trace with repeated indexed paths must parse");
+    assert_eq!(ok.events.len(), 3);
+}

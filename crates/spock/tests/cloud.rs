@@ -609,7 +609,7 @@ export function run(ctx) {
     assert_eq!(cloud_res["failed_seed"], 17);
     assert_eq!(
         cloud_res["replay"],
-        "spock test spec/counter.spock --filter failing_on_17 --seed 17"
+        "spock test spec/counter.spock --test failing_on_17 --seed 17 --steps 10"
     );
     assert_eq!(
         server.state.shard_dispatch_count.load(Ordering::Relaxed),

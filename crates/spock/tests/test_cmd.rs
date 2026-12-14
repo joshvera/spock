@@ -534,3 +534,336 @@ test f0022_bad_midcall_saw {{
     assert_eq!(results[4]["actual"], "diverges");
     assert_eq!(results[4]["passed"], true);
 }
+
+#[test]
+fn spock_test_audit_regressions_eof_replay_seeds_snapshot_coverage_and_rng() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("spec")).unwrap();
+    fs::create_dir_all(dir.path().join("sim")).unwrap();
+
+    // Spec with two similarly named tests (`case_a` and `case_a_extra`) to verify exact `--test`
+    // selection in replay commands, plus invariant & divergence tests for prefix coverage.
+    let spec = format!(
+        r#"{LEDGER_BASE}
+test case_a {{
+    model = ledger;
+    runtime = python;
+    entry = "sim/worker.py";
+    args = ["diverge_with_trailing_bad"];
+    seeds = 3;
+    steps = 5;
+    coverage = partial;
+}}
+
+test case_a_extra {{
+    ..case_a;
+    args = ["ok"];
+}}
+
+test crash_after_output {{
+    ..case_a;
+    args = ["crash_after_valid_prefix"];
+    seeds = 1;
+}}
+
+test clean_oneshot_eof {{
+    ..case_a;
+    args = ["clean_oneshot"];
+    seeds = 1;
+}}
+"#
+    );
+    fs::write(dir.path().join("spec/audit.spock"), &spec).unwrap();
+
+    // Spec with an action that legitimately transitions to an invariant-violating state,
+    // verifying `Outcome::InvariantViolated` excludes the violating step from coverage.
+    let inv_spec = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State { State { x: self.x + 1 } }
+    action blowup(self) -> State { State { x: 10 } }
+    action next(self) -> State { any { self.inc(), self.blowup() } }
+    fn small(self) -> Bool { self.x < 5 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::small];
+}
+test inv_excludes_violating {
+    model = m;
+    runtime = python;
+    entry = "sim/worker.py";
+    args = ["violate_small"];
+    seeds = 1;
+    steps = 3;
+    coverage = partial;
+    expect = invariant(small);
+}
+"#;
+    fs::write(dir.path().join("spec/inv_cov.spock"), inv_spec).unwrap();
+
+    // Custom worker speaking the spock persistent worker JSON protocol on stdin/stdout.
+    let worker_py = r#"import json, sys
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    seed = req["seed"]
+    if mode == "ok":
+        print(json.dumps({"state": {"available": 4, "reserved": 0}}))
+        print(json.dumps({"action": "State::reserve", "state": {"available": 3, "reserved": 1}}))
+        print(json.dumps({"action": "State::release", "state": {"available": 4, "reserved": 0}}))
+        print(json.dumps({"__spock_done": True}), flush=True)
+    elif mode == "clean_oneshot":
+        print(json.dumps({"state": {"available": 4, "reserved": 0}}))
+        print(json.dumps({"action": "State::reserve", "state": {"available": 3, "reserved": 1}}), flush=True)
+        sys.exit(0)
+    elif mode == "crash_after_valid_prefix":
+        print(json.dumps({"state": {"available": 4, "reserved": 0}}))
+        print(json.dumps({"action": "State::reserve", "state": {"available": 3, "reserved": 1}}), flush=True)
+        sys.exit(7)
+    elif mode == "diverge_with_trailing_bad":
+        # Valid init + reserve, then diverges at step 2, followed by ANOTHER bad line at step 3.
+        print(json.dumps({"state": {"available": 4, "reserved": 0}}))
+        print(json.dumps({"action": "State::reserve", "state": {"available": 3, "reserved": 1}}))
+        print(json.dumps({"action": "State::reserve", "state": {"available": 99, "reserved": 1}}))
+        print(json.dumps({"action": "State::release", "state": {"available": 88, "reserved": 0}}))
+        print(json.dumps({"__spock_done": True}), flush=True)
+    elif mode == "violate_small":
+        # Init + inc are valid; blowup matches the spec transition AND violates `small` (x < 5).
+        # `State::blowup` MUST NOT count as covered.
+        print(json.dumps({"state": {"x": 0}}))
+        print(json.dumps({"action": "State::inc", "state": {"x": 1}}))
+        print(json.dumps({"action": "State::blowup", "state": {"x": 10}}))
+        print(json.dumps({"__spock_done": True}), flush=True)
+"#;
+    fs::write(dir.path().join("sim/worker.py"), worker_py).unwrap();
+
+    // 1. Nonzero worker EOF with non-empty trace MUST fail (never treated as clean pass).
+    let crash = run_spock(
+        dir.path(),
+        &[
+            "test",
+            "spec/audit.spock",
+            "--test",
+            "crash_after_output",
+            "--runtime-cmd",
+            "python=python3 -u",
+            "--json",
+        ],
+    );
+    assert_eq!(crash.code, 1, "nonzero EOF must fail: {}", crash.stdout);
+    let crash_res: Vec<Value> = serde_json::from_str(&crash.stdout).unwrap();
+    assert_eq!(crash_res.len(), 1);
+    assert_eq!(crash_res[0]["passed"], false);
+    assert_eq!(crash_res[0]["actual"], "error");
+    assert!(
+        crash_res[0]["detail"].as_str().unwrap_or("").contains("worker exited with"),
+        "expected worker exit detail, got: {:?}",
+        crash_res[0]["detail"]
+    );
+
+    // Clean exit-0 one-shot EOF still passes.
+    let oneshot = run_spock(
+        dir.path(),
+        &[
+            "test",
+            "spec/audit.spock",
+            "--test",
+            "clean_oneshot_eof",
+            "--runtime-cmd",
+            "python=python3 -u",
+            "--json",
+        ],
+    );
+    assert_eq!(oneshot.code, 0, "clean exit-0 EOF must pass: {}", oneshot.stdout);
+
+    // 2. Divergence with trailing bad line retains valid prefix coverage AND emits faithful replay.
+    let root_dir = dir.path().join("sim");
+    let root_str = root_dir.to_string_lossy().into_owned();
+    let div = run_spock(
+        dir.path(),
+        &[
+            "test",
+            "spec/audit.spock",
+            "--test",
+            "case_a",
+            "--steps",
+            "9",
+            "--runtime-cmd",
+            "python=python3 -u",
+            "--root",
+            &root_str,
+            "--json",
+        ],
+    );
+    assert_eq!(div.code, 1);
+    let div_res: Vec<Value> = serde_json::from_str(&div.stdout).unwrap();
+    assert_eq!(div_res.len(), 1, "--test must select exact test, not case_a_extra");
+    assert_eq!(div_res[0]["name"], "case_a");
+    assert_eq!(div_res[0]["actual"], "diverges");
+    // Prefix before divergence covered `State::reserve` and both fields (`available`, `reserved`),
+    // NOT zeroed by the trailing bad `State::release` line!
+    assert_eq!(div_res[0]["actions_covered"], 1, "div coverage: {}", div_res[0]);
+    assert_eq!(div_res[0]["fields_covered"], 2, "div coverage: {}", div_res[0]);
+    let replay = div_res[0]["replay"].as_str().expect("replay command");
+    assert!(replay.contains("--test case_a"), "replay missing --test: {replay}");
+    assert!(replay.contains("--local"), "replay missing --local: {replay}");
+    assert!(replay.contains("--seed 0"), "replay missing --seed: {replay}");
+    assert!(replay.contains("--steps 9"), "replay missing --steps: {replay}");
+    assert!(
+        replay.contains("--runtime-cmd 'python=python3 -u'"),
+        "replay missing --runtime-cmd: {replay}"
+    );
+    assert!(replay.contains("--root "), "replay missing --root: {replay}");
+
+    // 3. Invariant violation excludes the violating step from coverage.
+    let inv = run_spock(
+        dir.path(),
+        &[
+            "test",
+            "spec/inv_cov.spock",
+            "--test",
+            "inv_excludes_violating",
+            "--runtime-cmd",
+            "python=python3 -u",
+            "--json",
+        ],
+    );
+    assert_eq!(inv.code, 0, "expected invariant(small) to pass: {}", inv.stdout);
+    let inv_res: Vec<Value> = serde_json::from_str(&inv.stdout).unwrap();
+    assert_eq!(inv_res[0]["actual"], "invariant(State::small)");
+    // Only `State::inc` (pre-violation) was validly covered; violating `State::blowup` excluded!
+    assert_eq!(inv_res[0]["actions_covered"], 1, "inv coverage: {}", inv_res[0]);
+    assert_eq!(
+        inv_res[0]["missing_actions"],
+        serde_json::json!(["State::blowup"]),
+        "violating action must not be counted as covered"
+    );
+
+    // 4. Seed validation: `--seeds 0` fails, `--seed-start u64::MAX --seeds 1` runs 1 seed,
+    //    `--seed-start u64::MAX --seeds 2` fails on overflow.
+    let zero_seeds = run_spock(
+        dir.path(),
+        &[
+            "test",
+            "spec/audit.spock",
+            "--test",
+            "case_a_extra",
+            "--seeds",
+            "0",
+            "--runtime-cmd",
+            "python=python3 -u",
+            "--json",
+        ],
+    );
+    assert_eq!(zero_seeds.code, 1, "--seeds 0 must fail");
+    let z_res: Vec<Value> = serde_json::from_str(&zero_seeds.stdout).unwrap();
+    assert_eq!(z_res[0]["actual"], "error");
+    assert!(z_res[0]["detail"].as_str().unwrap_or("").contains("at least 1"));
+
+    let max_u64 = u64::MAX.to_string();
+    let max_one = run_spock(
+        dir.path(),
+        &[
+            "test",
+            "spec/audit.spock",
+            "--test",
+            "case_a_extra",
+            "--seed-start",
+            &max_u64,
+            "--seeds",
+            "1",
+            "--runtime-cmd",
+            "python=python3 -u",
+            "--json",
+        ],
+    );
+    assert_eq!(max_one.code, 0, "--seed-start u64::MAX --seeds 1 must run 1 seed: {}", max_one.stdout);
+    let m1_res: Vec<Value> = serde_json::from_str(&max_one.stdout).unwrap();
+    assert_eq!(m1_res[0]["seeds_run"], 1);
+
+    let max_two = run_spock(
+        dir.path(),
+        &[
+            "test",
+            "spec/audit.spock",
+            "--test",
+            "case_a_extra",
+            "--seed-start",
+            &max_u64,
+            "--seeds",
+            "2",
+            "--runtime-cmd",
+            "python=python3 -u",
+            "--json",
+        ],
+    );
+    assert_eq!(max_two.code, 1, "--seed-start u64::MAX --seeds 2 must fail on overflow");
+    let m2_res: Vec<Value> = serde_json::from_str(&max_two.stdout).unwrap();
+    assert_eq!(m2_res[0]["actual"], "error");
+    assert!(m2_res[0]["detail"].as_str().unwrap_or("").contains("overflow"));
+
+    // 5. Local `--snapshot` rejected cleanly with exit code 2.
+    let snap = run_spock(
+        dir.path(),
+        &[
+            "test",
+            "spec/audit.spock",
+            "--test",
+            "case_a_extra",
+            "--snapshot",
+            "snap-123",
+            "--json",
+        ],
+    );
+    assert_eq!(snap.code, 2, "local --snapshot must be rejected: {}", snap.stderr);
+    assert!(snap.stderr.contains("--snapshot"), "stderr: {}", snap.stderr);
+
+    // 6. Node/JS Mulberry32 seed 0 vs seed 1 produce distinct RNG streams.
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let js_spec = r#"
+struct State { v: Int }
+impl State {
+    action init() -> State { State { v: 0 } }
+    action pick(self, n: Int) -> State { State { v: n } }
+    action next(self) -> State { any x in {0, 1, 2, 3, 4, 5, 6, 7} { self.pick(x) } }
+}
+model m { init = State::init; next = State::next; }
+test js_seed_distinct {
+    model = m;
+    runtime = js;
+    entry = "sim/rng_check.mjs";
+    seeds = 2;
+    steps = 1;
+    coverage = partial;
+}
+"#;
+        fs::write(dir.path().join("spec/js_rng.spock"), js_spec).unwrap();
+        let js_sim = r#"let first_seed0 = null;
+export function run(ctx) {
+  const draw = ctx.rng();
+  if (ctx.seed === 0) {
+    first_seed0 = draw;
+  } else if (ctx.seed === 1 && draw === first_seed0) {
+    throw new Error(`seed 0 and seed 1 collided on draw ${draw}`);
+  }
+  const n = Math.floor(draw * 8);
+  ctx.init({ v: 0 });
+  ctx.step("State::pick", { v: n }, [n]);
+}
+"#;
+        fs::write(dir.path().join("sim/rng_check.mjs"), js_sim).unwrap();
+        let js_run = run_spock(dir.path(), &["test", "spec/js_rng.spock", "--json"]);
+        assert_eq!(
+            js_run.code, 0,
+            "JS seed 0 and seed 1 must produce distinct Mulberry32 streams:\n{}\n{}",
+            js_run.stdout, js_run.stderr
+        );
+    }
+}

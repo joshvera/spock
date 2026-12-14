@@ -22,15 +22,17 @@ mod wasi_p2;
 use std::{
     collections::BTreeMap,
     fs,
+    hash::{Hash as _, Hasher as _},
     io::{self, BufRead as _, Write as _},
     path::{Path, PathBuf},
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wasmtime::{Caller, Config, Engine, Linker, Module, Store};
+use sha2::{Digest as _, Sha256};
+use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Module, Store};
 
 use crate::{
     ctl::{CTL_DEV_FD, CTL_DEV_PATH, CtlState, ctl_read, ctl_write},
@@ -59,8 +61,42 @@ const SUBCLOCKFLAGS_ABSTIME: u16 = 1;
 pub(crate) const VIRTUAL_EPOCH_NS: u64 = 1_735_689_600_000_000_000;
 pub(crate) const DEFAULT_FUEL_LIMIT: u64 = 50_000_000_000;
 
-/// Load a pre-compiled `.cwasm` cache (from `SPOCK_CWASM_FILE` synced from R2, or next to
-/// `<module>.wasm` / temp cache), or compile once with Cranelift and save `.cwasm`.
+/// Content-addressed `.cwasm` cache key incorporating the exact `.wasm` bytes,
+/// engine configuration tag, wasmtime precompile compatibility hash, host arch/OS,
+/// and `spock-dst-wasm` crate version (never relies on filename/size/mtime).
+pub(crate) fn cwasm_cache_key(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+    engine_config_tag: &str,
+) -> String {
+    let mut compat_hasher = std::collections::hash_map::DefaultHasher::new();
+    engine.precompile_compatibility_hash().hash(&mut compat_hasher);
+    let compat_hash = compat_hasher.finish();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"spock-dst-wasm-cwasm-v2\0");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(engine_config_tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(compat_hash.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(wasm_bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Load a pre-compiled `.cwasm` cache (from `SPOCK_CWASM_FILE` synced from R2, or
+/// content-addressed temp cache), or compile once with Cranelift and save `.cwasm`.
 fn load_or_compile_module(engine: &Engine, wasm_path: &Path) -> Result<(Module, bool)> {
     if let Ok(cwasm_env) = std::env::var("SPOCK_CWASM_FILE")
         && !cwasm_env.trim().is_empty()
@@ -74,33 +110,26 @@ fn load_or_compile_module(engine: &Engine, wasm_path: &Path) -> Result<(Module, 
         }
     }
 
-    let meta = fs::metadata(wasm_path)
-        .with_context(|| format!("failed to stat {}", wasm_path.display()))?;
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let len = meta.len();
+    let wasm_bytes = fs::read(wasm_path)
+        .with_context(|| format!("failed to read {}", wasm_path.display()))?;
+    let key = cwasm_cache_key(engine, &wasm_bytes, "p1:consume_fuel=true");
 
     let cache_dir = std::env::temp_dir().join("spock-dst-wasm-cache");
-    let stem = wasm_path.file_name().and_then(|n| n.to_str()).unwrap_or("mod");
-    let cache_file = cache_dir.join(format!("{stem}-{len}-{mtime_ns}.cwasm"));
+    let cache_file = cache_dir.join(format!("{key}.cwasm"));
 
     if cache_file.exists() {
-        // SAFETY: cache file was serialized by this exact wasmtime version and keyed by size+mtime.
+        // SAFETY: cache file is keyed by SHA-256 of wasm bytes, engine config, target, and wasmtime compat hash.
         if let Ok(module) = unsafe { Module::deserialize_file(engine, &cache_file) } {
             return Ok((module, true));
         }
     }
 
-    let module = Module::from_file(engine, wasm_path)
+    let module = Module::new(engine, &wasm_bytes)
         .with_context(|| format!("failed to compile {}", wasm_path.display()))?;
     if fs::create_dir_all(&cache_dir).is_ok()
         && let Ok(bytes) = module.serialize()
     {
-        let tmp = cache_dir.join(format!("{stem}-{len}-{mtime_ns}.{}.tmp", std::process::id()));
+        let tmp = cache_dir.join(format!("{key}.{}.tmp", std::process::id()));
         if fs::write(&tmp, bytes).is_ok() {
             let _ = fs::rename(&tmp, &cache_file);
         }
@@ -1495,8 +1524,7 @@ fn parse_host_flags(raw_args: &[String], skip_vfs_preload: bool) -> Result<HostF
 #[allow(clippy::too_many_arguments)]
 fn run_seed_fresh(
     engine: &Engine,
-    linker: &Linker<SandboxState>,
-    module: &Module,
+    instance_pre: &InstancePre<SandboxState>,
     seed: u64,
     steps: u64,
     faults: &BTreeMap<String, Value>,
@@ -1507,7 +1535,7 @@ fn run_seed_fresh(
     let mut store = Store::new(engine, state);
     store.set_fuel(DEFAULT_FUEL_LIMIT)?;
 
-    let instance = linker.instantiate(&mut store, module)?;
+    let instance = instance_pre.instantiate(&mut store)?;
     let start = instance
         .get_typed_func::<(), ()>(&mut store, "_start")
         .context("WASM module must export WASI `_start` function")?;
@@ -1538,7 +1566,7 @@ fn run_seed_fresh(
 }
 
 enum CachedRunner {
-    Fresh(Module),
+    Fresh(InstancePre<SandboxState>),
     Snapshot(Box<SnapshotRunner>),
     Warm(Box<WarmRunner>),
     Component(Box<ComponentRunner>),
@@ -1573,7 +1601,8 @@ impl CachedRunner {
         {
             Ok((Self::Snapshot(Box::new(snap)), cache_hit))
         } else {
-            Ok((Self::Fresh(module), cache_hit))
+            let instance_pre = linker.instantiate_pre(&module)?;
+            Ok((Self::Fresh(instance_pre), cache_hit))
         }
     }
 
@@ -1581,7 +1610,7 @@ impl CachedRunner {
     fn run_seed(
         &mut self,
         engine: &Engine,
-        linker: &Linker<SandboxState>,
+        _linker: &Linker<SandboxState>,
         seed: u64,
         steps: u64,
         faults: &BTreeMap<String, Value>,
@@ -1589,8 +1618,8 @@ impl CachedRunner {
         base_vfs: &VirtualFs,
     ) -> Result<RunOutput> {
         match self {
-            Self::Fresh(m) => {
-                run_seed_fresh(engine, linker, m, seed, steps, faults, extra_args, base_vfs)
+            Self::Fresh(pre) => {
+                run_seed_fresh(engine, pre, seed, steps, faults, extra_args, base_vfs)
             }
             Self::Snapshot(s) => s.run_seed(seed, steps, faults, extra_args),
             Self::Warm(w) => w.run_seed(seed, steps, faults),
@@ -2042,7 +2071,7 @@ fn main() -> Result<()> {
                 run_seed_with_snapshot(
                     &engine,
                     &linker,
-                    m,
+                    m.module(),
                     req.seed,
                     req.steps,
                     &req.faults,
@@ -2088,4 +2117,111 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cwasm_cache_key_distinguishes_content_and_engine_config() {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+
+        let wasm_a = b"\0asm\x01\x00\x00\x00AAAA";
+        let wasm_b = b"\0asm\x01\x00\x00\x00BBBB";
+        assert_eq!(wasm_a.len(), wasm_b.len());
+
+        let key_a = cwasm_cache_key(&engine, wasm_a, "p1:consume_fuel=true");
+        let key_b = cwasm_cache_key(&engine, wasm_b, "p1:consume_fuel=true");
+        let key_a_other_cfg = cwasm_cache_key(&engine, wasm_a, "p1:consume_fuel=false");
+
+        assert_ne!(key_a, key_b, "same-size distinct wasm bytes must not collide");
+        assert_ne!(key_a, key_a_other_cfg, "engine config change must change cache key");
+        assert_eq!(key_a, cwasm_cache_key(&engine, wasm_a, "p1:consume_fuel=true"));
+    }
+
+    #[test]
+    fn snapshot_runner_resets_memory_size_after_growth_aba() {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).expect("register wasi");
+        register_spock_dst_extensions(&mut linker).expect("register dst");
+
+        // Build a minimal WASI P1 snapshot guest module in raw Wasm binary format:
+        // - imports `wasi_snapshot_preview1.fd_write(i32, i32, i32, i32) -> i32`
+        // - exports `memory` (initial 1 page) and `spock_run(seed: i64, steps: i64)`
+        // - prints `'0' + memory.size` to stdout (fd 1), then grows memory by 1 page iff seed == 0.
+        fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+            out.push(id);
+            out.push(payload.len() as u8);
+            out.extend_from_slice(payload);
+        }
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Type section (id=1): 2 types
+        push_section(
+            &mut wasm,
+            1,
+            &[
+                2, // count
+                0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // (i32,i32,i32,i32) -> i32
+                0x60, 2, 0x7e, 0x7e, 0, // (i64,i64) -> ()
+            ],
+        );
+        // Import section (id=2): wasi_snapshot_preview1.fd_write -> func type 0
+        let mut imp = vec![1];
+        imp.push(b"wasi_snapshot_preview1".len() as u8);
+        imp.extend_from_slice(b"wasi_snapshot_preview1");
+        imp.push(b"fd_write".len() as u8);
+        imp.extend_from_slice(b"fd_write");
+        imp.extend_from_slice(&[0x00, 0x00]); // func, type 0
+        push_section(&mut wasm, 2, &imp);
+        // Function section (id=3): 1 func of type 1
+        push_section(&mut wasm, 3, &[1, 1]);
+        // Memory section (id=5): 1 memory with min 1 page
+        push_section(&mut wasm, 5, &[1, 0x00, 1]);
+        // Export section (id=7): "memory" (mem 0), "spock_run" (func 1)
+        let mut exp = vec![2];
+        exp.push(b"memory".len() as u8);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(b"spock_run".len() as u8);
+        exp.extend_from_slice(b"spock_run");
+        exp.extend_from_slice(&[0x00, 0x01]);
+        push_section(&mut wasm, 7, &exp);
+        // Code section (id=10): body of spock_run
+        let body: Vec<u8> = vec![
+            0x00, // 0 locals
+            // mem[16] = '0' + memory.size
+            0x41, 16, 0x3f, 0x00, 0x41, 48, 0x6a, 0x3a, 0x00, 0x00,
+            // iov = { ptr: 16, len: 1 } at offset 0
+            0x41, 0, 0x41, 16, 0x36, 0x02, 0x00, 0x41, 4, 0x41, 1, 0x36, 0x02, 0x00,
+            // fd_write(1, 0, 1, 8)
+            0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0x00, 0x1a,
+            // if seed == 0 { drop(memory.grow(1)) }
+            0x20, 0x00, 0x50, 0x04, 0x40, 0x41, 1, 0x40, 0x00, 0x1a, 0x0b,
+            0x0b, // end func
+        ];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_section(&mut wasm, 10, &code);
+
+        let module = Module::new(&engine, &wasm).expect("compile binary wasm");
+        let base_vfs = VirtualFs::new();
+        let mut runner = SnapshotRunner::try_new(&engine, &linker, &module, &[], &base_vfs)
+            .expect("try_new")
+            .expect("exports spock_run");
+        let faults = BTreeMap::new();
+
+        // A -> B -> A must observe identical initial memory.size (`1`) on every seed.
+        let out_a1 = runner.run_seed(0, 1, &faults, &[]).expect("seed 0 first");
+        let out_b = runner.run_seed(1, 1, &faults, &[]).expect("seed 1");
+        let out_a2 = runner.run_seed(0, 1, &faults, &[]).expect("seed 0 replay");
+        assert_eq!(out_a1.stdout, "1");
+        assert_eq!(out_b.stdout, "1", "memory.size leaked across seeds");
+        assert_eq!(out_a2.stdout, "1", "A/B/A replay observed drifted memory.size");
+    }
 }

@@ -68,6 +68,47 @@ impl TraceCoverage {
             stutters,
         }
     }
+
+    /// Like [`TraceCoverage::of`], but restricts observed fields to the trace events actually
+    /// matched by `behavior` (ignoring diverging, violating, or trailing unvalidated events).
+    pub fn of_matched(program: &Program, trace: &Trace, behavior: &[Matched]) -> TraceCoverage {
+        let mut actions = BTreeSet::new();
+        let mut stutters = 0usize;
+        for (idx, step) in behavior.iter().enumerate() {
+            if let Some(id) = step.state.action {
+                actions.insert(program.actions[id.index()].name.clone());
+            } else if idx > 0 {
+                stutters += 1;
+            }
+        }
+        let leaf_actions = spock_engine::trace::step_actions(program);
+        let missing_actions =
+            leaf_actions.iter().filter(|a| !actions.contains(*a)).cloned().collect();
+        let spec_fields = state_field_paths(program);
+        let mut observed = BTreeSet::new();
+        let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
+        if let Some(ty_idx) = state_ty {
+            let state_ty = Ty(ty_idx as u32);
+            for step in behavior {
+                if let Some(ev_idx) = step.event
+                    && let Some(ev) = trace.events.get(ev_idx)
+                {
+                    collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
+                }
+            }
+        }
+        let missing_fields =
+            spec_fields.iter().filter(|f| !observed.contains(*f)).cloned().collect();
+        TraceCoverage {
+            actions: actions.into_iter().collect(),
+            leaf_actions,
+            missing_actions,
+            observed_fields: observed.into_iter().collect(),
+            spec_fields,
+            missing_fields,
+            stutters,
+        }
+    }
 }
 
 /// Lists every leaf field path on `State`, expanding nested structs as `p.a`, `p.b`
