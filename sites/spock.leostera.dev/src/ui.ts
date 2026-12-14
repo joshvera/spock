@@ -16,7 +16,7 @@ import { paintCode, paintTerminal } from './sessions.ts';
 export const REPO = 'https://github.com/leostera/spock';
 export const LATEST_CHANGELOG_PATH = `/changelog/v${EXAMPLES_VERSION.replace(/\.0$/, '')}`;
 /** Cache-busting revision for /site.css, /site.js, and /changelog-viz.js. */
-const ASSET_REV = '20261214d';
+const ASSET_REV = '20261214e';
 
 export type NavSection =
   | 'home'
@@ -219,8 +219,8 @@ export function callout(title: string, bodyHtml: string): string {
 </aside>`;
 }
 
-/** Canonical sticky topbar shared by every site page. */
-export function topbar(active: NavSection): string {
+/** Canonical sticky topbar shared by every site page (including /try and /book). */
+export function topbar(active: NavSection | 'try'): string {
   const links = PRIMARY_NAV.map((item) => {
     const current = item.id === active ? ' aria-current="page"' : '';
     return `<a href="${item.href}"${current}>${esc(item.label)}</a>`;
@@ -250,6 +250,7 @@ export function siteFooter(): string {
       <a href="https://www.npmjs.com/package/spock-cli">npm</a>
       <a href="/learn">Learn</a>
       <a href="/features">Features</a>
+      <a href="/bughunt">Bug Hunt</a>
       <a href="/compare">Compare</a>
       <a href="/research">Research</a>
       <a href="/benchmarks">Benchmarks</a>
