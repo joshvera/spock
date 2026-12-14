@@ -182,7 +182,7 @@ export function bughuntPage(openId?: string): string {
 
   const rowsHtml = c.bugs.map((b) => renderBugRow(b, effectiveOpen === b.id)).join('');
 
-  const body = `<div class="wrap umatrix-page bh-page" data-bughunt-root="1">
+  const body = `<div class="container umatrix-page bh-page" data-bughunt-root="1">
     <header class="benchmarks-page-head bh-head">
       <div class="bh-kicker">Spock DST Bug Hunt</div>
       <h1 id="bughunt-title">${esc(headlineNum)} bugs found &amp; fixed</h1>

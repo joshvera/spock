@@ -419,7 +419,7 @@ function renderNumericSection(openSlug?: string): string {
 export function benchmarksPage(openSlug?: string): string {
   const effectiveOpen = openSlug && isKnownBenchmarkSlug(openSlug) ? openSlug : undefined;
 
-  const body = `<div class="wrap umatrix-page" data-benchmarks-root="1">
+  const body = `<div class="container umatrix-page" data-benchmarks-root="1">
     <header class="benchmarks-page-head">
       <h1 id="bench-title">Benchmarks</h1>
       <p>Spock v${esc(MATRIX.version)} vs. ttla, warpspec, tla-ts, everystate, TLC, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, and repro commands.</p>
