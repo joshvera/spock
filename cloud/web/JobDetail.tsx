@@ -360,6 +360,12 @@ export function JobDetail({
                   <span>{job.summary}</span>
                 </>
               )}
+              {job.user && (
+                <>
+                  <span>·</span>
+                  <span>by {job.user}</span>
+                </>
+              )}
               <span>·</span>
               <span>{job.id.slice(0, 8)}</span>
             </div>

@@ -2453,4 +2453,133 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
     assert.equal(s3.iteration, 1);
     assert.equal(s3.lastError, undefined);
   });
+
+  it("Clef-2 security triage classifies private advisory + multi-label bug tags and attribution", async () => {
+    const { parseClefSecurityTriage, runClefSecurityTriage } = await import(
+      "../src/security_triage.ts"
+    );
+
+    // 1. High-risk HTTP request smuggling finding -> private_advisory + security/protocol/safety tags
+    const secAi = {
+      run: async (model, input) => {
+        assert.equal(model, "@cf/cloudflare/clef-2");
+        assert.equal(input.model, "clef-2");
+        return {
+          model: "clef-2",
+          answers: {
+            is_security_vulnerability: { type: "noul", noul: 0.94 },
+            private_disclosure_recommended: { type: "noul", noul: 0.91 },
+            disclosure_path: {
+              type: "choice",
+              choice: "private_advisory",
+              probabilities: { private_advisory: 0.92, public_pr: 0.08 },
+              confidence: 0.92,
+            },
+            vulnerability_class: {
+              type: "choice",
+              choice: "protocol_smuggling",
+              probabilities: { protocol_smuggling: 0.88, none: 0.02 },
+              confidence: 0.88,
+            },
+            security_severity: { type: "score", score: 3.4, confidence: 0.85 },
+            tag_correctness: { type: "noul", noul: 0.42 },
+            tag_safety: { type: "noul", noul: 0.68 },
+            tag_security: { type: "noul", noul: 0.95 },
+            tag_concurrency: { type: "noul", noul: 0.05 },
+            tag_reliability: { type: "noul", noul: 0.2 },
+            tag_performance: { type: "noul", noul: 0.04 },
+            tag_protocol: { type: "noul", noul: 0.93 },
+            tag_api: { type: "noul", noul: 0.1 },
+          },
+          usage: { input_tokens: 420, output_tokens: 0 },
+        };
+      },
+    };
+    const sec = await runClefSecurityTriage(secAi, {
+      repo: "example/httpd",
+      ecosystem: "zig",
+      visibility: "public",
+      title: "Dual Content-Length / Transfer-Encoding desync enables request smuggling",
+      bugSlug: "cl-te-smuggling",
+      severity: "critical",
+      reproFiles: ["test/http_test.zig"],
+      fixFiles: ["src/parser.zig"],
+      reportMd: "Remote attacker can smuggle a second HTTP request.",
+      reproPatch: "diff --git a/test/http_test.zig b/test/http_test.zig",
+      fixPatch: "diff --git a/src/parser.zig b/src/parser.zig",
+    });
+    assert.equal(sec.isSecurityConcern, true);
+    assert.equal(sec.disclosurePath, "private_advisory");
+    assert.equal(sec.vulnerabilityClass, "protocol_smuggling");
+    assert.equal(sec.severityLabel, "high");
+    assert.deepEqual(sec.tags, ["security", "protocol", "safety"]);
+
+    // 2. Pure functional / performance bug -> public_pr + correctness/performance tags
+    const func = parseClefSecurityTriage({
+      answers: {
+        is_security_vulnerability: { type: "noul", noul: 0.06 },
+        private_disclosure_recommended: { type: "noul", noul: 0.04 },
+        disclosure_path: { type: "choice", choice: "public_pr", confidence: 0.96 },
+        vulnerability_class: { type: "choice", choice: "none", confidence: 0.95 },
+        security_severity: { type: "score", score: 0.1 },
+        tag_correctness: { type: "noul", noul: 0.89 },
+        tag_performance: { type: "noul", noul: 0.72 },
+        tag_safety: { type: "noul", noul: 0.1 },
+        tag_security: { type: "noul", noul: 0.05 },
+        tag_concurrency: { type: "noul", noul: 0.02 },
+        tag_reliability: { type: "noul", noul: 0.15 },
+        tag_protocol: { type: "noul", noul: 0.03 },
+        tag_api: { type: "noul", noul: 0.35 },
+      },
+    });
+    assert.equal(func.isSecurityConcern, false);
+    assert.equal(func.disclosurePath, "public_pr");
+    assert.equal(func.severityLabel, "none");
+    assert.deepEqual(func.tags, ["correctness", "performance"]);
+
+    // 3. Attribution persists on campaigns and findings in KeystoneDB storage
+    const storage = makeMemoryStorage();
+    const camp = await storage.createCampaign({
+      id: "camp-attr-1",
+      repo: "example/httpd",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      user: "leo@cloudflare.com",
+      startedBy: "leo@cloudflare.com",
+      attributedTo: "alice@cloudflare.com",
+    });
+    assert.equal(camp.startedBy, "leo@cloudflare.com");
+    assert.equal(camp.attributedTo, "alice@cloudflare.com");
+
+    const { finding } = await storage.createFinding({
+      id: "find-attr-1",
+      campaignId: camp.id,
+      repo: camp.repo,
+      baseSha: camp.baseSha,
+      bugSlug: "cl-te-smuggling",
+      title: "CL/TE smuggling",
+      severity: "critical",
+      ecosystem: "zig",
+      visibility: "public",
+      status: "verified",
+      dedupKey: "dedup-attr-1",
+      reproCmd: "zig test",
+      reproFiles: ["test/http_test.zig"],
+      fixFiles: ["src/parser.zig"],
+      r2Prefix: "findings/find-attr-1",
+      hasBundle: true,
+      user: "leo@cloudflare.com",
+      submittedBy: "campaign:camp-att (leo@cloudflare.com)",
+      attributedTo: "alice@cloudflare.com",
+      tags: sec.tags,
+      securityTriage: sec,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const loaded = await storage.getFinding(finding.id);
+    assert.equal(loaded?.attributedTo, "alice@cloudflare.com");
+    assert.equal(loaded?.submittedBy, "campaign:camp-att (leo@cloudflare.com)");
+    assert.equal(loaded?.securityTriage?.disclosurePath, "private_advisory");
+    assert.deepEqual(loaded?.tags, ["security", "protocol", "safety"]);
+  });
 });

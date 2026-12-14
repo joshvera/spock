@@ -201,6 +201,8 @@ export interface CampaignRecord {
   readonly status: CampaignStatus;
   readonly notes?: string;
   readonly user: string;
+  readonly startedBy?: string;
+  readonly attributedTo?: string;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -215,6 +217,33 @@ export type FindingStatus =
   | "pr_opened"
   | "merged"
   | "dismissed";
+
+export type FindingTag =
+  | "correctness"
+  | "safety"
+  | "security"
+  | "concurrency"
+  | "reliability"
+  | "performance"
+  | "protocol"
+  | "api";
+
+export interface FindingSecurityTriage {
+  readonly model: string;
+  readonly isSecurityConcern: boolean;
+  readonly disclosurePath: "private_advisory" | "public_pr";
+  readonly securityProbability: number;
+  readonly advisoryProbability: number;
+  readonly confidence: number;
+  readonly vulnerabilityClass: string;
+  readonly severityScore: number;
+  readonly severityLabel: "none" | "low" | "medium" | "high" | "critical";
+  readonly tags: readonly FindingTag[];
+  readonly tagScores?: Readonly<Record<string, number>>;
+  readonly triagedAt: number;
+  readonly overriddenBy?: string;
+  readonly error?: string;
+}
 
 export interface FindingRecord {
   readonly id: string;
@@ -248,6 +277,10 @@ export interface FindingRecord {
   readonly hasBundle: boolean;
   readonly prUrl?: string;
   readonly user: string;
+  readonly submittedBy?: string;
+  readonly attributedTo?: string;
+  readonly tags?: readonly string[];
+  readonly securityTriage?: FindingSecurityTriage;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly verifiedAt?: number;
@@ -1138,6 +1171,8 @@ export class SpockStorage {
     budgetUsd?: number;
     notes?: string;
     user: string;
+    startedBy?: string;
+    attributedTo?: string;
   }): Promise<CampaignRecord> {
     const now = Date.now();
     const record: CampaignRecord = {
@@ -1152,11 +1187,13 @@ export class SpockStorage {
       status: "active",
       ...(input.notes ? { notes: input.notes } : {}),
       user: input.user,
+      startedBy: input.startedBy ?? input.user,
+      attributedTo: input.attributedTo ?? input.startedBy ?? input.user,
       createdAt: now,
       updatedAt: now,
     };
     const inv = invertTs(now);
-    const json = record as unknown as JsonValue;
+    const json = sanitizeKeystoneJson(record);
     await Promise.all([
       this.campaigns.put(["campaign", inv, record.id], json),
       this.campaigns.put(["campaign_by_id", record.id], { inv, record: json }),
@@ -1178,7 +1215,9 @@ export class SpockStorage {
 
   async updateCampaign(
     id: string,
-    patch: Partial<Pick<CampaignRecord, "status" | "spentUsd" | "notes">>,
+    patch: Partial<
+      Pick<CampaignRecord, "status" | "spentUsd" | "notes" | "startedBy" | "attributedTo">
+    >,
   ): Promise<CampaignRecord | null> {
     const res = await this.campaigns.get(["campaign_by_id", id]);
     const wrap = asRecord(res.value);
@@ -1189,9 +1228,11 @@ export class SpockStorage {
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.spentUsd !== undefined ? { spentUsd: patch.spentUsd } : {}),
       ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+      ...(patch.startedBy !== undefined ? { startedBy: patch.startedBy } : {}),
+      ...(patch.attributedTo !== undefined ? { attributedTo: patch.attributedTo } : {}),
       updatedAt: Date.now(),
     };
-    const json = next as unknown as JsonValue;
+    const json = sanitizeKeystoneJson(next);
     await Promise.all([
       this.campaigns.put(["campaign", wrap.inv, id], json),
       this.campaigns.put(["campaign_by_id", id], { inv: wrap.inv, record: json }),
@@ -1219,7 +1260,7 @@ export class SpockStorage {
         return { finding: existing, deduplicated: true };
       }
     }
-    const clean = stripUndefined(record as unknown as Record<string, unknown>) as unknown as FindingRecord;
+    const clean = sanitizeKeystoneJson(record) as unknown as FindingRecord;
     const inv = invertTs(clean.createdAt);
     const json = clean as unknown as JsonValue;
     await Promise.all([
@@ -1274,6 +1315,10 @@ export class SpockStorage {
         | "vendorArtifactHash"
         | "artifactRepo"
         | "artifactRemote"
+        | "submittedBy"
+        | "attributedTo"
+        | "tags"
+        | "securityTriage"
       >
     >,
   ): Promise<FindingRecord | null> {
@@ -1281,11 +1326,11 @@ export class SpockStorage {
     const wrap = asRecord(res.value);
     if (!res.found || !wrap || typeof wrap.inv !== "string") return null;
     const prev = wrap.record as unknown as FindingRecord;
-    const next = stripUndefined({
+    const next = sanitizeKeystoneJson({
       ...prev,
       ...patch,
       updatedAt: Date.now(),
-    } as unknown as Record<string, unknown>) as unknown as FindingRecord;
+    }) as unknown as FindingRecord;
     const json = next as unknown as JsonValue;
     await Promise.all([
       this.findings.put(["finding", wrap.inv, id], json),

@@ -1311,6 +1311,7 @@ export function App() {
                         <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate mt-0.5 pl-5">
                           {job.shardsCompleted}/{job.shardsRequested} shards
                           {job.wallMs != null ? ` · ${job.wallMs}ms` : ""}
+                          {job.user ? ` · ${job.user.split("@")[0]}` : ""}
                           {job.summary ? ` · ${job.summary}` : ""}
                         </div>
                       </button>

@@ -63,6 +63,33 @@ export type FindingStatus =
   | "merged"
   | "dismissed";
 
+export type FindingTag =
+  | "correctness"
+  | "safety"
+  | "security"
+  | "concurrency"
+  | "reliability"
+  | "performance"
+  | "protocol"
+  | "api";
+
+export interface FindingSecurityTriage {
+  model: string;
+  isSecurityConcern: boolean;
+  disclosurePath: "private_advisory" | "public_pr";
+  securityProbability: number;
+  advisoryProbability: number;
+  confidence: number;
+  vulnerabilityClass: string;
+  severityScore: number;
+  severityLabel: "none" | "low" | "medium" | "high" | "critical";
+  tags: FindingTag[];
+  tagScores?: Record<string, number>;
+  triagedAt: number;
+  overriddenBy?: string;
+  error?: string;
+}
+
 export interface FindingRecord {
   id: string;
   campaignId?: string;
@@ -95,6 +122,10 @@ export interface FindingRecord {
   hasBundle: boolean;
   prUrl?: string;
   user: string;
+  submittedBy?: string;
+  attributedTo?: string;
+  tags?: string[];
+  securityTriage?: FindingSecurityTriage;
   createdAt: number;
   updatedAt: number;
   verifiedAt?: number;
@@ -121,6 +152,8 @@ export interface CampaignRecord {
   status: string;
   notes?: string;
   user: string;
+  startedBy?: string;
+  attributedTo?: string;
   createdAt: number;
   updatedAt: number;
 }

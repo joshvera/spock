@@ -81,6 +81,8 @@ export interface CampaignAgentState {
   readonly topP: number | null;
   readonly maxTokens: number;
   readonly notes?: string;
+  readonly startedBy?: string;
+  readonly attributedTo?: string;
   readonly status: CampaignStatus;
   readonly startedAt: number;
   readonly updatedAt: number;
@@ -120,6 +122,8 @@ export interface CampaignStartInput {
   readonly maxIterations?: number;
   readonly initialDelayMs?: number;
   readonly notes?: string;
+  readonly startedBy?: string;
+  readonly attributedTo?: string;
 }
 
 export interface CampaignToolExecutor {
@@ -160,6 +164,8 @@ export interface CampaignToolExecutor {
     reportMd: string;
     spockSeed?: number;
     spockReplayCmd?: string;
+    submittedBy?: string;
+    attributedTo?: string;
   }): Promise<{
     findingId: string;
     verified: boolean;
@@ -804,6 +810,8 @@ export class CampaignAgentCore {
       topP: input.topP ?? null,
       maxTokens: Math.min(1_000_000, Math.max(256, input.maxTokens ?? DEFAULT_MAX_TOKENS)),
       ...(input.notes ? { notes: input.notes } : {}),
+      ...(input.startedBy ? { startedBy: input.startedBy } : {}),
+      ...(input.attributedTo ? { attributedTo: input.attributedTo } : {}),
       status: "running",
       startedAt: now,
       updatedAt: now,
@@ -1278,6 +1286,10 @@ export class CampaignAgentCore {
             spockSeed: typeof args.spock_seed === "number" ? args.spock_seed : undefined,
             spockReplayCmd:
               typeof args.spock_replay_cmd === "string" ? args.spock_replay_cmd : undefined,
+            submittedBy: state.startedBy
+              ? `campaign:${state.campaignId.slice(0, 8)} (${state.startedBy})`
+              : `campaign:${state.campaignId.slice(0, 8)}`,
+            attributedTo: state.attributedTo ?? state.startedBy,
           });
           state = {
             ...state,

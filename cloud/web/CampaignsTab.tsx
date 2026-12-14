@@ -140,6 +140,7 @@ export function CampaignsTab({
     String(Math.round((campaignDefaults?.durationMs ?? 30 * 60_000) / 60_000)),
   );
   const [notes, setNotes] = useState("");
+  const [attributedTo, setAttributedTo] = useState("");
   const [creating, setCreating] = useState(false);
 
   const [agentState, setAgentState] = useState<CampaignAgentState | null>(null);
@@ -254,6 +255,7 @@ export function CampaignsTab({
           max_tokens_total: effectiveMaxTokensTotal,
           duration_ms: Math.max(1, Math.floor(Number(durationMin) || 30)) * 60_000,
           notes: notes.trim() || undefined,
+          attributed_to: attributedTo.trim() || undefined,
           start_now: true,
         }),
       });
@@ -491,6 +493,13 @@ export function CampaignsTab({
 
             <input
               type="text"
+              value={attributedTo}
+              onChange={(e) => setAttributedTo(e.target.value)}
+              placeholder="Attribute findings to (optional, defaults to you)"
+              className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+            />
+            <input
+              type="text"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Focus notes (optional)"
@@ -556,6 +565,9 @@ export function CampaignsTab({
                       ${c.spentUsd.toFixed(2)}
                       {c.budgetUsd ? ` / $${c.budgetUsd.toFixed(2)}` : ""}
                     </span>
+                    <span className="truncate max-w-[100px]">
+                      · {(c.startedBy ?? c.user).split("@")[0]}
+                    </span>
                     {verifiedN > 0 && (
                       <span className="text-emerald-600 dark:text-emerald-400 font-semibold ml-auto">
                         ✓ {verifiedN}
@@ -589,11 +601,22 @@ export function CampaignsTab({
                     @{selected.baseSha.slice(0, 10)}
                   </span>
                 </div>
-                {selected.notes && (
-                  <div className="mt-1 pl-6 text-xs text-[var(--spock-ink-2)] truncate">
-                    {selected.notes}
-                  </div>
-                )}
+                <div className="mt-1 pl-6 flex flex-wrap items-center gap-x-2 text-[11px] font-mono text-[var(--spock-ink-3)]">
+                  <span>started by {selected.startedBy ?? selected.user}</span>
+                  {selected.attributedTo &&
+                    selected.attributedTo !== (selected.startedBy ?? selected.user) && (
+                      <>
+                        <span>·</span>
+                        <span>attributed to {selected.attributedTo}</span>
+                      </>
+                    )}
+                  {selected.notes && (
+                    <>
+                      <span>·</span>
+                      <span className="text-[var(--spock-ink-2)] truncate">{selected.notes}</span>
+                    </>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">

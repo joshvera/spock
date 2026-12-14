@@ -24,6 +24,9 @@ export interface McpFindingSubmitInput {
   fix_patch: string;
   report_md?: string;
   summary?: string;
+  submitted_by?: string;
+  attributed_to?: string;
+  tags?: string[];
   force?: boolean;
   verify_now?: boolean;
 }
@@ -60,8 +63,15 @@ export interface McpHandlerDeps {
   ) => Promise<Record<string, unknown>>;
   readonly triageFinding?: (
     id: string,
-    patch: { status?: FindingStatus; summary?: string; prUrl?: string },
+    patch: {
+      status?: FindingStatus;
+      summary?: string;
+      prUrl?: string;
+      attributedTo?: string;
+      tags?: string[];
+    },
   ) => Promise<FindingRecord | null>;
+  readonly runFindingSecurityTriage?: (id: string) => Promise<Record<string, unknown>>;
   readonly startCampaign?: (
     campaignId: string,
     opts?: {
@@ -409,8 +419,23 @@ export const MCP_TOOLS = [
         status: { type: "string", enum: ["review", "dismissed", "pr_opened", "merged"] },
         summary: { type: "string" },
         pr_url: { type: "string" },
+        attributed_to: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
       },
-      required: ["finding_id", "status"],
+      required: ["finding_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_finding_security_triage",
+    description:
+      "Run Cloudflare Workers AI Clef-2 (@cf/cloudflare/clef-2, zero data retention) on a finding to assess security/private-advisory disclosure need and assign bug category tags (correctness, safety, security, concurrency, reliability, performance, protocol, api).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        finding_id: { type: "string" },
+      },
+      required: ["finding_id"],
       additionalProperties: false,
     },
   },
@@ -796,22 +821,46 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
       if (toolName === "spock_cloud_finding_triage") {
         const fid = typeof args.finding_id === "string" ? args.finding_id : "";
         const status = typeof args.status === "string" ? (args.status as FindingStatus) : undefined;
-        if (!fid || !status) {
-          return rpcOk(id, toolText({ error: "finding_id and status are required" }, true));
+        const attributedTo =
+          typeof args.attributed_to === "string" && args.attributed_to.trim()
+            ? args.attributed_to.trim()
+            : undefined;
+        const tags = Array.isArray(args.tags)
+          ? args.tags
+              .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+              .map((t) => t.trim().toLowerCase().slice(0, 32))
+              .slice(0, 8)
+          : undefined;
+        if (!fid || (!status && !attributedTo && !tags && typeof args.summary !== "string" && typeof args.pr_url !== "string")) {
+          return rpcOk(id, toolText({ error: "finding_id and at least one field are required" }, true));
         }
         const updated = deps.triageFinding
           ? await deps.triageFinding(fid, {
-              status,
+              ...(status ? { status } : {}),
               summary: typeof args.summary === "string" ? args.summary : undefined,
               prUrl: typeof args.pr_url === "string" ? args.pr_url : undefined,
+              ...(attributedTo ? { attributedTo } : {}),
+              ...(tags ? { tags } : {}),
             })
           : await deps.storage.updateFinding(fid, {
-              status,
+              ...(status ? { status } : {}),
               ...(typeof args.summary === "string" ? { summary: args.summary } : {}),
               ...(typeof args.pr_url === "string" ? { prUrl: args.pr_url } : {}),
+              ...(attributedTo ? { attributedTo } : {}),
+              ...(tags ? { tags } : {}),
             });
         if (!updated) return rpcOk(id, toolText({ error: `finding not found: ${fid}` }, true));
         return rpcOk(id, toolText({ finding: updated }));
+      }
+
+      if (toolName === "spock_cloud_finding_security_triage") {
+        const fid = typeof args.finding_id === "string" ? args.finding_id : "";
+        if (!fid) return rpcOk(id, toolText({ error: "finding_id is required" }, true));
+        if (!deps.runFindingSecurityTriage) {
+          return rpcOk(id, toolText({ error: "Clef-2 security triage is not configured" }, true));
+        }
+        const out = await deps.runFindingSecurityTriage(fid);
+        return rpcOk(id, toolText(out));
       }
 
       return rpcErr(id, -32601, `unknown tool: ${toolName}`);

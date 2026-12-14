@@ -38,6 +38,7 @@ import {
   mintFindingReadClone,
   pushFindingBundleToArtifacts,
 } from "./artifacts_git.ts";
+import { runClefSecurityTriage } from "./security_triage.ts";
 import {
   type AiBindingLike,
   CampaignAgentCore,
@@ -534,7 +535,10 @@ export class CampaignAgent extends DurableObject<Env> {
           const submitted = await submitFindingService(
             env,
             storage,
-            { authMode: "local-dev", user: "campaign-agent" },
+            {
+              authMode: "local-dev",
+              user: input.attributedTo ?? input.submittedBy ?? "campaign-agent",
+            },
             publish,
             {
               repo: input.repo,
@@ -554,6 +558,8 @@ export class CampaignAgent extends DurableObject<Env> {
               repro_patch: input.reproPatch,
               fix_patch: input.fixPatch,
               report_md: input.reportMd,
+              submitted_by: input.submittedBy,
+              attributed_to: input.attributedTo,
               verify_now: true,
             },
           );
@@ -1587,6 +1593,22 @@ async function submitFindingService(
     }),
   ]);
 
+  const linkedCampaign = input.campaign_id ? await storage.getCampaign(input.campaign_id) : null;
+  const submittedBy =
+    typeof input.submitted_by === "string" && input.submitted_by.trim()
+      ? input.submitted_by.trim().slice(0, 160)
+      : identity.user;
+  const attributedTo =
+    typeof input.attributed_to === "string" && input.attributed_to.trim()
+      ? input.attributed_to.trim().slice(0, 160)
+      : (linkedCampaign?.attributedTo ?? linkedCampaign?.startedBy ?? linkedCampaign?.user ?? identity.user);
+  const initialTags = Array.isArray(input.tags)
+    ? input.tags
+        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        .map((t) => t.trim().toLowerCase().slice(0, 32))
+        .slice(0, 8)
+    : undefined;
+
   const now = Date.now();
   const record: FindingRecord = {
     id,
@@ -1618,6 +1640,9 @@ async function submitFindingService(
     r2Prefix,
     hasBundle: false,
     user: identity.user,
+    submittedBy,
+    attributedTo,
+    ...(initialTags && initialTags.length > 0 ? { tags: initialTags } : {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -1918,9 +1943,52 @@ async function verifyFindingService(
     hasBundle,
     ...(out.verified ? { verifiedAt: Date.now() } : {}),
   });
-  const finalFinding = updated ?? existing;
+  let finalFinding = updated ?? existing;
   publish({ type: "finding:updated", finding: finalFinding });
+  if (out.verified && env.AI) {
+    try {
+      const triaged = await runFindingSecurityTriageService(env, storage, publish, finalFinding.id);
+      if (triaged?.finding) finalFinding = triaged.finding;
+    } catch {
+      // Never block verification on advisory triage errors.
+    }
+  }
   return { finding: finalFinding, verified: out.verified, verifier_log: verifierLog };
+}
+
+async function runFindingSecurityTriageService(
+  env: Env,
+  storage: SpockStorage,
+  publish: (event: CloudEvent) => void,
+  id: string,
+): Promise<{ finding: FindingRecord; security_triage: NonNullable<FindingRecord["securityTriage"]> } | null> {
+  if (!env.AI) {
+    throw new Error("Workers AI binding (AI) is not configured for Clef-2 security triage");
+  }
+  const detail = await getFindingDetailService(env, storage, id);
+  if (!detail) return null;
+  const f = detail.finding;
+  const triage = await runClefSecurityTriage(env.AI, {
+    repo: f.repo,
+    ecosystem: f.ecosystem,
+    visibility: f.visibility,
+    title: f.title,
+    bugSlug: f.bugSlug,
+    severity: f.severity,
+    reproFiles: f.reproFiles,
+    fixFiles: f.fixFiles,
+    reportMd: detail.report_md,
+    reproPatch: detail.repro_patch,
+    fixPatch: detail.fix_patch,
+  });
+  const mergedTags = triage.tags.length > 0 ? triage.tags : (f.tags ?? []);
+  const updated =
+    (await storage.updateFinding(id, {
+      securityTriage: triage,
+      ...(mergedTags.length > 0 ? { tags: mergedTags } : {}),
+    })) ?? f;
+  publish({ type: "finding:updated", finding: updated });
+  return { finding: updated, security_triage: triage };
 }
 
 // Campaigns REST routes (`/v1/campaigns*` + `/api/campaigns*`)
@@ -1939,6 +2007,7 @@ async function handleCreateCampaign(c: AppContext) {
     budget_usd?: number | null;
     max_tokens_total?: number | null;
     notes?: string;
+    attributed_to?: string;
     start_now?: boolean;
     model?: string;
     gateway_id?: string;
@@ -1975,6 +2044,11 @@ async function handleCreateCampaign(c: AppContext) {
       400,
     );
   }
+  const starter = c.get("identity").user;
+  const attributedTo =
+    typeof body.attributed_to === "string" && body.attributed_to.trim()
+      ? body.attributed_to.trim().slice(0, 160)
+      : starter;
   const campaign = await storage.createCampaign({
     id: crypto.randomUUID(),
     repo,
@@ -1984,7 +2058,9 @@ async function handleCreateCampaign(c: AppContext) {
     durationMs: effectiveDurationMs,
     ...(effectiveBudgetUsd !== null ? { budgetUsd: effectiveBudgetUsd } : {}),
     notes: typeof body.notes === "string" ? body.notes.slice(0, 1000) : undefined,
-    user: c.get("identity").user,
+    user: starter,
+    startedBy: starter,
+    attributedTo,
   });
   publish({ type: "campaign:created", campaign });
   if (body.start_now) {
@@ -2022,7 +2098,7 @@ async function handleGetCampaign(c: AppContext) {
 }
 async function handlePatchCampaign(c: AppContext) {
   const id = c.req.param("id") ?? "";
-  let body: { status?: CampaignStatus; notes?: string };
+  let body: { status?: CampaignStatus; notes?: string; attributed_to?: string };
   try {
     body = await c.req.json();
   } catch {
@@ -2031,6 +2107,9 @@ async function handlePatchCampaign(c: AppContext) {
   const updated = await c.get("storage").updateCampaign(id, {
     ...(body.status ? { status: body.status } : {}),
     ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+    ...(typeof body.attributed_to === "string" && body.attributed_to.trim()
+      ? { attributedTo: body.attributed_to.trim().slice(0, 160) }
+      : {}),
   });
   if (!updated) return c.json({ error: "campaign not found" }, 404);
   c.get("publish")({ type: "campaign:updated", campaign: updated });
@@ -2130,6 +2209,8 @@ async function startCampaignService(
       maxIterations: opts.maxIterations ?? defaults.maxIterations,
       initialDelayMs,
       ...(campaign.notes ? { notes: campaign.notes } : {}),
+      startedBy: campaign.startedBy ?? campaign.user,
+      attributedTo: campaign.attributedTo ?? campaign.startedBy ?? campaign.user,
     } satisfies CampaignStartInput),
   });
   const json = (await res.json()) as { state?: CampaignAgentState; error?: string };
@@ -2416,7 +2497,14 @@ async function handleVerifyFinding(c: AppContext) {
 }
 async function handlePatchFinding(c: AppContext) {
   const id = c.req.param("id") ?? "";
-  let body: { status?: string; summary?: string; pr_url?: string };
+  let body: {
+    status?: string;
+    summary?: string;
+    pr_url?: string;
+    attributed_to?: string;
+    tags?: string[];
+    disclosure_path?: "private_advisory" | "public_pr";
+  };
   try {
     body = await c.req.json();
   } catch {
@@ -2428,14 +2516,62 @@ async function handlePatchFinding(c: AppContext) {
       400,
     );
   }
+  const tags = Array.isArray(body.tags)
+    ? body.tags
+        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        .map((t) => t.trim().toLowerCase().slice(0, 32))
+        .slice(0, 8)
+    : undefined;
+  let securityTriagePatch: FindingRecord["securityTriage"] | undefined;
+  if (body.disclosure_path === "private_advisory" || body.disclosure_path === "public_pr") {
+    const existing = await c.get("storage").getFinding(id);
+    if (!existing) return c.json({ error: "finding not found" }, 404);
+    const prev = existing.securityTriage;
+    securityTriagePatch = {
+      model: prev?.model ?? "manual",
+      isSecurityConcern: body.disclosure_path === "private_advisory",
+      disclosurePath: body.disclosure_path,
+      securityProbability: prev?.securityProbability ?? (body.disclosure_path === "private_advisory" ? 1 : 0),
+      advisoryProbability: prev?.advisoryProbability ?? (body.disclosure_path === "private_advisory" ? 1 : 0),
+      confidence: prev?.confidence ?? 1,
+      vulnerabilityClass: prev?.vulnerabilityClass ?? "manual",
+      severityScore: prev?.severityScore ?? 0,
+      severityLabel: prev?.severityLabel ?? "none",
+      tags: prev?.tags ?? [],
+      ...(prev?.tagScores ? { tagScores: prev.tagScores } : {}),
+      triagedAt: prev?.triagedAt ?? Date.now(),
+      overriddenBy: c.get("identity").user,
+    };
+  }
   const updated = await c.get("storage").updateFinding(id, {
     ...(body.status ? { status: body.status as FindingStatus } : {}),
     ...(typeof body.summary === "string" ? { summary: body.summary.slice(0, 500) } : {}),
     ...(typeof body.pr_url === "string" ? { prUrl: body.pr_url.slice(0, 500) } : {}),
+    ...(typeof body.attributed_to === "string" && body.attributed_to.trim()
+      ? { attributedTo: body.attributed_to.trim().slice(0, 160) }
+      : {}),
+    ...(tags ? { tags } : {}),
+    ...(securityTriagePatch ? { securityTriage: securityTriagePatch } : {}),
   });
   if (!updated) return c.json({ error: "finding not found" }, 404);
   c.get("publish")({ type: "finding:updated", finding: updated });
   return c.json({ finding: updated });
+}
+
+async function handleSecurityTriageFinding(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  try {
+    const out = await runFindingSecurityTriageService(
+      c.env,
+      c.get("storage"),
+      c.get("publish"),
+      id,
+    );
+    if (!out) return c.json({ error: "finding not found" }, 404);
+    return c.json(out);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
 }
 
 async function handleReproPromptFinding(c: AppContext) {
@@ -2513,12 +2649,14 @@ app.get("/v1/findings", handleListFindings);
 app.post("/v1/findings", handleCreateFinding);
 app.get("/v1/findings/:id", handleGetFinding);
 app.post("/v1/findings/:id/verify", handleVerifyFinding);
+app.post("/v1/findings/:id/triage", handleSecurityTriageFinding);
 app.post("/v1/findings/:id/repro-prompt", handleReproPromptFinding);
 app.patch("/v1/findings/:id", handlePatchFinding);
 app.get("/api/findings", handleListFindings);
 app.post("/api/findings", handleCreateFinding);
 app.get("/api/findings/:id", handleGetFinding);
 app.post("/api/findings/:id/verify", handleVerifyFinding);
+app.post("/api/findings/:id/triage", handleSecurityTriageFinding);
 app.post("/api/findings/:id/repro-prompt", handleReproPromptFinding);
 app.patch("/api/findings/:id", handlePatchFinding);
 
@@ -2546,6 +2684,11 @@ app.all("/mcp", async (c) => {
       const updated = await storage.updateFinding(id, patch);
       if (updated) publish({ type: "finding:updated", finding: updated });
       return updated;
+    },
+    runFindingSecurityTriage: async (id) => {
+      const out = await runFindingSecurityTriageService(c.env, storage, publish, id);
+      if (!out) throw new Error(`finding not found: ${id}`);
+      return out as unknown as Record<string, unknown>;
     },
     startCampaign: (id, opts) => startCampaignService(c.env, storage, publish, id, opts ?? {}),
     controlCampaign: (id, action, reason) =>

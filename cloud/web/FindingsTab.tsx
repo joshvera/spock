@@ -11,7 +11,9 @@ import {
   MinusCircleIcon,
   PlayIcon,
   ShieldCheckIcon,
+  ShieldWarningIcon,
   TerminalWindowIcon,
+  UserIcon,
   XCircleIcon,
   XIcon,
 } from "@phosphor-icons/react";
@@ -30,6 +32,28 @@ function formatAgo(ts: number): string {
   if (sec < 3600) return `${Math.floor(sec / 60)}m`;
   if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
   return `${Math.floor(sec / 86400)}d`;
+}
+
+function shortActor(v?: string | null): string {
+  if (!v) return "";
+  const at = v.indexOf("@");
+  return at > 0 ? v.slice(0, at) : v;
+}
+
+function tagClass(tag: string): string {
+  switch (tag) {
+    case "security":
+      return "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/60";
+    case "safety":
+      return "bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60";
+    case "concurrency":
+    case "protocol":
+      return "bg-sky-50 text-sky-800 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800/60";
+    case "performance":
+      return "bg-violet-50 text-violet-800 border-violet-200 dark:bg-violet-950/40 dark:text-violet-300 dark:border-violet-800/60";
+    default:
+      return "bg-[var(--spock-paper)] text-[var(--spock-ink-2)] border-[var(--spock-hair)]";
+  }
 }
 
 function statusLabel(status: FindingStatus): string {
@@ -235,6 +259,9 @@ export function FindingsTab({
   const [promptBusy, setPromptBusy] = useState(false);
   const [promptCopied, setPromptCopied] = useState(false);
   const [promptNotice, setPromptNotice] = useState<string | null>(null);
+  const [triageBusy, setTriageBusy] = useState(false);
+  const [editingAttr, setEditingAttr] = useState(false);
+  const [attrDraft, setAttrDraft] = useState("");
 
   const counts = useMemo(() => {
     const map: Record<string, number> = { all: findings.length };
@@ -250,7 +277,10 @@ export function FindingsTab({
         q &&
         !f.repo.toLowerCase().includes(q) &&
         !f.title.toLowerCase().includes(q) &&
-        !f.bugSlug.toLowerCase().includes(q)
+        !f.bugSlug.toLowerCase().includes(q) &&
+        !(f.attributedTo ?? f.user).toLowerCase().includes(q) &&
+        !(f.tags ?? f.securityTriage?.tags ?? []).some((t) => t.toLowerCase().includes(q)) &&
+        !(q === "advisory" && f.securityTriage?.disclosurePath === "private_advisory")
       ) {
         return false;
       }
@@ -273,6 +303,7 @@ export function FindingsTab({
     setPromptCopied(false);
     setPromptNotice(null);
     setActionError(null);
+    setEditingAttr(false);
   }, [selected?.id]);
 
   useEffect(() => {
@@ -348,6 +379,53 @@ export function FindingsTab({
           verifier_log: json.verifier_log ?? detail.verifier_log,
         });
       }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runClefTriage(id: string) {
+    setTriageBusy(true);
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/findings/${encodeURIComponent(id)}/triage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+      });
+      const json = (await res.json()) as { finding?: FindingRecord; error?: string };
+      if (!res.ok || !json.finding) throw new Error(json.error ?? `HTTP ${res.status}`);
+      onFindingUpdated(json.finding);
+      if (detail && detail.finding.id === id) {
+        setDetail({ ...detail, finding: json.finding });
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTriageBusy(false);
+    }
+  }
+
+  async function patchFinding(
+    id: string,
+    payload: { attributed_to?: string; disclosure_path?: "private_advisory" | "public_pr" },
+  ) {
+    setBusy(true);
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/findings/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as { finding?: FindingRecord; error?: string };
+      if (!res.ok || !json.finding) throw new Error(json.error ?? `HTTP ${res.status}`);
+      onFindingUpdated(json.finding);
+      if (detail && detail.finding.id === id) {
+        setDetail({ ...detail, finding: json.finding });
+      }
+      setEditingAttr(false);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -460,10 +538,34 @@ export function FindingsTab({
                   <div className="flex items-center gap-2 mt-1.5 pl-5 text-[11px] font-mono text-[var(--spock-ink-3)] min-w-0">
                     <LangIcon value={f.ecosystem} size={14} />
                     <span className="truncate">{f.repo}</span>
-                    <span className="ml-auto shrink-0">
+                    <span className="ml-auto shrink-0 inline-flex items-center gap-1">
+                      {f.securityTriage?.disclosurePath === "private_advisory" && (
+                        <span
+                          title="Clef-2 recommends private Security Advisory disclosure first"
+                          className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/60"
+                        >
+                          <ShieldWarningIcon size={10} weight="fill" />
+                          ADV
+                        </span>
+                      )}
                       <PriorityBadge severity={f.severity} />
                     </span>
                   </div>
+                  {((f.tags ?? f.securityTriage?.tags ?? []).length > 0 || (f.attributedTo ?? f.user)) && (
+                    <div className="flex items-center gap-1 mt-1 pl-5 flex-wrap">
+                      {(f.tags ?? f.securityTriage?.tags ?? []).slice(0, 3).map((tag) => (
+                        <span
+                          key={tag}
+                          className={`px-1.5 py-0 rounded border text-[9px] font-mono leading-[1.45] ${tagClass(tag)}`}
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                      <span className="ml-auto text-[10px] font-mono text-[var(--spock-ink-3)] truncate max-w-[110px]">
+                        @{shortActor(f.attributedTo ?? f.user)}
+                      </span>
+                    </div>
+                  )}
                 </button>
               );
             })
@@ -490,13 +592,84 @@ export function FindingsTab({
                 </div>
                 <div className="flex flex-wrap items-center gap-2 mt-1.5 pl-6 text-xs font-mono text-[var(--spock-ink-2)]">
                   <PriorityBadge severity={active.severity} />
+                  {active.securityTriage?.disclosurePath === "private_advisory" && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/60">
+                      <ShieldWarningIcon size={11} weight="fill" />
+                      Advisory First
+                    </span>
+                  )}
                   <LangIcon value={active.ecosystem} size={15} />
                   <span>
                     {active.repo}@{active.baseSha.slice(0, 10)}
                   </span>
                   <span className="text-[var(--spock-hair-strong)]">/</span>
                   <span className="text-[var(--spock-ink-3)]">{active.bugSlug}</span>
+                  <span className="text-[var(--spock-hair-strong)]">·</span>
+                  {editingAttr ? (
+                    <form
+                      className="inline-flex items-center gap-1"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (attrDraft.trim()) {
+                          void patchFinding(active.id, { attributed_to: attrDraft.trim() });
+                        }
+                      }}
+                    >
+                      <input
+                        type="text"
+                        value={attrDraft}
+                        onChange={(e) => setAttrDraft(e.target.value)}
+                        className="h-5 px-1.5 rounded border border-[var(--spock-teal)] bg-[var(--spock-surface)] text-[11px] font-mono text-[var(--spock-ink)] w-44 focus:outline-none"
+                        autoFocus
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--spock-teal)] text-white"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingAttr(false)}
+                        className="text-[10px] text-[var(--spock-ink-3)]"
+                      >
+                        Cancel
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      title={`Attributed to ${active.attributedTo ?? active.user}${active.submittedBy && active.submittedBy !== (active.attributedTo ?? active.user) ? ` (submitted by ${active.submittedBy})` : ""} — click to edit`}
+                      onClick={() => {
+                        setAttrDraft(active.attributedTo ?? active.user);
+                        setEditingAttr(true);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--spock-ink-2)] hover:text-[var(--spock-teal)] transition-colors"
+                    >
+                      <UserIcon size={12} />
+                      <span>{active.attributedTo ?? active.user}</span>
+                    </button>
+                  )}
+                  {active.submittedBy &&
+                    active.submittedBy !== (active.attributedTo ?? active.user) && (
+                      <span className="text-[11px] text-[var(--spock-ink-3)]">
+                        via {active.submittedBy}
+                      </span>
+                    )}
                 </div>
+                {(active.tags ?? active.securityTriage?.tags ?? []).length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1 mt-1.5 pl-6">
+                    {(active.tags ?? active.securityTriage?.tags ?? []).map((tag) => (
+                      <span
+                        key={tag}
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-mono leading-none ${tagClass(tag)}`}
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -515,6 +688,17 @@ export function FindingsTab({
                 >
                   {promptCopied ? "Copied Prompt" : "Reproduce"}
                 </Button>
+                {!active.securityTriage && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={triageBusy}
+                    icon={<ShieldCheckIcon size={13} />}
+                    onClick={() => void runClefTriage(active.id)}
+                  >
+                    {triageBusy ? "Triaging…" : "Clef-2 Triage"}
+                  </Button>
+                )}
                 {(active.repoArtifactHash || active.visibility === "public") && (
                   <Button
                     size="sm"
@@ -655,6 +839,83 @@ export function FindingsTab({
                 <Banner variant="error">
                   <strong>Rejected:</strong> {active.rejectionReason}
                 </Banner>
+              )}
+
+              {active.securityTriage && (
+                active.securityTriage.disclosurePath === "private_advisory" ? (
+                  <div className="rounded-md border border-rose-200 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30 px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2.5">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-rose-800 dark:text-rose-200">
+                        <ShieldWarningIcon size={15} weight="fill" className="shrink-0" />
+                        <span>Security Concern — Private Advisory First</span>
+                        <span className="font-mono text-[11px] font-normal text-rose-700/90 dark:text-rose-300">
+                          {active.securityTriage.vulnerabilityClass} · {active.securityTriage.severityLabel}
+                        </span>
+                      </div>
+                      <div className="text-xs text-rose-800/90 dark:text-rose-200/90">
+                        Do not open a public PR or issue first. Disclose privately via GitHub Security Advisory or the maintainer&apos;s security contact.
+                      </div>
+                      <div className="text-[11px] font-mono text-rose-700/80 dark:text-rose-300/80">
+                        {active.securityTriage.model} · advisory {Math.round(active.securityTriage.advisoryProbability * 100)}% · security {Math.round(active.securityTriage.securityProbability * 100)}% · severity {active.securityTriage.severityScore.toFixed(1)}/4
+                        {active.securityTriage.overriddenBy ? ` · overridden by ${active.securityTriage.overriddenBy}` : ""}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void patchFinding(active.id, { disclosure_path: "public_pr" })}
+                      >
+                        Mark Public PR
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={triageBusy}
+                        onClick={() => void runClefTriage(active.id)}
+                      >
+                        {triageBusy ? "…" : "Re-triage"}
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[var(--spock-ink-2)]">
+                    <span className="inline-flex flex-wrap items-center gap-2">
+                      <ShieldCheckIcon size={14} className="text-emerald-600 shrink-0" />
+                      <span className="font-semibold text-[var(--spock-ink)]">
+                        {active.securityTriage.error ? "Clef-2 triage error" : "Public PR safe"}
+                      </span>
+                      {active.securityTriage.error ? (
+                        <span className="text-rose-600">{active.securityTriage.error}</span>
+                      ) : (
+                        <span className="text-[var(--spock-ink-3)]">
+                          {active.securityTriage.model} · security {Math.round(active.securityTriage.securityProbability * 100)}% · advisory {Math.round(active.securityTriage.advisoryProbability * 100)}%
+                          {active.securityTriage.overriddenBy ? ` · overridden by ${active.securityTriage.overriddenBy}` : ""}
+                        </span>
+                      )}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void patchFinding(active.id, { disclosure_path: "private_advisory" })}
+                        className="text-[11px] text-[var(--spock-ink-3)] hover:text-rose-600 transition-colors"
+                      >
+                        Flag Advisory
+                      </button>
+                      <span className="text-[var(--spock-hair-strong)]">·</span>
+                      <button
+                        type="button"
+                        disabled={triageBusy}
+                        onClick={() => void runClefTriage(active.id)}
+                        className="text-[11px] text-[var(--spock-ink-3)] hover:text-[var(--spock-teal)] transition-colors"
+                      >
+                        {triageBusy ? "Running…" : "Re-triage"}
+                      </button>
+                    </div>
+                  </div>
+                )
               )}
 
               {loadingDetail && !detail ? (

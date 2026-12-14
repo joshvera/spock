@@ -379,11 +379,24 @@ export function buildAgentReproPrompt(opts: {
   const lines: string[] = [
     `Verify and review this Spock DST bug finding and proposed fix:`,
     ``,
+  ];
+  if (finding.securityTriage?.disclosurePath === "private_advisory") {
+    lines.push(
+      `> **SECURITY DISCLOSURE WARNING (Clef-2: \`${finding.securityTriage.vulnerabilityClass}\`, ${Math.round(finding.securityTriage.advisoryProbability * 100)}% private advisory):**`,
+      `> Do **NOT** open a public GitHub issue or public PR first. Disclose privately via a GitHub Security Advisory or the project's security contact.`,
+      ``,
+    );
+  }
+  lines.push(
     `- **Title**: ${finding.title}`,
     `- **Priority**: ${prio} (${finding.severity})`,
     `- **Target**: \`${finding.repo}\` @ \`${finding.baseSha}\` (${finding.ecosystem})`,
+    `- **Attributed to**: \`${finding.attributedTo ?? finding.user}\``,
+    ...(finding.submittedBy && finding.submittedBy !== (finding.attributedTo ?? finding.user)
+      ? [`- **Submitted by**: \`${finding.submittedBy}\``]
+      : []),
     `- **Repro command**: \`${finding.reproCmd}\``,
-  ];
+  );
   if (finding.spockReplayCmd) {
     lines.push(`- **Spock replay**: \`${finding.spockReplayCmd}\``);
   }
