@@ -22,6 +22,12 @@ fn bunkerd_dst_end_to_end_workers_do_and_spock_test() {
         }
     };
     assert!(lib.abi_version() >= 4, "expected ABI v4+, got v{}", lib.abi_version());
+    eprintln!(
+        "loaded libbunkerd_bun v{} (ABI v{}, static={})",
+        lib.version(),
+        lib.abi_version(),
+        lib.is_statically_linked(),
+    );
 
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();

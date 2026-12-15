@@ -205,7 +205,83 @@ impl BunkerdLib {
         &self.version
     }
 
+    pub fn is_statically_linked(&self) -> bool {
+        cfg!(spock_bunkerd_static) && self.path == Path::new("<static:libbunkerd_bun.a>")
+    }
+
+    #[cfg(spock_bunkerd_static)]
+    fn load_static() -> Result<Self, String> {
+        unsafe extern "C" {
+            fn bunkerd_bun_abi_version() -> u32;
+            fn bunkerd_bun_version() -> *const c_char;
+            fn bunkerd_bun_init() -> i32;
+            fn bunkerd_bun_set_harness(src: BunkerdSlice);
+            fn bunkerd_bun_dst_world_create(
+                config: *const BunkerdDstWorldConfig,
+                err_out: *mut BunkerdSlice,
+            ) -> *mut BunkerdDstWorld;
+            fn bunkerd_bun_dst_world_reset(
+                world: *mut BunkerdDstWorld,
+                seed: u64,
+                steps: u64,
+                fault_profile_json: BunkerdSlice,
+                err_out: *mut BunkerdSlice,
+            ) -> i32;
+            fn bunkerd_bun_dst_world_run(
+                world: *mut BunkerdDstWorld,
+                entrypoint: BunkerdSlice,
+                err_out: *mut BunkerdSlice,
+            ) -> i32;
+            fn bunkerd_bun_dst_world_ctl(
+                world: *mut BunkerdDstWorld,
+                req_json: BunkerdSlice,
+            ) -> BunkerdSlice;
+            fn bunkerd_bun_dst_world_destroy(world: *mut BunkerdDstWorld);
+            fn bunkerd_bun_dst_free_slice(slice: BunkerdSlice);
+        }
+
+        let abi = unsafe { bunkerd_bun_abi_version() };
+        if abi < BUNKERD_BUN_ABI_VERSION_MIN {
+            return Err(format!(
+                "statically linked libbunkerd_bun ABI version mismatch: found v{abi}, require v{BUNKERD_BUN_ABI_VERSION_MIN}+"
+            ));
+        }
+
+        let rc = unsafe { bunkerd_bun_init() };
+        if rc != 0 {
+            return Err(format!("bunkerd_bun_init() failed with status {rc}"));
+        }
+
+        let version = unsafe {
+            let vp = bunkerd_bun_version();
+            if vp.is_null() {
+                "unknown".to_owned()
+            } else {
+                CStr::from_ptr(vp).to_string_lossy().into_owned()
+            }
+        };
+
+        Ok(Self {
+            path: PathBuf::from("<static:libbunkerd_bun.a>"),
+            abi_version: abi,
+            version,
+            set_harness_fn: Some(bunkerd_bun_set_harness),
+            world_create: bunkerd_bun_dst_world_create,
+            world_reset: bunkerd_bun_dst_world_reset,
+            world_run: bunkerd_bun_dst_world_run,
+            world_ctl: bunkerd_bun_dst_world_ctl,
+            world_destroy: bunkerd_bun_dst_world_destroy,
+            free_slice: bunkerd_bun_dst_free_slice,
+        })
+    }
+
     fn discover_and_load() -> Result<Self, String> {
+        #[cfg(spock_bunkerd_static)]
+        {
+            Self::load_static()
+        }
+        #[cfg(not(spock_bunkerd_static))]
+        {
         let candidates = candidate_library_paths();
         let mut errors = Vec::new();
         for cand in &candidates {
@@ -231,6 +307,7 @@ impl BunkerdLib {
                     errors.join("\n  - ")
                 ))
             }
+        }
         }
     }
 
@@ -330,10 +407,12 @@ impl BunkerdLib {
     }
 }
 
+#[cfg(not(spock_bunkerd_static))]
 fn dylib_filename() -> &'static str {
     if cfg!(target_os = "macos") { "libbunkerd_bun.dylib" } else { "libbunkerd_bun.so" }
 }
 
+#[cfg(not(spock_bunkerd_static))]
 fn candidate_library_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let lib = dylib_filename();
