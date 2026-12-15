@@ -114,10 +114,11 @@ struct CombinedTheory<'a> {
     /// (bitvectors, real division by variable). UNSAT remains 100% sound;
     /// SAT downgrades to `Unknown` unless verified.
     unsupported_reason: Option<String>,
+    budget: ResourceBudget,
 }
 
 impl<'a> CombinedTheory<'a> {
-    fn new(arena: &'a mut TermArena, sat: &mut CdclT) -> Self {
+    fn new(arena: &'a mut TermArena, sat: &mut CdclT, budget: ResourceBudget) -> Self {
         let mut euf = EufSolver::new();
         let true_term = arena.true_term;
         let false_term = arena.false_term;
@@ -152,6 +153,7 @@ impl<'a> CombinedTheory<'a> {
             nonlin_muls: Vec::new(),
             nonlin_mul_set: FxHashSet::default(),
             unsupported_reason: None,
+            budget,
         };
         th.term_to_lit.insert(true_term, true_lit);
         th.term_to_lit.insert(false_term, true_lit.not());
@@ -588,6 +590,26 @@ impl<'a> CombinedTheory<'a> {
                 let q_eq_na = self.encode_eq(q, neg_a, sink);
                 sink.add_clause(vec![b_eq_m1.not(), q_eq_na], TheoryLemmaKind::Axiom);
                 sink.add_clause(vec![b_eq_m1.not(), r_eq_0], TheoryLemmaKind::Axiom);
+                // Sign/range axioms for Euclidean division when `a >= 0`:
+                // - `(a >= 0 /\ b < 0) => div(a, b) <= 0`
+                // - `(a >= 0 /\ b > 0) => div(a, b) >= 0`
+                // - `(a >= 0 /\ b > a) => div(a, b) == 0`
+                let a_ge_0_t = self.arena.intern_term(Term::Ge(a, zero), self.arena.bool_sort);
+                let b_lt_0_t = self.arena.intern_term(Term::Lt(b, zero), self.arena.bool_sort);
+                let b_gt_0_t = self.arena.intern_term(Term::Gt(b, zero), self.arena.bool_sort);
+                let b_gt_a_t = self.arena.intern_term(Term::Gt(b, a), self.arena.bool_sort);
+                let q_le_0_t = self.arena.intern_term(Term::Le(q, zero), self.arena.bool_sort);
+                let q_ge_0_t = self.arena.intern_term(Term::Ge(q, zero), self.arena.bool_sort);
+                let a_ge_0 = self.encode_bool(a_ge_0_t, sink);
+                let b_lt_0 = self.encode_bool(b_lt_0_t, sink);
+                let b_gt_0 = self.encode_bool(b_gt_0_t, sink);
+                let b_gt_a = self.encode_bool(b_gt_a_t, sink);
+                let q_le_0 = self.encode_bool(q_le_0_t, sink);
+                let q_ge_0 = self.encode_bool(q_ge_0_t, sink);
+                let q_eq_0 = self.encode_eq(q, zero, sink);
+                sink.add_clause(vec![a_ge_0.not(), b_lt_0.not(), q_le_0], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![a_ge_0.not(), b_gt_0.not(), q_ge_0], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![a_ge_0.not(), b_gt_a.not(), q_eq_0], TheoryLemmaKind::Axiom);
             }
             return;
         };
@@ -1062,13 +1084,51 @@ impl<'a> CombinedTheory<'a> {
                         non_const = Some((t, c));
                     } else {
                         // Nonlinear product of two non-constant expressions: track for
-                        // model-driven exact linearization refinement.
-                        if self.nonlin_mul_set.insert(term) {
+                        // model-driven exact linearization refinement and add cheap 0/1
+                        // annihilation/identity axioms so trivial witnesses solve in round 1.
+                        let is_new = self.nonlin_mul_set.insert(term);
+                        if is_new {
                             self.nonlin_muls.push(term);
                         }
                         let _ = self.register_term(term, sink);
                         let is_int = self.arena.term_sort(term) == self.arena.int_sort;
                         let av = self.lia.ensure_var(term, is_int);
+                        if is_new && let Term::Mul(margs) = self.arena.term(term).clone() {
+                            let sort = self.arena.term_sort(term);
+                            let zero = if is_int {
+                                self.arena.mk_int(BigInt::ZERO)
+                            } else {
+                                self.arena.mk_real(BigRat::ZERO)
+                            };
+                            let eq_zero = self.encode_eq(term, zero, sink);
+                            for &ma in &margs {
+                                let ma_eq_0 = self.encode_eq(ma, zero, sink);
+                                sink.add_clause(
+                                    vec![ma_eq_0.not(), eq_zero],
+                                    TheoryLemmaKind::Axiom,
+                                );
+                            }
+                            if margs.len() == 2 {
+                                let one = if is_int {
+                                    self.arena.mk_int(BigInt::ONE)
+                                } else {
+                                    self.arena.mk_real(BigRat::ONE)
+                                };
+                                let a_eq_1 = self.encode_eq(margs[0], one, sink);
+                                let m_eq_b = self.encode_eq(term, margs[1], sink);
+                                sink.add_clause(
+                                    vec![a_eq_1.not(), m_eq_b],
+                                    TheoryLemmaKind::Axiom,
+                                );
+                                let b_eq_1 = self.encode_eq(margs[1], one, sink);
+                                let m_eq_a = self.encode_eq(term, margs[0], sink);
+                                sink.add_clause(
+                                    vec![b_eq_1.not(), m_eq_a],
+                                    TheoryLemmaKind::Axiom,
+                                );
+                            }
+                            let _ = sort;
+                        }
                         return Some((vec![(av, BigRat::ONE)], BigRat::ZERO));
                     }
                 }
@@ -1293,7 +1353,7 @@ impl TheorySolver for CombinedTheory<'_> {
         if let Some(confl) = self.euf.check_conflict() {
             return TheoryAction::Conflict(confl, TheoryLemmaKind::Euf);
         }
-        match self.lia.check(false) {
+        match self.lia.check_with_budget(false, Some(&self.budget)) {
             Ok(ArithCheck::Conflict { clause, is_gcd }) => {
                 let kind =
                     if is_gcd { TheoryLemmaKind::LiaGcd } else { TheoryLemmaKind::LraFarkas };
@@ -1313,7 +1373,7 @@ impl TheorySolver for CombinedTheory<'_> {
         }
 
         // 2. Full LRA + LIA check (GCD + branch-and-bound).
-        match self.lia.check(true) {
+        match self.lia.check_with_budget(true, Some(&self.budget)) {
             Ok(ArithCheck::Conflict { clause, is_gcd }) => {
                 let kind =
                     if is_gcd { TheoryLemmaKind::LiaGcd } else { TheoryLemmaKind::LraFarkas };
@@ -1475,7 +1535,7 @@ fn solve_assertions_inner(
     for _round in 0..=MAX_MBQI_ROUNDS {
         let mut sat = CdclT::new();
         sat.set_budget(budget.clone());
-        let mut theory = CombinedTheory::new(arena, &mut sat);
+        let mut theory = CombinedTheory::new(arena, &mut sat, budget.clone());
 
         {
             let mut sink = InitSink(&mut sat);
@@ -1510,6 +1570,17 @@ fn solve_assertions_inner(
                     &theory.adt,
                     has_active_quants,
                 );
+
+                // Fast path: if there are no active quantifiers or sequence terms and the exact
+                // concrete model already satisfies every assertion under exact evaluation (including
+                // exact `*`/`div`/`mod`), return `Sat` immediately without nonlinear refinement.
+                if !has_active_quants
+                    && !theory.seq.has_seq_terms()
+                    && model.verify_assertions_skip_quants(theory.arena, assertions).is_ok()
+                {
+                    drop(theory);
+                    return NativeSolveResult::Sat(model);
+                }
 
                 // Model-driven exact linearization for non-constant `div`/`mod` and nonlinear `Mul`.
                 let mut arith_lemmas = Vec::new();

@@ -157,6 +157,10 @@ pub struct CdclT {
     activity: Vec<f64>,
     var_inc: f64,
     phase: Vec<bool>,
+    /// Binary max-heap of candidate unassigned variables ordered by `activity` (O(log N) VSIDS).
+    order_heap: Vec<usize>,
+    /// Position of variable `v` in `order_heap`, or `usize::MAX` if not currently in heap.
+    heap_pos: Vec<usize>,
 
     // Proof recording
     unsat_at_root: bool,
@@ -191,6 +195,8 @@ impl CdclT {
             activity: Vec::new(),
             var_inc: 1.0,
             phase: Vec::new(),
+            order_heap: Vec::new(),
+            heap_pos: Vec::new(),
             unsat_at_root: false,
             original_clauses: Vec::new(),
             theory_lemmas: Vec::new(),
@@ -224,6 +230,8 @@ impl CdclT {
         self.reason.push(None);
         self.activity.push(0.0);
         self.phase.push(false);
+        self.heap_pos.push(usize::MAX);
+        self.heap_insert(v as usize);
         v
     }
 
@@ -251,7 +259,7 @@ impl CdclT {
         }
         let cid = self.clauses.len();
         for &l in &c {
-            self.activity[l.var() as usize] += 1.0;
+            self.bump_var(l.var() as usize, 1.0);
         }
         self.watches[lit_idx(c[0])].push(cid);
         self.watches[lit_idx(c[1])].push(cid);
@@ -481,7 +489,7 @@ impl CdclT {
         for &l in &c {
             let v = l.var() as usize;
             if v < self.activity.len() {
-                self.activity[v] += self.var_inc * 0.5;
+                self.bump_var(v, self.var_inc * 0.5);
             }
         }
         if c.len() == 1 {
@@ -689,6 +697,7 @@ impl CdclT {
             let v = lit.var() as usize;
             self.vals[v] = Val::Unassigned;
             self.reason[v] = None;
+            self.heap_insert(v);
         }
         self.trail_lim.truncate(target);
         self.qhead = self.trail.len();
@@ -756,7 +765,7 @@ impl CdclT {
                     let v = q.var() as usize;
                     if !seen[v] && self.level[v] > 0 {
                         seen[v] = true;
-                        self.activity[v] += self.var_inc;
+                        self.bump_var(v, self.var_inc);
                         if self.level[v] >= cur_lvl {
                             counter += 1;
                         } else {
@@ -799,17 +808,86 @@ impl CdclT {
         (learnt, max_lvl)
     }
 
-    fn pick_branch_var(&self) -> Option<usize> {
-        let mut best: Option<(usize, f64)> = None;
-        for v in 0..self.num_vars {
+    #[inline]
+    fn bump_var(&mut self, v: usize, delta: f64) {
+        self.activity[v] += delta;
+        let pos = self.heap_pos[v];
+        if pos != usize::MAX {
+            self.heap_sift_up(pos);
+        }
+    }
+
+    #[inline]
+    fn heap_insert(&mut self, v: usize) {
+        if self.heap_pos[v] != usize::MAX {
+            return;
+        }
+        let idx = self.order_heap.len();
+        self.order_heap.push(v);
+        self.heap_pos[v] = idx;
+        self.heap_sift_up(idx);
+    }
+
+    fn heap_sift_up(&mut self, mut i: usize) {
+        let v = self.order_heap[i];
+        let act = self.activity[v];
+        while i > 0 {
+            let p = (i - 1) >> 1;
+            let pv = self.order_heap[p];
+            if act <= self.activity[pv] {
+                break;
+            }
+            self.order_heap[i] = pv;
+            self.heap_pos[pv] = i;
+            i = p;
+        }
+        self.order_heap[i] = v;
+        self.heap_pos[v] = i;
+    }
+
+    fn heap_sift_down(&mut self, mut i: usize) {
+        let n = self.order_heap.len();
+        let v = self.order_heap[i];
+        let act = self.activity[v];
+        loop {
+            let left = (i << 1) + 1;
+            if left >= n {
+                break;
+            }
+            let right = left + 1;
+            let best_child = if right < n
+                && self.activity[self.order_heap[right]] > self.activity[self.order_heap[left]]
+            {
+                right
+            } else {
+                left
+            };
+            let cv = self.order_heap[best_child];
+            if self.activity[cv] <= act {
+                break;
+            }
+            self.order_heap[i] = cv;
+            self.heap_pos[cv] = i;
+            i = best_child;
+        }
+        self.order_heap[i] = v;
+        self.heap_pos[v] = i;
+    }
+
+    fn pick_branch_var(&mut self) -> Option<usize> {
+        while let Some(v) = self.order_heap.first().copied() {
+            let last = self.order_heap.pop().unwrap();
+            self.heap_pos[v] = usize::MAX;
+            if !self.order_heap.is_empty() {
+                self.order_heap[0] = last;
+                self.heap_pos[last] = 0;
+                self.heap_sift_down(0);
+            }
             if self.vals[v] == Val::Unassigned {
-                let a = self.activity[v];
-                if best.is_none_or(|(_, ba)| a > ba) {
-                    best = Some((v, a));
-                }
+                return Some(v);
             }
         }
-        best.map(|(v, _)| v)
+        None
     }
 
     fn finish_unsat(&mut self) -> CdclResult {

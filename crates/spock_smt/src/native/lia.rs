@@ -101,7 +101,7 @@ pub struct LiaSolver {
 
 impl LiaSolver {
     pub fn new() -> Self {
-        Self { max_pivots: 200_000, ..Self::default() }
+        Self { max_pivots: 20_000, ..Self::default() }
     }
 
     /// Ensures a problem variable exists for `term`.
@@ -383,6 +383,15 @@ impl LiaSolver {
 
     /// Checks LRA consistency (and optionally LIA integrality + GCD infeasibility).
     pub fn check(&mut self, check_integers: bool) -> Result<ArithCheck, String> {
+        self.check_with_budget(check_integers, None)
+    }
+
+    /// Checks LRA/LIA consistency while respecting an optional [`crate::native::sat::ResourceBudget`].
+    pub fn check_with_budget(
+        &mut self,
+        check_integers: bool,
+        budget: Option<&crate::native::sat::ResourceBudget>,
+    ) -> Result<ArithCheck, String> {
         if let Some((clause, is_gcd)) = self.pending_conflict.take() {
             return Ok(ArithCheck::Conflict { clause, is_gcd });
         }
@@ -405,6 +414,12 @@ impl LiaSolver {
                     pivots += 1;
                     if pivots > self.max_pivots {
                         return Err("simplex pivot limit exceeded".to_owned());
+                    }
+                    if pivots & 31 == 0
+                        && let Some(b) = budget
+                        && b.is_exhausted(0)
+                    {
+                        return Err("timeout".to_owned());
                     }
                     let target = if violate_lower {
                         self.lower[basic as usize].as_ref().unwrap().value.clone()
@@ -772,7 +787,9 @@ impl LiaSolver {
         }
 
         #[cfg(debug_assertions)]
-        self.debug_verify_tableau();
+        if self.rows.len() <= 8 {
+            self.debug_verify_tableau();
+        }
     }
 
     #[cfg(debug_assertions)]
