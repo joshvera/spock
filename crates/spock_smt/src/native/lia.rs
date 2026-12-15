@@ -29,6 +29,13 @@ pub enum ArithCheck {
     /// LRA-consistent, but an integer variable `var` currently holds a non-integer value;
     /// caller should split `(var <= floor) \/ (var >= ceil)`.
     NeedIntBranch { var: ArithVar, floor: BigInt, ceil: BigInt },
+    /// LRA-consistent, but an integer tableau row yields a Gomory mixed-integer cut:
+    /// `(/\ premises) => (sum_i coeffs[i] * x_i >= rhs)`.
+    GomoryCut {
+        premises: Vec<Lit>,
+        terms: Vec<(ArithVar, BigRat)>,
+        rhs: BigRat,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -447,27 +454,160 @@ impl LiaSolver {
 
         // Phase 3: Check exact concrete rational model for integrality of all `Int` variables.
         let model = self.compute_concrete_model();
-        for (idx, val) in model.iter().enumerate() {
-            if self.is_int[idx] && self.var_to_term[idx].is_some() && !val.is_integer() {
-                return Ok(ArithCheck::NeedIntBranch {
-                    var: idx as ArithVar,
-                    floor: val.floor(),
-                    ceil: val.ceil(),
-                });
-            }
+        // Phase 3a: Try Gomory mixed-integer cuts on fractional basic integer variables first!
+        // This cuts off fractional solutions in O(1) steps and eliminates infinite branch-and-bound
+        // ping-pong on unbounded variables (e.g. `die_harder`).
+        if let Some(cut) = self.try_gomory_cut(&model) {
+            return Ok(cut);
         }
-        // Also check integer slacks if any remain fractional (rare, implies an original var is).
+
+        // Phase 3b: Fall back to branch-and-bound, preferring bounded original `Int` variables
+        // (both lower and upper bounds present) so unbounded variables don't drift to infinity.
+        let mut best_branch: Option<(ArithVar, BigInt, BigInt, u8)> = None;
         for (idx, val) in model.iter().enumerate() {
             if self.is_int[idx] && !val.is_integer() {
-                return Ok(ArithCheck::NeedIntBranch {
-                    var: idx as ArithVar,
-                    floor: val.floor(),
-                    ceil: val.ceil(),
-                });
+                let is_orig = self.var_to_term[idx].is_some();
+                let is_bounded = self.lower[idx].is_some() && self.upper[idx].is_some();
+                let prio = match (is_orig, is_bounded) {
+                    (true, true) => 0,
+                    (false, true) => 1,
+                    (true, false) => 2,
+                    (false, false) => 3,
+                };
+                if best_branch.as_ref().is_none_or(|b| prio < b.3) {
+                    best_branch = Some((idx as ArithVar, val.floor(), val.ceil(), prio));
+                    if prio == 0 {
+                        break;
+                    }
+                }
             }
+        }
+        if let Some((var, floor, ceil, _)) = best_branch {
+            return Ok(ArithCheck::NeedIntBranch { var, floor, ceil });
         }
 
         Ok(ArithCheck::Consistent)
+    }
+
+    /// Attempts to derive a sound Gomory mixed-integer cut from any basic integer row whose
+    /// current value is fractional and whose non-trivial non-basic variables sit at exact bounds
+    /// (with zero infinitesimals).
+    fn try_gomory_cut(&self, model: &[BigRat]) -> Option<ArithCheck> {
+        for row in &self.rows {
+            let b = row.basic;
+            if !self.is_int[b as usize] {
+                continue;
+            }
+            if !self.vals[b as usize].delta.is_zero() {
+                continue;
+            }
+            let vb = &model[b as usize];
+            if vb.is_integer() {
+                continue;
+            }
+            let f0 = vb.sub_ref(&BigRat::from_bigint(vb.floor()));
+            if !f0.is_pos() || f0 >= BigRat::ONE {
+                continue;
+            }
+            let one_minus_f0 = BigRat::ONE.sub_ref(&f0);
+
+            let mut premises: Vec<Lit> = Vec::new();
+            let mut lhs_terms: Vec<(ArithVar, BigRat)> = Vec::new();
+            let mut rhs = BigRat::ONE;
+            let mut valid = true;
+
+            for &(col, ref a_j) in &row.terms {
+                let ci = col as usize;
+                // Integer non-basic variable with integer coefficient contributes 0 to the cut
+                // regardless of whether it is at a bound or free/unbounded!
+                if self.is_int[ci] && a_j.is_integer() {
+                    continue;
+                }
+                if !self.vals[ci].delta.is_zero() {
+                    valid = false;
+                    break;
+                }
+                let vc = &self.vals[ci].real;
+                let at_lower = self.lower[ci]
+                    .as_ref()
+                    .filter(|lo| lo.value.delta.is_zero() && &lo.value.real == vc);
+                let at_upper = self.upper[ci]
+                    .as_ref()
+                    .filter(|up| up.value.delta.is_zero() && &up.value.real == vc);
+
+                let (is_lower, bound_val, reason) = if let Some(lo) = at_lower {
+                    (true, &lo.value.real, lo.reason)
+                } else if let Some(up) = at_upper {
+                    (false, &up.value.real, up.reason)
+                } else {
+                    valid = false;
+                    break;
+                };
+
+                // `d_j = -a_j` for lower-bound slack `s_j = x_j - l_j >= 0`,
+                // `d_j = +a_j` for upper-bound slack `s_j = u_j - x_j >= 0`.
+                let d_j = if is_lower { a_j.negate() } else { a_j.clone() };
+                let c_j = if self.is_int[ci] {
+                    let f_j = d_j.sub_ref(&BigRat::from_bigint(d_j.floor()));
+                    if f_j.is_zero() {
+                        continue;
+                    }
+                    if f_j <= f0 {
+                        f_j.div_ref(&f0)
+                    } else {
+                        BigRat::ONE.sub_ref(&f_j).div_ref(&one_minus_f0)
+                    }
+                } else if d_j.is_pos() {
+                    d_j.div_ref(&f0)
+                } else if d_j.is_neg() {
+                    d_j.negate().div_ref(&one_minus_f0)
+                } else {
+                    continue;
+                };
+
+                if c_j.is_zero() {
+                    continue;
+                }
+                if let Some(r) = reason {
+                    premises.push(r.not());
+                }
+                if is_lower {
+                    // `+ c_j * (x_j - l_j)` -> `+ c_j * x_j` on LHS, `+ c_j * l_j` on RHS.
+                    lhs_terms.push((col, c_j.clone()));
+                    rhs = rhs.add_ref(&c_j.mul_ref(bound_val));
+                } else {
+                    // `+ c_j * (u_j - x_j)` -> `- c_j * x_j` on LHS, `- c_j * u_j` on RHS.
+                    lhs_terms.push((col, c_j.negate()));
+                    rhs = rhs.sub_ref(&c_j.mul_ref(bound_val));
+                }
+            }
+
+            if !valid {
+                continue;
+            }
+            premises.sort_unstable();
+            premises.dedup();
+            if lhs_terms.is_empty() {
+                // `0 >= 1` under active bounds -> direct integer conflict!
+                return Some(ArithCheck::Conflict { clause: premises, is_gcd: true });
+            }
+            // Scale by LCM of denominators so coefficients are clean integers.
+            let mut lcm_den = rhs.den().clone();
+            for (_, c) in &lhs_terms {
+                let d = c.den();
+                if !d.is_one() {
+                    let g = lcm_den.gcd(d);
+                    let (q, _) = lcm_den.div_rem(&g);
+                    lcm_den = q.mul_ref(d);
+                }
+            }
+            let scale = BigRat::from_bigint(lcm_den);
+            let scaled_terms: Vec<(ArithVar, BigRat)> =
+                lhs_terms.into_iter().map(|(v, c)| (v, c.mul_ref(&scale))).collect();
+            let scaled_rhs = rhs.mul_ref(&scale);
+            return Some(ArithCheck::GomoryCut { premises, terms: scaled_terms, rhs: scaled_rhs });
+        }
+        None
     }
 
     /// Computes a concrete rational assignment `BigRat` for every variable by choosing an
@@ -897,12 +1037,18 @@ mod tests {
 
         let res = lia.check(true).unwrap();
         match res {
+            ArithCheck::GomoryCut { premises, terms, rhs } => {
+                // `3x >= 1` (`l0`) implies `3x >= 3` for integer `x`!
+                assert_eq!(premises, vec![l0.not()]);
+                assert_eq!(terms, vec![(three_x, BigRat::ONE)]);
+                assert_eq!(rhs, BigRat::from_i64(3));
+            }
             ArithCheck::NeedIntBranch { var, floor, ceil } => {
                 assert_eq!(var, vx);
                 assert_eq!(floor, BigInt::ZERO);
                 assert_eq!(ceil, BigInt::ONE);
             }
-            other => panic!("expected NeedIntBranch, got {other:?}"),
+            other => panic!("expected GomoryCut or NeedIntBranch, got {other:?}"),
         }
     }
 }

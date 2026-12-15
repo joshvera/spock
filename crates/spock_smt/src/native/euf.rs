@@ -122,6 +122,8 @@ pub struct EufSolver {
     pending_conflict: Option<Vec<Lit>>,
     /// True whenever a merge has occurred since the last conflict-free `diseqs` scan.
     merges_dirty: bool,
+    /// Reusable congruence-closure merge worklist (avoids per-call `VecDeque` allocation).
+    merge_queue: VecDeque<(NodeId, NodeId, EdgeReason)>,
 
     // Backtracking stack
     current_level: u32,
@@ -231,6 +233,30 @@ impl EufSolver {
     #[inline]
     pub fn term_of(&self, node: NodeId) -> TermId {
         self.node_to_term[node as usize]
+    }
+
+    /// Returns `true` if `a` and `b` are guaranteed disequal in the current EUF state
+    /// (either distinct constants or an active explicit disequality).
+    pub fn are_known_disequal(&self, a: NodeId, b: NodeId) -> bool {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        if self.const_owner[ra as usize].is_some() && self.const_owner[rb as usize].is_some() {
+            return true;
+        }
+        self.diseqs.iter().any(|&(x, y, _)| {
+            let rx = self.find(x);
+            let ry = self.find(y);
+            (rx == ra && ry == rb) || (rx == rb && ry == ra)
+        })
+    }
+
+    #[inline]
+    pub fn class_size(&self, n: NodeId) -> usize {
+        let r = self.find(n);
+        self.class_members[r as usize].len()
     }
 
     #[inline]
@@ -428,10 +454,10 @@ impl EufSolver {
     }
 
     fn merge_internal(&mut self, a: NodeId, b: NodeId, reason: EdgeReason) {
-        let mut queue = VecDeque::new();
-        queue.push_back((a, b, reason));
+        self.merge_queue.clear();
+        self.merge_queue.push_back((a, b, reason));
 
-        while let Some((x, y, r)) = queue.pop_front() {
+        while let Some((x, y, r)) = self.merge_queue.pop_front() {
             let rx = self.find(x);
             let ry = self.find(y);
             if rx == ry {
@@ -494,7 +520,7 @@ impl EufSolver {
                     && self.compute_sig(existing) == sig
                 {
                     if self.find(existing) != self.find(app_node) {
-                        queue.push_back((
+                        self.merge_queue.push_back((
                             app_node,
                             existing,
                             EdgeReason::Congruence(app_node, existing),

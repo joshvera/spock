@@ -290,6 +290,10 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         }
     }
 
+    if enc.state_typeok {
+        writeln!(base_script, "(assert (typeok_{state_ty} s_0))");
+    }
+
     // Check evaluation well-definedness of state constraints on `s_0`, then enforce them before
     // exploring successors (matches `spock_engine`).
     match check_constraints_eval_checks(
@@ -362,6 +366,10 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
                     &session,
                 );
             }
+        }
+
+        if enc.state_typeok {
+            writeln!(base_script, "(assert (typeok_{state_ty} s_{d}))");
         }
 
         // Check evaluation well-definedness of state & step constraints on `(s_{d-1}, s_d)`, then

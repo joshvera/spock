@@ -1013,6 +1013,16 @@ fn parse_list(
                 for r in rest {
                     args.push(parse_term(arena, r, env)?);
                 }
+                // Beta-reduce selector on matching constructor: `sel_i(C(a_0, ..., a_k)) -> a_i`.
+                if args.len() == 1
+                    && let Some((dt_name, ctor_idx, field_idx)) =
+                        arena.selector_lookup.get(head).cloned()
+                    && let Term::App { func: cf, args: cargs, .. } = arena.term(args[0]).clone()
+                    && arena.ctor_lookup.get(cf.as_str()) == Some(&(dt_name, ctor_idx))
+                    && field_idx < cargs.len()
+                {
+                    return Ok(cargs[field_idx]);
+                }
                 return Ok(arena.intern_term(
                     Term::App { func: head.to_owned(), args, sort: sig.ret },
                     sig.ret,
@@ -1047,6 +1057,11 @@ fn parse_compound_head(
             check_arity("_ is", args_sexp, 1)?;
             let ctor = head_list[2].as_atom().ok_or("tester ctor must be atom")?.to_owned();
             let arg = parse_term(arena, &args_sexp[0], env)?;
+            if let Term::App { func, .. } = arena.term(arg)
+                && arena.ctor_lookup.contains_key(func.as_str())
+            {
+                return Ok(arena.mk_bool(func == &ctor));
+            }
             Ok(arena.intern_term(Term::Tester { ctor, arg }, arena.bool_sort))
         }
         // `((_ map op) a b)`

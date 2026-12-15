@@ -1806,6 +1806,16 @@ pub fn simplify_quantifier_der(
     vars: &[(String, SortId)],
     body: TermId,
 ) -> (Vec<(String, SortId)>, TermId) {
+    simplify_quantifier_der_with_supports(arena, is_forall, vars, body, &FxHashMap::default())
+}
+
+pub(crate) fn simplify_quantifier_der_with_supports(
+    arena: &mut TermArena,
+    is_forall: bool,
+    vars: &[(String, SortId)],
+    body: TermId,
+    known_supports: &FxHashMap<TermId, Vec<TermId>>,
+) -> (Vec<(String, SortId)>, TermId) {
     let mut rem_vars = vars.to_vec();
     let mut cur_body = body;
 
@@ -1926,7 +1936,13 @@ pub fn simplify_quantifier_der(
             }
             let mut finite_elim: Option<(String, Vec<TermId>)> = None;
             for c in domain_conjs {
-                if let Some((vname, elems)) = extract_finite_member_domain(arena, c, &var_set)
+                let c_eff = match arena.term(c).clone() {
+                    Term::Exists { vars: evars, body: ebody, .. } => {
+                        try_expand_finite_quantifier(arena, false, &evars, ebody).unwrap_or(c)
+                    }
+                    _ => c,
+                };
+                if let Some((vname, elems)) = extract_finite_member_domain(arena, c_eff, &var_set)
                     && elems.len() <= 32
                 {
                     finite_elim = Some((vname, elems));
@@ -1958,7 +1974,198 @@ pub fn simplify_quantifier_der(
         }
     }
 
+    if is_forall
+        && rem_vars.len() == 1
+        && let Some(qf) =
+            try_eliminate_finite_support_forall(arena, &rem_vars[0].0, cur_body, known_supports)
+    {
+        return (Vec::new(), qf);
+    }
+
     (rem_vars, cur_body)
+}
+
+/// Eliminates single-variable universal quantifiers constraining an array's support to a
+/// finite ground set `{e_1, ..., e_k}` (`k <= 16`):
+/// 1. `forall x. (select(A, x) => x in {e_1..e_k})` <=>
+///    `A = store(...store(const(false), e_1, select(A, e_1))..., e_k, select(A, e_k))`
+/// 2. `forall x. (is_OptSome(select(M, x)) <=> x in {e_1..e_k} /\ (is_OptSome(select(M, x)) => P(x)))` <=>
+///    `M = store(...store(const(OptNone), e_1, select(M, e_1))..., e_k, select(M, e_k)) /\ AND_i (is_OptSome(select(M, e_i)) /\ P(e_i))`
+fn try_eliminate_finite_support_forall(
+    arena: &mut TermArena,
+    vname: &str,
+    body: TermId,
+    known_supports: &FxHashMap<TermId, Vec<TermId>>,
+) -> Option<TermId> {
+    let mut vset = FxHashSet::default();
+    vset.insert(vname);
+
+    // Case 1: `(=> (select A x) rhs)` where `rhs` is either `x in {e_1..e_k}` or `(select B x)`
+    // with `B` having a provable finite support `{e_1..e_k}` (e.g. `((_ map or) const(false) ((_ map and) {1..4} _))`).
+    if let Term::Implies(ant, cons) = arena.term(body).clone()
+        && let Term::Select(arr, idx) = arena.term(ant).clone()
+        && let Term::Var { name, .. } = arena.term(idx)
+        && name == vname
+        && arena.term_sort(ant) == arena.bool_sort
+        && !crate::native::model::term_contains_var(arena, arr, vname)
+    {
+        if let Some((_, elems)) = extract_finite_member_domain(arena, cons, &vset)
+            && elems.len() <= 16
+        {
+            let arr_sort = arena.term_sort(arr);
+            let f_term = arena.false_term;
+            let mut acc =
+                arena.intern_term(Term::ConstArray { sort: arr_sort, value: f_term }, arr_sort);
+            for e in elems {
+                let sel_e = arena.mk_select(arr, e);
+                acc = arena.mk_store(acc, e, sel_e);
+            }
+            return Some(arena.mk_eq(arr, acc));
+        }
+        if let Term::Select(rhs_arr, rhs_idx) = arena.term(cons).clone()
+            && rhs_idx == idx
+            && !crate::native::model::term_contains_var(arena, rhs_arr, vname)
+            && let Some(elems) = extract_array_finite_support(arena, rhs_arr, known_supports, 0)
+            && elems.len() <= 16
+        {
+            let arr_sort = arena.term_sort(arr);
+            let f_term = arena.false_term;
+            let mut acc =
+                arena.intern_term(Term::ConstArray { sort: arr_sort, value: f_term }, arr_sort);
+            let mut conjs = Vec::with_capacity(1 + elems.len());
+            for e in elems {
+                let sel_a = arena.mk_select(arr, e);
+                let sel_b = arena.mk_select(rhs_arr, e);
+                acc = arena.mk_store(acc, e, sel_a);
+                conjs.push(arena.mk_implies(sel_a, sel_b));
+            }
+            conjs.push(arena.mk_eq(arr, acc));
+            return Some(arena.mk_and(conjs));
+        }
+    }
+
+    // Case 2: `(and (= ((_ is OptSome) (select M x)) rhs_dom) (=> ((_ is OptSome) (select M x)) prop))`
+    // (`mk_and` sorts conjuncts by `TermId`, so check both orders!)
+    if let Term::And(args) = arena.term(body).clone()
+        && args.len() == 2
+        && let Some((eq_l, eq_r, imp_a, imp_b)) = match (arena.term(args[0]), arena.term(args[1])) {
+            (Term::Eq(l, r), Term::Implies(a, b)) => Some((*l, *r, *a, *b)),
+            (Term::Implies(a, b), Term::Eq(l, r)) => Some((*l, *r, *a, *b)),
+            _ => None,
+        }
+    {
+        let (tester_term, dom_term) = if eq_l == imp_a {
+            (eq_l, eq_r)
+        } else if eq_r == imp_a {
+            (eq_r, eq_l)
+        } else {
+            return None;
+        };
+        if let Term::Tester { ctor, arg } = arena.term(tester_term).clone()
+            && let Term::Select(arr, idx) = arena.term(arg).clone()
+            && let Term::Var { name, .. } = arena.term(idx)
+            && name == vname
+            && !crate::native::model::term_contains_var(arena, arr, vname)
+            && let Some((_, elems)) = extract_finite_member_domain(arena, dom_term, &vset)
+            && elems.len() <= 16
+            && let Some((dt_name, some_idx)) = arena.ctor_lookup.get(ctor.as_str()).cloned()
+        {
+            let dt_def = arena.datatypes.get(&dt_name)?.clone();
+            if dt_def.ctors.len() != 2 {
+                return None;
+            }
+            let none_ctor = &dt_def.ctors[1 - some_idx];
+            if !none_ctor.fields.is_empty() {
+                return None;
+            }
+            let opt_sort = arena.term_sort(arg);
+            let arr_sort = arena.term_sort(arr);
+            let none_term = arena.intern_term(
+                Term::App { func: none_ctor.name.clone(), args: Vec::new(), sort: opt_sort },
+                opt_sort,
+            );
+            let mut acc =
+                arena.intern_term(Term::ConstArray { sort: arr_sort, value: none_term }, arr_sort);
+            let mut conjs = Vec::with_capacity(1 + 2 * elems.len());
+            for e in elems {
+                let sel_e = arena.mk_select(arr, e);
+                acc = arena.mk_store(acc, e, sel_e);
+                let is_some_e =
+                    arena.intern_term(Term::Tester { ctor: ctor.clone(), arg: sel_e }, arena.bool_sort);
+                conjs.push(is_some_e);
+                let mut subst = FxHashMap::default();
+                subst.insert(vname.to_owned(), e);
+                conjs.push(substitute(arena, imp_b, &subst));
+            }
+            conjs.push(arena.mk_eq(arr, acc));
+            return Some(arena.mk_and(conjs));
+        }
+    }
+
+    None
+}
+
+/// Syntactically computes a finite superset `S` (`|S| <= 16`) of keys where a boolean array `arr`
+/// can evaluate to `true` (`forall x. select(arr, x) => x in S`).
+pub(crate) fn extract_array_finite_support(
+    arena: &TermArena,
+    arr: TermId,
+    known_supports: &FxHashMap<TermId, Vec<TermId>>,
+    depth: usize,
+) -> Option<Vec<TermId>> {
+    if depth > 24 {
+        return None;
+    }
+    if let Some(s) = known_supports.get(&arr) {
+        return Some(s.clone());
+    }
+    match arena.term(arr).clone() {
+        Term::ConstArray { value, .. } if value == arena.false_term => Some(Vec::new()),
+        Term::Store(base, k, _) => {
+            let mut s = extract_array_finite_support(arena, base, known_supports, depth + 1)?;
+            if !s.contains(&k) {
+                s.push(k);
+            }
+            if s.len() <= 16 { Some(s) } else { None }
+        }
+        Term::MapArray { op, args, .. } if op == "and" => {
+            for a in args {
+                if let Some(s) = extract_array_finite_support(arena, a, known_supports, depth + 1) {
+                    return Some(s);
+                }
+            }
+            None
+        }
+        Term::MapArray { op, args, .. } if op == "or" => {
+            let mut out: Vec<TermId> = Vec::new();
+            for a in args {
+                let s = extract_array_finite_support(arena, a, known_supports, depth + 1)?;
+                for k in s {
+                    if !out.contains(&k) {
+                        out.push(k);
+                        if out.len() > 16 {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(out)
+        }
+        Term::Ite(_, t, f) => {
+            let mut out = extract_array_finite_support(arena, t, known_supports, depth + 1)?;
+            let sf = extract_array_finite_support(arena, f, known_supports, depth + 1)?;
+            for k in sf {
+                if !out.contains(&k) {
+                    out.push(k);
+                    if out.len() > 16 {
+                        return None;
+                    }
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn collect_conj_eqs(arena: &TermArena, term: TermId, out: &mut Vec<(TermId, TermId)>) {
@@ -1977,7 +2184,7 @@ fn collect_conj_eqs(arena: &TermArena, term: TermId, out: &mut Vec<(TermId, Term
 /// - `(ite (= v e_1) true (ite (= v e_2) true ... false))`
 ///
 /// Returns `Some((v_name, [e_1, ..., e_k]))` when none of the `e_i` mention `v_name`.
-fn extract_finite_member_domain(
+pub(crate) fn extract_finite_member_domain(
     arena: &TermArena,
     term: TermId,
     var_set: &FxHashSet<&str>,

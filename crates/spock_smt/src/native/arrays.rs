@@ -190,10 +190,49 @@ impl ArrayTheory {
     ) -> Vec<ArrayLemma> {
         let mut out = Vec::new();
 
-        // Group selects by their array's EUF root for fast lookup.
+        // Group selects by their array's EUF root for fast lookup, and pick one canonical
+        // representative term per EUF index class (preferring constants/literals) so ROW2 and
+        // MapArray never duplicate `select(store(...), x)` for dozens of equal aliases of `1`.
         let mut selects_by_root: FxHashMap<NodeId, Vec<usize>> = FxHashMap::default();
+        let mut canon_idx_by_root: FxHashMap<NodeId, TermId> = FxHashMap::default();
+        let mut pick_canon = |idx_node: NodeId, idx_term: TermId, arena: &TermArena| {
+            let r = euf.find(idx_node);
+            let is_const = is_canonical_key_const(arena, idx_term);
+            canon_idx_by_root
+                .entry(r)
+                .and_modify(|cur| {
+                    let cur_const = is_canonical_key_const(arena, *cur);
+                    if (is_const && !cur_const) || (is_const == cur_const && idx_term.0 < cur.0) {
+                        *cur = idx_term;
+                    }
+                })
+                .or_insert(idx_term);
+        };
+        for st in &self.stores {
+            pick_canon(st.idx_node, st.idx_term, arena);
+        }
         for (si, sel) in self.selects.iter().enumerate() {
             selects_by_root.entry(euf.find(sel.arr_node)).or_default().push(si);
+            pick_canon(sel.idx_node, sel.idx_term, arena);
+        }
+        // Also prefer any registered ground constant term (e.g. `1`, `2`, `3`, `4`) in the same
+        // EUF class as a select index so `from_1 == 1` canonicalizes straight to `1`!
+        for tid_raw in 0..arena.num_terms() {
+            let tid = TermId(tid_raw as u32);
+            if is_canonical_key_const(arena, tid)
+                && let Some(n) = euf.node_of(tid)
+            {
+                let r = euf.find(n);
+                canon_idx_by_root
+                    .entry(r)
+                    .and_modify(|cur| {
+                        let cur_const = is_canonical_key_const(arena, *cur);
+                        if !cur_const || tid.0 < cur.0 {
+                            *cur = tid;
+                        }
+                    })
+                    .or_insert(tid);
+            }
         }
 
         // 1. ROW1 (unconditional): `select(store(a, i, v), i) = v` so congruence automatically
@@ -215,10 +254,12 @@ impl ArrayTheory {
                 });
             }
 
-            // Downward: selects on `st`'s class.
+            // Downward: selects on `st`'s class (deduplicated by index EUF class!).
             if let Some(s_indices) = selects_by_root.get(&st_root) {
+                let mut seen_idx_roots: FxHashSet<NodeId> = FxHashSet::default();
                 for &si in s_indices {
                     let sel = &self.selects[si];
+                    let idx_root = euf.find(sel.idx_node);
                     if euf.are_equal(st.idx_node, sel.idx_node) {
                         if !euf.are_equal(sel.node, st.val_node) {
                             let mut premises = euf.explain_as_conflict_lits(sel.arr_node, st.node);
@@ -230,58 +271,48 @@ impl ArrayTheory {
                                 kind: TheoryLemmaKind::ArrayRow1,
                             });
                         }
-                    } else if self.row2_done.insert((st.term, sel.idx_term)) {
-                        let st_sel = arena.mk_select(st.term, sel.idx_term);
-                        let base_sel = arena.mk_select(st.base_term, sel.idx_term);
-                        out.push(ArrayLemma::Row2 {
-                            premises: Vec::new(),
-                            idx_a: st.idx_term,
-                            idx_b: sel.idx_term,
-                            val_a: st_sel,
-                            val_b: base_sel,
-                        });
+                    } else if seen_idx_roots.insert(idx_root) {
+                        let rep_idx = canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
+                        if self.row2_done.insert((st.term, rep_idx)) {
+                            let st_sel = arena.mk_select(st.term, rep_idx);
+                            let base_sel = arena.mk_select(st.base_term, rep_idx);
+                            out.push(ArrayLemma::Row2 {
+                                premises: Vec::new(),
+                                idx_a: st.idx_term,
+                                idx_b: rep_idx,
+                                val_a: st_sel,
+                                val_b: base_sel,
+                            });
+                        }
                     }
                 }
             }
 
-            // Upward: selects on `st.base`'s class (needed when a later store is compared to base).
-            if let Some(s_indices) = selects_by_root.get(&base_root) {
+            // Upward ROW2: only when `st.base_term` is NOT a `ConstArray`, `st_root != base_root`,
+            // AND `st` is actually equated to another array (`class_size > 1`), so dead branches'
+            // unread stores never soak up indices from active branches!
+            if st_root != base_root
+                && euf.class_size(st_root) > 1
+                && !matches!(arena.term(st.base_term), Term::ConstArray { .. })
+                && let Some(s_indices) = selects_by_root.get(&base_root)
+            {
+                let mut seen_idx_roots: FxHashSet<NodeId> = FxHashSet::default();
                 for &si in s_indices {
                     let sel = &self.selects[si];
-                    if !euf.are_equal(st.idx_node, sel.idx_node)
-                        && self.row2_done.insert((st.term, sel.idx_term))
-                    {
-                        let st_sel = arena.mk_select(st.term, sel.idx_term);
-                        let base_sel = arena.mk_select(st.base_term, sel.idx_term);
-                        out.push(ArrayLemma::Row2 {
-                            premises: Vec::new(),
-                            idx_a: st.idx_term,
-                            idx_b: sel.idx_term,
-                            val_a: st_sel,
-                            val_b: base_sel,
-                        });
-                    }
-                }
-            }
-            // Upward ROW2: if `select(base, j)` exists on the base of `store(base, i, v)`,
-            // propagate `i = j \/ select(store(base, i, v), j) = select(base, j)` upward so
-            // equalities/models on `store(base, i, v)` never drop keys read from `base`.
-            let base_root = euf.find(st.base_node);
-            if let Some(s_indices) = selects_by_root.get(&base_root) {
-                for &si in s_indices {
-                    let sel = &self.selects[si];
-                    if !euf.are_equal(st.idx_node, sel.idx_node)
-                        && self.row2_done.insert((st.term, sel.idx_term))
-                    {
-                        let st_sel = arena.mk_select(st.term, sel.idx_term);
-                        let base_sel = arena.mk_select(st.base_term, sel.idx_term);
-                        out.push(ArrayLemma::Row2 {
-                            premises: Vec::new(),
-                            idx_a: st.idx_term,
-                            idx_b: sel.idx_term,
-                            val_a: st_sel,
-                            val_b: base_sel,
-                        });
+                    let idx_root = euf.find(sel.idx_node);
+                    if !euf.are_equal(st.idx_node, sel.idx_node) && seen_idx_roots.insert(idx_root) {
+                        let rep_idx = canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
+                        if self.row2_done.insert((st.term, rep_idx)) {
+                            let st_sel = arena.mk_select(st.term, rep_idx);
+                            let base_sel = arena.mk_select(st.base_term, rep_idx);
+                            out.push(ArrayLemma::Row2 {
+                                premises: Vec::new(),
+                                idx_a: st.idx_term,
+                                idx_b: rep_idx,
+                                val_a: st_sel,
+                                val_b: base_sel,
+                            });
+                        }
                     }
                 }
             }
@@ -291,18 +322,21 @@ impl ArrayTheory {
         for ca in &self.consts {
             let ca_root = euf.find(ca.node);
             if let Some(s_indices) = selects_by_root.get(&ca_root) {
+                let mut seen_idx_roots: FxHashSet<NodeId> = FxHashSet::default();
                 for &si in s_indices {
                     let sel = &self.selects[si];
-                    if !euf.are_equal(sel.node, ca.val_node)
-                        && self.const_done.insert((ca.term, sel.idx_term))
-                    {
-                        let ca_sel = arena.mk_select(ca.term, sel.idx_term);
-                        out.push(ArrayLemma::ImplyEq {
-                            premises: Vec::new(),
-                            lhs: ca_sel,
-                            rhs: ca.val_term,
-                            kind: TheoryLemmaKind::ArrayConst,
-                        });
+                    let idx_root = euf.find(sel.idx_node);
+                    if !euf.are_equal(sel.node, ca.val_node) && seen_idx_roots.insert(idx_root) {
+                        let rep_idx = canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
+                        if self.const_done.insert((ca.term, rep_idx)) {
+                            let ca_sel = arena.mk_select(ca.term, rep_idx);
+                            out.push(ArrayLemma::ImplyEq {
+                                premises: Vec::new(),
+                                lhs: ca_sel,
+                                rhs: ca.val_term,
+                                kind: TheoryLemmaKind::ArrayConst,
+                            });
+                        }
                     }
                 }
             }
@@ -326,27 +360,64 @@ impl ArrayTheory {
             }
         }
 
-        // 3c. Store == Const-Array (or any store chain rooted at a Const-Array equal to another
-        //     Const-Array): probe every ground term `k` of the array's key sort present in EUF so
-        //     `store(const(false), n_0, true) = const(true)` is properly checked against any
-        //     other ground key `n_1` (enforcing `|U| = 1` or refuting when `n_1 != n_0`).
+        // 3c. Store == Const-Array (only when the store chain's base const value differs from
+        //     the equated Const-Array's value, e.g. `store(const(false), n_0, true) = const(true)`):
+        //     on finite/uninterpreted key sorts probe one canonical key per EUF class; on `Int`
+        //     probe at most 1 fresh witness (`i + 1`) so infinite-sort arenas never explode.
         if !self.stores.is_empty() && !self.consts.is_empty() {
             let mut key_terms_by_sort: FxHashMap<crate::native::ast::SortId, Vec<TermId>> =
                 FxHashMap::default();
             for st in &self.stores {
                 let st_root = euf.find(st.node);
-                let has_const_in_class =
-                    self.consts.iter().any(|ca| euf.find(ca.node) == st_root);
-                if !has_const_in_class {
+                let base_const_val = root_const_array_val(arena, st.base_term);
+                let matching_diff_const = self.consts.iter().any(|ca| {
+                    if euf.find(ca.node) != st_root {
+                        return false;
+                    }
+                    match base_const_val {
+                        Some(bv) => euf
+                            .node_of(bv)
+                            .is_none_or(|bvn| !euf.are_equal(bvn, ca.val_node)),
+                        None => true,
+                    }
+                });
+                if !matching_diff_const {
                     continue;
                 }
                 let key_sort = arena.term_sort(st.idx_term);
+                if key_sort == arena.int_sort || key_sort == arena.real_sort {
+                    // Only need 1 witness distinct from `st.idx_term` (unless `st.base_term` is
+                    // itself symbolic, in which case existing selects handle it).
+                    if base_const_val.is_some() {
+                        let one = arena.mk_int(crate::native::rational::BigInt::from(1i64));
+                        let k = arena.intern_term(Term::Add(vec![st.idx_term, one]), key_sort);
+                        if self.row2_done.insert((st.term, k)) {
+                            let st_sel = arena.mk_select(st.term, k);
+                            let base_sel = arena.mk_select(st.base_term, k);
+                            out.push(ArrayLemma::Row2 {
+                                premises: Vec::new(),
+                                idx_a: st.idx_term,
+                                idx_b: k,
+                                val_a: st_sel,
+                                val_b: base_sel,
+                            });
+                        }
+                    }
+                    continue;
+                }
                 let keys = key_terms_by_sort.entry(key_sort).or_insert_with(|| {
+                    let mut seen_r: FxHashSet<NodeId> = FxHashSet::default();
                     let mut ks = Vec::new();
                     for tid_raw in 0..arena.num_terms() {
                         let tid = TermId(tid_raw as u32);
-                        if arena.term_sort(tid) == key_sort && euf.node_of(tid).is_some() {
-                            ks.push(tid);
+                        if arena.term_sort(tid) == key_sort
+                            && let Some(kn) = euf.node_of(tid)
+                        {
+                            let kr = euf.find(kn);
+                            if seen_r.insert(kr) {
+                                let rep = canon_idx_by_root.get(&kr).copied().unwrap_or(tid);
+                                ks.push(rep);
+                            }
                         }
                     }
                     ks
@@ -370,9 +441,9 @@ impl ArrayTheory {
             }
         }
 
-        // 3d. MapArray == Const-Array: probe every ground key `k` of the array's key sort present
-        //     in EUF so `((_ map or) a b) = const(true)` or `((_ map and) a b) = const(false)` is
-        //     checked at every known ground key `k`.
+        // 3d. MapArray == Const-Array (on finite/uninterpreted key sorts): probe one canonical
+        //     ground key `k` per EUF class so `((_ map or) a b) = const(true)` is checked on
+        //     every known element of finite sorts without exploding on `Int` arenas.
         if !self.maps.is_empty() && !self.consts.is_empty() {
             let mut key_terms_by_sort: FxHashMap<crate::native::ast::SortId, Vec<TermId>> =
                 FxHashMap::default();
@@ -386,12 +457,22 @@ impl ArrayTheory {
                 let Sort::Array(key_sort, _) = *arena.sort(arena.term_sort(ma.term)) else {
                     continue;
                 };
+                if key_sort == arena.int_sort || key_sort == arena.real_sort {
+                    continue;
+                }
                 let keys = key_terms_by_sort.entry(key_sort).or_insert_with(|| {
+                    let mut seen_r: FxHashSet<NodeId> = FxHashSet::default();
                     let mut ks = Vec::new();
                     for tid_raw in 0..arena.num_terms() {
                         let tid = TermId(tid_raw as u32);
-                        if arena.term_sort(tid) == key_sort && euf.node_of(tid).is_some() {
-                            ks.push(tid);
+                        if arena.term_sort(tid) == key_sort
+                            && let Some(kn) = euf.node_of(tid)
+                        {
+                            let kr = euf.find(kn);
+                            if seen_r.insert(kr) {
+                                let rep = canon_idx_by_root.get(&kr).copied().unwrap_or(tid);
+                                ks.push(rep);
+                            }
                         }
                     }
                     ks
@@ -414,36 +495,49 @@ impl ArrayTheory {
         }
 
         // 4. Map-Array (unconditional): `select(((_ map op) a_1 ... a_k), j) = op(...)`,
-        //    both downward (from `select(map, j)`) and upward (from `select(a_r, j)` on any arg).
+        //    deduplicated by index EUF class.
         for ma in &self.maps {
             let ma_root = euf.find(ma.node);
             let mut candidate_roots = Vec::with_capacity(1 + ma.args.len());
             candidate_roots.push(ma_root);
-            for &arg_t in &ma.args {
-                if let Some(an) = euf.node_of(arg_t) {
-                    let r = euf.find(an);
-                    if !candidate_roots.contains(&r) {
-                        candidate_roots.push(r);
+            // Only propagate selects upward from `ma`'s arguments when `ma` is equated to another
+            // term (`class_size > 1`); unread map expressions in inactive branches need only
+            // downward evaluation if/when directly read.
+            if euf.class_size(ma_root) > 1 {
+                for &arg_t in &ma.args {
+                    if !matches!(arena.term(arg_t), Term::ConstArray { .. })
+                        && let Some(an) = euf.node_of(arg_t)
+                    {
+                        let r = euf.find(an);
+                        if !candidate_roots.contains(&r) {
+                            candidate_roots.push(r);
+                        }
                     }
                 }
             }
+            let mut seen_idx_roots: FxHashSet<NodeId> = FxHashSet::default();
             for root in candidate_roots {
                 if let Some(s_indices) = selects_by_root.get(&root) {
                     for &si in s_indices {
                         let sel = &self.selects[si];
-                        if self.map_done.insert((ma.term, sel.idx_term)) {
-                            let ma_sel = arena.mk_select(ma.term, sel.idx_term);
-                            let arg_sels: Vec<TermId> = ma
-                                .args
-                                .iter()
-                                .map(|&a| arena.mk_select(a, sel.idx_term))
-                                .collect();
-                            if let Some(rhs) = build_map_op(arena, &ma.op, arg_sels) {
-                                out.push(ArrayLemma::MapEval {
-                                    premises: Vec::new(),
-                                    sel_map: ma_sel,
-                                    rhs,
-                                });
+                        let idx_root = euf.find(sel.idx_node);
+                        if seen_idx_roots.insert(idx_root) {
+                            let rep_idx =
+                                canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
+                            if self.map_done.insert((ma.term, rep_idx)) {
+                                let ma_sel = arena.mk_select(ma.term, rep_idx);
+                                let arg_sels: Vec<TermId> = ma
+                                    .args
+                                    .iter()
+                                    .map(|&a| arena.mk_select(a, rep_idx))
+                                    .collect();
+                                if let Some(rhs) = build_map_op(arena, &ma.op, arg_sels) {
+                                    out.push(ArrayLemma::MapEval {
+                                        premises: Vec::new(),
+                                        sel_map: ma_sel,
+                                        rhs,
+                                    });
+                                }
                             }
                         }
                     }
@@ -455,10 +549,29 @@ impl ArrayTheory {
             return out;
         }
 
-        // 5. Extensionality: for any active array disequality `a != b`, ensure a witness index `sk`
-        //    separates them (`select(a, sk) != select(b, sk)`).
+        // 5. Extensionality: for active array disequalities `a != b`, ensure a witness index `sk`
+        //    separates them (`select(a, sk) != select(b, sk)`), skipping creation of a fresh
+        //    Skolem witness when an existing index already separates `a` and `b`.
+        //    Emit at most 1 fresh Skolem witness per `check_full` round so unrelated disequalities
+        //    in inactive branches don't flood the solver with dozens of `__ext_k` terms at once!
+        let mut const_val_by_root: FxHashMap<NodeId, NodeId> = FxHashMap::default();
+        for ca in &self.consts {
+            const_val_by_root.insert(euf.find(ca.node), ca.val_node);
+        }
         for eq in &self.array_eqs {
             if sat_val(eq.eq_lit) != Some(false) {
+                continue;
+            }
+            let lhs_root = euf.find(eq.lhs_node);
+            let rhs_root = euf.find(eq.rhs_node);
+            if already_separated(
+                euf,
+                &self.selects,
+                &selects_by_root,
+                &const_val_by_root,
+                lhs_root,
+                rhs_root,
+            ) {
                 continue;
             }
             let key = if eq.lhs <= eq.rhs { (eq.lhs, eq.rhs) } else { (eq.rhs, eq.lhs) };
@@ -476,10 +589,73 @@ impl ArrayTheory {
             let sel_a = arena.mk_select(eq.lhs, sk);
             let sel_b = arena.mk_select(eq.rhs, sk);
             out.push(ArrayLemma::Ext { eq_lit: eq.eq_lit, sel_a, sel_b });
+            break;
         }
 
         out
     }
+}
+
+fn is_canonical_key_const(arena: &TermArena, t: TermId) -> bool {
+    match arena.term(t) {
+        Term::IntConst(_) | Term::BoolConst(_) | Term::RealConst(_) | Term::StrConst(_) => true,
+        Term::App { func, args, .. } => args.is_empty() && arena.ctor_lookup.contains_key(func.as_str()),
+        _ => false,
+    }
+}
+
+fn root_const_array_val(arena: &TermArena, mut t: TermId) -> Option<TermId> {
+    for _ in 0..64 {
+        match *arena.term(t) {
+            Term::ConstArray { value, .. } => return Some(value),
+            Term::Store(base, _, _) => t = base,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn already_separated(
+    euf: &EufSolver,
+    selects: &[SelectTerm],
+    selects_by_root: &FxHashMap<NodeId, Vec<usize>>,
+    const_val_by_root: &FxHashMap<NodeId, NodeId>,
+    lhs_root: NodeId,
+    rhs_root: NodeId,
+) -> bool {
+    if let (Some(l_sels), Some(r_sels)) =
+        (selects_by_root.get(&lhs_root), selects_by_root.get(&rhs_root))
+    {
+        for &li in l_sels {
+            let ls = &selects[li];
+            let lr = euf.find(ls.idx_node);
+            for &ri in r_sels {
+                let rs = &selects[ri];
+                if euf.find(rs.idx_node) == lr && euf.are_known_disequal(ls.node, rs.node) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let (Some(&cv), Some(l_sels)) =
+        (const_val_by_root.get(&rhs_root), selects_by_root.get(&lhs_root))
+    {
+        for &li in l_sels {
+            if euf.are_known_disequal(selects[li].node, cv) {
+                return true;
+            }
+        }
+    }
+    if let (Some(&cv), Some(r_sels)) =
+        (const_val_by_root.get(&lhs_root), selects_by_root.get(&rhs_root))
+    {
+        for &ri in r_sels {
+            if euf.are_known_disequal(selects[ri].node, cv) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn build_map_op(arena: &mut TermArena, op: &str, args: Vec<TermId>) -> Option<TermId> {

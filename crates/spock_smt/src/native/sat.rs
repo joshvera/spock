@@ -799,6 +799,30 @@ impl CdclT {
         if learnt.len() == 1 {
             return (learnt, 0);
         }
+        // Local 1UIP learned-clause minimization (MiniSat self-subsumption): drop any non-asserting
+        // literal whose reason clause's other literals are all already in `seen` or at level 0.
+        // Strictly RUP-preserving since the reason clause immediately unit-propagates the dropped lit.
+        let mut keep = 1usize;
+        for i in 1..learnt.len() {
+            let lit = learnt[i];
+            let v = lit.var() as usize;
+            let redundant = if let Some(rcid) = self.reason[v] {
+                self.clauses[rcid].iter().skip(1).all(|&r| {
+                    let rv = r.var() as usize;
+                    self.level[rv] == 0 || seen[rv]
+                })
+            } else {
+                false
+            };
+            if !redundant {
+                learnt[keep] = lit;
+                keep += 1;
+            }
+        }
+        learnt.truncate(keep);
+        if learnt.len() == 1 {
+            return (learnt, 0);
+        }
         let mut max_i = 1;
         let mut max_lvl = self.level[learnt[1].var() as usize];
         for (i, &lit) in learnt.iter().enumerate().skip(2) {

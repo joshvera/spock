@@ -12,8 +12,9 @@ use crate::native::lia::{ArithCheck, ArithVar, LiaSolver};
 use crate::native::model::{Model, ModelVal};
 use crate::native::proof::{ProofTrace, TheoryLemmaKind};
 use crate::native::quant::{
-    QuantTheory, eval_under_model_for_mbqi, model_val_to_term, simplify_quantifier_der, substitute,
-    try_expand_finite_quantifier,
+    QuantTheory, eval_under_model_for_mbqi, extract_array_finite_support,
+    extract_finite_member_domain, model_val_to_term, simplify_quantifier_der,
+    simplify_quantifier_der_with_supports, substitute, try_expand_finite_quantifier,
 };
 use crate::native::rational::{BigInt, BigRat};
 use crate::native::sat::{CdclResult, CdclT, ResourceBudget, SatContext, TheoryAction, TheorySolver};
@@ -164,6 +165,53 @@ impl<'a> CombinedTheory<'a> {
         let idx = v as usize;
         if idx >= self.var_hooks.len() {
             self.var_hooks.resize_with(idx + 1, VarHooks::default);
+        }
+    }
+
+    /// For every shared integer variable `t` (appearing in EUF/Arrays/ADTs) with adjacent
+    /// 1D order-encoding bounds `(k_lo, l_lo)` and `(k_hi, l_hi)` where `1 <= k_hi - k_lo <= 8`,
+    /// emits the universally valid domain-splitting clause:
+    ///   `!(t <= k_lo) /\ (t <= k_hi) => (t = k_lo + 1 \/ ... \/ t = k_hi)`.
+    /// This immediately exposes finite index ranges (like `1..=3` in Hanoi or `1..=4` in
+    /// `bcast_byz`) to EUF congruence and array read-over-write at decision level 0/1 instead
+    /// of waiting for MBTC at `check_full`.
+    fn emit_bounded_int_domains<S: ClauseSink>(&mut self, sink: &mut S) {
+        let mut splits: Vec<(TermId, i64, Lit, i64, Lit)> = Vec::new();
+        for &term in &self.shared_numeric_terms {
+            if self.arena.term_sort(term) != self.arena.int_sort {
+                continue;
+            }
+            if matches!(self.arena.term(term), Term::IntConst(_)) {
+                continue;
+            }
+            let Some(avar) = self.lia.var_of(term) else {
+                continue;
+            };
+            let Some(chain) = self.int_var_bounds.get(&avar) else {
+                continue;
+            };
+            if chain.len() < 2 {
+                continue;
+            }
+            for w in chain.windows(2) {
+                if let (Some(lo), Some(hi)) = (w[0].0.to_i64(), w[1].0.to_i64()) {
+                    let span = hi.saturating_sub(lo);
+                    if (1..=8).contains(&span) {
+                        splits.push((term, lo, w[0].1, hi, w[1].1));
+                    }
+                }
+            }
+        }
+        for (term, lo, l_lo, hi, l_hi) in splits {
+            let mut clause = Vec::with_capacity((hi - lo) as usize + 2);
+            clause.push(l_lo);
+            clause.push(l_hi.not());
+            for k in (lo + 1)..=hi {
+                let kt = self.arena.mk_int(BigInt::from(k));
+                let eq = self.encode_eq(term, kt, sink);
+                clause.push(eq);
+            }
+            sink.add_clause(clause, TheoryLemmaKind::LiaGcd);
         }
     }
 
@@ -444,9 +492,34 @@ impl<'a> CombinedTheory<'a> {
             Term::Lambda { vars, body, .. } => {
                 let n = self.euf.ensure_node(term, false);
                 if vars.len() == 1 {
+                    let body = simplify_inner_quants_der(self.arena, body, 0);
+                    let (vname, vsort) = vars[0].clone();
+                    // If `(lambda ((x K)) (or (= x e_1) ... (= x e_k)))` is a finite set
+                    // comprehension, equate it directly to the quantifier-free store chain
+                    // `(store ... (store ((as const (Array K Bool)) false) e_1 true) ... e_k true)`!
+                    let mut vset = FxHashSet::default();
+                    vset.insert(vname.as_str());
+                    if self.arena.term_sort(body) == self.arena.bool_sort
+                        && let Some((_, elems)) =
+                            extract_finite_member_domain(self.arena, body, &vset)
+                    {
+                        let lam_sort = self.arena.term_sort(term);
+                        let f_term = self.arena.false_term;
+                        let t_term = self.arena.true_term;
+                        let mut acc = self.arena.intern_term(
+                            Term::ConstArray { sort: lam_sort, value: f_term },
+                            lam_sort,
+                        );
+                        for e in elems {
+                            acc = self.arena.mk_store(acc, e, t_term);
+                        }
+                        let eq = self.encode_eq(term, acc, sink);
+                        sink.add_clause(vec![eq], TheoryLemmaKind::Axiom);
+                        self.quant.register_lambda(term, n, vname, body);
+                        return n;
+                    }
                     // Axiomatize single-arg lambda as `(forall ((x S)) (= (select lam x) body))`
                     // so E-matching, finite-domain expansion, and MBQI all verify it cleanly!
-                    let (vname, vsort) = vars[0].clone();
                     let vterm = self.arena.mk_var(vname.clone(), vsort);
                     let sel = self.arena.mk_select(term, vterm);
                     let eq = self.arena.mk_eq(sel, body);
@@ -939,6 +1012,36 @@ impl<'a> CombinedTheory<'a> {
             }
         }
 
+        self.encode_norm_le(norm, rhs, strict, sink)
+    }
+
+    fn encode_norm_le(
+        &mut self,
+        mut norm: Vec<(ArithVar, BigRat)>,
+        rhs: BigRat,
+        strict: bool,
+        sink: &mut dyn ClauseSink,
+    ) -> Lit {
+        // Normalize: sort by var, merge duplicates, drop zeros.
+        norm.sort_by_key(|&(v, _)| v);
+        let mut clean: Vec<(ArithVar, BigRat)> = Vec::with_capacity(norm.len());
+        for (v, c) in norm {
+            if c.is_zero() {
+                continue;
+            }
+            if let Some(last) = clean.last_mut()
+                && last.0 == v
+            {
+                last.1 = last.1.add_ref(&c);
+                if last.1.is_zero() {
+                    clean.pop();
+                }
+            } else {
+                clean.push((v, c));
+            }
+        }
+        let mut norm = clean;
+
         // Constant comparison `0 <= rhs` or `0 < rhs`.
         if norm.is_empty() {
             let holds = if strict { rhs.is_pos() } else { !rhs.is_neg() };
@@ -1379,6 +1482,16 @@ impl TheorySolver for CombinedTheory<'_> {
                     if is_gcd { TheoryLemmaKind::LiaGcd } else { TheoryLemmaKind::LraFarkas };
                 return TheoryAction::Conflict(clause, kind);
             }
+            Ok(ArithCheck::GomoryCut { mut premises, terms, rhs }) => {
+                // Convert `sum_i c_i * x_i >= rhs` into canonical `<=` form: `sum_i (-c_i) * x_i <= -rhs`.
+                let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
+                let neg_terms: Vec<(ArithVar, BigRat)> =
+                    terms.into_iter().map(|(v, c)| (v, c.negate())).collect();
+                let cut_lit = self.encode_norm_le(neg_terms, rhs.negate(), false, &mut sink);
+                premises.push(cut_lit);
+                sink.add_clause(premises, TheoryLemmaKind::LiaGcd);
+                return TheoryAction::AddLemmas(sink.lemmas);
+            }
             Ok(ArithCheck::NeedIntBranch { var, floor, ceil }) => {
                 let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
                 let le_lit = self.get_or_create_arith_atom(
@@ -1530,16 +1643,25 @@ fn solve_assertions_inner(
     budget: ResourceBudget,
     mbqi_depth: u8,
 ) -> NativeSolveResult {
+    // Propagate top-level constant equalities `(= c_i const)` into other assertions so
+    // bounded-range quantifiers like `(and (<= c_0 x) (<= x c_1))` and finite set constants
+    // `(= c_5 {1, 2, 3, 4})` become statically visible to finite-domain quantifier expansion!
+    let propagated = propagate_top_level_consts(arena, assertions);
+    let known_supports = collect_known_array_supports(arena, &propagated);
+    let effective_assertions: Vec<TermId> = propagated
+        .into_iter()
+        .map(|a| simplify_inner_quants_der_with_supports(arena, a, &known_supports, 0))
+        .collect();
     let mut extra_clauses_terms: Vec<TermId> = Vec::new();
 
-    for _round in 0..=MAX_MBQI_ROUNDS {
+    for round in 0..=MAX_MBQI_ROUNDS {
         let mut sat = CdclT::new();
         sat.set_budget(budget.clone());
         let mut theory = CombinedTheory::new(arena, &mut sat, budget.clone());
 
         {
             let mut sink = InitSink(&mut sat);
-            for &a in assertions {
+            for &a in &effective_assertions {
                 let lit = theory.encode_bool(a, &mut sink);
                 sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
             }
@@ -1547,6 +1669,7 @@ fn solve_assertions_inner(
                 let lit = theory.encode_bool(extra, &mut sink);
                 sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
             }
+            theory.emit_bounded_int_domains(&mut sink);
         }
 
         match sat.solve(&mut theory) {
@@ -1947,7 +2070,7 @@ fn solve_assertions_inner(
                                 } else if matches!(arena.sort(*vsort), Sort::Uninterpreted(_)) {
                                     // Fresh witness outside existing representatives
                                     let w = arena.mk_var(
-                                        format!("__mbqi_w_{qi}_{vname}_{_round}"),
+                                        format!("__mbqi_w_{qi}_{vname}_{round}"),
                                         *vsort,
                                     );
                                     subst.insert(vname.clone(), w);
@@ -2061,30 +2184,82 @@ fn extract_pointwise_array_def(
 }
 
 fn simplify_inner_quants_der(arena: &mut TermArena, term: TermId, depth: usize) -> TermId {
+    simplify_inner_quants_der_with_supports(arena, term, &FxHashMap::default(), depth)
+}
+
+fn simplify_inner_quants_der_with_supports(
+    arena: &mut TermArena,
+    term: TermId,
+    known_supports: &FxHashMap<TermId, Vec<TermId>>,
+    depth: usize,
+) -> TermId {
     if depth > 16 {
         return term;
     }
     match arena.term(term).clone() {
         Term::Exists { vars, body, .. } => {
-            let b = simplify_inner_quants_der(arena, body, depth + 1);
-            let (rem, nb) = simplify_quantifier_der(arena, false, &vars, b);
-            if rem.is_empty() { nb } else { term }
+            let b = simplify_inner_quants_der_with_supports(arena, body, known_supports, depth + 1);
+            let (rem, nb) =
+                simplify_quantifier_der_with_supports(arena, false, &vars, b, known_supports);
+            if rem.is_empty() {
+                nb
+            } else if let Some(exp) = try_expand_finite_quantifier(arena, false, &rem, nb) {
+                exp
+            } else {
+                term
+            }
         }
         Term::Forall { vars, body, .. } => {
-            let b = simplify_inner_quants_der(arena, body, depth + 1);
-            let (rem, nb) = simplify_quantifier_der(arena, true, &vars, b);
-            if rem.is_empty() { nb } else { term }
+            let b = simplify_inner_quants_der_with_supports(arena, body, known_supports, depth + 1);
+            let (rem, nb) =
+                simplify_quantifier_der_with_supports(arena, true, &vars, b, known_supports);
+            if rem.is_empty() {
+                nb
+            } else if let Some(exp) = try_expand_finite_quantifier(arena, true, &rem, nb) {
+                exp
+            } else {
+                term
+            }
         }
         Term::Not(a) => {
-            let sa = simplify_inner_quants_der(arena, a, depth + 1);
+            let sa = simplify_inner_quants_der_with_supports(arena, a, known_supports, depth + 1);
             if sa == a { term } else { arena.mk_not(sa) }
         }
         Term::And(args) => {
+            // Collect local `(= var rhs)` equalities in this conjunction where `rhs` has a
+            // provable finite boolean-array support (e.g. `let __step_let = expr; any x in __step_let.subsets()`),
+            // so `forall` conjuncts referencing `var` can eliminate into quantifier-free finite stores.
+            let mut local_arr_defs: FxHashMap<String, TermId> = FxHashMap::default();
+            for &a in &args {
+                if let Term::Eq(l, r) = *arena.term(a) {
+                    if let Term::Var { name, .. } = arena.term(l)
+                        && extract_array_finite_support(arena, r, known_supports, 0).is_some()
+                    {
+                        local_arr_defs.insert(name.clone(), r);
+                    } else if let Term::Var { name, .. } = arena.term(r)
+                        && extract_array_finite_support(arena, l, known_supports, 0).is_some()
+                    {
+                        local_arr_defs.insert(name.clone(), l);
+                    }
+                }
+            }
             let mut changed = false;
             let sargs: Vec<TermId> = args
                 .into_iter()
                 .map(|a| {
-                    let sa = simplify_inner_quants_der(arena, a, depth + 1);
+                    let a_eff = if !local_arr_defs.is_empty()
+                        && matches!(arena.term(a), Term::Forall { .. })
+                    {
+                        substitute(arena, a, &local_arr_defs)
+                    } else {
+                        a
+                    };
+                    let sa = simplify_inner_quants_der_with_supports(
+                        arena,
+                        a_eff,
+                        known_supports,
+                        depth + 1,
+                    );
                     if sa != a {
                         changed = true;
                     }
@@ -2098,7 +2273,12 @@ fn simplify_inner_quants_der(arena: &mut TermArena, term: TermId, depth: usize) 
             let sargs: Vec<TermId> = args
                 .into_iter()
                 .map(|a| {
-                    let sa = simplify_inner_quants_der(arena, a, depth + 1);
+                    let sa = simplify_inner_quants_der_with_supports(
+                        arena,
+                        a,
+                        known_supports,
+                        depth + 1,
+                    );
                     if sa != a {
                         changed = true;
                     }
@@ -2108,23 +2288,60 @@ fn simplify_inner_quants_der(arena: &mut TermArena, term: TermId, depth: usize) 
             if changed { arena.mk_or(sargs) } else { term }
         }
         Term::Implies(a, b) => {
-            let sa = simplify_inner_quants_der(arena, a, depth + 1);
-            let sb = simplify_inner_quants_der(arena, b, depth + 1);
+            let sa = simplify_inner_quants_der_with_supports(arena, a, known_supports, depth + 1);
+            let sb = simplify_inner_quants_der_with_supports(arena, b, known_supports, depth + 1);
             if sa == a && sb == b { term } else { arena.mk_implies(sa, sb) }
         }
         Term::Ite(c, t, f) => {
-            let sc = simplify_inner_quants_der(arena, c, depth + 1);
-            let st = simplify_inner_quants_der(arena, t, depth + 1);
-            let sf = simplify_inner_quants_der(arena, f, depth + 1);
+            let sc = simplify_inner_quants_der_with_supports(arena, c, known_supports, depth + 1);
+            let st = simplify_inner_quants_der_with_supports(arena, t, known_supports, depth + 1);
+            let sf = simplify_inner_quants_der_with_supports(arena, f, known_supports, depth + 1);
             if sc == c && st == t && sf == f { term } else { arena.mk_ite(sc, st, sf) }
         }
         Term::Eq(a, b) => {
-            let sa = simplify_inner_quants_der(arena, a, depth + 1);
-            let sb = simplify_inner_quants_der(arena, b, depth + 1);
+            let sa = simplify_inner_quants_der_with_supports(arena, a, known_supports, depth + 1);
+            let sb = simplify_inner_quants_der_with_supports(arena, b, known_supports, depth + 1);
             if sa == a && sb == b { term } else { arena.mk_eq(sa, sb) }
         }
         _ => term,
     }
+}
+
+/// Collects provable finite boolean-array supports (`TermId -> [e_1, ..., e_k]`) from top-level
+/// asserted equalities (flattened through top-level `And`, such as `(assert (typeok s_1))`).
+fn collect_known_array_supports(
+    arena: &TermArena,
+    assertions: &[TermId],
+) -> FxHashMap<TermId, Vec<TermId>> {
+    let mut eqs: Vec<(TermId, TermId)> = Vec::new();
+    let mut stack: Vec<TermId> = assertions.to_vec();
+    while let Some(t) = stack.pop() {
+        match arena.term(t) {
+            Term::And(args) => stack.extend(args.iter().copied()),
+            Term::Eq(a, b) => eqs.push((*a, *b)),
+            _ => {}
+        }
+    }
+    let mut supports: FxHashMap<TermId, Vec<TermId>> = FxHashMap::default();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(a, b) in &eqs {
+            if !supports.contains_key(&a)
+                && let Some(s) = extract_array_finite_support(arena, b, &supports, 0)
+            {
+                supports.insert(a, s);
+                changed = true;
+            }
+            if !supports.contains_key(&b)
+                && let Some(s) = extract_array_finite_support(arena, a, &supports, 0)
+            {
+                supports.insert(b, s);
+                changed = true;
+            }
+        }
+    }
+    supports
 }
 
 fn term_has_quantifier(arena: &TermArena, t: TermId) -> bool {
@@ -2175,6 +2392,263 @@ fn term_has_quantifier(arena: &TermArena, t: TermId) -> bool {
         }
     }
     false
+}
+
+/// Collects top-level `(= var ground_const)` equalities (with fixpoint through `c_4 = c_0`)
+/// and substitutes them into all *other* assertions while preserving the defining equalities
+/// so `model.var_vals` and concrete model verification remain exact.
+fn propagate_top_level_consts(arena: &mut TermArena, assertions: &[TermId]) -> Vec<TermId> {
+    // Collect top-level `(= var ground_const)` equalities ONLY from direct top-level `Term::Eq`
+    // assertions (so `is_def` below always preserves the defining equality for model extraction!).
+    // Separately flatten top-level `And`s only for `ctor_fields` (`(sel s_0) -> field_val`),
+    // which never substitutes `s_0` itself and therefore always keeps `(= s_0 (mk_T ...))` intact.
+    let mut eq_pairs: Vec<(TermId, TermId)> = Vec::new();
+    let mut ctor_fields: FxHashMap<(String, String), TermId> = FxHashMap::default();
+    for &t in assertions {
+        if let Term::Eq(a, b) = *arena.term(t) {
+            eq_pairs.push((a, b));
+        }
+    }
+    let mut stack: Vec<TermId> = assertions.to_vec();
+    while let Some(t) = stack.pop() {
+        match arena.term(t).clone() {
+            Term::And(args) => stack.extend(args),
+            Term::Eq(a, b) => {
+                let mut record_ctor = |var_t: TermId, val_t: TermId| {
+                    if let Term::Var { name: vname, .. } = arena.term(var_t)
+                        && let Term::App { func, args, .. } = arena.term(val_t)
+                        && let Some((dt_name, ctor_idx)) = arena.ctor_lookup.get(func.as_str())
+                        && let Some(dt) = arena.datatypes.get(dt_name)
+                    {
+                        let fields = &dt.ctors[*ctor_idx].fields;
+                        for ((sel_name, _), &arg_t) in fields.iter().zip(args.iter()) {
+                            ctor_fields.insert((vname.clone(), sel_name.clone()), arg_t);
+                        }
+                    }
+                };
+                record_ctor(a, b);
+                record_ctor(b, a);
+            }
+            _ => {}
+        }
+    }
+    let mut const_map: FxHashMap<String, TermId> = FxHashMap::default();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(a, b) in &eq_pairs {
+            let resolve = |t: TermId, map: &FxHashMap<String, TermId>| -> Option<TermId> {
+                if let Term::Var { name, .. } = arena.term(t) {
+                    if let Some(&ct) = map.get(name.as_str()) {
+                        return Some(ct);
+                    }
+                    return None;
+                }
+                if is_ground_const_term(arena, t, 0) {
+                    return Some(t);
+                }
+                None
+            };
+            if let Term::Var { name, .. } = arena.term(a)
+                && !const_map.contains_key(name.as_str())
+                && let Some(ct) = resolve(b, &const_map)
+            {
+                const_map.insert(name.clone(), ct);
+                changed = true;
+            } else if let Term::Var { name, .. } = arena.term(b)
+                && !const_map.contains_key(name.as_str())
+                && let Some(ct) = resolve(a, &const_map)
+            {
+                const_map.insert(name.clone(), ct);
+                changed = true;
+            }
+        }
+    }
+    // Also resolve `(sel var)` -> `field_val` inside `ctor_fields` using `const_map`, and
+    // rewrite `(sel s_0)` inside assertions when `field_val` has a provable finite array support
+    // (or is a ground constant), keeping defining equalities intact.
+    if !const_map.is_empty() && !ctor_fields.is_empty() {
+        for v in ctor_fields.values_mut() {
+            *v = substitute(arena, *v, &const_map);
+        }
+    }
+    ctor_fields.retain(|_, &mut v| {
+        is_ground_const_term(arena, v, 0)
+            || extract_array_finite_support(arena, v, &FxHashMap::default(), 0).is_some()
+    });
+    if const_map.is_empty() && ctor_fields.is_empty() {
+        return assertions.to_vec();
+    }
+    let mut out = Vec::with_capacity(assertions.len());
+    for &a in assertions {
+        // Keep top-level defining `(= c_i rhs)` intact so `c_i` stays bound in the model!
+        let is_def = matches!(arena.term(a), Term::Eq(l, r) if matches!(arena.term(*l), Term::Var { name, .. } if const_map.contains_key(name.as_str())) || matches!(arena.term(*r), Term::Var { name, .. } if const_map.contains_key(name.as_str())));
+        if is_def {
+            out.push(a);
+        } else {
+            let mut cur = if const_map.is_empty() { a } else { substitute(arena, a, &const_map) };
+            if !ctor_fields.is_empty() {
+                let mut memo = FxHashMap::default();
+                cur = rewrite_known_ctor_selectors(arena, cur, &ctor_fields, &mut memo);
+            }
+            out.push(cur);
+        }
+    }
+    out
+}
+
+fn rewrite_known_ctor_selectors(
+    arena: &mut TermArena,
+    term: TermId,
+    ctor_fields: &FxHashMap<(String, String), TermId>,
+    memo: &mut FxHashMap<TermId, TermId>,
+) -> TermId {
+    if let Some(&res) = memo.get(&term) {
+        return res;
+    }
+    let sort = arena.term_sort(term);
+    let out = match arena.term(term).clone() {
+        Term::App { func, args, sort: asort } => {
+            if args.len() == 1
+                && let Term::Var { name, .. } = arena.term(args[0])
+                && let Some(&rep) = ctor_fields.get(&(name.clone(), func.clone()))
+            {
+                rep
+            } else {
+                let mut changed = false;
+                let nargs: Vec<TermId> = args
+                    .into_iter()
+                    .map(|a| {
+                        let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+                        if na != a {
+                            changed = true;
+                        }
+                        na
+                    })
+                    .collect();
+                if changed {
+                    arena.intern_term(Term::App { func, args: nargs, sort: asort }, sort)
+                } else {
+                    term
+                }
+            }
+        }
+        Term::And(args) => {
+            let mut changed = false;
+            let nargs: Vec<TermId> = args
+                .into_iter()
+                .map(|a| {
+                    let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+                    if na != a {
+                        changed = true;
+                    }
+                    na
+                })
+                .collect();
+            if changed { arena.mk_and(nargs) } else { term }
+        }
+        Term::Or(args) => {
+            let mut changed = false;
+            let nargs: Vec<TermId> = args
+                .into_iter()
+                .map(|a| {
+                    let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+                    if na != a {
+                        changed = true;
+                    }
+                    na
+                })
+                .collect();
+            if changed { arena.mk_or(nargs) } else { term }
+        }
+        Term::Not(a) => {
+            let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+            if na == a { term } else { arena.mk_not(na) }
+        }
+        Term::Implies(a, b) => {
+            let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+            let nb = rewrite_known_ctor_selectors(arena, b, ctor_fields, memo);
+            if na == a && nb == b { term } else { arena.mk_implies(na, nb) }
+        }
+        Term::Eq(a, b) => {
+            let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+            let nb = rewrite_known_ctor_selectors(arena, b, ctor_fields, memo);
+            if na == a && nb == b { term } else { arena.mk_eq(na, nb) }
+        }
+        Term::Ite(c, t, f) => {
+            let nc = rewrite_known_ctor_selectors(arena, c, ctor_fields, memo);
+            let nt = rewrite_known_ctor_selectors(arena, t, ctor_fields, memo);
+            let nf = rewrite_known_ctor_selectors(arena, f, ctor_fields, memo);
+            if nc == c && nt == t && nf == f { term } else { arena.mk_ite(nc, nt, nf) }
+        }
+        Term::Select(a, i) => {
+            let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+            let ni = rewrite_known_ctor_selectors(arena, i, ctor_fields, memo);
+            if na == a && ni == i { term } else { arena.mk_select(na, ni) }
+        }
+        Term::Store(a, i, v) => {
+            let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+            let ni = rewrite_known_ctor_selectors(arena, i, ctor_fields, memo);
+            let nv = rewrite_known_ctor_selectors(arena, v, ctor_fields, memo);
+            if na == a && ni == i && nv == v { term } else { arena.mk_store(na, ni, nv) }
+        }
+        Term::MapArray { op, args, sort: msort } => {
+            let mut changed = false;
+            let nargs: Vec<TermId> = args
+                .into_iter()
+                .map(|a| {
+                    let na = rewrite_known_ctor_selectors(arena, a, ctor_fields, memo);
+                    if na != a {
+                        changed = true;
+                    }
+                    na
+                })
+                .collect();
+            if changed {
+                arena.intern_term(Term::MapArray { op, args: nargs, sort: msort }, sort)
+            } else {
+                term
+            }
+        }
+        Term::Forall { vars, body, patterns } => {
+            let nb = rewrite_known_ctor_selectors(arena, body, ctor_fields, memo);
+            if nb == body {
+                term
+            } else {
+                arena.intern_term(Term::Forall { vars, body: nb, patterns }, sort)
+            }
+        }
+        Term::Exists { vars, body, patterns } => {
+            let nb = rewrite_known_ctor_selectors(arena, body, ctor_fields, memo);
+            if nb == body {
+                term
+            } else {
+                arena.intern_term(Term::Exists { vars, body: nb, patterns }, sort)
+            }
+        }
+        _ => term,
+    };
+    memo.insert(term, out);
+    out
+}
+
+fn is_ground_const_term(arena: &TermArena, t: TermId, depth: usize) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    match arena.term(t) {
+        Term::BoolConst(_) | Term::IntConst(_) | Term::RealConst(_) | Term::StrConst(_) => true,
+        Term::App { func, args, .. } if arena.ctor_lookup.contains_key(func.as_str()) => {
+            args.iter().all(|&a| is_ground_const_term(arena, a, depth + 1))
+        }
+        Term::ConstArray { value, .. } => is_ground_const_term(arena, *value, depth + 1),
+        Term::Store(base, k, v) => {
+            is_ground_const_term(arena, *base, depth + 1)
+                && is_ground_const_term(arena, *k, depth + 1)
+                && is_ground_const_term(arena, *v, depth + 1)
+        }
+        _ => false,
+    }
 }
 
 fn term_mentions_euf_root(arena: &TermArena, euf: &EufSolver, t: TermId, root: NodeId) -> bool {
