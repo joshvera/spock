@@ -2219,4 +2219,340 @@ mod tests {
         assert_eq!(out_b.stdout, "1", "memory.size leaked across seeds");
         assert_eq!(out_a2.stdout, "1", "A/B/A replay observed drifted memory.size");
     }
+
+    #[test]
+    fn crypto_sha256_hmac_and_deflate_inflate_are_deterministic() {
+        // NIST SHA-256("abc")
+        let d = crypto::sha256(b"abc");
+        assert_eq!(
+            d[..4],
+            [0xba, 0x78, 0x16, 0xbf],
+            "SHA-256('abc') prefix mismatch: {d:02x?}"
+        );
+
+        // HMAC-SHA256 with short key and >64-byte key
+        let mac_short = crypto::hmac_sha256(b"key", b"The quick brown fox");
+        assert_eq!(mac_short, crypto::hmac_sha256(b"key", b"The quick brown fox"));
+        assert_ne!(mac_short, crypto::hmac_sha256(b"key2", b"The quick brown fox"));
+        let long_key = vec![0xABu8; 100];
+        let mac_long = crypto::hmac_sha256(&long_key, b"payload");
+        assert_eq!(mac_long, crypto::hmac_sha256(&long_key, b"payload"));
+
+        // Deflate + inflate round-trip
+        let payload = b"spock deterministic simulation testing ".repeat(16);
+        let compressed = crypto::deflate(&payload).expect("deflate");
+        assert!(compressed.len() < payload.len());
+        assert_eq!(crypto::inflate(&compressed).expect("inflate"), payload);
+        assert!(crypto::inflate(b"not-valid-deflate-bytes").is_err());
+    }
+
+    #[test]
+    fn virtual_net_routes_partitions_drops_duplicates_and_reorders() {
+        let mut faults = BTreeMap::new();
+        faults.insert("drop".to_owned(), json!(0));
+        let mut net = VirtualNet::from_faults(&faults);
+        let mut rng = SplitMix64::new(7);
+
+        // Clean FIFO delivery
+        assert_eq!(net.send(1, 2, b"a".to_vec(), 100, || rng.next_u64()), 1);
+        assert_eq!(net.send(1, 2, b"b".to_vec(), 200, || rng.next_u64()), 1);
+        assert_eq!(net.pending(2), 2);
+        assert_eq!(net.recv(2, || rng.next_u64()).unwrap().payload, b"a");
+        assert_eq!(net.recv(2, || rng.next_u64()).unwrap().payload, b"b");
+        assert!(net.recv(2, || rng.next_u64()).is_none());
+
+        // Node isolation & asymmetric link partition
+        net.set_partition(1, true);
+        assert_eq!(net.send(1, 2, b"blocked".to_vec(), 300, || rng.next_u64()), 0);
+        net.set_partition(1, false);
+        net.set_link_blocked(1, 2, true);
+        assert_eq!(net.send(1, 2, b"blocked".to_vec(), 300, || rng.next_u64()), 0);
+        assert_eq!(net.send(2, 1, b"ok".to_vec(), 300, || rng.next_u64()), 1);
+        net.set_link_blocked(1, 2, false);
+
+        // 100% drop, 100% duplicate + reorder, then clear_faults
+        net.drop_pct = 100;
+        assert_eq!(net.send(1, 2, b"dropped".to_vec(), 400, || rng.next_u64()), 0);
+        net.drop_pct = 0;
+        net.duplicate_pct = 100;
+        net.reorder_pct = 100;
+        assert_eq!(net.send(1, 2, b"dup".to_vec(), 500, || rng.next_u64()), 1);
+        assert_eq!(net.pending(2), 2);
+        assert!(net.duplicated_count >= 1);
+        assert!(net.recv(2, || rng.next_u64()).is_some());
+        net.clear_faults();
+        assert_eq!(net.drop_pct, 0);
+        assert!(net.partitioned.is_empty());
+        assert!(net.blocked_links.is_empty());
+    }
+
+    #[test]
+    fn virtual_fs_posix_ops_durability_power_loss_and_fault_injection() {
+        use vfs::*;
+
+        let mut fs = VirtualFs::default();
+        // Directories, files, create/excl/trunc/append, seek/tell/pread/pwrite/set_size/stat/list/rename/unlink/rmdir
+        assert_eq!(fs.create_dir(ROOT_FD, "data", 10), ESUCCESS);
+        assert_eq!(fs.create_dir(ROOT_FD, "data", 10), EEXIST);
+        assert_eq!(fs.create_dir(ROOT_FD, "missing/sub", 10), ENOENT);
+
+        let fd = fs.path_open(ROOT_FD, "data/wal.log", OFLAGS_CREAT | OFLAGS_EXCL, 0, 20).unwrap();
+        assert_eq!(
+            fs.path_open(ROOT_FD, "data/wal.log", OFLAGS_CREAT | OFLAGS_EXCL, 0, 20),
+            Err(EEXIST)
+        );
+        assert_eq!(fs.fd_write(fd, b"hello ", 30), Ok(6));
+        assert_eq!(fs.fd_pwrite(fd, 6, b"world", 31), Ok(5));
+        assert_eq!(fs.fd_seek(fd, 0, WHENCE_SET), Ok(0));
+        assert_eq!(fs.fd_tell(fd), Ok(0));
+        let mut buf = [0u8; 16];
+        assert_eq!(fs.fd_read(fd, &mut buf), Ok(11));
+        assert_eq!(&buf[..11], b"hello world");
+        assert_eq!(fs.fd_seek(fd, -5, WHENCE_CUR), Ok(6));
+        assert_eq!(fs.fd_seek(fd, 0, WHENCE_END), Ok(11));
+        assert_eq!(fs.fd_seek(fd, -100, WHENCE_SET), Err(EINVAL));
+        let mut pbuf = [0u8; 5];
+        assert_eq!(fs.fd_pread(fd, 6, &mut pbuf), Ok(5));
+        assert_eq!(&pbuf, b"world");
+        assert_eq!(fs.stat_fd(fd).unwrap().1, 11);
+        assert_eq!(fs.stat_path(ROOT_FD, "/data/wal.log").unwrap().1, 11);
+        assert_eq!(fs.total_bytes(), 11);
+        assert_eq!(fs.dirty_file_count(), 1);
+
+        // fsync commits durable layer; subsequent unsynced write is reverted by power_loss
+        assert_eq!(fs.fd_sync(fd), ESUCCESS);
+        assert_eq!(fs.dirty_file_count(), 0);
+        assert_eq!(fs.fd_set_size(fd, 5, 40), ESUCCESS);
+        assert_eq!(fs.stat_fd(fd).unwrap().1, 5);
+        assert_eq!(fs.dirty_file_count(), 1);
+
+        // Open dir + fsync dir (POSIX directory durability) + list_dir + ENOTEMPTY on remove_dir
+        let dfd = fs.path_open(ROOT_FD, "data", OFLAGS_DIRECTORY, 0, 41).unwrap();
+        assert_eq!(fs.fd_sync(dfd), ESUCCESS);
+        let entries = fs.list_dir(dfd).unwrap();
+        assert_eq!(entries, vec![("wal.log".to_owned(), FILETYPE_REGULAR_FILE)]);
+        assert_eq!(fs.remove_dir(ROOT_FD, "data"), ENOTEMPTY);
+        assert_eq!(fs.fd_close(dfd), ESUCCESS);
+
+        // Rename + corrupt + power_loss restores durable `/data/wal.log` = "hello world"
+        let tmp_fd = fs.path_open(ROOT_FD, "tmp.txt", OFLAGS_CREAT, FDFLAGS_APPEND, 42).unwrap();
+        assert_eq!(fs.fd_write(tmp_fd, b"abc", 43), Ok(3));
+        assert_eq!(fs.rename(ROOT_FD, "tmp.txt", ROOT_FD, "tmp2.txt"), ESUCCESS);
+        assert_eq!(fs.unlink_file(ROOT_FD, "tmp2.txt"), ESUCCESS);
+        assert!(fs.corrupt_file("/data/wal.log", 0, 0x01));
+        assert_eq!(fs.corrupt_count, 1);
+
+        fs.power_loss();
+        assert_eq!(fs.power_loss_count, 1);
+        // After power_loss, `/data/wal.log` reverts to durable 11-byte content (with bit 0 flipped)
+        let fd2 = fs.path_open(ROOT_FD, "/data/wal.log", 0, 0, 50).unwrap();
+        let mut after = [0u8; 16];
+        assert_eq!(fs.fd_read(fd2, &mut after), Ok(11));
+        assert_eq!(after[0], b'h' ^ 0x01);
+        assert_eq!(&after[1..11], b"ello world");
+
+        // Fault injection: EIO countdown, torn write, and ENOSPC quota
+        fs.write_err_countdown = Some(1);
+        assert_eq!(fs.fd_write(fd2, b"1", 51), Ok(1));
+        assert_eq!(fs.fd_write(fd2, b"2", 52), Err(EIO));
+        fs.torn_write_max_bytes = Some(2);
+        assert_eq!(fs.fd_write(fd2, b"WXYZ", 53), Err(EIO));
+        assert_eq!(fs.torn_write_count, 1);
+        fs.max_bytes = Some(14);
+        assert_eq!(fs.fd_write(fd2, b"exceeds-quota", 54), Err(ENOSPC));
+        assert_eq!(fs.enospc_count, 1);
+        fs.clear_faults();
+
+        // Remove file + empty dir
+        assert_eq!(fs.fd_close(fd2), ESUCCESS);
+        assert_eq!(fs.fd_close(ROOT_FD), ESUCCESS);
+        assert_eq!(fs.unlink_file(ROOT_FD, "data/wal.log"), ESUCCESS);
+        assert_eq!(fs.remove_dir(ROOT_FD, "data"), ESUCCESS);
+
+        // mount_host_dir loads nested host files durably
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
+        std::fs::write(tmp.path().join("sub/hello.txt"), b"mounted").unwrap();
+        fs.mount_host_dir(tmp.path(), "/mnt").unwrap();
+        let mfd = fs.path_open(ROOT_FD, "/mnt/sub/hello.txt", 0, 0, 60).unwrap();
+        let mut mbuf = [0u8; 16];
+        assert_eq!(fs.fd_read(mfd, &mut mbuf), Ok(7));
+        assert_eq!(&mbuf[..7], b"mounted");
+    }
+
+    #[test]
+    fn sqlite_dev_handles_sql_udfs_types_snapshots_and_errors() {
+        let mut dev = SqliteDev::default();
+        let mut rpc = |req: Value| -> Value {
+            let mut s = serde_json::to_vec(&req).unwrap();
+            s.push(b'\n');
+            dev.write(&s);
+            let mut out = vec![0u8; 8192];
+            let n = dev.read(&mut out);
+            serde_json::from_slice(&out[..n]).unwrap()
+        };
+
+        assert_eq!(rpc(json!({"op": "version"}))["ok"], json!(true));
+        let db = rpc(json!({"op": "open"}))["db"].as_u64().unwrap();
+
+        assert_eq!(
+            rpc(json!({
+                "op": "exec_batch",
+                "db": db,
+                "sql": "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB, note TEXT);"
+            }))["ok"],
+            json!(true)
+        );
+        // Snapshot empty table, insert row with all JSON->SQL types, verify, then restore!
+        assert_eq!(rpc(json!({"op": "snapshot"}))["ok"], json!(true));
+
+        let ins = rpc(json!({
+            "op": "exec",
+            "db": db,
+            "sql": "INSERT INTO t VALUES(?1, ?2, ?3, ?4, ?5)",
+            "params": [1, "alice", 2.5, {"__blob": [1, 2, 3]}, null]
+        }));
+        assert_eq!(ins["ok"], json!(true));
+        assert_eq!(ins["changes"], json!(1));
+
+        // Duplicate PK -> ConstraintViolation error (code 19)
+        let dup = rpc(json!({
+            "op": "exec",
+            "db": db,
+            "sql": "INSERT INTO t(id) VALUES(1)"
+        }));
+        assert_eq!(dup["ok"], json!(false));
+        assert_eq!(dup["code"], json!(19));
+
+        // Built-in deterministic UDFs (`if`, `log10`, `sqrt`) + custom SQL UDF
+        assert_eq!(
+            rpc(json!({
+                "op": "create_sql_function",
+                "db": db,
+                "name": "double_it",
+                "argc": 1,
+                "sql": "SELECT ?1 * 2"
+            }))["ok"],
+            json!(true)
+        );
+        let q = rpc(json!({
+            "op": "exec",
+            "db": db,
+            "sql": "SELECT id, name, score, raw, note, if(1, 'yes', 'no'), sqrt(9.0), log10(100.0), double_it(21) FROM t"
+        }));
+        assert_eq!(q["ok"], json!(true));
+        let row = &q["rows"][0];
+        assert_eq!(row[0], json!(1));
+        assert_eq!(row[1], json!("alice"));
+        assert_eq!(row[3], json!({"__blob": [1, 2, 3]}));
+        assert_eq!(row[5], json!("yes"));
+        assert_eq!(row[6], json!(3.0));
+        assert_eq!(row[7], json!(2.0));
+        assert_eq!(row[8], json!(42));
+
+        // Transaction state & empty SQL
+        assert_eq!(rpc(json!({"op": "exec", "db": db, "sql": "BEGIN"}))["in_transaction"], json!(true));
+        assert_eq!(rpc(json!({"op": "in_transaction", "db": db}))["in_transaction"], json!(true));
+        assert_eq!(rpc(json!({"op": "exec", "db": db, "sql": "COMMIT"}))["in_transaction"], json!(false));
+        assert_eq!(rpc(json!({"op": "exec", "db": db, "sql": "   "}))["ok"], json!(true));
+
+        // Restore snapshot rolls back the inserted row
+        assert_eq!(rpc(json!({"op": "restore"}))["ok"], json!(true));
+        let after = rpc(json!({"op": "exec", "db": db, "sql": "SELECT COUNT(*) FROM t"}));
+        assert_eq!(after["rows"][0][0], json!(0));
+
+        // Close & error paths
+        assert_eq!(rpc(json!({"op": "close", "db": db}))["ok"], json!(true));
+        assert_eq!(rpc(json!({"op": "exec", "db": db, "sql": "SELECT 1"}))["ok"], json!(false));
+        assert_eq!(rpc(json!({"op": "nope"}))["ok"], json!(false));
+    }
+
+    #[test]
+    fn ctl_device_exercises_every_control_plane_op() {
+        let mut st = SandboxState::new(42, 10, &BTreeMap::new(), &[], VirtualFs::new());
+        let mut call = |req: Value| -> Value {
+            let mut s = serde_json::to_vec(&req).unwrap();
+            s.push(b'\n');
+            ctl_write(&mut st, &s);
+            let mut out = vec![0u8; 8192];
+            let n = ctl_read(&mut st, &mut out);
+            serde_json::from_slice(&out[..n]).unwrap()
+        };
+
+        assert_eq!(call(json!({"op": "ping"}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "trace.enable", "channels": ["vfs", "net", "clock", "faults", "snapshot"]}))["ok"], json!(true));
+
+        assert_eq!(call(json!({"op": "snapshot.save", "name": "s0"}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "vfs.inject_write_err", "count": 1}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "vfs.inject_torn_write", "max_bytes": 4}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "vfs.set_max_bytes", "bytes": 2048}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "vfs.corrupt_file", "path": "/missing", "offset": 0}))["changed"], json!(false));
+        assert_eq!(call(json!({"op": "vfs.power_loss"}))["power_losses"], json!(1));
+        assert_eq!(call(json!({"op": "vfs.stats"}))["power_losses"], json!(1));
+
+        let t0 = call(json!({"op": "time.now"}))["mono_ms"].as_u64().unwrap();
+        let t1 = call(json!({"op": "time.advance_ms", "ms": 500}))["mono_ms"].as_u64().unwrap();
+        assert_eq!(t1, t0 + 500);
+        assert_eq!(call(json!({"op": "time.jump_wall_ms", "delta_ms": -1000}))["ok"], json!(true));
+
+        assert_eq!(call(json!({"op": "net.partition", "node": 1, "isolated": true}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "net.partition", "from": 1, "to": 2, "blocked": true, "asymmetric": false}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "net.set_faults", "drop_pct": 10, "reorder_pct": 20, "duplicate_pct": 5}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "net.stats"}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "net.heal"}))["ok"], json!(true));
+
+        for intensity in ["low", "medium", "high"] {
+            assert_eq!(call(json!({"op": "faults.chaos", "intensity": intensity, "domains": ["vfs", "net"]}))["ok"], json!(true));
+        }
+        assert_eq!(call(json!({"op": "faults.clear"}))["ok"], json!(true));
+
+        assert_eq!(call(json!({"op": "snapshot.restore", "name": "s0"}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "snapshot.restore", "name": "nope"}))["ok"], json!(false));
+
+        let evs = call(json!({"op": "trace.read", "channel": "faults"}))["events"].as_array().unwrap().len();
+        assert!(evs >= 4);
+        assert_eq!(call(json!({"op": "trace.disable"}))["ok"], json!(true));
+        assert_eq!(call(json!({"op": "unknown_op"}))["ok"], json!(false));
+
+        // Bad JSON line returns ok: false
+        ctl_write(&mut st, b"{not json\n");
+        let mut err_buf = vec![0u8; 512];
+        let n = ctl_read(&mut st, &mut err_buf);
+        let err_v: Value = serde_json::from_slice(&err_buf[..n]).unwrap();
+        assert_eq!(err_v["ok"], json!(false));
+    }
+
+    #[test]
+    fn warm_ctrl_snapshots_resets_and_returns_seed_output() {
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+
+        let mut st = SandboxState::new(0, 0, &BTreeMap::new(), &[], VirtualFs::new());
+        st.warm_ctrl = Some(WarmCtrl::new(req_rx, resp_tx));
+
+        req_tx
+            .send(warm::WarmSeedReq { seed: 77, steps: 5, faults: BTreeMap::new() })
+            .unwrap();
+        drop(req_tx);
+
+        // First warm_read snapshots post-boot state and delivers seed 77 JSON line
+        let mut buf = [0u8; 256];
+        let (n, refilled) = warm_read(&mut st, DEFAULT_FUEL_LIMIT - 100, &mut buf).unwrap();
+        assert!(refilled);
+        let req_json: Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(req_json["seed"], json!(77));
+        assert_eq!(req_json["steps"], json!(5));
+
+        // Guest prints trace output and writes completion sentinel to /dev/spock_seed
+        st.stdout.extend_from_slice(b"{\"state\":{\"x\":0}}\n");
+        let _ = warm_write(&mut st, DEFAULT_FUEL_LIMIT - 500, b"done\n");
+        let out = resp_rx.recv().unwrap();
+        assert_eq!(out.stdout, "{\"state\":{\"x\":0}}\n");
+        assert_eq!(out.exit_code, 0);
+
+        // Next warm_read sees closed channel -> clean EOF (0 bytes)
+        let (n2, refilled2) = warm_read(&mut st, DEFAULT_FUEL_LIMIT, &mut buf).unwrap();
+        assert_eq!(n2, 0);
+        assert!(!refilled2);
+    }
 }
