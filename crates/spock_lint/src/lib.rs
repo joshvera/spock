@@ -52,11 +52,13 @@ pub struct LintOptions {
     pub max_distinct: u64,
     /// Skip state-space exploration: report only static IR findings.
     pub no_search: bool,
+    /// Optional `--root` directory used to resolve `use` imports when loading sibling models.
+    pub root: Option<std::path::PathBuf>,
 }
 
 impl Default for LintOptions {
     fn default() -> Self {
-        Self { measure: None, max_distinct: 1_000_000, no_search: false }
+        Self { measure: None, max_distinct: 1_000_000, no_search: false, root: None }
     }
 }
 
@@ -90,8 +92,9 @@ pub struct LintReport {
 
 /// Run all enabled lint rules on `program`.
 pub fn lint(spec: &str, source: &str, program: &Program, options: &LintOptions) -> LintReport {
+    let root = options.root.as_deref();
     let mut lints = Vec::new();
-    let plain_models = sibling_plain_models(spec, source, program);
+    let plain_models = sibling_plain_models(spec, source, program, root);
     for breaker in symmetry::breakers(program, &program.model.symmetry) {
         lints.push(symmetry_choose(spec, source, program, &breaker, &plain_models));
     }
@@ -103,8 +106,8 @@ pub fn lint(spec: &str, source: &str, program: &Program, options: &LintOptions) 
         lints.push(inert_symmetry(program, one, &inert));
     }
     if !options.no_search {
-        lints.extend(coverage_lints(spec, source, program, options.max_distinct));
-        lints.extend(arms::lints(spec, source, program, options.max_distinct));
+        lints.extend(coverage_lints(spec, source, program, options.max_distinct, root));
+        lints.extend(arms::lints(spec, source, program, options.max_distinct, root));
     }
     LintReport {
         version: VERSION,
@@ -112,6 +115,34 @@ pub fn lint(spec: &str, source: &str, program: &Program, options: &LintOptions) 
         model: program.model.name.clone(),
         lints,
     }
+}
+
+/// Loads a sibling model in the same file, honoring `root` (or the inferred spec root on disk)
+/// so `use` blocks resolve identically to the primary model.
+pub(crate) fn load_sibling(
+    spec: &str,
+    source: &str,
+    model: &str,
+    root: Option<&std::path::Path>,
+) -> Option<Program> {
+    let source_root = match root {
+        Some(dir) => Some(spock_syntax::SourceRoot::new(dir)),
+        None => spock_syntax::SourceRoot::infer_on_disk(spec).ok(),
+    };
+    if let Some(source_root) = source_root {
+        let entry = spock_types::Entry {
+            path: spec,
+            source,
+            root: &source_root,
+            files: &spock_report::Disk,
+        };
+        if let Ok(loaded) =
+            spock_types::load_entry(entry, Some(model), spock_types::Constants::Bound)
+        {
+            return Some(loaded.program);
+        }
+    }
+    spock_types::load(spec, source, Some(model)).ok()
 }
 
 /// Serialize `report` to the stable JSON schema (`version: 1`).
@@ -200,7 +231,12 @@ fn lint_to_json(lint: &Lint) -> Value {
     out
 }
 
-fn sibling_plain_models(spec: &str, source: &str, program: &Program) -> Vec<String> {
+fn sibling_plain_models(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    root: Option<&std::path::Path>,
+) -> Vec<String> {
     if program.model.symmetry.is_empty() {
         return Vec::new();
     }
@@ -211,8 +247,8 @@ fn sibling_plain_models(spec: &str, source: &str, program: &Program) -> Vec<Stri
         .into_iter()
         .filter(|name| name != current)
         .filter(|name| {
-            spock_types::load(spec, source, Some(name))
-                .is_ok_and(|other| other.model.symmetry.is_empty())
+            load_sibling(spec, source, name, root)
+                .is_some_and(|other| other.model.symmetry.is_empty())
         })
         .collect()
 }
@@ -359,7 +395,13 @@ fn inert_symmetry(
 }
 
 /// `dead-action` and `redundant-guard` via in-process `spock_engine::cover::cover`.
-fn coverage_lints(spec: &str, source: &str, program: &Program, budget: u64) -> Vec<Lint> {
+fn coverage_lints(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    budget: u64,
+    root: Option<&std::path::Path>,
+) -> Vec<Lint> {
     let model = &program.model.name;
     let options = Options { max_distinct: Some(budget), ..Options::exact() };
     let (report, covered) = cover::cover(program, &options, &[Family::Guards]);
@@ -399,9 +441,17 @@ fn coverage_lints(spec: &str, source: &str, program: &Program, budget: u64) -> V
 
     let mut lints = Vec::new();
     let constrained = covered.actions.constrained;
-    for &action_id in &covered.actions.unreachable {
-        let name = &program.actions[action_id.index()].name;
-        lints.push(dead_action(spec, source, program, name, constrained));
+    if !covered.actions.unreachable.is_empty() {
+        let sibling_taken = sibling_taken_actions(spec, source, program, &options, root);
+        for &action_id in &covered.actions.unreachable {
+            let act = &program.actions[action_id.index()];
+            let key = action_key(spec, source, program, act.span, &act.name);
+            let taken_in = sibling_taken
+                .iter()
+                .find(|(_, taken)| taken.contains(&key))
+                .map(|(m, _)| m.as_str());
+            lints.push(dead_action(spec, source, program, &act.name, constrained, taken_in));
+        }
     }
 
     let missed: Vec<&str> = covered
@@ -427,7 +477,7 @@ fn coverage_lints(spec: &str, source: &str, program: &Program, budget: u64) -> V
                     continue;
                 };
                 let models =
-                    models.get_or_insert_with(|| Models::of(spec, source, program, budget));
+                    models.get_or_insert_with(|| Models::of(spec, source, program, budget, root));
                 if let Some(measured) = models.deletable(action, &location, goal.part.is_some()) {
                     let condition = span_text(spec, source, program, goal.span)
                         .unwrap_or_else(|| "?".to_string());
@@ -437,6 +487,61 @@ fn coverage_lints(spec: &str, source: &str, program: &Program, budget: u64) -> V
         }
     }
     lints
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ActionKey {
+    Loc(String, usize, usize),
+    Name(String),
+}
+
+fn action_key(spec: &str, source: &str, program: &Program, span: Span, name: &str) -> ActionKey {
+    match span_location(spec, source, program, span) {
+        Some(loc) => ActionKey::Loc(loc.file, loc.line, loc.column),
+        None => ActionKey::Name(name.to_owned()),
+    }
+}
+
+/// Actions taken by sibling models in the same file (within `options`'s budget), used to
+/// downgrade `dead-action` from a warning to a configuration note when another model takes it.
+fn sibling_taken_actions(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    options: &Options,
+    root: Option<&std::path::Path>,
+) -> Vec<(String, std::collections::HashSet<ActionKey>)> {
+    let model = &program.model.name;
+    let others: Vec<String> = spock_syntax::parse(source)
+        .map(|f| spock_types::models(&f))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m != model)
+        .collect();
+    others
+        .into_iter()
+        .filter_map(|m| {
+            let mut other = load_sibling(spec, source, &m, root)?;
+            // Strip invariants/properties/deadlock so negative-test (`expect = invariant(...)`)
+            // sibling models still report every action reachable under their constants.
+            other.model.invariants.clear();
+            other.model.inductive.clear();
+            other.model.step_properties.clear();
+            other.model.properties.clear();
+            other.model.deadlock = false;
+            let (_, cov) = spock_engine::cover_actions(&other, options);
+            let cov = cov?;
+            let keys: std::collections::HashSet<ActionKey> = cov
+                .witnesses
+                .into_iter()
+                .map(|(aid, _)| {
+                    let act = &other.actions[aid.index()];
+                    action_key(spec, source, &other, act.span, &act.name)
+                })
+                .collect();
+            Some((m, keys))
+        })
+        .collect()
 }
 
 /// Whether `goal`'s condition is `p in S` for a parameter `p` of `action`: the action's
@@ -475,10 +580,36 @@ fn note(code: &'static str, message: String, fix: String) -> Lint {
     }
 }
 
-fn dead_action(spec: &str, source: &str, program: &Program, name: &str, constrained: bool) -> Lint {
+fn dead_action(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    name: &str,
+    constrained: bool,
+    taken_in: Option<&str>,
+) -> Lint {
     let action_span = program.actions.iter().find(|a| a.name == name).map(|a| a.span);
     let location = action_span.and_then(|span| span_location(spec, source, program, span));
     let within = if constrained { " within the model's constraints" } else { "" };
+    if let Some(other_model) = taken_in {
+        return Lint {
+            code: "dead-action",
+            severity: "note",
+            class: "configuration",
+            message: format!(
+                "{name} is never taken in this model{within}, but model {other_model} takes it: \
+                 this model's settings switch it off"
+            ),
+            location,
+            span: action_span,
+            fix: "nothing, if this model is meant to leave it out; otherwise change the \
+                  model's constants"
+                .into(),
+            verify: format!("`spock lint` no longer reports `dead-action` for {name}"),
+            breaks: Vec::new(),
+            measured: None,
+        };
+    }
     Lint {
         code: "dead-action",
         severity: "warning",

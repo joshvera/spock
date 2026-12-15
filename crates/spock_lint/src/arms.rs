@@ -26,7 +26,13 @@ fn arm_key(spec: &str, source: &str, program: &Program, arm: &Arm) -> Option<Key
     Some((loc.file, loc.line, loc.column, arm.index))
 }
 
-pub(crate) fn lints(spec: &str, source: &str, program: &Program, budget: u64) -> Vec<Lint> {
+pub(crate) fn lints(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    budget: u64,
+    root: Option<&std::path::Path>,
+) -> Vec<Lint> {
     let options = Options { max_distinct: Some(budget), ..Options::exact() };
     let (report, found) = spock_engine::check_arms(program, &options);
     // Only report dead arms after a complete, clean search.
@@ -50,7 +56,14 @@ pub(crate) fn lints(spec: &str, source: &str, program: &Program, budget: u64) ->
     let taken: Vec<(String, HashSet<Key>)> = others
         .iter()
         .filter_map(|m| {
-            let other = spock_types::load(spec, source, Some(m)).ok()?;
+            let mut other = crate::load_sibling(spec, source, m, root)?;
+            // Strip invariants/properties/deadlock so negative-test (`expect = invariant(...)`)
+            // sibling models explore all reachable arms under their constants.
+            other.model.invariants.clear();
+            other.model.inductive.clear();
+            other.model.step_properties.clear();
+            other.model.properties.clear();
+            other.model.deadlock = false;
             let (_, arms) = spock_engine::check_arms(&other, &options);
             let keys: HashSet<Key> = arms
                 .into_iter()

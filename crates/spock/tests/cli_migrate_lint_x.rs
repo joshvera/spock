@@ -327,3 +327,169 @@ fn spock_x_subcommands_ir_dump_smt_memory_and_types() {
     assert!(out_types.status.success(), "stderr: {}", String::from_utf8_lossy(&out_types.stderr));
     assert!(String::from_utf8_lossy(&out_types.stdout).contains("interface"));
 }
+
+#[test]
+fn lint_dead_action_downgrades_to_note_when_sibling_model_takes_it_issue_77() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = r#"
+const ALLOW_BAD: Bool;
+
+struct State {
+    ok: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { ok: true }
+    }
+
+    action good_step(self) -> State {
+        Self { ok: true }
+    }
+
+    action bad_step(self) -> State {
+        require ALLOW_BAD;
+        Self { ok: false }
+    }
+
+    action next(self) -> State {
+        any {
+            self.good_step(),
+            self.bad_step(),
+        }
+    }
+
+    fn always_ok(self) -> Bool {
+        self.ok
+    }
+}
+
+model base {
+    const ALLOW_BAD = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::always_ok];
+}
+
+model mutant {
+    ..base;
+    const ALLOW_BAD = true;
+    expect = invariant(State::always_ok);
+}
+"#;
+    let spec_path = dir.path().join("dead_action_repro.spock");
+    std::fs::write(&spec_path, spec).unwrap();
+
+    let out = spock().args(["lint", spec_path.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let reports: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let base = reports.iter().find(|r| r["model"] == "base").expect("base report");
+    let dead = base["lints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["code"] == "dead-action")
+        .expect("dead-action finding on base");
+    assert_eq!(dead["severity"], "note", "dead-action must be downgraded to note: {dead}");
+    assert_eq!(dead["class"], "configuration");
+    assert!(
+        dead["message"].as_str().unwrap().contains("model mutant takes it"),
+        "expected sibling model name in message: {dead}"
+    );
+}
+
+#[test]
+fn lint_dead_arm_downgrades_across_use_with_root_issue_73() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = r#"
+type Guard = | SideGuard | OtherGuard
+
+const MUTED: Set<Guard>;
+
+impl Guard {
+    fn kept(self) -> Bool {
+        !(self in MUTED)
+    }
+}
+
+type Pc = | Start | Left | Right
+
+struct State {
+    pc: Pc,
+}
+
+impl State {
+    action init() -> State {
+        State { pc: Start }
+    }
+
+    fn side() -> Pc {
+        if SideGuard.kept() { Left } else { Right }
+    }
+
+    action step(self) -> State {
+        require self.pc == Start;
+        State { pc: State::side() }
+    }
+
+    action next(self) -> State {
+        self.step()
+    }
+
+    fn neverRight(self) -> Bool {
+        self.pc != Right
+    }
+}
+"#;
+    let scenario = r#"
+use lib as l {
+    const MUTED = MUTED;
+}
+
+const MUTED: Set<l::Guard>;
+
+model kept {
+    const MUTED = {};
+    init = l::State::init;
+    next = l::State::next;
+    deadlock = false;
+}
+
+model muted {
+    ..kept;
+    const MUTED = {l::SideGuard};
+    invariants = [l::State::neverRight];
+    expect = invariant(l::State::neverRight);
+}
+"#;
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    std::fs::write(dir.path().join("lib.spock"), lib).unwrap();
+    std::fs::write(dir.path().join("models/scenario.spock"), scenario).unwrap();
+
+    let out = spock()
+        .current_dir(dir.path())
+        .args(["lint", "models", "--root", ".", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let reports: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kept = reports.iter().find(|r| r["model"] == "kept").expect("kept report");
+    let dead = kept["lints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["code"] == "dead-arm")
+        .expect("dead-arm finding on kept");
+    assert_eq!(dead["severity"], "note", "dead-arm across use must be downgraded to note: {dead}");
+    assert_eq!(dead["class"], "configuration");
+    assert!(
+        dead["message"].as_str().unwrap().contains("model muted takes it"),
+        "expected sibling model muted in message: {dead}"
+    );
+}

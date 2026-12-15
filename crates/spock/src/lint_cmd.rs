@@ -165,6 +165,7 @@ pub fn run(args: LintArgs) -> ExitCode {
                     measure: if unbounded || is_negative_test { None } else { args.measure },
                     max_distinct: args.max_distinct,
                     no_search: args.no_search || unbounded || is_negative_test,
+                    root: args.root.clone(),
                 };
                 let mut report =
                     spock_lint::lint(&case.spec, &case.source, &loaded.program, &options);

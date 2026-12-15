@@ -1465,6 +1465,7 @@ fn check_program_differentially(
             max_distinct: args.max_distinct.min(500),
             measure: None,
             no_search: true,
+            root: None,
         };
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             spock_lint::lint(path_for_lower, source, program, &lopts)
