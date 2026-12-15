@@ -3,7 +3,37 @@
 use rustc_hash::FxHashMap;
 
 use crate::native::rational::{BigInt, BigRat};
-use crate::sexp::Sexp;
+
+/// SMT-LIB2 S-expression distinguishing string literals `"..."` from symbols.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawSexp {
+    Atom(String),
+    Str(String),
+    List(Vec<RawSexp>),
+}
+
+impl RawSexp {
+    pub fn as_atom(&self) -> Option<&str> {
+        match self {
+            RawSexp::Atom(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            RawSexp::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[RawSexp]> {
+        match self {
+            RawSexp::List(items) => Some(items),
+            _ => None,
+        }
+    }
+}
 
 /// Interned sort identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,7 +84,7 @@ pub struct FuncSig {
 pub struct DefinedFun {
     pub params: Vec<(String, SortId)>,
     pub ret: SortId,
-    pub body: Sexp,
+    pub body: RawSexp,
 }
 
 /// Hash-consed SMT-LIB2 term.
@@ -99,6 +129,22 @@ pub enum Term {
     Store(TermId, TermId, TermId),
     ConstArray { sort: SortId, value: TermId },
     MapArray { op: String, args: Vec<TermId>, sort: SortId },
+
+    // Theory of Sequences (`Seq<E>`) and Strings (`String` = `Seq<Unicode scalar>`)
+    SeqEmpty(SortId),
+    SeqUnit(TermId, SortId),
+    SeqConcat(TermId, TermId),
+    SeqLen(TermId),
+    SeqNth(TermId, TermId),
+    SeqExtract(TermId, TermId, TermId),
+    StrFromCode(TermId),
+    StrToCode(TermId),
+    StrPrefixOf(TermId, TermId),
+    StrSuffixOf(TermId, TermId),
+    StrContains(TermId, TermId),
+    StrLt(TermId, TermId),
+    StrLe(TermId, TermId),
+    StrInCharRanges { str_term: TermId, ranges: Vec<(u32, u32)> },
 
     // Uninterpreted functions, datatype constructors/selectors, and generic ops
     App { func: String, args: Vec<TermId>, sort: SortId },
@@ -384,5 +430,48 @@ impl TermArena {
     pub fn mk_store(&mut self, arr: TermId, idx: TermId, val: TermId) -> TermId {
         let arr_sort = self.term_sort(arr);
         self.intern_term(Term::Store(arr, idx, val), arr_sort)
+    }
+
+    pub fn mk_str(&mut self, s: String) -> TermId {
+        let sort = self.string_sort;
+        self.intern_term(Term::StrConst(s), sort)
+    }
+
+    pub fn seq_elem_sort(&self, seq_sort: SortId) -> Option<SortId> {
+        match *self.sort(seq_sort) {
+            Sort::Seq(e) => Some(e),
+            Sort::String => Some(self.int_sort),
+            _ => None,
+        }
+    }
+
+    pub fn mk_seq_empty(&mut self, seq_sort: SortId) -> TermId {
+        if seq_sort == self.string_sort {
+            return self.mk_str(String::new());
+        }
+        self.intern_term(Term::SeqEmpty(seq_sort), seq_sort)
+    }
+
+    pub fn mk_seq_unit(&mut self, elem: TermId, seq_sort: SortId) -> TermId {
+        self.intern_term(Term::SeqUnit(elem, seq_sort), seq_sort)
+    }
+
+    pub fn mk_seq_concat(&mut self, a: TermId, b: TermId) -> TermId {
+        let sort = self.term_sort(a);
+        self.intern_term(Term::SeqConcat(a, b), sort)
+    }
+
+    pub fn mk_seq_len(&mut self, seq: TermId) -> TermId {
+        self.intern_term(Term::SeqLen(seq), self.int_sort)
+    }
+
+    pub fn mk_seq_nth(&mut self, seq: TermId, idx: TermId) -> TermId {
+        let elem_sort = self.seq_elem_sort(self.term_sort(seq)).unwrap_or(self.int_sort);
+        self.intern_term(Term::SeqNth(seq, idx), elem_sort)
+    }
+
+    pub fn mk_seq_extract(&mut self, seq: TermId, off: TermId, len: TermId) -> TermId {
+        let sort = self.term_sort(seq);
+        self.intern_term(Term::SeqExtract(seq, off, len), sort)
     }
 }

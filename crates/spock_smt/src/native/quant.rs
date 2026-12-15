@@ -172,6 +172,68 @@ fn subst_rec(
             let sargs = args.into_iter().map(|a| subst_rec(arena, a, subst, memo)).collect();
             arena.intern_term(Term::MapArray { op, args: sargs, sort: msort }, sort)
         }
+        Term::SeqEmpty(_) => term,
+        Term::SeqUnit(e, ssort) => {
+            let se = subst_rec(arena, e, subst, memo);
+            arena.mk_seq_unit(se, ssort)
+        }
+        Term::SeqConcat(a, b) => {
+            let sa = subst_rec(arena, a, subst, memo);
+            let sb = subst_rec(arena, b, subst, memo);
+            arena.mk_seq_concat(sa, sb)
+        }
+        Term::SeqLen(s) => {
+            let ss = subst_rec(arena, s, subst, memo);
+            arena.mk_seq_len(ss)
+        }
+        Term::SeqNth(s, i) => {
+            let ss = subst_rec(arena, s, subst, memo);
+            let si = subst_rec(arena, i, subst, memo);
+            arena.mk_seq_nth(ss, si)
+        }
+        Term::SeqExtract(s, o, l) => {
+            let ss = subst_rec(arena, s, subst, memo);
+            let so = subst_rec(arena, o, subst, memo);
+            let sl = subst_rec(arena, l, subst, memo);
+            arena.mk_seq_extract(ss, so, sl)
+        }
+        Term::StrFromCode(c) => {
+            let sc = subst_rec(arena, c, subst, memo);
+            arena.intern_term(Term::StrFromCode(sc), sort)
+        }
+        Term::StrToCode(s) => {
+            let ss = subst_rec(arena, s, subst, memo);
+            arena.intern_term(Term::StrToCode(ss), sort)
+        }
+        Term::StrPrefixOf(a, b) => {
+            let sa = subst_rec(arena, a, subst, memo);
+            let sb = subst_rec(arena, b, subst, memo);
+            arena.intern_term(Term::StrPrefixOf(sa, sb), sort)
+        }
+        Term::StrSuffixOf(a, b) => {
+            let sa = subst_rec(arena, a, subst, memo);
+            let sb = subst_rec(arena, b, subst, memo);
+            arena.intern_term(Term::StrSuffixOf(sa, sb), sort)
+        }
+        Term::StrContains(a, b) => {
+            let sa = subst_rec(arena, a, subst, memo);
+            let sb = subst_rec(arena, b, subst, memo);
+            arena.intern_term(Term::StrContains(sa, sb), sort)
+        }
+        Term::StrLt(a, b) => {
+            let sa = subst_rec(arena, a, subst, memo);
+            let sb = subst_rec(arena, b, subst, memo);
+            arena.intern_term(Term::StrLt(sa, sb), sort)
+        }
+        Term::StrLe(a, b) => {
+            let sa = subst_rec(arena, a, subst, memo);
+            let sb = subst_rec(arena, b, subst, memo);
+            arena.intern_term(Term::StrLe(sa, sb), sort)
+        }
+        Term::StrInCharRanges { str_term, ranges } => {
+            let ss = subst_rec(arena, str_term, subst, memo);
+            arena.intern_term(Term::StrInCharRanges { str_term: ss, ranges }, sort)
+        }
         Term::App { func, args, sort: asort } => {
             let sargs = args.into_iter().map(|a| subst_rec(arena, a, subst, memo)).collect();
             arena.intern_term(Term::App { func, args: sargs, sort: asort }, sort)
@@ -612,6 +674,7 @@ impl QuantTheory {
         // Index all ground terms currently registered in EUF by sort and by head operator.
         let mut ground_by_sort: FxHashMap<SortId, Vec<TermId>> = FxHashMap::default();
         let mut ground_selects: Vec<TermId> = Vec::new();
+        let mut ground_seq_nths: Vec<TermId> = Vec::new();
         let mut ground_apps: FxHashMap<String, Vec<TermId>> = FxHashMap::default();
         let mut ground_testers: FxHashMap<String, Vec<TermId>> = FxHashMap::default();
 
@@ -630,6 +693,7 @@ impl QuantTheory {
             }
             match arena.term(tid) {
                 Term::Select(_, _) => ground_selects.push(tid),
+                Term::SeqNth(_, _) => ground_seq_nths.push(tid),
                 Term::App { func, .. } => {
                     ground_apps.entry(func.clone()).or_default().push(tid);
                 }
@@ -659,6 +723,7 @@ impl QuantTheory {
                         arena,
                         pat,
                         &ground_selects,
+                        &ground_seq_nths,
                         &ground_apps,
                         &ground_testers,
                         &ground_by_sort,
@@ -778,6 +843,24 @@ pub fn model_val_to_term(
         ModelVal::Bool(b) => Some(arena.mk_bool(*b)),
         ModelVal::Int(n) => Some(arena.mk_int(n.clone())),
         ModelVal::Real(r) => Some(arena.mk_real(r.clone())),
+        ModelVal::Str(s) => Some(arena.mk_str(s.clone())),
+        ModelVal::Seq(esort, elems) => {
+            let seq_sort = arena.intern_sort(Sort::Seq(*esort));
+            if elems.is_empty() {
+                Some(arena.mk_seq_empty(seq_sort))
+            } else {
+                let mut acc = None;
+                for e in elems {
+                    let et = model_val_to_term(arena, e, *esort, uninterp_reps)?;
+                    let u = arena.mk_seq_unit(et, seq_sort);
+                    acc = Some(match acc {
+                        None => u,
+                        Some(prev) => arena.mk_seq_concat(prev, u),
+                    });
+                }
+                acc
+            }
+        }
         ModelVal::Uninterpreted(atom) => uninterp_reps.get(atom).copied(),
         ModelVal::Datatype { ctor, args } => {
             let sig = arena.funcs.get(ctor.as_str())?.clone();
@@ -1024,6 +1107,68 @@ fn mbqi_subst_rec(
             }
             arena.intern_term(Term::MapArray { op, args: sargs, sort: msort }, sort)
         }
+        Term::SeqEmpty(_) | Term::StrConst(_) => term,
+        Term::SeqUnit(e, ssort) => {
+            let se = mbqi_subst_rec(arena, e, model, bound_vars, uninterp_reps, memo)?;
+            arena.mk_seq_unit(se, ssort)
+        }
+        Term::SeqConcat(a, b) => {
+            let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
+            let sb = mbqi_subst_rec(arena, b, model, bound_vars, uninterp_reps, memo)?;
+            arena.mk_seq_concat(sa, sb)
+        }
+        Term::SeqLen(s) => {
+            let ss = mbqi_subst_rec(arena, s, model, bound_vars, uninterp_reps, memo)?;
+            arena.mk_seq_len(ss)
+        }
+        Term::SeqNth(s, i) => {
+            let ss = mbqi_subst_rec(arena, s, model, bound_vars, uninterp_reps, memo)?;
+            let si = mbqi_subst_rec(arena, i, model, bound_vars, uninterp_reps, memo)?;
+            arena.mk_seq_nth(ss, si)
+        }
+        Term::SeqExtract(s, o, l) => {
+            let ss = mbqi_subst_rec(arena, s, model, bound_vars, uninterp_reps, memo)?;
+            let so = mbqi_subst_rec(arena, o, model, bound_vars, uninterp_reps, memo)?;
+            let sl = mbqi_subst_rec(arena, l, model, bound_vars, uninterp_reps, memo)?;
+            arena.mk_seq_extract(ss, so, sl)
+        }
+        Term::StrFromCode(c) => {
+            let sc = mbqi_subst_rec(arena, c, model, bound_vars, uninterp_reps, memo)?;
+            arena.intern_term(Term::StrFromCode(sc), sort)
+        }
+        Term::StrToCode(s) => {
+            let ss = mbqi_subst_rec(arena, s, model, bound_vars, uninterp_reps, memo)?;
+            arena.intern_term(Term::StrToCode(ss), sort)
+        }
+        Term::StrPrefixOf(a, b) => {
+            let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
+            let sb = mbqi_subst_rec(arena, b, model, bound_vars, uninterp_reps, memo)?;
+            arena.intern_term(Term::StrPrefixOf(sa, sb), sort)
+        }
+        Term::StrSuffixOf(a, b) => {
+            let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
+            let sb = mbqi_subst_rec(arena, b, model, bound_vars, uninterp_reps, memo)?;
+            arena.intern_term(Term::StrSuffixOf(sa, sb), sort)
+        }
+        Term::StrContains(a, b) => {
+            let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
+            let sb = mbqi_subst_rec(arena, b, model, bound_vars, uninterp_reps, memo)?;
+            arena.intern_term(Term::StrContains(sa, sb), sort)
+        }
+        Term::StrLt(a, b) => {
+            let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
+            let sb = mbqi_subst_rec(arena, b, model, bound_vars, uninterp_reps, memo)?;
+            arena.intern_term(Term::StrLt(sa, sb), sort)
+        }
+        Term::StrLe(a, b) => {
+            let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
+            let sb = mbqi_subst_rec(arena, b, model, bound_vars, uninterp_reps, memo)?;
+            arena.intern_term(Term::StrLe(sa, sb), sort)
+        }
+        Term::StrInCharRanges { str_term, ranges } => {
+            let ss = mbqi_subst_rec(arena, str_term, model, bound_vars, uninterp_reps, memo)?;
+            arena.intern_term(Term::StrInCharRanges { str_term: ss, ranges }, sort)
+        }
         Term::Tester { ctor, arg } => {
             let sa = mbqi_subst_rec(arena, arg, model, bound_vars, uninterp_reps, memo)?;
             arena.intern_term(Term::Tester { ctor, arg: sa }, sort)
@@ -1223,7 +1368,7 @@ fn collect_trigger_cands(
         return;
     }
     match arena.term(t) {
-        Term::Select(a, i) => {
+        Term::Select(a, i) | Term::SeqNth(a, i) => {
             collect_trigger_cands(arena, *a, var_names, visited, out);
             collect_trigger_cands(arena, *i, var_names, visited, out);
             let mut vars = FxHashSet::default();
@@ -1250,8 +1395,19 @@ fn collect_trigger_cands(
                 out.push((t, vars));
             }
         }
-        Term::Not(a) | Term::Neg(a) | Term::Abs(a) | Term::ToReal(a) | Term::ToInt(a)
-        | Term::IsInt(a) => collect_trigger_cands(arena, *a, var_names, visited, out),
+        Term::Not(a)
+        | Term::Neg(a)
+        | Term::Abs(a)
+        | Term::ToReal(a)
+        | Term::ToInt(a)
+        | Term::IsInt(a)
+        | Term::SeqUnit(a, _)
+        | Term::SeqLen(a)
+        | Term::StrFromCode(a)
+        | Term::StrToCode(a)
+        | Term::StrInCharRanges { str_term: a, .. } => {
+            collect_trigger_cands(arena, *a, var_names, visited, out)
+        }
         Term::And(args)
         | Term::Or(args)
         | Term::Distinct(args)
@@ -1272,11 +1428,17 @@ fn collect_trigger_cands(
         | Term::Ge(a, b)
         | Term::RealDiv(a, b)
         | Term::IntDiv(a, b)
-        | Term::IntMod(a, b) => {
+        | Term::IntMod(a, b)
+        | Term::SeqConcat(a, b)
+        | Term::StrPrefixOf(a, b)
+        | Term::StrSuffixOf(a, b)
+        | Term::StrContains(a, b)
+        | Term::StrLt(a, b)
+        | Term::StrLe(a, b) => {
             collect_trigger_cands(arena, *a, var_names, visited, out);
             collect_trigger_cands(arena, *b, var_names, visited, out);
         }
-        Term::Ite(c, th, el) | Term::Store(c, th, el) => {
+        Term::Ite(c, th, el) | Term::Store(c, th, el) | Term::SeqExtract(c, th, el) => {
             collect_trigger_cands(arena, *c, var_names, visited, out);
             collect_trigger_cands(arena, *th, var_names, visited, out);
             collect_trigger_cands(arena, *el, var_names, visited, out);
@@ -1305,8 +1467,22 @@ fn collect_free_bound_vars(
         | Term::ToInt(a)
         | Term::IsInt(a)
         | Term::Tester { arg: a, .. }
-        | Term::ConstArray { value: a, .. } => collect_free_bound_vars(arena, *a, var_names, out),
+        | Term::ConstArray { value: a, .. }
+        | Term::SeqUnit(a, _)
+        | Term::SeqLen(a)
+        | Term::StrFromCode(a)
+        | Term::StrToCode(a)
+        | Term::StrInCharRanges { str_term: a, .. } => {
+            collect_free_bound_vars(arena, *a, var_names, out)
+        }
         Term::Select(a, b)
+        | Term::SeqNth(a, b)
+        | Term::SeqConcat(a, b)
+        | Term::StrPrefixOf(a, b)
+        | Term::StrSuffixOf(a, b)
+        | Term::StrContains(a, b)
+        | Term::StrLt(a, b)
+        | Term::StrLe(a, b)
         | Term::Xor(a, b)
         | Term::Implies(a, b)
         | Term::Eq(a, b)
@@ -1320,7 +1496,7 @@ fn collect_free_bound_vars(
             collect_free_bound_vars(arena, *a, var_names, out);
             collect_free_bound_vars(arena, *b, var_names, out);
         }
-        Term::Ite(a, b, c) | Term::Store(a, b, c) => {
+        Term::Ite(a, b, c) | Term::Store(a, b, c) | Term::SeqExtract(a, b, c) => {
             collect_free_bound_vars(arena, *a, var_names, out);
             collect_free_bound_vars(arena, *b, var_names, out);
             collect_free_bound_vars(arena, *c, var_names, out);
@@ -1345,12 +1521,14 @@ fn candidate_ground_terms_for_pattern(
     arena: &TermArena,
     pat: TermId,
     ground_selects: &[TermId],
+    ground_seq_nths: &[TermId],
     ground_apps: &FxHashMap<String, Vec<TermId>>,
     ground_testers: &FxHashMap<String, Vec<TermId>>,
     ground_by_sort: &FxHashMap<SortId, Vec<TermId>>,
 ) -> Vec<TermId> {
     match arena.term(pat) {
         Term::Select(_, _) => ground_selects.to_vec(),
+        Term::SeqNth(_, _) => ground_seq_nths.to_vec(),
         Term::App { func, .. } => ground_apps.get(func.as_str()).cloned().unwrap_or_default(),
         Term::Tester { ctor, .. } => ground_testers.get(ctor.as_str()).cloned().unwrap_or_default(),
         _ => ground_by_sort.get(&arena.term_sort(pat)).cloned().unwrap_or_default(),
@@ -1412,7 +1590,8 @@ fn ematch_term(
     let mut results = Vec::new();
     for m in members {
         match (arena.term(pat), arena.term(m)) {
-            (Term::Select(pa, pi), Term::Select(ga, gi)) => {
+            (Term::Select(pa, pi), Term::Select(ga, gi))
+            | (Term::SeqNth(pa, pi), Term::SeqNth(ga, gi)) => {
                 for e1 in ematch_term(arena, euf, *pa, *ga, var_names, env, false) {
                     results.extend(ematch_term(arena, euf, *pi, *gi, var_names, &e1, false));
                 }

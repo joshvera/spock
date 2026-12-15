@@ -18,6 +18,7 @@ pub mod proof;
 pub mod quant;
 pub mod rational;
 pub mod sat;
+pub mod seq;
 
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,7 +29,7 @@ use rustc_hash::FxHashMap;
 use crate::native::ast::{TermArena, TermId};
 use crate::native::combine::{NativeSolveResult, solve_assertions};
 use crate::native::model::Model;
-use crate::native::parser::{Command, parse_command, parse_sexps, parse_term};
+use crate::native::parser::{Command, parse_command, parse_one_raw, parse_sexps, parse_term};
 use crate::native::sat::ResourceBudget;
 use crate::sexp::Sexp;
 use crate::solver::CheckSat;
@@ -158,7 +159,7 @@ impl NativeSession {
         let env = FxHashMap::default();
         let mut out = Vec::with_capacity(exprs.len());
         for expr in exprs {
-            let (sexp, _) = crate::sexp::parse_one(expr)?;
+            let sexp = parse_one_raw(expr)?;
             let term = parse_term(&mut self.arena, &sexp, &env)?;
             let val = model.eval(&self.arena, term);
             out.push(val.to_sexp(&self.arena));

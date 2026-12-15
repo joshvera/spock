@@ -17,6 +17,7 @@ use crate::native::quant::{
 };
 use crate::native::rational::{BigInt, BigRat};
 use crate::native::sat::{CdclResult, CdclT, ResourceBudget, SatContext, TheoryAction, TheorySolver};
+use crate::native::seq::SeqTheory;
 
 /// Result of solving an SMT problem with the native CDCL(T) engine.
 #[derive(Debug, Clone)]
@@ -84,6 +85,7 @@ struct CombinedTheory<'a> {
     arrays: ArrayTheory,
     adt: AdtTheory,
     quant: QuantTheory,
+    seq: SeqTheory,
 
     true_lit: Lit,
     true_node: NodeId,
@@ -124,6 +126,7 @@ impl<'a> CombinedTheory<'a> {
             arrays: ArrayTheory::new(),
             adt: AdtTheory::new(),
             quant: QuantTheory::new(),
+            seq: SeqTheory::new(),
             true_lit,
             true_node,
             false_node,
@@ -212,9 +215,79 @@ impl<'a> CombinedTheory<'a> {
                 self.mark_shared_numeric(term, sink);
                 n
             }
-            Term::BvConst { .. } | Term::StrConst(_) => {
-                self.note_unsupported("bitvector/string term");
+            Term::BvConst { .. } => {
+                self.note_unsupported("bitvector term");
                 self.euf.ensure_node(term, true)
+            }
+            Term::StrConst(_) | Term::SeqEmpty(_) => self.euf.ensure_node(term, true),
+            Term::SeqUnit(e, _) => {
+                let ne = self.register_term(e, sink);
+                self.euf.ensure_app(term, FuncTag::Other(10), vec![ne])
+            }
+            Term::SeqConcat(a, b) => {
+                let na = self.register_term(a, sink);
+                let nb = self.register_term(b, sink);
+                self.euf.ensure_app(term, FuncTag::Other(11), vec![na, nb])
+            }
+            Term::SeqLen(s) => {
+                let ns = self.register_term(s, sink);
+                let n = self.euf.ensure_app(term, FuncTag::Other(12), vec![ns]);
+                self.mark_shared_numeric(term, sink);
+                n
+            }
+            Term::SeqNth(s, i) => {
+                let ns = self.register_term(s, sink);
+                let ni = self.register_term(i, sink);
+                let n = self.euf.ensure_app(term, FuncTag::Other(13), vec![ns, ni]);
+                if self.is_numeric_sort(term) {
+                    self.mark_shared_numeric(term, sink);
+                }
+                n
+            }
+            Term::SeqExtract(s, off, len) => {
+                let ns = self.register_term(s, sink);
+                let no = self.register_term(off, sink);
+                let nl = self.register_term(len, sink);
+                self.euf.ensure_app(term, FuncTag::Other(14), vec![ns, no, nl])
+            }
+            Term::StrFromCode(c) => {
+                let nc = self.register_term(c, sink);
+                self.euf.ensure_app(term, FuncTag::Other(15), vec![nc])
+            }
+            Term::StrToCode(s) => {
+                let ns = self.register_term(s, sink);
+                let n = self.euf.ensure_app(term, FuncTag::Other(16), vec![ns]);
+                self.mark_shared_numeric(term, sink);
+                n
+            }
+            Term::StrPrefixOf(a, b) => {
+                let na = self.register_term(a, sink);
+                let nb = self.register_term(b, sink);
+                self.euf.ensure_app(term, FuncTag::Other(17), vec![na, nb])
+            }
+            Term::StrSuffixOf(a, b) => {
+                let na = self.register_term(a, sink);
+                let nb = self.register_term(b, sink);
+                self.euf.ensure_app(term, FuncTag::Other(18), vec![na, nb])
+            }
+            Term::StrContains(a, b) => {
+                let na = self.register_term(a, sink);
+                let nb = self.register_term(b, sink);
+                self.euf.ensure_app(term, FuncTag::Other(19), vec![na, nb])
+            }
+            Term::StrLt(a, b) => {
+                let na = self.register_term(a, sink);
+                let nb = self.register_term(b, sink);
+                self.euf.ensure_app(term, FuncTag::Other(20), vec![na, nb])
+            }
+            Term::StrLe(a, b) => {
+                let na = self.register_term(a, sink);
+                let nb = self.register_term(b, sink);
+                self.euf.ensure_app(term, FuncTag::Other(21), vec![na, nb])
+            }
+            Term::StrInCharRanges { str_term, .. } => {
+                let ns = self.register_term(str_term, sink);
+                self.euf.ensure_app(term, FuncTag::Other(22), vec![ns])
             }
             Term::Var { .. } => {
                 let n = self.euf.ensure_node(term, false);
@@ -407,6 +480,13 @@ impl<'a> CombinedTheory<'a> {
             && self.adt.mark_exhaustiveness_done(term)
         {
             self.ensure_datatype_axioms(term, node, &dt_name, sink);
+        }
+
+        // Register sequence/string terms and assert their universally valid structural axioms.
+        let seq_axioms = self.seq.register_term(term, self.arena);
+        for ax in seq_axioms {
+            let lit = self.encode_bool(ax, sink);
+            sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
         }
 
         node
@@ -1403,6 +1483,24 @@ fn solve_assertions_inner(
                             &theory.euf,
                             &theory.arrays,
                             &defined_arrays,
+                        );
+                    }
+                }
+
+                // Model-driven sequence/string refinement (concat, extract, extensionality,
+                // char-range regexes, `str.contains`, `str.<`).
+                if theory.seq.has_seq_terms() {
+                    let (seq_lemmas, seq_hit_cap) =
+                        theory.seq.refine_from_model(theory.arena, &theory.euf, &model);
+                    if !seq_lemmas.is_empty() {
+                        drop(theory);
+                        extra_clauses_terms.extend(seq_lemmas);
+                        continue;
+                    }
+                    if seq_hit_cap {
+                        drop(theory);
+                        return NativeSolveResult::Unknown(
+                            "sequence length exceeds model refinement cap".into(),
                         );
                     }
                 }

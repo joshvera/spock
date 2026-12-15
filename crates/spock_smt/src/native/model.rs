@@ -18,6 +18,8 @@ pub enum ModelVal {
     Bool(bool),
     Int(BigInt),
     Real(BigRat),
+    Str(String),
+    Seq(SortId, Vec<ModelVal>),
     Uninterpreted(String),
     Datatype { ctor: String, args: Vec<ModelVal> },
     Array { sort: SortId, default: Box<ModelVal>, entries: Vec<(ModelVal, ModelVal)> },
@@ -58,6 +60,34 @@ impl ModelVal {
                     Sexp::List(vec![Sexp::Atom("-".to_owned()), mag])
                 } else {
                     mag
+                }
+            }
+            ModelVal::Str(s) => Sexp::Atom(encode_smt_string_atom(s)),
+            ModelVal::Seq(elem_sort, elems) => {
+                if elems.is_empty() {
+                    Sexp::List(vec![
+                        Sexp::Atom("as".to_owned()),
+                        Sexp::Atom("seq.empty".to_owned()),
+                        Sexp::List(vec![
+                            Sexp::Atom("Seq".to_owned()),
+                            sort_to_sexp(arena, *elem_sort),
+                        ]),
+                    ])
+                } else if elems.len() == 1 {
+                    Sexp::List(vec![
+                        Sexp::Atom("seq.unit".to_owned()),
+                        elems[0].to_sexp(arena),
+                    ])
+                } else {
+                    let mut items = Vec::with_capacity(elems.len() + 1);
+                    items.push(Sexp::Atom("seq.++".to_owned()));
+                    for e in elems {
+                        items.push(Sexp::List(vec![
+                            Sexp::Atom("seq.unit".to_owned()),
+                            e.to_sexp(arena),
+                        ]));
+                    }
+                    Sexp::List(items)
                 }
             }
             ModelVal::Uninterpreted(atom) => Sexp::Atom(atom.clone()),
@@ -139,6 +169,9 @@ impl ModelVal {
     pub fn sem_eq(&self, other: &ModelVal) -> bool {
         match (self, other) {
             (ModelVal::Array { .. }, ModelVal::Array { .. }) => self.array_eq(other),
+            (ModelVal::Seq(_, a), ModelVal::Seq(_, b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.sem_eq(y))
+            }
             (
                 ModelVal::Datatype { ctor: c1, args: a1 },
                 ModelVal::Datatype { ctor: c2, args: a2 },
@@ -221,9 +254,12 @@ impl Model {
             class_vals: FxHashMap::default(),
             uninterp_counters: FxHashMap::default(),
             in_progress: FxHashMap::default(),
+            class_str_const: FxHashMap::default(),
+            class_seq_len: FxHashMap::default(),
+            class_seq_nth: FxHashMap::default(),
         };
 
-        // Pre-index constructors and const-arrays by EUF root.
+        // Pre-index constructors, const-arrays, and sequence/string facts by EUF root.
         let mut class_ctor: FxHashMap<NodeId, usize> = FxHashMap::default();
         for (i, c) in adt.ctors.iter().enumerate() {
             class_ctor.entry(euf.find(c.node)).or_insert(i);
@@ -231,6 +267,27 @@ impl Model {
         let mut class_const_arr: FxHashMap<NodeId, TermId> = FxHashMap::default();
         for ca in &arrays.consts {
             class_const_arr.entry(euf.find(ca.node)).or_insert(ca.val_term);
+        }
+        for tid_raw in 0..arena.num_terms() {
+            let tid = TermId(tid_raw as u32);
+            match arena.term(tid) {
+                Term::StrConst(s) => {
+                    if let Some(n) = euf.node_of(tid) {
+                        builder.class_str_const.entry(euf.find(n)).or_insert_with(|| s.clone());
+                    }
+                }
+                Term::SeqLen(s) => {
+                    if let Some(sn) = euf.node_of(*s) {
+                        builder.class_seq_len.entry(euf.find(sn)).or_insert(tid);
+                    }
+                }
+                Term::SeqNth(s, idx) => {
+                    if let Some(sn) = euf.node_of(*s) {
+                        builder.class_seq_nth.entry(euf.find(sn)).or_default().push((*idx, tid));
+                    }
+                }
+                _ => {}
+            }
         }
 
         // First assign concrete values to all non-array EUF equivalence classes.
@@ -738,6 +795,176 @@ impl Model {
             Term::BoolConst(b) => ModelVal::Bool(*b),
             Term::IntConst(n) => ModelVal::Int(n.clone()),
             Term::RealConst(r) => ModelVal::Real(r.clone()),
+            Term::StrConst(s) => ModelVal::Str(s.clone()),
+            Term::SeqEmpty(sort) => match arena.sort(*sort) {
+                Sort::String => ModelVal::Str(String::new()),
+                Sort::Seq(elem_sort) => ModelVal::Seq(*elem_sort, Vec::new()),
+                _ => ModelVal::Str(String::new()),
+            },
+            Term::SeqUnit(elem, sort) => {
+                let v = self.eval_with_env(arena, *elem, env);
+                match arena.sort(*sort) {
+                    Sort::String => {
+                        let ch = match v {
+                            ModelVal::Int(n) => n
+                                .to_i64()
+                                .and_then(|cp| u32::try_from(cp).ok())
+                                .and_then(char::from_u32)
+                                .unwrap_or('\0'),
+                            _ => '\0',
+                        };
+                        ModelVal::Str(ch.to_string())
+                    }
+                    Sort::Seq(elem_sort) => ModelVal::Seq(*elem_sort, vec![v]),
+                    _ => ModelVal::Seq(arena.term_sort(*elem), vec![v]),
+                }
+            }
+            Term::SeqConcat(a, b) => {
+                let va = self.eval_with_env(arena, *a, env);
+                let vb = self.eval_with_env(arena, *b, env);
+                match (va, vb) {
+                    (ModelVal::Str(mut sa), ModelVal::Str(sb)) => {
+                        sa.push_str(&sb);
+                        ModelVal::Str(sa)
+                    }
+                    (ModelVal::Seq(es, mut ea), ModelVal::Seq(_, eb)) => {
+                        ea.extend(eb);
+                        ModelVal::Seq(es, ea)
+                    }
+                    (other, _) => other,
+                }
+            }
+            Term::SeqLen(s) => match self.eval_with_env(arena, *s, env) {
+                ModelVal::Str(st) => ModelVal::Int(BigInt::from_i64(st.chars().count() as i64)),
+                ModelVal::Seq(_, vs) => ModelVal::Int(BigInt::from_i64(vs.len() as i64)),
+                _ => self.term_vals.get(&term).cloned().unwrap_or(ModelVal::Int(BigInt::ZERO)),
+            },
+            Term::SeqNth(s, idx) => {
+                let sv = self.eval_with_env(arena, *s, env);
+                let iv = self.eval_int_env(arena, *idx, env);
+                if let Some(i) = iv.to_i64()
+                    && i >= 0
+                {
+                    let iu = i as usize;
+                    match sv {
+                        ModelVal::Str(st) => {
+                            if let Some(ch) = st.chars().nth(iu) {
+                                return ModelVal::Int(BigInt::from_i64(i64::from(ch as u32)));
+                            }
+                        }
+                        ModelVal::Seq(_, vs) => {
+                            if let Some(el) = vs.get(iu) {
+                                return el.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.term_vals
+                    .get(&term)
+                    .cloned()
+                    .unwrap_or_else(|| default_val_for_sort(arena, arena.term_sort(term)))
+            }
+            Term::SeqExtract(s, off, n) => {
+                let sv = self.eval_with_env(arena, *s, env);
+                let ov = self.eval_int_env(arena, *off, env).to_i64();
+                let nv = self.eval_int_env(arena, *n, env).to_i64();
+                match sv {
+                    ModelVal::Str(st) => {
+                        let chars: Vec<char> = st.chars().collect();
+                        if let (Some(o), Some(len)) = (ov, nv)
+                            && o >= 0
+                            && len > 0
+                            && (o as usize) < chars.len()
+                        {
+                            let start = o as usize;
+                            let end = start.saturating_add(len as usize).min(chars.len());
+                            ModelVal::Str(chars[start..end].iter().collect())
+                        } else {
+                            ModelVal::Str(String::new())
+                        }
+                    }
+                    ModelVal::Seq(es, vs) => {
+                        if let (Some(o), Some(len)) = (ov, nv)
+                            && o >= 0
+                            && len > 0
+                            && (o as usize) < vs.len()
+                        {
+                            let start = o as usize;
+                            let end = start.saturating_add(len as usize).min(vs.len());
+                            ModelVal::Seq(es, vs[start..end].to_vec())
+                        } else {
+                            ModelVal::Seq(es, Vec::new())
+                        }
+                    }
+                    other => other,
+                }
+            }
+            Term::StrFromCode(c) => {
+                let cv = self.eval_int_env(arena, *c, env).to_i64();
+                if let Some(cp) = cv
+                    && (0..=crate::native::seq::SMT_MAX_CODEPOINT).contains(&cp)
+                    && let Some(ch) = char::from_u32(cp as u32)
+                {
+                    ModelVal::Str(ch.to_string())
+                } else {
+                    ModelVal::Str(String::new())
+                }
+            }
+            Term::StrToCode(s) => match self.eval_with_env(arena, *s, env) {
+                ModelVal::Str(st) => {
+                    let mut cs = st.chars();
+                    match (cs.next(), cs.next()) {
+                        (Some(ch), None) => ModelVal::Int(BigInt::from_i64(i64::from(ch as u32))),
+                        _ => ModelVal::Int(BigInt::from_i64(-1)),
+                    }
+                }
+                _ => ModelVal::Int(BigInt::from_i64(-1)),
+            },
+            Term::StrPrefixOf(p, s) => match (
+                self.eval_with_env(arena, *p, env),
+                self.eval_with_env(arena, *s, env),
+            ) {
+                (ModelVal::Str(ps), ModelVal::Str(ss)) => ModelVal::Bool(ss.starts_with(&ps)),
+                _ => ModelVal::Bool(false),
+            },
+            Term::StrSuffixOf(p, s) => match (
+                self.eval_with_env(arena, *p, env),
+                self.eval_with_env(arena, *s, env),
+            ) {
+                (ModelVal::Str(ps), ModelVal::Str(ss)) => ModelVal::Bool(ss.ends_with(&ps)),
+                _ => ModelVal::Bool(false),
+            },
+            Term::StrContains(s, t) => match (
+                self.eval_with_env(arena, *s, env),
+                self.eval_with_env(arena, *t, env),
+            ) {
+                (ModelVal::Str(ss), ModelVal::Str(ts)) => ModelVal::Bool(ss.contains(&ts)),
+                _ => ModelVal::Bool(false),
+            },
+            Term::StrLt(a, b) => match (
+                self.eval_with_env(arena, *a, env),
+                self.eval_with_env(arena, *b, env),
+            ) {
+                (ModelVal::Str(sa), ModelVal::Str(sb)) => ModelVal::Bool(sa < sb),
+                _ => ModelVal::Bool(false),
+            },
+            Term::StrLe(a, b) => match (
+                self.eval_with_env(arena, *a, env),
+                self.eval_with_env(arena, *b, env),
+            ) {
+                (ModelVal::Str(sa), ModelVal::Str(sb)) => ModelVal::Bool(sa <= sb),
+                _ => ModelVal::Bool(false),
+            },
+            Term::StrInCharRanges { str_term, ranges } => {
+                match self.eval_with_env(arena, *str_term, env) {
+                    ModelVal::Str(st) => ModelVal::Bool(st.chars().all(|ch| {
+                        let cp = ch as u32;
+                        ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi)
+                    })),
+                    _ => ModelVal::Bool(false),
+                }
+            }
             Term::Var { name, sort } => env
                 .get(name)
                 .cloned()
@@ -1286,6 +1513,9 @@ struct ModelBuilder<'a> {
     class_vals: FxHashMap<NodeId, ModelVal>,
     uninterp_counters: FxHashMap<String, u32>,
     in_progress: FxHashMap<NodeId, bool>,
+    class_str_const: FxHashMap<NodeId, String>,
+    class_seq_len: FxHashMap<NodeId, TermId>,
+    class_seq_nth: FxHashMap<NodeId, Vec<(TermId, TermId)>>,
 }
 
 impl<'a> ModelBuilder<'a> {
@@ -1411,6 +1641,58 @@ impl<'a> ModelBuilder<'a> {
             }
             Sort::Array(_, _) => {
                 self.resolve_array_root(root, sort, class_ctor, class_const_arr)
+            }
+            Sort::String => {
+                if let Some(s) = self.class_str_const.get(&root) {
+                    ModelVal::Str(s.clone())
+                } else {
+                    let len = self.resolve_seq_len(root, class_ctor, class_const_arr);
+                    let mut chars = vec!['a'; len];
+                    if let Some(nths) = self.class_seq_nth.get(&root).cloned() {
+                        for (idx_t, nth_t) in nths {
+                            if let Some(i) = self.resolve_int_term(idx_t, class_ctor, class_const_arr)
+                                && i >= 0
+                                && (i as usize) < len
+                                && let Some(cp) =
+                                    self.resolve_int_term(nth_t, class_ctor, class_const_arr)
+                                && let Ok(u) = u32::try_from(cp)
+                                && let Some(ch) = char::from_u32(u)
+                            {
+                                chars[i as usize] = ch;
+                            }
+                        }
+                    }
+                    ModelVal::Str(chars.into_iter().collect())
+                }
+            }
+            Sort::Seq(elem_sort) => {
+                let len = self.resolve_seq_len(root, class_ctor, class_const_arr);
+                let mut elems = vec![default_val_for_sort(self.arena, elem_sort); len];
+                if let Some(nths) = self.class_seq_nth.get(&root).cloned() {
+                    for (idx_t, nth_t) in nths {
+                        if let Some(i) = self.resolve_int_term(idx_t, class_ctor, class_const_arr)
+                            && i >= 0
+                            && (i as usize) < len
+                        {
+                            let v = if let Some(nn) = self.euf.node_of(nth_t) {
+                                self.resolve_node(nn, class_ctor, class_const_arr)
+                            } else if let Some(av) = self.lia.var_of(nth_t) {
+                                let r = &self.lia_vals[av as usize];
+                                if elem_sort == self.arena.int_sort {
+                                    ModelVal::Int(r.floor())
+                                } else {
+                                    ModelVal::Real(r.clone())
+                                }
+                            } else if let Some(&lit) = self.term_to_lit.get(&nth_t) {
+                                ModelVal::Bool(eval_lit(self.sat_model, lit))
+                            } else {
+                                default_val_for_sort(self.arena, elem_sort)
+                            };
+                            elems[i as usize] = v;
+                        }
+                    }
+                }
+                ModelVal::Seq(elem_sort, elems)
             }
             _ => default_val_for_sort(self.arena, sort),
         };
@@ -1583,6 +1865,56 @@ impl<'a> ModelBuilder<'a> {
         self.class_vals.insert(root, val.clone());
         val
     }
+
+    fn resolve_seq_len(
+        &mut self,
+        root: NodeId,
+        class_ctor: &FxHashMap<NodeId, usize>,
+        class_const_arr: &FxHashMap<NodeId, TermId>,
+    ) -> usize {
+        if let Some(&len_t) = self.class_seq_len.get(&root)
+            && let Some(l) = self.resolve_int_term(len_t, class_ctor, class_const_arr)
+            && l > 0
+        {
+            return (l as usize).min(crate::native::seq::MAX_SEQ_MODEL_LEN);
+        }
+        0
+    }
+
+    fn resolve_int_term(
+        &mut self,
+        tid: TermId,
+        class_ctor: &FxHashMap<NodeId, usize>,
+        class_const_arr: &FxHashMap<NodeId, TermId>,
+    ) -> Option<i64> {
+        if let Term::IntConst(n) = self.arena.term(tid) {
+            return n.to_i64();
+        }
+        if let Some(av) = self.lia.var_of(tid) {
+            return self.lia_vals[av as usize].floor().to_i64();
+        }
+        if let Some(n) = self.euf.node_of(tid)
+            && let ModelVal::Int(bi) = self.resolve_node(n, class_ctor, class_const_arr)
+        {
+            return bi.to_i64();
+        }
+        None
+    }
+}
+
+/// Encodes a Rust `String` into the SMT-LIB2 unquoted atom representation expected by
+/// `crate::decode::decode_smt_string` (`\u{...}` escapes for non-printable/non-ASCII/`\` chars).
+fn encode_smt_string_atom(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (0x20..=0x7E).contains(&cp) && ch != '\\' {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("\\u{{{cp:x}}}"));
+        }
+    }
+    out
 }
 
 #[inline]
@@ -1602,6 +1934,8 @@ fn default_val_rec(arena: &TermArena, sort: SortId, depth: u32) -> ModelVal {
         Sort::Bool => ModelVal::Bool(false),
         Sort::Int => ModelVal::Int(BigInt::ZERO),
         Sort::Real => ModelVal::Real(BigRat::ZERO),
+        Sort::String => ModelVal::Str(String::new()),
+        Sort::Seq(e) => ModelVal::Seq(e, Vec::new()),
         Sort::Uninterpreted(name) => ModelVal::Uninterpreted(format!("{name}!val!0")),
         Sort::Array(_, v) => {
             let dv = default_val_rec(arena, v, depth + 1);

@@ -2,16 +2,17 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::native::ast::{CtorDef, DatatypeDef, DefinedFun, Sort, SortId, Term, TermArena, TermId};
+use crate::native::ast::{
+    CtorDef, DatatypeDef, DefinedFun, RawSexp, Sort, SortId, Term, TermArena, TermId,
+};
 use crate::native::rational::{BigInt, BigRat};
-use crate::sexp::Sexp;
 
 /// Parsed SMT-LIB2 top-level command.
 #[derive(Debug, Clone)]
 pub enum Command {
     SetLogic(String),
-    SetOption(String, Sexp),
-    SetInfo(String, Sexp),
+    SetOption(String, RawSexp),
+    SetInfo(String, RawSexp),
     DeclareSort { name: String, arity: u32 },
     DeclareDatatypes(Vec<DatatypeDef>),
     DeclareFun { name: String, params: Vec<SortId>, ret: SortId },
@@ -26,51 +27,169 @@ pub enum Command {
     Exit,
 }
 
-/// Parses all S-expressions from an SMT-LIB2 snippet.
-pub fn parse_sexps(input: &str) -> Result<Vec<Sexp>, String> {
+/// Parses all S-expressions from an SMT-LIB2 snippet, preserving `"..."` string literals
+/// separately from symbol atoms.
+pub fn parse_sexps(input: &str) -> Result<Vec<RawSexp>, String> {
+    let mut p = RawParser { src: input.as_bytes(), pos: 0 };
     let mut out = Vec::new();
-    let mut rest = input.trim();
-    while !rest.is_empty() {
-        // Skip leading whitespace and `;` comments before checking EOF.
-        rest = skip_ws_and_comments(rest);
-        if rest.is_empty() {
+    loop {
+        p.skip_ws();
+        if p.pos >= p.src.len() {
             break;
         }
-        let (sexp, next) = crate::sexp::parse_one(rest)?;
-        out.push(sexp);
-        rest = next;
+        out.push(p.parse_sexp()?);
     }
     Ok(out)
 }
 
-fn skip_ws_and_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(rest) = s.strip_prefix(';') {
-            match rest.find('\n') {
-                Some(idx) => s = &rest[idx + 1..],
-                None => return "",
+/// Parses a single S-expression from `input`.
+pub fn parse_one_raw(input: &str) -> Result<RawSexp, String> {
+    let mut p = RawParser { src: input.as_bytes(), pos: 0 };
+    p.skip_ws();
+    p.parse_sexp()
+}
+
+struct RawParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl RawParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() {
+            match self.src[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                b';' => {
+                    while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+                _ => break,
             }
-        } else {
-            return s;
         }
     }
+
+    fn parse_sexp(&mut self) -> Result<RawSexp, String> {
+        self.skip_ws();
+        if self.pos >= self.src.len() {
+            return Err("unexpected end of SMT input".to_owned());
+        }
+        match self.src[self.pos] {
+            b'(' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.pos >= self.src.len() {
+                        return Err("unclosed `(` in SMT input".to_owned());
+                    }
+                    if self.src[self.pos] == b')' {
+                        self.pos += 1;
+                        return Ok(RawSexp::List(items));
+                    }
+                    items.push(self.parse_sexp()?);
+                }
+            }
+            b')' => Err("unexpected `)` in SMT input".to_owned()),
+            b'|' => self.parse_quoted_symbol(),
+            b'"' => self.parse_string_lit(),
+            _ => self.parse_atom(),
+        }
+    }
+
+    fn parse_quoted_symbol(&mut self) -> Result<RawSexp, String> {
+        self.pos += 1;
+        let start = self.pos;
+        while self.pos < self.src.len() && self.src[self.pos] != b'|' {
+            self.pos += 1;
+        }
+        if self.pos >= self.src.len() {
+            return Err("unclosed `|` symbol in SMT input".to_owned());
+        }
+        let s = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+        self.pos += 1;
+        Ok(RawSexp::Atom(s))
+    }
+
+    fn parse_string_lit(&mut self) -> Result<RawSexp, String> {
+        self.pos += 1;
+        let mut raw = Vec::new();
+        while self.pos < self.src.len() {
+            if self.src[self.pos] == b'"' {
+                if self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'"' {
+                    raw.push(b'"');
+                    self.pos += 2;
+                } else {
+                    self.pos += 1;
+                    let s = String::from_utf8_lossy(&raw);
+                    return Ok(RawSexp::Str(decode_smt_string_escapes(&s)));
+                }
+            } else {
+                raw.push(self.src[self.pos]);
+                self.pos += 1;
+            }
+        }
+        Err("unclosed string literal in SMT input".to_owned())
+    }
+
+    fn parse_atom(&mut self) -> Result<RawSexp, String> {
+        let start = self.pos;
+        while self.pos < self.src.len() {
+            match self.src[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' | b'(' | b')' | b';' => break,
+                _ => self.pos += 1,
+            }
+        }
+        let s = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+        Ok(RawSexp::Atom(s))
+    }
+}
+
+/// Decodes SMT-LIB2 2.6 string Unicode escapes (`\u{...}` and `\uXXXX`).
+pub fn decode_smt_string_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("\\u{")
+            && let Some(end) = after.find('}')
+            && let Ok(code) = u32::from_str_radix(&after[..end], 16)
+            && let Some(ch) = char::from_u32(code)
+        {
+            out.push(ch);
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("\\u")
+            && after.len() >= 4
+            && after.as_bytes()[..4].iter().all(u8::is_ascii_hexdigit)
+            && let Ok(code) = u32::from_str_radix(&after[..4], 16)
+            && let Some(ch) = char::from_u32(code)
+        {
+            out.push(ch);
+            rest = &after[4..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
 }
 
 /// Parses a single SMT-LIB2 command, updating `arena` declarations immediately so subsequent
 /// commands in the same script can reference newly declared sorts, datatypes, and functions.
-pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, String> {
+pub fn parse_command(arena: &mut TermArena, sexp: &RawSexp) -> Result<Command, String> {
     let items = sexp.as_list().ok_or_else(|| format!("expected command list, got {sexp:?}"))?;
     let head = items
         .first()
-        .and_then(Sexp::as_atom)
+        .and_then(RawSexp::as_atom)
         .ok_or_else(|| format!("expected command name, got {sexp:?}"))?;
 
     match head {
         "set-logic" => {
             let logic = items
                 .get(1)
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .ok_or("set-logic expects a logic name")?
                 .to_owned();
             Ok(Command::SetLogic(logic))
@@ -78,30 +197,30 @@ pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, Stri
         "set-option" => {
             let key = items
                 .get(1)
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .ok_or("set-option expects a keyword")?
                 .to_owned();
-            let val = items.get(2).cloned().unwrap_or_else(|| Sexp::Atom("true".to_owned()));
+            let val = items.get(2).cloned().unwrap_or_else(|| RawSexp::Atom("true".to_owned()));
             Ok(Command::SetOption(key, val))
         }
         "set-info" => {
             let key = items
                 .get(1)
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .ok_or("set-info expects a keyword")?
                 .to_owned();
-            let val = items.get(2).cloned().unwrap_or_else(|| Sexp::Atom(String::new()));
+            let val = items.get(2).cloned().unwrap_or_else(|| RawSexp::Atom(String::new()));
             Ok(Command::SetInfo(key, val))
         }
         "declare-sort" => {
             let name = items
                 .get(1)
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .ok_or("declare-sort expects a sort name")?
                 .to_owned();
             let arity = items
                 .get(2)
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
             arena.declare_sort(name.clone());
@@ -122,7 +241,7 @@ pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, Stri
                 let sd_list = sd.as_list().ok_or("datatype sort decl must be (Name arity)")?;
                 let name = sd_list
                     .first()
-                    .and_then(Sexp::as_atom)
+                    .and_then(RawSexp::as_atom)
                     .ok_or("datatype sort decl missing name")?
                     .to_owned();
                 let sort_id = arena.intern_sort(Sort::Datatype(name.clone()));
@@ -137,7 +256,7 @@ pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, Stri
                     let c_items = c_sexp.as_list().ok_or("constructor decl must be a list")?;
                     let ctor_name = c_items
                         .first()
-                        .and_then(Sexp::as_atom)
+                        .and_then(RawSexp::as_atom)
                         .ok_or("constructor missing name")?
                         .to_owned();
                     let mut fields = Vec::with_capacity(c_items.len().saturating_sub(1));
@@ -229,7 +348,7 @@ pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, Stri
         "get-info" => {
             let key = items
                 .get(1)
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .ok_or("get-info expects a keyword")?
                 .to_owned();
             Ok(Command::GetInfo(key))
@@ -237,7 +356,7 @@ pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, Stri
         "push" => {
             let n = items
                 .get(1)
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1);
             Ok(Command::Push(n))
@@ -245,7 +364,7 @@ pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, Stri
         "pop" => {
             let n = items
                 .get(1)
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1);
             Ok(Command::Pop(n))
@@ -257,19 +376,20 @@ pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, Stri
 }
 
 /// Parses an SMT-LIB2 sort expression.
-pub fn parse_sort(arena: &mut TermArena, sexp: &Sexp) -> Result<SortId, String> {
+pub fn parse_sort(arena: &mut TermArena, sexp: &RawSexp) -> Result<SortId, String> {
     match sexp {
-        Sexp::Atom(name) => {
+        RawSexp::Atom(name) => {
             if let Some(&id) = arena.named_sorts.get(name.as_str()) {
                 Ok(id)
             } else {
                 Err(format!("unknown sort `{name}`"))
             }
         }
-        Sexp::List(items) => {
+        RawSexp::Str(s) => Err(format!("unexpected string literal `{s}` in sort")),
+        RawSexp::List(items) => {
             let head = items
                 .first()
-                .and_then(Sexp::as_atom)
+                .and_then(RawSexp::as_atom)
                 .ok_or_else(|| format!("invalid sort {sexp:?}"))?;
             match head {
                 "Array" if items.len() == 3 => {
@@ -297,12 +417,13 @@ pub fn parse_sort(arena: &mut TermArena, sexp: &Sexp) -> Result<SortId, String> 
 /// Parses an SMT-LIB2 term in a lexical environment `env` (for `let`, `define-fun`, quantifiers).
 pub fn parse_term(
     arena: &mut TermArena,
-    sexp: &Sexp,
+    sexp: &RawSexp,
     env: &FxHashMap<String, TermId>,
 ) -> Result<TermId, String> {
     match sexp {
-        Sexp::Atom(a) => parse_atom(arena, a, env),
-        Sexp::List(items) => parse_list(arena, items, env),
+        RawSexp::Atom(a) => parse_atom(arena, a, env),
+        RawSexp::Str(s) => Ok(arena.mk_str(s.clone())),
+        RawSexp::List(items) => parse_list(arena, items, env),
     }
 }
 
@@ -367,7 +488,7 @@ fn parse_atom(
 
 fn parse_list(
     arena: &mut TermArena,
-    items: &[Sexp],
+    items: &[RawSexp],
     env: &FxHashMap<String, TermId>,
 ) -> Result<TermId, String> {
     if items.is_empty() {
@@ -375,7 +496,7 @@ fn parse_list(
     }
 
     // Compound heads: `((as const (Array K V)) val)`, `((_ is Ctor) x)`, `((_ map op) a b)`
-    if let Sexp::List(head_list) = &items[0] {
+    if let RawSexp::List(head_list) = &items[0] {
         return parse_compound_head(arena, head_list, &items[1..], env);
     }
 
@@ -747,12 +868,111 @@ fn parse_list(
             Ok(arena.mk_store(arr, idx, val))
         }
 
+        // Sequences (`Seq<E>`) and Strings (`String`)
+        "seq.unit" => {
+            check_arity("seq.unit", rest, 1)?;
+            let elem = parse_term(arena, &rest[0], env)?;
+            let elem_sort = arena.term_sort(elem);
+            let seq_sort = arena.intern_sort(Sort::Seq(elem_sort));
+            Ok(arena.mk_seq_unit(elem, seq_sort))
+        }
+        "seq.++" | "str.++" => {
+            if rest.is_empty() {
+                return Err(format!("{head} requires at least 1 arg"));
+            }
+            let mut acc = parse_term(arena, &rest[0], env)?;
+            for r in &rest[1..] {
+                let rhs = parse_term(arena, r, env)?;
+                acc = arena.mk_seq_concat(acc, rhs);
+            }
+            Ok(acc)
+        }
+        "seq.len" | "str.len" => {
+            check_arity(head, rest, 1)?;
+            let s = parse_term(arena, &rest[0], env)?;
+            Ok(arena.mk_seq_len(s))
+        }
+        "seq.nth" => {
+            check_arity("seq.nth", rest, 2)?;
+            let s = parse_term(arena, &rest[0], env)?;
+            let i = parse_term(arena, &rest[1], env)?;
+            Ok(arena.mk_seq_nth(s, i))
+        }
+        "seq.extract" | "str.substr" => {
+            check_arity(head, rest, 3)?;
+            let s = parse_term(arena, &rest[0], env)?;
+            let off = parse_term(arena, &rest[1], env)?;
+            let len = parse_term(arena, &rest[2], env)?;
+            Ok(arena.mk_seq_extract(s, off, len))
+        }
+        "str.at" => {
+            check_arity("str.at", rest, 2)?;
+            let s = parse_term(arena, &rest[0], env)?;
+            let idx = parse_term(arena, &rest[1], env)?;
+            let one = arena.mk_int(BigInt::ONE);
+            Ok(arena.mk_seq_extract(s, idx, one))
+        }
+        "str.from_code" => {
+            check_arity("str.from_code", rest, 1)?;
+            let c = parse_term(arena, &rest[0], env)?;
+            Ok(arena.intern_term(Term::StrFromCode(c), arena.string_sort))
+        }
+        "str.to_code" => {
+            check_arity("str.to_code", rest, 1)?;
+            let s = parse_term(arena, &rest[0], env)?;
+            Ok(arena.intern_term(Term::StrToCode(s), arena.int_sort))
+        }
+        "str.prefixof" => {
+            check_arity("str.prefixof", rest, 2)?;
+            let p = parse_term(arena, &rest[0], env)?;
+            let s = parse_term(arena, &rest[1], env)?;
+            Ok(arena.intern_term(Term::StrPrefixOf(p, s), arena.bool_sort))
+        }
+        "str.suffixof" => {
+            check_arity("str.suffixof", rest, 2)?;
+            let p = parse_term(arena, &rest[0], env)?;
+            let s = parse_term(arena, &rest[1], env)?;
+            Ok(arena.intern_term(Term::StrSuffixOf(p, s), arena.bool_sort))
+        }
+        "str.contains" => {
+            check_arity("str.contains", rest, 2)?;
+            let s = parse_term(arena, &rest[0], env)?;
+            let t = parse_term(arena, &rest[1], env)?;
+            Ok(arena.intern_term(Term::StrContains(s, t), arena.bool_sort))
+        }
+        "str.<" => {
+            check_arity("str.<", rest, 2)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let b = parse_term(arena, &rest[1], env)?;
+            Ok(arena.intern_term(Term::StrLt(a, b), arena.bool_sort))
+        }
+        "str.<=" => {
+            check_arity("str.<=", rest, 2)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let b = parse_term(arena, &rest[1], env)?;
+            Ok(arena.intern_term(Term::StrLe(a, b), arena.bool_sort))
+        }
+        "str.in_re" => {
+            check_arity("str.in_re", rest, 2)?;
+            let s = parse_term(arena, &rest[0], env)?;
+            if let Some(ranges) = parse_char_class_star_re(&rest[1]) {
+                return Ok(arena.intern_term(
+                    Term::StrInCharRanges { str_term: s, ranges },
+                    arena.bool_sort,
+                ));
+            }
+            Err(format!("unsupported regex in str.in_re: {:?}", rest[1]))
+        }
+
         // Qualified identifier as term `(as seq.empty (Seq T))`
         "as" => {
             if rest.len() == 2
                 && let Some(sym) = rest[0].as_atom()
             {
                 let sort = parse_sort(arena, &rest[1])?;
+                if sym == "seq.empty" {
+                    return Ok(arena.mk_seq_empty(sort));
+                }
                 return Ok(arena.intern_term(
                     Term::App { func: sym.to_owned(), args: Vec::new(), sort },
                     sort,
@@ -802,13 +1022,13 @@ fn parse_list(
 
 fn parse_compound_head(
     arena: &mut TermArena,
-    head_list: &[Sexp],
-    args_sexp: &[Sexp],
+    head_list: &[RawSexp],
+    args_sexp: &[RawSexp],
     env: &FxHashMap<String, TermId>,
 ) -> Result<TermId, String> {
     let head = head_list
         .first()
-        .and_then(Sexp::as_atom)
+        .and_then(RawSexp::as_atom)
         .ok_or_else(|| format!("invalid compound head {head_list:?}"))?;
 
     match head {
@@ -848,7 +1068,7 @@ fn parse_compound_head(
 fn desugar_match(
     arena: &mut TermArena,
     scr: TermId,
-    arms: &[Sexp],
+    arms: &[RawSexp],
     env: &FxHashMap<String, TermId>,
 ) -> Result<TermId, String> {
     if arms.is_empty() {
@@ -862,7 +1082,7 @@ fn desugar_match(
         }
         let mut arm_env = env.clone();
         let cond = match &pair[0] {
-            Sexp::Atom(sym) => {
+            RawSexp::Atom(sym) => {
                 if arena.ctor_lookup.contains_key(sym.as_str()) {
                     Some(arena.intern_term(
                         Term::Tester { ctor: sym.clone(), arg: scr },
@@ -874,10 +1094,14 @@ fn desugar_match(
                     None
                 }
             }
-            Sexp::List(pat_items) => {
+            RawSexp::Str(s) => {
+                let lit = arena.mk_str(s.clone());
+                Some(arena.mk_eq(scr, lit))
+            }
+            RawSexp::List(pat_items) => {
                 let ctor = pat_items
                     .first()
-                    .and_then(Sexp::as_atom)
+                    .and_then(RawSexp::as_atom)
                     .ok_or("match constructor pattern missing name")?;
                 let (dt_name, ctor_idx) = arena
                     .ctor_lookup
@@ -921,9 +1145,9 @@ fn desugar_match(
     Ok(acc)
 }
 
-fn extract_patterns(sexp: &Sexp) -> (&Sexp, Vec<Vec<&Sexp>>) {
-    if let Sexp::List(items) = sexp
-        && items.first().and_then(Sexp::as_atom) == Some("!")
+fn extract_patterns(sexp: &RawSexp) -> (&RawSexp, Vec<Vec<&RawSexp>>) {
+    if let RawSexp::List(items) = sexp
+        && items.first().and_then(RawSexp::as_atom) == Some("!")
         && items.len() >= 2
     {
         let mut patterns = Vec::new();
@@ -939,6 +1163,58 @@ fn extract_patterns(sexp: &Sexp) -> (&Sexp, Vec<Vec<&Sexp>>) {
         return (&items[1], patterns);
     }
     (sexp, Vec::new())
+}
+
+/// Parses `(re.* <char-class>)` into inclusive Unicode codepoint ranges `(lo, hi)`.
+fn parse_char_class_star_re(sexp: &RawSexp) -> Option<Vec<(u32, u32)>> {
+    let items = sexp.as_list()?;
+    if items.len() == 2 && items[0].as_atom() == Some("re.*") {
+        let mut ranges = Vec::new();
+        collect_char_ranges(&items[1], &mut ranges)?;
+        return Some(ranges);
+    }
+    None
+}
+
+fn collect_char_ranges(sexp: &RawSexp, out: &mut Vec<(u32, u32)>) -> Option<()> {
+    let items = sexp.as_list()?;
+    let head = items.first()?.as_atom()?;
+    match head {
+        "re.union" => {
+            for sub in &items[1..] {
+                collect_char_ranges(sub, out)?;
+            }
+            Some(())
+        }
+        "re.range" if items.len() == 3 => {
+            let lo = items[1].as_str()?;
+            let hi = items[2].as_str()?;
+            let mut lc = lo.chars();
+            let mut hc = hi.chars();
+            let a = lc.next()?;
+            let b = hc.next()?;
+            if lc.next().is_some() || hc.next().is_some() {
+                return None;
+            }
+            out.push((a as u32, b as u32));
+            Some(())
+        }
+        "str.to_re" if items.len() == 2 => {
+            let s = items[1].as_str()?;
+            let mut cs = s.chars();
+            let c = cs.next()?;
+            if cs.next().is_some() {
+                return None;
+            }
+            out.push((c as u32, c as u32));
+            Some(())
+        }
+        "re.allchar" if items.len() == 1 => {
+            out.push((0, 0x10_FFFF));
+            Some(())
+        }
+        _ => None,
+    }
 }
 
 fn coerce_to_real(arena: &mut TermArena, t: TermId) -> TermId {
@@ -975,7 +1251,7 @@ fn coerce_numeric_vec(arena: &mut TermArena, args: &mut [TermId]) -> SortId {
     }
 }
 
-fn check_arity(name: &str, args: &[Sexp], expected: usize) -> Result<(), String> {
+fn check_arity(name: &str, args: &[RawSexp], expected: usize) -> Result<(), String> {
     if args.len() != expected {
         Err(format!("`{name}` expects {expected} arg(s), got {}", args.len()))
     } else {
