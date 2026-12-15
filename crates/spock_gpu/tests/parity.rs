@@ -2989,3 +2989,31 @@ model m {
         lowered.actions.len()
     );
 }
+
+#[test]
+fn parity_slush_small_and_boulanger_gpu_unlocked() {
+    // 1. Slush (small): constant-folded `others.subsets()` unlocks full GPU execution.
+    let slush = load_spec("slush.spock", Some("small"));
+    let opts = Options::default();
+    let cpu = cpu_check(&slush, &opts);
+    assert_eq!(cpu.distinct, 274_678);
+    let metal = match gpu_check(&slush, &opts, Backend::Metal).expect("slush metal") {
+        GpuCheckResult::Checked { report, .. } => report,
+        GpuCheckResult::Ineligible(reason) => panic!("slush small ineligible: {reason}"),
+    };
+    assert_eq!(outcome_tag(&cpu.outcome), outcome_tag(&metal.outcome));
+    assert_eq!(cpu.distinct, metal.distinct);
+    assert_eq!(cpu.generated, metal.generated);
+    assert_eq!(cpu.depth, metal.depth);
+
+    // 2. Boulanger (three_procs): `WideSet` over `Set<Int>` const-set `if` & `- {i}` unlocks GPU.
+    let boul = load_spec("boulanger.spock", Some("three_procs"));
+    let metal = match gpu_check(&boul, &opts, Backend::Metal).expect("boulanger metal") {
+        GpuCheckResult::Checked { report, .. } => report,
+        GpuCheckResult::Ineligible(reason) => panic!("boulanger three_procs ineligible: {reason}"),
+    };
+    assert_eq!(outcome_tag(&metal.outcome), "Ok");
+    assert_eq!(metal.distinct, 7_866_982);
+    assert_eq!(metal.generated, 63_482_135);
+    assert_eq!(metal.depth, 84);
+}

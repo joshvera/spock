@@ -78,7 +78,18 @@ fn fold_balanced_bin(op: PBinOp, mut items: Vec<PExpr>, default: PExpr) -> PExpr
         let mut it = items.into_iter();
         while let Some(a) = it.next() {
             if let Some(b) = it.next() {
-                next.push(PExpr::Bin { op, lhs: Box::new(a), rhs: Box::new(b) });
+                let folded = match (op, &a, &b) {
+                    (PBinOp::Or, PExpr::Bool(true), _) => Some(PExpr::Bool(true)),
+                    (PBinOp::Or, PExpr::Bool(false), _) => Some(b.clone()),
+                    (PBinOp::Or, _, PExpr::Bool(false)) => Some(a.clone()),
+                    (PBinOp::And, PExpr::Bool(false), _) => Some(PExpr::Bool(false)),
+                    (PBinOp::And, PExpr::Bool(true), _) => Some(b.clone()),
+                    (PBinOp::And, _, PExpr::Bool(true)) => Some(a.clone()),
+                    _ => None,
+                };
+                next.push(
+                    folded.unwrap_or_else(|| PExpr::Bin { op, lhs: Box::new(a), rhs: Box::new(b) }),
+                );
             } else {
                 next.push(a);
             }
@@ -2983,6 +2994,21 @@ impl<'a> LowerCtx<'a> {
                     &mut Vec::new(),
                     &mut acc,
                 )?;
+                if acc.iter().all(|c| matches!(c, PExpr::Bits(_))) {
+                    let mut vals = Vec::new();
+                    for (ci, c) in acc.iter().enumerate() {
+                        if let PExpr::Bits(mut mask) = *c {
+                            while mask != 0 {
+                                let b = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                if let Some(v) = out_dom.get(ci * 64 + b) {
+                                    vals.push(v.clone());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Sym::Const(canonical_set(vals)));
+                }
                 if n_chunks == 1 {
                     Ok(Sym::Expr(single_chunk(acc)?, expr.ty))
                 } else {
@@ -3720,6 +3746,111 @@ impl<'a> LowerCtx<'a> {
                     chunks,
                     possible,
                     ir_ty: ty,
+                });
+            }
+            // Handle `(finite const set) - r` when `lhs_ty` is `Set<Int>` (no finite type
+            // domain) and `r` has a finite bitset domain (e.g. `(1..=N) - self.unchecked[i]`).
+            if matches!(op, BinOp::Diff)
+                && let Sym::Const(Value::Set(base_vals)) = l
+                && base_vals.len() <= MAX_BITSET_ELEMS
+                && let Ok((r_elem_ty, rdom, rchunks, rposs)) =
+                    self.sym_as_set_chunks(r, rhs_ty, true)
+            {
+                let elem_ty = match self.program.ty(ty) {
+                    Type::Set(e) => *e,
+                    _ => r_elem_ty,
+                };
+                if base_vals == &rdom {
+                    let mut chunks = Vec::with_capacity(rchunks.len());
+                    let mut possible = Vec::with_capacity(rchunks.len());
+                    for (ci, rc) in rchunks.into_iter().enumerate() {
+                        let rem = base_vals.len().saturating_sub(ci * 64);
+                        let full = if rem >= 64 {
+                            u64::MAX
+                        } else if rem == 0 {
+                            0
+                        } else {
+                            (1u64 << (rem as u32)) - 1
+                        };
+                        possible.push(full);
+                        chunks.push(PExpr::Bin {
+                            op: PBinOp::BitDiff,
+                            lhs: Box::new(PExpr::Bits(full)),
+                            rhs: Box::new(rc),
+                        });
+                    }
+                    return Ok(Sym::WideSet {
+                        elem_ty,
+                        domain: base_vals.clone(),
+                        chunks,
+                        possible,
+                        ir_ty: ty,
+                    });
+                }
+                let n_chunks = base_vals.len().div_ceil(64).max(1);
+                let mut chunks = vec![PExpr::Bits(0); n_chunks];
+                let mut possible = vec![0u64; n_chunks];
+                for (bi, bv) in base_vals.iter().enumerate() {
+                    let ci = bi / 64;
+                    let bit = 1u64 << ((bi % 64) as u32);
+                    possible[ci] |= bit;
+                    let term = if let Some(rj) = rdom.iter().position(|v| v == bv) {
+                        let rci = rj / 64;
+                        let rbit = 1u64 << ((rj % 64) as u32);
+                        if (rposs[rci] & rbit) == 0 {
+                            PExpr::Bits(bit)
+                        } else {
+                            let present = PExpr::Bin {
+                                op: PBinOp::Ne,
+                                lhs: Box::new(PExpr::Bin {
+                                    op: PBinOp::BitAnd,
+                                    lhs: Box::new(rchunks[rci].clone()),
+                                    rhs: Box::new(PExpr::Bits(rbit)),
+                                }),
+                                rhs: Box::new(PExpr::Bits(0)),
+                            };
+                            PExpr::If {
+                                cond: Box::new(present),
+                                then: Box::new(PExpr::Bits(0)),
+                                otherwise: Box::new(PExpr::Bits(bit)),
+                            }
+                        }
+                    } else {
+                        PExpr::Bits(bit)
+                    };
+                    chunks[ci] = pexpr_bitor(chunks[ci].clone(), term);
+                }
+                return Ok(Sym::WideSet {
+                    elem_ty,
+                    domain: base_vals.clone(),
+                    chunks,
+                    possible,
+                    ir_ty: ty,
+                });
+            }
+            if matches!(op, BinOp::Diff)
+                && let Sym::WideSet { elem_ty, domain, chunks, possible, ir_ty } = l
+                && let Sym::Const(Value::Set(rvals)) = r
+            {
+                let mut clear_masks = vec![0u64; chunks.len()];
+                for (bi, bv) in domain.iter().enumerate() {
+                    if rvals.iter().any(|rv| rv == bv) {
+                        clear_masks[bi / 64] |= 1u64 << ((bi % 64) as u32);
+                    }
+                }
+                let new_chunks: Vec<PExpr> = chunks
+                    .iter()
+                    .zip(&clear_masks)
+                    .map(|(c, &cm)| if cm == 0 { c.clone() } else { pexpr_bitand(c.clone(), PExpr::Bits(!cm)) })
+                    .collect();
+                let new_possible: Vec<u64> =
+                    possible.iter().zip(&clear_masks).map(|(&p, &cm)| p & !cm).collect();
+                return Ok(Sym::WideSet {
+                    elem_ty: *elem_ty,
+                    domain: domain.clone(),
+                    chunks: new_chunks,
+                    possible: new_possible,
+                    ir_ty: *ir_ty,
                 });
             }
             if matches!(op, BinOp::Diff)
@@ -5168,6 +5299,32 @@ impl<'a> LowerCtx<'a> {
                     "runtime RangeSet outside quantifier domain not supported on GPU yet",
                 ))
             }
+            Builtin::Subsets => {
+                let base_sym = self.lower_expr(&args[0], env, depth + 1)?;
+                match base_sym {
+                    Sym::Const(Value::Set(vals)) => {
+                        if vals.len() > 8 {
+                            return Err(Ineligible::new(format!(
+                                "subsets() over {} elements exceeds GPU limit (8)",
+                                vals.len()
+                            )));
+                        }
+                        let n = vals.len();
+                        let mut subs = Vec::with_capacity(1usize << n);
+                        for mask in 0usize..(1usize << n) {
+                            let mut sub = Vec::new();
+                            for (i, v) in vals.iter().enumerate() {
+                                if (mask & (1usize << i)) != 0 {
+                                    sub.push(v.clone());
+                                }
+                            }
+                            subs.push(canonical_set(sub));
+                        }
+                        Ok(Sym::Const(canonical_set(subs)))
+                    }
+                    _ => Err(Ineligible::new("runtime subsets() is not supported on GPU yet")),
+                }
+            }
             other => Err(Ineligible::new(format!("builtin {other:?} is not supported on GPU yet"))),
         }
     }
@@ -5220,7 +5377,11 @@ impl<'a> LowerCtx<'a> {
                     self.charge_unroll(&item)?;
                     items.push(item);
                 }
-                Ok(Sym::Expr(fold_balanced_bin(op, items, PExpr::Bool(!exists)), ret_ty))
+                let folded = fold_balanced_bin(op, items, PExpr::Bool(!exists));
+                if let PExpr::Bool(b) = folded {
+                    return Ok(Sym::Const(Value::Bool(b)));
+                }
+                Ok(Sym::Expr(folded, ret_ty))
             }
             Domain::Set(set_expr) => {
                 // Fast path: quantifiers over integer ranges. Small constant ranges (<= 64) unroll
@@ -5352,10 +5513,11 @@ impl<'a> LowerCtx<'a> {
                         self.charge_unroll(&item)?;
                         items.push(item);
                     }
-                    return Ok(Sym::Expr(
-                        fold_balanced_bin(op, items, PExpr::Bool(!exists)),
-                        ret_ty,
-                    ));
+                    let folded = fold_balanced_bin(op, items, PExpr::Bool(!exists));
+                    if let PExpr::Bool(b) = folded {
+                        return Ok(Sym::Const(Value::Bool(b)));
+                    }
+                    return Ok(Sym::Expr(folded, ret_ty));
                 }
                 let (elem_ty, dom, chunks, possible) =
                     self.sym_as_set_chunks(&s, set_expr.ty, false)?;
@@ -6234,6 +6396,48 @@ impl<'a> LowerCtx<'a> {
 
     fn sym_to_expr_typed(&self, sym: &Sym, ir_ty: Ty) -> Result<PExpr, Ineligible> {
         match sym {
+            Sym::WideSet { domain, chunks, possible, .. } => {
+                if let Type::Set(elem_ty) = self.program.ty(ir_ty) {
+                    let target_dom = finite_domain(self.program, self.consts, *elem_ty, 64)?;
+                    if domain == &target_dom && chunks.len() == 1 {
+                        return Ok(chunks[0].clone());
+                    }
+                    let mut out = PExpr::Bits(0);
+                    for (bi, bv) in domain.iter().enumerate() {
+                        let ci = bi / 64;
+                        let bit = 1u64 << ((bi % 64) as u32);
+                        if (possible[ci] & bit) == 0 {
+                            continue;
+                        }
+                        let present = PExpr::Bin {
+                            op: PBinOp::Ne,
+                            lhs: Box::new(PExpr::Bin {
+                                op: PBinOp::BitAnd,
+                                lhs: Box::new(chunks[ci].clone()),
+                                rhs: Box::new(PExpr::Bits(bit)),
+                            }),
+                            rhs: Box::new(PExpr::Bits(0)),
+                        };
+                        let mapped = if let Some(ti) = target_dom.iter().position(|d| d == bv) {
+                            PExpr::Bits(1u64 << (ti as u32))
+                        } else {
+                            PExpr::BitSingleton {
+                                idx: Box::new(PExpr::Int(-1)),
+                                domain_len: target_dom.len() as u32,
+                            }
+                        };
+                        out = pexpr_bitor(
+                            out,
+                            PExpr::If {
+                                cond: Box::new(present),
+                                then: Box::new(mapped),
+                                otherwise: Box::new(PExpr::Bits(0)),
+                            },
+                        );
+                    }
+                    return Ok(out);
+                }
+            }
             Sym::Const(Value::Set(vals)) => {
                 if let Type::Set(elem_ty) = self.program.ty(ir_ty) {
                     let dom = finite_domain(self.program, self.consts, *elem_ty, 64)?;
@@ -6456,7 +6660,52 @@ impl<'a> LowerCtx<'a> {
                 }
                 Ok(Sym::Seq { elem_ty: *elem_ty, len: new_len, elems: new_elems })
             }
-            Type::Set(_) => {
+            Type::Set(elem_ty) => {
+                if let (Sym::Const(Value::Set(tv)), Sym::Const(Value::Set(ov))) = (then, otherwise)
+                {
+                    let mut merged = tv.clone();
+                    merged.extend(ov.iter().cloned());
+                    let Value::Set(dom) = canonical_set(merged) else { unreachable!() };
+                    if dom.len() <= MAX_BITSET_ELEMS {
+                        let n_chunks = dom.len().div_ceil(64).max(1);
+                        let mut t_masks = vec![0u64; n_chunks];
+                        let mut o_masks = vec![0u64; n_chunks];
+                        for (i, v) in dom.iter().enumerate() {
+                            let ci = i / 64;
+                            let bit = 1u64 << ((i % 64) as u32);
+                            if tv.binary_search_by(|x| crate::layout::cmp_value(x, v)).is_ok() {
+                                t_masks[ci] |= bit;
+                            }
+                            if ov.binary_search_by(|x| crate::layout::cmp_value(x, v)).is_ok() {
+                                o_masks[ci] |= bit;
+                            }
+                        }
+                        let chunks = t_masks
+                            .iter()
+                            .zip(o_masks.iter())
+                            .map(|(&tm, &om)| {
+                                if tm == om && cond_total {
+                                    PExpr::Bits(tm)
+                                } else {
+                                    PExpr::If {
+                                        cond: Box::new(cond.clone()),
+                                        then: Box::new(PExpr::Bits(tm)),
+                                        otherwise: Box::new(PExpr::Bits(om)),
+                                    }
+                                }
+                            })
+                            .collect();
+                        let possible =
+                            t_masks.iter().zip(o_masks.iter()).map(|(&a, &b)| a | b).collect();
+                        return Ok(Sym::WideSet {
+                            elem_ty: *elem_ty,
+                            domain: dom,
+                            chunks,
+                            possible,
+                            ir_ty: ty,
+                        });
+                    }
+                }
                 let (et, dom, t_chunks, t_poss) = self.sym_as_set_chunks(then, ty, true)?;
                 let (_, odom, o_chunks, o_poss) = self.sym_as_set_chunks(otherwise, ty, true)?;
                 if dom != odom {
