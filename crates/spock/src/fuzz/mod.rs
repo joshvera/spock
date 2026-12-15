@@ -1350,6 +1350,7 @@ fn check_program_differentially(
         } else {
             let smt_opts = SymbolicOptions {
                 solver: match args.solver {
+                    SolverArg::Native => Solver::Native,
                     SolverArg::Z3 => Solver::Z3,
                     SolverArg::Cvc5 => Solver::Cvc5,
                 },
@@ -1400,6 +1401,7 @@ fn check_program_differentially(
         } else {
             let prove_opts = ProveOptions {
                 solver: match args.solver {
+                    SolverArg::Native => Solver::Native,
                     SolverArg::Z3 => Solver::Z3,
                     SolverArg::Cvc5 => Solver::Cvc5,
                 },
