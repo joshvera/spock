@@ -149,7 +149,8 @@ pub(crate) fn lower_declarations(
     file: &ast::File,
     origin: &Origin<'_>,
 ) -> Result<ir::Program, Vec<Diagnostic>> {
-    lower_prepared(file, origin, None, HashMap::new(), None, true).map(|loaded| loaded.program)
+    let file = crate::actors::desugar(file, None)?;
+    lower_prepared(&file, origin, None, HashMap::new(), None, true).map(|loaded| loaded.program)
 }
 
 fn lower_files(
@@ -169,8 +170,9 @@ fn lower_files(
         }
         None => (None, HashMap::new(), None),
     };
-    let model = resolve_model(file, base_model).map_err(one)?;
-    lower_prepared(file, origin, Some(model), bindings, display_name, allow_abstract)
+    let file = crate::actors::desugar(file, base_model)?;
+    let model = resolve_model(&file, base_model).map_err(one)?;
+    lower_prepared(&file, origin, Some(model), bindings, display_name, allow_abstract)
 }
 
 fn lower_prepared(
@@ -2678,6 +2680,10 @@ impl<'a> Lowerer<'a> {
                 let ty = b.ty(LocalId(0));
                 Ok(self.mk(K::Local(LocalId(0)), ty, span))
             }
+            ExprKind::SelfPid => err(span, "`self()` is only allowed inside an `actor`"),
+            ExprKind::Receive { .. } => {
+                err(span, "`receive { .. }` is only allowed inside an `actor`")
+            }
             ExprKind::Path(path) => self.path_expr(b, path, want),
             ExprKind::GenericPath { path, type_args, member } => {
                 let key = self.qualify(path);
@@ -4995,6 +5001,9 @@ impl<'a> Lowerer<'a> {
                         "`require` is a guard of an action; a function has no guards",
                     );
                 }
+                Stmt::Send { span, .. } | Stmt::SendAll { span, .. } => {
+                    return err(*span, "`send` / `send_all` is only allowed inside an `actor`");
+                }
                 Stmt::Let { pattern, ty, value, span } => {
                     let ty = match ty {
                         Some(t) => Some(self.ty(t)?),
@@ -5795,6 +5804,9 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 out.push(StepPrefix::Match(scrutinee, pattern));
+            }
+            Stmt::Send { span, .. } | Stmt::SendAll { span, .. } => {
+                return err(*span, "`send` / `send_all` is only allowed inside an `actor`");
             }
             Stmt::Let { pattern, ty, value, span } => {
                 let want = match ty {
@@ -7614,9 +7626,11 @@ fn missing_field_msg(struct_name: &str, field: &str, fields: &[ir::Field]) -> St
 
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
-        Stmt::Let { span, .. } | Stmt::Require { span, .. } | Stmt::RequireLet { span, .. } => {
-            *span
-        }
+        Stmt::Let { span, .. }
+        | Stmt::Require { span, .. }
+        | Stmt::RequireLet { span, .. }
+        | Stmt::Send { span, .. }
+        | Stmt::SendAll { span, .. } => *span,
     }
 }
 
@@ -7737,7 +7751,16 @@ fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
         | ExprKind::Char(_)
         | ExprKind::Str(_)
         | ExprKind::Hole
+        | ExprKind::SelfPid
         | ExprKind::GenericPath { .. } => {}
+        ExprKind::Receive { arms } => {
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    names_in(g, out);
+                }
+                names_in(&a.body, out);
+            }
+        }
         ExprKind::Tuple(items) | ExprKind::Set(items) | ExprKind::Seq(items) => {
             items.iter().for_each(walk)
         }
@@ -7836,6 +7859,14 @@ fn block_names<'e>(b: &'e ast::Block, out: &mut HashSet<&'e str>) {
             Stmt::Let { value, .. } => names_in(value, out),
             Stmt::Require { cond, .. } => names_in(cond, out),
             Stmt::RequireLet { value, .. } => names_in(value, out),
+            Stmt::Send { target, msg, .. } => {
+                names_in(target, out);
+                names_in(msg, out);
+            }
+            Stmt::SendAll { targets, msg, .. } => {
+                names_in(targets, out);
+                names_in(msg, out);
+            }
         }
     }
     names_in(&b.tail, out);

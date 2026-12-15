@@ -45,7 +45,11 @@ pub(super) fn expr_has_try(e: &Expr) -> bool {
         | ExprKind::Path(_)
         | ExprKind::GenericPath { .. }
         | ExprKind::SelfValue
+        | ExprKind::SelfPid
         | ExprKind::Hole => false,
+        ExprKind::Receive { arms } => arms
+            .iter()
+            .any(|a| a.guard.as_ref().is_some_and(expr_has_try) || expr_has_try(&a.body)),
         ExprKind::Tuple(xs) | ExprKind::Set(xs) | ExprKind::Seq(xs) => xs.iter().any(expr_has_try),
         ExprKind::SetOf { value, binders, filter } => {
             expr_has_try(value)
@@ -109,6 +113,8 @@ pub(super) fn block_has_try(block: &ast::Block) -> bool {
     block.stmts.iter().any(|s| match s {
         Stmt::Let { value, .. } | Stmt::RequireLet { value, .. } => expr_has_try(value),
         Stmt::Require { cond, .. } => expr_has_try(cond),
+        Stmt::Send { target, msg, .. } => expr_has_try(target) || expr_has_try(msg),
+        Stmt::SendAll { targets, msg, .. } => expr_has_try(targets) || expr_has_try(msg),
     }) || expr_has_try(&block.tail)
 }
 
@@ -346,6 +352,9 @@ impl<'a> Lowerer<'a> {
             Stmt::Require { span, .. } | Stmt::RequireLet { span, .. } => {
                 err(*span, "`require` is a guard of an action; a function has no guards")
             }
+            Stmt::Send { span, .. } | Stmt::SendAll { span, .. } => {
+                err(*span, "`send` / `send_all` is only allowed inside an `actor`")
+            }
             Stmt::Let { pattern, ty, value, span } => {
                 let want = match ty {
                     Some(t) => Some(self.ty(t)?),
@@ -577,6 +586,9 @@ impl<'a> Lowerer<'a> {
             Stmt::Require { span, .. } | Stmt::RequireLet { span, .. } => {
                 err(*span, "`require` is a guard of an action; a function has no guards")
             }
+            Stmt::Send { span, .. } | Stmt::SendAll { span, .. } => {
+                err(*span, "`send` / `send_all` is only allowed inside an `actor`")
+            }
             Stmt::Let { pattern, ty, value, span } => {
                 let want_v = match ty {
                     Some(t) => Some(self.ty(t)?),
@@ -703,6 +715,7 @@ fn skip_plain_hoist(e: &Expr) -> bool {
         | ExprKind::Path(_)
         | ExprKind::GenericPath { .. }
         | ExprKind::SelfValue
+        | ExprKind::SelfPid
         | ExprKind::Hole
         | ExprKind::Closure { .. } => true,
         ExprKind::Set(xs) | ExprKind::Seq(xs) => xs.is_empty(),

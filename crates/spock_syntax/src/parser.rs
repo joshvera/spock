@@ -410,6 +410,9 @@ impl Parser {
             Tok::Keyword(Keyword::Struct) => self.struct_item().map(Item::Struct),
             Tok::Keyword(Keyword::Trait) => self.trait_item().map(Item::Trait),
             Tok::Keyword(Keyword::Impl) => self.impl_item().map(Item::Impl),
+            Tok::Ident(word) if word == "actor" => {
+                self.actor_item().map(|a| Item::Actor(Box::new(a)))
+            }
             Tok::Keyword(Keyword::Fn | Keyword::Action) => self.fn_item().map(Item::Fn),
             Tok::Keyword(Keyword::Spec) if *self.peek_at(1) == Tok::Keyword(Keyword::Fn) => {
                 self.fn_item().map(Item::Fn)
@@ -745,6 +748,128 @@ impl Parser {
             ty_args,
             items,
             span: start.to(self.prev_span()),
+        })
+    }
+
+    fn actor_item(&mut self) -> Result<ActorItem> {
+        let start = self.bump().span; // `actor`
+        let name = self.ident("an actor name")?;
+        self.expect(Punct::LParen)?;
+        let state = self.type_expr()?;
+        self.expect(Punct::RParen)?;
+        self.expect(Punct::LBrace)?;
+        let mut init = None;
+        let mut done = None;
+        let mut loop_body = None;
+        let mut methods = Vec::new();
+        while !self.eat(Punct::RBrace) {
+            match self.peek() {
+                Tok::Ident(word) if matches!(word.as_str(), "init" | "done" | "loop") => {
+                    let hook = self.actor_hook()?;
+                    match hook.name.text.as_str() {
+                        "init" => {
+                            if init.is_some() {
+                                return Err(Diagnostic::new(
+                                    hook.span,
+                                    "an actor may declare only one `init`",
+                                ));
+                            }
+                            if hook.has_self {
+                                return Err(Diagnostic::new(
+                                    hook.span,
+                                    "`init()` does not take `self`",
+                                ));
+                            }
+                            init = Some(hook);
+                        }
+                        "done" => {
+                            if done.is_some() {
+                                return Err(Diagnostic::new(
+                                    hook.span,
+                                    "an actor may declare only one `done`",
+                                ));
+                            }
+                            done = Some(hook);
+                        }
+                        "loop" => {
+                            if loop_body.is_some() {
+                                return Err(Diagnostic::new(
+                                    hook.span,
+                                    "an actor may declare only one `loop`",
+                                ));
+                            }
+                            loop_body = Some(hook);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Tok::Keyword(Keyword::Action) => {
+                    methods.push(self.actor_action_item(&state)?);
+                }
+                Tok::Keyword(Keyword::Fn) | Tok::Keyword(Keyword::Spec) => {
+                    methods.push(self.fn_item()?);
+                }
+                _ => {
+                    return Err(self.unexpected("`init`, `done`, `loop`, `action`, `fn`, or `}`"));
+                }
+            }
+        }
+        Ok(ActorItem {
+            name,
+            state,
+            init,
+            done,
+            loop_body,
+            methods,
+            span: start.to(self.prev_span()),
+        })
+    }
+
+    fn actor_hook(&mut self) -> Result<ActorHook> {
+        let name = self.ident("`init`, `done`, or `loop`")?;
+        let start = name.span;
+        self.expect(Punct::LParen)?;
+        let has_self = self.eat_kw(Keyword::SelfValue);
+        self.expect(Punct::RParen)?;
+        let ret = if self.eat(Punct::Arrow) { Some(self.type_expr()?) } else { None };
+        let body = self.block()?;
+        Ok(ActorHook { name, has_self, ret, span: start.to(body.span), body })
+    }
+
+    fn actor_action_item(&mut self, default_ret: &TypeExpr) -> Result<FnItem> {
+        let start = self.span();
+        self.expect_kw(Keyword::Action)?;
+        let name = self.ident("a name")?;
+        let type_params = self.type_params()?;
+        self.expect(Punct::LParen)?;
+        let mut self_param = None;
+        if self.at(Punct::Amp) && *self.peek_at(1) == Tok::Keyword(Keyword::SelfValue) {
+            let amp = self.bump().span;
+            let self_span = self.bump().span;
+            self_param = Some(SelfParam { mode: SelfMode::Borrow, span: amp.to(self_span) });
+            if !self.at(Punct::RParen) {
+                self.expect(Punct::Comma)?;
+            }
+        } else if self.at_kw(Keyword::SelfValue) {
+            let span = self.bump().span;
+            self_param = Some(SelfParam { mode: SelfMode::Move, span });
+            if !self.at(Punct::RParen) {
+                self.expect(Punct::Comma)?;
+            }
+        }
+        let params = self.list(Punct::Comma, Punct::RParen, |p| p.param())?;
+        let ret = if self.eat(Punct::Arrow) { self.type_expr()? } else { default_ret.clone() };
+        let body = self.block()?;
+        Ok(FnItem {
+            is_spec: false,
+            kind: FnKind::Action,
+            name,
+            type_params,
+            self_param,
+            params,
+            ret,
+            span: start.to(body.span),
+            body,
         })
     }
 
@@ -1169,6 +1294,13 @@ impl Parser {
                     let end = self.expect(Punct::Semi)?;
                     stmts.push(Stmt::Require { cond, span: req_start.to(end) });
                     self.depth += COST_STMT;
+                } else if self.is_send_stmt() {
+                    if self.depth + COST_STMT > MAX_EXPR_DEPTH {
+                        return Err(self.too_deep(self.span(), "expression"));
+                    }
+                    let stmt = self.send_stmt()?;
+                    stmts.push(stmt);
+                    self.depth += COST_STMT;
                 } else if self.at(Punct::RBrace) {
                     return Err(Diagnostic::new(self.span(), "a block ends with its value"));
                 } else {
@@ -1176,7 +1308,7 @@ impl Parser {
                     if self.at(Punct::Semi) {
                         return Err(Diagnostic::new(
                             self.span(),
-                            "only `let` and `require` end with `;`: a block ends with its value",
+                            "only `let`, `require`, `send` and `send_all` end with `;`: a block ends with its value",
                         ));
                     }
                     let end = self.expect(Punct::RBrace).map_err(|_| self.unexpected("`}`"))?;
@@ -1497,8 +1629,23 @@ impl Parser {
             }
             Tok::Keyword(Keyword::True) => Ok(expr(ExprKind::Bool(true), self.bump().span)),
             Tok::Keyword(Keyword::False) => Ok(expr(ExprKind::Bool(false), self.bump().span)),
+            Tok::Keyword(Keyword::SelfValue)
+                if *self.peek_at(1) == Tok::Punct(Punct::LParen)
+                    && *self.peek_at(2) == Tok::Punct(Punct::RParen) =>
+            {
+                let start = self.bump().span;
+                self.bump(); // `(`
+                let end = self.bump().span; // `)`
+                Ok(expr(ExprKind::SelfPid, start.to(end)))
+            }
             Tok::Keyword(Keyword::SelfValue) => Ok(expr(ExprKind::SelfValue, self.bump().span)),
             Tok::Punct(Punct::Underscore) => Ok(expr(ExprKind::Hole, self.bump().span)),
+            Tok::Ident(ref name)
+                if name == "receive" && *self.peek_at(1) == Tok::Punct(Punct::LBrace) =>
+            {
+                self.bump();
+                self.receive_expr(start)
+            }
             Tok::Ident(ref name)
                 if name == "random"
                     && matches!(self.peek_at(1), Tok::Ident(_))
@@ -1585,6 +1732,73 @@ impl Parser {
         }
     }
 
+    /// True if the current position is `send(..);` or `send_all(..);`.
+    fn is_send_stmt(&self) -> bool {
+        let is_kw = matches!(self.peek(), Tok::Ident(w) if w == "send" || w == "send_all");
+        if !is_kw || *self.peek_at(1) != Tok::Punct(Punct::LParen) {
+            return false;
+        }
+        let mut depth: usize = 0;
+        let mut i = 1;
+        loop {
+            match self.peek_at(i) {
+                Tok::Punct(Punct::LParen) => depth += 1,
+                Tok::Punct(Punct::RParen) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return *self.peek_at(i + 1) == Tok::Punct(Punct::Semi);
+                    }
+                }
+                Tok::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn send_stmt(&mut self) -> Result<Stmt> {
+        let kw = self.ident("`send` or `send_all`")?;
+        let start = kw.span;
+        self.expect(Punct::LParen)?;
+        let target = self.expr()?;
+        self.expect(Punct::Comma)?;
+        let msg = self.expr()?;
+        self.eat(Punct::Comma);
+        self.expect(Punct::RParen)?;
+        let end = self.expect(Punct::Semi)?;
+        if kw.text == "send_all" {
+            Ok(Stmt::SendAll { targets: target, msg, span: start.to(end) })
+        } else {
+            Ok(Stmt::Send { target, msg, span: start.to(end) })
+        }
+    }
+
+    fn receive_expr(&mut self, start: Span) -> Result<Expr> {
+        self.expect(Punct::LBrace)?;
+        let arms = self.list(Punct::Comma, Punct::RBrace, |p| {
+            let name = p.ident("a message variant name")?;
+            let arm_start = name.span;
+            let params = if p.eat(Punct::LParen) {
+                p.list(Punct::Comma, Punct::RParen, |p| {
+                    let pname = p.ident("a parameter name")?;
+                    let pstart = pname.span;
+                    let ty = if p.eat(Punct::Colon) { Some(p.type_expr()?) } else { None };
+                    let pend = ty.as_ref().map_or(pstart, |t| t.span);
+                    Ok(ReceiveParam { name: pname, ty, span: pstart.to(pend) })
+                })?
+            } else {
+                Vec::new()
+            };
+            let guard = if p.eat_kw(Keyword::If) { Some(p.expr()?) } else { None };
+            p.expect(Punct::FatArrow)?;
+            let body = p.branch()?;
+            let span = arm_start.to(body.span);
+            Ok(ReceiveArm { name, params, guard, body, span })
+        })?;
+        let end = self.prev_span();
+        Ok(Expr { span: start.to(end), kind: ExprKind::Receive { arms } })
+    }
+
     /// An arm's or a branch's body: a block if it starts with `{`, else an expression.
     /// A match arm's body. Braces there start a block, as in Rust, so a set or a map needs
     /// parentheses, and when braces that don't make a block would make one, the error says so.
@@ -1612,7 +1826,7 @@ impl Parser {
     /// After `{` in an expression: a block, a set, a map or a comprehension.
     fn braces(&mut self, start: Span) -> Result<Expr> {
         let expr = |kind, end: Span| Expr { kind, span: start.to(end) };
-        if self.at_kw(Keyword::Let) || self.at_kw(Keyword::Require) {
+        if self.at_kw(Keyword::Let) || self.at_kw(Keyword::Require) || self.is_send_stmt() {
             let block = self.block_rest(start)?;
             return Ok(Expr { span: block.span, kind: ExprKind::Block(block) });
         }

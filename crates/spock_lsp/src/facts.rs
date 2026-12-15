@@ -158,6 +158,18 @@ fn walk_items(file: &ast::File, spans: &mut HashSet<(u32, u32)>) {
                 }
             }
             Item::Struct(_) | Item::Trait(_) => {}
+            Item::Actor(actor) => {
+                walk_type(&actor.state, spans);
+                for hook in [&actor.init, &actor.done, &actor.loop_body].into_iter().flatten() {
+                    if let Some(ret) = &hook.ret {
+                        walk_type(ret, spans);
+                    }
+                    walk_block(&hook.body, spans);
+                }
+                for function in &actor.methods {
+                    walk_block(&function.body, spans);
+                }
+            }
         }
     }
 }
@@ -181,6 +193,14 @@ fn walk_block(block: &ast::Block, spans: &mut HashSet<(u32, u32)>) {
             }
             Stmt::Require { cond, .. } => walk_expr(cond, spans),
             Stmt::RequireLet { value, .. } => walk_expr(value, spans),
+            Stmt::Send { target, msg, .. } => {
+                walk_expr(target, spans);
+                walk_expr(msg, spans);
+            }
+            Stmt::SendAll { targets, msg, .. } => {
+                walk_expr(targets, spans);
+                walk_expr(msg, spans);
+            }
         }
     }
     walk_expr(&block.tail, spans);
@@ -289,7 +309,21 @@ fn walk_expr(expr: &Expr, spans: &mut HashSet<(u32, u32)>) {
         | ast::ExprKind::Str(_)
         | ast::ExprKind::Path(_)
         | ast::ExprKind::SelfValue
+        | ast::ExprKind::SelfPid
         | ast::ExprKind::Hole => {}
+        ast::ExprKind::Receive { arms } => {
+            for arm in arms {
+                for p in &arm.params {
+                    if let Some(ty) = &p.ty {
+                        walk_type(ty, spans);
+                    }
+                }
+                if let Some(g) = &arm.guard {
+                    walk_expr(g, spans);
+                }
+                walk_expr(&arm.body, spans);
+            }
+        }
     }
 }
 

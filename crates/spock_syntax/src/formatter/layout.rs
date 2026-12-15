@@ -287,6 +287,14 @@ impl<'a> Annotator<'a> {
                     self.work.push(Visit::Pattern(pattern));
                     self.work.push(Visit::Expr(value));
                 }
+                Stmt::Send { target, msg, .. } => {
+                    self.work.push(Visit::Expr(target));
+                    self.work.push(Visit::Expr(msg));
+                }
+                Stmt::SendAll { targets, msg, .. } => {
+                    self.work.push(Visit::Expr(targets));
+                    self.work.push(Visit::Expr(msg));
+                }
             }
         }
         self.work.push(Visit::Expr(&block.tail));
@@ -417,6 +425,17 @@ impl<'a> Annotator<'a> {
                     self.boundary(f.span.lo, Break::Blank);
                 }
                 self.work.extend(i.items.iter().map(Visit::Function));
+            }
+            Item::Actor(a) => {
+                self.brace(a.span, Group::Block)?;
+                self.work.push(Visit::Type(&a.state));
+                for hook in [&a.init, &a.done, &a.loop_body].into_iter().flatten() {
+                    if let Some(ret) = &hook.ret {
+                        self.work.push(Visit::Type(ret));
+                    }
+                    self.work.push(Visit::Block(&hook.body));
+                }
+                self.work.extend(a.methods.iter().map(Visit::Function));
             }
             Item::Fn(f) => self.work.push(Visit::Function(f)),
             Item::Spec(s) => {
@@ -583,7 +602,22 @@ impl<'a> Annotator<'a> {
             | ExprKind::Str(_)
             | ExprKind::Path(_)
             | ExprKind::SelfValue
+            | ExprKind::SelfPid
             | ExprKind::Hole => {}
+            ExprKind::Receive { arms } => {
+                self.brace(e.span, Group::Block)?;
+                for arm in arms {
+                    for p in &arm.params {
+                        if let Some(ty) = &p.ty {
+                            self.work.push(Visit::Type(ty));
+                        }
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.work.push(Visit::Expr(g));
+                    }
+                    self.work.push(Visit::Expr(&arm.body));
+                }
+            }
             ExprKind::Int(n) => {
                 if *n < 0 {
                     self.unary(e.span, Punct::Minus)?;

@@ -574,6 +574,21 @@ fn consider_item(item: &Item, offset: u32, found: &mut Option<Hit>) {
                 }
             }
         }
+        Item::Actor(actor) => {
+            if contains(actor.name.span, offset) {
+                remember(found, Hit::Name { path: name_path(&actor.name), span: actor.name.span });
+            }
+            consider_type(&actor.state, offset, found);
+            for hook in [&actor.init, &actor.done, &actor.loop_body].into_iter().flatten() {
+                if let Some(ret) = &hook.ret {
+                    consider_type(ret, offset, found);
+                }
+                consider_block(&hook.body, offset, found);
+            }
+            for function in &actor.methods {
+                consider_fn(function, offset, found);
+            }
+        }
     }
 }
 
@@ -631,6 +646,14 @@ fn consider_block(block: &ast::Block, offset: u32, found: &mut Option<Hit>) {
             }
             ast::Stmt::Require { cond, .. } => consider_expr(cond, offset, found),
             ast::Stmt::RequireLet { value, .. } => consider_expr(value, offset, found),
+            ast::Stmt::Send { target, msg, .. } => {
+                consider_expr(target, offset, found);
+                consider_expr(msg, offset, found);
+            }
+            ast::Stmt::SendAll { targets, msg, .. } => {
+                consider_expr(targets, offset, found);
+                consider_expr(msg, offset, found);
+            }
         }
     }
     consider_expr(&block.tail, offset, found);
@@ -866,6 +889,10 @@ fn block_calls(block: &ast::Block, span: Span) -> bool {
         ast::Stmt::Let { value, .. }
         | ast::Stmt::Require { cond: value, .. }
         | ast::Stmt::RequireLet { value, .. } => expr_calls(value, span),
+        ast::Stmt::Send { target, msg, .. } => expr_calls(target, span) || expr_calls(msg, span),
+        ast::Stmt::SendAll { targets, msg, .. } => {
+            expr_calls(targets, span) || expr_calls(msg, span)
+        }
     }) || expr_calls(&block.tail, span)
 }
 
@@ -896,6 +923,9 @@ fn declaration_text(file: &ast::File, name: &str) -> Option<String> {
         match item {
             Item::Struct(struct_) if struct_.name.text == name => {
                 return Some("Struct.".to_owned());
+            }
+            Item::Actor(actor) if actor.name.text == name => {
+                return Some("Actor.".to_owned());
             }
             Item::Trait(trait_) if trait_.name.text == name => {
                 return Some("Trait.".to_owned());
@@ -947,6 +977,7 @@ fn declaration_span(file: &ast::File, name: &str) -> Option<Span> {
     for item in &file.items {
         match item {
             Item::Struct(s) if s.name.text == name => return Some(s.name.span),
+            Item::Actor(a) if a.name.text == name => return Some(a.name.span),
             Item::Trait(t) if t.name.text == name => return Some(t.name.span),
             Item::Type(t) if t.name.text == name => return Some(t.name.span),
             Item::Const(c) if c.name.text == name => return Some(c.name.span),
@@ -1090,6 +1121,14 @@ fn symbol_of(item: &Item) -> Option<Symbol> {
             span: test.span,
             selection: test.name.span,
             children: Vec::new(),
+        },
+        Item::Actor(actor) => Symbol {
+            name: actor.name.text.clone(),
+            detail: Some("actor".to_owned()),
+            kind: SymbolKind::Struct,
+            span: actor.span,
+            selection: actor.name.span,
+            children: actor.methods.iter().filter_map(fn_symbol).collect(),
         },
     })
 }

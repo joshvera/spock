@@ -8,6 +8,7 @@
 //! [`trace()`] reads a trace of a system's run, typed against a program's model, for the engine
 //! to check (RFD0008).
 
+mod actors;
 mod author;
 mod files;
 mod lower;

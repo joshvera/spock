@@ -36,6 +36,8 @@ fn sexp(e: &Expr) -> String {
             None => path.text(),
         },
         ExprKind::SelfValue => "self".into(),
+        ExprKind::SelfPid => "self()".into(),
+        ExprKind::Receive { arms } => format!("receive({} arms)", arms.len()),
         ExprKind::Hole => "_".into(),
         ExprKind::Tuple(items) => format!("(tuple {})", list(items)),
         ExprKind::Set(items) => format!("(set {})", list(items)),
@@ -367,7 +369,7 @@ fn errors_say_what_to_write() {
     assert_eq!(error("fn f() { 1 }"), "f needs a result type: `-> Bool`");
     assert_eq!(
         error("fn f() -> Int { 1; }"),
-        "only `let` and `require` end with `;`: a block ends with its value"
+        "only `let`, `require`, `send` and `send_all` end with `;`: a block ends with its value"
     );
     assert_eq!(error("fn f() -> Bool { a < b < c }"), "comparisons don't chain: add parentheses");
     assert_eq!(error("struct S { x: Int y: Int }"), "expected `,` or `}`, found `y`");
@@ -387,7 +389,7 @@ fn errors_say_what_to_write() {
     // A block that doesn't parse otherwise keeps its own error.
     assert_eq!(
         error("fn f(o: Option<Int>) -> Int { match o { Some(v) => { v; }, None => 0 } }"),
-        "only `let` and `require` end with `;`: a block ends with its value"
+        "only `let`, `require`, `send` and `send_all` end with `;`: a block ends with its value"
     );
     assert_eq!(
         error("model bug extends fixed { const X = 1; }"),
@@ -591,4 +593,95 @@ use base::voting {
     assert!(formatted.contains("use base::net::{Rpc, GoodRpc as G};"), "{formatted}");
     assert!(formatted.contains("use base::net::*;"), "{formatted}");
     assert_eq!(spock_syntax::format(&formatted).expect("idempotent"), formatted);
+}
+
+#[test]
+fn actors_parse_and_format() {
+    let src = r#"type RM;
+
+type TMPhase =
+    | Collecting
+    | Committed
+    | Aborted
+
+type RMPhase =
+    | Working
+    | Prepared
+    | RMCommitted
+    | RMAborted
+
+struct TMState {
+    phase: TMPhase,
+    prepared: Set<RM>,
+}
+
+struct RMState {
+    phase: RMPhase,
+}
+
+actor TM(TMState) {
+    init() {
+        TMState { phase: Collecting, prepared: {} }
+    }
+
+    done(self) {
+        self.phase == Committed || self.phase == Aborted
+    }
+
+    action commit(self) {
+        require all rm: RM { rm in self.prepared };
+        send_all(RM, Commit);
+        TMState { ..self, phase: Committed }
+    }
+
+    loop(self) {
+        any {
+            receive {
+                Prepared(rm: RM) => TMState { ..self, prepared: self.prepared | {rm} },
+            },
+            self.commit(),
+        }
+    }
+}
+
+actor ResourceManager(RMState) {
+    init() {
+        RMState { phase: Working }
+    }
+
+    done(self) {
+        self.phase == RMCommitted || self.phase == RMAborted
+    }
+
+    loop(self) {
+        if self.phase == Working {
+            any {
+                {
+                    send(tm, Prepared(self()));
+                    RMState { phase: Prepared }
+                },
+                RMState { phase: RMAborted },
+            }
+        } else {
+            receive {
+                Commit => RMState { phase: RMCommitted },
+                Abort => RMState { phase: RMAborted },
+            }
+        }
+    }
+}
+"#;
+    let file = parse(src).expect("actor spec parses");
+    assert!(
+        file.items
+            .iter()
+            .any(|i| matches!(i, spock_syntax::ast::Item::Actor(a) if a.name.text == "TM"))
+    );
+    assert!(file.items.iter().any(
+        |i| matches!(i, spock_syntax::ast::Item::Actor(a) if a.name.text == "ResourceManager")
+    ));
+    let formatted = spock_syntax::format(src).expect("actor spec formats");
+    let reformatted = spock_syntax::format(&formatted).expect("format is idempotent");
+    assert_eq!(formatted, reformatted);
+    parse(&formatted).expect("formatted actor spec re-parses");
 }

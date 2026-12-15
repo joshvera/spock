@@ -741,6 +741,44 @@ today; install the rest directly from `https://github.com/leostera/spock`:
 | **Kotlin / JVM** | `spock-trace` + `spock-junit5` (`SpockDrive`, `DstCtl`) | Clone & run `./gradlew :spock-trace:publishToMavenLocal :spock-junit5:publishToMavenLocal` in `plugins/maven/` |
 | **C# / .NET** | `Spock.Trace` + `Spock.Xunit` (`SpockDrive`, `DstCtl`) | Clone & `dotnet pack` or `dotnet add reference` to `plugins/nuget/Spock.Trace` |
 
+## Actors & Configurable Mailboxes
+
+Message-passing protocols can be written with contextual `actor` declarations (RFD0026) that
+desugar to standard Spock structs and actions before type checking and IR lowering:
+
+```rust
+actor ResourceManager(RMState) {
+    init() { RMState { phase: Working } }
+    done(self) { self.phase == RMCommitted || self.phase == RMAborted }
+    loop(self) {
+        if self.phase == Working {
+            send(tm, Prepared(self()));
+            RMState { phase: Prepared }
+        } else {
+            receive {
+                Commit => RMState { phase: RMCommitted },
+                Abort => RMState { phase: RMAborted },
+            }
+        }
+    }
+}
+
+struct TwoPhase { tm: TM, rms: Map<RM, ResourceManager> }
+```
+
+- `self` is the actor's local state; `self()` is its PID inside a `Map<Id, Actor>` pool;
+  `send(target, Msg(..))` and `send_all(Id, Msg(..))` are structurally typed against the
+  target actor's `receive` arms.
+- Composing actors as fields of any `struct S` synthesizes `S::init`, `S::next`, and `S::done`
+  (auto-wired to `terminal` when any actor declares `done(self)`).
+- Configure transport semantics per `model` via `mailbox = [...]` (defaults: `[Ordered, RepeatsAllowed, Ephemeral]`):
+  - Ordering: `Ordered` (FIFO), `Selective` (BEAM-style oldest-matching), `Unordered`
+  - Multiplicity: `RepeatsAllowed` (e.g. `[1, 1, 1]`), `Deduplicated`
+  - Durability: `Ephemeral` (cleared on `done`/crash), `Durable` (persists across crashes)
+  - Optional capacity: `Cap(N)`
+- Inject network/node faults per `model` via `faults = [drop, duplicate, reorder, crash]`
+  (automatically marked `hidden` for trace validation).
+
 ## Coming from TLA+
 
 | TLA+ | spock |

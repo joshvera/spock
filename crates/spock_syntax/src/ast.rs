@@ -40,6 +40,7 @@ pub enum Item {
     Struct(StructItem),
     Trait(TraitItem),
     Impl(ImplItem),
+    Actor(Box<ActorItem>),
     Fn(FnItem),
     Spec(SpecItem),
     Model(ModelItem),
@@ -55,6 +56,7 @@ impl Item {
             Item::Struct(i) => i.span,
             Item::Trait(i) => i.span,
             Item::Impl(i) => i.span,
+            Item::Actor(i) => i.span,
             Item::Fn(i) => i.span,
             Item::Spec(i) => i.span,
             Item::Model(i) => i.span,
@@ -429,6 +431,46 @@ pub struct Block {
     pub span: Span,
 }
 
+/// `actor Room(RoomState) { init() { .. } done(self) { .. } loop(self) { .. } }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorItem {
+    pub name: Ident,
+    pub state: TypeExpr,
+    pub init: Option<ActorHook>,
+    pub done: Option<ActorHook>,
+    pub loop_body: Option<ActorHook>,
+    pub methods: Vec<FnItem>,
+    pub span: Span,
+}
+
+/// A lifecycle hook inside an `actor`: `init() { .. }`, `done(self) { .. }`, or `loop(self) { .. }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorHook {
+    pub name: Ident,
+    pub has_self: bool,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// One parameter in a `receive` arm: `rm: RM` or `rm`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveParam {
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+/// One arm of `receive { Variant(x: T, ..) [if guard] => body }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveArm {
+    pub name: Ident,
+    pub params: Vec<ReceiveParam>,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
     /// `let pattern: T = value;`.
@@ -438,6 +480,10 @@ pub enum Stmt {
     /// `require let pattern = value;`: a guard that `value` matches `pattern`, binding its
     /// names for the rest of the block.
     RequireLet { pattern: Pattern, value: Expr, span: Span },
+    /// `send(target, msg);`: enqueue `msg` into `target`'s mailbox (inside an `actor`).
+    Send { target: Expr, msg: Expr, span: Span },
+    /// `send_all(targets, msg);`: broadcast `msg` to all targets in a type or set (inside an `actor`).
+    SendAll { targets: Expr, msg: Expr, span: Span },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -463,6 +509,12 @@ pub enum ExprKind {
         member: Option<Ident>,
     },
     SelfValue,
+    /// `self()`: the current actor's own PID inside an `actor` block.
+    SelfPid,
+    /// `receive { Variant(x: T, ..) [if guard] => body, .. }` inside an `actor` block.
+    Receive {
+        arms: Vec<ReceiveArm>,
+    },
     /// `_`: a value a trace doesn't know (RFD0008). A spec has no use for it.
     Hole,
     /// `(a, b)`.
@@ -759,6 +811,14 @@ fn push_block(work: &mut Vec<DropNode>, mut block: Block) {
                 push_pattern(work, pattern);
                 push_expr(work, value);
             }
+            Stmt::Send { target, msg, .. } => {
+                push_expr(work, target);
+                push_expr(work, msg);
+            }
+            Stmt::SendAll { targets, msg, .. } => {
+                push_expr(work, targets);
+                push_expr(work, msg);
+            }
         }
     }
     push_expr(work, *block.tail);
@@ -806,7 +866,21 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
         | ExprKind::Str(_)
         | ExprKind::Path(_)
         | ExprKind::SelfValue
+        | ExprKind::SelfPid
         | ExprKind::Hole => {}
+        ExprKind::Receive { arms } => {
+            for arm in arms {
+                for p in arm.params {
+                    if let Some(ty) = p.ty {
+                        push_type(work, ty);
+                    }
+                }
+                if let Some(g) = arm.guard {
+                    push_expr(work, g);
+                }
+                push_expr(work, arm.body);
+            }
+        }
         ExprKind::Tuple(v) | ExprKind::Set(v) | ExprKind::Seq(v) => {
             push_exprs(work, v);
         }
@@ -964,6 +1038,7 @@ impl Drop for Expr {
                 | ExprKind::Str(_)
                 | ExprKind::Path(_)
                 | ExprKind::SelfValue
+                | ExprKind::SelfPid
                 | ExprKind::Hole
         ) {
             drop_iter(DropNode::Expr(std::mem::replace(&mut self.kind, ExprKind::SelfValue)));
