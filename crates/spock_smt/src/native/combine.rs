@@ -461,8 +461,10 @@ impl CombinedTheory {
     }
 
     fn mark_shared_bv(&mut self, term: TermId, sink: &mut dyn ClauseSink) {
-        if matches!(self.arena.sort(self.arena.term_sort(term)), Sort::BitVec(_))
-            && self.shared_bv_set.insert(term)
+        if matches!(
+            self.arena.sort(self.arena.term_sort(term)),
+            Sort::BitVec(_) | Sort::FloatingPoint { .. }
+        ) && self.shared_bv_set.insert(term)
         {
             self.shared_bv_terms.push(term);
             self.blast_bv(term, sink);
@@ -489,7 +491,9 @@ impl CombinedTheory {
                 self.mark_shared_numeric(term, sink);
                 n
             }
-            Term::BvConst { .. } => self.euf.ensure_node(term, true),
+            Term::BvConst { .. } | Term::FpConst { .. } | Term::RoundingModeConst(_) => {
+                self.euf.ensure_node(term, true)
+            }
             Term::BvToNat(_) => {
                 let n = self.euf.ensure_node(term, false);
                 self.mark_shared_numeric(term, sink);
@@ -1170,6 +1174,50 @@ impl CombinedTheory {
                 }
                 lit
             }
+            Term::FpPred { op, arg } => {
+                let Sort::FloatingPoint { eb, sb } = *self.arena.sort(self.arena.term_sort(arg))
+                else {
+                    return self.true_lit.not();
+                };
+                let ab = self.blast_bv(arg, sink);
+                let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                let lit = crate::native::fp::blast_fp_pred(
+                    op,
+                    &ab,
+                    eb,
+                    sb,
+                    self.true_lit,
+                    &mut adapter,
+                );
+                let max_v = adapter.max_var;
+                if max_v > 0 {
+                    self.ensure_hook_slot(max_v);
+                }
+                lit
+            }
+            Term::FpCmp { op, lhs, rhs } => {
+                let Sort::FloatingPoint { eb, sb } = *self.arena.sort(self.arena.term_sort(lhs))
+                else {
+                    return self.true_lit.not();
+                };
+                let lb = self.blast_bv(lhs, sink);
+                let rb = self.blast_bv(rhs, sink);
+                let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                let lit = crate::native::fp::blast_fp_cmp(
+                    op,
+                    &lb,
+                    &rb,
+                    eb,
+                    sb,
+                    self.true_lit,
+                    &mut adapter,
+                );
+                let max_v = adapter.max_var;
+                if max_v > 0 {
+                    self.ensure_hook_slot(max_v);
+                }
+                lit
+            }
             // Atomic Boolean variable or Boolean-valued application (`select(set, k)`, `p(x)`):
             _ => {
                 let out = Lit::pos(sink.fresh_var());
@@ -1281,12 +1329,222 @@ impl CombinedTheory {
                     return out;
                 }
             }
+            Term::FpConst { eb, sb, bits } => {
+                let c = crate::native::fp::canonicalize_fp(&bits, eb, sb);
+                BvBlaster::const_bits(&c, eb + sb, self.true_lit)
+            }
+            Term::FpFromParts { sign, exp, sig, eb, sb } => {
+                let sb_bits = self.blast_bv(sig, sink);
+                let eb_bits = self.blast_bv(exp, sink);
+                let s_bits = self.blast_bv(sign, sink);
+                let mut raw = Vec::with_capacity((eb + sb) as usize);
+                raw.extend_from_slice(&sb_bits);
+                raw.extend_from_slice(&eb_bits);
+                raw.extend_from_slice(&s_bits);
+                let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                let is_nan = crate::native::fp::blast_fp_pred(
+                    crate::native::ast::FpPredOp::IsNan,
+                    &raw,
+                    eb,
+                    sb,
+                    self.true_lit,
+                    &mut adapter,
+                );
+                let nan_bv = BvBlaster::const_bits(
+                    &crate::native::fp::fp_canonical_nan(eb, sb),
+                    eb + sb,
+                    self.true_lit,
+                );
+                let out: Vec<Lit> = raw
+                    .iter()
+                    .zip(nan_bv.iter())
+                    .map(|(&ri, &ni)| BvBlaster::mk_ite(is_nan, ni, ri, self.true_lit, &mut adapter))
+                    .collect();
+                let max_v = adapter.max_var;
+                if max_v > 0 {
+                    self.ensure_hook_slot(max_v);
+                }
+                out
+            }
+            Term::FpUnary { op, arg, .. } => {
+                let Sort::FloatingPoint { eb: in_eb, sb: in_sb } =
+                    *self.arena.sort(self.arena.term_sort(arg))
+                else {
+                    return BvBlaster::const_bits(&BigInt::ZERO, width, self.true_lit);
+                };
+                let a = self.blast_bv(arg, sink);
+                let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                let out = crate::native::fp::blast_fp_unary(
+                    op,
+                    &a,
+                    in_eb,
+                    in_sb,
+                    self.true_lit,
+                    &mut adapter,
+                );
+                let max_v = adapter.max_var;
+                if max_v > 0 {
+                    self.ensure_hook_slot(max_v);
+                }
+                out
+            }
+            Term::FpBinary { op, lhs, rhs, eb, sb } => {
+                let a = self.blast_bv(lhs, sink);
+                let b = self.blast_bv(rhs, sink);
+                let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                let out = crate::native::fp::blast_fp_binary(
+                    op,
+                    &a,
+                    &b,
+                    eb,
+                    sb,
+                    self.true_lit,
+                    &mut adapter,
+                );
+                let max_v = adapter.max_var;
+                if max_v > 0 {
+                    self.ensure_hook_slot(max_v);
+                }
+                out
+            }
+            Term::FpFromBv { arg, eb, sb, signed, unsigned } => {
+                let bv = self.blast_bv(arg, sink);
+                let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                let out = if let Some(rm) = signed {
+                    crate::native::fp::blast_bv_to_fp(
+                        &bv,
+                        true,
+                        rm,
+                        eb,
+                        sb,
+                        self.true_lit,
+                        &mut adapter,
+                    )
+                } else if let Some(rm) = unsigned {
+                    crate::native::fp::blast_bv_to_fp(
+                        &bv,
+                        false,
+                        rm,
+                        eb,
+                        sb,
+                        self.true_lit,
+                        &mut adapter,
+                    )
+                } else {
+                    let is_nan = crate::native::fp::blast_fp_pred(
+                        crate::native::ast::FpPredOp::IsNan,
+                        &bv,
+                        eb,
+                        sb,
+                        self.true_lit,
+                        &mut adapter,
+                    );
+                    let nan_bv = BvBlaster::const_bits(
+                        &crate::native::fp::fp_canonical_nan(eb, sb),
+                        eb + sb,
+                        self.true_lit,
+                    );
+                    bv.iter()
+                        .zip(nan_bv.iter())
+                        .map(|(&ri, &ni)| {
+                            BvBlaster::mk_ite(is_nan, ni, ri, self.true_lit, &mut adapter)
+                        })
+                        .collect()
+                };
+                let max_v = adapter.max_var;
+                if max_v > 0 {
+                    self.ensure_hook_slot(max_v);
+                }
+                out
+            }
+            Term::FpFromReal { rm, arg, eb, sb } => {
+                if let Some(r) = eval_const_rat_term(&self.arena, arg) {
+                    let bits = crate::native::fp::round_exact_rat_to_fp(&r, false, eb, sb, rm);
+                    BvBlaster::const_bits(&bits, eb + sb, self.true_lit)
+                } else {
+                    // Exact symbolic conversion for `(to_fp rm (to_real int_expr))` via 65-bit
+                    // signed BV (covers every Spock `i64` without double rounding!).
+                    let int_src = match self.arena.term(arg).clone() {
+                        Term::ToReal(inner) => Some(inner),
+                        _ if self.arena.term_sort(arg) == self.arena.int_sort => Some(arg),
+                        _ => None,
+                    };
+                    if let Some(int_t) = int_src {
+                        let bv65_sort = self.arena.intern_sort(Sort::BitVec(65));
+                        let int_bv_t = self
+                            .arena
+                            .intern_term(Term::IntToBv { arg: int_t, width: 65 }, bv65_sort);
+                        let bv = self.blast_bv(int_bv_t, sink);
+                        let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                        let out = crate::native::fp::blast_bv_to_fp(
+                            &bv,
+                            true,
+                            rm,
+                            eb,
+                            sb,
+                            self.true_lit,
+                            &mut adapter,
+                        );
+                        let max_v = adapter.max_var;
+                        if max_v > 0 {
+                            self.ensure_hook_slot(max_v);
+                        }
+                        out
+                    } else {
+                        self.note_unsupported("symbolic real to_fp conversion");
+                        let mut out = Vec::with_capacity(width as usize);
+                        for _ in 0..width {
+                            let v = sink.fresh_var();
+                            self.ensure_hook_slot(v);
+                            out.push(Lit::pos(v));
+                        }
+                        let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                        crate::native::fp::emit_canonical_nan_constraint(
+                            &out,
+                            eb,
+                            sb,
+                            self.true_lit,
+                            &mut adapter,
+                        );
+                        let max_v = adapter.max_var;
+                        if max_v > 0 {
+                            self.ensure_hook_slot(max_v);
+                        }
+                        out
+                    }
+                }
+            }
+            Term::FpToBv { .. } => {
+                self.note_unsupported("fp.to_bv");
+                let mut out = Vec::with_capacity(width as usize);
+                for _ in 0..width {
+                    let v = sink.fresh_var();
+                    self.ensure_hook_slot(v);
+                    out.push(Lit::pos(v));
+                }
+                out
+            }
             Term::App { .. } | Term::Select(..) | Term::SeqNth(..) => {
                 let mut out = Vec::with_capacity(width as usize);
                 for _ in 0..width {
                     let v = sink.fresh_var();
                     self.ensure_hook_slot(v);
                     out.push(Lit::pos(v));
+                }
+                if let Sort::FloatingPoint { eb, sb } = *self.arena.sort(self.arena.term_sort(term))
+                {
+                    let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                    crate::native::fp::emit_canonical_nan_constraint(
+                        &out,
+                        eb,
+                        sb,
+                        self.true_lit,
+                        &mut adapter,
+                    );
+                    let max_v = adapter.max_var;
+                    if max_v > 0 {
+                        self.ensure_hook_slot(max_v);
+                    }
                 }
                 self.bv.bits.insert(term, out.clone());
                 self.register_term(term, sink);
@@ -1298,6 +1556,21 @@ impl CombinedTheory {
                     let v = sink.fresh_var();
                     self.ensure_hook_slot(v);
                     out.push(Lit::pos(v));
+                }
+                if let Sort::FloatingPoint { eb, sb } = *self.arena.sort(self.arena.term_sort(term))
+                {
+                    let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                    crate::native::fp::emit_canonical_nan_constraint(
+                        &out,
+                        eb,
+                        sb,
+                        self.true_lit,
+                        &mut adapter,
+                    );
+                    let max_v = adapter.max_var;
+                    if max_v > 0 {
+                        self.ensure_hook_slot(max_v);
+                    }
                 }
                 out
             }
@@ -1336,7 +1609,7 @@ impl CombinedTheory {
             self.eq_to_lit.insert((a, b), out);
             return out;
         }
-        if matches!(self.arena.sort(sort), Sort::BitVec(_)) {
+        if matches!(self.arena.sort(sort), Sort::BitVec(_) | Sort::FloatingPoint { .. }) {
             let ab = self.blast_bv(a, sink);
             let bb = self.blast_bv(b, sink);
             let mut adapter = BvSinkAdapter { sink, max_var: 0 };
@@ -2274,6 +2547,47 @@ impl TheorySolver for CombinedTheory {
         }
 
         TheoryAction::Consistent
+    }
+}
+
+fn eval_const_rat_term(arena: &TermArena, term: TermId) -> Option<BigRat> {
+    match arena.term(term).clone() {
+        Term::IntConst(n) => Some(BigRat::from_bigint(n)),
+        Term::RealConst(r) => Some(r),
+        Term::ToReal(a) => eval_const_rat_term(arena, a),
+        Term::Neg(a) => Some(eval_const_rat_term(arena, a)?.negate()),
+        Term::Abs(a) => Some(eval_const_rat_term(arena, a)?.abs()),
+        Term::Add(args) => {
+            let mut acc = BigRat::ZERO;
+            for a in args {
+                acc = acc.add_ref(&eval_const_rat_term(arena, a)?);
+            }
+            Some(acc)
+        }
+        Term::Sub(args) => {
+            let mut acc = eval_const_rat_term(arena, *args.first()?)?;
+            for &a in &args[1..] {
+                acc = acc.sub_ref(&eval_const_rat_term(arena, a)?);
+            }
+            Some(acc)
+        }
+        Term::Mul(args) => {
+            let mut acc = BigRat::ONE;
+            for a in args {
+                acc = acc.mul_ref(&eval_const_rat_term(arena, a)?);
+            }
+            Some(acc)
+        }
+        Term::RealDiv(a, b) => {
+            let ra = eval_const_rat_term(arena, a)?;
+            let rb = eval_const_rat_term(arena, b)?;
+            if rb.is_zero() {
+                None
+            } else {
+                Some(ra.div_ref(&rb))
+            }
+        }
+        _ => None,
     }
 }
 

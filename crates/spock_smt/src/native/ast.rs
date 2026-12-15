@@ -50,6 +50,8 @@ pub enum Sort {
     Int,
     Real,
     BitVec(u32),
+    FloatingPoint { eb: u32, sb: u32 },
+    RoundingMode,
     String,
     Seq(SortId),
     Array(SortId, SortId),
@@ -137,6 +139,65 @@ pub enum BvCmpOp {
     Comp,
 }
 
+/// IEEE-754 rounding mode (`RoundingMode` sort in SMT-LIB2 `QF_FP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoundingMode {
+    /// Round to nearest, ties to even (`RNE` / `roundNearestTiesToEven`).
+    Rne,
+    /// Round to nearest, ties away from zero (`RNA` / `roundNearestTiesToAway`).
+    Rna,
+    /// Round toward +infinity (`RTP` / `roundTowardPositive`).
+    Rtp,
+    /// Round toward -infinity (`RTN` / `roundTowardNegative`).
+    Rtn,
+    /// Round toward zero (`RTZ` / `roundTowardZero`).
+    Rtz,
+}
+
+/// Unary IEEE-754 floating-point predicate returning `Bool`.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpPredOp {
+    IsNan,
+    IsInf,
+    IsZero,
+    IsNormal,
+    IsSubnormal,
+    IsPos,
+    IsNeg,
+}
+
+/// Binary IEEE-754 floating-point comparison returning `Bool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpCmpOp {
+    Eq,
+    Lt,
+    Leq,
+    Gt,
+    Geq,
+}
+
+/// Unary IEEE-754 floating-point operator returning a `FloatingPoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpUnaryOp {
+    Neg,
+    Abs,
+    Sqrt(RoundingMode),
+    RoundToIntegral(RoundingMode),
+    ToFp { eb: u32, sb: u32, rm: RoundingMode },
+}
+
+/// Binary IEEE-754 floating-point operator returning a `FloatingPoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpBinOp {
+    Add(RoundingMode),
+    Sub(RoundingMode),
+    Mul(RoundingMode),
+    Div(RoundingMode),
+    Min,
+    Max,
+}
+
 /// Hash-consed SMT-LIB2 term.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Term {
@@ -182,6 +243,19 @@ pub enum Term {
     BvToNat(TermId),
     /// Integer modulo `2^width` to fixed-width bit-vector conversion (`(_ int2bv width)`).
     IntToBv { arg: TermId, width: u32 },
+
+    // Theory of IEEE-754 Floating-Point Arithmetic (`QF_FP`)
+    RoundingModeConst(RoundingMode),
+    FpConst { eb: u32, sb: u32, bits: BigInt },
+    FpFromParts { sign: TermId, exp: TermId, sig: TermId, eb: u32, sb: u32 },
+    FpPred { op: FpPredOp, arg: TermId },
+    FpCmp { op: FpCmpOp, lhs: TermId, rhs: TermId },
+    FpUnary { op: FpUnaryOp, arg: TermId, eb: u32, sb: u32 },
+    FpBinary { op: FpBinOp, lhs: TermId, rhs: TermId, eb: u32, sb: u32 },
+    FpFromReal { rm: RoundingMode, arg: TermId, eb: u32, sb: u32 },
+    FpFromBv { arg: TermId, eb: u32, sb: u32, signed: Option<RoundingMode>, unsigned: Option<RoundingMode> },
+    FpToBv { rm: RoundingMode, arg: TermId, width: u32, signed: bool },
+    FpToReal(TermId),
 
     // Theory of Arrays
     Select(TermId, TermId),
@@ -304,6 +378,8 @@ impl TermArena {
             Sort::Int => "Int".to_owned(),
             Sort::Real => "Real".to_owned(),
             Sort::BitVec(w) => format!("(_ BitVec {w})"),
+            Sort::FloatingPoint { eb, sb } => format!("(_ FloatingPoint {eb} {sb})"),
+            Sort::RoundingMode => "RoundingMode".to_owned(),
             Sort::String => "String".to_owned(),
             Sort::Seq(e) => format!("(Seq {})", self.format_sort(*e)),
             Sort::Array(k, v) => format!("(Array {} {})", self.format_sort(*k), self.format_sort(*v)),

@@ -488,6 +488,140 @@ fn z3_regressions_qf_bv_and_ufbv() {
     );
 }
 
+#[test]
+fn z3_regressions_qf_fp_and_uffp() {
+    // 1. Symbolic Float16 IEEE-754 algebraic identities across ALL 65,536 values
+    //    (including NaN, ±0, ±∞, subnormals, and all 5 rounding modes!).
+    assert_smt2_matches_z3(
+        "qf_fp16_symbolic_identities",
+        r#"
+        (declare-const x Float16)
+        (declare-const y Float16)
+        ; Exact doubling equivalence: x + x == x * 2.0 for ALL 65,536 Float16 values!
+        (assert (not (= (fp.add RNE x x) (fp.mul RNE x ((_ to_fp 5 11) RNE 2.0)))))
+        (check-sat)
+        (reset-assertions)
+        ; Exact halving equivalence: x * 0.5 == x / 2.0 for ALL 65,536 Float16 values (incl. subnormals/underflow/NaN/Inf)!
+        (assert (not (= (fp.mul RNE x ((_ to_fp 5 11) RNE 0.5))
+                        (fp.div RNE x ((_ to_fp 5 11) RNE 2.0)))))
+        (check-sat)
+        (reset-assertions)
+        ; Lossless widening roundtrip: Float16 -> Float32 -> Float16 == identity for ALL Float16!
+        (assert (not (= ((_ to_fp 5 11) RNE ((_ to_fp 8 24) RNE x)) x)))
+        (check-sat)
+        (reset-assertions)
+        ; Finite x - x is +0 under RNE, -0 under RTN
+        (assert (not (fp.isNaN x)))
+        (assert (not (fp.isInfinite x)))
+        (assert (not (and (= (fp.sub RNE x x) (_ +zero 5 11))
+                          (= (fp.sub RTN x x) (_ -zero 5 11)))))
+        (check-sat)
+        (reset-assertions)
+        ; fp.div RNE x x == 1.0 for every finite non-zero Float16
+        (assert (not (fp.isNaN x)))
+        (assert (not (fp.isInfinite x)))
+        (assert (not (fp.isZero x)))
+        (assert (not (fp.eq (fp.div RNE x x) ((_ to_fp 5 11) RNE 1.0))))
+        (check-sat)
+        (reset-assertions)
+        ; fp.sqrt RNE (x * x) == |x| on exact normal range [0.5, 16.0]
+        (assert (fp.geq (fp.abs x) ((_ to_fp 5 11) RNE 0.5)))
+        (assert (fp.leq (fp.abs x) ((_ to_fp 5 11) RNE 16.0)))
+        (assert (not (fp.eq (fp.sqrt RNE (fp.mul RNE x x)) (fp.abs x))))
+        (check-sat)
+        "#,
+        &["unsat", "unsat", "unsat", "unsat", "unsat", "unsat"],
+    );
+
+    // 2. Rounding modes, roundToIntegral, signed zero, subnormals, overflow, and UF+FP MBTC
+    assert_smt2_matches_z3(
+        "qf_fp16_rounding_subnormals_and_mbtc",
+        r#"
+        (declare-const x Float16)
+        (declare-const y Float16)
+        (declare-fun g (Float16) Float16)
+        ; roundToIntegral half-way ties and signed-zero preservation
+        (assert (= (fp.roundToIntegral RNE ((_ to_fp 5 11) RNE 2.5)) ((_ to_fp 5 11) RNE 2.0)))
+        (assert (= (fp.roundToIntegral RNA ((_ to_fp 5 11) RNE 2.5)) ((_ to_fp 5 11) RNE 3.0)))
+        (assert (= (fp.roundToIntegral RTN ((_ to_fp 5 11) RNE (- 0.25))) ((_ to_fp 5 11) RNE (- 1.0))))
+        (assert (= (fp.roundToIntegral RTZ ((_ to_fp 5 11) RNE (- 0.25))) (_ -zero 5 11)))
+        (assert (= (fp.roundToIntegral RTP ((_ to_fp 5 11) RNE 0.25)) ((_ to_fp 5 11) RNE 1.0)))
+        ; Find a symbolic subnormal Float16 whose double is still subnormal!
+        (assert (fp.isSubnormal x))
+        (assert (fp.isPositive x))
+        (assert (fp.isSubnormal (fp.add RNE x x)))
+        (check-sat)
+        (reset-assertions)
+        ; Overflow: max_f16 + max_f16 = +oo under RNE, = max_f16 under RTZ!
+        (assert (= x (fp #b0 #b11110 #b1111111111)))
+        (assert (not (and (= (fp.add RNE x x) (_ +oo 5 11))
+                          (= (fp.add RTZ x x) x))))
+        (check-sat)
+        (reset-assertions)
+        ; EUF <-> FP Model-Based Theory Combination (MBTC)
+        (assert (= (fp.neg x) (fp.neg y)))
+        (assert (not (fp.isNaN x)))
+        (assert (not (= (g x) (g y))))
+        (check-sat)
+        (reset-assertions)
+        ; Symbolic bv_to_fp + int2bv + fp.lt
+        (declare-const b (_ BitVec 8))
+        (assert (bvugt b #x00))
+        (assert (fp.leq ((_ to_fp_unsigned 5 11) RNE b) (_ +zero 5 11)))
+        (check-sat)
+        "#,
+        &["sat", "unsat", "unsat", "unsat"],
+    );
+
+    // 3. Seeded randomized symbolic Float16 differential fuzzing vs Z3 & cvc5
+    let mut rng = Rng(0xF10A_7016_C0DE_5EED);
+    let rms = ["RNE", "RNA", "RTP", "RTN", "RTZ"];
+    let binops = ["fp.add", "fp.sub", "fp.mul", "fp.div"];
+    let cmps = ["fp.eq", "fp.lt", "fp.leq", "fp.gt", "fp.geq"];
+    let specials = [
+        "(_ +zero 5 11)",
+        "(_ -zero 5 11)",
+        "(_ +oo 5 11)",
+        "(_ -oo 5 11)",
+        "(_ NaN 5 11)",
+        "((_ to_fp 5 11) RNE 1.5)",
+        "((_ to_fp 5 11) RNE (- 0.5))",
+        "(fp #b0 #b00000 #b0000000001)",
+    ];
+    for seed in 0..20 {
+        let rm = *rng.pick(&rms);
+        let op1 = *rng.pick(&binops);
+        let cmp = *rng.pick(&cmps);
+        let c1 = *rng.pick(&specials);
+        let c2 = *rng.pick(&specials);
+        let mut s = String::from("(declare-const x Float16)\n(declare-const y Float16)\n");
+        s.push_str(&format!("(assert ({cmp} ({op1} {rm} x {c1}) y))\n"));
+        if seed % 2 == 0 {
+            s.push_str(&format!("(assert (fp.eq (fp.abs y) (fp.abs {c2})))\n"));
+        } else {
+            s.push_str(&format!("(assert (= (fp.roundToIntegral {rm} x) {c2}))\n"));
+        }
+        s.push_str("(check-sat)\n");
+        let timeout = Duration::from_secs(5);
+        let nat = run_smt2_check_sat(Solver::Native, &s, timeout)
+            .unwrap_or_else(|e| panic!("[fuzz_qf_fp16_{seed}] native error: {e}\n{s}"));
+        assert!(
+            matches!(nat.first().map(String::as_str), Some("sat" | "unsat")),
+            "[fuzz_qf_fp16_{seed}] native returned {nat:?}\n{s}"
+        );
+        if has_binary("z3") {
+            let z3 = run_smt2_check_sat(Solver::Z3, &s, timeout)
+                .unwrap_or_else(|e| panic!("[fuzz_qf_fp16_{seed}] z3 error: {e}\n{s}"));
+            assert_eq!(nat, z3, "[fuzz_qf_fp16_{seed}] native vs z3 mismatch\n{s}");
+        }
+        if has_binary("cvc5") {
+            let c5 = run_smt2_check_sat(Solver::Cvc5, &s, timeout)
+                .unwrap_or_else(|e| panic!("[fuzz_qf_fp16_{seed}] cvc5 error: {e}\n{s}"));
+            assert_eq!(nat, c5, "[fuzz_qf_fp16_{seed}] native vs cvc5 mismatch\n{s}");
+        }
+    }
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {

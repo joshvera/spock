@@ -538,10 +538,11 @@ impl BvBlaster {
         out
     }
 
-    /// Returns the bit-width if `term` has `Sort::BitVec(w)`.
+    /// Returns the bit-width if `term` has `Sort::BitVec(w)` or `Sort::FloatingPoint { eb, sb }`.
     pub fn bv_width(arena: &TermArena, term: TermId) -> Option<u32> {
         match *arena.sort(arena.term_sort(term)) {
             Sort::BitVec(w) => Some(w),
+            Sort::FloatingPoint { eb, sb } => Some(eb + sb),
             _ => None,
         }
     }

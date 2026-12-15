@@ -13,6 +13,7 @@ pub mod bv;
 pub mod cert;
 pub mod combine;
 pub mod euf;
+pub mod fp;
 pub mod lia;
 pub mod model;
 pub mod parser;

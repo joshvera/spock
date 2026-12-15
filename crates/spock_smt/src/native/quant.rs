@@ -219,6 +219,47 @@ fn subst_rec(
             let sa = subst_rec(arena, arg, subst, memo);
             arena.intern_term(Term::IntToBv { arg: sa, width }, sort)
         }
+        Term::RoundingModeConst(_) | Term::FpConst { .. } => term,
+        Term::FpFromParts { sign, exp, sig, eb, sb } => {
+            let ss = subst_rec(arena, sign, subst, memo);
+            let se = subst_rec(arena, exp, subst, memo);
+            let sf = subst_rec(arena, sig, subst, memo);
+            arena.intern_term(Term::FpFromParts { sign: ss, exp: se, sig: sf, eb, sb }, sort)
+        }
+        Term::FpPred { op, arg } => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::FpPred { op, arg: sa }, sort)
+        }
+        Term::FpCmp { op, lhs, rhs } => {
+            let sl = subst_rec(arena, lhs, subst, memo);
+            let sr = subst_rec(arena, rhs, subst, memo);
+            arena.intern_term(Term::FpCmp { op, lhs: sl, rhs: sr }, sort)
+        }
+        Term::FpUnary { op, arg, eb, sb } => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::FpUnary { op, arg: sa, eb, sb }, sort)
+        }
+        Term::FpBinary { op, lhs, rhs, eb, sb } => {
+            let sl = subst_rec(arena, lhs, subst, memo);
+            let sr = subst_rec(arena, rhs, subst, memo);
+            arena.intern_term(Term::FpBinary { op, lhs: sl, rhs: sr, eb, sb }, sort)
+        }
+        Term::FpFromReal { rm, arg, eb, sb } => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::FpFromReal { rm, arg: sa, eb, sb }, sort)
+        }
+        Term::FpFromBv { arg, eb, sb, signed, unsigned } => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::FpFromBv { arg: sa, eb, sb, signed, unsigned }, sort)
+        }
+        Term::FpToBv { rm, arg, width, signed } => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::FpToBv { rm, arg: sa, width, signed }, sort)
+        }
+        Term::FpToReal(arg) => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::FpToReal(sa), sort)
+        }
         Term::StrFromCode(c) => {
             let sc = subst_rec(arena, c, subst, memo);
             arena.intern_term(Term::StrFromCode(sc), sort)
@@ -917,6 +958,17 @@ pub fn model_val_to_term(
         ModelVal::Bv { value, width } => {
             let bvs = arena.intern_sort(Sort::BitVec(*width));
             Some(arena.intern_term(Term::BvConst { value: value.clone(), width: *width }, bvs))
+        }
+        ModelVal::Fp { eb, sb, bits } => {
+            let fps = arena.intern_sort(Sort::FloatingPoint { eb: *eb, sb: *sb });
+            Some(arena.intern_term(
+                Term::FpConst { eb: *eb, sb: *sb, bits: bits.clone() },
+                fps,
+            ))
+        }
+        ModelVal::Rm(rm) => {
+            let rms = arena.intern_sort(Sort::RoundingMode);
+            Some(arena.intern_term(Term::RoundingModeConst(*rm), rms))
         }
         ModelVal::Str(s) => Some(arena.mk_str(s.clone())),
         ModelVal::Seq(esort, elems) => {

@@ -19,6 +19,8 @@ pub enum ModelVal {
     Int(BigInt),
     Real(BigRat),
     Bv { value: BigInt, width: u32 },
+    Fp { eb: u32, sb: u32, bits: BigInt },
+    Rm(crate::native::ast::RoundingMode),
     Str(String),
     Seq(SortId, Vec<ModelVal>),
     Uninterpreted(String),
@@ -64,6 +66,20 @@ impl ModelVal {
                 }
             }
             ModelVal::Bv { value, width } => Sexp::Atom(value.to_bv_smt2(*width)),
+            ModelVal::Fp { eb, sb, bits } => {
+                let s = crate::native::fp::format_fp_smt2(bits, *eb, *sb);
+                crate::sexp::parse_one(&s).map(|(e, _)| e).unwrap_or(Sexp::Atom(s))
+            }
+            ModelVal::Rm(rm) => Sexp::Atom(
+                match rm {
+                    crate::native::ast::RoundingMode::Rne => "RNE",
+                    crate::native::ast::RoundingMode::Rna => "RNA",
+                    crate::native::ast::RoundingMode::Rtp => "RTP",
+                    crate::native::ast::RoundingMode::Rtn => "RTN",
+                    crate::native::ast::RoundingMode::Rtz => "RTZ",
+                }
+                .to_owned(),
+            ),
             ModelVal::Str(s) => Sexp::Atom(encode_smt_string_atom(s)),
             ModelVal::Seq(elem_sort, elems) => {
                 if elems.is_empty() {
@@ -206,6 +222,13 @@ fn sort_to_sexp(arena: &TermArena, sort: SortId) -> Sexp {
             Sexp::Atom("BitVec".to_owned()),
             Sexp::Atom(w.to_string()),
         ]),
+        Sort::FloatingPoint { eb, sb } => Sexp::List(vec![
+            Sexp::Atom("_".to_owned()),
+            Sexp::Atom("FloatingPoint".to_owned()),
+            Sexp::Atom(eb.to_string()),
+            Sexp::Atom(sb.to_string()),
+        ]),
+        Sort::RoundingMode => Sexp::Atom("RoundingMode".to_owned()),
         Sort::Seq(e) => Sexp::List(vec![Sexp::Atom("Seq".to_owned()), sort_to_sexp(arena, *e)]),
         Sort::Array(k, v) => Sexp::List(vec![
             Sexp::Atom("Array".to_owned()),
@@ -299,16 +322,16 @@ impl Model {
             }
         }
 
-        // Seed concrete bit-vector values into EUF class roots BEFORE bottom-up container
-        // resolution so `Struct`/`Tuple`/`Option`/`Array`/`Seq` containing `BitVec` fields
-        // immediately inherit exact bit-vector values.
+        // Seed concrete bit-vector & floating-point values into EUF class roots BEFORE bottom-up
+        // container resolution so `Struct`/`Tuple`/`Option`/`Array`/`Seq` containing `BitVec` or
+        // `FloatingPoint` fields immediately inherit exact values.
         for (&tid, (v, w)) in bv_vals {
             if let Some(node) = euf.node_of(tid) {
                 let root = euf.find(node);
                 builder
                     .class_vals
                     .entry(root)
-                    .or_insert_with(|| ModelVal::Bv { value: v.clone(), width: *w });
+                    .or_insert_with(|| bv_or_fp_val(arena, tid, v, *w));
             }
         }
 
@@ -419,7 +442,7 @@ impl Model {
                     ModelVal::Real(r.clone())
                 }
             } else if let Some((v, w)) = bv_vals.get(&tid) {
-                ModelVal::Bv { value: v.clone(), width: *w }
+                bv_or_fp_val(arena, tid, v, *w)
             } else {
                 continue;
             };
@@ -461,14 +484,14 @@ impl Model {
         model
     }
 
-    /// Installs bit-blasted `BitVec` term values into `term_vals` and `var_vals`.
+    /// Installs bit-blasted `BitVec` and `FloatingPoint` term values into `term_vals` and `var_vals`.
     pub fn apply_bv_values(
         &mut self,
         arena: &TermArena,
         bv_vals: &FxHashMap<TermId, (BigInt, u32)>,
     ) {
         for (&tid, (val, width)) in bv_vals {
-            let mv = ModelVal::Bv { value: val.clone(), width: *width };
+            let mv = bv_or_fp_val(arena, tid, val, *width);
             self.term_vals.insert(tid, mv.clone());
             if let Term::Var { name, .. } = arena.term(tid) {
                 self.var_vals.insert(name.clone(), mv);
@@ -1431,6 +1454,149 @@ impl Model {
                     _ => BigInt::ZERO,
                 };
                 ModelVal::Bv { value: crate::native::bv::mask_bv(&n, *width), width: *width }
+            }
+            Term::RoundingModeConst(rm) => ModelVal::Rm(*rm),
+            Term::FpConst { eb, sb, bits } => ModelVal::Fp {
+                eb: *eb,
+                sb: *sb,
+                bits: crate::native::fp::canonicalize_fp(bits, *eb, *sb),
+            },
+            Term::FpFromParts { sign, exp, sig, eb, sb } => {
+                let sv = match self.eval_with_env(arena, *sign, env) {
+                    ModelVal::Bv { value, .. } => value,
+                    _ => BigInt::ZERO,
+                };
+                let ev = match self.eval_with_env(arena, *exp, env) {
+                    ModelVal::Bv { value, .. } => value,
+                    _ => BigInt::ZERO,
+                };
+                let fv = match self.eval_with_env(arena, *sig, env) {
+                    ModelVal::Bv { value, .. } => value,
+                    _ => BigInt::ZERO,
+                };
+                ModelVal::Fp {
+                    eb: *eb,
+                    sb: *sb,
+                    bits: crate::native::fp::fp_from_parts(&sv, &ev, &fv, *eb, *sb),
+                }
+            }
+            Term::FpPred { op, arg } => {
+                let (eb, sb, bits) = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Fp { eb, sb, bits } => (eb, sb, bits),
+                    _ => (5, 11, BigInt::ZERO),
+                };
+                ModelVal::Bool(crate::native::fp::eval_fp_pred(*op, &bits, eb, sb))
+            }
+            Term::FpCmp { op, lhs, rhs } => {
+                let (eb, sb, lb) = match self.eval_with_env(arena, *lhs, env) {
+                    ModelVal::Fp { eb, sb, bits } => (eb, sb, bits),
+                    _ => (5, 11, BigInt::ZERO),
+                };
+                let rb = match self.eval_with_env(arena, *rhs, env) {
+                    ModelVal::Fp { bits, .. } => bits,
+                    _ => BigInt::ZERO,
+                };
+                ModelVal::Bool(crate::native::fp::eval_fp_cmp(*op, &lb, &rb, eb, sb))
+            }
+            Term::FpUnary { op, arg, eb, sb } => {
+                let (in_eb, in_sb, bits) = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Fp { eb, sb, bits } => (eb, sb, bits),
+                    _ => (*eb, *sb, BigInt::ZERO),
+                };
+                ModelVal::Fp {
+                    eb: *eb,
+                    sb: *sb,
+                    bits: crate::native::fp::eval_fp_unary(*op, &bits, in_eb, in_sb),
+                }
+            }
+            Term::FpBinary { op, lhs, rhs, eb, sb } => {
+                let lb = match self.eval_with_env(arena, *lhs, env) {
+                    ModelVal::Fp { bits, .. } => bits,
+                    _ => BigInt::ZERO,
+                };
+                let rb = match self.eval_with_env(arena, *rhs, env) {
+                    ModelVal::Fp { bits, .. } => bits,
+                    _ => BigInt::ZERO,
+                };
+                ModelVal::Fp {
+                    eb: *eb,
+                    sb: *sb,
+                    bits: crate::native::fp::eval_fp_binary(*op, &lb, &rb, *eb, *sb),
+                }
+            }
+            Term::FpFromReal { rm, arg, eb, sb } => {
+                let r = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Real(r) => r,
+                    ModelVal::Int(n) => BigRat::from_bigint(n),
+                    _ => BigRat::ZERO,
+                };
+                ModelVal::Fp {
+                    eb: *eb,
+                    sb: *sb,
+                    bits: crate::native::fp::round_exact_rat_to_fp(&r, false, *eb, *sb, *rm),
+                }
+            }
+            Term::FpFromBv { arg, eb, sb, signed, unsigned } => {
+                let (bv, w) = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Bv { value, width } => (value, width),
+                    _ => (BigInt::ZERO, *eb + *sb),
+                };
+                let bits = if let Some(rm) = signed {
+                    let u = crate::native::bv::mask_bv(&bv, w);
+                    let val = if w > 0 && u.bit(w - 1) {
+                        u.sub_ref(&crate::native::bv::pow2(w))
+                    } else {
+                        u
+                    };
+                    crate::native::fp::round_exact_rat_to_fp(
+                        &BigRat::from_bigint(val),
+                        false,
+                        *eb,
+                        *sb,
+                        *rm,
+                    )
+                } else if let Some(rm) = unsigned {
+                    let u = crate::native::bv::mask_bv(&bv, w);
+                    crate::native::fp::round_exact_rat_to_fp(
+                        &BigRat::from_bigint(u),
+                        false,
+                        *eb,
+                        *sb,
+                        *rm,
+                    )
+                } else {
+                    crate::native::fp::canonicalize_fp(&bv, *eb, *sb)
+                };
+                ModelVal::Fp { eb: *eb, sb: *sb, bits }
+            }
+            Term::FpToBv { rm, arg, width, signed } => {
+                let (eb, sb, bits) = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Fp { eb, sb, bits } => (eb, sb, bits),
+                    _ => (5, 11, BigInt::ZERO),
+                };
+                let val = crate::native::fp::eval_fp_to_bv(*rm, &bits, eb, sb, *width, *signed)
+                    .unwrap_or_else(|| {
+                        if let Some(ModelVal::Bv { value, .. }) = self.term_vals.get(&term) {
+                            value.clone()
+                        } else {
+                            BigInt::ZERO
+                        }
+                    });
+                ModelVal::Bv { value: val, width: *width }
+            }
+            Term::FpToReal(arg) => {
+                let (eb, sb, bits) = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Fp { eb, sb, bits } => (eb, sb, bits),
+                    _ => (5, 11, BigInt::ZERO),
+                };
+                let r = crate::native::fp::fp_to_exact_rat(&bits, eb, sb).unwrap_or_else(|| {
+                    if let Some(ModelVal::Real(r)) = self.term_vals.get(&term) {
+                        r.clone()
+                    } else {
+                        BigRat::ZERO
+                    }
+                });
+                ModelVal::Real(r)
             }
             Term::Var { name, sort } => env
                 .get(name)
@@ -2517,12 +2683,22 @@ pub fn default_val_for_sort(arena: &TermArena, sort: SortId) -> ModelVal {
     default_val_rec(arena, sort, 0)
 }
 
+fn bv_or_fp_val(arena: &TermArena, tid: TermId, val: &BigInt, width: u32) -> ModelVal {
+    if let Sort::FloatingPoint { eb, sb } = *arena.sort(arena.term_sort(tid)) {
+        ModelVal::Fp { eb, sb, bits: crate::native::fp::canonicalize_fp(val, eb, sb) }
+    } else {
+        ModelVal::Bv { value: val.clone(), width }
+    }
+}
+
 fn default_val_rec(arena: &TermArena, sort: SortId, depth: u32) -> ModelVal {
     match arena.sort(sort).clone() {
         Sort::Bool => ModelVal::Bool(false),
         Sort::Int => ModelVal::Int(BigInt::ZERO),
         Sort::Real => ModelVal::Real(BigRat::ZERO),
         Sort::BitVec(w) => ModelVal::Bv { value: BigInt::ZERO, width: w },
+        Sort::FloatingPoint { eb, sb } => ModelVal::Fp { eb, sb, bits: BigInt::ZERO },
+        Sort::RoundingMode => ModelVal::Rm(crate::native::ast::RoundingMode::Rne),
         Sort::String => ModelVal::Str(String::new()),
         Sort::Seq(e) => ModelVal::Seq(e, Vec::new()),
         Sort::Uninterpreted(name) => ModelVal::Uninterpreted(format!("{name}!val!0")),

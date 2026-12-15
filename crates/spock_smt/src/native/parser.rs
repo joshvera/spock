@@ -3,8 +3,8 @@
 use rustc_hash::FxHashMap;
 
 use crate::native::ast::{
-    BvBinOp, BvCmpOp, BvUnaryOp, CtorDef, DatatypeDef, DefinedFun, RawSexp, Sort, SortId, Term,
-    TermArena, TermId,
+    BvBinOp, BvCmpOp, BvUnaryOp, CtorDef, DatatypeDef, DefinedFun, FpBinOp, FpCmpOp, FpPredOp,
+    FpUnaryOp, RawSexp, RoundingMode, Sort, SortId, Term, TermArena, TermId,
 };
 use crate::native::rational::{BigInt, BigRat};
 
@@ -451,13 +451,20 @@ fn parse_dt_ctors(arena: &mut TermArena, ctor_list: &[RawSexp]) -> Result<Vec<Ct
 /// Parses an SMT-LIB2 sort expression.
 pub fn parse_sort(arena: &mut TermArena, sexp: &RawSexp) -> Result<SortId, String> {
     match sexp {
-        RawSexp::Atom(name) => {
-            if let Some(&id) = arena.named_sorts.get(name.as_str()) {
-                Ok(id)
-            } else {
-                Err(format!("unknown sort `{name}`"))
+        RawSexp::Atom(name) => match name.as_str() {
+            "Float16" => Ok(arena.intern_sort(Sort::FloatingPoint { eb: 5, sb: 11 })),
+            "Float32" => Ok(arena.intern_sort(Sort::FloatingPoint { eb: 8, sb: 24 })),
+            "Float64" => Ok(arena.intern_sort(Sort::FloatingPoint { eb: 11, sb: 53 })),
+            "Float128" => Ok(arena.intern_sort(Sort::FloatingPoint { eb: 15, sb: 113 })),
+            "RoundingMode" => Ok(arena.intern_sort(Sort::RoundingMode)),
+            _ => {
+                if let Some(&id) = arena.named_sorts.get(name.as_str()) {
+                    Ok(id)
+                } else {
+                    Err(format!("unknown sort `{name}`"))
+                }
             }
-        }
+        },
         RawSexp::Str(s) => Err(format!("unexpected string literal `{s}` in sort")),
         RawSexp::List(items) => {
             let head = items
@@ -480,6 +487,19 @@ pub fn parse_sort(arena: &mut TermArena, sexp: &RawSexp) -> Result<SortId, Strin
                         .and_then(|s| s.parse::<u32>().ok())
                         .ok_or_else(|| format!("invalid BitVec width in {sexp:?}"))?;
                     Ok(arena.intern_sort(Sort::BitVec(w)))
+                }
+                "_" if items.len() == 4 && items[1].as_atom() == Some("FloatingPoint") => {
+                    let eb = items[2]
+                        .as_atom()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|&v| v >= 2)
+                        .ok_or_else(|| format!("invalid FloatingPoint eb in {sexp:?}"))?;
+                    let sb = items[3]
+                        .as_atom()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|&v| v >= 2)
+                        .ok_or_else(|| format!("invalid FloatingPoint sb in {sexp:?}"))?;
+                    Ok(arena.intern_sort(Sort::FloatingPoint { eb, sb }))
                 }
                 _ => Err(format!("unsupported sort `{sexp:?}`")),
             }
@@ -527,6 +547,10 @@ fn parse_atom(
         return Ok(arena.intern_term(Term::BvConst { value: val, width }, sort));
     }
     // Numeric literal (integer or decimal)
+    if let Some(rm) = parse_rounding_mode_atom(a) {
+        let sort = arena.intern_sort(Sort::RoundingMode);
+        return Ok(arena.intern_term(Term::RoundingModeConst(rm), sort));
+    }
     if let Some(first) = a.as_bytes().first()
         && first.is_ascii_digit()
     {
@@ -587,7 +611,8 @@ fn parse_list(
             parse_term(arena, &rest[0], env)
         }
 
-        // Indexed constants: `(_ bvN W)`
+        // Indexed constants: `(_ bvN W)` and FP specials `(_ +zero eb sb)`, `(_ -zero eb sb)`,
+        // `(_ +oo eb sb)`, `(_ -oo eb sb)`, `(_ NaN eb sb)`.
         "_" => {
             if rest.len() == 2
                 && let Some(bv) = rest[0].as_atom().and_then(|s| s.strip_prefix("bv"))
@@ -596,6 +621,26 @@ fn parse_list(
                 let val = BigInt::parse_dec(bv)?;
                 let sort = arena.intern_sort(Sort::BitVec(w));
                 return Ok(arena.intern_term(Term::BvConst { value: val, width: w }, sort));
+            }
+            if rest.len() == 3
+                && let Some(kind) = rest[0].as_atom()
+                && let Some(eb) = rest[1].as_atom().and_then(|s| s.parse::<u32>().ok())
+                && let Some(sb) = rest[2].as_atom().and_then(|s| s.parse::<u32>().ok())
+                && eb >= 2
+                && sb >= 2
+            {
+                let bits = match kind {
+                    "+zero" => Some(crate::native::fp::fp_zero(false, eb, sb)),
+                    "-zero" => Some(crate::native::fp::fp_zero(true, eb, sb)),
+                    "+oo" => Some(crate::native::fp::fp_inf(false, eb, sb)),
+                    "-oo" => Some(crate::native::fp::fp_inf(true, eb, sb)),
+                    "NaN" => Some(crate::native::fp::fp_canonical_nan(eb, sb)),
+                    _ => None,
+                };
+                if let Some(bits) = bits {
+                    let sort = arena.intern_sort(Sort::FloatingPoint { eb, sb });
+                    return Ok(arena.intern_term(Term::FpConst { eb, sb, bits }, sort));
+                }
             }
             Err(format!("unsupported indexed identifier `(_ {rest:?})`"))
         }
@@ -1164,6 +1209,138 @@ fn parse_list(
             Ok(arena.mk_ite(is_neg, neg_val, nat))
         }
 
+        // Theory of IEEE-754 Floating-Point Arithmetic (`QF_FP`)
+        "fp" => {
+            check_arity("fp", rest, 3)?;
+            let sign = parse_term(arena, &rest[0], env)?;
+            let exp = parse_term(arena, &rest[1], env)?;
+            let sig = parse_term(arena, &rest[2], env)?;
+            let (Sort::BitVec(1), Sort::BitVec(eb), Sort::BitVec(frac_bits)) = (
+                arena.sort(arena.term_sort(sign)).clone(),
+                arena.sort(arena.term_sort(exp)).clone(),
+                arena.sort(arena.term_sort(sig)).clone(),
+            ) else {
+                return Err("fp expects BitVec(1), BitVec(eb), BitVec(sb-1)".to_owned());
+            };
+            let sb = frac_bits + 1;
+            let sort = arena.intern_sort(Sort::FloatingPoint { eb, sb });
+            if let (
+                Term::BvConst { value: sv, .. },
+                Term::BvConst { value: ev, .. },
+                Term::BvConst { value: fv, .. },
+            ) = (
+                arena.term(sign).clone(),
+                arena.term(exp).clone(),
+                arena.term(sig).clone(),
+            ) {
+                let bits = crate::native::fp::fp_from_parts(&sv, &ev, &fv, eb, sb);
+                return Ok(arena.intern_term(Term::FpConst { eb, sb, bits }, sort));
+            }
+            Ok(arena.intern_term(Term::FpFromParts { sign, exp, sig, eb, sb }, sort))
+        }
+        "fp.isNaN" | "fp.isInfinite" | "fp.isZero" | "fp.isNormal" | "fp.isSubnormal"
+        | "fp.isPositive" | "fp.isNegative" => {
+            check_arity(head, rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            if !matches!(arena.sort(arena.term_sort(a)), Sort::FloatingPoint { .. }) {
+                return Err(format!("{head} expects a FloatingPoint operand"));
+            }
+            let op = match head {
+                "fp.isNaN" => FpPredOp::IsNan,
+                "fp.isInfinite" => FpPredOp::IsInf,
+                "fp.isZero" => FpPredOp::IsZero,
+                "fp.isNormal" => FpPredOp::IsNormal,
+                "fp.isSubnormal" => FpPredOp::IsSubnormal,
+                "fp.isPositive" => FpPredOp::IsPos,
+                "fp.isNegative" => FpPredOp::IsNeg,
+                _ => unreachable!(),
+            };
+            Ok(arena.intern_term(Term::FpPred { op, arg: a }, arena.bool_sort))
+        }
+        "fp.eq" | "fp.lt" | "fp.leq" | "fp.gt" | "fp.geq" => {
+            if rest.len() < 2 {
+                return Err(format!("{head} expects at least 2 operands"));
+            }
+            let op = match head {
+                "fp.eq" => FpCmpOp::Eq,
+                "fp.lt" => FpCmpOp::Lt,
+                "fp.leq" => FpCmpOp::Leq,
+                "fp.gt" => FpCmpOp::Gt,
+                "fp.geq" => FpCmpOp::Geq,
+                _ => unreachable!(),
+            };
+            let mut parsed = Vec::with_capacity(rest.len());
+            for r in rest {
+                parsed.push(parse_term(arena, r, env)?);
+            }
+            let mut pairs = Vec::with_capacity(parsed.len() - 1);
+            for w in parsed.windows(2) {
+                pairs.push(
+                    arena.intern_term(Term::FpCmp { op, lhs: w[0], rhs: w[1] }, arena.bool_sort),
+                );
+            }
+            Ok(arena.mk_and(pairs))
+        }
+        "fp.neg" | "fp.abs" => {
+            check_arity(head, rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let sort = arena.term_sort(a);
+            let Sort::FloatingPoint { eb, sb } = *arena.sort(sort) else {
+                return Err(format!("{head} expects a FloatingPoint operand"));
+            };
+            let op = if head == "fp.neg" { FpUnaryOp::Neg } else { FpUnaryOp::Abs };
+            Ok(arena.intern_term(Term::FpUnary { op, arg: a, eb, sb }, sort))
+        }
+        "fp.sqrt" | "fp.roundToIntegral" => {
+            check_arity(head, rest, 2)?;
+            let rm = parse_rm_term(arena, &rest[0], env)?;
+            let a = parse_term(arena, &rest[1], env)?;
+            let sort = arena.term_sort(a);
+            let Sort::FloatingPoint { eb, sb } = *arena.sort(sort) else {
+                return Err(format!("{head} expects a FloatingPoint operand"));
+            };
+            let op = if head == "fp.sqrt" {
+                FpUnaryOp::Sqrt(rm)
+            } else {
+                FpUnaryOp::RoundToIntegral(rm)
+            };
+            Ok(arena.intern_term(Term::FpUnary { op, arg: a, eb, sb }, sort))
+        }
+        "fp.add" | "fp.sub" | "fp.mul" | "fp.div" => {
+            check_arity(head, rest, 3)?;
+            let rm = parse_rm_term(arena, &rest[0], env)?;
+            let a = parse_term(arena, &rest[1], env)?;
+            let b = parse_term(arena, &rest[2], env)?;
+            let sort = arena.term_sort(a);
+            let Sort::FloatingPoint { eb, sb } = *arena.sort(sort) else {
+                return Err(format!("{head} expects FloatingPoint operands"));
+            };
+            let op = match head {
+                "fp.add" => FpBinOp::Add(rm),
+                "fp.sub" => FpBinOp::Sub(rm),
+                "fp.mul" => FpBinOp::Mul(rm),
+                "fp.div" => FpBinOp::Div(rm),
+                _ => unreachable!(),
+            };
+            Ok(arena.intern_term(Term::FpBinary { op, lhs: a, rhs: b, eb, sb }, sort))
+        }
+        "fp.min" | "fp.max" => {
+            check_arity(head, rest, 2)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let b = parse_term(arena, &rest[1], env)?;
+            let sort = arena.term_sort(a);
+            let Sort::FloatingPoint { eb, sb } = *arena.sort(sort) else {
+                return Err(format!("{head} expects FloatingPoint operands"));
+            };
+            let op = if head == "fp.min" { FpBinOp::Min } else { FpBinOp::Max };
+            Ok(arena.intern_term(Term::FpBinary { op, lhs: a, rhs: b, eb, sb }, sort))
+        }
+        "fp.to_real" => {
+            check_arity("fp.to_real", rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            Ok(arena.intern_term(Term::FpToReal(a), arena.real_sort))
+        }
+
         // Qualified identifier as term `(as seq.empty (Seq T))`
         "as" => {
             if rest.len() == 2
@@ -1336,6 +1513,69 @@ fn parse_compound_head(
             let arg = parse_term(arena, &args_sexp[0], env)?;
             let sort = arena.intern_sort(Sort::BitVec(w));
             Ok(arena.intern_term(Term::IntToBv { arg, width: w }, sort))
+        }
+        // `((_ to_fp eb sb) x)` (BV bit-reinterpret) or `((_ to_fp eb sb) rm x)` (FP/Real/BV -> FP)
+        "_" if head_list.len() == 4
+            && matches!(head_list[1].as_atom(), Some("to_fp" | "to_fp_unsigned")) =>
+        {
+            let is_unsigned = head_list[1].as_atom() == Some("to_fp_unsigned");
+            let eb: u32 = head_list[2]
+                .as_atom()
+                .and_then(|s| s.parse().ok())
+                .filter(|&v| v >= 2)
+                .ok_or("to_fp eb must be >= 2")?;
+            let sb: u32 = head_list[3]
+                .as_atom()
+                .and_then(|s| s.parse().ok())
+                .filter(|&v| v >= 2)
+                .ok_or("to_fp sb must be >= 2")?;
+            let sort = arena.intern_sort(Sort::FloatingPoint { eb, sb });
+            if !is_unsigned && args_sexp.len() == 1 {
+                let arg = parse_term(arena, &args_sexp[0], env)?;
+                return Ok(arena.intern_term(
+                    Term::FpFromBv { arg, eb, sb, signed: None, unsigned: None },
+                    sort,
+                ));
+            }
+            check_arity("to_fp", args_sexp, 2)?;
+            let rm = parse_rm_term(arena, &args_sexp[0], env)?;
+            let arg = parse_term(arena, &args_sexp[1], env)?;
+            match arena.sort(arena.term_sort(arg)).clone() {
+                Sort::FloatingPoint { .. } if !is_unsigned => Ok(arena.intern_term(
+                    Term::FpUnary { op: FpUnaryOp::ToFp { eb, sb, rm }, arg, eb, sb },
+                    sort,
+                )),
+                Sort::BitVec(_) => Ok(arena.intern_term(
+                    Term::FpFromBv {
+                        arg,
+                        eb,
+                        sb,
+                        signed: if is_unsigned { None } else { Some(rm) },
+                        unsigned: if is_unsigned { Some(rm) } else { None },
+                    },
+                    sort,
+                )),
+                Sort::Real | Sort::Int if !is_unsigned => {
+                    Ok(arena.intern_term(Term::FpFromReal { rm, arg, eb, sb }, sort))
+                }
+                other => Err(format!("unsupported to_fp operand sort {other:?}")),
+            }
+        }
+        // `((_ fp.to_sbv w) rm x)` / `((_ fp.to_ubv w) rm x)`
+        "_" if head_list.len() == 3
+            && matches!(head_list[1].as_atom(), Some("fp.to_sbv" | "fp.to_ubv")) =>
+        {
+            check_arity("fp.to_bv", args_sexp, 2)?;
+            let w: u32 = head_list[2]
+                .as_atom()
+                .and_then(|s| s.parse().ok())
+                .filter(|&w| w > 0)
+                .ok_or("fp.to_bv width must be > 0")?;
+            let signed = head_list[1].as_atom() == Some("fp.to_sbv");
+            let rm = parse_rm_term(arena, &args_sexp[0], env)?;
+            let arg = parse_term(arena, &args_sexp[1], env)?;
+            let sort = arena.intern_sort(Sort::BitVec(w));
+            Ok(arena.intern_term(Term::FpToBv { rm, arg, width: w, signed }, sort))
         }
         // `((_ map op) a b)`
         "_" if head_list.len() == 3 && head_list[1].as_atom() == Some("map") => {
@@ -1545,6 +1785,34 @@ fn coerce_numeric_vec(arena: &mut TermArena, args: &mut [TermId]) -> SortId {
         arena.real_sort
     } else {
         arena.int_sort
+    }
+}
+
+fn parse_rounding_mode_atom(a: &str) -> Option<RoundingMode> {
+    match a {
+        "RNE" | "roundNearestTiesToEven" => Some(RoundingMode::Rne),
+        "RNA" | "roundNearestTiesToAway" => Some(RoundingMode::Rna),
+        "RTP" | "roundTowardPositive" => Some(RoundingMode::Rtp),
+        "RTN" | "roundTowardNegative" => Some(RoundingMode::Rtn),
+        "RTZ" | "roundTowardZero" => Some(RoundingMode::Rtz),
+        _ => None,
+    }
+}
+
+fn parse_rm_term(
+    arena: &mut TermArena,
+    sexp: &RawSexp,
+    env: &FxHashMap<String, TermId>,
+) -> Result<RoundingMode, String> {
+    if let Some(a) = sexp.as_atom()
+        && let Some(rm) = parse_rounding_mode_atom(a)
+    {
+        return Ok(rm);
+    }
+    let tid = parse_term(arena, sexp, env)?;
+    match arena.term(tid) {
+        Term::RoundingModeConst(rm) => Ok(*rm),
+        other => Err(format!("expected constant RoundingMode, got {other:?}")),
     }
 }
 
