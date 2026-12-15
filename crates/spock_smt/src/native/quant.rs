@@ -211,6 +211,14 @@ fn subst_rec(
             let sr = subst_rec(arena, rhs, subst, memo);
             arena.intern_term(Term::BvCmp { op, lhs: sl, rhs: sr }, sort)
         }
+        Term::BvToNat(arg) => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::BvToNat(sa), sort)
+        }
+        Term::IntToBv { arg, width } => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::IntToBv { arg: sa, width }, sort)
+        }
         Term::StrFromCode(c) => {
             let sc = subst_rec(arena, c, subst, memo);
             arena.intern_term(Term::StrFromCode(sc), sort)

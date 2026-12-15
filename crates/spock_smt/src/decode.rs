@@ -128,7 +128,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 Some("false") => Ok(Value::Bool(false)),
                 _ => Err(format!("expected Bool from solver, got {sexp:?}")),
             },
-            Type::BitVec(_) => Err("SMT does not support fixed-width integers".into()),
+            Type::BitVec(bv_ty) => Ok(Value::BitVec(parse_bitvec(sexp, *bv_ty)?)),
             Type::Int | Type::Nat | Type::Range { .. } => Ok(Value::Int(parse_int(sexp)?)),
             Type::Char => {
                 let code = parse_int(sexp)?;
@@ -1420,6 +1420,32 @@ fn parse_float(
         }
         _ => Err(format!("expected SMT float term, got {sexp:?}")),
     }
+}
+
+fn parse_bitvec(
+    sexp: &Sexp,
+    bv_ty: spock_ir::bitvec::BitVecType,
+) -> Result<spock_ir::bitvec::BitVec, String> {
+    let expected_w = bv_ty.width.bits();
+    let bits = match sexp {
+        Sexp::Atom(s) if let Some(hex) = s.strip_prefix("#x") => u64::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid hex bit-vector `{s}`"))?,
+        Sexp::Atom(s) if let Some(bin) = s.strip_prefix("#b") => u64::from_str_radix(bin, 2)
+            .map_err(|_| format!("invalid binary bit-vector `{s}`"))?,
+        Sexp::List(items)
+            if items.len() == 3
+                && items[0].as_atom() == Some("_")
+                && let Some(dec) = items[1].as_atom().and_then(|s| s.strip_prefix("bv"))
+                && let Some(w) = items[2].as_atom().and_then(|s| s.parse::<u32>().ok()) =>
+        {
+            if w != expected_w {
+                return Err(format!("expected {expected_w}-bit vector, got {w}-bit `{sexp:?}`"));
+            }
+            dec.parse::<u64>().map_err(|_| format!("invalid decimal bit-vector `{sexp:?}`"))?
+        }
+        _ => return Err(format!("expected BitVec({expected_w}) from solver, got {sexp:?}")),
+    };
+    spock_ir::bitvec::BitVec::from_bits(bv_ty, bits).map_err(|e| e.to_string())
 }
 
 fn parse_int(sexp: &Sexp) -> Result<i64, String> {

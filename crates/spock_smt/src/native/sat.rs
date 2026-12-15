@@ -748,6 +748,14 @@ impl CdclT {
         let v0 = self.val(c[0]);
         let v1 = self.val(c[1]);
 
+        let removable_conflict = c.len() >= 8
+            && matches!(
+                kind,
+                TheoryLemmaKind::Euf
+                    | TheoryLemmaKind::LraFarkas
+                    | TheoryLemmaKind::LiaGcd
+            );
+
         match (v0, v1) {
             (Val::False, _) => {
                 let max_lvl = self.level[c[0].var() as usize];
@@ -757,7 +765,9 @@ impl CdclT {
                 if max_lvl < self.decision_level() {
                     self.backtrack(max_lvl, theory);
                 }
-                let cid = self.push_clause_watched(c, false, 0);
+                let (learnt, lbd) =
+                    if removable_conflict { (true, self.compute_lbd(&c)) } else { (false, 0) };
+                let cid = self.push_clause_watched(c, learnt, lbd);
                 LemmaEffect::Conflict(cid)
             }
             (Val::Unassigned, Val::False) => {
@@ -766,7 +776,9 @@ impl CdclT {
                     self.backtrack(max_false_lvl, theory);
                 }
                 let unit = c[0];
-                let cid = self.push_clause_watched(c, false, 0);
+                let (learnt, lbd) =
+                    if removable_conflict { (true, self.compute_lbd(&c)) } else { (false, 0) };
+                let cid = self.push_clause_watched(c, learnt, lbd);
                 self.enqueue(unit, Some(cid));
                 LemmaEffect::Propagated
             }
@@ -776,16 +788,22 @@ impl CdclT {
                 if t_lvl > max_false_lvl {
                     self.backtrack(max_false_lvl, theory);
                     let unit = c[0];
-                    let cid = self.push_clause_watched(c, false, 0);
+                    let (learnt, lbd) =
+                        if removable_conflict { (true, self.compute_lbd(&c)) } else { (false, 0) };
+                    let cid = self.push_clause_watched(c, learnt, lbd);
                     self.enqueue(unit, Some(cid));
                     LemmaEffect::Propagated
                 } else {
-                    self.push_clause_watched(c, false, 0);
+                    let (learnt, lbd) =
+                        if removable_conflict { (true, self.compute_lbd(&c)) } else { (false, 0) };
+                    self.push_clause_watched(c, learnt, lbd);
                     LemmaEffect::Added
                 }
             }
             _ => {
-                self.push_clause_watched(c, false, 0);
+                let (learnt, lbd) =
+                    if removable_conflict { (true, self.compute_lbd(&c)) } else { (false, 0) };
+                self.push_clause_watched(c, learnt, lbd);
                 LemmaEffect::Added
             }
         }

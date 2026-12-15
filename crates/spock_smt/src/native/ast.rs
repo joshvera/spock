@@ -178,6 +178,10 @@ pub enum Term {
     BvUnary { op: BvUnaryOp, arg: TermId, width: u32 },
     BvBinary { op: BvBinOp, lhs: TermId, rhs: TermId, width: u32 },
     BvCmp { op: BvCmpOp, lhs: TermId, rhs: TermId },
+    /// Unsigned bit-vector to non-negative integer conversion (`bv2nat` / `ubv_to_int`).
+    BvToNat(TermId),
+    /// Integer modulo `2^width` to fixed-width bit-vector conversion (`(_ int2bv width)`).
+    IntToBv { arg: TermId, width: u32 },
 
     // Theory of Arrays
     Select(TermId, TermId),

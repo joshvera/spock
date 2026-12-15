@@ -230,7 +230,7 @@ pub struct Model {
 }
 
 impl Model {
-    /// Builds a concrete [`Model`] from a consistent SAT + EUF + LIA + Arrays + ADT state.
+    /// Builds a concrete [`Model`] from a consistent SAT + EUF + LIA + Arrays + ADT + BV state.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         arena: &TermArena,
@@ -240,6 +240,7 @@ impl Model {
         lia: &LiaSolver,
         arrays: &ArrayTheory,
         adt: &AdtTheory,
+        bv_vals: &FxHashMap<TermId, (BigInt, u32)>,
         has_active_quants: bool,
     ) -> Self {
         let lia_vals = lia.compute_concrete_model();
@@ -295,6 +296,19 @@ impl Model {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Seed concrete bit-vector values into EUF class roots BEFORE bottom-up container
+        // resolution so `Struct`/`Tuple`/`Option`/`Array`/`Seq` containing `BitVec` fields
+        // immediately inherit exact bit-vector values.
+        for (&tid, (v, w)) in bv_vals {
+            if let Some(node) = euf.node_of(tid) {
+                let root = euf.find(node);
+                builder
+                    .class_vals
+                    .entry(root)
+                    .or_insert_with(|| ModelVal::Bv { value: v.clone(), width: *w });
             }
         }
 
@@ -371,6 +385,9 @@ impl Model {
                 if pass > 0 && depth < 2 {
                     continue;
                 }
+                if pass == 0 && builder.class_vals.contains_key(&root) {
+                    continue;
+                }
                 let val = if matches!(arena.sort(sort), Sort::Array(_, _)) {
                     builder.resolve_array_root(root, sort, &class_ctor, &class_const_arr)
                 } else {
@@ -401,6 +418,8 @@ impl Model {
                 } else {
                     ModelVal::Real(r.clone())
                 }
+            } else if let Some((v, w)) = bv_vals.get(&tid) {
+                ModelVal::Bv { value: v.clone(), width: *w }
             } else {
                 continue;
             };
@@ -1398,6 +1417,20 @@ impl Model {
                 } else {
                     ModelVal::Bool(b)
                 }
+            }
+            Term::BvToNat(arg) => {
+                let (v, w) = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Bv { value, width } => (value, width),
+                    _ => (BigInt::ZERO, 1),
+                };
+                ModelVal::Int(crate::native::bv::mask_bv(&v, w))
+            }
+            Term::IntToBv { arg, width } => {
+                let n = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Int(n) => n,
+                    _ => BigInt::ZERO,
+                };
+                ModelVal::Bv { value: crate::native::bv::mask_bv(&n, *width), width: *width }
             }
             Term::Var { name, sort } => env
                 .get(name)

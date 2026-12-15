@@ -124,6 +124,8 @@ pub(crate) struct CombinedTheory {
     /// Numeric terms that also appear inside EUF/Arrays/ADTs (candidates for MBTC).
     shared_numeric_terms: Vec<TermId>,
     shared_numeric_set: FxHashSet<TermId>,
+    /// Cached 0/1 integer `ArithVar` for each SAT bit literal linked into LIA (`bv2nat`/`int2bv`).
+    bv_bit_arith: FxHashMap<Lit, ArithVar>,
     /// Bit-vector terms that also appear inside EUF/Arrays/ADTs/Seq (candidates for BV<->EUF MBTC).
     shared_bv_terms: Vec<TermId>,
     shared_bv_set: FxHashSet<TermId>,
@@ -176,6 +178,7 @@ impl CombinedTheory {
             var_hooks: vec![VarHooks::default()],
             shared_numeric_terms: Vec::new(),
             shared_numeric_set: FxHashSet::default(),
+            bv_bit_arith: FxHashMap::default(),
             shared_bv_terms: Vec::new(),
             shared_bv_set: FxHashSet::default(),
             registered_terms: FxHashSet::default(),
@@ -207,6 +210,112 @@ impl CombinedTheory {
     /// This immediately exposes finite index ranges (like `1..=3` in Hanoi or `1..=4` in
     /// `bcast_byz`) to EUF congruence and array read-over-write at decision level 0/1 instead
     /// of waiting for MBTC at `check_full`.
+    /// Model-driven exact linearization for non-constant `div`/`mod` and nonlinear `Mul`.
+    /// Every returned term is a globally valid arithmetic tautology (`b = d => ...`), so it is
+    /// sound to assert at root scope in both one-shot and incremental engines.
+    fn refine_arith_from_model(&mut self, model: &Model) -> Vec<TermId> {
+        let mut arith_lemmas = Vec::new();
+        for &(a, b) in &self.div_mod_pairs {
+            let vb = match model.eval(&self.arena, b) {
+                ModelVal::Int(n) => n,
+                _ => continue,
+            };
+            if vb.is_zero() {
+                continue; // div/mod by 0 is uninterpreted in SMT-LIB2
+            }
+            let va = match model.eval(&self.arena, a) {
+                ModelVal::Int(n) => n,
+                _ => continue,
+            };
+            let (eq_q, eq_r) = va.div_rem_euclid(&vb);
+            let q_t = self.arena.intern_term(Term::IntDiv(a, b), self.arena.int_sort);
+            let r_t = self.arena.intern_term(Term::IntMod(a, b), self.arena.int_sort);
+            let q_ok = match model.term_vals.get(&q_t) {
+                Some(ModelVal::Int(v)) => *v == eq_q,
+                None => true,
+                _ => false,
+            };
+            let r_ok = match model.term_vals.get(&r_t) {
+                Some(ModelVal::Int(v)) => *v == eq_r,
+                None => true,
+                _ => false,
+            };
+            if !q_ok || !r_ok {
+                let d_term = self.arena.mk_int(vb.clone());
+                let b_eq_d = self.arena.mk_eq(b, d_term);
+                let dq = self.arena.intern_term(Term::Mul(vec![d_term, q_t]), self.arena.int_sort);
+                let rhs = self.arena.intern_term(Term::Add(vec![dq, r_t]), self.arena.int_sort);
+                let eq_div = self.arena.mk_eq(a, rhs);
+                let zero = self.arena.mk_int(BigInt::ZERO);
+                let abs_d = self.arena.mk_int(vb.abs());
+                let r_ge0 = self.arena.intern_term(Term::Ge(r_t, zero), self.arena.bool_sort);
+                let r_lt_d = self.arena.intern_term(Term::Lt(r_t, abs_d), self.arena.bool_sort);
+                let body = self.arena.mk_and(vec![eq_div, r_ge0, r_lt_d]);
+                arith_lemmas.push(self.arena.mk_implies(b_eq_d, body));
+            }
+        }
+        for &mt in &self.nonlin_muls {
+            let Term::Mul(args) = self.arena.term(mt).clone() else {
+                continue;
+            };
+            let msort = self.arena.term_sort(mt);
+            let cur_val = model.term_vals.get(&mt).cloned();
+            let exact_val = model.eval(&self.arena, mt);
+            if cur_val.as_ref().is_some_and(|cv| !model.val_eq(&self.arena, cv, &exact_val)) {
+                if args.len() == 2 {
+                    let (a, b) = (args[0], args[1]);
+                    let va_val = model.eval(&self.arena, a);
+                    let vb_val = model.eval(&self.arena, b);
+                    let mk_const = |arena: &mut TermArena, v: &ModelVal| match v {
+                        ModelVal::Int(n) => Some(arena.mk_int(n.clone())),
+                        ModelVal::Real(r) => Some(arena.mk_real(r.clone())),
+                        _ => None,
+                    };
+                    if let Some(ca) = mk_const(&mut self.arena, &va_val) {
+                        let guard_t = self.arena.mk_eq(a, ca);
+                        let lin = self.arena.intern_term(Term::Mul(vec![ca, b]), msort);
+                        let eq = self.arena.mk_eq(mt, lin);
+                        arith_lemmas.push(self.arena.mk_implies(guard_t, eq));
+                    }
+                    if let Some(cb) = mk_const(&mut self.arena, &vb_val) {
+                        let guard_t = self.arena.mk_eq(b, cb);
+                        let lin = self.arena.intern_term(Term::Mul(vec![cb, a]), msort);
+                        let eq = self.arena.mk_eq(mt, lin);
+                        arith_lemmas.push(self.arena.mk_implies(guard_t, eq));
+                    }
+                } else {
+                    let mut guards = Vec::with_capacity(args.len());
+                    let mut ok = true;
+                    for &a in &args {
+                        let av = model.eval(&self.arena, a);
+                        let ct = match av {
+                            ModelVal::Int(n) => self.arena.mk_int(n),
+                            ModelVal::Real(r) => self.arena.mk_real(r),
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        };
+                        guards.push(self.arena.mk_eq(a, ct));
+                    }
+                    if ok {
+                        let pt = match exact_val {
+                            ModelVal::Int(n) => Some(self.arena.mk_int(n)),
+                            ModelVal::Real(r) => Some(self.arena.mk_real(r)),
+                            _ => None,
+                        };
+                        if let Some(pt) = pt {
+                            let g = self.arena.mk_and(guards);
+                            let eq = self.arena.mk_eq(mt, pt);
+                            arith_lemmas.push(self.arena.mk_implies(g, eq));
+                        }
+                    }
+                }
+            }
+        }
+        arith_lemmas
+    }
+
     fn emit_bounded_int_domains<S: ClauseSink>(&mut self, sink: &mut S) {
         let mut emitted = FxHashSet::default();
         self.emit_bounded_int_domains_incremental(&mut emitted, sink);
@@ -334,7 +443,7 @@ impl CombinedTheory {
                     self.lia.assert_upper(av, r, false, None, 0);
                 }
                 Term::Add(_) | Term::Sub(_) | Term::Neg(_) | Term::Mul(_) | Term::RealDiv(_, _)
-                | Term::ToReal(_) => {
+                | Term::ToReal(_) | Term::BvToNat(_) => {
                     if let Some((lin_terms, lin_const)) = self.extract_linear(term, sink) {
                         // Bind `av = sum lin_terms + lin_const`, i.e., `av - sum lin_terms = lin_const`.
                         let mut diff = vec![(av, BigRat::ONE)];
@@ -380,9 +489,11 @@ impl CombinedTheory {
                 self.mark_shared_numeric(term, sink);
                 n
             }
-            Term::BvConst { .. } => {
-                self.note_unsupported("bitvector term");
-                self.euf.ensure_node(term, true)
+            Term::BvConst { .. } => self.euf.ensure_node(term, true),
+            Term::BvToNat(_) => {
+                let n = self.euf.ensure_node(term, false);
+                self.mark_shared_numeric(term, sink);
+                n
             }
             Term::StrConst(_) | Term::SeqEmpty(_) => self.euf.ensure_node(term, true),
             Term::SeqUnit(e, ssort) => {
@@ -1132,6 +1243,44 @@ impl CombinedTheory {
                 }
                 out
             }
+            Term::IntToBv { arg, width } => {
+                if let Term::IntConst(n) = self.arena.term(arg).clone() {
+                    let u = crate::native::bv::mask_bv(&n, width);
+                    BvBlaster::const_bits(&u, width, self.true_lit)
+                } else {
+                    let mut out = Vec::with_capacity(width as usize);
+                    for _ in 0..width {
+                        let v = sink.fresh_var();
+                        self.ensure_hook_slot(v);
+                        out.push(Lit::pos(v));
+                    }
+                    self.bv.bits.insert(term, out.clone());
+                    let (bv_terms, bv_const) = self.link_bv_bits_to_arith(&out, sink);
+                    if let Some((x_terms, x_const)) = self.extract_linear(arg, sink) {
+                        // `x = 2^width * q + bv_nat`, with `0 <= bv_nat < 2^width` guaranteed by
+                        // the 0/1 bit encoding, so `bv_nat == x mod 2^width` uniquely for all x!
+                        let q = self.lia.fresh_var(true);
+                        let two_w = BigRat::from_bigint(crate::native::bv::pow2(width));
+                        let mut diff_terms = x_terms;
+                        diff_terms.push((q, two_w.negate()));
+                        for (v, c) in bv_terms {
+                            diff_terms.push((v, c.negate()));
+                        }
+                        let diff_const = x_const.sub_ref(&bv_const);
+                        // diff_terms + diff_const <= 0  <=>  diff_terms <= -diff_const
+                        let le_lit =
+                            self.encode_norm_le(diff_terms.clone(), diff_const.negate(), false, sink);
+                        sink.add_clause(vec![le_lit], TheoryLemmaKind::Axiom);
+                        // -(diff_terms + diff_const) <= 0  <=>  -diff_terms <= diff_const
+                        let neg_terms: Vec<(ArithVar, BigRat)> =
+                            diff_terms.into_iter().map(|(v, c)| (v, c.negate())).collect();
+                        let ge_lit =
+                            self.encode_norm_le(neg_terms, diff_const, false, sink);
+                        sink.add_clause(vec![ge_lit], TheoryLemmaKind::Axiom);
+                    }
+                    return out;
+                }
+            }
             Term::App { .. } | Term::Select(..) | Term::SeqNth(..) => {
                 let mut out = Vec::with_capacity(width as usize);
                 for _ in 0..width {
@@ -1528,6 +1677,43 @@ impl CombinedTheory {
         lit
     }
 
+    /// Expresses the unsigned integer value `sum_{i=0}^{w-1} 2^i * bit_i` of `bits` as an exact
+    /// LIA linear form, coupling each non-constant SAT bit to a 0/1 integer variable.
+    fn link_bv_bits_to_arith(
+        &mut self,
+        bits: &[Lit],
+        sink: &mut dyn ClauseSink,
+    ) -> (Vec<(ArithVar, BigRat)>, BigRat) {
+        let mut terms = Vec::new();
+        let mut const_acc = BigInt::ZERO;
+        let mut weight = BigInt::ONE;
+        for &b in bits {
+            if b == self.true_lit {
+                const_acc = const_acc.add_ref(&weight);
+            } else if b != self.true_lit.not() {
+                let bv_var = if let Some(&v) = self.bv_bit_arith.get(&b) {
+                    v
+                } else {
+                    let v = self.lia.fresh_var(true);
+                    self.bv_bit_arith.insert(b, v);
+                    // 0 <= v <= 1
+                    let ge0 = self.get_or_create_arith_atom(v, BigRat::ZERO, false, false, sink);
+                    let le1 = self.get_or_create_arith_atom(v, BigRat::ONE, true, false, sink);
+                    sink.add_clause(vec![ge0], TheoryLemmaKind::Axiom);
+                    sink.add_clause(vec![le1], TheoryLemmaKind::Axiom);
+                    // b <=> (v >= 1)  (equivalently, !b <=> (v <= 0))
+                    let le0 = self.get_or_create_arith_atom(v, BigRat::ZERO, true, false, sink);
+                    sink.add_clause(vec![b.not(), le0.not()], TheoryLemmaKind::Axiom);
+                    sink.add_clause(vec![b, le0], TheoryLemmaKind::Axiom);
+                    v
+                };
+                terms.push((bv_var, BigRat::from_bigint(weight.clone())));
+            }
+            weight = weight.add_ref(&weight);
+        }
+        (terms, BigRat::from_bigint(const_acc))
+    }
+
     /// Extracts an exact linear combination `(terms, constant)` for a numeric `term`.
     fn extract_linear(
         &mut self,
@@ -1537,6 +1723,10 @@ impl CombinedTheory {
         match self.arena.term(term).clone() {
             Term::IntConst(n) => Some((Vec::new(), BigRat::from_bigint(n))),
             Term::RealConst(r) => Some((Vec::new(), r)),
+            Term::BvToNat(arg) => {
+                let bits = self.blast_bv(arg, sink);
+                Some(self.link_bv_bits_to_arith(&bits, sink))
+            }
             Term::Neg(a) => {
                 let (mut t, c) = self.extract_linear(a, sink)?;
                 for (_, coeff) in &mut t {
@@ -2091,7 +2281,7 @@ fn has_active_lemma(ctx: &SatContext<'_>, lemmas: &[(Vec<Lit>, TheoryLemmaKind)]
     lemmas.iter().any(|(c, _)| !c.iter().any(|&l| ctx.value(l) == Some(true)))
 }
 
-const MAX_MBQI_ROUNDS: usize = 12;
+const MAX_MBQI_ROUNDS: usize = 32;
 
 /// Solves `assertions` in `arena` using the native proof-producing CDCL(T) engine (with MBQI).
 pub fn solve_assertions(
@@ -2136,33 +2326,49 @@ fn solve_assertions_inner(
         }
     }
 
-    for round in 0..=MAX_MBQI_ROUNDS {
-        let mut sat = CdclT::new();
-        sat.set_budget(budget.clone());
-        let owned_arena = std::mem::take(arena);
-        let mut guard = ArenaGuard {
-            dest: arena,
-            theory: Some(CombinedTheory::new(owned_arena, &mut sat, budget.clone())),
-        };
-        let theory = guard.get();
+    let mut sat = CdclT::new();
+    sat.set_budget(budget.clone());
+    let owned_arena = std::mem::take(arena);
+    let mut guard = ArenaGuard {
+        dest: arena,
+        theory: Some(CombinedTheory::new(owned_arena, &mut sat, budget.clone())),
+    };
+    let theory = guard.get();
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let t_init_enc = std::time::Instant::now();
+    {
+        let mut sink = InitSink(&mut sat);
+        for &a in &effective_assertions {
+            let lit = theory.encode_bool(a, &mut sink);
+            sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
+        }
+        theory.emit_bounded_int_domains(&mut sink);
+        theory.emit_finite_support_selects(&known_supports, &mut sink);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let init_enc_ms = t_init_enc.elapsed().as_secs_f64() * 1000.0;
+    let mut encoded_extras: usize = 0;
+    let mut nonlin_rounds: usize = 0;
+
+    for round in 0..=MAX_MBQI_ROUNDS {
+        if budget.is_exhausted(0) {
+            return NativeSolveResult::Unknown("timeout".into());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let t_enc = std::time::Instant::now();
-        {
+        if encoded_extras < extra_clauses_terms.len() {
+            sat.reset_to_root(theory);
             let mut sink = InitSink(&mut sat);
-            for &a in &effective_assertions {
-                let lit = theory.encode_bool(a, &mut sink);
-                sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
-            }
-            for &extra in &extra_clauses_terms {
+            for &extra in &extra_clauses_terms[encoded_extras..] {
                 let lit = theory.encode_bool(extra, &mut sink);
                 sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
             }
-            theory.emit_bounded_int_domains(&mut sink);
-            theory.emit_finite_support_selects(&known_supports, &mut sink);
+            encoded_extras = extra_clauses_terms.len();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        let enc_ms =
+            if round == 0 { init_enc_ms } else { t_enc.elapsed().as_secs_f64() * 1000.0 };
         #[cfg(not(target_arch = "wasm32"))]
         let t_solve = std::time::Instant::now();
 
@@ -2202,6 +2408,11 @@ fn solve_assertions_inner(
                     if q.active_lit.is_neg() { !v } else { v }
                 });
 
+                let bv_vals = if theory.bv.has_bv_terms() {
+                    theory.bv.extract_model(&sat_model)
+                } else {
+                    FxHashMap::default()
+                };
                 let mut model = Model::build(
                     &theory.arena,
                     &sat_model,
@@ -2210,10 +2421,10 @@ fn solve_assertions_inner(
                     &theory.lia,
                     &theory.arrays,
                     &theory.adt,
+                    &bv_vals,
                     has_active_quants,
                 );
-                if theory.bv.has_bv_terms() {
-                    let bv_vals = theory.bv.extract_model(&sat_model);
+                if !bv_vals.is_empty() {
                     model.apply_bv_values(&theory.arena, &bv_vals);
                 }
 
@@ -2224,122 +2435,20 @@ fn solve_assertions_inner(
                     && !theory.seq.has_seq_terms()
                     && model.verify_assertions_skip_quants(&theory.arena, assertions).is_ok()
                 {
-                    drop(guard);
                     return NativeSolveResult::Sat(model);
                 }
 
                 // Model-driven exact linearization for non-constant `div`/`mod` and nonlinear `Mul`.
-                let mut arith_lemmas = Vec::new();
-                for &(a, b) in &theory.div_mod_pairs {
-                    let vb = match model.eval(&theory.arena, b) {
-                        ModelVal::Int(n) => n,
-                        _ => continue,
-                    };
-                    if vb.is_zero() {
-                        continue; // div/mod by 0 is uninterpreted in SMT-LIB2
-                    }
-                    let va = match model.eval(&theory.arena, a) {
-                        ModelVal::Int(n) => n,
-                        _ => continue,
-                    };
-                    let (eq_q, eq_r) = va.div_rem_euclid(&vb);
-                    let q_t =
-                        theory.arena.intern_term(Term::IntDiv(a, b), theory.arena.int_sort);
-                    let r_t =
-                        theory.arena.intern_term(Term::IntMod(a, b), theory.arena.int_sort);
-                    let q_ok = match model.term_vals.get(&q_t) {
-                        Some(ModelVal::Int(v)) => *v == eq_q,
-                        None => true,
-                        _ => false,
-                    };
-                    let r_ok = match model.term_vals.get(&r_t) {
-                        Some(ModelVal::Int(v)) => *v == eq_r,
-                        None => true,
-                        _ => false,
-                    };
-                    if !q_ok || !r_ok {
-                        let d_term = theory.arena.mk_int(vb.clone());
-                        let b_eq_d = theory.arena.mk_eq(b, d_term);
-                        let dq = theory
-                            .arena
-                            .intern_term(Term::Mul(vec![d_term, q_t]), theory.arena.int_sort);
-                        let rhs = theory
-                            .arena
-                            .intern_term(Term::Add(vec![dq, r_t]), theory.arena.int_sort);
-                        let eq_div = theory.arena.mk_eq(a, rhs);
-                        let zero = theory.arena.mk_int(BigInt::ZERO);
-                        let abs_d = theory.arena.mk_int(vb.abs());
-                        let r_ge0 = theory
-                            .arena
-                            .intern_term(Term::Ge(r_t, zero), theory.arena.bool_sort);
-                        let r_lt_d = theory
-                            .arena
-                            .intern_term(Term::Lt(r_t, abs_d), theory.arena.bool_sort);
-                        let body = theory.arena.mk_and(vec![eq_div, r_ge0, r_lt_d]);
-                        arith_lemmas.push(theory.arena.mk_implies(b_eq_d, body));
-                    }
-                }
-                for &mt in &theory.nonlin_muls {
-                    let Term::Mul(args) = theory.arena.term(mt).clone() else {
-                        continue;
-                    };
-                    let msort = theory.arena.term_sort(mt);
-                    let cur_val = model.term_vals.get(&mt).cloned();
-                    let exact_val = model.eval(&theory.arena, mt);
-                    if cur_val.as_ref().is_some_and(|cv| !model.val_eq(&theory.arena, cv, &exact_val))
-                    {
-                        if args.len() == 2 {
-                            let (a, b) = (args[0], args[1]);
-                            let va_val = model.eval(&theory.arena, a);
-                            let vb_val = model.eval(&theory.arena, b);
-                            let mk_const = |arena: &mut TermArena, v: &ModelVal| match v {
-                                ModelVal::Int(n) => Some(arena.mk_int(n.clone())),
-                                ModelVal::Real(r) => Some(arena.mk_real(r.clone())),
-                                _ => None,
-                            };
-                            if let Some(ca) = mk_const(&mut theory.arena, &va_val) {
-                                let guard_t = theory.arena.mk_eq(a, ca);
-                                let lin = theory.arena.intern_term(Term::Mul(vec![ca, b]), msort);
-                                let eq = theory.arena.mk_eq(mt, lin);
-                                arith_lemmas.push(theory.arena.mk_implies(guard_t, eq));
-                            }
-                            if let Some(cb) = mk_const(&mut theory.arena, &vb_val) {
-                                let guard_t = theory.arena.mk_eq(b, cb);
-                                let lin = theory.arena.intern_term(Term::Mul(vec![cb, a]), msort);
-                                let eq = theory.arena.mk_eq(mt, lin);
-                                arith_lemmas.push(theory.arena.mk_implies(guard_t, eq));
-                            }
-                        } else {
-                            let mut guards = Vec::with_capacity(args.len());
-                            let mut ok = true;
-                            for &a in &args {
-                                let av = model.eval(&theory.arena, a);
-                                let ct = match av {
-                                    ModelVal::Int(n) => theory.arena.mk_int(n),
-                                    ModelVal::Real(r) => theory.arena.mk_real(r),
-                                    _ => {
-                                        ok = false;
-                                        break;
-                                    }
-                                };
-                                guards.push(theory.arena.mk_eq(a, ct));
-                            }
-                            if ok {
-                                let pt = match exact_val {
-                                    ModelVal::Int(n) => Some(theory.arena.mk_int(n)),
-                                    ModelVal::Real(r) => Some(theory.arena.mk_real(r)),
-                                    _ => None,
-                                };
-                                if let Some(pt) = pt {
-                                    let g = theory.arena.mk_and(guards);
-                                    let eq = theory.arena.mk_eq(mt, pt);
-                                    arith_lemmas.push(theory.arena.mk_implies(g, eq));
-                                }
-                            }
+                let arith_lemmas = theory.refine_arith_from_model(&model);
+                if !arith_lemmas.is_empty() {
+                    if !theory.nonlin_muls.is_empty() {
+                        nonlin_rounds += 1;
+                        if nonlin_rounds > 8 {
+                            return NativeSolveResult::Unknown(
+                                "nonlinear arithmetic incomplete".into(),
+                            );
                         }
                     }
-                }
-                if !arith_lemmas.is_empty() {
                     let prev_len = extra_clauses_terms.len();
                     for l in arith_lemmas {
                         if !extra_clauses_terms.contains(&l) {
@@ -2347,18 +2456,16 @@ fn solve_assertions_inner(
                         }
                     }
                     if extra_clauses_terms.len() > prev_len {
-                        drop(guard);
                         continue;
                     }
                 }
 
-                // If an incomplete theory fragment was encountered (e.g. bitvectors or real
-                // division by variable), a concrete model that directly satisfies EVERY
-                // quantifier-free assertion under exact evaluation is still 100% sound!
+                // If an incomplete theory fragment was encountered (e.g. real division by
+                // variable), a concrete model that directly satisfies EVERY quantifier-free
+                // assertion under exact evaluation is still 100% sound!
                 if let Some(reason) = unsupported_reason {
                     let has_quants = !theory.quant.universals.is_empty();
-                    drop(guard);
-                    if !has_quants && model.verify_assertions(arena, assertions).is_ok() {
+                    if !has_quants && model.verify_assertions(&theory.arena, assertions).is_ok() {
                         return NativeSolveResult::Sat(model);
                     }
                     return NativeSolveResult::Unknown(format!(
@@ -2466,12 +2573,10 @@ fn solve_assertions_inner(
                         theory.seq.refine_from_model(&mut theory.arena, &theory.euf, &model);
                     seq_lemmas.retain(|t| !extra_clauses_terms.contains(t));
                     if !seq_lemmas.is_empty() {
-                        drop(guard);
                         extra_clauses_terms.extend(seq_lemmas);
                         continue;
                     }
                     if seq_hit_cap {
-                        drop(guard);
                         return NativeSolveResult::Unknown(
                             "sequence length exceeds model refinement cap".into(),
                         );
@@ -2498,11 +2603,10 @@ fn solve_assertions_inner(
                     reps.dedup();
                 }
 
-                // Release borrow on `theory.arena` before running MBQI sub-queries.
-                drop(guard);
-
                 if active_quants.is_empty() {
-                    if let Err(err) = model.verify_assertions_skip_quants(arena, assertions) {
+                    if let Err(err) =
+                        model.verify_assertions_skip_quants(&theory.arena, assertions)
+                    {
                         return NativeSolveResult::Unknown(format!(
                             "model verification failed: {err}"
                         ));
@@ -2514,7 +2618,8 @@ fn solve_assertions_inner(
                     return NativeSolveResult::Unknown("quantifier model unverified".into());
                 }
 
-                // MBQI: verify each active universal quantifier against `model`.
+                // MBQI: verify each active universal quantifier against `model` using
+                // `&mut theory.arena` directly so `sat` keeps all learned clauses across rounds!
                 let mut new_insts = Vec::new();
                 for (qi, ActiveQuant { guard_term, vars, body }) in active_quants.iter().enumerate()
                 {
@@ -2524,31 +2629,36 @@ fn solve_assertions_inner(
                     // Keep all outer-model Uninterpreted representatives pairwise distinct in `ce_query`.
                     for reps in uninterp_by_sort.values() {
                         if reps.len() >= 2 {
-                            domain_guards.push(
-                                arena.intern_term(Term::Distinct(reps.clone()), arena.bool_sort),
-                            );
+                            domain_guards.push(theory.arena.intern_term(
+                                Term::Distinct(reps.clone()),
+                                theory.arena.bool_sort,
+                            ));
                         }
                     }
                     for (vi, (vname, vsort)) in vars.iter().enumerate() {
-                        let cv = arena.mk_var(format!("__mbqi_c_{qi}_{vi}"), *vsort);
+                        let cv = theory.arena.mk_var(format!("__mbqi_c_{qi}_{vi}"), *vsort);
                         bound_map.insert(vname.clone(), cv);
                         fresh_vars.push((vname.clone(), *vsort, cv));
                         // For Uninterpreted sorts, restrict `cv` to the exact finite universe
                         // of `model` (non-empty: if no ground terms of this sort exist yet,
                         // use one canonical witness).
-                        if matches!(arena.sort(*vsort), Sort::Uninterpreted(_)) {
+                        if matches!(theory.arena.sort(*vsort), Sort::Uninterpreted(_)) {
                             let mut opts = uninterp_by_sort.get(vsort).cloned().unwrap_or_default();
                             if opts.is_empty() {
-                                opts.push(arena.mk_var(format!("__mbqi_only_{qi}_{vi}"), *vsort));
+                                opts.push(
+                                    theory.arena.mk_var(format!("__mbqi_only_{qi}_{vi}"), *vsort),
+                                );
                             }
-                            let eqs: Vec<TermId> =
-                                opts.into_iter().map(|r| arena.mk_eq(cv, r)).collect();
-                            domain_guards.push(arena.mk_or(eqs));
+                            let eqs: Vec<TermId> = opts
+                                .into_iter()
+                                .map(|r| theory.arena.mk_eq(cv, r))
+                                .collect();
+                            domain_guards.push(theory.arena.mk_or(eqs));
                         }
                     }
 
                     let Some(body_m) = eval_under_model_for_mbqi(
-                        arena,
+                        &mut theory.arena,
                         *body,
                         &model,
                         &bound_map,
@@ -2559,11 +2669,11 @@ fn solve_assertions_inner(
                         );
                     };
 
-                    let mut ce_query = vec![arena.mk_not(body_m)];
+                    let mut ce_query = vec![theory.arena.mk_not(body_m)];
                     ce_query.extend(domain_guards);
 
                     match solve_assertions_inner(
-                        arena,
+                        &mut theory.arena,
                         &ce_query,
                         budget.clone(),
                         mbqi_depth - 1,
@@ -2577,7 +2687,9 @@ fn solve_assertions_inner(
                                 FxHashMap::default();
                             for reps in uninterp_by_sort.values() {
                                 for &r in reps {
-                                    if let ModelVal::Uninterpreted(atom) = ce_model.eval(arena, r) {
+                                    if let ModelVal::Uninterpreted(atom) =
+                                        ce_model.eval(&theory.arena, r)
+                                    {
                                         ce_uninterp_reps.entry(atom).or_insert(r);
                                     }
                                 }
@@ -2586,14 +2698,20 @@ fn solve_assertions_inner(
                             let mut subst = FxHashMap::default();
                             let mut ok = true;
                             for (vname, vsort, cv) in &fresh_vars {
-                                let cval = ce_model.eval(arena, *cv);
-                                if let Some(gt) =
-                                    model_val_to_term(arena, &cval, *vsort, &ce_uninterp_reps)
-                                {
+                                let cval = ce_model.eval(&theory.arena, *cv);
+                                if let Some(gt) = model_val_to_term(
+                                    &mut theory.arena,
+                                    &cval,
+                                    *vsort,
+                                    &ce_uninterp_reps,
+                                ) {
                                     subst.insert(vname.clone(), gt);
-                                } else if matches!(arena.sort(*vsort), Sort::Uninterpreted(_)) {
+                                } else if matches!(
+                                    theory.arena.sort(*vsort),
+                                    Sort::Uninterpreted(_)
+                                ) {
                                     // Fresh witness outside existing representatives
-                                    let w = arena.mk_var(
+                                    let w = theory.arena.mk_var(
                                         format!("__mbqi_w_{qi}_{vname}_{round}"),
                                         *vsort,
                                     );
@@ -2608,10 +2726,10 @@ fn solve_assertions_inner(
                                     "MBQI failed to lift counterexample".into(),
                                 );
                             }
-                            let inst = substitute(arena, *body, &subst);
+                            let inst = substitute(&mut theory.arena, *body, &subst);
                             // Guarded implication `guard_term => inst` is 100% sound under
                             // arbitrary Boolean polarity!
-                            let guarded = arena.mk_implies(*guard_term, inst);
+                            let guarded = theory.arena.mk_implies(*guard_term, inst);
                             new_insts.push(guarded);
                         }
                         NativeSolveResult::Unknown(r) => {
@@ -2622,7 +2740,9 @@ fn solve_assertions_inner(
 
                 if new_insts.is_empty() {
                     // ALL active universal quantifiers verified by MBQI!
-                    if let Err(err) = model.verify_assertions_skip_quants(arena, assertions) {
+                    if let Err(err) =
+                        model.verify_assertions_skip_quants(&theory.arena, assertions)
+                    {
                         return NativeSolveResult::Unknown(format!(
                             "model verification failed: {err}"
                         ));
@@ -3748,6 +3868,9 @@ impl IncrementalEngine {
         //    with in-place incremental `Seq`/String refinement so sequence axioms never discard
         //    learned clauses or force a cold restart across refinement rounds or BMC depths!
         for _seq_round in 0..32 {
+            if budget.is_exhausted(0) {
+                return NativeSolveResult::Unknown("timeout".into());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let t_solve = std::time::Instant::now();
             let solve_res = self.sat.solve_with_assumptions(&self.scope_acts, &mut self.theory);
@@ -3785,10 +3908,14 @@ impl IncrementalEngine {
                     if has_active_quants
                         || self.theory.unsupported_reason.is_some()
                         || !self.theory.nonlin_muls.is_empty()
-                        || !self.theory.div_mod_pairs.is_empty()
                     {
                         return solve_assertions(&mut self.theory.arena, assertions, budget);
                     }
+                    let bv_vals = if self.theory.bv.has_bv_terms() {
+                        self.theory.bv.extract_model(&sat_model)
+                    } else {
+                        FxHashMap::default()
+                    };
                     let mut model = Model::build(
                         &self.theory.arena,
                         &sat_model,
@@ -3797,11 +3924,23 @@ impl IncrementalEngine {
                         &self.theory.lia,
                         &self.theory.arrays,
                         &self.theory.adt,
+                        &bv_vals,
                         false,
                     );
-                    if self.theory.bv.has_bv_terms() {
-                        let bv_vals = self.theory.bv.extract_model(&sat_model);
+                    if !bv_vals.is_empty() {
                         model.apply_bv_values(&self.theory.arena, &bv_vals);
+                    }
+                    if !self.theory.div_mod_pairs.is_empty() {
+                        let arith_lemmas = self.theory.refine_arith_from_model(&model);
+                        if !arith_lemmas.is_empty() {
+                            self.sat.reset_to_root(&mut self.theory);
+                            let mut sink = InitSink(&mut self.sat);
+                            for lemma in arith_lemmas {
+                                let lit = self.theory.encode_bool(lemma, &mut sink);
+                                sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
+                            }
+                            continue;
+                        }
                     }
                     if self.theory.seq.has_seq_terms() {
                         let (seq_lemmas, seq_hit_cap) = self.theory.seq.refine_from_model(

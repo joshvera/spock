@@ -560,10 +560,15 @@ fn mask_bits(val: &BigInt, width: u32) -> BigInt {
     BigInt::from_bits_lsb(&bits)
 }
 
-fn pow2(w: u32) -> BigInt {
+pub(crate) fn pow2(w: u32) -> BigInt {
     let mut bits = vec![false; (w as usize) + 1];
     bits[w as usize] = true;
     BigInt::from_bits_lsb(&bits)
+}
+
+/// Exact unsigned Euclidean residue `val mod 2^width` in `[0, 2^width - 1]`.
+pub(crate) fn mask_bv(val: &BigInt, width: u32) -> BigInt {
+    from_signed(val, width)
 }
 
 fn to_signed(val: &BigInt, width: u32) -> BigInt {
@@ -794,7 +799,9 @@ pub fn term_has_bv(arena: &TermArena, root: TermId) -> bool {
             Term::BvConst { .. }
             | Term::BvUnary { .. }
             | Term::BvBinary { .. }
-            | Term::BvCmp { .. } => return true,
+            | Term::BvCmp { .. }
+            | Term::BvToNat(_)
+            | Term::IntToBv { .. } => return true,
             Term::Not(a)
             | Term::Neg(a)
             | Term::Abs(a)

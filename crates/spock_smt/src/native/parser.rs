@@ -1136,6 +1136,33 @@ fn parse_list(
             };
             Ok(arena.intern_term(Term::BvCmp { op, lhs: a, rhs: b }, ret_sort))
         }
+        "bv2nat" | "ubv_to_int" | "bv2int" => {
+            check_arity(head, rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            if !matches!(arena.sort(arena.term_sort(a)), Sort::BitVec(_)) {
+                return Err(format!("{head} expects a BitVec operand"));
+            }
+            Ok(arena.intern_term(Term::BvToNat(a), arena.int_sort))
+        }
+        "sbv_to_int" => {
+            check_arity(head, rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let Sort::BitVec(w) = *arena.sort(arena.term_sort(a)) else {
+                return Err("sbv_to_int expects a BitVec operand".to_owned());
+            };
+            let nat = arena.intern_term(Term::BvToNat(a), arena.int_sort);
+            let bv1 = arena.intern_sort(Sort::BitVec(1));
+            let msb = arena.intern_term(
+                Term::BvUnary { op: BvUnaryOp::Extract { hi: w - 1, lo: w - 1 }, arg: a, width: 1 },
+                bv1,
+            );
+            let one1 = arena.intern_term(Term::BvConst { value: BigInt::ONE, width: 1 }, bv1);
+            let is_neg = arena.mk_eq(msb, one1);
+            let two_w = crate::native::bv::pow2(w);
+            let two_w_t = arena.mk_int(two_w);
+            let neg_val = arena.intern_term(Term::Sub(vec![nat, two_w_t]), arena.int_sort);
+            Ok(arena.mk_ite(is_neg, neg_val, nat))
+        }
 
         // Qualified identifier as term `(as seq.empty (Seq T))`
         "as" => {
@@ -1297,6 +1324,18 @@ fn parse_compound_head(
             };
             let sort = arena.intern_sort(Sort::BitVec(out_w));
             Ok(arena.intern_term(Term::BvUnary { op, arg, width: out_w }, sort))
+        }
+        // `((_ int2bv w) x)`
+        "_" if head_list.len() == 3 && head_list[1].as_atom() == Some("int2bv") => {
+            check_arity("int2bv", args_sexp, 1)?;
+            let w: u32 = head_list[2]
+                .as_atom()
+                .and_then(|s| s.parse().ok())
+                .filter(|&w| w > 0)
+                .ok_or("int2bv width must be a positive u32")?;
+            let arg = parse_term(arena, &args_sexp[0], env)?;
+            let sort = arena.intern_sort(Sort::BitVec(w));
+            Ok(arena.intern_term(Term::IntToBv { arg, width: w }, sort))
         }
         // `((_ map op) a b)`
         "_" if head_list.len() == 3 && head_list[1].as_atom() == Some("map") => {

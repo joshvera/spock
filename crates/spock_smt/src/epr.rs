@@ -48,7 +48,7 @@ pub(crate) enum EprStatus {
 pub(crate) fn try_prove(program: &Program, check_vacuity: bool) -> EprStatus {
     // Temporal properties (liveness/refinement lowering) fall back to SMT for now.
     if !program.model.properties.is_empty()
-        || crate::encode::bitvec_eligibility(program).is_err()
+        || program.uses_bitvec()
         || crate::encode::probability_eligibility(program).is_err()
     {
         return EprStatus::Fallback;

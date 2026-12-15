@@ -112,6 +112,11 @@ impl LiaSolver {
     }
 
     /// Ensures a problem variable exists for `term`.
+    /// Allocates an anonymous fresh arithmetic variable (not backed by a `TermId`).
+    pub fn fresh_var(&mut self, is_int: bool) -> ArithVar {
+        self.alloc_var(None, is_int, false)
+    }
+
     pub fn ensure_var(&mut self, term: TermId, is_int: bool) -> ArithVar {
         if let Some(&v) = self.term_to_var.get(&term) {
             return v;
