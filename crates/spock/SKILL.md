@@ -487,7 +487,7 @@ post-state; never use model predictions as observations.
 | `spock fmt --check [PATHS...]` | does not write; exits 1 if any selected source needs formatting |
 | `spock fmt -` | formats stdin to stdout, without loading imports or checking models |
 | `spock daemon start\|status\|watch\|stop` | manages the local Spock daemon (warm Cranelift JIT cache, file-watching pre-warmer, OOM watchdog) |
-| `spock mcp [--root DIR]` | serves 16 MCP tools over stdio, backed by the local daemon |
+| `spock mcp [--root DIR]` | serves 22 MCP tools (check, prove, lint, fmt, trace, interactive model REPL `session_{state,step,rewind,eval}`, `test_run`, `migrate`) and 3 resources (`spock://skill`, `spock://daemon/status`, `spock://violations`) over stdio |
 | `spock x ir\|types\|dump-smt\|memory` | hidden developer utilities (lowered IR, TypeScript trace types, SMT-LIB2 dumps, host RAM stats) |
 | `--filter SUBSTR` | check/prove/lint: select models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | one total suite search/solver budget; default `$SPOCK_WORKERS`, otherwise available cores |

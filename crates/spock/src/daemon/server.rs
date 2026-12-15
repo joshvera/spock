@@ -35,18 +35,21 @@ use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode,
 use serde_json::json;
 use spock_engine::trace::{
     GenerateOptions, GenerateStrategy, Options as TraceOptions, Outcome as TraceOutcome, Session,
+    SessionMark,
 };
-use spock_ir::Program;
+use spock_ir::{Program, Ty, Type, TypeDefKind, Value as IrValue};
 use spock_report::{Sources, TraceFile, json as report_json, json::TraceCoverage};
 use spock_smt::{ProveOptions, ProveOutcome, Solver};
 
 use crate::daemon::protocol::{
     CachedModelInfo, CheckParams, CheckResult, CoverageSummary, EnabledStepInfo,
     GeneratedTraceJson, PingInfo, ProveParams, ProveResult, SessionChooseParams,
-    SessionChooseResult, SessionFinishParams, SessionFinishResult, SessionOpenParams,
-    SessionOpenResult, SessionPushParams, SessionPushResult, SessionStepsParams,
-    SessionStepsResult, SessionSummary, StatusInfo, TraceCheckParams, TraceCheckResult,
-    TraceGenParams, TraceGenResult, ViolationSummary, WatchParams, WatchResult,
+    SessionChooseResult, SessionEvalParams, SessionEvalResult, SessionFinishParams,
+    SessionFinishResult, SessionHistoryEntry, SessionOpenParams, SessionOpenResult,
+    SessionPushParams, SessionPushResult, SessionRewindParams, SessionRewindResult,
+    SessionStateParams, SessionStateResult, SessionStepParams, SessionStepResult,
+    SessionStepsParams, SessionStepsResult, SessionSummary, StatusInfo, TraceCheckParams,
+    TraceCheckResult, TraceGenParams, TraceGenResult, ViolationSummary, WatchParams, WatchResult,
 };
 
 const MAX_RECENT_VIOLATIONS: usize = 50;
@@ -88,6 +91,8 @@ struct LiveSession {
     id: String,
     name: Option<String>,
     spec: String,
+    spec_path: PathBuf,
+    root_path: Option<PathBuf>,
     model: String,
     source: String,
     program: Program,
@@ -95,6 +100,9 @@ struct LiveSession {
     opened_at: Instant,
     last_touched: Instant,
     events_ndjson: String,
+    history_lines: Vec<String>,
+    history_actions: Vec<Option<String>>,
+    checkpoints: Vec<SessionMark>,
     status: String,
     last_outcome: Option<String>,
     action_hits: HashMap<String, usize>,
@@ -130,6 +138,10 @@ fn build_rpc_handler(tx: mpsc::Sender<EngineMsg>, shutdown: Arc<AtomicBool>) -> 
         "trace.check",
         "trace.gen",
         "session.open",
+        "session.state",
+        "session.step",
+        "session.rewind",
+        "session.eval",
         "session.steps",
         "session.choose",
         "session.push",
@@ -456,6 +468,22 @@ impl EngineState {
             "session.open" => {
                 let p: SessionOpenParams = from_val(params)?;
                 to_val(self.handle_session_open(p)?)
+            }
+            "session.state" => {
+                let p: SessionStateParams = from_val(params)?;
+                to_val(self.handle_session_state(p)?)
+            }
+            "session.step" => {
+                let p: SessionStepParams = from_val(params)?;
+                to_val(self.handle_session_step(p)?)
+            }
+            "session.rewind" => {
+                let p: SessionRewindParams = from_val(params)?;
+                to_val(self.handle_session_rewind(p)?)
+            }
+            "session.eval" => {
+                let p: SessionEvalParams = from_val(params)?;
+                to_val(self.handle_session_eval(p)?)
             }
             "session.steps" => {
                 let p: SessionStepsParams = from_val(params)?;
@@ -1041,6 +1069,14 @@ impl EngineState {
                 "maximum active sessions reached ({MAX_ACTIVE_SESSIONS}); finish an existing session first"
             ));
         }
+        let spec_path = fs::canonicalize(&p.spec)
+            .map_err(|e| format!("cannot access spec `{}`: {e}", p.spec))?;
+        let root_path = match &p.root {
+            Some(r) => {
+                Some(fs::canonicalize(r).map_err(|e| format!("cannot access root `{r}`: {e}"))?)
+            }
+            None => None,
+        };
         let (entry, cache_hit) =
             self.get_or_compile(&p.spec, p.model.as_deref(), p.root.as_deref(), None)?;
         let spec = entry.spec_display.clone();
@@ -1051,6 +1087,7 @@ impl EngineState {
             TraceOutcome::Error { message, .. } => message,
             other => format!("failed to open session: {other:?}"),
         })?;
+        let initial_mark = session.mark();
         let id = format!("sess-{}", self.next_session_id);
         self.next_session_id += 1;
         let now = Instant::now();
@@ -1060,6 +1097,8 @@ impl EngineState {
                 id: id.clone(),
                 name: p.name,
                 spec: spec.clone(),
+                spec_path,
+                root_path,
                 model: model.clone(),
                 source,
                 program,
@@ -1067,6 +1106,9 @@ impl EngineState {
                 opened_at: now,
                 last_touched: now,
                 events_ndjson: String::new(),
+                history_lines: Vec::new(),
+                history_actions: Vec::new(),
+                checkpoints: vec![initial_mark],
                 status: "active".to_owned(),
                 last_outcome: None,
                 action_hits: HashMap::new(),
@@ -1074,6 +1116,408 @@ impl EngineState {
             },
         );
         Ok(SessionOpenResult { session_id: id, spec, model, cache_hit })
+    }
+
+    fn handle_session_state(
+        &mut self,
+        p: SessionStateParams,
+    ) -> Result<SessionStateResult, String> {
+        let sess = self
+            .sessions
+            .get_mut(&p.session_id)
+            .ok_or_else(|| format!("unknown session `{}`", p.session_id))?;
+        sess.last_touched = Instant::now();
+        let matched = sess.session.matched();
+        let (state, initial_states, history) = if matched == 0 {
+            let inits = sess
+                .session
+                .initial_states(16)
+                .map_err(|o| match o {
+                    TraceOutcome::Error { message, .. } => message,
+                    other => format!("failed to enumerate initial states: {other:?}"),
+                })?
+                .into_iter()
+                .map(|st| report_json::state_json(&sess.program, &st, p.include_ghost))
+                .collect::<Vec<_>>();
+            (None, inits, Vec::new())
+        } else {
+            let behavior = sess.session.behavior().map_err(|o| match o {
+                TraceOutcome::Error { message, .. } => message,
+                other => format!("failed to reconstruct session behavior: {other:?}"),
+            })?;
+            let current = behavior
+                .last()
+                .map(|m| report_json::state_json(&sess.program, &m.state, p.include_ghost));
+            let hist = if p.include_history {
+                behavior
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, m)| SessionHistoryEntry {
+                        step: idx + 1,
+                        action: m
+                            .state
+                            .action
+                            .and_then(|aid| sess.program.actions.get(aid.index()))
+                            .map(|a| a.name.clone()),
+                        args: m
+                            .state
+                            .args
+                            .iter()
+                            .map(|v| report_json::value_json(&sess.program, v))
+                            .collect(),
+                        state: report_json::state_json(&sess.program, &m.state, p.include_ghost),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (current, Vec::new(), hist)
+        };
+        let action_hits =
+            sess.action_hits.iter().map(|(k, v)| (k.clone(), *v)).collect::<BTreeMap<_, _>>();
+        Ok(SessionStateResult {
+            session_id: sess.id.clone(),
+            spec: sess.spec.clone(),
+            model: sess.model.clone(),
+            matched,
+            status: sess.status.clone(),
+            state,
+            initial_states,
+            history,
+            action_hits,
+        })
+    }
+
+    fn handle_session_step(&mut self, p: SessionStepParams) -> Result<SessionStepResult, String> {
+        let started = Instant::now();
+        let sess = self
+            .sessions
+            .get_mut(&p.session_id)
+            .ok_or_else(|| format!("unknown session `{}`", p.session_id))?;
+        sess.last_touched = Instant::now();
+        let choice = p.choice.unwrap_or(0);
+
+        let wants_init_only =
+            p.action.as_deref().is_some_and(|a| a == "init" || a.ends_with("::init"));
+
+        // If the session hasn't been initialized yet:
+        // - When no action is specified or action is `init`, initialize to the `choice`-th initial state.
+        // - When a step action is specified directly, auto-initialize to initial state 0 and then step.
+        if sess.session.matched() == 0 {
+            let inits = sess.session.initial_states(64).map_err(|o| match o {
+                TraceOutcome::Error { message, .. } => message,
+                other => format!("failed to enumerate initial states: {other:?}"),
+            })?;
+            if inits.is_empty() {
+                return Err("model has no valid initial states".into());
+            }
+            let init_idx =
+                if p.action.is_none() || wants_init_only { choice.min(inits.len() - 1) } else { 0 };
+            let init_state = &inits[init_idx];
+            let state_val = report_json::state_json(&sess.program, init_state, true);
+            let event_line = serde_json::to_string(&json!({ "state": state_val }))
+                .map_err(|e| format!("serialize init event: {e}"))?;
+            let event =
+                spock_types::trace_json_event(&sess.program, "<session>", &event_line, 1, true)
+                    .map_err(|diag| {
+                        spock_report::diagnostics(&[diag], "<session>", &event_line, false)
+                    })?;
+            match sess.session.push(&event) {
+                Ok(_) => {
+                    sess.events_ndjson = event_line.clone();
+                    sess.history_lines.push(event_line);
+                    sess.history_actions.push(None);
+                    sess.checkpoints.push(sess.session.mark());
+                }
+                Err(report) => {
+                    let outcome = format_trace_outcome(&report.outcome);
+                    sess.status = "violated".to_owned();
+                    sess.last_outcome = Some(outcome.clone());
+                    let id = sess.id.clone();
+                    let matched = sess.session.matched();
+                    let spec = sess.spec.clone();
+                    let model = sess.model.clone();
+                    let out_state =
+                        report_json::state_json(&sess.program, init_state, p.include_ghost);
+                    self.record_violation("session.step", &spec, &model, &outcome, &outcome);
+                    return Ok(SessionStepResult {
+                        session_id: id,
+                        matched,
+                        accepted: false,
+                        action: Some("init".into()),
+                        args: Vec::new(),
+                        state: Some(out_state),
+                        outcome: outcome.clone(),
+                        error: Some(outcome),
+                        enabled_count: 0,
+                        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+            }
+            if p.action.is_none() || wants_init_only {
+                let enabled_count = sess.session.enabled_steps(256).map(|s| s.len()).unwrap_or(0);
+                let out_state = report_json::state_json(&sess.program, init_state, p.include_ghost);
+                return Ok(SessionStepResult {
+                    session_id: sess.id.clone(),
+                    matched: sess.session.matched(),
+                    accepted: true,
+                    action: Some("init".into()),
+                    args: Vec::new(),
+                    state: Some(out_state),
+                    outcome: "matches".into(),
+                    error: None,
+                    enabled_count,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+        }
+
+        let enabled = sess.session.enabled_steps(256).map_err(|o| match o {
+            TraceOutcome::Error { message, .. } => message,
+            other => format!("failed to enumerate enabled steps: {other:?}"),
+        })?;
+        if enabled.is_empty() {
+            return Ok(SessionStepResult {
+                session_id: sess.id.clone(),
+                matched: sess.session.matched(),
+                accepted: false,
+                action: p.action,
+                args: p.args,
+                state: None,
+                outcome: "deadlock".into(),
+                error: Some("no enabled actions from current state (deadlock)".into()),
+                enabled_count: 0,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        let matches: Vec<usize> = enabled
+            .iter()
+            .enumerate()
+            .filter(|(_, st)| {
+                let action_ok = match p.action.as_deref() {
+                    None => true,
+                    Some(req) => {
+                        st.action_name == req || st.action_name.ends_with(&format!("::{req}"))
+                    }
+                };
+                if !action_ok {
+                    return false;
+                }
+                if p.args.is_empty() {
+                    return true;
+                }
+                let rendered_args: Vec<Value> =
+                    st.args.iter().map(|v| report_json::value_json(&sess.program, v)).collect();
+                rendered_args == p.args
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if matches.is_empty() {
+            let available: Vec<String> =
+                enabled.iter().take(12).map(|s| s.action_name.clone()).collect();
+            return Err(format!(
+                "action `{}` with args {:?} is not enabled from current state (enabled: {})",
+                p.action.as_deref().unwrap_or("<any>"),
+                p.args,
+                available.join(", ")
+            ));
+        }
+
+        let chosen_idx = matches.get(choice).copied().unwrap_or(matches[0]);
+        let chosen = &enabled[chosen_idx];
+        let chosen_action = chosen.action_name.clone();
+        let chosen_args: Vec<Value> =
+            chosen.args.iter().map(|v| report_json::value_json(&sess.program, v)).collect();
+        let state_full = report_json::state_json(&sess.program, &chosen.next_state, true);
+        let state_out = report_json::state_json(&sess.program, &chosen.next_state, p.include_ghost);
+        let event_obj = if chosen_args.is_empty() {
+            json!({ "action": chosen_action, "state": state_full })
+        } else {
+            json!({ "action": chosen_action, "args": chosen_args, "state": state_full })
+        };
+        let event_line =
+            serde_json::to_string(&event_obj).map_err(|e| format!("serialize step event: {e}"))?;
+        let line_no = (sess.session.matched() + 1) as u32;
+        let event =
+            spock_types::trace_json_event(&sess.program, "<session>", &event_line, line_no, false)
+                .map_err(|diag| {
+                    spock_report::diagnostics(&[diag], "<session>", &event_line, false)
+                })?;
+
+        match sess.session.push(&event) {
+            Ok(_) => {
+                if !sess.events_ndjson.is_empty() {
+                    sess.events_ndjson.push('\n');
+                }
+                sess.events_ndjson.push_str(&event_line);
+                sess.history_lines.push(event_line);
+                sess.history_actions.push(Some(chosen_action.clone()));
+                sess.checkpoints.push(sess.session.mark());
+                *sess.action_hits.entry(chosen_action.clone()).or_insert(0) += 1;
+                let next_enabled = sess.session.enabled_steps(256).map(|s| s.len()).unwrap_or(0);
+                Ok(SessionStepResult {
+                    session_id: sess.id.clone(),
+                    matched: sess.session.matched(),
+                    accepted: true,
+                    action: Some(chosen_action),
+                    args: chosen_args,
+                    state: Some(state_out),
+                    outcome: "matches".into(),
+                    error: None,
+                    enabled_count: next_enabled,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                })
+            }
+            Err(report) => {
+                let outcome = format_trace_outcome(&report.outcome);
+                let mut combined = sess.events_ndjson.clone();
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&event_line);
+                let rendered = spock_types::trace(&sess.program, "<session>", &combined)
+                    .ok()
+                    .map(|trace| {
+                        let sources = Sources {
+                            spec: &sess.spec,
+                            source: &sess.source,
+                            program: &sess.program,
+                            files: &spock_report::Disk,
+                            color: false,
+                        };
+                        let file = TraceFile { path: "<session>", text: &combined, trace: &trace };
+                        spock_report::trace(&sources, &file, &report)
+                    })
+                    .unwrap_or_else(|| outcome.clone());
+                sess.status = "violated".to_owned();
+                sess.last_outcome = Some(outcome.clone());
+                let id = sess.id.clone();
+                let matched = sess.session.matched();
+                let spec = sess.spec.clone();
+                let model = sess.model.clone();
+                self.record_violation("session.step", &spec, &model, &outcome, &rendered);
+                Ok(SessionStepResult {
+                    session_id: id,
+                    matched,
+                    accepted: false,
+                    action: Some(chosen_action),
+                    args: chosen_args,
+                    state: Some(state_out),
+                    outcome,
+                    error: Some(rendered),
+                    enabled_count: 0,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                })
+            }
+        }
+    }
+
+    fn handle_session_rewind(
+        &mut self,
+        p: SessionRewindParams,
+    ) -> Result<SessionRewindResult, String> {
+        let sess = self
+            .sessions
+            .get_mut(&p.session_id)
+            .ok_or_else(|| format!("unknown session `{}`", p.session_id))?;
+        sess.last_touched = Instant::now();
+        let from_step = sess.session.matched();
+        let target = match p.to_step {
+            Some(t) => {
+                if t > from_step {
+                    return Err(format!(
+                        "cannot rewind forward to step {t} (session is at step {from_step})"
+                    ));
+                }
+                t
+            }
+            None => from_step.saturating_sub(p.steps_back.unwrap_or(1)),
+        };
+        let mark = sess
+            .checkpoints
+            .get(target)
+            .cloned()
+            .ok_or_else(|| format!("no checkpoint recorded for step {target}"))?;
+        sess.session.rewind(mark);
+        sess.checkpoints.truncate(target + 1);
+        sess.history_lines.truncate(target);
+        sess.history_actions.truncate(target);
+        sess.events_ndjson = sess.history_lines.join("\n");
+        sess.action_hits.clear();
+        for act in sess.history_actions.iter().flatten() {
+            *sess.action_hits.entry(act.clone()).or_insert(0) += 1;
+        }
+        sess.status = "active".to_owned();
+        sess.last_outcome = None;
+
+        let state = if target == 0 {
+            None
+        } else {
+            sess.session.behavior().ok().and_then(|b| {
+                b.last().map(|m| report_json::state_json(&sess.program, &m.state, p.include_ghost))
+            })
+        };
+
+        Ok(SessionRewindResult {
+            session_id: sess.id.clone(),
+            from_step,
+            to_step: target,
+            status: sess.status.clone(),
+            state,
+        })
+    }
+
+    fn handle_session_eval(&mut self, p: SessionEvalParams) -> Result<SessionEvalResult, String> {
+        let expr = p.expr.trim();
+        if expr.is_empty() {
+            return Err("expression must not be empty".into());
+        }
+        let sess = self
+            .sessions
+            .get_mut(&p.session_id)
+            .ok_or_else(|| format!("unknown session `{}`", p.session_id))?;
+        sess.last_touched = Instant::now();
+        let matched = sess.session.matched();
+        let state = if matched == 0 {
+            let inits = sess.session.initial_states(1).map_err(|o| match o {
+                TraceOutcome::Error { message, .. } => message,
+                other => format!("failed to enumerate initial state for eval: {other:?}"),
+            })?;
+            inits
+                .into_iter()
+                .next()
+                .ok_or_else(|| "model has no valid initial states".to_owned())?
+        } else {
+            let behavior = sess.session.behavior().map_err(|o| match o {
+                TraceOutcome::Error { message, .. } => message,
+                other => format!("failed to inspect current state for eval: {other:?}"),
+            })?;
+            behavior
+                .into_iter()
+                .last()
+                .map(|m| m.state)
+                .ok_or_else(|| "session has no current state".to_owned())?
+        };
+
+        let (ty_str, value_json, rendered) = eval_expr_on_state(
+            &sess.spec_path,
+            sess.root_path.as_deref(),
+            &sess.source,
+            &sess.model,
+            &sess.program,
+            &state,
+            expr,
+        )?;
+        Ok(SessionEvalResult {
+            session_id: sess.id.clone(),
+            matched,
+            expr: expr.to_owned(),
+            ty: ty_str,
+            value: value_json,
+            rendered,
+        })
     }
 
     fn handle_session_steps(
@@ -1195,11 +1639,17 @@ impl EngineState {
                     sess.events_ndjson.push('\n');
                 }
                 sess.events_ndjson.push_str(line);
-                if let Some((aid, _)) = &event.action
-                    && let Some(act) = sess.program.actions.get(aid.index())
-                {
-                    *sess.action_hits.entry(act.name.clone()).or_insert(0) += 1;
+                sess.history_lines.push(line.to_owned());
+                let pushed_action = event
+                    .action
+                    .as_ref()
+                    .and_then(|(aid, _)| sess.program.actions.get(aid.index()))
+                    .map(|a| a.name.clone());
+                if let Some(act_name) = &pushed_action {
+                    *sess.action_hits.entry(act_name.clone()).or_insert(0) += 1;
                 }
+                sess.history_actions.push(pushed_action);
+                sess.checkpoints.push(sess.session.mark());
                 Ok(SessionPushResult {
                     session_id: sess.id.clone(),
                     accepted: true,
@@ -1474,6 +1924,326 @@ fn from_val<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
 
 fn to_val<T: serde::Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| format!("encode RPC result: {e}"))
+}
+
+fn format_trace_outcome(outcome: &TraceOutcome) -> String {
+    match outcome {
+        TraceOutcome::InvariantViolated { name, .. } => format!("invariant_violated:{name}"),
+        TraceOutcome::PropertyViolated { name, .. } => format!("property_violated:{name}"),
+        TraceOutcome::Diverges { at, .. } => format!("diverges_at_event_{at}"),
+        TraceOutcome::Error { message, .. } => format!("error:{message}"),
+        TraceOutcome::Matches { .. } => "matches".to_owned(),
+    }
+}
+
+fn eval_expr_on_state(
+    spec_path: &Path,
+    root: Option<&Path>,
+    source: &str,
+    model_name: &str,
+    program: &Program,
+    state: &spock_engine::State,
+    expr: &str,
+) -> Result<(String, Value, String), String> {
+    let state_def = program.def(program.state);
+    let state_name = &state_def.name;
+    let state_expr = spock_expr_for_state(program, state)?;
+    let bindings = extract_model_bindings(source, model_name);
+    let spec_str = spec_path.to_string_lossy().to_string();
+    let source_root = match root {
+        Some(dir) => spock_types::SourceRoot::new(dir),
+        None => spock_types::SourceRoot::infer_on_disk(&spec_str)
+            .map_err(|e| format!("source root for `{spec_str}`: {e}"))?,
+    };
+
+    let build_source = |ret_ty: &str| -> String {
+        format!(
+            "{source}\n\n\
+             impl {state_name} {{\n\
+                 fn __spock_repl_eval(self) -> {ret_ty} {{\n\
+                     ({expr})\n\
+                 }}\n\
+             }}\n\
+             struct __SpockReplResult {{\n\
+                 value: {ret_ty},\n\
+             }}\n\
+             impl __SpockReplResult {{\n\
+                 action __repl_init() -> __SpockReplResult {{\n\
+                     let __s: {state_name} = {state_expr};\n\
+                     __SpockReplResult {{ value: __s.__spock_repl_eval() }}\n\
+                 }}\n\
+                 action __repl_next(self) -> __SpockReplResult {{ self }}\n\
+             }}\n\
+             model __spock_repl_eval_model {{\n\
+                 {bindings}\n\
+                 init = __SpockReplResult::__repl_init;\n\
+                 next = __SpockReplResult::__repl_next;\n\
+                 deadlock = false;\n\
+             }}\n"
+        )
+    };
+
+    let try_lower = |ret_ty: &str| -> Result<(Program, String), Vec<spock_syntax::Diagnostic>> {
+        let synth = build_source(ret_ty);
+        let loaded = spock_types::load_entry(
+            spock_types::Entry {
+                path: &spec_str,
+                source: &synth,
+                root: &source_root,
+                files: &spock_report::Disk,
+            },
+            Some("__spock_repl_eval_model"),
+            spock_types::Constants::Bound,
+        )?;
+        Ok((loaded.program, ret_ty.to_owned()))
+    };
+
+    let (eval_program, ty_str) = match try_lower("Bool") {
+        Ok(ok) => ok,
+        Err(diags) => {
+            if let Some(inferred) = extract_found_type_from_diags(&diags) {
+                match try_lower(&inferred) {
+                    Ok(ok) => ok,
+                    Err(diags2) => {
+                        let synth = build_source(&inferred);
+                        return Err(spock_report::diagnostics(&diags2, &spec_str, &synth, false));
+                    }
+                }
+            } else {
+                let synth = build_source("Bool");
+                return Err(spock_report::diagnostics(&diags, &spec_str, &synth, false));
+            }
+        }
+    };
+
+    let mut eval_sess =
+        Session::open(&eval_program, &TraceOptions::default()).map_err(|o| match o {
+            TraceOutcome::Error { message, .. } => message,
+            other => format!("failed to compile eval expression: {other:?}"),
+        })?;
+    let states = eval_sess.initial_states(1).map_err(|o| match o {
+        TraceOutcome::Error { message, .. } => message,
+        other => format!("failed to evaluate expression: {other:?}"),
+    })?;
+    let val =
+        states.into_iter().next().and_then(|st| st.fields.into_iter().next()).ok_or_else(|| {
+            "expression produced no value (a `require` guard may have failed)".to_owned()
+        })?;
+    let val_ty = match &eval_program.def(eval_program.state).kind {
+        TypeDefKind::Struct(fields) => fields.first().map(|f| f.ty),
+        _ => None,
+    };
+    let val_json = report_json::value_json(&eval_program, &val);
+    let rendered = match val_ty {
+        Some(ty) => {
+            spock_expr_for_value(&eval_program, ty, &val).unwrap_or_else(|_| val_json.to_string())
+        }
+        None => val_json.to_string(),
+    };
+    Ok((ty_str, val_json, rendered))
+}
+
+fn extract_found_type_from_diags(diags: &[spock_syntax::Diagnostic]) -> Option<String> {
+    for d in diags {
+        let msg = d.message.as_str();
+        for prefix in ["expected `Bool`, found ", "expected Bool, found "] {
+            if let Some(rest) = msg.strip_prefix(prefix) {
+                let candidate = rest
+                    .split('\n')
+                    .next()
+                    .unwrap_or(rest)
+                    .split(": ")
+                    .next()
+                    .unwrap_or(rest)
+                    .trim()
+                    .trim_matches('`');
+                if !candidate.is_empty()
+                    && !candidate.starts_with("an empty")
+                    && !candidate.starts_with("a ")
+                {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_model_bindings(source: &str, model_name: &str) -> String {
+    let Ok(file) = spock_syntax::parse(source) else {
+        return String::new();
+    };
+    let mut models: HashMap<&str, &spock_syntax::ast::ModelItem> = HashMap::new();
+    for item in &file.items {
+        if let spock_syntax::ast::Item::Model(m) = item {
+            models.insert(m.name.text.as_str(), m);
+        }
+    }
+    let mut chain = Vec::new();
+    let mut cur = Some(model_name);
+    let mut seen = BTreeSet::new();
+    while let Some(name) = cur {
+        if !seen.insert(name) {
+            break;
+        }
+        if let Some(m) = models.get(name) {
+            chain.push(*m);
+            cur = m.base.as_ref().map(|b| b.text.as_str());
+        } else {
+            break;
+        }
+    }
+    chain.reverse();
+    let mut out = String::new();
+    for m in chain {
+        for entry in &m.entries {
+            let span = match entry {
+                spock_syntax::ast::ModelEntry::Atoms { span, .. }
+                | spock_syntax::ast::ModelEntry::Type { span, .. }
+                | spock_syntax::ast::ModelEntry::Const { span, .. } => Some(*span),
+                _ => None,
+            };
+            if let Some(sp) = span {
+                let lo = sp.lo as usize;
+                let hi = sp.hi as usize;
+                if hi <= source.len() && lo <= hi {
+                    let snippet = source[lo..hi].trim();
+                    out.push_str(snippet);
+                    if !snippet.ends_with(';') {
+                        out.push(';');
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+fn spock_expr_for_state(program: &Program, state: &spock_engine::State) -> Result<String, String> {
+    let def = program.def(program.state);
+    let TypeDefKind::Struct(fields) = &def.kind else {
+        return Err("state type is not a struct".into());
+    };
+    let mut parts = Vec::with_capacity(fields.len());
+    for (field, val) in fields.iter().zip(&state.fields) {
+        let rendered = spock_expr_for_value(program, field.ty, val)?;
+        parts.push(format!("{}: {}", field.name, rendered));
+    }
+    Ok(format!("{} {{ {} }}", def.name, parts.join(", ")))
+}
+
+fn spock_expr_for_value(program: &Program, ty: Ty, val: &IrValue) -> Result<String, String> {
+    match val {
+        IrValue::Bool(b) => Ok(if *b { "true".into() } else { "false".into() }),
+        IrValue::Int(n) => Ok(n.to_string()),
+        IrValue::Atom(tid, idx) => match &program.def(*tid).kind {
+            TypeDefKind::Atoms(names) => names
+                .get(*idx as usize)
+                .cloned()
+                .ok_or_else(|| format!("atom index {idx} out of bounds")),
+            _ => Err(format!("type {:?} is not an atom type", tid)),
+        },
+        IrValue::Struct(tid, field_vals) => {
+            let def = program.def(*tid);
+            let TypeDefKind::Struct(fields) = &def.kind else {
+                return Err(format!("type {} is not a struct", def.name));
+            };
+            let mut parts = Vec::with_capacity(fields.len());
+            for (f, v) in fields.iter().zip(field_vals) {
+                parts.push(format!("{}: {}", f.name, spock_expr_for_value(program, f.ty, v)?));
+            }
+            Ok(format!("{} {{ {} }}", def.name, parts.join(", ")))
+        }
+        IrValue::Ctor(tid, ctor_idx, field_vals) => {
+            let def = program.def(*tid);
+            let TypeDefKind::Variant(ctors) = &def.kind else {
+                return Err(format!("type {} is not a variant", def.name));
+            };
+            let ctor = ctors
+                .get(*ctor_idx as usize)
+                .ok_or_else(|| format!("ctor index {ctor_idx} out of bounds"))?;
+            if ctor.fields.is_empty() {
+                Ok(ctor.name.clone())
+            } else if ctor.fields.iter().all(|f| f.name.chars().all(|c| c.is_ascii_digit())) {
+                let mut parts = Vec::with_capacity(ctor.fields.len());
+                for (f, v) in ctor.fields.iter().zip(field_vals) {
+                    parts.push(spock_expr_for_value(program, f.ty, v)?);
+                }
+                Ok(format!("{}({})", ctor.name, parts.join(", ")))
+            } else {
+                let mut parts = Vec::with_capacity(ctor.fields.len());
+                for (f, v) in ctor.fields.iter().zip(field_vals) {
+                    parts.push(format!("{}: {}", f.name, spock_expr_for_value(program, f.ty, v)?));
+                }
+                Ok(format!("{} {{ {} }}", ctor.name, parts.join(", ")))
+            }
+        }
+        IrValue::Tuple(items) => {
+            let Type::Tuple(tys) = program.ty(ty) else {
+                return Err("tuple value with non-tuple type".into());
+            };
+            let mut parts = Vec::with_capacity(items.len());
+            for (t, v) in tys.iter().zip(items) {
+                parts.push(spock_expr_for_value(program, *t, v)?);
+            }
+            Ok(format!("({})", parts.join(", ")))
+        }
+        IrValue::Set(items) => {
+            let Type::Set(elem_ty) = program.ty(ty) else {
+                return Err("set value with non-set type".into());
+            };
+            if items.is_empty() {
+                Ok("{}".into())
+            } else {
+                let mut parts = Vec::with_capacity(items.len());
+                for v in items {
+                    parts.push(spock_expr_for_value(program, *elem_ty, v)?);
+                }
+                Ok(format!("{{ {} }}", parts.join(", ")))
+            }
+        }
+        IrValue::Seq(items) => {
+            let Type::Seq(elem_ty) = program.ty(ty) else {
+                return Err("seq value with non-seq type".into());
+            };
+            let mut parts = Vec::with_capacity(items.len());
+            for v in items {
+                parts.push(spock_expr_for_value(program, *elem_ty, v)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        IrValue::Map(entries) => {
+            let Type::Map(k_ty, v_ty) = program.ty(ty) else {
+                return Err("map value with non-map type".into());
+            };
+            if entries.is_empty() {
+                Ok("{}".into())
+            } else {
+                let mut parts = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    parts.push(format!(
+                        "{} -> {}",
+                        spock_expr_for_value(program, *k_ty, k)?,
+                        spock_expr_for_value(program, *v_ty, v)?
+                    ));
+                }
+                Ok(format!("{{ {} }}", parts.join(", ")))
+            }
+        }
+        IrValue::BitVec(bv) => Ok(format!("{bv}")),
+        IrValue::Float(fv) => Ok(format!("{fv}")),
+        IrValue::Rational(r) => {
+            let s = format!("{r}");
+            if let Some((num, den)) = s.split_once('/') {
+                Ok(format!("Rational::from({num}, {den})"))
+            } else {
+                Ok(format!("Rational::from({s}, 1)"))
+            }
+        }
+        IrValue::Char(c) => Ok(format!("{c:?}")),
+        IrValue::String(s) => Ok(format!("{s:?}")),
+    }
 }
 
 #[cfg(test)]

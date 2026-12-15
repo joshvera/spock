@@ -1,6 +1,8 @@
 //! Typed RPC parameter and result structs spoken over JSON-RPC 2.0 (`jsonrpc-core`)
 //! between `spockd` and clients (`spock`, `spock mcp`, plugins).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -337,4 +339,108 @@ pub struct SessionSummary {
     pub matched: usize,
     pub status: String,
     pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHistoryEntry {
+    pub step: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<Value>,
+    pub state: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStateParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub include_history: bool,
+    #[serde(default)]
+    pub include_ghost: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStateResult {
+    pub session_id: String,
+    pub spec: String,
+    pub model: String,
+    pub matched: usize,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_states: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<SessionHistoryEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub action_hits: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStepParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub args: Vec<Value>,
+    #[serde(default)]
+    pub choice: Option<usize>,
+    #[serde(default)]
+    pub include_ghost: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStepResult {
+    pub session_id: String,
+    pub matched: usize,
+    pub accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub enabled_count: usize,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRewindParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub to_step: Option<usize>,
+    #[serde(default)]
+    pub steps_back: Option<usize>,
+    #[serde(default)]
+    pub include_ghost: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRewindResult {
+    pub session_id: String,
+    pub from_step: usize,
+    pub to_step: usize,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionEvalParams {
+    pub session_id: String,
+    pub expr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionEvalResult {
+    pub session_id: String,
+    pub matched: usize,
+    pub expr: String,
+    pub ty: String,
+    pub value: Value,
+    pub rendered: String,
 }

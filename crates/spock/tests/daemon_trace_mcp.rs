@@ -564,3 +564,315 @@ model m {
         .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
         .output();
 }
+
+#[cfg(unix)]
+#[test]
+fn spock_mcp_repl_migrate_test_and_resources() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let _spec = write_spec(&workspace);
+    let sock = tmp.path().join("mcp-repl-spockd.sock");
+
+    let mut child = Command::new(spock_bin())
+        .args(["mcp", "--socket", sock.to_str().unwrap(), "--root", workspace.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spock mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let rpc = |stdin: &mut std::process::ChildStdin,
+               stdout: &mut BufReader<std::process::ChildStdout>,
+               req: Value|
+     -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC response")
+    };
+
+    // 1. Initialize and verify tools + resources capabilities.
+    let init = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "spock-repl-test", "version": "0.1" }
+            }
+        }),
+    );
+    assert!(
+        init["result"]["capabilities"]["resources"].is_object(),
+        "expected resources cap: {init}"
+    );
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .unwrap();
+    stdin.flush().unwrap();
+
+    // 2. Verify all 6 new tools are advertised.
+    let tools_resp = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    );
+    let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "spock_session_state",
+        "spock_session_step",
+        "spock_session_rewind",
+        "spock_session_eval",
+        "spock_test_run",
+        "spock_migrate",
+    ] {
+        assert!(tool_names.contains(&expected), "missing tool `{expected}` in {tool_names:?}");
+    }
+
+    // 3. List & read MCP resources (`spock://skill`).
+    let res_list = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {} }),
+    );
+    let uris: Vec<&str> = res_list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&"spock://skill"), "missing spock://skill: {uris:?}");
+    assert!(uris.contains(&"spock://daemon/status"), "missing spock://daemon/status: {uris:?}");
+    assert!(uris.contains(&"spock://violations"), "missing spock://violations: {uris:?}");
+
+    let skill_read = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "spock://skill" }
+        }),
+    );
+    let skill_text = skill_read["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(skill_text.contains("spock"), "unexpected spock://skill content: {skill_read}");
+
+    // 4. Interactive Model REPL: open -> state -> step -> step -> eval (Bool & Int) -> rewind -> step -> finish.
+    let call_tool = |stdin: &mut std::process::ChildStdin,
+                     stdout: &mut BufReader<std::process::ChildStdout>,
+                     id: u64,
+                     name: &str,
+                     arguments: Value|
+     -> Value {
+        let resp = rpc(
+            stdin,
+            stdout,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        );
+        assert_ne!(resp["result"]["isError"], json!(true), "{name} errored: {resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let opened = call_tool(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "spock_session_open",
+        json!({ "spec": "ledger.spock" }),
+    );
+    let sid = opened["session_id"].as_str().unwrap().to_owned();
+
+    let st0 =
+        call_tool(&mut stdin, &mut stdout, 6, "spock_session_state", json!({ "session_id": sid }));
+    assert_eq!(st0["matched"], 0);
+    assert_eq!(st0["initial_states"][0]["free"], 2);
+    assert_eq!(st0["initial_states"][0]["held"], 0);
+
+    // Auto-inits + executes `reserve`: free=1, held=1 (matched=2).
+    let step1 = call_tool(
+        &mut stdin,
+        &mut stdout,
+        7,
+        "spock_session_step",
+        json!({ "session_id": sid, "action": "reserve" }),
+    );
+    assert_eq!(step1["accepted"], true);
+    assert_eq!(step1["matched"], 2);
+    assert_eq!(step1["state"]["free"], 1);
+    assert_eq!(step1["state"]["held"], 1);
+
+    // Step `reserve` again: free=0, held=2 (matched=3).
+    let step2 = call_tool(
+        &mut stdin,
+        &mut stdout,
+        8,
+        "spock_session_step",
+        json!({ "session_id": sid, "action": "reserve" }),
+    );
+    assert_eq!(step2["accepted"], true);
+    assert_eq!(step2["matched"], 3);
+    assert_eq!(step2["state"]["free"], 0);
+    assert_eq!(step2["state"]["held"], 2);
+
+    // Evaluate a Bool predicate AND an Int expression on current state!
+    let eval_bool = call_tool(
+        &mut stdin,
+        &mut stdout,
+        9,
+        "spock_session_eval",
+        json!({ "session_id": sid, "expr": "self.held == 2 && self.free == 0" }),
+    );
+    assert_eq!(eval_bool["ty"], "Bool");
+    assert_eq!(eval_bool["value"], true);
+
+    let eval_int = call_tool(
+        &mut stdin,
+        &mut stdout,
+        10,
+        "spock_session_eval",
+        json!({ "session_id": sid, "expr": "self.held * 10 + self.free" }),
+    );
+    assert_eq!(eval_int["ty"], "Int");
+    assert_eq!(eval_int["value"], 20);
+
+    // Rewind 1 step back to {free: 1, held: 1} and verify history + branching!
+    let rew = call_tool(
+        &mut stdin,
+        &mut stdout,
+        11,
+        "spock_session_rewind",
+        json!({ "session_id": sid, "steps_back": 1 }),
+    );
+    assert_eq!(rew["from_step"], 3);
+    assert_eq!(rew["to_step"], 2);
+    assert_eq!(rew["state"]["free"], 1);
+    assert_eq!(rew["state"]["held"], 1);
+
+    let st_hist = call_tool(
+        &mut stdin,
+        &mut stdout,
+        12,
+        "spock_session_state",
+        json!({ "session_id": sid, "include_history": true }),
+    );
+    assert_eq!(st_hist["matched"], 2);
+    assert_eq!(st_hist["history"].as_array().unwrap().len(), 2);
+
+    // Branch differently after rewind: release -> {free: 2, held: 0}!
+    let step_branch = call_tool(
+        &mut stdin,
+        &mut stdout,
+        13,
+        "spock_session_step",
+        json!({ "session_id": sid, "action": "release" }),
+    );
+    assert_eq!(step_branch["accepted"], true);
+    assert_eq!(step_branch["state"]["free"], 2);
+    assert_eq!(step_branch["state"]["held"], 0);
+
+    let fin = call_tool(
+        &mut stdin,
+        &mut stdout,
+        14,
+        "spock_session_finish",
+        json!({ "session_id": sid, "require_all_actions": true, "require_all_fields": true }),
+    );
+    assert_eq!(fin["passed"], true);
+
+    // 5. Bidirectional `spock_migrate`: .spock -> TLA+ and .spock -> Quint.
+    let mig_tla = call_tool(
+        &mut stdin,
+        &mut stdout,
+        15,
+        "spock_migrate",
+        json!({ "input": "ledger.spock", "to": "tla", "output": "Ledger.tla" }),
+    );
+    assert_eq!(mig_tla["direction"], "export");
+    assert_eq!(mig_tla["target"], "tla");
+    assert!(mig_tla["source"].as_str().unwrap().contains("---- MODULE"));
+    assert!(mig_tla["cfg_source"].as_str().unwrap().contains("INVARIANT"));
+    assert!(workspace.join("Ledger.tla").is_file());
+    assert!(workspace.join("Ledger.cfg").is_file());
+
+    let mig_qnt = call_tool(
+        &mut stdin,
+        &mut stdout,
+        16,
+        "spock_migrate",
+        json!({ "input": "ledger.spock", "to": "quint" }),
+    );
+    assert_eq!(mig_qnt["direction"], "export");
+    assert_eq!(mig_qnt["target"], "quint");
+    assert!(mig_qnt["source"].as_str().unwrap().contains("module "));
+
+    // 6. `spock_test_run` on a real DST `test` block in the workspace.
+    let test_spec = workspace.join("check_block.spock");
+    let worker_py = workspace.join("worker.py");
+    fs::write(
+        &worker_py,
+        r#"def run(ctx):
+    ctx.init({"x": 0})
+    ctx.step("inc", {"x": 1})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &test_spec,
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State { require self.x < 2; Self { x: self.x + 1 } }
+    action next(self) -> State { self.inc() }
+    fn bound(self) -> Bool { self.x <= 2 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::bound];
+    deadlock = false;
+}
+test smoke {
+    model = m;
+    runtime = python;
+    entry = "worker.py";
+    seeds = 1;
+    steps = 2;
+}
+"#,
+    )
+    .unwrap();
+    let test_run = call_tool(
+        &mut stdin,
+        &mut stdout,
+        17,
+        "spock_test_run",
+        json!({ "path": "check_block.spock", "seeds": 1 }),
+    );
+    assert_eq!(test_run["ok"], true, "spock_test_run failed: {test_run}");
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = Command::new(spock_bin())
+        .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
+        .output();
+}

@@ -11,15 +11,21 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
     sync::Arc,
 };
 
 use rmcp::{
-    ServerHandler, ServiceExt as _,
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt as _,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{Implementation, ServerCapabilities, ServerConfig},
-    schemars, tool, tool_handler, tool_router,
+    model::{
+        Implementation, ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+        ServerConfig,
+    },
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::Deserialize;
@@ -29,12 +35,16 @@ use spock_cli::daemon::{
     default_socket_path,
     protocol::{
         CheckParams, CheckResult, ProveParams, ProveResult, SessionChooseParams,
-        SessionChooseResult, SessionFinishParams, SessionFinishResult, SessionOpenParams,
-        SessionOpenResult, SessionPushParams, SessionPushResult, SessionStepsParams,
+        SessionChooseResult, SessionEvalParams, SessionEvalResult, SessionFinishParams,
+        SessionFinishResult, SessionOpenParams, SessionOpenResult, SessionPushParams,
+        SessionPushResult, SessionRewindParams, SessionRewindResult, SessionStateParams,
+        SessionStateResult, SessionStepParams, SessionStepResult, SessionStepsParams,
         SessionStepsResult, SessionSummary, StatusInfo, TraceCheckParams, TraceCheckResult,
         TraceGenParams, TraceGenResult, ViolationSummary, WatchParams, WatchResult,
     },
 };
+
+const SKILL_MD: &str = include_str!("../SKILL.md");
 
 const MAX_INLINE_NDJSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MCP_GEN_COUNT: usize = 200;
@@ -109,6 +119,40 @@ impl SpockMcpServer {
             None => Ok(None),
             Some(s) => Ok(Some(self.resolve_path(s, label)?.display().to_string())),
         }
+    }
+
+    /// Resolves a writable output file path (which may not exist yet) and verifies its parent
+    /// directory remains contained within `workspace_root` when containment is enabled.
+    fn resolve_output_path(&self, raw: &str, label: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{label} path must not be empty"));
+        }
+        let candidate = PathBuf::from(trimmed);
+        let joined = if candidate.is_absolute() {
+            candidate
+        } else if let Some(root) = &self.workspace_root {
+            root.join(candidate)
+        } else {
+            candidate
+        };
+        let file_name = joined
+            .file_name()
+            .ok_or_else(|| format!("{label} `{trimmed}` must include a file name"))?
+            .to_owned();
+        let parent = joined.parent().unwrap_or_else(|| Path::new("."));
+        let canon_parent = fs::canonicalize(parent).map_err(|e| {
+            format!("{label} parent `{}` could not be resolved: {e}", parent.display())
+        })?;
+        if let Some(root) = &self.workspace_root
+            && !canon_parent.starts_with(root.as_ref())
+        {
+            return Err(format!(
+                "{label} `{trimmed}` escapes workspace root `{}` (pass `--allow-any-path` or `--root` to allow)",
+                root.display()
+            ));
+        }
+        Ok(canon_parent.join(file_name))
     }
 
     fn require_session_id(id: &str) -> Result<String, String> {
@@ -310,22 +354,191 @@ struct SessionFinishToolArgs {
     max_stutters: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SessionStateToolArgs {
+    /// Session ID returned by `spock_session_open`.
+    session_id: String,
+    /// Include the full step-by-step state history from step 1 to current (default false).
+    #[serde(default)]
+    include_history: bool,
+    /// Include `#ghost` fields in state objects (default false).
+    #[serde(default)]
+    include_ghost: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SessionStepToolArgs {
+    /// Session ID returned by `spock_session_open`.
+    session_id: String,
+    /// Action name (full `State::foo` or suffix `foo`). Omit to initialize (at step 0) or take the first enabled step.
+    action: Option<String>,
+    /// Optional argument values (JSON) to match when calling a parameterized action.
+    #[serde(default)]
+    args: Vec<serde_json::Value>,
+    /// Disambiguate nondeterministic choices (0-based index among matching enabled steps or initial states; default 0).
+    choice: Option<usize>,
+    /// Include `#ghost` fields in the returned state (default false).
+    #[serde(default)]
+    include_ghost: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SessionRewindToolArgs {
+    /// Session ID returned by `spock_session_open`.
+    session_id: String,
+    /// Absolute step count to rewind to (`0` = fresh session before init, `1` = back to initial state).
+    to_step: Option<usize>,
+    /// Relative number of steps to undo when `to_step` is omitted (default `1`).
+    steps_back: Option<usize>,
+    /// Include `#ghost` fields in the restored state (default false).
+    #[serde(default)]
+    include_ghost: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SessionEvalToolArgs {
+    /// Session ID returned by `spock_session_open`.
+    session_id: String,
+    /// Spock expression or predicate evaluated with `self` bound to the current state (e.g. `self.count > 0` or `self.big + self.small`).
+    expr: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TestRunToolArgs {
+    /// Path to a `.spock` file or directory containing `test name { .. }` blocks (defaults to `./spec` or workspace root).
+    path: Option<String>,
+    /// Filter tests by substring match on name.
+    filter: Option<String>,
+    /// Filter by runtime (`python`, `js`, `go`, `rust`, `wasm`, `elixir`, `gleam`, `ruby`, `swift`, `jvm`, `dotnet`, `c`, `cpp`, `zig`).
+    runtime: Option<String>,
+    /// Filter by mode (`dst` or `drive`).
+    mode: Option<String>,
+    /// Override number of simulation seeds to run.
+    seeds: Option<u64>,
+    /// Override max steps per seed.
+    steps: Option<usize>,
+    /// Stop on first failing test.
+    #[serde(default)]
+    fail_fast: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct MigrateToolArgs {
+    /// Path to input specification (`.tla`, `.qnt`, or `.spock`).
+    input: String,
+    /// Target format: `"spock"` (from `.tla`/`.qnt`), `"tla"` (from `.spock`), or `"quint"` (from `.spock`). Auto-inferred when omitted.
+    to: Option<String>,
+    /// Optional `.cfg` file when migrating from `.tla` to `.spock`.
+    cfg: Option<String>,
+    /// Model name when exporting a multi-model `.spock` file to TLA+ or Quint.
+    model: Option<String>,
+    /// Optional output path to write the generated specification (dry-run returns source only when omitted).
+    output: Option<String>,
+    /// Optional `.cfg` output path when exporting `.spock` to TLA+ with `output` set.
+    cfg_output: Option<String>,
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for SpockMcpServer {
     fn get_info(&self) -> ServerConfig {
-        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let mut info = ServerConfig::new(
+            ServerCapabilities::builder().enable_tools().enable_resources().build(),
+        );
         info.server_info = Implementation::new("spock-mcp", env!("CARGO_PKG_VERSION"));
         info.instructions = Some(
-            "Spock formal verification & trace-driving MCP server backed by spockd. \
+            "Spock formal verification, interactive model REPL, and trace-driving MCP server backed by spockd. \
              Use spock_check for bounded model checking, spock_prove for unbounded SMT proofs, \
-             spock_lint for static and state-space model linting (symmetry, dead actions, \
-             redundant guards, dead arms), \
-             spock_trace_check / spock_trace_gen for NDJSON trace verification & generation, \
-             and spock_session_{open,steps,choose,push,finish} to interactively drive and verify \
-             implementations step-by-step against a warm JIT-compiled .spock model."
+             spock_lint for static and state-space model linting, spock_fmt for formatting, \
+             spock_test_list / spock_test_run for simulation & drive tests, \
+             spock_migrate for bidirectional TLA+/Quint <-> Spock conversion, \
+             spock_trace_check / spock_trace_gen for NDJSON traces, and \
+             spock_session_{open,state,step,rewind,eval,steps,choose,push,finish} for interactive \
+             model exploration (REPL) and live trace driving. \
+             Read `spock://skill` for Spock syntax and workflow guidance."
                 .into(),
         );
         info
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut skill = Resource::new("spock://skill", "spock-skill");
+        skill.title = Some("Spock Language & Verification Skill Guide".into());
+        skill.description = Some(
+            "Concise guide to Spock syntax, modeling idioms, verification workflows, and CLI/MCP usage."
+                .into(),
+        );
+        skill.mime_type = Some("text/markdown".into());
+
+        let mut status = Resource::new("spock://daemon/status", "spock-daemon-status");
+        status.title = Some("spockd Daemon Status".into());
+        status.description =
+            Some("Live spockd warm JIT cache, watched directories, and active sessions.".into());
+        status.mime_type = Some("application/json".into());
+
+        let mut violations = Resource::new("spock://violations", "spock-violations");
+        violations.title = Some("Recent Spock Violations".into());
+        violations.description =
+            Some("Most recent check, proof, and trace violations recorded by spockd.".into());
+        violations.mime_type = Some("application/json".into());
+
+        Ok(ListResourcesResult::with_all_items(vec![skill, status, violations]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        match request.uri.as_str() {
+            "spock://skill" => Ok(ReadResourceResponse::Complete(ReadResourceResult::new(vec![
+                ResourceContents::TextResourceContents {
+                    uri: request.uri,
+                    mime_type: Some("text/markdown".into()),
+                    text: SKILL_MD.to_owned(),
+                    meta: None,
+                },
+            ]))),
+            "spock://daemon/status" => {
+                let mut client = self.client().map_err(|e| McpError::internal_error(e, None))?;
+                let info: StatusInfo = client
+                    .call("status", &json!({}))
+                    .map_err(|e| McpError::internal_error(e, None))?;
+                let text = serde_json::to_string_pretty(&info)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                Ok(ReadResourceResponse::Complete(ReadResourceResult::new(vec![
+                    ResourceContents::TextResourceContents {
+                        uri: request.uri,
+                        mime_type: Some("application/json".into()),
+                        text,
+                        meta: None,
+                    },
+                ])))
+            }
+            "spock://violations" => {
+                let mut client = self.client().map_err(|e| McpError::internal_error(e, None))?;
+                let list: Vec<ViolationSummary> = client
+                    .call("violations.list", &json!({}))
+                    .map_err(|e| McpError::internal_error(e, None))?;
+                let text = serde_json::to_string_pretty(&list)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                Ok(ReadResourceResponse::Complete(ReadResourceResult::new(vec![
+                    ResourceContents::TextResourceContents {
+                        uri: request.uri,
+                        mime_type: Some("application/json".into()),
+                        text,
+                        meta: None,
+                    },
+                ])))
+            }
+            other => Err(McpError::resource_not_found(
+                format!("unknown spock MCP resource `{other}`"),
+                None,
+            )),
+        }
     }
 }
 
@@ -745,6 +958,290 @@ impl SpockMcpServer {
         let listed: Vec<crate::test_cmd::ListedTest> =
             discovered.iter().map(crate::test_cmd::ListedTest::from).collect();
         serde_json::to_string_pretty(&listed).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_session_state",
+        description = "Inspect the current state (or initial states before step 1), optional step-by-step history, and action hit counts of an open live session."
+    )]
+    fn spock_session_state(
+        &self,
+        Parameters(args): Parameters<SessionStateToolArgs>,
+    ) -> Result<String, String> {
+        let session_id = Self::require_session_id(&args.session_id)?;
+        let mut client = self.client()?;
+        let res: SessionStateResult = client.call(
+            "session.state",
+            &SessionStateParams {
+                session_id,
+                include_history: args.include_history,
+                include_ghost: args.include_ghost,
+            },
+        )?;
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_session_step",
+        description = "Execute an enabled action (or initialize at step 0) directly inside an open live model session (interactive REPL), checking invariants immediately and returning the next state."
+    )]
+    fn spock_session_step(
+        &self,
+        Parameters(args): Parameters<SessionStepToolArgs>,
+    ) -> Result<String, String> {
+        let session_id = Self::require_session_id(&args.session_id)?;
+        let mut client = self.client()?;
+        let res: SessionStepResult = client.call(
+            "session.step",
+            &SessionStepParams {
+                session_id,
+                action: args.action,
+                args: args.args,
+                choice: args.choice,
+                include_ghost: args.include_ghost,
+            },
+        )?;
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_session_rewind",
+        description = "Rewind an open live session back to an earlier step (`to_step` or `steps_back`, default 1) in O(1) so you can undo mistakes or explore alternative branches."
+    )]
+    fn spock_session_rewind(
+        &self,
+        Parameters(args): Parameters<SessionRewindToolArgs>,
+    ) -> Result<String, String> {
+        let session_id = Self::require_session_id(&args.session_id)?;
+        let mut client = self.client()?;
+        let res: SessionRewindResult = client.call(
+            "session.rewind",
+            &SessionRewindParams {
+                session_id,
+                to_step: args.to_step,
+                steps_back: args.steps_back,
+                include_ghost: args.include_ghost,
+            },
+        )?;
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_session_eval",
+        description = "Evaluate an arbitrary Spock expression or predicate (with `self` bound to the session's current state) using the compiled engine and return its type, JSON value, and formatted Spock rendering."
+    )]
+    fn spock_session_eval(
+        &self,
+        Parameters(args): Parameters<SessionEvalToolArgs>,
+    ) -> Result<String, String> {
+        let session_id = Self::require_session_id(&args.session_id)?;
+        let expr = args.expr.trim();
+        if expr.is_empty() {
+            return Err("expr must not be empty".into());
+        }
+        let mut client = self.client()?;
+        let res: SessionEvalResult = client
+            .call("session.eval", &SessionEvalParams { session_id, expr: expr.to_owned() })?;
+        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_test_run",
+        description = "Execute `test name { .. }` simulation, drive, trace, check, and proof blocks in `.spock` specs and return structured JSON results."
+    )]
+    fn spock_test_run(
+        &self,
+        Parameters(args): Parameters<TestRunToolArgs>,
+    ) -> Result<String, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed to locate spock executable: {e}"))?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("test").arg("--json");
+        if let Some(p) = &args.path {
+            let resolved = self.resolve_path(p, "path")?;
+            cmd.arg(resolved);
+        } else if let Some(root) = &self.workspace_root {
+            let spec_dir = root.join("spec");
+            if spec_dir.exists() {
+                cmd.arg(spec_dir);
+            } else {
+                cmd.arg(root.as_ref());
+            }
+        }
+        if let Some(f) = &args.filter {
+            cmd.arg("--filter").arg(f);
+        }
+        if let Some(r) = &args.runtime {
+            cmd.arg("--runtime").arg(r);
+        }
+        if let Some(m) = &args.mode {
+            cmd.arg("--mode").arg(m);
+        }
+        if let Some(seeds) = args.seeds {
+            cmd.arg("--seeds").arg(seeds.clamp(1, 10_000).to_string());
+        }
+        if let Some(steps) = args.steps {
+            cmd.arg("--steps").arg(steps.clamp(1, 50_000).to_string());
+        }
+        if args.fail_fast {
+            cmd.arg("--fail-fast");
+        }
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let output = cmd.output().map_err(|e| format!("failed to run `spock test`: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let exit_code = output.status.code().unwrap_or(-1);
+        if !stdout.is_empty()
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout)
+        {
+            return serde_json::to_string_pretty(&json!({
+                "ok": output.status.success(),
+                "exit_code": exit_code,
+                "report": parsed,
+                "stderr": if stderr.is_empty() { serde_json::Value::Null } else { json!(stderr) },
+            }))
+            .map_err(|e| e.to_string());
+        }
+        // `spock test --json` may emit NDJSON lines; parse each line if possible.
+        let events: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .collect();
+        serde_json::to_string_pretty(&json!({
+            "ok": output.status.success(),
+            "exit_code": exit_code,
+            "events": events,
+            "stdout": if events.is_empty() { json!(stdout) } else { serde_json::Value::Null },
+            "stderr": if stderr.is_empty() { serde_json::Value::Null } else { json!(stderr) },
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_migrate",
+        description = "Bidirectional specification migration: convert TLA+ (`.tla`) or Quint (`.qnt`) into `.spock`, or export `.spock` back to TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`). Dry-run by default; pass `output` to write to disk."
+    )]
+    fn spock_migrate(
+        &self,
+        Parameters(args): Parameters<MigrateToolArgs>,
+    ) -> Result<String, String> {
+        let input_path = self.resolve_path(&args.input, "input")?;
+        let ext =
+            input_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+
+        let target = match args.to.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("spock") => "spock",
+            Some("tla") | Some("tlaplus") => "tla",
+            Some("quint") | Some("qnt") => "quint",
+            Some(other) => {
+                return Err(format!(
+                    "unsupported migration target `{other}` (expected `spock`, `tla`, or `quint`)"
+                ));
+            }
+            None => {
+                if ext == "spock" {
+                    match args
+                        .output
+                        .as_deref()
+                        .and_then(|o| Path::new(o).extension())
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                    {
+                        Some("qnt") => "quint",
+                        _ => "tla",
+                    }
+                } else {
+                    "spock"
+                }
+            }
+        };
+
+        if target == "spock" {
+            if ext == "spock" {
+                return Err(
+                    "input is already `.spock`; pass `to: \"tla\"` or `to: \"quint\"` to export"
+                        .into(),
+                );
+            }
+            let opts = spock_migrate::MigrateOptions::default();
+            let result = if ext == "qnt" {
+                spock_migrate::migrate_quint_file(&input_path, &opts)
+                    .map_err(|e| format!("quint migration failed: {e}"))?
+            } else {
+                let cfg_path = match &args.cfg {
+                    Some(c) => Some(self.resolve_path(c, "cfg")?),
+                    None => None,
+                };
+                spock_migrate::migrate_file(&input_path, cfg_path.as_deref(), &opts)
+                    .map_err(|e| format!("tla migration failed: {e}"))?
+            };
+            let written_path = if let Some(out) = &args.output {
+                let out_path = self.resolve_output_path(out, "output")?;
+                fs::write(&out_path, &result.code)
+                    .map_err(|e| format!("write `{}`: {e}", out_path.display()))?;
+                Some(out_path.display().to_string())
+            } else {
+                None
+            };
+            let diagnostics: Vec<String> =
+                result.diagnostics.iter().map(|d| d.message.clone()).collect();
+            return serde_json::to_string_pretty(&json!({
+                "direction": "import",
+                "target": "spock",
+                "input": input_path.display().to_string(),
+                "written": written_path,
+                "optimizations": result.optimizations_applied,
+                "diagnostics": diagnostics,
+                "typecheck_errors": result.typecheck_errors,
+                "source": result.code,
+            }))
+            .map_err(|e| e.to_string());
+        }
+
+        if ext != "spock" {
+            return Err(format!(
+                "exporting to `{target}` requires a `.spock` input (got `{}`)",
+                input_path.display()
+            ));
+        }
+        let export_target = match target {
+            "tla" => spock_migrate::ExportTarget::Tla,
+            "quint" => spock_migrate::ExportTarget::Quint,
+            _ => unreachable!(),
+        };
+        let opts = spock_migrate::ExportOptions { model: args.model.clone(), module_name: None };
+        let exported = spock_migrate::export_spock_file(&input_path, export_target, &opts)?;
+        let mut written_path = None;
+        let mut written_cfg = None;
+        if let Some(out) = &args.output {
+            let out_path = self.resolve_output_path(out, "output")?;
+            fs::write(&out_path, &exported.code)
+                .map_err(|e| format!("write `{}`: {e}", out_path.display()))?;
+            written_path = Some(out_path.display().to_string());
+            if let Some(cfg_src) = &exported.cfg {
+                let cfg_path = match &args.cfg_output {
+                    Some(c) => self.resolve_output_path(c, "cfg_output")?,
+                    None => out_path.with_extension("cfg"),
+                };
+                fs::write(&cfg_path, cfg_src)
+                    .map_err(|e| format!("write `{}`: {e}", cfg_path.display()))?;
+                written_cfg = Some(cfg_path.display().to_string());
+            }
+        }
+        serde_json::to_string_pretty(&json!({
+            "direction": "export",
+            "target": target,
+            "input": input_path.display().to_string(),
+            "module": exported.module_name,
+            "model": exported.model_name,
+            "written": written_path,
+            "written_cfg": written_cfg,
+            "warnings": exported.warnings,
+            "source": exported.code,
+            "cfg_source": exported.cfg,
+        }))
+        .map_err(|e| e.to_string())
     }
 }
 

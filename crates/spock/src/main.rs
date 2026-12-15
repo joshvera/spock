@@ -92,7 +92,7 @@ enum Command {
     Fmt(fmt_cmd::Args),
     /// Manage the local Spock daemon (warm JIT cache, file-watching pre-warmer, OOM watchdog).
     Daemon(daemon_cmd::DaemonArgs),
-    /// Serve the Model Context Protocol (MCP) over stdio, backed by the local daemon.
+    /// Serve the Model Context Protocol (MCP) over stdio (22 tools, interactive model REPL, resources).
     Mcp(mcp_cmd::McpArgs),
     /// Serve the language server (LSP) on stdin/stdout for editor integration.
     Lsp,
