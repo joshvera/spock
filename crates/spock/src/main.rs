@@ -23,6 +23,7 @@ mod test_cmd;
 mod trace;
 mod types_cmd;
 mod ui;
+mod upgrade_cmd;
 mod x_cmd;
 
 use std::process::ExitCode;
@@ -105,6 +106,8 @@ enum Command {
     X(x_cmd::XArgs),
     /// Connect to and manage a remote `spock cloud` deployment (or P2P mesh cluster).
     Cloud(cloud_cmd::CloudArgs),
+    /// Upgrade `spock` to the latest GitHub Release (verifies SHA-256 checksums).
+    Upgrade(upgrade_cmd::UpgradeArgs),
 }
 
 #[derive(clap::Args)]
@@ -174,6 +177,7 @@ fn main() -> ExitCode {
         }
         Some(Command::X(args)) => x_cmd::run(args),
         Some(Command::Cloud(args)) => cloud_cmd::run(args),
+        Some(Command::Upgrade(args)) => upgrade_cmd::run(args),
         None => check(cli.check),
     }
 }
