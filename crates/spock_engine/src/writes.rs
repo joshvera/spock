@@ -143,7 +143,11 @@ pub(crate) fn cover_writes(
         let mut program = augmented.clone();
         let keep: Vec<&Goal> = goals.iter().filter(|g| !dropped.contains(&g.goal)).collect();
         bind_goals(&mut program, &keep);
-        let (searched, coverage) = crate::cover_actions(&program, options);
+        // Write-mutation augmentation duplicates every candidate write into one large probe
+        // program and may re-run after dropping undefined mutants; run probes on Tier 0 VM
+        // so Cranelift never blows up compiling giant synthetic probe bodies (issue #69).
+        let (searched, coverage) =
+            crate::search::cover_actions(&program, options, crate::Backend::Vm);
         match (&searched.outcome, coverage) {
             (_, Some(coverage)) => break coverage,
             (Outcome::Error { .. }, None) => match blame(&program, &searched, &keep) {

@@ -210,9 +210,13 @@ unsafe fn zeroed<T>(len: usize, of: &'static str) -> Result<Box<[T]>, NoMemory> 
     Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) })
 }
 
-pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+pub(crate) fn try_zeroed_slots(log2: u32) -> Result<Box<[AtomicU64]>, NoMemory> {
     // SAFETY: zero is a valid AtomicU64, which has 8 bytes, and 2^log2 isn't 0.
-    unsafe { zeroed(1 << log2, "slots") }.unwrap_or_else(|no| panic!("{no}"))
+    unsafe { zeroed(1 << log2, "slots") }
+}
+
+pub(crate) fn zeroed_slots(log2: u32) -> Box<[AtomicU64]> {
+    try_zeroed_slots(log2).unwrap_or_else(|no| panic!("{no}"))
 }
 
 impl Store {
@@ -358,17 +362,27 @@ impl Store {
     ///
     /// No other thread may use the store while this runs.
     pub unsafe fn grow(&self, log2: u32, threads: usize) {
-        unsafe { self.grow_inner(log2, threads, true) };
+        unsafe { self.grow_inner(log2, threads, true) }.unwrap_or_else(|no| panic!("{no}"));
     }
 
-    unsafe fn grow_inner(&self, log2: u32, threads: usize, free_old: bool) {
+    /// Like [`Self::grow`], returning `Err(NoMemory)` without modifying the live table when
+    /// the allocator refuses the larger slot table (issue #31).
+    ///
+    /// # Safety
+    ///
+    /// No other thread may use the store while this runs.
+    pub unsafe fn try_grow(&self, log2: u32, threads: usize) -> Result<(), NoMemory> {
+        unsafe { self.grow_inner(log2, threads, true) }
+    }
+
+    unsafe fn grow_inner(&self, log2: u32, threads: usize, free_old: bool) -> Result<(), NoMemory> {
         let old_ptr = self.table.load(Ordering::Acquire);
         // SAFETY: `old_ptr` is the current live table.
         let old = unsafe { &(*old_ptr).slots };
         if old.len() >= 1 << log2 {
-            return;
+            return Ok(());
         }
-        let new = zeroed_slots(log2);
+        let new = try_zeroed_slots(log2)?;
         let mask = new.len() - 1;
         in_parallel(threads, old.len().div_ceil(REHASH_RUN), |run| {
             let end = (run * REHASH_RUN + REHASH_RUN).min(old.len());
@@ -392,6 +406,7 @@ impl Store {
         } else {
             self.old_tables.lock().expect("old_tables").push(old_box);
         }
+        Ok(())
     }
 
     /// Blocks while another thread is running [`Self::grow_live`].
@@ -419,9 +434,10 @@ impl Store {
         let threads = self.arenas.len().min(8);
         // SAFETY: `growing` is true (blocking new inserts) and every arena has
         // `in_intern == false`; `free_old = false` keeps prior tables alive for fence-free readers.
-        unsafe { self.grow_inner(target_log2, threads, false) };
+        let res = unsafe { self.grow_inner(target_log2, threads, false) };
         self.growing.store(false, Ordering::Release);
         self.grow_cv.notify_all();
+        res.unwrap_or_else(|no| panic!("{no}"));
     }
 }
 

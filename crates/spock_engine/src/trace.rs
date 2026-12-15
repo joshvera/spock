@@ -822,7 +822,14 @@ impl Model {
             any_hidden: self.any_hidden,
             max_states: self.max_states,
         };
-        grow(&self.store);
+        if let Err(err) = grow(&self.store) {
+            return Err(Outcome::Error {
+                message: err.message,
+                span: err.span,
+                at: None,
+                behavior: Vec::new(),
+            });
+        }
         let run = machines.vm.run(
             &mut machines.heap,
             &self.compiled.init,
@@ -890,7 +897,14 @@ impl Model {
         let mut out = Vec::new();
         let mut args = Vec::new();
         let mut stop_err: Option<Error> = None;
-        grow(&self.store);
+        if let Err(err) = grow(&self.store) {
+            return Err(Outcome::Error {
+                message: err.message,
+                span: err.span,
+                at: None,
+                behavior: Vec::new(),
+            });
+        }
         let run = machines.vm.run(
             &mut machines.heap,
             &self.compiled.next,
@@ -1383,7 +1397,7 @@ impl Progress {
     /// can't.
     fn read(&mut self, model: &Model, heap: &mut Heap<'_>, event: &Event) -> Result<(), String> {
         // The values the events saw are interned, and may be many.
-        grow(&model.store);
+        grow(&model.store).map_err(|err| err.message)?;
         let first = self.events.is_empty();
         let (program, compiled, steps) = (&model.program, &model.compiled, &model.steps[..]);
         let mut reader = Reader { program, compiled, heap, steps };
@@ -1819,12 +1833,13 @@ fn args_of(site: &Site, regs: &[Word], out: &mut Vec<Word>) {
 }
 
 /// Grows the store's table while it is more than half full, as the search does.
-fn grow(store: &Store) {
+fn grow(store: &Store) -> Result<(), Error> {
     while store.len() * 2 > store.capacity() {
         let log2 = store.capacity().trailing_zeros() + 1;
         // SAFETY: the check runs on one thread, which isn't using the store.
-        unsafe { store.grow(log2, 1) };
+        unsafe { store.try_grow(log2, 1) }.map_err(|no| Error::new(no.to_string()))?;
     }
+    Ok(())
 }
 
 /// The lines, and how to match states with them.
@@ -2107,7 +2122,9 @@ impl<'s> Check<'_, 's> {
         let (line, nodes, generated) = (&m.lines[0], &mut self.nodes, &mut self.generated);
         let (mut states, mut stop) = (Vec::new(), None);
         let mut seen = FxHashSet::<Box<[Word]>>::default();
-        grow(m.store);
+        if let Err(error) = grow(m.store) {
+            return Err(Stop::Spec { error, from: None });
+        }
         let run = vm.run(heap, &m.compiled.init, &[], &mut |heap, state, emitted| {
             *generated += 1;
             if !m.state_matches(state, emitted.overflow, &line.state) {
@@ -2196,7 +2213,9 @@ impl<'s> Check<'_, 's> {
             }
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
             let mut stop = None;
-            grow(m.store);
+            if let Err(error) = grow(m.store) {
+                return Err(Stop::Spec { error, from: Some(from) });
+            }
             let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
                 *generated += 1;
                 let site = m.site(emitted.site);
@@ -2300,7 +2319,9 @@ impl<'s> Check<'_, 's> {
     fn diverges_initially(&mut self, heap: &mut Heap<'s>, vm: &mut Vm<'_, 's>) -> Outcome {
         let m = &self.m;
         let mut states = Vec::new();
-        grow(m.store);
+        if let Err(error) = grow(m.store) {
+            return self.stopped(0, Stop::Spec { error, from: None });
+        }
         let run = vm.run(heap, &m.compiled.init, &[], &mut |_, state, emitted| {
             if emitted.overflow.is_none() {
                 states.push(state.to_vec());
@@ -2355,7 +2376,9 @@ impl<'s> Check<'_, 's> {
         let m = &self.m;
         let cur = self.nodes.slots(from).to_vec();
         let mut succs = Vec::new();
-        grow(m.store);
+        if let Err(error) = grow(m.store) {
+            return Err(Stop::Spec { error, from: Some(from) });
+        }
         let run = vm.run(heap, &m.compiled.next, &cur, &mut |_, succ, emitted| {
             if emitted.overflow.is_none() {
                 let mut args = Vec::new();
@@ -2590,5 +2613,37 @@ model m { init = State::init; next = State::tick; deadlock = false; }
         assert_eq!(message, slots);
         let mut session = Session::open(&program, &options).expect("a session");
         assert_eq!(session.push(&event(tick, 0)), Ok(1));
+    }
+
+    #[test]
+    fn a_push_with_no_memory_for_store_growth_is_an_error_that_rolls_back_issue_31() {
+        let _kept = KEPT_STACK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (program, tick) = counter();
+        let options = Options::default();
+        let mut session = Session::open(&program, &options).expect("a session");
+        assert_eq!(session.push(&event(tick, 0)), Ok(1));
+
+        // Fill the session's store past half capacity so the next push must grow its slot table.
+        let need = session.model.store.capacity() / 2 + 1;
+        {
+            let mut w = session.model.store.writer(0);
+            for i in 0..need {
+                w.intern(crate::store::Kind::Seq, &[crate::word::Word::int(i as i32)]);
+            }
+        }
+        NO_MEMORY.set(Some("slots"));
+        let pushed = session.push(&event(tick, 1));
+        NO_MEMORY.set(None);
+
+        let report = pushed.expect_err("OOM during store growth must return Error, not panic");
+        let Outcome::Error { message, at: Some(1), .. } = report.outcome else {
+            panic!("expected Outcome::Error at 1, got {:?}", report.outcome);
+        };
+        assert!(message.contains("out of memory for a table of"), "{message}");
+        assert_eq!(session.matched(), 1, "session must roll back cleanly on OOM");
+
+        // Once memory is available again, the same push succeeds.
+        assert_eq!(session.push(&event(tick, 1)), Ok(1));
+        assert_eq!(session.matched(), 2);
     }
 }

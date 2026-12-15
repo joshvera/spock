@@ -30,6 +30,11 @@ type R<T> = std::result::Result<T, Error>;
 
 /// The most instructions a model compiles to.
 const MAX_INSTS: usize = 1 << 23;
+/// Above these thresholds, compiling the whole model as a single Cranelift function costs
+/// far more compile time and memory than running the Tier 0 VM loop (issues #23, #69).
+const MAX_NATIVE_INSTS: usize = 16_384;
+const MAX_NATIVE_REGS: u32 = 8_192;
+const MAX_NATIVE_FNS: usize = 128;
 /// The most calls inlined inside one another before emitting a subroutine call (`CallFn`)
 /// instead. Keeps non-recursive call chains from exhausting the compiler's call stack —
 /// especially in wasm, where the stack is the JavaScript engine's (P2-BB, RFD0011).
@@ -496,7 +501,10 @@ pub(crate) fn compile_with_options(
         .chain(params.values().map(|p| p.entry))
         .map(|e| c.code.pos(e.at))
         .collect::<Vec<_>>();
-    c.code.wants_native = c.backend == Backend::MachineCode;
+    c.code.wants_native = c.backend == Backend::MachineCode
+        && c.code.insts.len() <= MAX_NATIVE_INSTS
+        && c.code.regs <= MAX_NATIVE_REGS
+        && c.code.functions.len() <= MAX_NATIVE_FNS;
     c.code.init_heavy = c.code.insts.len() <= 2_500
         && c.code.insts[init_start..init_end].iter().any(|i| matches!(i, Inst::IterMaps { .. }));
     c.code.native_entries = entries;

@@ -373,3 +373,76 @@ fn writes_truncates_when_action_exceeds_max_per_action() {
     assert_eq!(planned.truncated.len(), 1);
     assert!(planned.truncated[0].omitted > 0);
 }
+
+#[test]
+fn large_simple_specs_and_write_probes_fall_back_to_vm_without_jit_blowup_issues_23_69() {
+    // 1. Wide set literal (issue #23): must finish quickly and cleanly under Backend::MachineCode
+    //    without spending seconds/hundreds of MB in Cranelift register allocation.
+    let elems: String = (0..2500).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let wide_lit = format!(
+        r#"
+        struct State {{ n: Int }}
+        impl State {{
+            action init() -> State {{ State {{ n: {{{elems}}}.len() }} }}
+            action next(self) -> State {{ self }}
+            fn ok(self) -> Bool {{ self.n == 2500 }}
+        }}
+        model m {{ init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }}
+        "#
+    );
+    let p_lit = load(&wide_lit);
+    let r_lit =
+        spock_engine::check_on(&p_lit, &Options::default(), spock_engine::Backend::MachineCode);
+    assert_eq!(r_lit.outcome, Outcome::Ok);
+
+    // 2. Recursive fn cycle of 200 functions (issue #23): exceeds MAX_NATIVE_FNS, falls back to VM.
+    let mut fns = String::new();
+    let n = 200usize;
+    for i in 0..n {
+        let next = (i + 1) % n;
+        fns.push_str(&format!(
+            "fn f{i}(k: Int) -> Int {{ if k <= 0 {{ 0 }} else {{ 1 + f{next}(k - 1) }} }}\n"
+        ));
+    }
+    let rec_src = format!(
+        r#"
+        {fns}
+        struct State {{ x: Int }}
+        impl State {{
+            action init() -> State {{ State {{ x: f0(10) }} }}
+            action next(self) -> State {{ self }}
+            fn ok(self) -> Bool {{ self.x == 10 }}
+        }}
+        model m {{ init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }}
+        "#
+    );
+    let p_rec = load(&rec_src);
+    let r_rec =
+        spock_engine::check_on(&p_rec, &Options::default(), spock_engine::Backend::MachineCode);
+    assert_eq!(r_rec.outcome, Outcome::Ok);
+
+    // 3. Multi-action write-mutation probe search (issue #69): runs on VM without JIT OOM.
+    let mut actions = String::new();
+    let mut arms = String::new();
+    for i in 0..20 {
+        actions.push_str(&format!(
+            "action a{i}(self) -> State {{ require self.x == {i}; let v = if self.y == 0 {{ {i} + 1 }} else {{ {i} }}; Self {{ x: if {i} < 19 {{ {i} + 1 }} else {{ 0 }}, y: v }} }}\n"
+        ));
+        arms.push_str(&format!("self.a{i}(),\n"));
+    }
+    let multi_src = format!(
+        r#"
+        struct State {{ x: 0..=19, y: Int }}
+        impl State {{
+            action init() -> State {{ State {{ x: 0, y: 0 }} }}
+            {actions}
+            action next(self) -> State {{ any {{ {arms} }} }}
+        }}
+        model m {{ init = State::init; next = State::next; deadlock = false; }}
+        "#
+    );
+    let p_multi = load(&multi_src);
+    let (rep, cov) = cover(&p_multi, &Options::default(), &[Family::Writes]);
+    assert_eq!(rep.outcome, Outcome::Ok);
+    assert!(cov.expect("covered").writes.expect("writes").len() >= 20);
+}
