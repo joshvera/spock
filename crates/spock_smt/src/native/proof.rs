@@ -9,10 +9,12 @@
 //! `(original_clauses ∧ theory_lemmas) ⊢_RUP ⊥`, ensuring no bug in BCP,
 //! conflict analysis, backtracking, or restarts can ever emit a false UNSAT.
 
+use serde::{Deserialize, Serialize};
+
 use crate::cdcl::Lit;
 
 /// Origin of a theory lemma injected into the CDCL(T) core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TheoryLemmaKind {
     Euf,
     LraFarkas,
@@ -35,7 +37,7 @@ struct RupWatch {
 }
 
 /// Complete propositional + theory-lemma proof certificate for an `Unsat` result.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProofTrace {
     pub num_vars: usize,
     pub original_clauses: Vec<Vec<Lit>>,

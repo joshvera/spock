@@ -9,6 +9,7 @@
 pub mod adt;
 pub mod arrays;
 pub mod ast;
+pub mod cert;
 pub mod combine;
 pub mod euf;
 pub mod lia;
