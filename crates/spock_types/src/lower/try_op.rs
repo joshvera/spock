@@ -47,9 +47,9 @@ pub(super) fn expr_has_try(e: &Expr) -> bool {
         | ExprKind::SelfValue
         | ExprKind::SelfPid
         | ExprKind::Hole => false,
-        ExprKind::Receive { arms } => arms
-            .iter()
-            .any(|a| a.guard.as_ref().is_some_and(expr_has_try) || expr_has_try(&a.body)),
+        ExprKind::Receive { arms } => {
+            arms.iter().any(|a| a.guard.as_ref().is_some_and(expr_has_try) || expr_has_try(&a.body))
+        }
         ExprKind::Tuple(xs) | ExprKind::Set(xs) | ExprKind::Seq(xs) => xs.iter().any(expr_has_try),
         ExprKind::SetOf { value, binders, filter } => {
             expr_has_try(value)

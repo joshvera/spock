@@ -496,7 +496,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
             && !args.quiet
             && (summary.iterations.is_multiple_of(25) || summary.iterations == 1)
         {
-                eprintln!(
+            eprintln!(
                 "spock x fuzz: {} iters, {} models | AFL {} edges ({:.2}%), {} buckets, {} corpus ({} favored) | vm {} nw {} red {} fmt {} tr {} gpu {} smt {} prove {} mig {} tlc {} lsp {} | {} findings ({:.1}s)",
                 summary.iterations,
                 summary.models_checked,
@@ -1492,8 +1492,8 @@ fn check_program_differentially(
         summary.trace_checks += 1;
         let trace_res = catch_unwind(AssertUnwindSafe(|| {
             let printed = spock_report::show::trace(program, jit_1w.outcome.trace());
-            let parsed_trace = spock_types::trace(program, "<fuzz-trace>", &printed)
-                .map_err(|diags| {
+            let parsed_trace =
+                spock_types::trace(program, "<fuzz-trace>", &printed).map_err(|diags| {
                     let msg = diags.into_iter().map(|d| d.message).collect::<Vec<_>>().join("; ");
                     format!("printed counterexample failed to parse back: {msg}")
                 })?;
@@ -1566,12 +1566,10 @@ fn check_program_differentially(
             model: Some(model_name.to_owned()),
             module_name: Some("FuzzSpec".to_owned()),
         };
-        let tla_res = catch_unwind(AssertUnwindSafe(|| {
-            export_spock_str(source, ExportTarget::Tla, &opts)
-        }));
-        let qnt_res = catch_unwind(AssertUnwindSafe(|| {
-            export_spock_str(source, ExportTarget::Quint, &opts)
-        }));
+        let tla_res =
+            catch_unwind(AssertUnwindSafe(|| export_spock_str(source, ExportTarget::Tla, &opts)));
+        let qnt_res =
+            catch_unwind(AssertUnwindSafe(|| export_spock_str(source, ExportTarget::Quint, &opts)));
         match &qnt_res {
             Err(payload) => {
                 let msg = panic_message(payload);
@@ -1665,10 +1663,7 @@ fn check_program_differentially(
     None
 }
 
-fn compare_trace_roundtrip(
-    check: &Report,
-    trep: &spock_engine::trace::Report,
-) -> Option<String> {
+fn compare_trace_roundtrip(check: &Report, trep: &spock_engine::trace::Report) -> Option<String> {
     use spock_engine::trace::Outcome as TO;
     match (&check.outcome, &trep.outcome) {
         (Outcome::InvariantViolated { name, .. }, TO::InvariantViolated { name: tname, .. }) => {
@@ -1687,9 +1682,9 @@ fn compare_trace_roundtrip(
             // an outside-its-type error naming the same field and type.
             None
         }
-        (Outcome::InvariantViolated { name, .. }, other) => Some(format!(
-            "check violated invariant `{name}`, but trace replay returned {other:?}"
-        )),
+        (Outcome::InvariantViolated { name, .. }, other) => {
+            Some(format!("check violated invariant `{name}`, but trace replay returned {other:?}"))
+        }
         (Outcome::PropertyViolated { name, .. }, TO::PropertyViolated { name: tname, .. }) => {
             if name == tname {
                 None
@@ -1739,7 +1734,8 @@ fn run_tlc_check(tla_code: &str, cfg_code: &str, deadlock: bool, seed: u64) -> T
     let Some((java, jar)) = find_java_and_tlc() else {
         return TlcRun::Skipped;
     };
-    let dir = std::env::temp_dir().join(format!("spock_fuzz_tlc_{}_{seed:016x}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("spock_fuzz_tlc_{}_{seed:016x}", std::process::id()));
     if fs::create_dir_all(&dir).is_err() {
         return TlcRun::Skipped;
     }

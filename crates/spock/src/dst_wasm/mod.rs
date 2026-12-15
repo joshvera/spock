@@ -2224,11 +2224,7 @@ mod tests {
     fn crypto_sha256_hmac_and_deflate_inflate_are_deterministic() {
         // NIST SHA-256("abc")
         let d = crypto::sha256(b"abc");
-        assert_eq!(
-            d[..4],
-            [0xba, 0x78, 0x16, 0xbf],
-            "SHA-256('abc') prefix mismatch: {d:02x?}"
-        );
+        assert_eq!(d[..4], [0xba, 0x78, 0x16, 0xbf], "SHA-256('abc') prefix mismatch: {d:02x?}");
 
         // HMAC-SHA256 with short key and >64-byte key
         let mac_short = crypto::hmac_sha256(b"key", b"The quick brown fox");
@@ -2451,9 +2447,15 @@ mod tests {
         assert_eq!(row[8], json!(42));
 
         // Transaction state & empty SQL
-        assert_eq!(rpc(json!({"op": "exec", "db": db, "sql": "BEGIN"}))["in_transaction"], json!(true));
+        assert_eq!(
+            rpc(json!({"op": "exec", "db": db, "sql": "BEGIN"}))["in_transaction"],
+            json!(true)
+        );
         assert_eq!(rpc(json!({"op": "in_transaction", "db": db}))["in_transaction"], json!(true));
-        assert_eq!(rpc(json!({"op": "exec", "db": db, "sql": "COMMIT"}))["in_transaction"], json!(false));
+        assert_eq!(
+            rpc(json!({"op": "exec", "db": db, "sql": "COMMIT"}))["in_transaction"],
+            json!(false)
+        );
         assert_eq!(rpc(json!({"op": "exec", "db": db, "sql": "   "}))["ok"], json!(true));
 
         // Restore snapshot rolls back the inserted row
@@ -2480,13 +2482,21 @@ mod tests {
         };
 
         assert_eq!(call(json!({"op": "ping"}))["ok"], json!(true));
-        assert_eq!(call(json!({"op": "trace.enable", "channels": ["vfs", "net", "clock", "faults", "snapshot"]}))["ok"], json!(true));
+        assert_eq!(
+            call(
+                json!({"op": "trace.enable", "channels": ["vfs", "net", "clock", "faults", "snapshot"]})
+            )["ok"],
+            json!(true)
+        );
 
         assert_eq!(call(json!({"op": "snapshot.save", "name": "s0"}))["ok"], json!(true));
         assert_eq!(call(json!({"op": "vfs.inject_write_err", "count": 1}))["ok"], json!(true));
         assert_eq!(call(json!({"op": "vfs.inject_torn_write", "max_bytes": 4}))["ok"], json!(true));
         assert_eq!(call(json!({"op": "vfs.set_max_bytes", "bytes": 2048}))["ok"], json!(true));
-        assert_eq!(call(json!({"op": "vfs.corrupt_file", "path": "/missing", "offset": 0}))["changed"], json!(false));
+        assert_eq!(
+            call(json!({"op": "vfs.corrupt_file", "path": "/missing", "offset": 0}))["changed"],
+            json!(false)
+        );
         assert_eq!(call(json!({"op": "vfs.power_loss"}))["power_losses"], json!(1));
         assert_eq!(call(json!({"op": "vfs.stats"}))["power_losses"], json!(1));
 
@@ -2495,21 +2505,42 @@ mod tests {
         assert_eq!(t1, t0 + 500);
         assert_eq!(call(json!({"op": "time.jump_wall_ms", "delta_ms": -1000}))["ok"], json!(true));
 
-        assert_eq!(call(json!({"op": "net.partition", "node": 1, "isolated": true}))["ok"], json!(true));
-        assert_eq!(call(json!({"op": "net.partition", "from": 1, "to": 2, "blocked": true, "asymmetric": false}))["ok"], json!(true));
-        assert_eq!(call(json!({"op": "net.set_faults", "drop_pct": 10, "reorder_pct": 20, "duplicate_pct": 5}))["ok"], json!(true));
+        assert_eq!(
+            call(json!({"op": "net.partition", "node": 1, "isolated": true}))["ok"],
+            json!(true)
+        );
+        assert_eq!(
+            call(
+                json!({"op": "net.partition", "from": 1, "to": 2, "blocked": true, "asymmetric": false})
+            )["ok"],
+            json!(true)
+        );
+        assert_eq!(
+            call(
+                json!({"op": "net.set_faults", "drop_pct": 10, "reorder_pct": 20, "duplicate_pct": 5})
+            )["ok"],
+            json!(true)
+        );
         assert_eq!(call(json!({"op": "net.stats"}))["ok"], json!(true));
         assert_eq!(call(json!({"op": "net.heal"}))["ok"], json!(true));
 
         for intensity in ["low", "medium", "high"] {
-            assert_eq!(call(json!({"op": "faults.chaos", "intensity": intensity, "domains": ["vfs", "net"]}))["ok"], json!(true));
+            assert_eq!(
+                call(
+                    json!({"op": "faults.chaos", "intensity": intensity, "domains": ["vfs", "net"]})
+                )["ok"],
+                json!(true)
+            );
         }
         assert_eq!(call(json!({"op": "faults.clear"}))["ok"], json!(true));
 
         assert_eq!(call(json!({"op": "snapshot.restore", "name": "s0"}))["ok"], json!(true));
         assert_eq!(call(json!({"op": "snapshot.restore", "name": "nope"}))["ok"], json!(false));
 
-        let evs = call(json!({"op": "trace.read", "channel": "faults"}))["events"].as_array().unwrap().len();
+        let evs = call(json!({"op": "trace.read", "channel": "faults"}))["events"]
+            .as_array()
+            .unwrap()
+            .len();
         assert!(evs >= 4);
         assert_eq!(call(json!({"op": "trace.disable"}))["ok"], json!(true));
         assert_eq!(call(json!({"op": "unknown_op"}))["ok"], json!(false));
@@ -2530,9 +2561,7 @@ mod tests {
         let mut st = SandboxState::new(0, 0, &BTreeMap::new(), &[], VirtualFs::new());
         st.warm_ctrl = Some(WarmCtrl::new(req_rx, resp_tx));
 
-        req_tx
-            .send(warm::WarmSeedReq { seed: 77, steps: 5, faults: BTreeMap::new() })
-            .unwrap();
+        req_tx.send(warm::WarmSeedReq { seed: 77, steps: 5, faults: BTreeMap::new() }).unwrap();
         drop(req_tx);
 
         // First warm_read snapshots post-boot state and delivers seed 77 JSON line

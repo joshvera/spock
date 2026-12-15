@@ -144,13 +144,7 @@ fn spock_migrate_bidirectional_cli_flags_and_errors() {
     assert!(std::fs::read_to_string(&migrated_spock).unwrap().contains("model tla_m"));
 
     let out_tla_json = spock()
-        .args([
-            "migrate",
-            tla_path.to_str().unwrap(),
-            "--no-opt",
-            "--keep-typeok",
-            "--json",
-        ])
+        .args(["migrate", tla_path.to_str().unwrap(), "--no-opt", "--keep-typeok", "--json"])
         .output()
         .unwrap();
     assert!(out_tla_json.status.success());
@@ -158,25 +152,19 @@ fn spock_migrate_bidirectional_cli_flags_and_errors() {
     assert_eq!(imp["target"], "spock");
 
     // 5. Import .qnt -> .spock
-    let out_qimp = spock()
-        .args(["migrate", qnt_path.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
+    let out_qimp =
+        spock().args(["migrate", qnt_path.to_str().unwrap(), "--json"]).output().unwrap();
     assert!(out_qimp.status.success(), "stderr: {}", String::from_utf8_lossy(&out_qimp.stderr));
     let qimp: serde_json::Value = serde_json::from_slice(&out_qimp.stdout).unwrap();
     assert_eq!(qimp["target"], "spock");
 
     // 6. Error paths
-    let bad1 = spock()
-        .args(["migrate", spock_path.to_str().unwrap(), "--to", "spock"])
-        .output()
-        .unwrap();
+    let bad1 =
+        spock().args(["migrate", spock_path.to_str().unwrap(), "--to", "spock"]).output().unwrap();
     assert!(!bad1.status.success());
 
-    let bad2 = spock()
-        .args(["migrate", tla_path.to_str().unwrap(), "--to", "quint"])
-        .output()
-        .unwrap();
+    let bad2 =
+        spock().args(["migrate", tla_path.to_str().unwrap(), "--to", "quint"]).output().unwrap();
     assert!(!bad2.status.success());
 
     let bad3 = spock().args(["migrate", "/nonexistent/nope.tla"]).output().unwrap();
@@ -305,17 +293,12 @@ fn spock_x_subcommands_ir_dump_smt_memory_and_types() {
     let out_ir = spock().args(["x", "ir", spec_path.to_str().unwrap()]).output().unwrap();
     assert!(out_ir.status.success(), "stderr: {}", String::from_utf8_lossy(&out_ir.stderr));
 
-    let out_ir_sym = spock()
-        .args(["x", "ir", "--symbolic", spec_path.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let out_ir_sym =
+        spock().args(["x", "ir", "--symbolic", spec_path.to_str().unwrap()]).output().unwrap();
     assert!(out_ir_sym.status.success());
 
     // `spock x dump-smt` (inductive) and `spock x dump-smt --symbolic --depth 2`
-    let out_smt = spock()
-        .args(["x", "dump-smt", spec_path.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let out_smt = spock().args(["x", "dump-smt", spec_path.to_str().unwrap()]).output().unwrap();
     assert!(out_smt.status.success(), "stderr: {}", String::from_utf8_lossy(&out_smt.stderr));
     assert!(
         String::from_utf8_lossy(&out_smt.stdout).contains("(check-sat)")

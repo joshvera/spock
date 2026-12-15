@@ -216,8 +216,11 @@ pub(crate) fn desugar<'a>(
         }
         if !impl_fns.is_empty() {
             if let TypeExprKind::Path(state_path, state_args) = &actor.state.kind {
-                let state_ident =
-                    state_path.segments.last().cloned().unwrap_or_else(|| ident("State", actor.span));
+                let state_ident = state_path
+                    .segments
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| ident("State", actor.span));
                 new_items.push(Item::Impl(ImplItem {
                     type_params: Vec::new(),
                     trait_path: None,
@@ -326,11 +329,8 @@ fn collect_actor_info(actor: &ActorItem, errors: &mut Vec<Diagnostic>) -> ActorI
         typed_msgs.insert(vname, resolved);
     }
 
-    let msg_enum = if typed_msgs.is_empty() {
-        None
-    } else {
-        Some(format!("__ActorMsg_{}", actor.name.text))
-    };
+    let msg_enum =
+        if typed_msgs.is_empty() { None } else { Some(format!("__ActorMsg_{}", actor.name.text)) };
 
     ActorInfo {
         name: actor.name.text.clone(),
@@ -351,7 +351,9 @@ fn collect_receives_block(
 ) {
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Let { value, .. } | Stmt::Require { cond: value, .. } | Stmt::RequireLet { value, .. } => {
+            Stmt::Let { value, .. }
+            | Stmt::Require { cond: value, .. }
+            | Stmt::RequireLet { value, .. } => {
                 collect_receives_expr(value, messages, first_span, errors);
             }
             Stmt::Send { target, msg, .. } => {
@@ -473,7 +475,11 @@ fn type_key(ty: &TypeExpr) -> String {
             format!("({})", inner.join(","))
         }
         TypeExprKind::Range { inclusive, .. } => {
-            if *inclusive { "range=".into() } else { "range".into() }
+            if *inclusive {
+                "range=".into()
+            } else {
+                "range".into()
+            }
         }
         TypeExprKind::Fn { params, ret } => {
             let inner: Vec<String> = params.iter().map(type_key).collect();
@@ -633,11 +639,7 @@ fn find_actor_fields(s: &StructItem, actors: &BTreeMap<String, ActorInfo>) -> Ve
                     let id_ty_name = type_key(&id_ty);
                     found.push(ActorField {
                         field: f.name.clone(),
-                        kind: ActorFieldKind::Pool {
-                            id_ty,
-                            id_ty_name,
-                            actor: val_p.text(),
-                        },
+                        kind: ActorFieldKind::Pool { id_ty, id_ty_name, actor: val_p.text() },
                     });
                 }
             }
@@ -733,7 +735,8 @@ fn desugar_actor_struct(
                 });
                 init_field_exprs.push((af.field.clone(), Some(var_expr(&var, sp))));
                 if info.msg_enum.is_some() {
-                    init_field_exprs.push((ident(&af.inbox_field(), sp), Some(empty_inbox(mb, sp))));
+                    init_field_exprs
+                        .push((ident(&af.inbox_field(), sp), Some(empty_inbox(mb, sp))));
                 }
             }
             ActorFieldKind::Pool { id_ty, .. } => {
@@ -792,7 +795,11 @@ fn desugar_actor_struct(
                 done_clauses.push(method_expr(recv, &done_fn, Vec::new(), sp));
             }
             ActorFieldKind::Pool { id_ty, .. } => {
-                let recv = index_expr(field_expr(self_expr(sp), &af.field.text, sp), var_expr("__k", sp), sp);
+                let recv = index_expr(
+                    field_expr(self_expr(sp), &af.field.text, sp),
+                    var_expr("__k", sp),
+                    sp,
+                );
                 let pred = method_expr(recv, &done_fn, Vec::new(), sp);
                 done_clauses.push(all_over_type("__k", id_ty.clone(), pred, sp));
             }
@@ -839,7 +846,11 @@ fn desugar_actor_struct(
             let method_name = format!("__actor_{}_{}", af.field.text, m.name.text);
             let mut params = Vec::new();
             if let ActorFieldKind::Pool { id_ty, .. } = &af.kind {
-                params.push(Param { name: ident("__pid", m.span), ty: id_ty.clone(), span: m.span });
+                params.push(Param {
+                    name: ident("__pid", m.span),
+                    ty: id_ty.clone(),
+                    span: m.span,
+                });
             }
             params.extend(m.params.clone());
 
@@ -978,7 +989,10 @@ fn desugar_actor_struct(
     let next_body = if next_arms.len() == 1 {
         next_arms.into_iter().next().unwrap()
     } else {
-        Expr { span: sp, kind: ExprKind::Any { binders: Vec::new(), body: AnyBody::Arms(next_arms) } }
+        Expr {
+            span: sp,
+            kind: ExprKind::Any { binders: Vec::new(), body: AnyBody::Arms(next_arms) },
+        }
     };
     impl_methods.push(FnItem {
         is_spec: false,
@@ -1127,7 +1141,10 @@ fn build_reorder_fault(struct_name: &str, af: &ActorField, sp: Span) -> FnItem {
     let i_plus_1 = binary_expr(var_expr("__i", sp), BinaryOp::Add, int_expr(1, sp), sp);
     let stmts = vec![
         Stmt::Let { pattern: var_pat("__q", sp), ty: None, value: cur_inbox, span: sp },
-        Stmt::Require { cond: binary_expr(len_q.clone(), BinaryOp::Ge, int_expr(2, sp), sp), span: sp },
+        Stmt::Require {
+            cond: binary_expr(len_q.clone(), BinaryOp::Ge, int_expr(2, sp), sp),
+            span: sp,
+        },
         Stmt::Let {
             pattern: var_pat("__i", sp),
             ty: None,
@@ -1175,10 +1192,7 @@ fn build_reorder_fault(struct_name: &str, af: &ActorField, sp: Span) -> FnItem {
     let q2 = method_expr(
         q1,
         "update",
-        vec![
-            Arg { name: None, value: i_plus_1 },
-            Arg { name: None, value: var_expr("__a", sp) },
-        ],
+        vec![Arg { name: None, value: i_plus_1 }, Arg { name: None, value: var_expr("__a", sp) }],
         sp,
     );
     let updated_field = match &af.kind {
@@ -1339,7 +1353,10 @@ impl<'a> RewriteCtx<'a> {
             ActorFieldKind::Pool { .. } => method_expr(
                 field_expr(sys.clone(), &inbox_f, sp),
                 "update",
-                vec![Arg { name: None, value: var_expr("__pid", sp) }, Arg { name: None, value: new_box }],
+                vec![
+                    Arg { name: None, value: var_expr("__pid", sp) },
+                    Arg { name: None, value: new_box },
+                ],
                 sp,
             ),
         };
@@ -1411,7 +1428,10 @@ impl<'a> RewriteCtx<'a> {
         if stmts.is_empty() {
             tail
         } else {
-            Expr { span: sp, kind: ExprKind::Block(Block { stmts, tail: Box::new(tail), span: sp }) }
+            Expr {
+                span: sp,
+                kind: ExprKind::Block(Block { stmts, tail: Box::new(tail), span: sp }),
+            }
         }
     }
 
@@ -1469,7 +1489,10 @@ impl<'a> RewriteCtx<'a> {
                 let t_expr = self.rewrite_step_block(then, errors);
                 let t_block = as_block(t_expr, then.span);
                 let o = otherwise.as_ref().map(|e| Box::new(self.rewrite_step_expr(e, errors)));
-                Expr { span: expr.span, kind: ExprKind::If { cond: Box::new(c), then: t_block, otherwise: o } }
+                Expr {
+                    span: expr.span,
+                    kind: ExprKind::If { cond: Box::new(c), then: t_block, otherwise: o },
+                }
             }
             ExprKind::Match { scrutinee, arms } => {
                 let s = self.rewrite_pure_expr(scrutinee, errors);
@@ -1482,7 +1505,10 @@ impl<'a> RewriteCtx<'a> {
                         span: a.span,
                     })
                     .collect();
-                Expr { span: expr.span, kind: ExprKind::Match { scrutinee: Box::new(s), arms: new_arms } }
+                Expr {
+                    span: expr.span,
+                    kind: ExprKind::Match { scrutinee: Box::new(s), arms: new_arms },
+                }
             }
             ExprKind::Any { binders, body } => {
                 let new_binders = binders
@@ -1497,12 +1523,17 @@ impl<'a> RewriteCtx<'a> {
                     })
                     .collect();
                 let new_body = match body {
-                    AnyBody::Arms(arms) => {
-                        AnyBody::Arms(arms.iter().map(|a| self.rewrite_step_expr(a, errors)).collect())
+                    AnyBody::Arms(arms) => AnyBody::Arms(
+                        arms.iter().map(|a| self.rewrite_step_expr(a, errors)).collect(),
+                    ),
+                    AnyBody::Block(b) => {
+                        AnyBody::Block(as_block(self.rewrite_step_block(b, errors), b.span))
                     }
-                    AnyBody::Block(b) => AnyBody::Block(as_block(self.rewrite_step_block(b, errors), b.span)),
                 };
-                Expr { span: expr.span, kind: ExprKind::Any { binders: new_binders, body: new_body } }
+                Expr {
+                    span: expr.span,
+                    kind: ExprKind::Any { binders: new_binders, body: new_body },
+                }
             }
             ExprKind::Receive { arms } => self.rewrite_receive(arms, expr.span, errors),
             // Tail call to a helper action on the same actor: `self.commit(args...)` -> `__sys.__actor_<f>_commit([__pid,] args...)`
@@ -1535,12 +1566,7 @@ impl<'a> RewriteCtx<'a> {
         }
     }
 
-    fn rewrite_receive(
-        &self,
-        arms: &[ReceiveArm],
-        sp: Span,
-        errors: &mut Vec<Diagnostic>,
-    ) -> Expr {
+    fn rewrite_receive(&self, arms: &[ReceiveArm], sp: Span, errors: &mut Vec<Diagnostic>) -> Expr {
         let info = self.cur_info();
         let Some(msg_enum) = &info.msg_enum else {
             errors.push(Diagnostic::new(sp, "empty `receive` block has no message variants"));
@@ -1764,7 +1790,10 @@ impl<'a> RewriteCtx<'a> {
                                 span: p.name.span,
                             })
                             .collect();
-                        Pattern { kind: PatternKind::Positional(ctor_path, sub_pats), span: arm.span }
+                        Pattern {
+                            kind: PatternKind::Positional(ctor_path, sub_pats),
+                            span: arm.span,
+                        }
                     };
                     let cond = match &arm.guard {
                         Some(g) => self.rewrite_pure_expr(g, errors),
@@ -1882,8 +1911,12 @@ impl<'a> RewriteCtx<'a> {
                     });
                 }
                 let next_q = enqueue_expr(cur_q, msg_expr, self.mb, sp);
-                let next_sys =
-                    struct_update(self.struct_name, var_expr("__sys", sp), vec![(&inbox_f, next_q)], sp);
+                let next_sys = struct_update(
+                    self.struct_name,
+                    var_expr("__sys", sp),
+                    vec![(&inbox_f, next_q)],
+                    sp,
+                );
                 stmts.push(Stmt::Let {
                     pattern: var_pat("__sys", sp),
                     ty: None,
@@ -1900,8 +1933,11 @@ impl<'a> RewriteCtx<'a> {
                     value: pid_rw,
                     span: sp,
                 });
-                let cur_q =
-                    index_expr(field_expr(var_expr("__sys", sp), &inbox_f, sp), var_expr("__dst", sp), sp);
+                let cur_q = index_expr(
+                    field_expr(var_expr("__sys", sp), &inbox_f, sp),
+                    var_expr("__dst", sp),
+                    sp,
+                );
                 if let Some(cap) = &self.mb.cap {
                     stmts.push(Stmt::Require {
                         cond: binary_expr(
@@ -1923,8 +1959,12 @@ impl<'a> RewriteCtx<'a> {
                     ],
                     sp,
                 );
-                let next_sys =
-                    struct_update(self.struct_name, var_expr("__sys", sp), vec![(&inbox_f, next_map)], sp);
+                let next_sys = struct_update(
+                    self.struct_name,
+                    var_expr("__sys", sp),
+                    vec![(&inbox_f, next_map)],
+                    sp,
+                );
                 stmts.push(Stmt::Let {
                     pattern: var_pat("__sys", sp),
                     ty: None,
@@ -1953,7 +1993,12 @@ impl<'a> RewriteCtx<'a> {
             return;
         };
         let inbox_f = target_field.inbox_field();
-        stmts.push(Stmt::Let { pattern: var_pat("__bmsg", sp), ty: None, value: msg_expr, span: sp });
+        stmts.push(Stmt::Let {
+            pattern: var_pat("__bmsg", sp),
+            ty: None,
+            value: msg_expr,
+            span: sp,
+        });
 
         if full_type {
             if let Some(cap) = &self.mb.cap {
@@ -1980,8 +2025,12 @@ impl<'a> RewriteCtx<'a> {
             );
             let enq = enqueue_expr(cur_qk, var_expr("__bmsg", sp), self.mb, sp);
             let next_map = map_of_type("__bk", id_ty, enq, sp);
-            let next_sys =
-                struct_update(self.struct_name, var_expr("__sys", sp), vec![(&inbox_f, next_map)], sp);
+            let next_sys = struct_update(
+                self.struct_name,
+                var_expr("__sys", sp),
+                vec![(&inbox_f, next_map)],
+                sp,
+            );
             stmts.push(Stmt::Let {
                 pattern: var_pat("__sys", sp),
                 ty: None,
@@ -2034,8 +2083,12 @@ impl<'a> RewriteCtx<'a> {
                 binary_expr(var_expr("__bk", sp), BinaryOp::In, var_expr("__bdsts", sp), sp);
             let val_expr = if_expr(in_dsts, enq, cur_qk, sp);
             let next_map = map_of_type("__bk", id_ty, val_expr, sp);
-            let next_sys =
-                struct_update(self.struct_name, var_expr("__sys", sp), vec![(&inbox_f, next_map)], sp);
+            let next_sys = struct_update(
+                self.struct_name,
+                var_expr("__sys", sp),
+                vec![(&inbox_f, next_map)],
+                sp,
+            );
             stmts.push(Stmt::Let {
                 pattern: var_pat("__sys", sp),
                 ty: None,
@@ -2064,10 +2117,8 @@ impl<'a> RewriteCtx<'a> {
         // 2. Explicit indexed target: `pool[id]` (disambiguates when multiple pools share an ID type).
         if let ExprKind::Index { base, index } = &target.kind
             && let ExprKind::Path(p) = &base.kind
-            && let Some(af) = self
-                .all_fields
-                .iter()
-                .find(|af| af.is_pool() && af.field.text == p.text())
+            && let Some(af) =
+                self.all_fields.iter().find(|af| af.is_pool() && af.field.text == p.text())
         {
             return Some((af, Some((**index).clone())));
         }
@@ -2167,10 +2218,7 @@ impl<'a> RewriteCtx<'a> {
             return Some((pools[0], id_ty.clone(), false));
         }
 
-        errors.push(Diagnostic::new(
-            sp,
-            "cannot resolve `send_all` target to an actor pool field",
-        ));
+        errors.push(Diagnostic::new(sp, "cannot resolve `send_all` target to an actor pool field"));
         None
     }
 
@@ -2191,7 +2239,9 @@ impl<'a> RewriteCtx<'a> {
             ExprKind::Path(p) => {
                 let vname = p.segments.last().map(|s| s.text.as_str()).unwrap_or("");
                 match target_info.messages.get(vname) {
-                    Some(params) if params.is_empty() => Some(path_expr(&[msg_enum, vname], msg.span)),
+                    Some(params) if params.is_empty() => {
+                        Some(path_expr(&[msg_enum, vname], msg.span))
+                    }
                     Some(params) => {
                         errors.push(Diagnostic::new(
                             msg.span,
@@ -2230,7 +2280,11 @@ impl<'a> RewriteCtx<'a> {
                                     value: self.rewrite_pure_expr(&a.value, errors),
                                 })
                                 .collect();
-                            Some(call_expr(path_expr(&[msg_enum, vname], callee.span), rw_args, msg.span))
+                            Some(call_expr(
+                                path_expr(&[msg_enum, vname], callee.span),
+                                rw_args,
+                                msg.span,
+                            ))
                         }
                         Some(params) => {
                             errors.push(Diagnostic::new(
@@ -2308,7 +2362,9 @@ impl<'a> RewriteCtx<'a> {
             | ExprKind::Hole => expr.clone(),
             ExprKind::Tuple(es) => Expr {
                 span: sp,
-                kind: ExprKind::Tuple(es.iter().map(|e| self.rewrite_pure_expr(e, errors)).collect()),
+                kind: ExprKind::Tuple(
+                    es.iter().map(|e| self.rewrite_pure_expr(e, errors)).collect(),
+                ),
             },
             ExprKind::Set(es) => Expr {
                 span: sp,
@@ -2463,10 +2519,9 @@ impl<'a> RewriteCtx<'a> {
                     inclusive: *inclusive,
                 },
             },
-            ExprKind::Block(b) => Expr {
-                span: sp,
-                kind: ExprKind::Block(self.rewrite_pure_block(b, errors)),
-            },
+            ExprKind::Block(b) => {
+                Expr { span: sp, kind: ExprKind::Block(self.rewrite_pure_block(b, errors)) }
+            }
             ExprKind::If { cond, then, otherwise } => Expr {
                 span: sp,
                 kind: ExprKind::If {
@@ -2519,9 +2574,10 @@ impl<'a> RewriteCtx<'a> {
                     body: Box::new(self.rewrite_pure_expr(body, errors)),
                 },
             },
-            ExprKind::Try(inner) => {
-                Expr { span: sp, kind: ExprKind::Try(Box::new(self.rewrite_pure_expr(inner, errors))) }
-            }
+            ExprKind::Try(inner) => Expr {
+                span: sp,
+                kind: ExprKind::Try(Box::new(self.rewrite_pure_expr(inner, errors))),
+            },
             ExprKind::Receive { .. } => {
                 errors.push(Diagnostic::new(
                     sp,
@@ -2544,10 +2600,9 @@ impl<'a> RewriteCtx<'a> {
                     value: self.rewrite_pure_expr(value, errors),
                     span: *span,
                 },
-                Stmt::Require { cond, span } => Stmt::Require {
-                    cond: self.rewrite_pure_expr(cond, errors),
-                    span: *span,
-                },
+                Stmt::Require { cond, span } => {
+                    Stmt::Require { cond: self.rewrite_pure_expr(cond, errors), span: *span }
+                }
                 Stmt::RequireLet { pattern, value, span } => Stmt::RequireLet {
                     pattern: pattern.clone(),
                     value: self.rewrite_pure_expr(value, errors),
@@ -2596,9 +2651,7 @@ fn rewrite_model(
     if is_target && let Some(sname) = &init_struct {
         // Auto-wire `terminal = S::done;` when any actor defines `done(self)` and the model
         // didn't explicitly set `terminal` or `deadlock`.
-        if !has_terminal_or_no_deadlock
-            && actor_structs_done.get(sname).copied().unwrap_or(false)
-        {
+        if !has_terminal_or_no_deadlock && actor_structs_done.get(sname).copied().unwrap_or(false) {
             entries.push(ModelEntry::Set {
                 key: ident("terminal", m.span),
                 value: path_expr(&[sname, "done"], m.span),

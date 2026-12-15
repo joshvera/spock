@@ -424,10 +424,7 @@ fn synth_bitvec_widths(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    fn acc_masked(self) -> Bool {{");
-    let _ = writeln!(
-        s,
-        "        let wide = self.acc.to_u64();"
-    );
+    let _ = writeln!(s, "        let wide = self.acc.to_u64();");
     let _ = writeln!(
         s,
         "        let zero_tag = match self.acc {{ 0{usuf} => true, _ => self.acc > 0{usuf} }};"
@@ -514,16 +511,16 @@ fn synth_floats_ieee_fp8(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    fn float_sanity(self) -> Bool {{");
     let _ = writeln!(s, "        let z = 0.0{ft};");
     let _ = writeln!(s, "        let one = {ft}::from_int(1);");
-    let _ = writeln!(
-        s,
-        "        let fpat = match self.x {{ 0.0{ft} => true, _ => true }};"
-    );
+    let _ = writeln!(s, "        let fpat = match self.x {{ 0.0{ft} => true, _ => true }};");
     let _ = writeln!(
         s,
         "        let finite_checks = if self.x.is_finite() {{ let a = self.x.abs(); let s = (a + one).sqrt(); let m = (a * one - z) % one; a.floor() <= a.ceil() && a.round().min(a.max(z)) >= z && s >= one && m >= z && a.to_int() >= 0 && (a == a) && !(a != a) && !(a < z) && (a <= a) && (s > z) }} else {{ true }};"
     );
     if inject_bug {
-        let _ = writeln!(s, "        fpat && self.x.is_finite() && finite_checks && self.x.total_eq(self.x)");
+        let _ = writeln!(
+            s,
+            "        fpat && self.x.is_finite() && finite_checks && self.x.total_eq(self.x)"
+        );
     } else {
         let _ = writeln!(
             s,
@@ -665,7 +662,10 @@ fn synth_unicode_text(rng: &mut Rng) -> String {
         "        let ord_ok = (self.text <= self.text) && (self.text >= self.text) && !(self.text < self.text) && !(self.text > self.text);"
     );
     if inject_bug {
-        let _ = writeln!(s, "        c_pat && s_pat && ord_ok && self.text.len() == self.text.byte_len()");
+        let _ = writeln!(
+            s,
+            "        c_pat && s_pat && ord_ok && self.text.len() == self.text.byte_len()"
+        );
     } else {
         let _ = writeln!(
             s,
@@ -785,15 +785,31 @@ fn synth_branching(rng: &mut Rng) -> String {
     let _ = writeln!(s, "struct State {{ x: 0..={target}, armed: Bool }}");
     let _ = writeln!(s, "impl State {{");
     let _ = writeln!(s, "    action init() -> State {{ State {{ x: 0, armed: false }} }}");
-    let _ = writeln!(s, "    action arm(self) -> State {{ require !self.armed; Self {{ ..self, armed: true }} }}");
-    let _ = writeln!(s, "    action inc(self) -> State {{ require self.armed && self.x < {target}; Self {{ ..self, x: self.x + 1 }} }}");
-    let _ = writeln!(s, "    action reset(self) -> State {{ require self.x == {target}; Self {{ x: 0, armed: false }} }}");
-    let _ = writeln!(s, "    action next(self) -> State {{ any {{ self.arm(), self.inc(), self.reset() }} }}");
+    let _ = writeln!(
+        s,
+        "    action arm(self) -> State {{ require !self.armed; Self {{ ..self, armed: true }} }}"
+    );
+    let _ = writeln!(
+        s,
+        "    action inc(self) -> State {{ require self.armed && self.x < {target}; Self {{ ..self, x: self.x + 1 }} }}"
+    );
+    let _ = writeln!(
+        s,
+        "    action reset(self) -> State {{ require self.x == {target}; Self {{ x: 0, armed: false }} }}"
+    );
+    let _ = writeln!(
+        s,
+        "    action next(self) -> State {{ any {{ self.arm(), self.inc(), self.reset() }} }}"
+    );
     let _ = writeln!(s, "    fn is_goal(self) -> Bool {{ self.x == {target} }}");
     let _ = writeln!(s, "    fn is_armed(self) -> Bool {{ self.armed }}");
     let _ = writeln!(s, "    fn is_valid(self) -> Bool {{ self.x <= {target} }}");
-    let _ = writeln!(s, "    fn p_always_poss() -> Temporal {{ always(possibly(State::is_goal)) }}");
-    let _ = writeln!(s, "    fn p_within() -> Temporal {{ within({bound}) {{ possibly(State::is_goal) }} }}");
+    let _ =
+        writeln!(s, "    fn p_always_poss() -> Temporal {{ always(possibly(State::is_goal)) }}");
+    let _ = writeln!(
+        s,
+        "    fn p_within() -> Temporal {{ within({bound}) {{ possibly(State::is_goal) }} }}"
+    );
     let _ = writeln!(s, "    fn p_inev() -> Temporal {{ inevitably(State::is_valid) }}");
     let _ = writeln!(s, "    fn p_pot() -> Temporal {{ potentially_always(State::is_valid) }}");
     let _ = writeln!(s, "    fn p_next() -> Temporal {{ possibly_next(State::is_armed) }}");
@@ -820,20 +836,45 @@ fn synth_past_history(rng: &mut Rng) -> String {
     let _ = writeln!(s, "struct State {{ x: 0..={target}, armed: Bool }}");
     let _ = writeln!(s, "impl State {{");
     let _ = writeln!(s, "    action init() -> State {{ State {{ x: 0, armed: false }} }}");
-    let _ = writeln!(s, "    action arm(self) -> State {{ require !self.armed; Self {{ ..self, armed: true }} }}");
-    let _ = writeln!(s, "    action inc(self) -> State {{ require self.armed && self.x < {target}; Self {{ ..self, x: self.x + 1 }} }}");
-    let _ = writeln!(s, "    action reset(self) -> State {{ require self.x == {target}; Self {{ x: 0, armed: false }} }}");
-    let _ = writeln!(s, "    action next(self) -> State {{ any {{ self.arm(), self.inc(), self.reset() }} }}");
+    let _ = writeln!(
+        s,
+        "    action arm(self) -> State {{ require !self.armed; Self {{ ..self, armed: true }} }}"
+    );
+    let _ = writeln!(
+        s,
+        "    action inc(self) -> State {{ require self.armed && self.x < {target}; Self {{ ..self, x: self.x + 1 }} }}"
+    );
+    let _ = writeln!(
+        s,
+        "    action reset(self) -> State {{ require self.x == {target}; Self {{ x: 0, armed: false }} }}"
+    );
+    let _ = writeln!(
+        s,
+        "    action next(self) -> State {{ any {{ self.arm(), self.inc(), self.reset() }} }}"
+    );
     let _ = writeln!(s, "    fn is_goal(self) -> Bool {{ self.x == {target} }}");
     let _ = writeln!(s, "    fn is_armed(self) -> Bool {{ self.armed }}");
     let _ = writeln!(s, "    fn is_zero(self) -> Bool {{ self.x == 0 }}");
     let _ = writeln!(s, "    fn is_valid(self) -> Bool {{ self.x <= {target} }}");
-    let _ = writeln!(s, "    fn p_once() -> Temporal {{ always(State::is_goal ==> once(State::is_armed)) }}");
+    let _ = writeln!(
+        s,
+        "    fn p_once() -> Temporal {{ always(State::is_goal ==> once(State::is_armed)) }}"
+    );
     let _ = writeln!(s, "    fn p_hist() -> Temporal {{ always(historically(State::is_valid)) }}");
-    let _ = writeln!(s, "    fn p_since() -> Temporal {{ always(since(State::is_valid, State::is_zero)) }}");
-    let _ = writeln!(s, "    fn p_prev() -> Temporal {{ always(weak_previously(State::is_valid)) }}");
-    let _ = writeln!(s, "    fn p_p2() -> Temporal {{ always(!State::is_goal || previously(State::is_armed)) }}");
-    let _ = writeln!(s, "    fn p_pdist() -> Temporal {{ always(!State::is_goal || prev_distinct(State::is_armed)) }}");
+    let _ = writeln!(
+        s,
+        "    fn p_since() -> Temporal {{ always(since(State::is_valid, State::is_zero)) }}"
+    );
+    let _ =
+        writeln!(s, "    fn p_prev() -> Temporal {{ always(weak_previously(State::is_valid)) }}");
+    let _ = writeln!(
+        s,
+        "    fn p_p2() -> Temporal {{ always(!State::is_goal || previously(State::is_armed)) }}"
+    );
+    let _ = writeln!(
+        s,
+        "    fn p_pdist() -> Temporal {{ always(!State::is_goal || prev_distinct(State::is_armed)) }}"
+    );
     let _ = writeln!(s, "}}");
     let _ = writeln!(s, "model m {{");
     let _ = writeln!(s, "    init = State::init;");
@@ -867,9 +908,14 @@ fn synth_probabilistic_mdp(rng: &mut Rng) -> String {
     let _ = writeln!(s, "        }}");
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "    fn is_goal(self) -> Bool {{ self.x == {target} }}");
-    let _ = writeln!(s, "    fn p_as() -> Temporal {{ almost_surely(eventually(State::is_goal)) }}");
-    let _ = writeln!(s, "    fn p_pa() -> Temporal {{ positively_all(eventually(State::is_goal)) }}");
-    let _ = writeln!(s, "    fn p_pe() -> Temporal {{ positively_exists(eventually(State::is_goal)) }}");
+    let _ =
+        writeln!(s, "    fn p_as() -> Temporal {{ almost_surely(eventually(State::is_goal)) }}");
+    let _ =
+        writeln!(s, "    fn p_pa() -> Temporal {{ positively_all(eventually(State::is_goal)) }}");
+    let _ = writeln!(
+        s,
+        "    fn p_pe() -> Temporal {{ positively_exists(eventually(State::is_goal)) }}"
+    );
     let _ = writeln!(s, "}}");
     let _ = writeln!(s, "model m {{");
     let _ = writeln!(s, "    init = State::init;");
@@ -950,18 +996,18 @@ fn synth_nested_maps_hofs_enabled(rng: &mut Rng) -> String {
     let _ = writeln!(s, "        let vals = self.log.map(fn(x: Int) {{ x + 1 }});");
     let _ = writeln!(s, "        let tiny_map: Map<Int, Int> = {{ 0 -> 1 }};");
     let _ = writeln!(s, "        let all_maps = maps({{0}}, {{0, 1}});");
-        let _ = writeln!(
-            s,
-            "        let pat_ok = all k in self.slots.keys() {{ match self.slots[k] {{ Slot {{ active: true, .. }} => true, Slot {{ active: false, .. }} => true }} }};"
-        );
-        let _ = writeln!(
-            s,
-            "        let any_en = exists n: Node {{ enabled(self.activate(n)) || enabled(self.bump(n)) || enabled(self.drop_node(n)) }};"
-        );
-        let _ = writeln!(
-            s,
-            "        (PRIMARY == PRIMARY) && pat_ok && tiny_map[0] == 1 && all_maps.len() == 2 && sum_down(self.log.len()) >= 0 && ks.len() == self.slots.len() && vals.len() == self.log.len() && (self.slots.is_empty() ==> !any_en)"
-        );
+    let _ = writeln!(
+        s,
+        "        let pat_ok = all k in self.slots.keys() {{ match self.slots[k] {{ Slot {{ active: true, .. }} => true, Slot {{ active: false, .. }} => true }} }};"
+    );
+    let _ = writeln!(
+        s,
+        "        let any_en = exists n: Node {{ enabled(self.activate(n)) || enabled(self.bump(n)) || enabled(self.drop_node(n)) }};"
+    );
+    let _ = writeln!(
+        s,
+        "        (PRIMARY == PRIMARY) && pat_ok && tiny_map[0] == 1 && all_maps.len() == 2 && sum_down(self.log.len()) >= 0 && ks.len() == self.slots.len() && vals.len() == self.log.len() && (self.slots.is_empty() ==> !any_en)"
+    );
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "}}");
 
@@ -1447,7 +1493,8 @@ fn synth_actors(rng: &mut Rng) -> String {
     let _ = writeln!(s, "struct WorkerState {{ phase: WPhase }}");
 
     let _ = writeln!(s, "actor Coord(CoordState) {{");
-    let _ = writeln!(s, "    init() {{ CoordState {{ phase: Collecting, ready: {{}}, retries: 0 }} }}");
+    let _ =
+        writeln!(s, "    init() {{ CoordState {{ phase: Collecting, ready: {{}}, retries: 0 }} }}");
     let _ = writeln!(s, "    done(self) {{ self.phase == Committed || self.phase == Aborted }}");
     let _ = writeln!(s, "    action commit(self) {{");
     if !inject_bug {
@@ -1698,10 +1745,7 @@ fn synth_edge_exprs(rng: &mut Rng) -> String {
         s,
         "        let nb = if nx < 0 {{ self.b.saturating_sub(1i8) }} else {{ self.b.saturating_add(1i8) }};"
     );
-    let _ = writeln!(
-        s,
-        "        Self {{ x: nx, tag: next_tag, b: nb, seen: self.seen | {{nx}} }}"
-    );
+    let _ = writeln!(s, "        Self {{ x: nx, tag: next_tag, b: nb, seen: self.seen | {{nx}} }}");
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    action next(self) -> State {{");

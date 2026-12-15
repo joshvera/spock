@@ -7,7 +7,8 @@ fn spock_bin() -> &'static str {
 }
 
 fn write_temp_spock(name: &str, src: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("spock_actors_test_{}_{}", std::process::id(), name));
+    let dir =
+        std::env::temp_dir().join(format!("spock_actors_test_{}_{}", std::process::id(), name));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.spock"));
     std::fs::write(&path, src).unwrap();

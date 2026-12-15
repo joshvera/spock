@@ -6,8 +6,8 @@ use std::{
 
 use serde_json::{Map, Value, json};
 use spock_trace::{
-    CapturedRecord, CapturedSpan, Level, OtelSpan, TargetFilter, TraceEvent,
-    default_json_mapper, default_otel_span_mapper,
+    CapturedRecord, CapturedSpan, Level, OtelSpan, TargetFilter, TraceEvent, default_json_mapper,
+    default_otel_span_mapper,
     dst::{Ctl, Emitter, Intensity, Rng, Spy, SpyAction, env_faults, env_seed, env_steps},
     from_json_logs, from_json_logs_default, from_otel_json, from_otel_json_default,
 };
@@ -67,11 +67,8 @@ fn dst_rng_emitter_spy_and_env_helpers() {
         em.step0("reset", json!({ "x": 0 }));
         em.flush();
     }
-    let lines: Vec<Value> = String::from_utf8(buf)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let lines: Vec<Value> =
+        String::from_utf8(buf).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0], json!({ "state": { "x": 0 } }));
     assert_eq!(lines[1], json!({ "action": "inc", "args": [1], "state": { "x": 1 } }));
@@ -193,11 +190,8 @@ fn json_and_otel_adapters_cover_all_mapping_paths() {
         {"level":"INFO","state":{"x":4}}
     "#;
     let trace = from_json_logs_default(ndjson);
-    let lines: Vec<Value> = trace
-        .text()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let lines: Vec<Value> =
+        trace.text().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0], json!({ "state": { "x": 0, "tags": [1, 2] } }));
     assert_eq!(lines[1], json!({ "action": "inc", "args": ["a"], "state": { "x": 1 } }));
@@ -206,12 +200,10 @@ fn json_and_otel_adapters_cover_all_mapping_paths() {
 
     // Custom mapper
     let custom = from_json_logs(r#"{"op":"go","v":7}"#, |obj| {
-        obj.get("op").and_then(Value::as_str).map(|a| {
-            TraceEvent::Step {
-                action: a.to_owned(),
-                args: vec![],
-                state: json!({ "v": obj["v"] }),
-            }
+        obj.get("op").and_then(Value::as_str).map(|a| TraceEvent::Step {
+            action: a.to_owned(),
+            args: vec![],
+            state: json!({ "v": obj["v"] }),
         })
     });
     assert_eq!(custom.len(), 1);
@@ -285,11 +277,8 @@ fn json_and_otel_adapters_cover_all_mapping_paths() {
     .to_string();
 
     let otel_trace = from_otel_json_default(&otlp).unwrap();
-    let otel_lines: Vec<Value> = otel_trace
-        .text()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let otel_lines: Vec<Value> =
+        otel_trace.text().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     // Sorted by start time: init (100), ev_step event + apply span (200), fallback_action (300)
     assert_eq!(otel_lines.len(), 4);
     assert_eq!(otel_lines[0], json!({ "state": { "ready": false } }));

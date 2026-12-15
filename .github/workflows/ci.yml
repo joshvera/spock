@@ -65,6 +65,21 @@ jobs:
         run: cargo gc build --release -p spock-cli --locked
       - name: Differential COI / POR / exact soundness sweep
         run: python3 -u redteam/engine/reduce_diff.py --spock target/release/spock --timeout 5 --jobs 4
+      - name: Differential greybox fuzz sweep (100% IR semantic coverage + all oracles)
+        run: |
+          target/release/spock x fuzz \
+            --count 150 --seed 0xC1F022 --max-distinct 1000 \
+            --metamorphic --parser-havoc --lint --lsp --migrate --coverage
+      - name: Differential fuzz sweep across specs/ corpus
+        run: |
+          target/release/spock x fuzz specs \
+            --count 134 --seed 0x59EC5 --max-distinct 1000 \
+            --lint --lsp --migrate --coverage
+      - name: Differential SMT & Prove fuzz check (Z3)
+        run: |
+          target/release/spock x fuzz \
+            --count 25 --seed 0x5177 --max-distinct 500 \
+            --smt --prove --coverage
       - uses: actions/upload-artifact@v4
         with:
           name: spock-linux-x64

@@ -19,10 +19,38 @@ const ALL_TYPES: &[&str] = &[
 ];
 
 const ALL_EXPRS: &[&str] = &[
-    "Bool", "Int", "Atom", "Const", "Local", "Field", "Component", "Index", "Unary", "Binary",
-    "Builtin", "Call", "If", "Match", "Let", "Struct", "Ctor", "Tuple", "Set", "Seq", "Map",
-    "Update", "Quant", "Choose", "SetOf", "MapOf", "Enabled", "BitVec", "Float", "Rational",
-    "Char", "Str",
+    "Bool",
+    "Int",
+    "Atom",
+    "Const",
+    "Local",
+    "Field",
+    "Component",
+    "Index",
+    "Unary",
+    "Binary",
+    "Builtin",
+    "Call",
+    "If",
+    "Match",
+    "Let",
+    "Struct",
+    "Ctor",
+    "Tuple",
+    "Set",
+    "Seq",
+    "Map",
+    "Update",
+    "Quant",
+    "Choose",
+    "SetOf",
+    "MapOf",
+    "Enabled",
+    "BitVec",
+    "Float",
+    "Rational",
+    "Char",
+    "Str",
 ];
 
 const ALL_OPS: &[&str] = &[
@@ -50,13 +78,12 @@ const ALL_OPS: &[&str] = &[
     "BinOp::Concat",
 ];
 
-const ALL_STEPS: &[&str] = &[
-    "Yield", "Stop", "Let", "OneOf", "Any", "If", "Match", "Bind", "Random",
-];
+const ALL_STEPS: &[&str] =
+    &["Yield", "Stop", "Let", "OneOf", "Any", "If", "Match", "Bind", "Random"];
 
 const ALL_PATTERNS: &[&str] = &[
-    "Wild", "Bind", "Bool", "Int", "Ctor", "Struct", "Tuple", "Or", "BitVec", "Float",
-    "Rational", "Char", "Str",
+    "Wild", "Bind", "Bool", "Int", "Ctor", "Struct", "Tuple", "Or", "BitVec", "Float", "Rational",
+    "Char", "Str",
 ];
 
 const ALL_BUILTINS: &[&str] = &[
@@ -257,7 +284,8 @@ fn score_category(hit_set: &BTreeSet<&'static str>, all: &[&'static str]) -> Cat
     let hit = all.iter().filter(|name| hit_set.contains(**name)).count();
     let missing: Vec<&'static str> =
         all.iter().copied().filter(|name| !hit_set.contains(*name)).collect();
-    let pct = if total == 0 { 100.0 } else { ((hit as f64) * 1000.0 / (total as f64)).round() / 10.0 };
+    let pct =
+        if total == 0 { 100.0 } else { ((hit as f64) * 1000.0 / (total as f64)).round() / 10.0 };
     CategoryScore { hit, total, pct, missing }
 }
 
@@ -309,10 +337,25 @@ impl SemanticChecklist {
             + builtins.total
             + temporal.total
             + model.total;
-        let pct =
-            if total == 0 { 100.0 } else { ((hit as f64) * 1000.0 / (total as f64)).round() / 10.0 };
+        let pct = if total == 0 {
+            100.0
+        } else {
+            ((hit as f64) * 1000.0 / (total as f64)).round() / 10.0
+        };
 
-        SemanticReport { hit, total, pct, types, exprs, ops, steps, patterns, builtins, temporal, model }
+        SemanticReport {
+            hit,
+            total,
+            pct,
+            types,
+            exprs,
+            ops,
+            steps,
+            patterns,
+            builtins,
+            temporal,
+            model,
+        }
     }
 
     fn record_model(&mut self, m: &Model) {

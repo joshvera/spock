@@ -338,7 +338,8 @@ fn cover_respects_step_constraints_state_constraints_hidden_and_violations() {
 #[test]
 fn writes_truncates_when_action_exceeds_max_per_action() {
     // Build one action with many independent if/comparison lets so candidate count > MAX_PER_ACTION.
-    let mut lets = String::from("let t0 = if self.x <= 1 && self.y >= 0 { self.x } else { self.y };\n");
+    let mut lets =
+        String::from("let t0 = if self.x <= 1 && self.y >= 0 { self.x } else { self.y };\n");
     for i in 1..40 {
         lets.push_str(&format!(
             "let t{i} = if t{prev} <= 1 && self.y >= 0 {{ t{prev} }} else {{ self.y }};\n",
