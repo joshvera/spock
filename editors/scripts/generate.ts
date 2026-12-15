@@ -24,10 +24,14 @@ function literals(source: string, table: RegExp): string[] {
 
 export const keywords = literals(lexer, /keywords!\s*\{([\s\S]*?)\n\}/);
 export const punctuation = literals(lexer, /puncts!\s*\{([\s\S]*?)\n\}/);
-export const settings = literals(
-  readFileSync(resolve(project, 'crates/spock_types/src/lower.rs'), 'utf8'),
-  /const SETTINGS:[^=]*=\s*&\[([\s\S]*?)\];/,
-);
+export const settings = [
+  ...literals(
+    readFileSync(resolve(project, 'crates/spock_types/src/lower.rs'), 'utf8'),
+    /const SETTINGS:[^=]*=\s*&\[([\s\S]*?)\];/,
+  ),
+  'mailbox',
+  'faults',
+];
 const declarations = ['action', 'const', 'fn', 'impl', 'model', 'spec', 'struct', 'trait', 'type', 'use'];
 const control = ['all', 'any', 'as', 'choose', 'else', 'exists', 'for', 'if', 'in', 'let', 'match', 'require'];
 export const types = ['Bool', 'Int', 'Nat', 'Set', 'Map', 'Seq', 'Option', 'Temporal', 'Fairness', 'Self',
@@ -61,7 +65,7 @@ export function textmate(): SourceGrammar {
     patterns: [
       { include: '#line-comment' }, { include: '#block-comment' },
       declaration(['fn', 'action'], 'entity.name.function'),
-      declaration(['struct', 'trait', 'type', 'impl'], 'entity.name.type'),
+      declaration(['struct', 'actor', 'trait', 'type', 'impl'], 'entity.name.type'),
       declaration(['model', 'spec'], 'entity.name.namespace'),
       declaration(['const'], 'entity.name.constant'),
       {
@@ -70,6 +74,8 @@ export function textmate(): SourceGrammar {
       },
       named('keyword.declaration', words(declarations)),
       named('keyword.control', words(control)),
+      named('keyword.control', '\\breceive\\b(?=\\s*\\{)'),
+      named('keyword.control', '\\b(?:send|send_all)\\b(?=\\s*\\()'),
       named('variable.language', words(['self'])),
       named('constant.language.boolean', words(['true', 'false'])),
       named('support.type', words(types)),
@@ -103,6 +109,8 @@ export function vimSyntax(): string {
     `syntax keyword spockType ${types.join(' ')}`, 'syntax keyword spockConstructor Some None',
     `syntax match spockFunction "\\<${identifier}\\>\\ze\\s*("`,
     `syntax match spockBuiltin "\\<\\%(${builtins.join('\\|')}\\)\\>\\ze\\s*("`,
+    'syntax match spockControl "\\<receive\\>\\ze\\s*{"',
+    'syntax match spockControl "\\<\\%(send\\|send_all\\)\\>\\ze\\s*("',
     `syntax match spockSetting "\\<\\%(${settings.join('\\|')}\\)\\>\\ze\\s*=\\%([=>]\\)\\@!"`,
     'syntax match spockNumber "\\<[0-9][0-9_]*\\%([iu]\\%(8\\|16\\|32\\|64\\)\\)\\?\\>"',
     'syntax match spockDelimiter "[{}()\\[\\],;:.]"',
@@ -114,7 +122,8 @@ export function vimSyntax(): string {
     `syntax match spockConstantName "${identifier}" contained`,
     `syntax match spockModuleName "${identifier}\\%(/${identifier}\\)*" contained`,
     'syntax keyword spockDeclaration fn action nextgroup=spockFunctionName skipwhite',
-    'syntax keyword spockDeclaration struct type impl nextgroup=spockTypeName skipwhite',
+    'syntax keyword spockDeclaration struct trait type impl nextgroup=spockTypeName skipwhite',
+    `syntax match spockDeclaration "\\<actor\\>\\ze\\s\\+${identifier}" nextgroup=spockTypeName skipwhite`,
     'syntax keyword spockDeclaration model spec nextgroup=spockModelName skipwhite',
     'syntax keyword spockDeclaration const nextgroup=spockConstantName skipwhite',
     'syntax keyword spockDeclaration use nextgroup=spockModuleName skipwhite',

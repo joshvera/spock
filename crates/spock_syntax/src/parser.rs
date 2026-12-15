@@ -1629,13 +1629,9 @@ impl Parser {
             }
             Tok::Keyword(Keyword::True) => Ok(expr(ExprKind::Bool(true), self.bump().span)),
             Tok::Keyword(Keyword::False) => Ok(expr(ExprKind::Bool(false), self.bump().span)),
-            Tok::Keyword(Keyword::SelfValue)
-                if *self.peek_at(1) == Tok::Punct(Punct::LParen)
-                    && *self.peek_at(2) == Tok::Punct(Punct::RParen) =>
-            {
-                let start = self.bump().span;
-                self.bump(); // `(`
-                let end = self.bump().span; // `)`
+            Tok::Punct(Punct::Amp) if *self.peek_at(1) == Tok::Keyword(Keyword::SelfValue) => {
+                let start = self.bump().span; // `&`
+                let end = self.bump().span; // `self`
                 Ok(expr(ExprKind::SelfPid, start.to(end)))
             }
             Tok::Keyword(Keyword::SelfValue) => Ok(expr(ExprKind::SelfValue, self.bump().span)),

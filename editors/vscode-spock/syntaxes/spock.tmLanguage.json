@@ -20,7 +20,7 @@
       }
     },
     {
-      "match": "\\b(struct|trait|type|impl)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "match": "\\b(struct|actor|trait|type|impl)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
       "captures": {
         "1": {
           "name": "keyword.declaration.spock"
@@ -72,6 +72,14 @@
       "match": "\\b(?:all|any|as|choose|else|exists|for|if|in|let|match|require)\\b"
     },
     {
+      "name": "keyword.control.spock",
+      "match": "\\breceive\\b(?=\\s*\\{)"
+    },
+    {
+      "name": "keyword.control.spock",
+      "match": "\\b(?:send|send_all)\\b(?=\\s*\\()"
+    },
+    {
       "name": "variable.language.spock",
       "match": "\\b(?:self)\\b"
     },
@@ -89,7 +97,7 @@
     },
     {
       "name": "variable.other.property.spock",
-      "match": "\\b(?:init|next|assumptions|invariants|inductive|step_properties|constraints|step_constraints|properties|fairness|symmetry|view|deadlock|terminal|hidden|expect)\\b(?=\\s*=(?!=|>))"
+      "match": "\\b(?:init|next|assumptions|invariants|inductive|step_properties|constraints|step_constraints|properties|fairness|symmetry|view|deadlock|terminal|hidden|expect|mailbox|faults)\\b(?=\\s*=(?!=|>))"
     },
     {
       "name": "support.function.spock",

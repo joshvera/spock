@@ -265,3 +265,86 @@ action tick(s: State) -> State { s }
     return_type: (type_identifier)
     body: (block
       value: (identifier))))
+
+================================================================================
+Actors, receive, send, send_all and &self
+================================================================================
+
+actor ResourceManager(RMState) {
+    init() { RMState { phase: Working } }
+    done(self) { self.phase == Committed }
+    action prepare(self) {
+        send(tm, Prepared(&self));
+        send(self, Tick);
+        send_all(RM, Commit);
+        self
+    }
+    loop(self) {
+        receive {
+            Prepared(rm: RM) if rm != &self => self,
+            Commit => self,
+        }
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (actor_declaration
+    name: (type_identifier)
+    state: (type_identifier)
+    body: (actor_body
+      (actor_hook
+        body: (block
+          value: (struct_expression
+            name: (type_identifier)
+            body: (field_initializer_list
+              (field_initializer
+                field: (field_identifier)
+                value: (identifier))))))
+      (actor_hook
+        (self_parameter)
+        body: (block
+          value: (binary_expression
+            left: (field_expression
+              value: (self)
+              field: (field_identifier))
+            right: (identifier))))
+      (actor_action_declaration
+        name: (identifier)
+        parameters: (parameters
+          (self_parameter))
+        body: (block
+          (send_statement
+            target: (identifier)
+            message: (call_expression
+              function: (identifier)
+              arguments: (arguments
+                (self_address_expression
+                  (self)))))
+          (send_statement
+            target: (self)
+            message: (identifier))
+          (send_all_statement
+            targets: (identifier)
+            message: (identifier))
+          value: (self)))
+      (actor_hook
+        (self_parameter)
+        body: (block
+          value: (receive_expression
+            body: (receive_block
+              (receive_arm
+                name: (identifier)
+                parameters: (receive_parameters
+                  (receive_parameter
+                    name: (identifier)
+                    type: (type_identifier)))
+                guard: (binary_expression
+                  left: (identifier)
+                  right: (self_address_expression
+                    (self)))
+                value: (self))
+              (receive_arm
+                name: (identifier)
+                value: (self)))))))))

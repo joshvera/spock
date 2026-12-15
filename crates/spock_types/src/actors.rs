@@ -2052,7 +2052,7 @@ impl<'a> RewriteCtx<'a> {
         sp: Span,
         errors: &mut Vec<Diagnostic>,
     ) -> Option<(&'a ActorField, Option<Expr>)> {
-        // 1. `send(self, msg)` or `send(self(), msg)` -> current actor.
+        // 1. `send(self, msg)` or `send(&self, msg)` -> current actor.
         if matches!(target.kind, ExprKind::SelfValue | ExprKind::SelfPid) {
             return if self.current.is_pool() {
                 Some((self.current, Some(var_expr("__pid", target.span))))
@@ -2149,7 +2149,7 @@ impl<'a> RewriteCtx<'a> {
             }
         }
 
-        // 2. Arbitrary `Set<Id>` expression (e.g. `send_all(self.members, Closed(self()))`).
+        // 2. Arbitrary `Set<Id>` expression (e.g. `send_all(self.members, Closed(&self))`).
         let msg_vname = msg_variant_name(msg);
         if let Some(vn) = msg_vname {
             let matching: Vec<&ActorField> = pools
@@ -2261,7 +2261,7 @@ impl<'a> RewriteCtx<'a> {
                 } else {
                     errors.push(Diagnostic::new(
                         msg.span,
-                        "expected a message constructor like `Commit` or `Prepared(self())`",
+                        "expected a message constructor like `Commit` or `Prepared(&self)`",
                     ));
                     None
                 }
@@ -2269,14 +2269,14 @@ impl<'a> RewriteCtx<'a> {
             _ => {
                 errors.push(Diagnostic::new(
                     msg.span,
-                    "expected a message constructor like `Commit` or `Prepared(self())`",
+                    "expected a message constructor like `Commit` or `Prepared(&self)`",
                 ));
                 None
             }
         }
     }
 
-    /// Rewrites `self` -> `__actor_self` and `self()` -> `__pid` inside pure value expressions.
+    /// Rewrites `self` -> `__actor_self` and `&self` -> `__pid` inside pure value expressions.
     fn rewrite_pure_expr(&self, expr: &Expr, errors: &mut Vec<Diagnostic>) -> Expr {
         let sp = expr.span;
         match &expr.kind {
@@ -2286,7 +2286,7 @@ impl<'a> RewriteCtx<'a> {
                     errors.push(Diagnostic::new(
                         sp,
                         format!(
-                            "`self()` is only available on indexed actors (`Map<Id, {}>`); \
+                            "`&self` is only available on indexed actors (`Map<Id, {}>`); \
                              singleton actor `{}` has no PID (use `send(self, ...)` for self-send)",
                             self.current.actor_name(),
                             self.current.field.text

@@ -46,11 +46,11 @@ const LANG_KEYWORDS: Record<string, Set<string>> = {
     "private", "protected",
   ]),
   spock: new Set([
-    "action", "all", "always", "and", "any", "as", "assert", "choose", "const", "deadlock",
-    "else", "enabled", "enum", "eventually", "exists", "fair", "false", "fn", "for", "if",
-    "impl", "import", "in", "init", "invariants", "leads_to", "let", "liveness", "match",
-    "model", "mod", "next", "not", "or", "property", "prove", "pub", "require", "return",
-    "self", "Self", "spec", "strong_fair", "struct", "symmetry", "test", "then", "true",
+    "action", "actor", "all", "always", "and", "any", "as", "assert", "choose", "const", "deadlock",
+    "done", "else", "enabled", "enum", "eventually", "exists", "fair", "false", "faults", "fn", "for", "if",
+    "impl", "import", "in", "init", "invariants", "leads_to", "let", "liveness", "loop", "mailbox", "match",
+    "model", "mod", "next", "not", "or", "property", "prove", "pub", "receive", "require", "return",
+    "self", "Self", "send", "send_all", "spec", "strong_fair", "struct", "symmetry", "test", "then", "trait", "true",
     "type", "unchanged", "use", "var", "view", "weak_fair", "where",
   ]),
   sh: new Set([

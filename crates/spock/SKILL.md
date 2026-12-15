@@ -752,7 +752,7 @@ actor ResourceManager(RMState) {
     done(self) { self.phase == RMCommitted || self.phase == RMAborted }
     loop(self) {
         if self.phase == Working {
-            send(tm, Prepared(self()));
+            send(tm, Prepared(&self));
             RMState { phase: Prepared }
         } else {
             receive {
@@ -766,7 +766,8 @@ actor ResourceManager(RMState) {
 struct TwoPhase { tm: TM, rms: Map<RM, ResourceManager> }
 ```
 
-- `self` is the actor's local state; `self()` is its PID inside a `Map<Id, Actor>` pool;
+- `self` is the actor's local state; `&self` is its PID/address inside a `Map<Id, Actor>` pool
+  (and `send(self, msg)` is shorthand for self-send);
   `send(target, Msg(..))` and `send_all(Id, Msg(..))` are structurally typed against the
   target actor's `receive` arms.
 - Composing actors as fields of any `struct S` synthesizes `S::init`, `S::next`, and `S::done`

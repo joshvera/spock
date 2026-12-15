@@ -66,7 +66,11 @@ for (const type of ['Bool', 'Int', 'Nat', 'Set', 'Map', 'Seq', 'Option', 'Tempor
   'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64']) append(type, 'support.type.spock', 'spockType');
 for (const constructor of ['Some', 'None']) append(constructor, 'constant.other.constructor.spock', 'spockConstructor');
 for (const call of ['eventually(x)', 'almost_surely(x)', 'possibly(x)', 'weak_previously(x)']) append(call, 'support.function.spock', 'spockBuiltin');
-for (const plain of ['trueish', 'model_name', '_require', '123garbage', '0xff', '9u128', 'init == value', 'init => value']) append(plain, '', '');
+append('actor Worker(State) {}', 'keyword.declaration.spock', 'spockDeclaration');
+append('receive { Ping => self }', 'keyword.control.spock', 'spockControl');
+append('send(self, Ping);', 'keyword.control.spock', 'spockControl');
+append('send_all(RM, Commit);', 'keyword.control.spock', 'spockControl');
+for (const plain of ['trueish', 'model_name', '_require', '123garbage', '0xff', '9u128', 'init == value', 'init => value', 'actor', 'receive', 'send']) append(plain, '', '');
 
 const wasm = readFileSync(resolve(root, 'node_modules/vscode-oniguruma/release/onig.wasm'));
 await loadWASM(wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength));

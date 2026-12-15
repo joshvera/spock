@@ -8,6 +8,8 @@
 [
   (function_declaration)
   (action_declaration)
+  (actor_hook)
+  (actor_action_declaration)
   (block)
   (closure_expression)
   (quantifier_expression)
@@ -16,9 +18,13 @@
   (set_comprehension)
   (map_comprehension)
   (match_arm)
+  (receive_arm)
 ] @local.scope
 
 (parameter
+  name: (identifier) @local.definition.parameter)
+
+(receive_parameter
   name: (identifier) @local.definition.parameter)
 
 (random_expression

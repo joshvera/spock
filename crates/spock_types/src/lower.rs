@@ -2680,7 +2680,7 @@ impl<'a> Lowerer<'a> {
                 let ty = b.ty(LocalId(0));
                 Ok(self.mk(K::Local(LocalId(0)), ty, span))
             }
-            ExprKind::SelfPid => err(span, "`self()` is only allowed inside an `actor`"),
+            ExprKind::SelfPid => err(span, "`&self` is only allowed inside an `actor`"),
             ExprKind::Receive { .. } => {
                 err(span, "`receive { .. }` is only allowed inside an `actor`")
             }

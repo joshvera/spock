@@ -602,8 +602,10 @@ impl<'a> Annotator<'a> {
             | ExprKind::Str(_)
             | ExprKind::Path(_)
             | ExprKind::SelfValue
-            | ExprKind::SelfPid
             | ExprKind::Hole => {}
+            ExprKind::SelfPid => {
+                self.unary(e.span, Punct::Amp)?;
+            }
             ExprKind::Receive { arms } => {
                 self.brace(e.span, Group::Block)?;
                 for arm in arms {

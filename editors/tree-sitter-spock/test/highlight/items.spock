@@ -67,3 +67,36 @@ impl State {
 //                          ^ function.builtin
 //                                 ^ number
 }
+
+actor Worker(State) {
+// <- keyword.type
+//    ^ type
+//           ^ type
+    init() { State { inside: {}, ticks: 0u64 } }
+//  ^ keyword.function
+    done(self) { true }
+//  ^ keyword.function
+//       ^ variable.builtin
+    loop(self) {
+//  ^ keyword.function
+        send(self, Work);
+//      ^ keyword
+//           ^ variable.builtin
+//                 ^ constructor
+        send_all(Worker, Ping(&self));
+//      ^ keyword
+//               ^ constructor
+//                       ^ constructor
+//                            ^ operator
+//                             ^ variable.builtin
+        receive {
+//      ^ keyword.conditional
+            Ping(id: Worker) => self,
+//          ^ constructor
+//               ^ variable.parameter
+//                   ^ type
+//                           ^ operator
+//                              ^ variable.builtin
+        }
+    }
+}

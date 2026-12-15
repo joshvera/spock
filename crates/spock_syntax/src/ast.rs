@@ -509,7 +509,7 @@ pub enum ExprKind {
         member: Option<Ident>,
     },
     SelfValue,
-    /// `self()`: the current actor's own PID inside an `actor` block.
+    /// `&self`: the current actor's own PID/address inside an `actor` block.
     SelfPid,
     /// `receive { Variant(x: T, ..) [if guard] => body, .. }` inside an `actor` block.
     Receive {

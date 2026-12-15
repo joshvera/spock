@@ -36,7 +36,7 @@ fn sexp(e: &Expr) -> String {
             None => path.text(),
         },
         ExprKind::SelfValue => "self".into(),
-        ExprKind::SelfPid => "self()".into(),
+        ExprKind::SelfPid => "&self".into(),
         ExprKind::Receive { arms } => format!("receive({} arms)", arms.len()),
         ExprKind::Hole => "_".into(),
         ExprKind::Tuple(items) => format!("(tuple {})", list(items)),
@@ -657,7 +657,7 @@ actor ResourceManager(RMState) {
         if self.phase == Working {
             any {
                 {
-                    send(tm, Prepared(self()));
+                    send(tm, Prepared(&self));
                     RMState { phase: Prepared }
                 },
                 RMState { phase: RMAborted },

@@ -10,9 +10,11 @@ const grammar: unknown = JSON.parse(readFileSync(resolve(grammarDir, 'src/gramma
 const highlights = readFileSync(resolve(grammarDir, 'queries/highlights.scm'), 'utf8');
 
 // Words the grammar reads only in one place, which the lexer leaves as names: `refines = [..]`
-// and `via` in a model, and `random x in S { .. }` (parser.rs `model_item`, `refinement`,
-// `primary`).
-const contextual = ['random', 'refines', 'via'];
+// and `via` in a model, `random x in S { .. }`, and actor syntax (`actor`, `init`, `done`,
+// `loop`, `receive`, `send`, `send_all`, RFD0026).
+const contextual = [
+  'actor', 'done', 'init', 'loop', 'random', 'receive', 'refines', 'send', 'send_all', 'via',
+];
 // Tokens the lexer makes of two: adjacent `<` `<` and `>` `>` shift (parser.rs `infix`).
 // `//` starts a line comment, which the lexer skips.
 const composed = ['<<', '>>', '//'];

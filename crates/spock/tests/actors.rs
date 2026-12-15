@@ -74,7 +74,7 @@ actor ResourceManager(RMState) {
         if self.phase == Working {
             any {
                 {
-                    send(tm, Prepared(self()));
+                    send(tm, Prepared(&self));
                     RMState { phase: Prepared }
                 },
                 RMState { phase: RMAborted },

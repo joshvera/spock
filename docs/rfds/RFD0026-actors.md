@@ -65,7 +65,7 @@ Inside `actor Name(StateType) { ... }`:
 - `loop(self) { .. }` — one atomic step of the actor (implicitly returns `StateType`).
 - Helper `action name(self, ..) [-> StateType] { .. }` and pure `fn name(self, ..) -> T { .. }` methods may also be defined inside the actor block and called via `self.name(..)`.
 - `self` refers to the actor's local `StateType` (`self.phase`, `RMState { ..self }`).
-- `self()` evaluates to the actor's own PID (available for indexed actors; in `send(self, msg)` bare `self` is also accepted as shorthand for the current actor).
+- `&self` evaluates to the actor's own PID/address (available for indexed actors; in `send(self, msg)` bare `self` is shorthand for the current actor, and `send(&self, msg)` is also accepted).
 
 ### 2.2 `receive`, `send`, and `send_all`
 
@@ -74,7 +74,7 @@ Inside `actor Name(StateType) { ... }`:
   - Every `receive` arm across `loop` and helper `action`s of actor `A` contributes to `A`'s **structural receive interface**. If a variant name appears in more than one `receive` block in `A`, its payload types may be omitted after the first and must agree if repeated.
 - **`send(target, Msg(e1, ..));`** (statement inside actor blocks):
   - Targets:
-    - `self` or `self()` → current actor's post-state mailbox.
+    - `self` or `&self` → current actor's post-state mailbox.
     - `<field>` → singleton actor field `field: Actor` on the enclosing `struct`.
     - `<id_expr>` → actor pool `field: Map<Id, Actor>` uniquely matching `id_expr`'s type (or explicit `field[id_expr]` when multiple pools share an ID type).
   - `Msg(e1, ..)` is structurally type-checked against the resolved target actor's receive interface.
