@@ -402,6 +402,26 @@ fn line_of(source: &str, byte_offset: usize) -> usize {
 // Persistent worker for `mode = trace`
 // ---------------------------------------------------------------------------
 
+enum DstRunner {
+    Process(Worker),
+    Bunkerd(spock_cli::dst_bunkerd::BunkerdSeedRunner),
+}
+
+impl DstRunner {
+    fn run_seed(
+        &mut self,
+        entry: &str,
+        seed: u64,
+        steps: u64,
+        faults: &BTreeMap<&'static str, u8>,
+    ) -> Result<String, String> {
+        match self {
+            DstRunner::Process(w) => w.run_seed(entry, seed, steps, faults),
+            DstRunner::Bunkerd(b) => b.run_seed(seed, steps, faults),
+        }
+    }
+}
+
 struct Worker {
     spec: LaunchSpec,
     child: Option<RunningChild>,
@@ -707,16 +727,58 @@ fn run_one(
         }
     };
 
-    let launch = match resolve_launch(&item.spec, &item.test, entry_bins, runtime_cmds) {
-        Ok(l) => l,
-        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
-    };
-
     let seed_range = match resolve_seed_range(args, item.test.seeds) {
         Ok(r) => r,
         Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
     };
     let steps = args.steps.unwrap_or(item.test.steps);
+
+    let entry_env_override = std::env::var(format!(
+        "SPOCK_ENTRY_BIN_{}",
+        item.test
+            .entry
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+            .collect::<String>()
+    ))
+    .ok()
+    .is_some_and(|v| !v.is_empty());
+
+    let use_in_process_bunkerd = item.test.mode == TestMode::Dst
+        && item.test.runtime == "bunkerd"
+        && !entry_env_override
+        && !entry_bins.contains_key(&item.test.entry)
+        && !runtime_cmds.contains_key(&item.test.runtime);
+
+    if use_in_process_bunkerd {
+        let project_dir = project_root_for(&item.spec);
+        let runner = match spock_cli::dst_bunkerd::BunkerdSeedRunner::new(
+            &project_dir,
+            &item.test.entry,
+            item.test.driver.as_deref(),
+        ) {
+            Ok(b) => DstRunner::Bunkerd(b),
+            Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+        };
+        return run_dst_mode(
+            &spec_str,
+            &source,
+            &program,
+            &mut session,
+            &item.test,
+            runner,
+            seed_range,
+            steps,
+            args.seed.is_some(),
+            color,
+            started,
+        );
+    }
+
+    let launch = match resolve_launch(&item.spec, &item.test, entry_bins, runtime_cmds) {
+        Ok(l) => l,
+        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+    };
 
     match item.test.mode {
         TestMode::Dst => run_dst_mode(
@@ -725,7 +787,7 @@ fn run_one(
             &program,
             &mut session,
             &item.test,
-            launch,
+            DstRunner::Process(Worker::new(launch)),
             seed_range,
             steps,
             args.seed.is_some(),
@@ -773,7 +835,7 @@ fn run_dst_mode(
     program: &Program,
     session: &mut Session,
     test: &ResolvedTest,
-    launch: LaunchSpec,
+    mut worker: DstRunner,
     seed_range: std::ops::RangeInclusive<u64>,
     steps: u64,
     single_seed: bool,
@@ -781,7 +843,6 @@ fn run_dst_mode(
     started: Instant,
 ) -> TestResultJson {
     let faults = test.faults.as_map();
-    let mut worker = Worker::new(launch);
     let leaf_actions = spock_engine::trace::step_actions(program);
     let spec_fields = spock_report::json::state_field_paths(program);
     let mut seen_actions: BTreeSet<String> = BTreeSet::new();

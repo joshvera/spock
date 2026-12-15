@@ -102,6 +102,11 @@ pub struct FaultProfile {
     pub duplicate: u8,
     pub crash: u8,
     pub partition: u8,
+    pub do_crash: u8,
+    pub do_evict: u8,
+    pub r2_err: u8,
+    pub kv_stale: u8,
+    pub cache_drop: u8,
 }
 
 impl FaultProfile {
@@ -122,6 +127,21 @@ impl FaultProfile {
         if self.partition > 0 {
             map.insert("partition", self.partition);
         }
+        if self.do_crash > 0 {
+            map.insert("do_crash", self.do_crash);
+        }
+        if self.do_evict > 0 {
+            map.insert("do_evict", self.do_evict);
+        }
+        if self.r2_err > 0 {
+            map.insert("r2_err", self.r2_err);
+        }
+        if self.kv_stale > 0 {
+            map.insert("kv_stale", self.kv_stale);
+        }
+        if self.cache_drop > 0 {
+            map.insert("cache_drop", self.cache_drop);
+        }
         map
     }
 }
@@ -135,6 +155,8 @@ pub struct ResolvedTest {
     pub model_span: Span,
     pub runtime: String,
     pub entry: String,
+    /// Optional separate driver script (e.g. for `runtime = bunkerd` driving an app worker or manifest).
+    pub driver: Option<String>,
     pub args: Vec<String>,
     pub mode: TestMode,
     pub strategy: DriveStrategy,
@@ -247,6 +269,7 @@ fn resolve_one<'a>(
     let mut model: Option<(String, Span)> = None;
     let mut runtime: Option<String> = None;
     let mut entry_point: Option<String> = None;
+    let mut driver: Option<String> = None;
     let mut extra_args: Vec<String> = Vec::new();
     let mut mode = TestMode::Dst;
     let mut strategy = DriveStrategy::Coverage;
@@ -306,6 +329,20 @@ fn resolve_one<'a>(
                     return Err(Diagnostic::new(
                         e.value.span(),
                         "`entry` expects a string literal, e.g. `entry = \"ledger_sim\"`",
+                    ));
+                }
+            },
+            "driver" => match &e.value {
+                TestValue::Str(s, span) => {
+                    if s.is_empty() {
+                        return Err(Diagnostic::new(*span, "`driver` cannot be empty"));
+                    }
+                    driver = Some(s.clone());
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        e.value.span(),
+                        "`driver` expects a string literal, e.g. `driver = \"dst/driver.ts\"`",
                     ));
                 }
             },
@@ -442,7 +479,7 @@ fn resolve_one<'a>(
                 return Err(Diagnostic::new(
                     e.key.span,
                     format!(
-                        "unknown test setting `{other}`; expected `model`, `runtime`, `entry`, `args`, `mode`, `strategy`, `shrink`, `disabled_every`, `seeds`, `steps`, `faults`, `coverage` or `expect`"
+                        "unknown test setting `{other}`; expected `model`, `runtime`, `entry`, `driver`, `args`, `mode`, `strategy`, `shrink`, `disabled_every`, `seeds`, `steps`, `faults`, `coverage` or `expect`"
                     ),
                 ));
             }
@@ -475,6 +512,7 @@ fn resolve_one<'a>(
         model_span,
         runtime,
         entry,
+        driver,
         args: extra_args,
         mode,
         strategy,
@@ -510,11 +548,16 @@ fn parse_faults(entries: &[(ast::Ident, TestValue)]) -> Result<FaultProfile, Dia
             "duplicate" => profile.duplicate = pct,
             "crash" => profile.crash = pct,
             "partition" => profile.partition = pct,
+            "do_crash" => profile.do_crash = pct,
+            "do_evict" => profile.do_evict = pct,
+            "r2_err" => profile.r2_err = pct,
+            "kv_stale" => profile.kv_stale = pct,
+            "cache_drop" => profile.cache_drop = pct,
             other => {
                 return Err(Diagnostic::new(
                     k.span,
                     format!(
-                        "unknown fault `{other}`; expected `drop`, `reorder`, `duplicate`, `crash` or `partition`"
+                        "unknown fault `{other}`; expected `drop`, `reorder`, `duplicate`, `crash`, `partition`, `do_crash`, `do_evict`, `r2_err`, `kv_stale` or `cache_drop`"
                     ),
                 ));
             }
@@ -608,6 +651,26 @@ test b {{
         assert_eq!(tests[1].args, vec!["--bug"]);
         assert_eq!(tests[1].coverage, CoverageMode::Partial);
         assert_eq!(tests[1].expect, TestExpect::Invariant(Some("State::inv".into())));
+    }
+
+    #[test]
+    fn resolves_bunkerd_driver_and_workers_faults() {
+        let src = format!(
+            "{BASE_SPEC}\ntest workers_dst {{ model = m; runtime = bunkerd; entry = \"bunkerd.json\"; driver = \"dst/driver.ts\"; faults = {{ drop: 15, do_crash: 10, do_evict: 5, r2_err: 3, kv_stale: 20, cache_drop: 10 }}; }}\n"
+        );
+        let file = spock_syntax::parse(&src).expect("parse");
+        let tests = resolve_tests(&file).expect("resolve");
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].runtime, "bunkerd");
+        assert_eq!(tests[0].entry, "bunkerd.json");
+        assert_eq!(tests[0].driver.as_deref(), Some("dst/driver.ts"));
+        let fm = tests[0].faults.as_map();
+        assert_eq!(fm.get("drop"), Some(&15));
+        assert_eq!(fm.get("do_crash"), Some(&10));
+        assert_eq!(fm.get("do_evict"), Some(&5));
+        assert_eq!(fm.get("r2_err"), Some(&3));
+        assert_eq!(fm.get("kv_stale"), Some(&20));
+        assert_eq!(fm.get("cache_drop"), Some(&10));
     }
 
     #[test]
