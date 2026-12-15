@@ -1,7 +1,7 @@
 /**
  * /compare, /compare/tla, /compare/quint, /compare/lemmascript —
  * Deep, honest architectural and modeling comparisons between Spock and
- * TLA+ (TLC, warpspec, everystate, tla-ts), Quint, and LemmaScript.
+ * TLA+ (TLC, warpspec, everystate, manyan), Quint, and LemmaScript.
  */
 import { esc } from './html.ts';
 import { pageHero, pageShell } from './ui.ts';
@@ -137,7 +137,7 @@ export function compareIndexPage(): string {
         <a class="cmp-index-card" href="/compare/tla">
           <span class="cmp-index-kicker">Language &amp; Ecosystem</span>
           <h2>Spock vs TLA+</h2>
-          <p>Covers TLA+ modeling and every major TLA+ checker — <strong>TLC</strong>, <strong>warpspec</strong>, <strong>everystate</strong>, <strong>tla-ts</strong>, and <strong>TLAPS</strong>: untyped sets vs static types, <code>UNCHANGED</code> footguns, logics, and measured speed.</p>
+          <p>Covers TLA+ modeling and every major TLA+ checker — <strong>TLC</strong>, <strong>warpspec</strong>, <strong>everystate</strong>, <strong>manyan</strong>, and <strong>TLAPS</strong>: untyped sets vs static types, <code>UNCHANGED</code> footguns, logics, and measured speed.</p>
           <span class="cmp-index-cta">Read comparison →</span>
         </a>
 
@@ -162,7 +162,7 @@ export function compareIndexPage(): string {
     slug: 'index',
     title: 'Compare',
     description:
-      'Detailed technical comparisons between Spock and TLA+ (TLC, warpspec, everystate, tla-ts), Quint, and LemmaScript.',
+      'Detailed technical comparisons between Spock and TLA+ (TLC, warpspec, everystate, manyan), Quint, and LemmaScript.',
     heading: 'Compare Spock',
     lede: 'Honest, side-by-side engineering comparisons covering language ergonomics, temporal logics, proof backends, execution speed, and when to reach for each tool.',
     body,
@@ -230,13 +230,13 @@ export function compareTlaPage(): string {
               <th scope="row">everystate</th>
               <td>TLA+</td>
               <td>Rust native + WASM</td>
-              <td>Clean Rust TLA+ checker with liveness, browser WASM, and <code>conform</code> trace validation; 3–900× slower than Spock on large finite models (15.8 s on TwoPhase 9 RMs, 79.6 s on TCommit 14 RMs).</td>
+              <td>Clean Rust TLA+ checker with liveness, browser WASM, and <code>conform</code> trace validation; 2–285× slower than Spock on large finite models (4.1 s on TwoPhase 9 RMs, 25.2 s on TCommit 14 RMs).</td>
             </tr>
             <tr>
-              <th scope="row">tla-ts</th>
-              <td>TypeScript → TLA+</td>
-              <td>JS/TS + TLAPM</td>
-              <td>Write TLA+-like specs in TypeScript and target TLC/TLAPM; convenient for JS teams, but JS execution is 5–150× slower than compiled native/GPU search (7.9 s on TwoPhase 9 RMs).</td>
+              <th scope="row">manyan</th>
+              <td>TLA+</td>
+              <td>Go native + C JIT</td>
+              <td>Fast multi-process Go TLA+ checker with optional C JIT (<code>-jit</code>), bounded <code>-symbolic</code> mode, and trace/MBT tools; 3–60× slower than Spock on large finite models (7.95 s on TwoPhase 9 RMs, 4.19 s on TCommit 14 RMs).</td>
             </tr>
             <tr>
               <th scope="row">Spock</th>
@@ -294,11 +294,11 @@ export function compareTlaPage(): string {
 
   return shell({
     slug: 'tla',
-    title: 'Spock vs TLA+ (TLC, warpspec, everystate, tla-ts)',
+    title: 'Spock vs TLA+ (TLC, warpspec, everystate, manyan)',
     description:
-      'Detailed comparison of Spock vs TLA+ and its checker ecosystem (TLC, warpspec, everystate, tla-ts, TLAPS): typing, modeling ergonomics, logics, and measured speed.',
+      'Detailed comparison of Spock vs TLA+ and its checker ecosystem (TLC, warpspec, everystate, manyan, TLAPS): typing, modeling ergonomics, logics, and measured speed.',
     heading: 'Spock vs TLA+',
-    lede: 'Comparing Spock against TLA+ and every major checker in its ecosystem — <strong>TLC</strong>, <strong>warpspec</strong>, <strong>everystate</strong>, <strong>tla-ts</strong>, and <strong>TLAPS</strong>.',
+    lede: 'Comparing Spock against TLA+ and every major checker in its ecosystem — <strong>TLC</strong>, <strong>warpspec</strong>, <strong>everystate</strong>, <strong>manyan</strong>, and <strong>TLAPS</strong>.',
     body,
   });
 }

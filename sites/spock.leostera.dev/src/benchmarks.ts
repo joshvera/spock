@@ -340,7 +340,7 @@ function renderMatrixCell(cell: MatrixCell, bestSecs: number, isSpock: boolean):
 
 function renderMatrixRow(row: CheckerMatrixRow, openSlug?: string): string {
   const open = openSlug === row.slug;
-  const allCells = [row.spock, row.warpspec, row.tlats, row.everystate, row.tlc, row.quint];
+  const allCells = [row.spock, row.warpspec, row.manyan, row.everystate, row.tlc, row.quint];
   const validSecs = allCells
     .filter((c): c is Extract<MatrixCell, { kind: 'ok' }> => c.kind === 'ok' && !c.excludedFromBest)
     .map((c) => c.secs);
@@ -356,7 +356,7 @@ function renderMatrixRow(row: CheckerMatrixRow, openSlug?: string): string {
     </td>
     ${renderMatrixCell(row.spock, bestSecs, true)}
     ${renderMatrixCell(row.warpspec, bestSecs, false)}
-    ${renderMatrixCell(row.tlats, bestSecs, false)}
+    ${renderMatrixCell(row.manyan, bestSecs, false)}
     ${renderMatrixCell(row.everystate, bestSecs, false)}
     ${renderMatrixCell(row.tlc, bestSecs, false)}
     ${renderMatrixCell(row.quint, bestSecs, false)}
@@ -389,7 +389,7 @@ function renderCheckerMatrix(openSlug?: string): string {
             <th>Protocol / Scope</th>
             <th class="is-spock">Spock</th>
             <th>warpspec</th>
-            <th>tla-ts</th>
+            <th>manyan</th>
             <th>everystate</th>
             <th>TLC</th>
             <th>Quint</th>
@@ -415,7 +415,7 @@ function renderProofsSection(openSlug?: string): string {
             <th>Protocol / VCs</th>
             <th class="is-spock">Spock</th>
             <th>warpspec</th>
-            <th>tla-ts</th>
+            <th>manyan</th>
             <th>everystate</th>
             <th>TLC</th>
             <th>Quint</th>
@@ -506,7 +506,7 @@ export function benchmarksPage(openSlug?: string): string {
   const head = pageHead({
     id: 'bench-title',
     title: 'Benchmarks',
-    lede: `Spock v${esc(MATRIX.version)} vs. ttla, warpspec, tla-ts, everystate, TLC, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, and repro commands.`,
+    lede: `Spock v${esc(MATRIX.version)} vs. ttla, warpspec, manyan, everystate, TLC, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, and repro commands.`,
   });
 
   const tabs = pillBar({

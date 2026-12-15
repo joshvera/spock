@@ -21,13 +21,13 @@
           "kind": "other"
         },
         {
-          "checker": "tla-ts",
-          "secs": 7.867,
+          "checker": "everystate",
+          "secs": 4.09,
           "kind": "other"
         },
         {
-          "checker": "everystate",
-          "secs": 15.776,
+          "checker": "manyan",
+          "secs": 7.95,
           "kind": "other"
         },
         {
@@ -59,8 +59,13 @@
           "kind": "other"
         },
         {
-          "checker": "tla-ts",
-          "secs": 12.987,
+          "checker": "manyan",
+          "secs": 4.19,
+          "kind": "other"
+        },
+        {
+          "checker": "everystate",
+          "secs": 25.17,
           "kind": "other"
         },
         {
@@ -71,11 +76,6 @@
         {
           "checker": "TLC",
           "secs": 45.249,
-          "kind": "other"
-        },
-        {
-          "checker": "everystate",
-          "secs": 79.57,
           "kind": "other"
         }
       ]
@@ -97,8 +97,8 @@
           "kind": "other"
         },
         {
-          "checker": "tla-ts",
-          "secs": 1.179,
+          "checker": "manyan",
+          "secs": 2.289,
           "kind": "other"
         },
         {
@@ -108,7 +108,7 @@
         },
         {
           "checker": "everystate",
-          "secs": 8.607,
+          "secs": 8.21,
           "kind": "other"
         },
         {
@@ -130,13 +130,13 @@
           "kind": "spock"
         },
         {
-          "checker": "everystate",
-          "secs": 0.426,
+          "checker": "manyan",
+          "secs": 0.34,
           "kind": "other"
         },
         {
-          "checker": "tla-ts",
-          "secs": 0.803,
+          "checker": "everystate",
+          "secs": 0.687,
           "kind": "other"
         },
         {
@@ -267,13 +267,13 @@
             "kind": "ok",
             "secs": 0.168
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 7.867
+            "secs": 7.95
           },
           "everystate": {
             "kind": "ok",
-            "secs": 15.776
+            "secs": 4.09
           },
           "tlc": {
             "kind": "ok",
@@ -375,24 +375,6 @@
                   ]
                 },
                 {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0.5,
-                    666,
-                    1021.7,
-                    1254.9,
-                    1492.6,
-                    1729,
-                    1932.4,
-                    2234.5,
-                    2298.3,
-                    2313.9,
-                    2621.1,
-                    1044.1
-                  ]
-                },
-                {
                   "label": "everystate",
                   "tone": "everystate",
                   "points": [
@@ -449,7 +431,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock 479 MB · warpspec (GPU) 1.4 GB · tla-ts 2.8 GB · everystate 3.3 GB · TLC 3.7 GB"
+              "caption": "Spock 479 MB · warpspec (GPU) 1.4 GB · everystate 3.3 GB · TLC 3.7 GB"
             },
             "utilPlot": {
               "title": "CPU utilization (% of 12 cores)",
@@ -487,24 +469,6 @@
                     0.3,
                     0.3,
                     1.3
-                  ]
-                },
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0,
-                    54.6,
-                    45.8,
-                    47.4,
-                    47.6,
-                    49.3,
-                    45.1,
-                    49.6,
-                    42.9,
-                    43.9,
-                    40.7,
-                    8.7
                   ]
                 },
                 {
@@ -564,7 +528,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 1% (avg 1%) · warpspec (GPU) 6% · tla-ts 61% · everystate 70% · TLC 73%"
+              "caption": "Spock peak 1% (avg 1%) · warpspec (GPU) 6% · everystate 70% · TLC 73%"
             },
             "gpuPlot": {
               "title": "Metal GPU utilization (% of 16 cores)",
@@ -608,7 +572,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 84% (avg 29%) · warpspec (GPU) peak 99% · tla-ts, everystate, TLC: 0% (CPU-only)"
+              "caption": "Spock peak 84% (avg 29%) · warpspec (GPU) peak 99% · everystate, TLC: 0% (CPU-only)"
             }
           }
         },
@@ -625,13 +589,13 @@
             "kind": "ok",
             "secs": 0.727
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 57.08
+            "secs": 53.07
           },
           "everystate": {
             "kind": "ok",
-            "secs": 117.895
+            "secs": 27.87
           },
           "tlc": {
             "kind": "err",
@@ -682,16 +646,16 @@
                 "ratioLabel": "1.07×"
               },
               {
-                "label": "tla-ts",
-                "secs": 57.08,
+                "label": "manyan",
+                "secs": 53.07,
                 "ours": false,
-                "ratioLabel": "83.9×"
+                "ratioLabel": "78×"
               },
               {
                 "label": "everystate",
-                "secs": 117.895,
+                "secs": 27.87,
                 "ours": false,
-                "ratioLabel": "173×"
+                "ratioLabel": "41×"
               }
             ],
             "memoryPlot": {
@@ -875,7 +839,7 @@
             "kind": "ok",
             "secs": 5.69
           },
-          "tlats": {
+          "manyan": {
             "kind": "err",
             "label": "timeout >2m"
           },
@@ -1113,13 +1077,13 @@
             "kind": "ok",
             "secs": 0.268
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 12.987
+            "secs": 4.19
           },
           "everystate": {
             "kind": "ok",
-            "secs": 79.57
+            "secs": 25.17
           },
           "tlc": {
             "kind": "ok",
@@ -1191,7 +1155,7 @@
             "memoryPlot": {
               "title": "Live unified memory (RSS + GPU)",
               "unit": "MB",
-              "peak": 1916.2,
+              "peak": 165.1,
               "points": [
                 18.5,
                 18.5,
@@ -1207,47 +1171,10 @@
                 40
               ],
               "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0.2,
-                    485.4,
-                    824.1,
-                    1062.4,
-                    1186.4,
-                    1324.4,
-                    1607,
-                    1747.3,
-                    1868.4,
-                    1873,
-                    1883.6,
-                    1511.3
-                  ]
-                }
-              ],
-              "baseline": {
-                "label": "tla-ts (12w)",
-                "points": [
-                  0.2,
-                  485.4,
-                  824.1,
-                  1062.4,
-                  1186.4,
-                  1324.4,
-                  1607,
-                  1747.3,
-                  1868.4,
-                  1873,
-                  1883.6,
-                  1511.3
-                ]
-              },
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock 165 MB · tla-ts 1.9 GB"
+              "caption": "Spock 165 MB · 36 B/state"
             },
             "utilPlot": {
               "title": "CPU utilization (% of 12 cores)",
@@ -1268,47 +1195,10 @@
                 0.4
               ],
               "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0,
-                    49.8,
-                    71.4,
-                    75.3,
-                    73.5,
-                    63.3,
-                    61.9,
-                    64.8,
-                    66.2,
-                    65.9,
-                    65.3,
-                    8.8
-                  ]
-                }
-              ],
-              "baseline": {
-                "label": "tla-ts (12w)",
-                "points": [
-                  0,
-                  49.8,
-                  71.4,
-                  75.3,
-                  73.5,
-                  63.3,
-                  61.9,
-                  64.8,
-                  66.2,
-                  65.9,
-                  65.3,
-                  8.8
-                ]
-              },
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 0% (avg 0%) · tla-ts 77%"
+              "caption": "Spock peak 0% (avg 0%)"
             },
             "gpuPlot": {
               "title": "Metal GPU utilization (% of 16 cores)",
@@ -1332,7 +1222,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 99% (avg 51%) · tla-ts: 0% (CPU-only)"
+              "caption": "Spock peak 99% (avg 51%)"
             }
           }
         },
@@ -1349,13 +1239,13 @@
             "kind": "ok",
             "secs": 0.254
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 1.179
+            "secs": 2.289
           },
           "everystate": {
             "kind": "ok",
-            "secs": 8.607
+            "secs": 8.21
           },
           "tlc": {
             "kind": "ok",
@@ -1463,24 +1353,6 @@
                   ]
                 },
                 {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    1.2,
-                    74.9,
-                    346.9,
-                    561.3,
-                    619.5,
-                    675,
-                    733.4,
-                    789.6,
-                    874.8,
-                    944.3,
-                    987.9,
-                    954.6
-                  ]
-                },
-                {
                   "label": "TLC",
                   "tone": "tlc",
                   "points": [
@@ -1537,7 +1409,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock 2.26 GB · warpspec (GPU) 571 MB · tla-ts 990 MB · TLC 3.1 GB · everystate 521 MB"
+              "caption": "Spock 2.26 GB · warpspec (GPU) 571 MB · TLC 3.1 GB · everystate 521 MB"
             },
             "utilPlot": {
               "title": "CPU utilization (% of 12 cores)",
@@ -1575,24 +1447,6 @@
                     0.3,
                     0.3,
                     0.8
-                  ]
-                },
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0.2,
-                    3.2,
-                    3.2,
-                    44.4,
-                    56.6,
-                    66.3,
-                    61.6,
-                    61.6,
-                    61.5,
-                    60.8,
-                    61.6,
-                    12.8
                   ]
                 },
                 {
@@ -1652,7 +1506,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 2% (avg 1%) · warpspec (GPU) 5% · tla-ts 66% · TLC 70% · everystate 84%"
+              "caption": "Spock peak 2% (avg 1%) · warpspec (GPU) 5% · TLC 70% · everystate 84%"
             },
             "gpuPlot": {
               "title": "Metal GPU utilization (% of 16 cores)",
@@ -1696,7 +1550,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 50% (avg 6%) · warpspec (GPU) peak 78% · tla-ts, TLC, everystate: 0% (CPU-only)"
+              "caption": "Spock peak 50% (avg 6%) · warpspec (GPU) peak 78% · TLC, everystate: 0% (CPU-only)"
             }
           }
         },
@@ -1713,13 +1567,13 @@
             "kind": "ok",
             "secs": 3.577
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 0.803
+            "secs": 0.34
           },
           "everystate": {
             "kind": "ok",
-            "secs": 0.426
+            "secs": 0.687
           },
           "tlc": {
             "kind": "ok",
@@ -1821,24 +1675,6 @@
                   ]
                 },
                 {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    1.2,
-                    38.2,
-                    79,
-                    90,
-                    103.8,
-                    124.3,
-                    332,
-                    376.8,
-                    463.1,
-                    496.9,
-                    548.8,
-                    481.3
-                  ]
-                },
-                {
                   "label": "TLC",
                   "tone": "tlc",
                   "points": [
@@ -1895,7 +1731,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock 825 MB · everystate 455 MB · tla-ts 561 MB · TLC 728 MB · warpspec (GPU) 2.2 GB"
+              "caption": "Spock 825 MB · everystate 455 MB · TLC 728 MB · warpspec (GPU) 2.2 GB"
             },
             "utilPlot": {
               "title": "CPU utilization (% of 12 cores)",
@@ -1933,24 +1769,6 @@
                     23.4,
                     23.4,
                     3.8
-                  ]
-                },
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0,
-                    1.3,
-                    1.3,
-                    4.5,
-                    5.9,
-                    5.9,
-                    6.9,
-                    26.1,
-                    33.7,
-                    33.7,
-                    50.7,
-                    16.2
                   ]
                 },
                 {
@@ -2010,7 +1828,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 19% (avg 12%) · everystate 23% · tla-ts 51% · TLC 68% · warpspec (GPU) 8%"
+              "caption": "Spock peak 19% (avg 12%) · everystate 23% · TLC 68% · warpspec (GPU) 8%"
             }
           }
         }
@@ -2032,13 +1850,13 @@
             "kind": "ok",
             "secs": 67.722
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 2.073
+            "secs": 0.358
           },
           "everystate": {
             "kind": "ok",
-            "secs": 2.23
+            "secs": 0.408
           },
           "tlc": {
             "kind": "ok",
@@ -2238,13 +2056,13 @@
             "kind": "ok",
             "secs": 0.467
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 1.331
+            "secs": 1.493
           },
           "everystate": {
             "kind": "ok",
-            "secs": 1.14
+            "secs": 0.761
           },
           "tlc": {
             "kind": "ok",
@@ -2352,24 +2170,6 @@
                   ]
                 },
                 {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0.4,
-                    79.9,
-                    100.4,
-                    381.5,
-                    495.6,
-                    518.9,
-                    532.7,
-                    572.1,
-                    601.8,
-                    609.5,
-                    632.7,
-                    596.5
-                  ]
-                },
-                {
                   "label": "everystate",
                   "tone": "everystate",
                   "points": [
@@ -2426,7 +2226,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock 135 MB · warpspec (GPU) 1.8 GB · tla-ts 636 MB · everystate 269 MB · TLC 1.9 GB"
+              "caption": "Spock 135 MB · warpspec (GPU) 1.8 GB · everystate 269 MB · TLC 1.9 GB"
             },
             "utilPlot": {
               "title": "CPU utilization (% of 12 cores)",
@@ -2464,24 +2264,6 @@
                     0.2,
                     0.2,
                     0.2
-                  ]
-                },
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0,
-                    2.8,
-                    7.1,
-                    27.4,
-                    44.3,
-                    52.9,
-                    60.8,
-                    67,
-                    70.5,
-                    68.8,
-                    67.9,
-                    21.2
                   ]
                 },
                 {
@@ -2541,7 +2323,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 19% (avg 10%) · warpspec (GPU) 9% · tla-ts 71% · everystate 63% · TLC 75%"
+              "caption": "Spock peak 19% (avg 10%) · warpspec (GPU) 9% · everystate 63% · TLC 75%"
             },
             "gpuPlot": {
               "title": "Metal GPU utilization (% of 16 cores)",
@@ -2585,7 +2367,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 48% (avg 10%) · warpspec (GPU) peak 100% · tla-ts, everystate, TLC: 0% (CPU-only)"
+              "caption": "Spock peak 48% (avg 10%) · warpspec (GPU) peak 100% · everystate, TLC: 0% (CPU-only)"
             }
           }
         },
@@ -2602,13 +2384,13 @@
             "kind": "ok",
             "secs": 0.27
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 4.161
+            "secs": 3.297
           },
           "everystate": {
             "kind": "ok",
-            "secs": 4.84
+            "secs": 2.89
           },
           "tlc": {
             "kind": "ok",
@@ -2716,24 +2498,6 @@
                   ]
                 },
                 {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    1.4,
-                    450.5,
-                    521.1,
-                    636.2,
-                    755.3,
-                    792.5,
-                    815.8,
-                    876.8,
-                    915,
-                    923.3,
-                    925.3,
-                    881.1
-                  ]
-                },
-                {
                   "label": "everystate",
                   "tone": "everystate",
                   "points": [
@@ -2790,7 +2554,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock 276 MB · warpspec (GPU) 1.6 GB · tla-ts 930 MB · everystate 1.0 GB · TLC 3.1 GB"
+              "caption": "Spock 276 MB · warpspec (GPU) 1.6 GB · everystate 1.0 GB · TLC 3.1 GB"
             },
             "utilPlot": {
               "title": "CPU utilization (% of 12 cores)",
@@ -2828,24 +2592,6 @@
                     7,
                     4.2,
                     4.2
-                  ]
-                },
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0,
-                    32.8,
-                    59.4,
-                    70.9,
-                    61.1,
-                    41,
-                    38.3,
-                    36.8,
-                    47,
-                    47.6,
-                    50.1,
-                    2.3
                   ]
                 },
                 {
@@ -2905,7 +2651,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 1% (avg 0%) · warpspec (GPU) 7% · tla-ts 72% · everystate 68% · TLC 83%"
+              "caption": "Spock peak 1% (avg 0%) · warpspec (GPU) 7% · everystate 68% · TLC 83%"
             },
             "gpuPlot": {
               "title": "Metal GPU utilization (% of 16 cores)",
@@ -2949,7 +2695,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 97% (avg 49%) · warpspec (GPU) peak 80% · tla-ts, everystate, TLC: 0% (CPU-only)"
+              "caption": "Spock peak 97% (avg 49%) · warpspec (GPU) peak 80% · everystate, TLC: 0% (CPU-only)"
             }
           }
         },
@@ -2968,13 +2714,13 @@
             "sub": "safety only",
             "excludedFromBest": true
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 10.526
+            "secs": 7.78
           },
           "everystate": {
             "kind": "ok",
-            "secs": 6.52
+            "secs": 4.68
           },
           "tlc": {
             "kind": "ok",
@@ -3092,24 +2838,6 @@
                     1508.4,
                     1821.3
                   ]
-                },
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    1.7,
-                    152.7,
-                    179.5,
-                    229.4,
-                    272.4,
-                    277.5,
-                    299.3,
-                    305.4,
-                    354.3,
-                    357.8,
-                    385.5,
-                    403.8
-                  ]
                 }
               ],
               "baseline": {
@@ -3132,7 +2860,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock 1.54 GB · warpspec (GPU) 1.1 GB · everystate 1.8 GB · tla-ts 432 MB"
+              "caption": "Spock 1.54 GB · warpspec (GPU) 1.1 GB · everystate 1.8 GB"
             },
             "utilPlot": {
               "title": "CPU utilization (% of 12 cores)",
@@ -3189,24 +2917,6 @@
                     5,
                     7.1
                   ]
-                },
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0,
-                    10.1,
-                    9.4,
-                    8.6,
-                    7.6,
-                    7.5,
-                    8.2,
-                    7.5,
-                    8.8,
-                    8.2,
-                    8.3,
-                    9.6
-                  ]
                 }
               ],
               "baseline": {
@@ -3229,7 +2939,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 50% (avg 32%) · warpspec (GPU) 5% · everystate 57% · tla-ts 13%"
+              "caption": "Spock peak 50% (avg 32%) · warpspec (GPU) 5% · everystate 57%"
             }
           }
         },
@@ -3240,21 +2950,19 @@
           "scale": "7,866,982",
           "spock": {
             "kind": "ok",
-            "secs": 1.919,
-            "sub": "CPU"
+            "secs": 0.18
           },
           "warpspec": {
             "kind": "ok",
-            "secs": 0.303,
-            "sub": "GPU"
+            "secs": 0.303
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 5.5
+            "secs": 6.38
           },
           "everystate": {
             "kind": "ok",
-            "secs": 29.11
+            "secs": 6.66
           },
           "tlc": {
             "kind": "ok",
@@ -3264,9 +2972,9 @@
             "kind": "na",
             "label": "no port"
           },
-          "summary": "7.87M states checked on CPU in 1.92 s (18× faster than TLC, 15× faster than everystate).",
+          "summary": "7.87M exact states in 180 ms on Apple M4 Pro Metal GPU — 1.7× faster than warpspec, 35× faster than manyan, and 194× faster than TLC.",
           "specPath": "specs/boulanger.spock",
-          "reproduceCmd": "spock check specs/boulanger.spock --model three_procs --no-cache",
+          "reproduceCmd": "spock check specs/boulanger.spock --model three_procs --gpu --no-cache",
           "telemetry": {
             "facts": [
               {
@@ -3478,21 +3186,19 @@
           "scale": "9,886,336",
           "spock": {
             "kind": "ok",
-            "secs": 3.524,
-            "sub": "CPU"
+            "secs": 0.3
           },
           "warpspec": {
             "kind": "ok",
-            "secs": 0.325,
-            "sub": "GPU"
+            "secs": 0.325
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 7.785
+            "secs": 6.465
           },
           "everystate": {
             "kind": "ok",
-            "secs": 18.03
+            "secs": 4.99
           },
           "tlc": {
             "kind": "ok",
@@ -3502,9 +3208,9 @@
             "kind": "na",
             "label": "no port"
           },
-          "summary": "Avalanche Slush consensus (9.89M states) on CPU — 18× faster than TLC.",
+          "summary": "Avalanche Slush consensus (9.89M exact states) in 300 ms on Metal GPU — faster than warpspec (325 ms), 17× faster than everystate, and 150× faster than TLC.",
           "specPath": "specs/slush.spock",
-          "reproduceCmd": "spock check specs/slush.spock --model medium --no-cache",
+          "reproduceCmd": "spock check specs/slush.spock --model medium --gpu --no-cache",
           "telemetry": {
             "facts": [
               {
@@ -3594,24 +3300,6 @@
                   ]
                 },
                 {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    1.2,
-                    645.8,
-                    872,
-                    1003.2,
-                    1156.9,
-                    1402.9,
-                    1489.4,
-                    1531.5,
-                    1732.2,
-                    2117.1,
-                    2290.6,
-                    1084.9
-                  ]
-                },
-                {
                   "label": "everystate",
                   "tone": "everystate",
                   "points": [
@@ -3650,7 +3338,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock 2.13 GB · warpspec (GPU) 1.8 GB · tla-ts 2.3 GB · everystate 2.4 GB"
+              "caption": "Spock 2.13 GB · warpspec (GPU) 1.8 GB · everystate 2.4 GB"
             },
             "utilPlot": {
               "title": "CPU utilization (% of 12 cores)",
@@ -3688,24 +3376,6 @@
                     5.6,
                     5.6,
                     5.6
-                  ]
-                },
-                {
-                  "label": "tla-ts",
-                  "tone": "tlats",
-                  "points": [
-                    0,
-                    65.4,
-                    59.9,
-                    53.9,
-                    55.2,
-                    52.3,
-                    40.2,
-                    43.1,
-                    52.7,
-                    60.4,
-                    61.9,
-                    8.3
                   ]
                 },
                 {
@@ -3747,7 +3417,7 @@
               "xStart": "0%",
               "xMid": "50% run",
               "xEnd": "100%",
-              "caption": "Spock peak 63% (avg 46%) · warpspec (GPU) 6% · tla-ts 70% · everystate 72%"
+              "caption": "Spock peak 63% (avg 46%) · warpspec (GPU) 6% · everystate 72%"
             }
           }
         },
@@ -3764,13 +3434,13 @@
             "kind": "ok",
             "secs": 0.425
           },
-          "tlats": {
+          "manyan": {
             "kind": "ok",
-            "secs": 53.926
+            "secs": 15.606
           },
           "everystate": {
             "kind": "ok",
-            "secs": 36.27
+            "secs": 12.711
           },
           "tlc": {
             "kind": "ok",
@@ -4008,7 +3678,7 @@
             "kind": "ok",
             "secs": 37.745
           },
-          "tlats": {
+          "manyan": {
             "kind": "err",
             "label": "timeout >2m"
           },
@@ -4158,7 +3828,7 @@
             "kind": "ok",
             "secs": 8.862
           },
-          "tlats": {
+          "manyan": {
             "kind": "err",
             "label": "timeout >2m"
           },
@@ -4302,7 +3972,7 @@
             "kind": "ok",
             "secs": 72.329
           },
-          "tlats": {
+          "manyan": {
             "kind": "err",
             "label": "timeout >2m"
           },
@@ -4383,9 +4053,9 @@
         "kind": "na",
         "label": "n/a"
       },
-      "tlats": {
+      "manyan": {
         "kind": "na",
-        "label": "TLAPM"
+        "label": "n/a"
       },
       "everystate": {
         "kind": "na",
@@ -4502,9 +4172,9 @@
         "kind": "na",
         "label": "n/a"
       },
-      "tlats": {
+      "manyan": {
         "kind": "na",
-        "label": "TLAPM"
+        "label": "n/a"
       },
       "everystate": {
         "kind": "na",
@@ -4621,9 +4291,9 @@
         "kind": "na",
         "label": "n/a"
       },
-      "tlats": {
+      "manyan": {
         "kind": "na",
-        "label": "TLAPM"
+        "label": "n/a"
       },
       "everystate": {
         "kind": "na",
@@ -4740,9 +4410,9 @@
         "kind": "na",
         "label": "n/a"
       },
-      "tlats": {
+      "manyan": {
         "kind": "na",
-        "label": "TLAPM"
+        "label": "n/a"
       },
       "everystate": {
         "kind": "na",
@@ -4859,9 +4529,9 @@
         "kind": "na",
         "label": "n/a"
       },
-      "tlats": {
+      "manyan": {
         "kind": "na",
-        "label": "TLAPM"
+        "label": "n/a"
       },
       "everystate": {
         "kind": "na",

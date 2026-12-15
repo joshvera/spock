@@ -2724,7 +2724,7 @@ body:not(.play) > main {
   background: #7c3aed;
 }
 
-.umatrix-dot.is-tone-tlats {
+.umatrix-dot.is-tone-manyan {
   background: #e11d48;
 }
 
@@ -2849,7 +2849,7 @@ body:not(.play) > main {
 }
 
 .umatrix-plot-line-base.is-tone-warpspec { stroke: #7c3aed; }
-.umatrix-plot-line-base.is-tone-tlats { stroke: #e11d48; }
+.umatrix-plot-line-base.is-tone-manyan { stroke: #e11d48; }
 .umatrix-plot-line-base.is-tone-everystate { stroke: #2563eb; }
 .umatrix-plot-line-base.is-tone-tlc { stroke: #d97706; }
 
@@ -2859,7 +2859,7 @@ body:not(.play) > main {
 }
 
 .umatrix-plot-dot-base.is-tone-warpspec { fill: #7c3aed; }
-.umatrix-plot-dot-base.is-tone-tlats { fill: #e11d48; }
+.umatrix-plot-dot-base.is-tone-manyan { fill: #e11d48; }
 .umatrix-plot-dot-base.is-tone-everystate { fill: #2563eb; }
 .umatrix-plot-dot-base.is-tone-tlc { fill: #d97706; }
 
@@ -2869,7 +2869,7 @@ body:not(.play) > main {
 }
 
 .umatrix-plot-end-base.is-tone-warpspec { fill: #7c3aed; }
-.umatrix-plot-end-base.is-tone-tlats { fill: #e11d48; }
+.umatrix-plot-end-base.is-tone-manyan { fill: #e11d48; }
 .umatrix-plot-end-base.is-tone-everystate { fill: #2563eb; }
 .umatrix-plot-end-base.is-tone-tlc { fill: #d97706; }
 

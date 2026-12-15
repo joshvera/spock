@@ -23,7 +23,7 @@ export interface TelemetryFact {
   readonly good?: boolean;
 }
 
-export type SeriesTone = 'ours' | 'warpspec' | 'tlats' | 'everystate' | 'tlc' | 'other';
+export type SeriesTone = 'ours' | 'warpspec' | 'manyan' | 'everystate' | 'tlc' | 'other';
 
 export interface SeriesLine {
   readonly label: string;
@@ -105,7 +105,7 @@ export interface CheckerMatrixRow {
   readonly scale: string;
   readonly spock: MatrixCell;
   readonly warpspec: MatrixCell;
-  readonly tlats: MatrixCell;
+  readonly manyan: MatrixCell;
   readonly everystate: MatrixCell;
   readonly tlc: MatrixCell;
   readonly quint: MatrixCell;

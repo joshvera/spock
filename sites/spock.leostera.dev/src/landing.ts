@@ -107,7 +107,7 @@ interface CompareRow {
   readonly quint: CompareCell;
   readonly warpspec: CompareCell;
   readonly everystate: CompareCell;
-  readonly tlats: CompareCell;
+  readonly manyan: CompareCell;
   readonly lemmascript: CompareCell;
 }
 
@@ -120,7 +120,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'yes' },
     warpspec: { mark: 'no', note: 'TLA+' },
     everystate: { mark: 'no', note: 'TLA+' },
-    tlats: { mark: 'yes', note: 'TS' },
+    manyan: { mark: 'no', note: 'TLA+' },
     lemmascript: { mark: 'yes', note: 'TS' },
   },
   {
@@ -131,7 +131,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'partial', note: 'CPU / Apalache' },
     warpspec: { mark: 'yes', note: 'JIT + Metal' },
     everystate: { mark: 'partial', note: 'CPU / WASM' },
-    tlats: { mark: 'partial', note: 'CPU (JS)' },
+    manyan: { mark: 'partial', note: 'CPU (Go + JIT)' },
     lemmascript: { mark: 'no' },
   },
   {
@@ -142,7 +142,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'partial', note: 'Apalache' },
     warpspec: { mark: 'partial', note: 'safety' },
     everystate: { mark: 'yes' },
-    tlats: { mark: 'yes' },
+    manyan: { mark: 'yes' },
     lemmascript: { mark: 'no' },
   },
   {
@@ -153,7 +153,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'no' },
     warpspec: { mark: 'no' },
     everystate: { mark: 'no' },
-    tlats: { mark: 'no' },
+    manyan: { mark: 'no' },
     lemmascript: { mark: 'no' },
   },
   {
@@ -164,7 +164,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'no' },
     warpspec: { mark: 'no' },
     everystate: { mark: 'no' },
-    tlats: { mark: 'no' },
+    manyan: { mark: 'no' },
     lemmascript: { mark: 'no' },
   },
   {
@@ -175,7 +175,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'no' },
     warpspec: { mark: 'no' },
     everystate: { mark: 'no' },
-    tlats: { mark: 'no' },
+    manyan: { mark: 'no' },
     lemmascript: { mark: 'no' },
   },
   {
@@ -186,7 +186,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'no' },
     warpspec: { mark: 'no' },
     everystate: { mark: 'no' },
-    tlats: { mark: 'no' },
+    manyan: { mark: 'no' },
     lemmascript: { mark: 'no' },
   },
   {
@@ -197,7 +197,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'partial', note: 'bounded SMT' },
     warpspec: { mark: 'no' },
     everystate: { mark: 'no' },
-    tlats: { mark: 'yes', note: 'TLAPM' },
+    manyan: { mark: 'partial', note: 'bounded SMT' },
     lemmascript: { mark: 'yes', note: 'Dafny / Lean' },
   },
   {
@@ -208,7 +208,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'yes', note: 'ITF / MBT' },
     warpspec: { mark: 'no' },
     everystate: { mark: 'yes', note: 'conform' },
-    tlats: { mark: 'yes', note: 'TS' },
+    manyan: { mark: 'yes', note: 'trace / MBT' },
     lemmascript: { mark: 'yes', note: 'TS code' },
   },
   {
@@ -219,7 +219,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
     quint: { mark: 'no' },
     warpspec: { mark: 'no' },
     everystate: { mark: 'no' },
-    tlats: { mark: 'no' },
+    manyan: { mark: 'no' },
     lemmascript: { mark: 'partial', note: 'Lean target' },
   },
 ];
@@ -243,7 +243,7 @@ function languageMatrix(): string {
       ${renderCompareCell(r.quint)}
       ${renderCompareCell(r.warpspec)}
       ${renderCompareCell(r.everystate)}
-      ${renderCompareCell(r.tlats)}
+      ${renderCompareCell(r.manyan)}
       ${renderCompareCell(r.lemmascript)}
     </tr>`;
   }).join('\n');
@@ -264,7 +264,7 @@ function languageMatrix(): string {
               <th scope="col"><a class="cmp-col-link" href="/compare/quint">Quint</a></th>
               <th scope="col"><a class="cmp-col-link" href="/compare/tla">warpspec</a></th>
               <th scope="col"><a class="cmp-col-link" href="/compare/tla">everystate</a></th>
-              <th scope="col"><a class="cmp-col-link" href="/compare/tla">tla-ts</a></th>
+              <th scope="col"><a class="cmp-col-link" href="/compare/tla">manyan</a></th>
               <th scope="col"><a class="cmp-col-link" href="/compare/lemmascript">LemmaScript</a></th>
             </tr>
           </thead>
@@ -275,7 +275,7 @@ function languageMatrix(): string {
       </div>
       <p class="cmp-deep-links">
         Deep dives:
-        <a class="inline-link" href="/compare/tla">Spock vs TLA+ (TLC, warpspec, everystate, tla-ts)</a> ·
+        <a class="inline-link" href="/compare/tla">Spock vs TLA+ (TLC, warpspec, everystate, manyan)</a> ·
         <a class="inline-link" href="/compare/quint">Spock vs Quint</a> ·
         <a class="inline-link" href="/compare/lemmascript">Spock vs LemmaScript</a>
       </p>

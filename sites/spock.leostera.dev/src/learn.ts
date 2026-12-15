@@ -57,7 +57,7 @@ export function learnPage(): string {
         <a class="cmp-index-card" href="/compare/tla">
           <span class="cmp-index-kicker">Language &amp; Ecosystem</span>
           <h2>Spock vs TLA+</h2>
-          <p>Covers TLA+ modeling and every checker in its ecosystem — <strong>TLC</strong>, <strong>warpspec</strong>, <strong>everystate</strong>, <strong>tla-ts</strong>, and <strong>TLAPS</strong>: static types vs <code>TypeOK</code>, <code>UNCHANGED</code> footguns, logics, and measured speed.</p>
+          <p>Covers TLA+ modeling and every checker in its ecosystem — <strong>TLC</strong>, <strong>warpspec</strong>, <strong>everystate</strong>, <strong>manyan</strong>, and <strong>TLAPS</strong>: static types vs <code>TypeOK</code>, <code>UNCHANGED</code> footguns, logics, and measured speed.</p>
           <span class="cmp-index-cta">Read comparison →</span>
         </a>
 

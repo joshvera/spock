@@ -132,7 +132,7 @@ const telemetry: TelemetryJson = existsSync(resolve(RESULTS_DIR, 'telemetry.json
 function toneForRunner(name: string): SeriesTone {
   const low = name.toLowerCase();
   if (low.includes('warpspec')) return 'warpspec';
-  if (low.includes('tla-ts')) return 'tlats';
+  if (low.includes('manyan')) return 'manyan';
   if (low.includes('everystate')) return 'everystate';
   if (low.includes('tlc')) return 'tlc';
   return 'other';
@@ -144,7 +144,9 @@ function shortRunnerLabel(name: string): string {
 
 function allAdversaries(t: TelemetryEntry): RunnerTelemetry[] {
   const map = t.adversaries ?? (t.runnerUp ? { [t.runnerUp.name]: t.runnerUp } : {});
-  return Object.values(map).sort((a, b) => a.wallMs - b.wallMs);
+  return Object.values(map)
+    .filter((a) => !a.name.toLowerCase().includes('tla-ts'))
+    .sort((a, b) => a.wallMs - b.wallMs);
 }
 
 function buildMemoryPlot(t: TelemetryEntry): SeriesPlot {
@@ -455,7 +457,7 @@ const heroSpec = (
   const entries: { checker: string; secs: number; kind: 'spock' | 'other' }[] = [
     { checker: 'spock', secs: Number(s.wall_s.spock), kind: 'spock' },
     { checker: 'warpspec', secs: Number(s.wall_s.warpspec), kind: 'other' },
-    { checker: 'tla-ts', secs: Number(s.wall_s['tla-ts']), kind: 'other' },
+    { checker: 'manyan', secs: Number(s.wall_s.manyan), kind: 'other' },
     { checker: 'everystate', secs: Number(s.wall_s.everystate), kind: 'other' },
     { checker: 'TLC', secs: Number(s.wall_s.TLC), kind: 'other' },
     { checker: 'Quint', secs: Number(s.wall_s.Quint), kind: 'other' },
@@ -669,10 +671,8 @@ const MATRIX_DEF: {
         rubric: 'Boulanger',
         detail: 'three_procs',
         specPath: 'specs/boulanger.spock',
-        reproduceCmd: 'spock check specs/boulanger.spock --model three_procs --no-cache',
-        summary: '7.87M states checked on CPU in 1.92 s (18× faster than TLC, 15× faster than everystate).',
-        spockSub: 'CPU',
-        warpspecSub: 'GPU',
+        reproduceCmd: 'spock check specs/boulanger.spock --model three_procs --gpu --no-cache',
+        summary: '7.87M exact states in 180 ms on Apple M4 Pro Metal GPU — 1.7× faster than warpspec, 35× faster than manyan, and 194× faster than TLC.',
       },
       {
         key: 'slush_medium',
@@ -680,10 +680,8 @@ const MATRIX_DEF: {
         rubric: 'Slush',
         detail: 'medium',
         specPath: 'specs/slush.spock',
-        reproduceCmd: 'spock check specs/slush.spock --model medium --no-cache',
-        summary: 'Avalanche Slush consensus (9.89M states) on CPU — 18× faster than TLC.',
-        spockSub: 'CPU',
-        warpspecSub: 'GPU',
+        reproduceCmd: 'spock check specs/slush.spock --model medium --gpu --no-cache',
+        summary: 'Avalanche Slush consensus (9.89M exact states) in 300 ms on Metal GPU — faster than warpspec (325 ms), 17× faster than everystate, and 150× faster than TLC.',
       },
       {
         key: 'dijkstra_mutex_4',
@@ -734,13 +732,13 @@ const matrixGroups: CheckerMatrixGroup[] = MATRIX_DEF.map((g) => ({
       sub: item.warpspecSub,
       excludedFromBest: item.warpspecExcluded,
     });
-    const tlatsCell = rawToCell(raw.wall_s['tla-ts']);
+    const manyanCell = rawToCell(raw.wall_s.manyan);
     const everystateCell = rawToCell(raw.wall_s.everystate);
     const tlcCell = rawToCell(raw.wall_s.TLC);
     const quintCell = rawToCell(raw.wall_s.Quint);
 
-    const names = ['Spock', 'warpspec', 'tla-ts', 'everystate', 'TLC', 'Quint'] as const;
-    const allCells = [spockCell, warpspecCell, tlatsCell, everystateCell, tlcCell, quintCell];
+    const names = ['Spock', 'warpspec', 'manyan', 'everystate', 'TLC', 'Quint'] as const;
+    const allCells = [spockCell, warpspecCell, manyanCell, everystateCell, tlcCell, quintCell];
     const spockSecs = spockCell.kind === 'ok' ? spockCell.secs : null;
     const fallbackBars: BarEntry[] = allCells.flatMap((c, i) =>
       c.kind === 'ok' && !c.excludedFromBest
@@ -762,7 +760,7 @@ const matrixGroups: CheckerMatrixGroup[] = MATRIX_DEF.map((g) => ({
       scale: fmtInt(raw.distinct_states),
       spock: spockCell,
       warpspec: warpspecCell,
-      tlats: tlatsCell,
+      manyan: manyanCell,
       everystate: everystateCell,
       tlc: tlcCell,
       quint: quintCell,
@@ -792,7 +790,7 @@ const proofRows: CheckerMatrixRow[] = proofs.proofs.map((p) => {
     scale: `${p.vcs} VCs`,
     spock: ok(p.coldSecs, p.cachedLabel),
     warpspec: na('n/a'),
-    tlats: na('TLAPM'),
+    manyan: na('n/a'),
     everystate: na('n/a'),
     tlc: na('n/a'),
     quint: na('n/a'),

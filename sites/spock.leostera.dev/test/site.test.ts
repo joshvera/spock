@@ -34,7 +34,7 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('src="/spock.svg"');
     expect(html).toContain('src="/logos/vitest.svg"');
     expect(html).toContain('src="/logos/rust.svg"');
-    expect(html).toContain('tla-ts');
+    expect(html).toContain('manyan');
     expect(html).toContain('Quint');
     expect(html).toContain('everystate');
     expect(html).toContain('warpspec');

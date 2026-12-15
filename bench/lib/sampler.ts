@@ -2,7 +2,7 @@
  * Shared live operational telemetry sampler & adversary auto-discovery for `bench/`.
  *
  * Samples `ps -o rss=,pcpu=` every 25 ms while running any model checker / prover
- * (Spock, warpspec, everystate, tla-ts, ttla, TLC, Quint, Dafny, CBMC).
+ * (Spock, warpspec, everystate, manyan, ttla, TLC, Quint, Dafny, CBMC).
  * When `sampleGpu: true` on macOS Apple Silicon, also samples `IOAccelerator`
  * (`Device Utilization %` and unified GPU `In use system memory` delta) via `ioreg`
  * with zero sudo required.
@@ -63,7 +63,7 @@ export interface DiscoveredTools {
   examplesDir: string | null;
   everystate: string | null;
   warpspec: string | null;
-  tlaTs: string | null;
+  manyan: string | null;
   ttla: string | null;
   quint: string | null;
   dafny: string | null;
@@ -99,7 +99,7 @@ export function discoverTools(repoRoot: string, spockOverride?: string): Discove
   const examplesCand = resolve(home, 'Developer/github.com/tlaplus/Examples/main');
 
   // Lightweight TLAPS.tla shim so specs like Bakery/Boulanger that `EXTENDS TLAPS`
-  // only for proof blocks can be model-checked cleanly by TLC, everystate & tla-ts.
+  // only for proof blocks can be model-checked cleanly by TLC, everystate & manyan.
   const tlapsShimDir = '/tmp/spock-bench-tlaps-shim';
   mkdirSync(tlapsShimDir, { recursive: true });
   writeFileSync(
@@ -123,9 +123,9 @@ export function discoverTools(repoRoot: string, spockOverride?: string): Discove
       resolve(home, '.cache/spock/bench-tools/bin/warpspec'),
       resolve(home, '.cargo/bin/warpspec'),
     ]),
-    tlaTs: whichBin('tla-ts', [
-      resolve(home, '.cache/spock/bench-tools/node_modules/.bin/tla'),
-      resolve(home, '.bun/bin/tla-ts'),
+    manyan: whichBin('manyan', [
+      resolve(home, '.cache/spock/bench-tools/bin/manyan'),
+      resolve(home, 'go/bin/manyan'),
     ]),
     ttla: whichBin('ttla', [resolve(home, '.cargo/bin/ttla')]),
     quint: whichBin('quint', ['/opt/homebrew/bin/quint']),

@@ -2,7 +2,7 @@
 /**
  * Master live operational telemetry recorder for EVERY benchmark row on `spock.leostera.dev/benchmarks`:
  *   - All 16 Model Checker Matrix rows (Spock 1w/4w/8w/12w/GPU + ALL installed adversaries:
- *     warpspec, everystate, tla-ts, ttla, TLC)
+ *     warpspec, everystate, manyan, ttla, TLC)
  *   - All 5 Unbounded Inductive Proof rows (cold vs cached live RSS + CPU %)
  *   - All 8 Numeric & SMT rows (Spock vs TLC, Dafny, CBMC — live RSS + CPU % for both)
  *   - Both Metal GPU Numeric rows (Spock --gpu vs Spock CPU 12w/1w — live RSS + CPU/GPU)
@@ -51,7 +51,7 @@ console.log('Discovered tools:', {
   spock: tools.spock,
   everystate: tools.everystate ?? 'absent',
   warpspec: tools.warpspec ?? 'absent',
-  tlaTs: tools.tlaTs ?? 'absent',
+  manyan: tools.manyan ?? 'absent',
   tlc: tools.java && tools.tlcJar ? 'ready' : 'absent',
   dafny: tools.dafny ?? 'absent',
   cbmc: tools.cbmc ?? 'absent',
@@ -144,25 +144,25 @@ async function runTlaAdversaries(
 
   if (opts.onlyWarpspec) return out;
 
-  // 2. tla-ts (12w)
-  if (tools.tlaTs) {
+  // 2. manyan (12w -jit)
+  if (tools.manyan) {
     const r = await sampleCommand(
-      tools.tlaTs,
-      ['-workers', String(MACHINE_CORES), '-deadlock', '-config', cfgPath, tlaPath],
+      tools.manyan,
+      ['-workers', String(MACHINE_CORES), '-jit', `-DTLA-Library=${tools.tlapsShimDir}:${specDir}`, '-config', cfgPath, tlaPath],
       {
         cwd: specDir,
         timeoutMs,
         env: { TLA_LIBRARY: `${tools.tlapsShimDir}:${specDir}` },
       },
     );
-    if (r) out['tla-ts (12w)'] = toRunnerTelemetry('tla-ts (12w)', r);
+    if (r) out['manyan (12w)'] = toRunnerTelemetry('manyan (12w)', r);
   }
 
-  // 3. everystate (12w)
+  // 3. everystate (12w -lncheck final)
   if (tools.everystate) {
     const r = await sampleCommand(
       tools.everystate,
-      ['-workers', String(MACHINE_CORES), '-config', cfgPath, tlaPath],
+      ['-workers', String(MACHINE_CORES), '-lncheck', 'final', '-config', cfgPath, tlaPath],
       {
         cwd: specDir,
         timeoutMs,
@@ -303,7 +303,7 @@ function saveCheckpoint(): void {
     tools: {
       everystate: Boolean(tools.everystate),
       warpspec: Boolean(tools.warpspec),
-      tlaTs: Boolean(tools.tlaTs),
+      manyan: Boolean(tools.manyan),
       tlc: Boolean(tools.java && tools.tlcJar),
       dafny: Boolean(tools.dafny),
       cbmc: Boolean(tools.cbmc),
