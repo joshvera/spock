@@ -287,8 +287,9 @@ function buildTelemetryForSlug(
       ? `${t.peakGpuPct ? `${t.peakGpuPct.toFixed(0)}% GPU · ` : ''}${fmtMs(t.gpuMs)}${scalingBars.length >= 2 ? ` (${fmtMs(w12Ms)} CPU)` : ' (Metal)'}`
       : `${fmtSpeedup(multiScale)} (1w → 12w · ${t.peakCpuPct.toFixed(0)}% CPU)`;
 
-  const memVal = t.runnerUp
-    ? `${t.peakRssMb.toFixed(0)} MB vs ${t.runnerUp.peakRssMb.toFixed(0)} MB`
+  const primaryAdv = allAdversaries(t)[0];
+  const memVal = primaryAdv
+    ? `${t.peakRssMb.toFixed(0)} MB vs ${primaryAdv.peakRssMb.toFixed(0)} MB`
     : t.bytesPerState > 0 && t.distinct >= 1000
       ? `${t.peakRssMb.toFixed(0)} MB · ${t.bytesPerState} B/st`
       : `${t.peakRssMb.toFixed(1)} MB`;
@@ -306,14 +307,14 @@ function buildTelemetryForSlug(
       },
       {
         label: t.gpuUsed && (t.peakGpuMemMb ?? 0) > 10
-          ? t.runnerUp
-            ? `Unified Mem (vs ${shortRunnerLabel(t.runnerUp.name)})`
+          ? primaryAdv
+            ? `Unified Mem (vs ${shortRunnerLabel(primaryAdv.name)})`
             : 'Unified Memory'
-          : t.runnerUp
-            ? `Peak RSS (vs ${shortRunnerLabel(t.runnerUp.name)})`
+          : primaryAdv
+            ? `Peak RSS (vs ${shortRunnerLabel(primaryAdv.name)})`
             : 'Peak Memory',
         value: memVal,
-        good: Boolean(t.runnerUp && t.peakRssMb < t.runnerUp.peakRssMb),
+        good: Boolean(primaryAdv && t.peakRssMb < primaryAdv.peakRssMb),
       },
       {
         label: t.gpuUsed ? 'Metal GPU' : 'Scaling & Load',

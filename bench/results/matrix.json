@@ -1108,9 +1108,9 @@
                 "good": true
               },
               {
-                "label": "Unified Mem (vs tla-ts)",
-                "value": "165 MB vs 1916 MB",
-                "good": true
+                "label": "Unified Memory",
+                "value": "165 MB · 36 B/st",
+                "good": false
               },
               {
                 "label": "Metal GPU",
