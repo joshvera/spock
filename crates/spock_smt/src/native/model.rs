@@ -401,13 +401,12 @@ impl Model {
         let mut root_lambdas: FxHashMap<NodeId, ModelVal> = FxHashMap::default();
         for (&root, (var, var_sort, body_term)) in defined {
             let sort = arena.term_sort(euf.term_of(root));
-            let body_sexp = self.term_to_lambda_sexp(arena, *body_term, var, 0);
             let lam = ModelVal::Lambda {
                 sort,
                 var: var.clone(),
                 var_sort: *var_sort,
                 body_term: *body_term,
-                body_sexp,
+                body_sexp: Sexp::Atom("false".to_owned()),
                 overrides: Vec::new(),
             };
             root_lambdas.insert(root, lam);
@@ -440,6 +439,35 @@ impl Model {
                     );
                     changed = true;
                 }
+            }
+        }
+        // Install lambdas first so `term_to_lambda_sexp` can beta-reduce nested defined arrays!
+        for tid_raw in 0..arena.num_terms() {
+            let tid = TermId(tid_raw as u32);
+            if let Some(node) = euf.node_of(tid)
+                && let Some(lam) = root_lambdas.get(&euf.find(node))
+            {
+                self.term_vals.insert(tid, lam.clone());
+                if let Term::Var { name, .. } = arena.term(tid) {
+                    self.var_vals.insert(name.clone(), lam.clone());
+                }
+            }
+        }
+        // Now format every lambda's `body_sexp` with nested `(select arr x)` beta-reduced.
+        let formatted: Vec<(NodeId, Sexp)> = root_lambdas
+            .iter()
+            .filter_map(|(&root, val)| {
+                if let ModelVal::Lambda { var, body_term, .. } = val {
+                    let var_sexp = Sexp::Atom(var.clone());
+                    Some((root, self.term_to_lambda_sexp(arena, *body_term, var, &var_sexp, 0)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (root, sexp) in formatted {
+            if let Some(ModelVal::Lambda { body_sexp, .. }) = root_lambdas.get_mut(&root) {
+                *body_sexp = sexp;
             }
         }
         for tid_raw in 0..arena.num_terms() {
@@ -504,25 +532,32 @@ impl Model {
         arena: &TermArena,
         term: TermId,
         bound_var: &str,
+        bound_sexp: &Sexp,
         depth: usize,
     ) -> Sexp {
         if depth > 32 || !term_contains_var(arena, term, bound_var) {
             return self.eval(arena, term).to_sexp(arena);
         }
         match arena.term(term).clone() {
-            Term::Var { name, .. } => Sexp::Atom(name),
+            Term::Var { name, .. } => {
+                if name == bound_var {
+                    bound_sexp.clone()
+                } else {
+                    Sexp::Atom(name)
+                }
+            }
             Term::BoolConst(b) => Sexp::Atom(if b { "true" } else { "false" }.to_owned()),
             Term::IntConst(n) => ModelVal::Int(n).to_sexp(arena),
             Term::RealConst(r) => ModelVal::Real(r).to_sexp(arena),
             Term::Not(a) => Sexp::List(vec![
                 Sexp::Atom("not".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
             ]),
             Term::And(args) => {
                 let mut v = vec![Sexp::Atom("and".to_owned())];
                 v.extend(
                     args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
                 );
                 Sexp::List(v)
             }
@@ -530,35 +565,35 @@ impl Model {
                 let mut v = vec![Sexp::Atom("or".to_owned())];
                 v.extend(
                     args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
                 );
                 Sexp::List(v)
             }
             Term::Implies(a, b) => Sexp::List(vec![
                 Sexp::Atom("=>".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, bound_sexp, depth + 1),
             ]),
             Term::Eq(a, b) => Sexp::List(vec![
                 Sexp::Atom("=".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, bound_sexp, depth + 1),
             ]),
             Term::Ite(c, t, f) => Sexp::List(vec![
                 Sexp::Atom("ite".to_owned()),
-                self.term_to_lambda_sexp(arena, c, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, t, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, f, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, c, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, t, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, f, bound_var, bound_sexp, depth + 1),
             ]),
             Term::Neg(a) => Sexp::List(vec![
                 Sexp::Atom("-".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
             ]),
             Term::Add(args) => {
                 let mut v = vec![Sexp::Atom("+".to_owned())];
                 v.extend(
                     args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
                 );
                 Sexp::List(v)
             }
@@ -566,7 +601,7 @@ impl Model {
                 let mut v = vec![Sexp::Atom("-".to_owned())];
                 v.extend(
                     args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
                 );
                 Sexp::List(v)
             }
@@ -574,52 +609,105 @@ impl Model {
                 let mut v = vec![Sexp::Atom("*".to_owned())];
                 v.extend(
                     args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
                 );
                 Sexp::List(v)
             }
             Term::Lt(a, b) => Sexp::List(vec![
                 Sexp::Atom("<".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, bound_sexp, depth + 1),
             ]),
             Term::Le(a, b) => Sexp::List(vec![
                 Sexp::Atom("<=".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, bound_sexp, depth + 1),
             ]),
             Term::Gt(a, b) => Sexp::List(vec![
                 Sexp::Atom(">".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, bound_sexp, depth + 1),
             ]),
             Term::Ge(a, b) => Sexp::List(vec![
                 Sexp::Atom(">=".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, bound_sexp, depth + 1),
             ]),
-            Term::Select(a, i) => Sexp::List(vec![
-                Sexp::Atom("select".to_owned()),
-                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
-                self.term_to_lambda_sexp(arena, i, bound_var, depth + 1),
-            ]),
+            Term::Select(a, i) => {
+                let idx_sexp = self.term_to_lambda_sexp(arena, i, bound_var, bound_sexp, depth + 1);
+                if !term_contains_var(arena, a, bound_var) {
+                    match self.eval(arena, a) {
+                        ModelVal::Lambda { var, body_term, overrides, .. } => {
+                            let mut acc = self.term_to_lambda_sexp(
+                                arena,
+                                body_term,
+                                &var,
+                                &idx_sexp,
+                                depth + 1,
+                            );
+                            for (k, v) in overrides {
+                                let cond = Sexp::List(vec![
+                                    Sexp::Atom("=".to_owned()),
+                                    idx_sexp.clone(),
+                                    k.to_sexp(arena),
+                                ]);
+                                acc = Sexp::List(vec![
+                                    Sexp::Atom("ite".to_owned()),
+                                    cond,
+                                    v.to_sexp(arena),
+                                    acc,
+                                ]);
+                            }
+                            return acc;
+                        }
+                        ModelVal::Array { default, entries, .. } => {
+                            let mut acc = default.to_sexp(arena);
+                            for (k, v) in entries {
+                                let cond = Sexp::List(vec![
+                                    Sexp::Atom("=".to_owned()),
+                                    idx_sexp.clone(),
+                                    k.to_sexp(arena),
+                                ]);
+                                acc = match (&v, &acc) {
+                                    (ModelVal::Bool(true), Sexp::Atom(s)) if s == "false" => cond,
+                                    (ModelVal::Bool(false), Sexp::Atom(s)) if s == "true" => {
+                                        Sexp::List(vec![Sexp::Atom("not".to_owned()), cond])
+                                    }
+                                    _ => Sexp::List(vec![
+                                        Sexp::Atom("ite".to_owned()),
+                                        cond,
+                                        v.to_sexp(arena),
+                                        acc,
+                                    ]),
+                                };
+                            }
+                            return acc;
+                        }
+                        _ => {}
+                    }
+                }
+                Sexp::List(vec![
+                    Sexp::Atom("select".to_owned()),
+                    self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                    idx_sexp,
+                ])
+            }
             Term::Tester { ctor, arg } => Sexp::List(vec![
                 Sexp::List(vec![
                     Sexp::Atom("_".to_owned()),
                     Sexp::Atom("is".to_owned()),
                     Sexp::Atom(ctor),
                 ]),
-                self.term_to_lambda_sexp(arena, arg, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, arg, bound_var, bound_sexp, depth + 1),
             ]),
             Term::App { func, args, .. } => {
                 if args.is_empty() {
                     Sexp::Atom(func)
                 } else {
                     let mut v = vec![Sexp::Atom(func)];
-                    v.extend(
-                        args.into_iter()
-                            .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
-                    );
+                    v.extend(args.into_iter().map(|a| {
+                        self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)
+                    }));
                     Sexp::List(v)
                 }
             }

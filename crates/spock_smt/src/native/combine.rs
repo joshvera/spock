@@ -94,15 +94,24 @@ struct CombinedTheory<'a> {
     term_to_lit: FxHashMap<TermId, Lit>,
     eq_to_lit: FxHashMap<(TermId, TermId), Lit>,
     arith_atoms: FxHashMap<ArithAtomKey, Lit>,
+    /// Sorted 1D upper-bound atoms `(k, lit_for_var_le_k)` per integer `ArithVar`, used to emit
+    /// O(N) binary order-encoding implications `var <= k1 => var <= k2`.
+    int_var_bounds: FxHashMap<ArithVar, Vec<(BigInt, Lit)>>,
     var_hooks: Vec<VarHooks>,
 
     /// Numeric terms that also appear inside EUF/Arrays/ADTs (candidates for MBTC).
     shared_numeric_terms: Vec<TermId>,
     shared_numeric_set: FxHashSet<TermId>,
     registered_terms: FxHashSet<TermId>,
+    /// Non-constant integer division/modulo pairs `(a, b)` for model-driven linearization.
+    div_mod_pairs: Vec<(TermId, TermId)>,
+    div_mod_set: FxHashSet<(TermId, TermId)>,
+    /// Nonlinear multiplication terms for model-driven linearization.
+    nonlin_muls: Vec<TermId>,
+    nonlin_mul_set: FxHashSet<TermId>,
 
-    /// Set when the input contains constructs outside the Phase-1 complete QF fragment
-    /// (quantifiers, nonlinear arithmetic, strings/seqs/bv). UNSAT remains 100% sound;
+    /// Set when the input contains constructs outside the complete QF fragment
+    /// (bitvectors, real division by variable). UNSAT remains 100% sound;
     /// SAT downgrades to `Unknown` unless verified.
     unsupported_reason: Option<String>,
 }
@@ -133,10 +142,15 @@ impl<'a> CombinedTheory<'a> {
             term_to_lit: FxHashMap::default(),
             eq_to_lit: FxHashMap::default(),
             arith_atoms: FxHashMap::default(),
+            int_var_bounds: FxHashMap::default(),
             var_hooks: vec![VarHooks::default()],
             shared_numeric_terms: Vec::new(),
             shared_numeric_set: FxHashSet::default(),
             registered_terms: FxHashSet::default(),
+            div_mod_pairs: Vec::new(),
+            div_mod_set: FxHashSet::default(),
+            nonlin_muls: Vec::new(),
+            nonlin_mul_set: FxHashSet::default(),
             unsupported_reason: None,
         };
         th.term_to_lit.insert(true_term, true_lit);
@@ -556,7 +570,25 @@ impl<'a> CombinedTheory<'a> {
     fn axiomatize_int_div_mod(&mut self, a: TermId, b: TermId, sink: &mut dyn ClauseSink) {
         // Constant non-zero divisor `d`: add exact Euclidean division axioms!
         let Some(d) = eval_const_int(self.arena, b) else {
-            self.note_unsupported("non-constant integer div/mod");
+            if self.div_mod_set.insert((a, b)) {
+                self.div_mod_pairs.push((a, b));
+                // Add lightweight universal identities for common divisors (1, -1).
+                let zero = self.arena.mk_int(BigInt::ZERO);
+                let one = self.arena.mk_int(BigInt::ONE);
+                let neg1 = self.arena.mk_int(BigInt::from_i64(-1));
+                let q = self.arena.intern_term(Term::IntDiv(a, b), self.arena.int_sort);
+                let r = self.arena.intern_term(Term::IntMod(a, b), self.arena.int_sort);
+                let neg_a = self.arena.intern_term(Term::Neg(a), self.arena.int_sort);
+                let b_eq_1 = self.encode_eq(b, one, sink);
+                let q_eq_a = self.encode_eq(q, a, sink);
+                let r_eq_0 = self.encode_eq(r, zero, sink);
+                sink.add_clause(vec![b_eq_1.not(), q_eq_a], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![b_eq_1.not(), r_eq_0], TheoryLemmaKind::Axiom);
+                let b_eq_m1 = self.encode_eq(b, neg1, sink);
+                let q_eq_na = self.encode_eq(q, neg_a, sink);
+                sink.add_clause(vec![b_eq_m1.not(), q_eq_na], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![b_eq_m1.not(), r_eq_0], TheoryLemmaKind::Axiom);
+            }
             return;
         };
         if d.is_zero() {
@@ -912,6 +944,52 @@ impl<'a> CombinedTheory<'a> {
         strict: bool,
         sink: &mut dyn ClauseSink,
     ) -> Lit {
+        // Canonicalize every integer inequality to a non-strict upper bound `var <= k` (or its
+        // negation `!(var <= k)` for `>=` / `>`) so `<`, `<=`, `>`, `>=` share a single SAT
+        // variable AND chain cleanly via 1D order-encoding binary clauses!
+        if self.lia.is_int_var(var) {
+            let (k, negated) = match (is_upper, strict) {
+                // `var <= b` <=> `var <= floor(b)`
+                (true, false) => (bound.floor(), false),
+                // `var < b` <=> `var <= ceil(b) - 1`
+                (true, true) => (bound.ceil().sub_ref(&BigInt::ONE), false),
+                // `var >= b` <=> `!(var <= ceil(b) - 1)`
+                (false, false) => (bound.ceil().sub_ref(&BigInt::ONE), true),
+                // `var > b` <=> `!(var <= floor(b))`
+                (false, true) => (bound.floor(), true),
+            };
+            let key = ArithAtomKey {
+                var,
+                bound: BigRat::from_bigint(k.clone()),
+                is_upper: true,
+                strict: false,
+            };
+            let base_lit = if let Some(&lit) = self.arith_atoms.get(&key) {
+                lit
+            } else {
+                let v = sink.fresh_var();
+                self.ensure_hook_slot(v);
+                self.var_hooks[v as usize].arith_bound = Some(key.clone());
+                let lit = Lit::pos(v);
+                self.arith_atoms.insert(key, lit);
+
+                // Link into sorted 1D order-encoding chain: `var <= prev => var <= k => var <= next`.
+                let chain = self.int_var_bounds.entry(var).or_default();
+                let pos = chain.partition_point(|(ek, _)| ek < &k);
+                if pos > 0 {
+                    let prev_lit = chain[pos - 1].1;
+                    sink.add_clause(vec![prev_lit.not(), lit], TheoryLemmaKind::LraFarkas);
+                }
+                if pos < chain.len() {
+                    let next_lit = chain[pos].1;
+                    sink.add_clause(vec![lit.not(), next_lit], TheoryLemmaKind::LraFarkas);
+                }
+                chain.insert(pos, (k, lit));
+                lit
+            };
+            return if negated { base_lit.not() } else { base_lit };
+        }
+
         let key = ArithAtomKey { var, bound, is_upper, strict };
         if let Some(&lit) = self.arith_atoms.get(&key) {
             return lit;
@@ -971,8 +1049,11 @@ impl<'a> CombinedTheory<'a> {
                     } else if non_const.is_none() {
                         non_const = Some((t, c));
                     } else {
-                        // Nonlinear product of two non-constant expressions!
-                        self.note_unsupported("nonlinear multiplication");
+                        // Nonlinear product of two non-constant expressions: track for
+                        // model-driven exact linearization refinement.
+                        if self.nonlin_mul_set.insert(term) {
+                            self.nonlin_muls.push(term);
+                        }
                         let _ = self.register_term(term, sink);
                         let is_int = self.arena.term_sort(term) == self.arena.int_sort;
                         let av = self.lia.ensure_var(term, is_int);
@@ -1077,7 +1158,8 @@ impl<'a> CombinedTheory<'a> {
         }
     }
 
-    /// Model-Based Theory Combination (MBTC) between EUF and LIA/LRA on shared numeric terms.
+    /// Model-Based Theory Combination (MBTC) between EUF and LIA/LRA on shared numeric terms
+    /// in O(N) time via hash-bucketing by EUF root and by LIA model value.
     fn check_theory_combination(&mut self, sink: &mut DynamicSink<'_, '_>) -> bool {
         if self.shared_numeric_terms.len() < 2 {
             return false;
@@ -1085,36 +1167,57 @@ impl<'a> CombinedTheory<'a> {
         let lia_vals = self.lia.compute_concrete_model();
         let mut added = false;
 
-        // 1. EUF -> LIA: equal in EUF, unequal in LIA -> propagate equality to LIA.
-        // 2. LIA -> EUF: equal in LIA, unequal in EUF -> create interface equality atom to split.
-        let n = self.shared_numeric_terms.len();
-        for i in 0..n {
-            let t1 = self.shared_numeric_terms[i];
-            let (Some(n1), Some(v1)) = (self.euf.node_of(t1), self.lia.var_of(t1)) else {
+        // 1. EUF -> LIA (O(N)): within each EUF class, all shared numeric terms must agree in LIA.
+        let mut by_euf: FxHashMap<(crate::native::ast::SortId, NodeId), (TermId, NodeId, ArithVar)> =
+            FxHashMap::default();
+        // 2. LIA -> EUF (O(N)): within each `(sort, lia_val)` bucket, terms in different EUF
+        //    classes need an interface equality atom `t1 = t2` so CDCL can merge or separate them.
+        let mut by_lia: FxHashMap<(crate::native::ast::SortId, BigRat), Vec<(TermId, NodeId)>> =
+            FxHashMap::default();
+
+        let shared = self.shared_numeric_terms.clone();
+        for t in shared {
+            let (Some(n), Some(v)) = (self.euf.node_of(t), self.lia.var_of(t)) else {
                 continue;
             };
-            for j in (i + 1)..n {
-                let t2 = self.shared_numeric_terms[j];
-                if self.arena.term_sort(t1) != self.arena.term_sort(t2) {
-                    continue;
-                }
-                let (Some(n2), Some(v2)) = (self.euf.node_of(t2), self.lia.var_of(t2)) else {
-                    continue;
-                };
-                let euf_eq = self.euf.are_equal(n1, n2);
-                let lia_eq = lia_vals[v1 as usize] == lia_vals[v2 as usize];
-                if euf_eq && !lia_eq {
-                    let mut clause = self.euf.explain_as_conflict_lits(n1, n2);
-                    let eq = self.encode_eq(t1, t2, sink);
+            let sort = self.arena.term_sort(t);
+            let root = self.euf.find(n);
+            if let Some(&(t0, n0, v0)) = by_euf.get(&(sort, root)) {
+                if lia_vals[v0 as usize] != lia_vals[v as usize] {
+                    let mut clause = self.euf.explain_as_conflict_lits(n0, n);
+                    let eq = self.encode_eq(t0, t, sink);
                     clause.push(eq);
                     sink.add_clause(clause, TheoryLemmaKind::TheoryCombination);
                     added = true;
-                } else if lia_eq && !euf_eq {
-                    // Create interface equality atom `t1 = t2`; if unassigned, CDCL will branch
-                    // on it (merging in EUF or separating in LIA).
-                    let _eq = self.encode_eq(t1, t2, sink);
-                    added = true;
                 }
+            } else {
+                by_euf.insert((sort, root), (t, n, v));
+            }
+            by_lia.entry((sort, lia_vals[v as usize].clone())).or_default().push((t, n));
+        }
+
+        for bucket in by_lia.into_values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            // Pick one representative per distinct EUF class inside this LIA value bucket.
+            let mut reps: Vec<(TermId, NodeId)> = Vec::new();
+            let mut seen_roots: FxHashSet<NodeId> = FxHashSet::default();
+            for (t, n) in bucket {
+                let r = self.euf.find(n);
+                if seen_roots.insert(r) {
+                    reps.push((t, n));
+                }
+            }
+            if reps.len() < 2 {
+                continue;
+            }
+            // Star-chain interface equalities from `reps[0]` to every other EUF class with the
+            // same LIA value (O(k) instead of O(k^2), equivalent by transitivity of `=`!).
+            let (t0, _) = reps[0];
+            for &(tj, _) in &reps[1..] {
+                let _eq = self.encode_eq(t0, tj, sink);
+                added = true;
             }
         }
         added
@@ -1337,14 +1440,14 @@ pub fn solve_assertions(
     assertions: &[TermId],
     budget: ResourceBudget,
 ) -> NativeSolveResult {
-    solve_assertions_inner(arena, assertions, budget, true)
+    solve_assertions_inner(arena, assertions, budget, 2)
 }
 
 fn solve_assertions_inner(
     arena: &mut TermArena,
     assertions: &[TermId],
     budget: ResourceBudget,
-    allow_mbqi: bool,
+    mbqi_depth: u8,
 ) -> NativeSolveResult {
     let mut extra_clauses_terms: Vec<TermId> = Vec::new();
 
@@ -1387,8 +1490,132 @@ fn solve_assertions_inner(
                     has_active_quants,
                 );
 
-                // If an incomplete theory fragment was encountered (e.g. nonlinear multiplication
-                // or non-constant div/mod), a concrete model that directly satisfies EVERY
+                // Model-driven exact linearization for non-constant `div`/`mod` and nonlinear `Mul`.
+                let mut arith_lemmas = Vec::new();
+                for &(a, b) in &theory.div_mod_pairs {
+                    let vb = match model.eval(theory.arena, b) {
+                        ModelVal::Int(n) => n,
+                        _ => continue,
+                    };
+                    if vb.is_zero() {
+                        continue; // div/mod by 0 is uninterpreted in SMT-LIB2
+                    }
+                    let va = match model.eval(theory.arena, a) {
+                        ModelVal::Int(n) => n,
+                        _ => continue,
+                    };
+                    let (eq_q, eq_r) = va.div_rem_euclid(&vb);
+                    let q_t =
+                        theory.arena.intern_term(Term::IntDiv(a, b), theory.arena.int_sort);
+                    let r_t =
+                        theory.arena.intern_term(Term::IntMod(a, b), theory.arena.int_sort);
+                    let q_ok = match model.term_vals.get(&q_t) {
+                        Some(ModelVal::Int(v)) => *v == eq_q,
+                        None => true,
+                        _ => false,
+                    };
+                    let r_ok = match model.term_vals.get(&r_t) {
+                        Some(ModelVal::Int(v)) => *v == eq_r,
+                        None => true,
+                        _ => false,
+                    };
+                    if !q_ok || !r_ok {
+                        let d_term = theory.arena.mk_int(vb.clone());
+                        let b_eq_d = theory.arena.mk_eq(b, d_term);
+                        let dq = theory
+                            .arena
+                            .intern_term(Term::Mul(vec![d_term, q_t]), theory.arena.int_sort);
+                        let rhs = theory
+                            .arena
+                            .intern_term(Term::Add(vec![dq, r_t]), theory.arena.int_sort);
+                        let eq_div = theory.arena.mk_eq(a, rhs);
+                        let zero = theory.arena.mk_int(BigInt::ZERO);
+                        let abs_d = theory.arena.mk_int(vb.abs());
+                        let r_ge0 = theory
+                            .arena
+                            .intern_term(Term::Ge(r_t, zero), theory.arena.bool_sort);
+                        let r_lt_d = theory
+                            .arena
+                            .intern_term(Term::Lt(r_t, abs_d), theory.arena.bool_sort);
+                        let body = theory.arena.mk_and(vec![eq_div, r_ge0, r_lt_d]);
+                        arith_lemmas.push(theory.arena.mk_implies(b_eq_d, body));
+                    }
+                }
+                for &mt in &theory.nonlin_muls {
+                    let Term::Mul(args) = theory.arena.term(mt).clone() else {
+                        continue;
+                    };
+                    let msort = theory.arena.term_sort(mt);
+                    let cur_val = model.term_vals.get(&mt).cloned();
+                    let exact_val = model.eval(theory.arena, mt);
+                    if cur_val.as_ref().is_some_and(|cv| !model.val_eq(theory.arena, cv, &exact_val))
+                    {
+                        if args.len() == 2 {
+                            let (a, b) = (args[0], args[1]);
+                            let va_val = model.eval(theory.arena, a);
+                            let vb_val = model.eval(theory.arena, b);
+                            let mk_const = |arena: &mut TermArena, v: &ModelVal| match v {
+                                ModelVal::Int(n) => Some(arena.mk_int(n.clone())),
+                                ModelVal::Real(r) => Some(arena.mk_real(r.clone())),
+                                _ => None,
+                            };
+                            if let Some(ca) = mk_const(theory.arena, &va_val) {
+                                let guard = theory.arena.mk_eq(a, ca);
+                                let lin = theory.arena.intern_term(Term::Mul(vec![ca, b]), msort);
+                                let eq = theory.arena.mk_eq(mt, lin);
+                                arith_lemmas.push(theory.arena.mk_implies(guard, eq));
+                            }
+                            if let Some(cb) = mk_const(theory.arena, &vb_val) {
+                                let guard = theory.arena.mk_eq(b, cb);
+                                let lin = theory.arena.intern_term(Term::Mul(vec![cb, a]), msort);
+                                let eq = theory.arena.mk_eq(mt, lin);
+                                arith_lemmas.push(theory.arena.mk_implies(guard, eq));
+                            }
+                        } else {
+                            let mut guards = Vec::with_capacity(args.len());
+                            let mut ok = true;
+                            for &a in &args {
+                                let av = model.eval(theory.arena, a);
+                                let ct = match av {
+                                    ModelVal::Int(n) => theory.arena.mk_int(n),
+                                    ModelVal::Real(r) => theory.arena.mk_real(r),
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                };
+                                guards.push(theory.arena.mk_eq(a, ct));
+                            }
+                            if ok {
+                                let pt = match exact_val {
+                                    ModelVal::Int(n) => Some(theory.arena.mk_int(n)),
+                                    ModelVal::Real(r) => Some(theory.arena.mk_real(r)),
+                                    _ => None,
+                                };
+                                if let Some(pt) = pt {
+                                    let g = theory.arena.mk_and(guards);
+                                    let eq = theory.arena.mk_eq(mt, pt);
+                                    arith_lemmas.push(theory.arena.mk_implies(g, eq));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !arith_lemmas.is_empty() {
+                    let prev_len = extra_clauses_terms.len();
+                    for l in arith_lemmas {
+                        if !extra_clauses_terms.contains(&l) {
+                            extra_clauses_terms.push(l);
+                        }
+                    }
+                    if extra_clauses_terms.len() > prev_len {
+                        drop(theory);
+                        continue;
+                    }
+                }
+
+                // If an incomplete theory fragment was encountered (e.g. bitvectors or real
+                // division by variable), a concrete model that directly satisfies EVERY
                 // quantifier-free assertion under exact evaluation is still 100% sound!
                 if let Some(reason) = unsupported_reason {
                     let has_quants = !theory.quant.universals.is_empty();
@@ -1527,6 +1754,10 @@ fn solve_assertions_inner(
                         });
                     }
                 }
+                for reps in uninterp_by_sort.values_mut() {
+                    reps.sort_unstable();
+                    reps.dedup();
+                }
 
                 // Release borrow on `theory.arena` before running MBQI sub-queries.
                 drop(theory);
@@ -1540,7 +1771,7 @@ fn solve_assertions_inner(
                     return NativeSolveResult::Sat(model);
                 }
 
-                if !allow_mbqi {
+                if mbqi_depth == 0 {
                     return NativeSolveResult::Unknown("quantifier model unverified".into());
                 }
 
@@ -1551,17 +1782,26 @@ fn solve_assertions_inner(
                     let mut bound_map = FxHashMap::default();
                     let mut fresh_vars = Vec::with_capacity(vars.len());
                     let mut domain_guards = Vec::new();
+                    // Keep all outer-model Uninterpreted representatives pairwise distinct in `ce_query`.
+                    for reps in uninterp_by_sort.values() {
+                        if reps.len() >= 2 {
+                            domain_guards.push(
+                                arena.intern_term(Term::Distinct(reps.clone()), arena.bool_sort),
+                            );
+                        }
+                    }
                     for (vi, (vname, vsort)) in vars.iter().enumerate() {
                         let cv = arena.mk_var(format!("__mbqi_c_{qi}_{vi}"), *vsort);
                         bound_map.insert(vname.clone(), cv);
                         fresh_vars.push((vname.clone(), *vsort, cv));
-                        // For Uninterpreted sorts, restrict `cv` to the finite universe of `model`
-                        // plus one fresh default witness representing all unseen domain elements.
+                        // For Uninterpreted sorts, restrict `cv` to the exact finite universe
+                        // of `model` (non-empty: if no ground terms of this sort exist yet,
+                        // use one canonical witness).
                         if matches!(arena.sort(*vsort), Sort::Uninterpreted(_)) {
                             let mut opts = uninterp_by_sort.get(vsort).cloned().unwrap_or_default();
-                            let fresh_other =
-                                arena.mk_var(format!("__mbqi_other_{qi}_{vi}"), *vsort);
-                            opts.push(fresh_other);
+                            if opts.is_empty() {
+                                opts.push(arena.mk_var(format!("__mbqi_only_{qi}_{vi}"), *vsort));
+                            }
                             let eqs: Vec<TermId> =
                                 opts.into_iter().map(|r| arena.mk_eq(cv, r)).collect();
                             domain_guards.push(arena.mk_or(eqs));
@@ -1583,18 +1823,33 @@ fn solve_assertions_inner(
                     let mut ce_query = vec![arena.mk_not(body_m)];
                     ce_query.extend(domain_guards);
 
-                    match solve_assertions_inner(arena, &ce_query, budget.clone(), false) {
+                    match solve_assertions_inner(
+                        arena,
+                        &ce_query,
+                        budget.clone(),
+                        mbqi_depth - 1,
+                    ) {
                         NativeSolveResult::Unsat(_) => {
                             // Model satisfies this universal quantifier everywhere!
                         }
                         NativeSolveResult::Sat(ce_model) => {
+                            // Map `ce_model`'s own Uninterpreted atom names back to outer ground terms!
+                            let mut ce_uninterp_reps: FxHashMap<String, TermId> =
+                                FxHashMap::default();
+                            for reps in uninterp_by_sort.values() {
+                                for &r in reps {
+                                    if let ModelVal::Uninterpreted(atom) = ce_model.eval(arena, r) {
+                                        ce_uninterp_reps.entry(atom).or_insert(r);
+                                    }
+                                }
+                            }
                             // Extract counterexample tuple and instantiate the universal!
                             let mut subst = FxHashMap::default();
                             let mut ok = true;
                             for (vname, vsort, cv) in &fresh_vars {
                                 let cval = ce_model.eval(arena, *cv);
                                 if let Some(gt) =
-                                    model_val_to_term(arena, &cval, *vsort, &uninterp_reps)
+                                    model_val_to_term(arena, &cval, *vsort, &ce_uninterp_reps)
                                 {
                                     subst.insert(vname.clone(), gt);
                                 } else if matches!(arena.sort(*vsort), Sort::Uninterpreted(_)) {

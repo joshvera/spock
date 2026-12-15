@@ -892,6 +892,80 @@ pub fn model_val_to_term(
     }
 }
 
+/// Like [`model_val_to_term`], but also lifts `ModelVal::Lambda` values into `Term::Lambda`
+/// (with free variables evaluated under `model`) wrapped in any `store` overrides.
+fn model_val_to_term_in_mbqi(
+    arena: &mut TermArena,
+    val: &ModelVal,
+    sort: SortId,
+    model: &Model,
+    uninterp_reps: &FxHashMap<String, TermId>,
+) -> Option<TermId> {
+    match val {
+        ModelVal::Lambda { sort: asort, var, var_sort, body_term, overrides, .. } => {
+            let mut inner_bound = FxHashMap::default();
+            let vterm = arena.mk_var(var.clone(), *var_sort);
+            inner_bound.insert(var.clone(), vterm);
+            let mut sub_memo = FxHashMap::default();
+            let sbody =
+                mbqi_subst_rec(arena, *body_term, model, &inner_bound, uninterp_reps, &mut sub_memo)?;
+            let mut acc = arena.intern_term(
+                Term::Lambda { vars: vec![(var.clone(), *var_sort)], body: sbody, sort: *asort },
+                *asort,
+            );
+            if let Sort::Array(ksort, vsort) = *arena.sort(*asort) {
+                for (k, v) in overrides {
+                    let kt = model_val_to_term_in_mbqi(arena, k, ksort, model, uninterp_reps)?;
+                    let vt = model_val_to_term_in_mbqi(arena, v, vsort, model, uninterp_reps)?;
+                    acc = arena.mk_store(acc, kt, vt);
+                }
+            }
+            Some(acc)
+        }
+        ModelVal::Datatype { ctor, args } => {
+            let sig = arena.funcs.get(ctor.as_str())?.clone();
+            let mut targs = Vec::with_capacity(args.len());
+            for (a, &ps) in args.iter().zip(&sig.params) {
+                targs.push(model_val_to_term_in_mbqi(arena, a, ps, model, uninterp_reps)?);
+            }
+            Some(arena.intern_term(Term::App { func: ctor.clone(), args: targs, sort }, sort))
+        }
+        ModelVal::Array { sort: asort, default, entries } => {
+            let (ksort, vsort) = match *arena.sort(*asort) {
+                Sort::Array(k, v) => (k, v),
+                _ => return None,
+            };
+            let def_t = model_val_to_term_in_mbqi(arena, default, vsort, model, uninterp_reps)?;
+            let mut acc =
+                arena.intern_term(Term::ConstArray { sort: *asort, value: def_t }, *asort);
+            for (k, v) in entries {
+                let kt = model_val_to_term_in_mbqi(arena, k, ksort, model, uninterp_reps)?;
+                let vt = model_val_to_term_in_mbqi(arena, v, vsort, model, uninterp_reps)?;
+                acc = arena.mk_store(acc, kt, vt);
+            }
+            Some(acc)
+        }
+        ModelVal::Seq(esort, elems) => {
+            let seq_sort = arena.intern_sort(Sort::Seq(*esort));
+            if elems.is_empty() {
+                Some(arena.mk_seq_empty(seq_sort))
+            } else {
+                let mut acc = None;
+                for e in elems {
+                    let et = model_val_to_term_in_mbqi(arena, e, *esort, model, uninterp_reps)?;
+                    let u = arena.mk_seq_unit(et, seq_sort);
+                    acc = Some(match acc {
+                        None => u,
+                        Some(prev) => arena.mk_seq_concat(prev, u),
+                    });
+                }
+                acc
+            }
+        }
+        _ => model_val_to_term(arena, val, sort, uninterp_reps),
+    }
+}
+
 /// Evaluates `term` partially under `model` while keeping `bound_vars` symbolic, producing a
 /// quantifier-free formula over `bound_vars` for MBQI counterexample search.
 pub fn eval_under_model_for_mbqi(
@@ -924,7 +998,7 @@ fn mbqi_subst_rec(
                 bv
             } else {
                 let val = model.eval(arena, term);
-                model_val_to_term(arena, &val, sort, uninterp_reps)?
+                model_val_to_term_in_mbqi(arena, &val, sort, model, uninterp_reps)?
             }
         }
         Term::Not(a) => {
@@ -958,6 +1032,29 @@ fn mbqi_subst_rec(
         Term::Eq(a, b) => {
             let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
             let sb = mbqi_subst_rec(arena, b, model, bound_vars, uninterp_reps, memo)?;
+            // For arrays indexed by an Uninterpreted sort, evaluate extensional equality
+            // strictly over the model's finite universe `D_K` so ArrayTheory's extensionality
+            // Skolems cannot silently enlarge `|D_K|` inside the MBQI sub-query!
+            if let Sort::Array(ksort, _) = *arena.sort(arena.term_sort(sa))
+                && matches!(arena.sort(ksort), Sort::Uninterpreted(_))
+            {
+                let mut elems: Vec<TermId> = uninterp_reps
+                    .values()
+                    .copied()
+                    .filter(|&t| arena.term_sort(t) == ksort)
+                    .collect();
+                elems.sort_unstable();
+                elems.dedup();
+                if !elems.is_empty() && elems.len() <= 32 {
+                    let mut eqs = Vec::with_capacity(elems.len());
+                    for k in elems {
+                        let sel_a = arena.mk_select(sa, k);
+                        let sel_b = arena.mk_select(sb, k);
+                        eqs.push(arena.mk_eq(sel_a, sel_b));
+                    }
+                    return Some(arena.mk_and(eqs));
+                }
+            }
             arena.mk_eq(sa, sb)
         }
         Term::Distinct(args) => {
@@ -1078,8 +1175,10 @@ fn mbqi_subst_rec(
                 )?;
                 if let Sort::Array(ksort, vsort) = *arena.sort(asort) {
                     for (k, v) in overrides {
-                        let kt = model_val_to_term(arena, &k, ksort, uninterp_reps)?;
-                        let vt = model_val_to_term(arena, &v, vsort, uninterp_reps)?;
+                        let kt =
+                            model_val_to_term_in_mbqi(arena, &k, ksort, model, uninterp_reps)?;
+                        let vt =
+                            model_val_to_term_in_mbqi(arena, &v, vsort, model, uninterp_reps)?;
                         let cond = arena.mk_eq(si, kt);
                         acc = arena.mk_ite(cond, vt, acc);
                     }
@@ -1187,7 +1286,8 @@ fn mbqi_subst_rec(
             } else {
                 // Build finite ITE interpretation from `model.func_tables[func]`.
                 let def_val = crate::native::model::default_val_for_sort(arena, asort);
-                let mut acc = model_val_to_term(arena, &def_val, asort, uninterp_reps)?;
+                let mut acc =
+                    model_val_to_term_in_mbqi(arena, &def_val, asort, model, uninterp_reps)?;
                 if let Some(table) = model.func_tables.get(func.as_str()) {
                     for (kvals, rval) in table {
                         if kvals.len() != sargs.len() {
@@ -1196,11 +1296,13 @@ fn mbqi_subst_rec(
                         let mut conds = Vec::with_capacity(sargs.len());
                         for (&sa, kv) in sargs.iter().zip(kvals) {
                             let ks = arena.term_sort(sa);
-                            let kt = model_val_to_term(arena, kv, ks, uninterp_reps)?;
+                            let kt =
+                                model_val_to_term_in_mbqi(arena, kv, ks, model, uninterp_reps)?;
                             conds.push(arena.mk_eq(sa, kt));
                         }
                         let cond = arena.mk_and(conds);
-                        let res_t = model_val_to_term(arena, rval, asort, uninterp_reps)?;
+                        let res_t =
+                            model_val_to_term_in_mbqi(arena, rval, asort, model, uninterp_reps)?;
                         acc = arena.mk_ite(cond, res_t, acc);
                     }
                 }
@@ -1226,12 +1328,12 @@ fn mbqi_subst_rec(
                             .collect();
                         elems.sort_unstable();
                         elems.dedup();
-                        // Include one fresh default element outside observed atoms.
-                        let fresh = arena.mk_var(
-                            format!("__mbqi_nested_def_{}_{vi}", vsort.0),
-                            *vsort,
-                        );
-                        elems.push(fresh);
+                        if elems.is_empty() {
+                            elems.push(arena.mk_var(
+                                format!("__mbqi_nested_def_{}_{vi}", vsort.0),
+                                *vsort,
+                            ));
+                        }
                         Some(elems)
                     }
                     _ => None,

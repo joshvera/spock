@@ -858,6 +858,9 @@ fn parse_list(
             check_arity("select", rest, 2)?;
             let arr = parse_term(arena, &rest[0], env)?;
             let idx = parse_term(arena, &rest[1], env)?;
+            if let Some(reduced) = try_beta_reduce_select(arena, arr, idx, 0) {
+                return Ok(reduced);
+            }
             Ok(arena.mk_select(arr, idx))
         }
         "store" => {
@@ -1256,6 +1259,33 @@ fn check_arity(name: &str, args: &[RawSexp], expected: usize) -> Result<(), Stri
         Err(format!("`{name}` expects {expected} arg(s), got {}", args.len()))
     } else {
         Ok(())
+    }
+}
+
+/// Beta-reduces `(select arr idx)` when `arr` is a `Term::Lambda`, `Term::ConstArray`,
+/// or a finite `Term::Store` chain rooted at a `Term::Lambda` (never expanding deep store
+/// chains on opaque array variables).
+fn try_beta_reduce_select(
+    arena: &mut TermArena,
+    arr: TermId,
+    idx: TermId,
+    depth: usize,
+) -> Option<TermId> {
+    if depth > 32 {
+        return None;
+    }
+    match arena.term(arr).clone() {
+        Term::Lambda { vars, body, .. } if vars.len() == 1 => {
+            let mut subst = FxHashMap::default();
+            subst.insert(vars[0].0.clone(), idx);
+            Some(crate::native::quant::substitute(arena, body, &subst))
+        }
+        Term::Store(base, k, v) => {
+            let rest = try_beta_reduce_select(arena, base, idx, depth + 1)?;
+            let cond = arena.mk_eq(idx, k);
+            Some(arena.mk_ite(cond, v, rest))
+        }
+        _ => None,
     }
 }
 
