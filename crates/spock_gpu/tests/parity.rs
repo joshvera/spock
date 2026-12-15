@@ -3017,3 +3017,81 @@ fn parity_slush_small_and_boulanger_gpu_unlocked() {
     assert_eq!(metal.generated, 63_482_135);
     assert_eq!(metal.depth, 84);
 }
+
+#[test]
+fn parity_gpu_slush_boulanger_adversarial_errors_and_out_of_domain() {
+    // 1. Fallible `if` over two empty constant `Set<Int>`s written to a `Set<1..=3>` field:
+    //    `possible[0] == 0`, yet `1 / self.x` MUST still error when `self.x == 0`!
+    let src_empty_if = r#"
+struct State { x: 0..=1, s: Set<1..=3> }
+impl State {
+    action init() -> State { State { x: 0, s: {} } }
+    action next(self) -> State {
+        let chosen: Set<Int> = if (1 / self.x) == 0 { {} } else { {} };
+        State { x: 1, s: chosen }
+    }
+}
+model m { init = State::init; next = State::next; }
+"#;
+    assert_parity("adversarial_fallible_empty_set_if", &load_src(src_empty_if, "m"));
+
+    // 2. Disjoint constant-set diff `{99} - r` where `r` is fallible:
+    //    `99` is not in `r`'s domain `1..=3`, yet `r`'s div-by-zero MUST still fire!
+    let src_disjoint_diff = r#"
+struct State { x: 0..=1, s: Set<1..=3> }
+impl State {
+    action init() -> State { State { x: 0, s: {1} } }
+    action next(self) -> State {
+        let r: Set<1..=3> = if (1 / self.x) == 0 { self.s } else { {} };
+        let d = (10..=11) - r;
+        State { x: if 10 in d { 1 } else { 0 }, s: self.s }
+    }
+}
+model m { init = State::init; next = State::next; }
+"#;
+    assert_parity("adversarial_fallible_disjoint_const_diff", &load_src(src_disjoint_diff, "m"));
+
+    // 3a. `WideSet` over `Set<Int>` containing an out-of-domain element (`99`) in an untaken
+    //     branch written to `Set<1..=3>`: succeeds on GPU with exact 1:1 CPU parity (`{1}`).
+    let src_oob_untaken = r#"
+struct State { x: 0..=1, s: Set<1..=3> }
+impl State {
+    action init() -> State { State { x: 0, s: {} } }
+    action next(self) -> State {
+        let chosen: Set<Int> = if self.x == 1 { {1, 99} } else { {1} };
+        State { x: 0, s: chosen }
+    }
+}
+model m { init = State::init; next = State::next; }
+"#;
+    assert_parity("adversarial_wideset_oob_untaken", &load_src(src_oob_untaken, "m"));
+
+    // 3b. When the `{1, 99}` branch IS taken (`x == 1`), GPU trips RANGE_VIOL and falls back
+    //     to CPU (`Ineligible`), NEVER silently dropping `99` and falsely reporting `Ok`!
+    let src_oob_taken = r#"
+struct State { x: 0..=1, s: Set<1..=3> }
+impl State {
+    action init() -> State { State { x: 0, s: {} } }
+    action next(self) -> State {
+        let chosen: Set<Int> = if self.x == 1 { {1, 99} } else { {1} };
+        State { x: 1, s: chosen }
+    }
+}
+model m { init = State::init; next = State::next; }
+"#;
+    let prog_taken = load_src(src_oob_taken, "m");
+    let cpu_taken = cpu_check(&prog_taken, &Options::default());
+    assert!(
+        matches!(cpu_taken.outcome, Outcome::InvariantViolated { ref name, .. } if name.contains("State.s")),
+        "CPU must report type-invariant violation on out-of-domain 99 in Set<1..=3>, got {:?}",
+        cpu_taken.outcome
+    );
+    match gpu_check(&prog_taken, &Options::default(), Backend::Metal).expect("gpu check") {
+        GpuCheckResult::Ineligible(_) => {}
+        GpuCheckResult::Checked { report, .. } => assert!(
+            matches!(report.outcome, Outcome::Error { .. }),
+            "GPU must never report Ok when out-of-domain 99 is written to Set<1..=3>, got {:?}",
+            report.outcome
+        ),
+    }
+}

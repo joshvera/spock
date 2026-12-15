@@ -27,6 +27,7 @@ import TypedTLA.TraitsSROA
 import TypedTLA.Views
 import TypedTLA.ClosuresTry
 import TypedTLA.CoverageTransforms
+import TypedTLA.GpuLowering
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -265,3 +266,18 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.writeGoal_sound_and_complete
 #print axioms TypedTLA.writeGoal_vs_guardGoal_separation_witness
 #print axioms TypedTLA.writeGoal_blame_drop_preserves_remaining
+-- v0.18: GPU Lowering Soundness (Slush & Boulanger Lowering Rules)
+#print axioms TypedTLA.foldBinSC_sound
+#print axioms TypedTLA.pairPass_eval_eq
+#print axioms TypedTLA.foldBinSC_or_right_true_counterexample
+#print axioms TypedTLA.foldBinSC_and_right_false_counterexample
+#print axioms TypedTLA.unpackMask_mem_iff
+#print axioms TypedTLA.powersetMasks_length
+#print axioms TypedTLA.powersetMasks_complete
+#print axioms TypedTLA.constDiff_sound
+#print axioms TypedTLA.constDiff_disjoint_drop_counterexample
+#print axioms TypedTLA.ifConstSets_sound
+#print axioms TypedTLA.packWideSet_preserves_eval_err
+#print axioms TypedTLA.packWideSet_oob_triggers_range_viol
+#print axioms TypedTLA.packWideSet_in_domain_exact
+#print axioms TypedTLA.packWideSet_skip_zero_possible_counterexample

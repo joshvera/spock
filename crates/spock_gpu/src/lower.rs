@@ -3790,6 +3790,26 @@ impl<'a> LowerCtx<'a> {
                 let n_chunks = base_vals.len().div_ceil(64).max(1);
                 let mut chunks = vec![PExpr::Bits(0); n_chunks];
                 let mut possible = vec![0u64; n_chunks];
+                // Soundness: for single-chunk output (`n_chunks == 1`), bind every fallible or
+                // non-trivial rhs chunk once via `Let` around `chunks[0]` so errors in `r` are
+                // preserved and never duplicated; for multi-chunk output, track referenced rhs
+                // chunks and force any unreferenced fallible rhs chunk via `(rc & 0) | chunks[0]`.
+                let mut bound_r: Vec<(u32, PExpr)> = Vec::new();
+                let mut r_refs: Vec<PExpr> = Vec::with_capacity(rchunks.len());
+                let mut used_r = vec![false; rchunks.len()];
+                if n_chunks == 1 {
+                    for rc in rchunks {
+                        if is_cheap_pexpr(&rc) && pexpr_is_total(&rc) {
+                            r_refs.push(rc);
+                        } else {
+                            let v = self.alloc_var();
+                            bound_r.push((v, rc));
+                            r_refs.push(PExpr::Var(v));
+                        }
+                    }
+                } else {
+                    r_refs = rchunks;
+                }
                 for (bi, bv) in base_vals.iter().enumerate() {
                     let ci = bi / 64;
                     let bit = 1u64 << ((bi % 64) as u32);
@@ -3800,11 +3820,12 @@ impl<'a> LowerCtx<'a> {
                         if (rposs[rci] & rbit) == 0 {
                             PExpr::Bits(bit)
                         } else {
+                            used_r[rci] = true;
                             let present = PExpr::Bin {
                                 op: PBinOp::Ne,
                                 lhs: Box::new(PExpr::Bin {
                                     op: PBinOp::BitAnd,
-                                    lhs: Box::new(rchunks[rci].clone()),
+                                    lhs: Box::new(r_refs[rci].clone()),
                                     rhs: Box::new(PExpr::Bits(rbit)),
                                 }),
                                 rhs: Box::new(PExpr::Bits(0)),
@@ -3819,6 +3840,30 @@ impl<'a> LowerCtx<'a> {
                         PExpr::Bits(bit)
                     };
                     chunks[ci] = pexpr_bitor(chunks[ci].clone(), term);
+                }
+                if n_chunks == 1 {
+                    for (v, rc) in bound_r.into_iter().rev() {
+                        chunks[0] = PExpr::Let {
+                            var: v,
+                            val: Box::new(rc),
+                            body: Box::new(chunks[0].clone()),
+                        };
+                    }
+                } else {
+                    for (rci, rc) in r_refs.iter().enumerate().rev() {
+                        if !used_r[rci] && !pexpr_is_total(rc) {
+                            let force = PExpr::Bin {
+                                op: PBinOp::BitAnd,
+                                lhs: Box::new(rc.clone()),
+                                rhs: Box::new(PExpr::Bits(0)),
+                            };
+                            chunks[0] = PExpr::Bin {
+                                op: PBinOp::BitOr,
+                                lhs: Box::new(force),
+                                rhs: Box::new(chunks[0].clone()),
+                            };
+                        }
+                    }
                 }
                 return Ok(Sym::WideSet {
                     elem_ty,
@@ -6403,12 +6448,14 @@ impl<'a> LowerCtx<'a> {
                         return Ok(chunks[0].clone());
                     }
                     let mut out = PExpr::Bits(0);
+                    let mut used_chunk = vec![false; chunks.len()];
                     for (bi, bv) in domain.iter().enumerate() {
                         let ci = bi / 64;
                         let bit = 1u64 << ((bi % 64) as u32);
                         if (possible[ci] & bit) == 0 {
                             continue;
                         }
+                        used_chunk[ci] = true;
                         let present = PExpr::Bin {
                             op: PBinOp::Ne,
                             lhs: Box::new(PExpr::Bin {
@@ -6434,6 +6481,23 @@ impl<'a> LowerCtx<'a> {
                                 otherwise: Box::new(PExpr::Bits(0)),
                             },
                         );
+                    }
+                    // Soundness: evaluate any fallible chunk whose bits were all pruned by
+                    // `possible[ci] == 0` (e.g. `if (1/0 == 0) { {} } else { {} }`) via
+                    // `(chunk & 0) | out` so runtime errors are never swallowed.
+                    for (ci, chunk) in chunks.iter().enumerate().rev() {
+                        if !used_chunk[ci] && !pexpr_is_total(chunk) {
+                            let force = PExpr::Bin {
+                                op: PBinOp::BitAnd,
+                                lhs: Box::new(chunk.clone()),
+                                rhs: Box::new(PExpr::Bits(0)),
+                            };
+                            out = PExpr::Bin {
+                                op: PBinOp::BitOr,
+                                lhs: Box::new(force),
+                                rhs: Box::new(out),
+                            };
+                        }
                     }
                     return Ok(out);
                 }
