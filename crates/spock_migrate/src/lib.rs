@@ -5,6 +5,7 @@ pub mod action;
 pub mod ast;
 pub mod cfg;
 pub mod emit;
+pub mod export;
 pub mod infer;
 pub mod parse;
 pub mod quint;
@@ -13,6 +14,9 @@ use std::path::Path;
 
 pub use cfg::TlcConfig;
 pub use emit::{EmitOptions as MigrateOptions, EmitOutput as MigrateResult};
+pub use export::{
+    ExportOptions, ExportResult, ExportTarget, export_program, export_spock_file, export_spock_str,
+};
 pub use infer::{Diagnostic, TypeEnv};
 pub use quint::{migrate_quint_file, migrate_quint_str};
 

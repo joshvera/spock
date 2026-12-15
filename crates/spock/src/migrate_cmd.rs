@@ -1,36 +1,183 @@
-//! `spock migrate`: migrate TLA+ (`.tla` and `.cfg`) or Quint (`.qnt`) specifications into
-//! idiomatic, statically typed Spock (`.spock`) files with type inference and semantics-preserving
-//! optimizations.
+//! `spock migrate`: bidirectional specification migration:
+//! - TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`) -> statically typed Spock (`.spock`)
+//! - Spock (`.spock`) -> TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`)
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use spock_migrate::{MigrateOptions, migrate_file};
+use spock_migrate::{ExportOptions, ExportTarget, MigrateOptions, export_spock_file, migrate_file};
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrateTargetArg {
+    /// Emit statically typed Spock (`.spock`) from `.tla` or `.qnt`.
+    Spock,
+    /// Export a `.spock` model to TLA+ (`.tla` + TLC `.cfg`).
+    Tla,
+    /// Export a `.spock` model to Quint (`.qnt`).
+    Quint,
+}
 
 #[derive(clap::Args)]
 pub struct MigrateArgs {
-    /// Path to the input `.tla` or `.qnt` specification file.
-    pub tla: PathBuf,
-    /// Optional path to the `.cfg` file (for `.tla` inputs; defaults to `<tla>.cfg` if present).
+    /// Path to the input `.tla`, `.qnt`, or `.spock` specification file.
+    pub input: PathBuf,
+    /// Optional path to the `.cfg` file (for `.tla` inputs; defaults to `<input>.cfg` if present).
     pub cfg: Option<PathBuf>,
-    /// Write migrated `.spock` output to this file instead of stdout.
+    /// Target format (`spock`, `tla`, or `quint`). Inferred from input / `-o` extension when omitted.
+    #[arg(long, value_enum)]
+    pub to: Option<MigrateTargetArg>,
+    /// Write migrated output to this file instead of stdout (for `--to tla`, also writes `<stem>.cfg`).
     #[arg(short, long, value_name = "FILE")]
     pub output: Option<PathBuf>,
-    /// Name for the generated `model <name> { .. }` block.
+    /// Optional path to write the TLC `.cfg` file when exporting `.spock` -> TLA+.
+    #[arg(long, value_name = "FILE")]
+    pub cfg_output: Option<PathBuf>,
+    /// Model name (generated model name for TLA+/Quint->Spock, or selected model for Spock->TLA+/Quint).
     #[arg(long, value_name = "NAME")]
     pub model: Option<String>,
-    /// Disable Spock-specific optimizations (keep raw 1:1 translation).
+    /// Disable Spock-specific optimizations when migrating into Spock (keep raw 1:1 translation).
     #[arg(long)]
     pub no_opt: bool,
     /// Keep `TypeOK` in `invariants = [...]` even when statically enforced by `State` types.
     #[arg(long)]
     pub keep_typeok: bool,
-    /// Emit machine-readable JSON report (code, diagnostics, optimizations).
+    /// Emit machine-readable JSON report.
     #[arg(long)]
     pub json: bool,
 }
 
 pub fn run(args: MigrateArgs) -> ExitCode {
+    let input_ext = args.input.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let output_ext =
+        args.output.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).unwrap_or("");
+
+    let target = match args.to {
+        Some(t) => t,
+        None if input_ext.eq_ignore_ascii_case("spock") => {
+            if output_ext.eq_ignore_ascii_case("qnt") {
+                MigrateTargetArg::Quint
+            } else {
+                MigrateTargetArg::Tla
+            }
+        }
+        None => MigrateTargetArg::Spock,
+    };
+
+    if input_ext.eq_ignore_ascii_case("spock") {
+        let export_target = match target {
+            MigrateTargetArg::Tla => ExportTarget::Tla,
+            MigrateTargetArg::Quint => ExportTarget::Quint,
+            MigrateTargetArg::Spock => {
+                eprintln!("error: input is already `.spock`; pass `--to tla` or `--to quint`");
+                return ExitCode::FAILURE;
+            }
+        };
+        return run_export(args, export_target);
+    }
+
+    if target != MigrateTargetArg::Spock {
+        eprintln!(
+            "error: `--to {:?}` requires a `.spock` input file (got `{}`)",
+            target,
+            args.input.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    run_import(args)
+}
+
+fn run_export(args: MigrateArgs, target: ExportTarget) -> ExitCode {
+    let module_name =
+        args.output.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).map(String::from);
+    let opts = ExportOptions { model: args.model.clone(), module_name };
+
+    let res = match export_spock_file(&args.input, target, &opts) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut cfg_written: Option<PathBuf> = None;
+    if let Some(out_path) = &args.output {
+        if let Err(err) = std::fs::write(out_path, &res.code) {
+            eprintln!("error: {}: {err}", out_path.display());
+            return ExitCode::FAILURE;
+        }
+        if let Some(cfg_src) = &res.cfg {
+            let cfg_path =
+                args.cfg_output.clone().unwrap_or_else(|| out_path.with_extension("cfg"));
+            if let Err(err) = std::fs::write(&cfg_path, cfg_src) {
+                eprintln!("error: {}: {err}", cfg_path.display());
+                return ExitCode::FAILURE;
+            }
+            cfg_written = Some(cfg_path);
+        }
+    } else if let Some(cfg_path) = &args.cfg_output
+        && let Some(cfg_src) = &res.cfg
+    {
+        if let Err(err) = std::fs::write(cfg_path, cfg_src) {
+            eprintln!("error: {}: {err}", cfg_path.display());
+            return ExitCode::FAILURE;
+        }
+        cfg_written = Some(cfg_path.clone());
+    }
+
+    if args.json {
+        let payload = serde_json::json!({
+            "target": match target { ExportTarget::Tla => "tla", ExportTarget::Quint => "quint" },
+            "module": res.module_name,
+            "model": res.model_name,
+            "warnings": res.warnings,
+            "code": res.code,
+            "cfg": res.cfg,
+            "cfg_path": cfg_written.as_ref().map(|p| p.display().to_string()),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    } else {
+        if args.output.is_none() {
+            print!("{}", res.code);
+            if let Some(cfg_src) = &res.cfg
+                && cfg_written.is_none()
+            {
+                eprintln!("--- {}.cfg ---\n{cfg_src}", res.module_name);
+            }
+        }
+        if !res.warnings.is_empty() {
+            eprintln!("warnings:");
+            for w in &res.warnings {
+                eprintln!("  - {w}");
+            }
+        }
+        if let Some(out_path) = &args.output {
+            match (&cfg_written, target) {
+                (Some(cfg_p), ExportTarget::Tla) => {
+                    eprintln!(
+                        "exported: {} + {} (verify with `tlc -config {} {}`)",
+                        out_path.display(),
+                        cfg_p.display(),
+                        cfg_p.display(),
+                        out_path.display(),
+                    );
+                }
+                (_, ExportTarget::Quint) => {
+                    eprintln!(
+                        "exported: {} (verify with `quint typecheck {}`)",
+                        out_path.display(),
+                        out_path.display(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn run_import(args: MigrateArgs) -> ExitCode {
     let opts = MigrateOptions {
         model_name: args.model.clone(),
         optimize: !args.no_opt,
@@ -38,7 +185,7 @@ pub fn run(args: MigrateArgs) -> ExitCode {
         source_name: None,
     };
 
-    let res = match migrate_file(&args.tla, args.cfg.as_deref(), &opts) {
+    let res = match migrate_file(&args.input, args.cfg.as_deref(), &opts) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("error: {err}");
@@ -59,6 +206,7 @@ pub fn run(args: MigrateArgs) -> ExitCode {
 
     if args.json {
         let payload = serde_json::json!({
+            "target": "spock",
             "formatted": res.formatted,
             "typecheck_errors": res.typecheck_errors,
             "diagnostics": res.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>(),
@@ -90,7 +238,7 @@ pub fn run(args: MigrateArgs) -> ExitCode {
                 out_path.display()
             );
         } else {
-            let suggested = args.tla.with_extension("spock");
+            let suggested = args.input.with_extension("spock");
             eprintln!(
                 "verify: write with `-o {}` and run `spock check {} --exact` to compare exact states and depth against TLC",
                 suggested.display(),

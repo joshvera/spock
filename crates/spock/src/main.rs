@@ -81,11 +81,10 @@ enum Command {
     Trace(trace::TraceArgs),
     /// Find modeling bugs and state-space bloat, with concrete fixes and verification hints.
     Lint(lint_cmd::LintArgs),
-    /// Migrate a TLA+ (.tla + .cfg) or Quint (.qnt) spec into statically typed `.spock`.
+    /// Migrate between TLA+ (.tla + .cfg), Quint (.qnt), and statically typed `.spock`.
     ///
-    /// Infers static types (atoms, enums, Option<T>, tagged variants, ranges), normalizes
-    /// relational actions into functional Spock actions, and applies semantics-preserving
-    /// optimizations.
+    /// Converts `.tla`/`.qnt` -> `.spock` with static type inference and optimizations, or
+    /// exports `.spock` -> TLA+ (`--to tla`) / Quint (`--to quint`).
     Migrate(migrate_cmd::MigrateArgs),
     /// Format .spock files; without paths, recursively format ./spec.
     ///
