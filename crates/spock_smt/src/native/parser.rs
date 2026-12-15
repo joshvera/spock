@@ -3,7 +3,8 @@
 use rustc_hash::FxHashMap;
 
 use crate::native::ast::{
-    CtorDef, DatatypeDef, DefinedFun, RawSexp, Sort, SortId, Term, TermArena, TermId,
+    BvBinOp, BvCmpOp, BvUnaryOp, CtorDef, DatatypeDef, DefinedFun, RawSexp, Sort, SortId, Term,
+    TermArena, TermId,
 };
 use crate::native::rational::{BigInt, BigRat};
 
@@ -1049,6 +1050,93 @@ fn parse_list(
             Err(format!("unsupported regex in str.in_re: {:?}", rest[1]))
         }
 
+        // --- Fixed-Size Bit-Vectors (`QF_BV`) ---
+        "bvnot" | "bvneg" => {
+            check_arity(head, rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let sort = arena.term_sort(a);
+            let Sort::BitVec(w) = *arena.sort(sort) else {
+                return Err(format!("`{head}` expects BitVec arg"));
+            };
+            let op = if head == "bvnot" { BvUnaryOp::Not } else { BvUnaryOp::Neg };
+            Ok(arena.intern_term(Term::BvUnary { op, arg: a, width: w }, sort))
+        }
+        "bvand" | "bvor" | "bvxor" | "bvnand" | "bvnor" | "bvxnor" | "bvadd" | "bvsub"
+        | "bvmul" | "bvudiv" | "bvurem" | "bvsdiv" | "bvsrem" | "bvsmod" | "bvshl" | "bvlshr"
+        | "bvashr" | "concat" => {
+            if rest.len() < 2 {
+                return Err(format!("`{head}` expects at least 2 args"));
+            }
+            let op = match head {
+                "bvand" => BvBinOp::And,
+                "bvor" => BvBinOp::Or,
+                "bvxor" => BvBinOp::Xor,
+                "bvnand" => BvBinOp::Nand,
+                "bvnor" => BvBinOp::Nor,
+                "bvxnor" => BvBinOp::Xnor,
+                "bvadd" => BvBinOp::Add,
+                "bvsub" => BvBinOp::Sub,
+                "bvmul" => BvBinOp::Mul,
+                "bvudiv" => BvBinOp::Udiv,
+                "bvurem" => BvBinOp::Urem,
+                "bvsdiv" => BvBinOp::Sdiv,
+                "bvsrem" => BvBinOp::Srem,
+                "bvsmod" => BvBinOp::Smod,
+                "bvshl" => BvBinOp::Shl,
+                "bvlshr" => BvBinOp::Lshr,
+                "bvashr" => BvBinOp::Ashr,
+                "concat" => BvBinOp::Concat,
+                _ => unreachable!(),
+            };
+            let mut acc = parse_term(arena, &rest[0], env)?;
+            for arg in &rest[1..] {
+                let rhs = parse_term(arena, arg, env)?;
+                let lw = match *arena.sort(arena.term_sort(acc)) {
+                    Sort::BitVec(w) => w,
+                    _ => return Err(format!("`{head}` expects BitVec args")),
+                };
+                let rw = match *arena.sort(arena.term_sort(rhs)) {
+                    Sort::BitVec(w) => w,
+                    _ => return Err(format!("`{head}` expects BitVec args")),
+                };
+                let out_w = if op == BvBinOp::Concat {
+                    lw + rw
+                } else {
+                    if lw != rw {
+                        return Err(format!("`{head}` width mismatch: {lw} vs {rw}"));
+                    }
+                    lw
+                };
+                let sort = arena.intern_sort(Sort::BitVec(out_w));
+                acc = arena.intern_term(Term::BvBinary { op, lhs: acc, rhs, width: out_w }, sort);
+            }
+            Ok(acc)
+        }
+        "bvult" | "bvule" | "bvugt" | "bvuge" | "bvslt" | "bvsle" | "bvsgt" | "bvsge"
+        | "bvcomp" => {
+            check_arity(head, rest, 2)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let b = parse_term(arena, &rest[1], env)?;
+            let op = match head {
+                "bvult" => BvCmpOp::Ult,
+                "bvule" => BvCmpOp::Ule,
+                "bvugt" => BvCmpOp::Ugt,
+                "bvuge" => BvCmpOp::Uge,
+                "bvslt" => BvCmpOp::Slt,
+                "bvsle" => BvCmpOp::Sle,
+                "bvsgt" => BvCmpOp::Sgt,
+                "bvsge" => BvCmpOp::Sge,
+                "bvcomp" => BvCmpOp::Comp,
+                _ => unreachable!(),
+            };
+            let ret_sort = if op == BvCmpOp::Comp {
+                arena.intern_sort(Sort::BitVec(1))
+            } else {
+                arena.bool_sort
+            };
+            Ok(arena.intern_term(Term::BvCmp { op, lhs: a, rhs: b }, ret_sort))
+        }
+
         // Qualified identifier as term `(as seq.empty (Seq T))`
         "as" => {
             if rest.len() == 2
@@ -1156,6 +1244,59 @@ fn parse_compound_head(
                 return Ok(arena.mk_bool(func == &ctor));
             }
             Ok(arena.intern_term(Term::Tester { ctor, arg }, arena.bool_sort))
+        }
+        // `((_ extract hi lo) x)`
+        "_" if head_list.len() == 4 && head_list[1].as_atom() == Some("extract") => {
+            check_arity("_ extract", args_sexp, 1)?;
+            let hi: u32 = head_list[2]
+                .as_atom()
+                .and_then(|s| s.parse().ok())
+                .ok_or("extract hi must be u32")?;
+            let lo: u32 = head_list[3]
+                .as_atom()
+                .and_then(|s| s.parse().ok())
+                .ok_or("extract lo must be u32")?;
+            let arg = parse_term(arena, &args_sexp[0], env)?;
+            let Sort::BitVec(in_w) = *arena.sort(arena.term_sort(arg)) else {
+                return Err("extract expects BitVec arg".to_owned());
+            };
+            if hi < lo || hi >= in_w {
+                return Err(format!("invalid extract [{hi}:{lo}] on BitVec({in_w})"));
+            }
+            let out_w = hi - lo + 1;
+            let sort = arena.intern_sort(Sort::BitVec(out_w));
+            Ok(arena.intern_term(
+                Term::BvUnary { op: BvUnaryOp::Extract { hi, lo }, arg, width: out_w },
+                sort,
+            ))
+        }
+        // `((_ zero_extend k) x)` / `((_ sign_extend k) x)` / `((_ rotate_left k) x)` /
+        // `((_ rotate_right k) x)` / `((_ repeat k) x)`
+        "_" if head_list.len() == 3
+            && matches!(
+                head_list[1].as_atom(),
+                Some("zero_extend" | "sign_extend" | "rotate_left" | "rotate_right" | "repeat")
+            ) =>
+        {
+            check_arity("indexed bv op", args_sexp, 1)?;
+            let k: u32 = head_list[2]
+                .as_atom()
+                .and_then(|s| s.parse().ok())
+                .ok_or("bv indexed op parameter must be u32")?;
+            let arg = parse_term(arena, &args_sexp[0], env)?;
+            let Sort::BitVec(in_w) = *arena.sort(arena.term_sort(arg)) else {
+                return Err("indexed bv op expects BitVec arg".to_owned());
+            };
+            let (op, out_w) = match head_list[1].as_atom().unwrap() {
+                "zero_extend" => (BvUnaryOp::ZeroExtend(k), in_w + k),
+                "sign_extend" => (BvUnaryOp::SignExtend(k), in_w + k),
+                "rotate_left" => (BvUnaryOp::RotateLeft(k), in_w),
+                "rotate_right" => (BvUnaryOp::RotateRight(k), in_w),
+                "repeat" => (BvUnaryOp::Repeat(k), in_w * k),
+                _ => unreachable!(),
+            };
+            let sort = arena.intern_sort(Sort::BitVec(out_w));
+            Ok(arena.intern_term(Term::BvUnary { op, arg, width: out_w }, sort))
         }
         // `((_ map op) a b)`
         "_" if head_list.len() == 3 && head_list[1].as_atom() == Some("map") => {

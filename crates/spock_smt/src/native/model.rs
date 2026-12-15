@@ -18,6 +18,7 @@ pub enum ModelVal {
     Bool(bool),
     Int(BigInt),
     Real(BigRat),
+    Bv { value: BigInt, width: u32 },
     Str(String),
     Seq(SortId, Vec<ModelVal>),
     Uninterpreted(String),
@@ -62,6 +63,7 @@ impl ModelVal {
                     mag
                 }
             }
+            ModelVal::Bv { value, width } => Sexp::Atom(value.to_bv_smt2(*width)),
             ModelVal::Str(s) => Sexp::Atom(encode_smt_string_atom(s)),
             ModelVal::Seq(elem_sort, elems) => {
                 if elems.is_empty() {
@@ -440,11 +442,26 @@ impl Model {
         model
     }
 
+    /// Installs bit-blasted `BitVec` term values into `term_vals` and `var_vals`.
+    pub fn apply_bv_values(
+        &mut self,
+        arena: &TermArena,
+        bv_vals: &FxHashMap<TermId, (BigInt, u32)>,
+    ) {
+        for (&tid, (val, width)) in bv_vals {
+            let mv = ModelVal::Bv { value: val.clone(), width: *width };
+            self.term_vals.insert(tid, mv.clone());
+            if let Term::Var { name, .. } = arena.term(tid) {
+                self.var_vals.insert(name.clone(), mv);
+            }
+        }
+    }
+
     /// Installs pointwise-defined lambda interpretations `(var, var_sort, body_term)` onto
     /// specified array EUF classes, updating `term_vals`, `var_vals`, and enclosing structs/stores.
     pub fn apply_defined_arrays(
         &mut self,
-        arena: &TermArena,
+        arena: &mut TermArena,
         euf: &EufSolver,
         arrays: &ArrayTheory,
         defined: &FxHashMap<NodeId, (String, SortId, TermId)>,
@@ -493,6 +510,58 @@ impl Model {
                     );
                     changed = true;
                 }
+            }
+            let orig_terms = arena.num_terms();
+            for tid_raw in 0..orig_terms {
+                let tid = TermId(tid_raw as u32);
+                let (op, args, sort) = match arena.term(tid) {
+                    Term::MapArray { op, args, sort } => (op.clone(), args.clone(), *sort),
+                    _ => continue,
+                };
+                let Some(node) = euf.node_of(tid) else {
+                    continue;
+                };
+                let map_root = euf.find(node);
+                if root_lambdas.contains_key(&map_root) {
+                    continue;
+                }
+                let touches_lambda = args.iter().any(|&a| {
+                    euf.node_of(a).is_some_and(|an| root_lambdas.contains_key(&euf.find(an)))
+                });
+                let self_cycle = args.iter().any(|&a| {
+                    euf.node_of(a).is_some_and(|an| euf.find(an) == map_root)
+                });
+                if !touches_lambda || self_cycle {
+                    continue;
+                }
+                let Sort::Array(ksort, _) = *arena.sort(sort) else {
+                    continue;
+                };
+                let vname = format!("__map_k_{tid_raw}");
+                let k_var = arena.mk_var(vname.clone(), ksort);
+                let sels: Vec<TermId> = args.iter().map(|&a| arena.mk_select(a, k_var)).collect();
+                let body_term = match op.as_str() {
+                    "not" if sels.len() == 1 => arena.mk_not(sels[0]),
+                    "and" => arena.mk_and(sels),
+                    "or" => arena.mk_or(sels),
+                    "=>" if sels.len() == 2 => arena.mk_implies(sels[0], sels[1]),
+                    "xor" if sels.len() == 2 => {
+                        arena.intern_term(Term::Xor(sels[0], sels[1]), arena.bool_sort)
+                    }
+                    _ => continue,
+                };
+                root_lambdas.insert(
+                    map_root,
+                    ModelVal::Lambda {
+                        sort,
+                        var: vname,
+                        var_sort: ksort,
+                        body_term,
+                        body_sexp: Sexp::Atom("false".to_owned()),
+                        overrides: Vec::new(),
+                    },
+                );
+                changed = true;
             }
         }
         // Install lambdas first so `term_to_lambda_sexp` can beta-reduce nested defined arrays!
@@ -958,20 +1027,60 @@ impl Model {
                 }
                 false
             }
-            (ModelVal::Lambda { sort, .. }, ModelVal::Array { .. })
-            | (ModelVal::Array { sort, .. }, ModelVal::Lambda { .. }) => {
-                if let Sort::Array(key_sort, _) = *arena.sort(*sort)
-                    && let Some(dom) = self.finite_domain_vals(arena, key_sort, 64)
-                {
-                    return dom.iter().all(|k| {
-                        self.val_eq(
-                            arena,
-                            &self.eval_array_select(arena, a, k),
-                            &self.eval_array_select(arena, b, k),
-                        )
-                    });
+            (ModelVal::Lambda { sort, var, var_sort, body_term, overrides, .. }, ModelVal::Array { default, entries, .. })
+            | (ModelVal::Array { sort, default, entries, .. }, ModelVal::Lambda { var, var_sort, body_term, overrides, .. }) => {
+                if let Sort::Array(key_sort, val_sort) = *arena.sort(*sort) {
+                    if let Some(dom) = self.finite_domain_vals(arena, key_sort, 64) {
+                        return dom.iter().all(|k| {
+                            self.val_eq(
+                                arena,
+                                &self.eval_array_select(arena, a, k),
+                                &self.eval_array_select(arena, b, k),
+                            )
+                        });
+                    }
+                    // Bounded integer Boolean-set lambda `(lambda ((x Int)) (and (<= lo x) (<= x hi) ...))`:
+                    // provably `false` outside `[lo, hi]`, so exact equality with a finite `Array`
+                    // reduces to `default == false` plus pointwise checks on `[lo, hi]` and all entries!
+                    if *var_sort == arena.int_sort
+                        && val_sort == arena.bool_sort
+                        && let Some((lo, hi)) =
+                            crate::native::quant::extract_int_range_bounds(arena, var, *body_term, false)
+                        && lo <= hi
+                        && let Some(span) = hi.sub_ref(&lo).to_i64()
+                        && (0..=64).contains(&span)
+                    {
+                        if **default != ModelVal::Bool(false) {
+                            return false;
+                        }
+                        let mut cur = lo;
+                        while cur <= hi {
+                            let kv = ModelVal::Int(cur.clone());
+                            if !self.val_eq(
+                                arena,
+                                &self.eval_array_select(arena, a, &kv),
+                                &self.eval_array_select(arena, b, &kv),
+                            ) {
+                                return false;
+                            }
+                            cur = cur.add_ref(&BigInt::ONE);
+                        }
+                        for (k, _) in entries.iter().chain(overrides.iter()) {
+                            if !self.val_eq(
+                                arena,
+                                &self.eval_array_select(arena, a, k),
+                                &self.eval_array_select(arena, b, k),
+                            ) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
                 }
                 false
+            }
+            (ModelVal::Seq(_, s1), ModelVal::Seq(_, s2)) => {
+                s1.len() == s2.len() && s1.iter().zip(s2).all(|(x, y)| self.val_eq(arena, x, y))
             }
             (
                 ModelVal::Datatype { ctor: c1, args: a1 },
@@ -1246,6 +1355,50 @@ impl Model {
                     _ => ModelVal::Bool(false),
                 }
             }
+            Term::BvConst { value, width } => ModelVal::Bv { value: value.clone(), width: *width },
+            Term::BvUnary { op, arg, width } => {
+                let (v, in_w) = match self.eval_with_env(arena, *arg, env) {
+                    ModelVal::Bv { value, width } => (value, width),
+                    _ => (BigInt::ZERO, *width),
+                };
+                ModelVal::Bv {
+                    value: crate::native::bv::eval_bv_unary(*op, &v, in_w, *width),
+                    width: *width,
+                }
+            }
+            Term::BvBinary { op, lhs, rhs, width } => {
+                let (lv, lw) = match self.eval_with_env(arena, *lhs, env) {
+                    ModelVal::Bv { value, width } => (value, width),
+                    _ => (BigInt::ZERO, *width),
+                };
+                let (rv, rw) = match self.eval_with_env(arena, *rhs, env) {
+                    ModelVal::Bv { value, width } => (value, width),
+                    _ => (BigInt::ZERO, *width),
+                };
+                ModelVal::Bv {
+                    value: crate::native::bv::eval_bv_binary(*op, &lv, lw, &rv, rw, *width),
+                    width: *width,
+                }
+            }
+            Term::BvCmp { op, lhs, rhs } => {
+                let (lv, lw) = match self.eval_with_env(arena, *lhs, env) {
+                    ModelVal::Bv { value, width } => (value, width),
+                    _ => (BigInt::ZERO, 1),
+                };
+                let (rv, _) = match self.eval_with_env(arena, *rhs, env) {
+                    ModelVal::Bv { value, width } => (value, width),
+                    _ => (BigInt::ZERO, lw),
+                };
+                let b = crate::native::bv::eval_bv_cmp(*op, &lv, &rv, lw);
+                if *op == crate::native::ast::BvCmpOp::Comp {
+                    ModelVal::Bv {
+                        value: if b { BigInt::ONE } else { BigInt::ZERO },
+                        width: 1,
+                    }
+                } else {
+                    ModelVal::Bool(b)
+                }
+            }
             Term::Var { name, sort } => env
                 .get(name)
                 .cloned()
@@ -1470,6 +1623,11 @@ impl Model {
                 entries: Vec::new(),
             },
             Term::MapArray { op, args, sort } => {
+                if env.is_empty()
+                    && let Some(v) = self.term_vals.get(&term)
+                {
+                    return v.clone();
+                }
                 let arg_arrs: Vec<ModelVal> =
                     args.iter().map(|&a| self.eval_with_env(arena, a, env)).collect();
                 let defaults: Vec<ModelVal> = arg_arrs
@@ -1541,6 +1699,27 @@ impl Model {
                     .get(&term)
                     .cloned()
                     .unwrap_or_else(|| default_val_for_sort(arena, *sort))
+            }
+            Term::Lambda { vars, body, sort } if vars.len() == 1 => {
+                if let Some(v) = self.term_vals.get(&term) {
+                    return v.clone();
+                }
+                let (var, var_sort) = vars[0].clone();
+                let body_sexp = self.term_to_lambda_sexp(
+                    arena,
+                    *body,
+                    &var,
+                    &Sexp::Atom(var.clone()),
+                    0,
+                );
+                ModelVal::Lambda {
+                    sort: *sort,
+                    var,
+                    var_sort,
+                    body_term: *body,
+                    body_sexp,
+                    overrides: Vec::new(),
+                }
             }
             _ => self
                 .term_vals
@@ -1745,7 +1924,12 @@ pub fn term_contains_var(arena: &TermArena, t: TermId, var_name: &str) -> bool {
             | Term::ToInt(a)
             | Term::IsInt(a)
             | Term::Tester { arg: a, .. }
-            | Term::ConstArray { value: a, .. } => stack.push(*a),
+            | Term::ConstArray { value: a, .. }
+            | Term::SeqUnit(a, _)
+            | Term::SeqLen(a)
+            | Term::StrFromCode(a)
+            | Term::StrToCode(a)
+            | Term::StrInCharRanges { str_term: a, .. } => stack.push(*a),
             Term::Xor(a, b)
             | Term::Implies(a, b)
             | Term::Eq(a, b)
@@ -1756,11 +1940,18 @@ pub fn term_contains_var(arena: &TermArena, t: TermId, var_name: &str) -> bool {
             | Term::RealDiv(a, b)
             | Term::IntDiv(a, b)
             | Term::IntMod(a, b)
-            | Term::Select(a, b) => {
+            | Term::Select(a, b)
+            | Term::SeqConcat(a, b)
+            | Term::SeqNth(a, b)
+            | Term::StrPrefixOf(a, b)
+            | Term::StrSuffixOf(a, b)
+            | Term::StrContains(a, b)
+            | Term::StrLt(a, b)
+            | Term::StrLe(a, b) => {
                 stack.push(*a);
                 stack.push(*b);
             }
-            Term::Ite(a, b, c) | Term::Store(a, b, c) => {
+            Term::Ite(a, b, c) | Term::Store(a, b, c) | Term::SeqExtract(a, b, c) => {
                 stack.push(*a);
                 stack.push(*b);
                 stack.push(*c);
@@ -1802,7 +1993,12 @@ fn contains_quantifier(arena: &TermArena, t: TermId) -> bool {
             | Term::ToInt(a)
             | Term::IsInt(a)
             | Term::Tester { arg: a, .. }
-            | Term::ConstArray { value: a, .. } => stack.push(*a),
+            | Term::ConstArray { value: a, .. }
+            | Term::SeqUnit(a, _)
+            | Term::SeqLen(a)
+            | Term::StrFromCode(a)
+            | Term::StrToCode(a)
+            | Term::StrInCharRanges { str_term: a, .. } => stack.push(*a),
             Term::Xor(a, b)
             | Term::Implies(a, b)
             | Term::Eq(a, b)
@@ -1813,11 +2009,18 @@ fn contains_quantifier(arena: &TermArena, t: TermId) -> bool {
             | Term::RealDiv(a, b)
             | Term::IntDiv(a, b)
             | Term::IntMod(a, b)
-            | Term::Select(a, b) => {
+            | Term::Select(a, b)
+            | Term::SeqConcat(a, b)
+            | Term::SeqNth(a, b)
+            | Term::StrPrefixOf(a, b)
+            | Term::StrSuffixOf(a, b)
+            | Term::StrContains(a, b)
+            | Term::StrLt(a, b)
+            | Term::StrLe(a, b) => {
                 stack.push(*a);
                 stack.push(*b);
             }
-            Term::Ite(a, b, c) | Term::Store(a, b, c) => {
+            Term::Ite(a, b, c) | Term::Store(a, b, c) | Term::SeqExtract(a, b, c) => {
                 stack.push(*a);
                 stack.push(*b);
                 stack.push(*c);
@@ -2286,6 +2489,7 @@ fn default_val_rec(arena: &TermArena, sort: SortId, depth: u32) -> ModelVal {
         Sort::Bool => ModelVal::Bool(false),
         Sort::Int => ModelVal::Int(BigInt::ZERO),
         Sort::Real => ModelVal::Real(BigRat::ZERO),
+        Sort::BitVec(w) => ModelVal::Bv { value: BigInt::ZERO, width: w },
         Sort::String => ModelVal::Str(String::new()),
         Sort::Seq(e) => ModelVal::Seq(e, Vec::new()),
         Sort::Uninterpreted(name) => ModelVal::Uninterpreted(format!("{name}!val!0")),
@@ -2320,6 +2524,5 @@ fn default_val_rec(arena: &TermArena, sort: SortId, depth: u32) -> ModelVal {
                 ModelVal::Uninterpreted(format!("{dt_name}!val!0"))
             }
         }
-        _ => ModelVal::Int(BigInt::ZERO),
     }
 }

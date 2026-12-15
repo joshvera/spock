@@ -346,6 +346,59 @@ impl BigInt {
         Ok(Self::from_limbs(neg, limbs))
     }
 
+    /// Returns bit `idx` (0 = LSB) of the non-negative magnitude of `self`.
+    pub fn bit(&self, idx: u32) -> bool {
+        let limb_idx = (idx / 32) as usize;
+        let bit_off = idx % 32;
+        match self {
+            Self::Small(v) => {
+                let mag = v.unsigned_abs();
+                if idx >= 64 { false } else { ((mag >> idx) & 1) != 0 }
+            }
+            Self::Big { limbs, .. } => {
+                limbs.get(limb_idx).is_some_and(|&w| ((w >> bit_off) & 1) != 0)
+            }
+        }
+    }
+
+    /// Constructs a non-negative `BigInt` from little-endian bits (`bits[0]` = LSB).
+    pub fn from_bits_lsb(bits: &[bool]) -> Self {
+        let num_limbs = bits.len().div_ceil(32);
+        let mut limbs = vec![0u32; num_limbs];
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                limbs[i / 32] |= 1u32 << (i % 32);
+            }
+        }
+        Self::from_limbs(false, limbs)
+    }
+
+    /// Formats a bitvector value of `width` bits as `#x...` (if `width % 4 == 0`) or `#b...`.
+    pub fn to_bv_smt2(&self, width: u32) -> String {
+        if width > 0 && width.is_multiple_of(4) {
+            let mut s = String::with_capacity(2 + (width / 4) as usize);
+            s.push_str("#x");
+            for nibble in (0..(width / 4)).rev() {
+                let base = nibble * 4;
+                let mut val = 0u8;
+                for b in 0..4 {
+                    if self.bit(base + b) {
+                        val |= 1 << b;
+                    }
+                }
+                s.push(char::from(if val < 10 { b'0' + val } else { b'a' + (val - 10) }));
+            }
+            s
+        } else {
+            let mut s = String::with_capacity(2 + width as usize);
+            s.push_str("#b");
+            for i in (0..width).rev() {
+                s.push(if self.bit(i) { '1' } else { '0' });
+            }
+            s
+        }
+    }
+
     /// Formats as SMT-LIB2 integer literal: non-negative `42`, negative `(- 42)`.
     pub fn to_smt2(&self) -> String {
         if self.is_neg() {

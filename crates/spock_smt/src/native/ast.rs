@@ -87,6 +87,56 @@ pub struct DefinedFun {
     pub body: RawSexp,
 }
 
+/// Unary / indexed fixed-width bit-vector operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BvUnaryOp {
+    Not,
+    Neg,
+    Extract { hi: u32, lo: u32 },
+    ZeroExtend(u32),
+    SignExtend(u32),
+    RotateLeft(u32),
+    RotateRight(u32),
+    Repeat(u32),
+}
+
+/// Binary fixed-width bit-vector operator returning a bit-vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BvBinOp {
+    And,
+    Or,
+    Xor,
+    Nand,
+    Nor,
+    Xnor,
+    Add,
+    Sub,
+    Mul,
+    Udiv,
+    Urem,
+    Sdiv,
+    Srem,
+    Smod,
+    Shl,
+    Lshr,
+    Ashr,
+    Concat,
+}
+
+/// Binary fixed-width bit-vector comparison returning `Bool` (or `(_ BitVec 1)` for `Comp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BvCmpOp {
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+    Comp,
+}
+
 /// Hash-consed SMT-LIB2 term.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Term {
@@ -123,6 +173,11 @@ pub enum Term {
     ToReal(TermId),
     ToInt(TermId),
     IsInt(TermId),
+
+    // Theory of Fixed-Size Bit-Vectors (`QF_BV`)
+    BvUnary { op: BvUnaryOp, arg: TermId, width: u32 },
+    BvBinary { op: BvBinOp, lhs: TermId, rhs: TermId, width: u32 },
+    BvCmp { op: BvCmpOp, lhs: TermId, rhs: TermId },
 
     // Theory of Arrays
     Select(TermId, TermId),

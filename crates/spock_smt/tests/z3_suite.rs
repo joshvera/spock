@@ -435,6 +435,59 @@ fn z3_regressions_quantifiers_mbqi_and_incremental() {
     );
 }
 
+#[test]
+fn z3_regressions_qf_bv_and_ufbv() {
+    // 1. Two's complement arithmetic, overflow, shifts, extract/concat/extend, div/rem/smod
+    assert_smt2_matches_z3(
+        "qf_bv_identities_and_div0",
+        r#"
+        (declare-const x (_ BitVec 8))
+        (declare-const y (_ BitVec 8))
+        (assert (not (= (bvadd x (bvneg x)) #x00)))
+        (check-sat)
+        (reset-assertions)
+        (assert (not (= (bvudiv x #x00) #xff)))
+        (check-sat)
+        (reset-assertions)
+        (assert (not (= (bvurem x #x00) x)))
+        (check-sat)
+        (reset-assertions)
+        (assert (bvugt y #x00))
+        (assert (not (= (bvadd (bvmul (bvudiv x y) y) (bvurem x y)) x)))
+        (check-sat)
+        (reset-assertions)
+        (assert (= ((_ extract 7 4) (concat #xa #x5)) #xa))
+        (assert (= ((_ rotate_left 2) #b1001) #b0110))
+        (assert (= ((_ sign_extend 4) #x8) #xf8))
+        (assert (= ((_ zero_extend 4) #x8) #x08))
+        (assert (= (bvcomp #x05 #x05) #b1))
+        (assert (bvslt #x80 #x7f))
+        (assert (bvugt #x80 #x7f))
+        (check-sat)
+        "#,
+        &["unsat", "unsat", "unsat", "unsat", "sat"],
+    );
+
+    // 2. QF_UFBV: EUF congruence combined with BitVec equality (MBTC!)
+    assert_smt2_matches_z3(
+        "qf_ufbv_congruence_mbtc",
+        r#"
+        (declare-fun f ((_ BitVec 8)) (_ BitVec 8))
+        (declare-const a (_ BitVec 8))
+        (declare-const b (_ BitVec 8))
+        (assert (= (bvadd a #x01) (bvadd b #x01)))
+        (assert (not (= (f a) (f b))))
+        (check-sat)
+        (reset-assertions)
+        (assert (= (f (bvand a #x0f)) #x42))
+        (assert (= a #x13))
+        (assert (not (= (f #x03) #x42)))
+        (check-sat)
+        "#,
+        &["unsat", "unsat"],
+    );
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -643,6 +696,39 @@ fn z3_seeded_multitheory_differential_fuzzer() {
              (pop 1)\n"
         ));
         scripts.push((format!("fuzz_qf_dt_inc_{i}"), s, false));
+    }
+
+    // Track 7: 30 QF_BV formulas (8-bit arithmetic, bitwise, shifts, signed/unsigned cmp, div/rem)
+    let bvars = ["b0", "b1", "b2", "b3"];
+    for i in 0..30 {
+        let mut s = String::from(
+            "(declare-const b0 (_ BitVec 8))(declare-const b1 (_ BitVec 8))\n\
+             (declare-const b2 (_ BitVec 8))(declare-const b3 (_ BitVec 8))\n",
+        );
+        let mk_bv = |rng: &mut Rng| -> String {
+            let v1 = *rng.pick(&bvars);
+            let v2 = *rng.pick(&bvars);
+            let c = rng.range(0, 255);
+            match rng.range(0, 8) {
+                0 => v1.to_owned(),
+                1 => format!("(bvadd {v1} {v2})"),
+                2 => format!("(bvsub {v1} #x{c:02x})"),
+                3 => format!("(bvand {v1} (bvor {v2} #x{c:02x}))"),
+                4 => format!("(bvxor {v1} (bvneg {v2}))"),
+                5 => format!("(bvshl {v1} #x{:02x})", rng.range(0, 4)),
+                6 => format!("(bvashr {v1} #x{:02x})", rng.range(0, 4)),
+                7 => format!("(bvmul {v1} #x{:02x})", rng.range(1, 7)),
+                _ => format!("(bvurem {v1} (bvor {v2} #x01))"),
+            }
+        };
+        for _ in 0..rng.range(3, 6) {
+            let a = mk_bv(&mut rng);
+            let b = mk_bv(&mut rng);
+            let cmp = *rng.pick(&["=", "bvult", "bvule", "bvslt", "bvsle", "bvsge"]);
+            s.push_str(&format!("(assert ({cmp} {a} {b}))\n"));
+        }
+        s.push_str("(check-sat)\n");
+        scripts.push((format!("fuzz_qf_bv_{i}"), s, true));
     }
 
     let mut total_checks = 0usize;

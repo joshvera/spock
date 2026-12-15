@@ -197,6 +197,20 @@ fn subst_rec(
             let sl = subst_rec(arena, l, subst, memo);
             arena.mk_seq_extract(ss, so, sl)
         }
+        Term::BvUnary { op, arg, width } => {
+            let sa = subst_rec(arena, arg, subst, memo);
+            arena.intern_term(Term::BvUnary { op, arg: sa, width }, sort)
+        }
+        Term::BvBinary { op, lhs, rhs, width } => {
+            let sl = subst_rec(arena, lhs, subst, memo);
+            let sr = subst_rec(arena, rhs, subst, memo);
+            arena.intern_term(Term::BvBinary { op, lhs: sl, rhs: sr, width }, sort)
+        }
+        Term::BvCmp { op, lhs, rhs } => {
+            let sl = subst_rec(arena, lhs, subst, memo);
+            let sr = subst_rec(arena, rhs, subst, memo);
+            arena.intern_term(Term::BvCmp { op, lhs: sl, rhs: sr }, sort)
+        }
         Term::StrFromCode(c) => {
             let sc = subst_rec(arena, c, subst, memo);
             arena.intern_term(Term::StrFromCode(sc), sort)
@@ -438,7 +452,7 @@ pub fn try_expand_finite_quantifier(
 /// Extracts tight constant integer bounds `(lo, hi)` (`lo <= v <= hi`) from a guarded body:
 /// - For `forall`: `(=> (and (<= lo v) (<= v hi) ...) rest)`
 /// - For `exists`: `(and (<= lo v) (<= v hi) ...)`
-fn extract_int_range_bounds(
+pub(crate) fn extract_int_range_bounds(
     arena: &TermArena,
     var_name: &str,
     body: TermId,
@@ -715,7 +729,9 @@ impl QuantTheory {
                 continue;
             }
             let var_names: FxHashSet<&str> = q.vars.iter().map(|(n, _)| n.as_str()).collect();
+            let mut pat_ground_cache: FxHashMap<TermId, bool> = FxHashMap::default();
             let mut candidate_substs: Vec<FxHashMap<String, TermId>> = Vec::new();
+            let mut ematch_steps: usize = 0;
 
             // 1. Trigger-based E-matching modulo EUF.
             for pat_group in &q.triggers {
@@ -732,24 +748,68 @@ impl QuantTheory {
                         &ground_by_sort,
                     );
                     let mut next = Vec::new();
+                    let mut seen_cand_sigs: FxHashSet<(Option<NodeId>, Option<NodeId>, Option<NodeId>)> =
+                        FxHashSet::default();
+                    let mut uniq_cands: Vec<TermId> = Vec::with_capacity(cands.len());
+                    for &g in &cands {
+                        let sig = match arena.term(g) {
+                            Term::Select(a, i) | Term::SeqNth(a, i) => (
+                                euf.node_of(*a).map(|n| euf.find(n)),
+                                euf.node_of(*i).map(|n| euf.find(n)),
+                                None,
+                            ),
+                            Term::Store(a, i, v) => (
+                                euf.node_of(*a).map(|n| euf.find(n)),
+                                euf.node_of(*i).map(|n| euf.find(n)),
+                                euf.node_of(*v).map(|n| euf.find(n)),
+                            ),
+                            Term::Tester { arg, .. } => (
+                                euf.node_of(*arg).map(|n| euf.find(n)),
+                                None,
+                                None,
+                            ),
+                            Term::App { args, .. } if args.len() <= 3 => (
+                                args.first().and_then(|t| euf.node_of(*t)).map(|n| euf.find(n)),
+                                args.get(1).and_then(|t| euf.node_of(*t)).map(|n| euf.find(n)),
+                                args.get(2).and_then(|t| euf.node_of(*t)).map(|n| euf.find(n)),
+                            ),
+                            _ => {
+                                uniq_cands.push(g);
+                                continue;
+                            }
+                        };
+                        if seen_cand_sigs.insert(sig) {
+                            uniq_cands.push(g);
+                        }
+                    }
                     for env in &partial {
-                        for &g in &cands {
-                            for merged in ematch_term(arena, euf, pat, g, &var_names, env, true) {
+                        for &g in &uniq_cands {
+                            for merged in ematch_term(
+                                arena,
+                                euf,
+                                pat,
+                                g,
+                                &var_names,
+                                env,
+                                true,
+                                &mut pat_ground_cache,
+                                &mut ematch_steps,
+                            ) {
                                 next.push(merged);
                                 if next.len() >= 128 {
                                     break;
                                 }
                             }
-                            if next.len() >= 128 {
+                            if next.len() >= 128 || ematch_steps >= 32_768 {
                                 break;
                             }
                         }
-                        if next.len() >= 128 {
+                        if next.len() >= 128 || ematch_steps >= 32_768 {
                             break;
                         }
                     }
                     partial = next;
-                    if partial.is_empty() {
+                    if partial.is_empty() || ematch_steps >= 32_768 {
                         break;
                     }
                 }
@@ -846,6 +906,10 @@ pub fn model_val_to_term(
         ModelVal::Bool(b) => Some(arena.mk_bool(*b)),
         ModelVal::Int(n) => Some(arena.mk_int(n.clone())),
         ModelVal::Real(r) => Some(arena.mk_real(r.clone())),
+        ModelVal::Bv { value, width } => {
+            let bvs = arena.intern_sort(Sort::BitVec(*width));
+            Some(arena.intern_term(Term::BvConst { value: value.clone(), width: *width }, bvs))
+        }
         ModelVal::Str(s) => Some(arena.mk_str(s.clone())),
         ModelVal::Seq(esort, elems) => {
             let seq_sort = arena.intern_sort(Sort::Seq(*esort));
@@ -904,8 +968,26 @@ fn model_val_to_term_in_mbqi(
     model: &Model,
     uninterp_reps: &FxHashMap<String, TermId>,
 ) -> Option<TermId> {
+    thread_local! {
+        static MBQI_LAMBDA_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    struct DepthGuard;
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            MBQI_LAMBDA_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
     match val {
         ModelVal::Lambda { sort: asort, var, var_sort, body_term, overrides, .. } => {
+            let depth = MBQI_LAMBDA_DEPTH.with(|d| {
+                let cur = d.get();
+                d.set(cur + 1);
+                cur
+            });
+            let _guard = DepthGuard;
+            if depth >= 16 {
+                return None;
+            }
             let mut inner_bound = FxHashMap::default();
             let vterm = arena.mk_var(var.clone(), *var_sort);
             inner_bound.insert(var.clone(), vterm);
@@ -1276,6 +1358,23 @@ fn mbqi_subst_rec(
             arena.intern_term(Term::Tester { ctor, arg: sa }, sort)
         }
         Term::App { func, args, sort: asort } => {
+            // Fast path: if this application mentions no bound variables and has a scalar sort,
+            // evaluate it directly in `model` instead of expanding an entire enclosing struct.
+            if matches!(
+                arena.sort(asort),
+                Sort::Bool | Sort::Int | Sort::Real | Sort::String | Sort::Uninterpreted(_)
+            ) {
+                let bound_names: FxHashSet<&str> = bound_vars.keys().map(String::as_str).collect();
+                let mut free_vars = FxHashSet::default();
+                collect_free_bound_vars(arena, term, &bound_names, &mut free_vars);
+                if free_vars.is_empty() {
+                    let val = model.eval(arena, term);
+                    if let Some(t) = model_val_to_term(arena, &val, asort, uninterp_reps) {
+                        memo.insert(term, t);
+                        return Some(t);
+                    }
+                }
+            }
             // Constructors and selectors stay symbolic; uninterpreted functions expand to an
             // ITE chain over their finite model table!
             let mut sargs = Vec::with_capacity(args.len());
@@ -1681,6 +1780,7 @@ fn candidate_ground_terms_for_pattern(
 /// When `top_level` is true, matches `pat`'s head directly against `ground` (since `ematch_round`
 /// already iterates over every candidate ground term); when false (sub-pattern), explores all
 /// members of `ground`'s EUF equivalence class.
+#[allow(clippy::too_many_arguments)]
 fn ematch_term(
     arena: &TermArena,
     euf: &EufSolver,
@@ -1689,7 +1789,15 @@ fn ematch_term(
     var_names: &FxHashSet<&str>,
     env: &FxHashMap<String, TermId>,
     top_level: bool,
+    pat_ground_cache: &mut FxHashMap<TermId, bool>,
+    steps: &mut usize,
 ) -> Vec<FxHashMap<String, TermId>> {
+    const MAX_EMATCH_STEPS: usize = 32_768;
+    const MAX_RESULTS: usize = 16;
+    if *steps >= MAX_EMATCH_STEPS {
+        return Vec::new();
+    }
+    *steps += 1;
     if arena.term_sort(pat) != arena.term_sort(ground) {
         return Vec::new();
     }
@@ -1708,10 +1816,13 @@ fn ematch_term(
         return vec![next];
     }
 
-    // If `pat` is ground (contains no bound vars), compare modulo EUF!
-    let mut pat_vars = FxHashSet::default();
-    collect_free_bound_vars(arena, pat, var_names, &mut pat_vars);
-    if pat_vars.is_empty() {
+    // If `pat` is ground (contains no bound vars), compare modulo EUF (cached O(1))!
+    let is_ground = *pat_ground_cache.entry(pat).or_insert_with(|| {
+        let mut pat_vars = FxHashSet::default();
+        collect_free_bound_vars(arena, pat, var_names, &mut pat_vars);
+        pat_vars.is_empty()
+    });
+    if is_ground {
         let eq = match (euf.node_of(pat), euf.node_of(ground)) {
             (Some(na), Some(nb)) => euf.are_equal(na, nb),
             _ => pat == ground,
@@ -1719,39 +1830,143 @@ fn ematch_term(
         return if eq { vec![env.clone()] } else { Vec::new() };
     }
 
-    let members: Vec<TermId> = if top_level {
-        vec![ground]
-    } else if let Some(gn) = euf.node_of(ground) {
-        euf.class_members(gn).iter().map(|&m| euf.term_of(m)).collect()
-    } else {
-        vec![ground]
-    };
-
     let mut results = Vec::new();
-    for m in members {
+    let single = [ground];
+    let member_nodes: &[NodeId] = if top_level {
+        &[]
+    } else if let Some(gn) = euf.node_of(ground) {
+        euf.class_members(gn)
+    } else {
+        &[]
+    };
+    let count = if member_nodes.is_empty() { 1 } else { member_nodes.len() };
+    let mut seen_sigs: FxHashSet<(Option<NodeId>, Option<NodeId>)> = FxHashSet::default();
+
+    for idx in 0..count {
+        if results.len() >= MAX_RESULTS || *steps >= MAX_EMATCH_STEPS {
+            break;
+        }
+        let m = if member_nodes.is_empty() { single[0] } else { euf.term_of(member_nodes[idx]) };
         match (arena.term(pat), arena.term(m)) {
             (Term::Select(pa, pi), Term::Select(ga, gi))
             | (Term::SeqNth(pa, pi), Term::SeqNth(ga, gi)) => {
-                for e1 in ematch_term(arena, euf, *pa, *ga, var_names, env, false) {
-                    results.extend(ematch_term(arena, euf, *pi, *gi, var_names, &e1, false));
+                let sig = (
+                    euf.node_of(*ga).map(|n| euf.find(n)),
+                    euf.node_of(*gi).map(|n| euf.find(n)),
+                );
+                if !top_level && !seen_sigs.insert(sig) {
+                    continue;
+                }
+                for e1 in ematch_term(
+                    arena,
+                    euf,
+                    *pa,
+                    *ga,
+                    var_names,
+                    env,
+                    false,
+                    pat_ground_cache,
+                    steps,
+                ) {
+                    for e2 in ematch_term(
+                        arena,
+                        euf,
+                        *pi,
+                        *gi,
+                        var_names,
+                        &e1,
+                        false,
+                        pat_ground_cache,
+                        steps,
+                    ) {
+                        results.push(e2);
+                        if results.len() >= MAX_RESULTS {
+                            return results;
+                        }
+                    }
+                    if *steps >= MAX_EMATCH_STEPS {
+                        return results;
+                    }
                 }
             }
             (Term::Store(pa, pi, pv), Term::Store(ga, gi, gv)) => {
-                for e1 in ematch_term(arena, euf, *pa, *ga, var_names, env, false) {
-                    for e2 in ematch_term(arena, euf, *pi, *gi, var_names, &e1, false) {
-                        results.extend(ematch_term(arena, euf, *pv, *gv, var_names, &e2, false));
+                for e1 in ematch_term(
+                    arena,
+                    euf,
+                    *pa,
+                    *ga,
+                    var_names,
+                    env,
+                    false,
+                    pat_ground_cache,
+                    steps,
+                ) {
+                    for e2 in ematch_term(
+                        arena,
+                        euf,
+                        *pi,
+                        *gi,
+                        var_names,
+                        &e1,
+                        false,
+                        pat_ground_cache,
+                        steps,
+                    ) {
+                        for e3 in ematch_term(
+                            arena,
+                            euf,
+                            *pv,
+                            *gv,
+                            var_names,
+                            &e2,
+                            false,
+                            pat_ground_cache,
+                            steps,
+                        ) {
+                            results.push(e3);
+                            if results.len() >= MAX_RESULTS {
+                                return results;
+                            }
+                        }
+                        if *steps >= MAX_EMATCH_STEPS {
+                            return results;
+                        }
                     }
                 }
             }
             (Term::App { func: pf, args: pa, .. }, Term::App { func: gf, args: ga, .. })
                 if pf == gf && pa.len() == ga.len() =>
             {
+                if !top_level && pa.len() <= 2 {
+                    let sig = (
+                        ga.first().and_then(|t| euf.node_of(*t)).map(|n| euf.find(n)),
+                        ga.get(1).and_then(|t| euf.node_of(*t)).map(|n| euf.find(n)),
+                    );
+                    if !seen_sigs.insert(sig) {
+                        continue;
+                    }
+                }
                 let mut envs = vec![env.clone()];
                 for (&p_arg, &g_arg) in pa.iter().zip(ga.iter()) {
                     let mut next = Vec::new();
                     for cur in &envs {
-                        next.extend(ematch_term(arena, euf, p_arg, g_arg, var_names, cur, false));
-                        if next.len() >= 32 {
+                        for matched in ematch_term(
+                            arena,
+                            euf,
+                            p_arg,
+                            g_arg,
+                            var_names,
+                            cur,
+                            false,
+                            pat_ground_cache,
+                            steps,
+                        ) {
+                            next.push(matched);
+                            if next.len() >= MAX_RESULTS {
+                                break;
+                            }
+                        }
+                        if next.len() >= MAX_RESULTS || *steps >= MAX_EMATCH_STEPS {
                             break;
                         }
                     }
@@ -1765,12 +1980,19 @@ fn ematch_term(
             (Term::Tester { ctor: pc, arg: pa }, Term::Tester { ctor: gc, arg: ga })
                 if pc == gc =>
             {
-                results.extend(ematch_term(arena, euf, *pa, *ga, var_names, env, false));
+                results.extend(ematch_term(
+                    arena,
+                    euf,
+                    *pa,
+                    *ga,
+                    var_names,
+                    env,
+                    false,
+                    pat_ground_cache,
+                    steps,
+                ));
             }
             _ => {}
-        }
-        if results.len() >= 32 {
-            break;
         }
     }
     results

@@ -455,8 +455,12 @@ impl LiaSolver {
         // Phase 3: Check exact concrete rational model for integrality of all `Int` variables.
         // First apply Z3-style `patch_int_vars`: move free/slack-compatible non-basic integer
         // variables to repair fractional basic integers or normalize fractional coefficients of
-        // unbounded variables so Gomory cuts fire immediately instead of drifting to infinity.
-        self.patch_int_vars();
+        // non-bound-pinned variables so GCD/Gomory cuts fire immediately instead of drifting.
+        if self.patch_int_vars()
+            && let Some(clause) = self.check_gcd_conflicts()
+        {
+            return Ok(ArithCheck::Conflict { clause, is_gcd: true });
+        }
         let model = self.compute_concrete_model();
         // Phase 3a: Try Gomory mixed-integer cuts on fractional basic integer variables first!
         // This cuts off fractional solutions in O(1) steps and eliminates infinite branch-and-bound
@@ -501,7 +505,7 @@ impl LiaSolver {
     ///    non-integer coefficient (e.g. `q = (1/4)*x - (1/4)*r` blocking Gomory cuts), pivot `x`
     ///    into the basis so `q` becomes non-basic with integer coefficient `4` and Gomory cuts
     ///    fire immediately.
-    fn patch_int_vars(&mut self) {
+    fn patch_int_vars(&mut self) -> bool {
         let mut norm_pivots = 0u32;
         for _round in 0..8 {
             let mut progress = false;
@@ -580,21 +584,32 @@ impl LiaSolver {
                     continue;
                 }
 
-                // (2) If an unbounded non-basic `Int` variable has a fractional coefficient
-                //     (blocking Gomory cuts), pivot it into the basis.
+                // (2) If a non-basic unfixed `Int` variable has a fractional coefficient
+                //     blocking GCD/Gomory cuts — either (a) strictly interior to its bounds, or
+                //     (b) a unit-numerator fraction `±1/d` (`d >= 2`) so pivoting it into the basis
+                //     strictly clears its denominator (`col = ±d*b + ...`) and prevents O(N)
+                //     Gomory ping-pong between coupled parity rows — pivot it into the basis.
                 if norm_pivots < 8 {
                     let candidate = row_terms.iter().find_map(|&(col, ref a_j)| {
                         let ci = col as usize;
                         if self.is_int[ci]
                             && !a_j.is_integer()
-                            && self.lower[ci].is_none()
-                            && self.upper[ci].is_none()
                             && self.vals[ci].delta.is_zero()
+                            && self.fixed_val(col).is_none()
                         {
-                            Some(col)
-                        } else {
-                            None
+                            let vc = &self.vals[ci].real;
+                            let at_lo = self.lower[ci]
+                                .as_ref()
+                                .is_some_and(|lo| lo.value.delta.is_zero() && &lo.value.real == vc);
+                            let at_up = self.upper[ci]
+                                .as_ref()
+                                .is_some_and(|up| up.value.delta.is_zero() && &up.value.real == vc);
+                            let unit_num = a_j.num().abs().is_one();
+                            if (!at_lo && !at_up) || unit_num {
+                                return Some(col);
+                            }
                         }
+                        None
                     });
                     if let Some(col) = candidate {
                         let cur_b = self.vals[b as usize].clone();
@@ -609,6 +624,7 @@ impl LiaSolver {
                 break;
             }
         }
+        norm_pivots > 0
     }
 
     /// Attempts to derive a sound Gomory mixed-integer cut from any basic integer row whose
@@ -640,6 +656,15 @@ impl LiaSolver {
 
             for &(col, ref a_j) in &row.terms {
                 let ci = col as usize;
+                // Gomory cut soundness requires EVERY non-basic `Int` variable in the row to
+                // currently hold an exact integer value (so `a_j * x_j` only contributes to the
+                // fractional part when `a_j` itself is fractional).
+                if self.is_int[ci]
+                    && (!self.vals[ci].delta.is_zero() || !self.vals[ci].real.is_integer())
+                {
+                    valid = false;
+                    break;
+                }
                 // Integer non-basic variable with integer coefficient contributes 0 to the cut
                 // regardless of whether it is at a bound or free/unbounded!
                 if self.is_int[ci] && a_j.is_integer() {
