@@ -13,7 +13,7 @@ fn fuzz_covers_all_archetypes_and_core_oracles_cleanly() {
             "x",
             "fuzz",
             "--count",
-            "16",
+            "20",
             "--seed",
             "0xC0FFEE",
             "--max-distinct",
@@ -23,6 +23,7 @@ fn fuzz_covers_all_archetypes_and_core_oracles_cleanly() {
             "--lint",
             "--lsp",
             "--migrate",
+            "--coverage",
             "--json",
         ])
         .output()
@@ -38,10 +39,12 @@ fn fuzz_covers_all_archetypes_and_core_oracles_cleanly() {
         .unwrap_or_else(|e| panic!("invalid JSON summary `{last_line}`: {e}"));
     assert_eq!(v["kind"], "summary");
     assert_eq!(v["findings"], 0);
-    assert!(v["models_checked"].as_u64().unwrap_or(0) >= 14, "summary: {v}");
+    assert!(v["models_checked"].as_u64().unwrap_or(0) >= 17, "summary: {v}");
     assert!(v["afl_edges"].as_u64().unwrap_or(0) > 100, "summary: {v}");
-    assert!(v["vm_checks"].as_u64().unwrap_or(0) >= 14, "summary: {v}");
-    assert!(v["fmt_checks"].as_u64().unwrap_or(0) >= 14, "summary: {v}");
-    assert!(v["lsp_checks"].as_u64().unwrap_or(0) >= 14, "summary: {v}");
-    assert!(v["migrate_checks"].as_u64().unwrap_or(0) >= 14, "summary: {v}");
+    assert!(v["vm_checks"].as_u64().unwrap_or(0) >= 17, "summary: {v}");
+    assert!(v["fmt_checks"].as_u64().unwrap_or(0) >= 17, "summary: {v}");
+    assert!(v["lsp_checks"].as_u64().unwrap_or(0) >= 17, "summary: {v}");
+    assert!(v["migrate_checks"].as_u64().unwrap_or(0) >= 17, "summary: {v}");
+    let sem_pct = v["semantic_coverage"]["pct"].as_f64().unwrap_or(0.0);
+    assert!(sem_pct >= 98.0, "expected >=98% semantic coverage, got {sem_pct}%: {v}");
 }

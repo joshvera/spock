@@ -25,6 +25,7 @@
 //!  10. Optional reverse migration (`--migrate`: `.spock` -> TLA+ / Quint) & live TLC parity (`--tlc`)
 //!  11. Optional `--lint` and `--lsp` (`spock_types::author`) panic checks.
 
+pub mod checklist;
 pub mod cov;
 pub mod mutate;
 pub mod synth;
@@ -45,6 +46,7 @@ use spock_smt::{ProveOptions, ProveOutcome, Solver, SymbolicOptions, SymbolicOut
 
 use crate::prove::SolverArg;
 
+use self::checklist::{SemanticChecklist, SemanticReport};
 use self::cov::{AflQueue, TraceBits};
 use self::mutate::{delta_shrink, metamorphic_equivalent, mutate_spec, parser_havoc, splice_specs};
 use self::synth::{NUM_ARCHETYPES, synthesize_spec};
@@ -162,6 +164,10 @@ pub struct FuzzArgs {
     #[arg(long)]
     pub no_sweep: bool,
 
+    /// Print the detailed semantic coverage scoreboard, including every uncovered IR/language item.
+    #[arg(long)]
+    pub coverage: bool,
+
     /// Emit JSON lines (one per bug found, plus a final summary object).
     #[arg(long)]
     pub json: bool,
@@ -238,6 +244,7 @@ struct FuzzSummary {
     afl_density_pct: f64,
     afl_corpus: usize,
     afl_favored: usize,
+    semantic_coverage: SemanticReport,
     findings: usize,
     elapsed_secs: f64,
 }
@@ -303,6 +310,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
     let mut rng = Rng::new(args.seed);
     let mut queue = AflQueue::default();
     let mut trace = TraceBits::default();
+    let mut checklist = SemanticChecklist::default();
 
     let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from(".spock-fuzz"));
 
@@ -333,6 +341,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
                 &args,
                 &out_dir,
                 &mut trace,
+                &mut checklist,
                 &mut summary,
                 &mut findings,
             );
@@ -461,6 +470,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
             &args,
             &out_dir,
             &mut trace,
+            &mut checklist,
             &mut summary,
             &mut findings,
         );
@@ -517,12 +527,14 @@ pub fn run(args: FuzzArgs) -> ExitCode {
     summary.afl_density_pct = (queue.bitmap_density_pct() * 100.0).round() / 100.0;
     summary.afl_corpus = queue.entries.len();
     summary.afl_favored = queue.favored_count();
+    summary.semantic_coverage = checklist.report();
     summary.elapsed_secs = started.elapsed().as_secs_f64();
 
     if args.json {
         println!("{}", serde_json::to_string(&summary).expect("serialize fuzz summary"));
     } else if !args.quiet || !findings.is_empty() {
         let term = crate::ui::Term::stdout();
+        let sc = &summary.semantic_coverage;
         if findings.is_empty() {
             println!(
                 "{} {} iterations, {} models checked | AFL {} edges ({:.2}%), {} buckets, {} corpus ({} favored) | vm {}, workers {}, reduce {}, fmt {}, trace {}, meta {}, gpu {}, smt {}, prove {}, lint {}, lsp {}, migrate {}, tlc {} in {:.2}s — 0 disagreements",
@@ -549,6 +561,31 @@ pub fn run(args: FuzzArgs) -> ExitCode {
                 summary.tlc_checks,
                 summary.elapsed_secs,
             );
+            println!(
+                "  semantic coverage: {}/{} ({:.1}%) — types {}/{}, exprs {}/{}, ops {}/{}, steps {}/{}, patterns {}/{}, builtins {}/{}, temporal {}/{}, model {}/{}",
+                sc.hit,
+                sc.total,
+                sc.pct,
+                sc.types.hit,
+                sc.types.total,
+                sc.exprs.hit,
+                sc.exprs.total,
+                sc.ops.hit,
+                sc.ops.total,
+                sc.steps.hit,
+                sc.steps.total,
+                sc.patterns.hit,
+                sc.patterns.total,
+                sc.builtins.hit,
+                sc.builtins.total,
+                sc.temporal.hit,
+                sc.temporal.total,
+                sc.model.hit,
+                sc.model.total,
+            );
+            if args.coverage {
+                print_missing_coverage(sc);
+            }
         } else {
             println!(
                 "{} {} finding(s) across {} iterations ({} models checked, {} AFL edges) in {:.2}s",
@@ -576,6 +613,24 @@ pub fn run(args: FuzzArgs) -> ExitCode {
     }
 
     if findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn print_missing_coverage(sc: &SemanticReport) {
+    let cats = [
+        ("types", &sc.types),
+        ("exprs", &sc.exprs),
+        ("ops", &sc.ops),
+        ("steps", &sc.steps),
+        ("patterns", &sc.patterns),
+        ("builtins", &sc.builtins),
+        ("temporal", &sc.temporal),
+        ("model", &sc.model),
+    ];
+    for (name, cat) in cats {
+        if !cat.missing.is_empty() {
+            println!("  uncovered {name} ({}): {}", cat.missing.len(), cat.missing.join(", "));
+        }
+    }
 }
 
 fn save_corpus_item(dir: &Path, id: usize, origin: &str, source: &str) {
@@ -714,6 +769,7 @@ fn fuzz_one_source(
     args: &FuzzArgs,
     out_dir: &Path,
     trace: &mut TraceBits,
+    checklist: &mut SemanticChecklist,
     summary: &mut FuzzSummary,
     findings: &mut Vec<FuzzFinding>,
 ) -> bool {
@@ -930,6 +986,7 @@ fn fuzz_one_source(
 
         any_lowered = true;
         trace.record_program(&program);
+        checklist.record_program(&program);
         summary.models_checked += 1;
 
         if let Some(bug) = check_program_differentially(
@@ -2208,6 +2265,7 @@ mod tests {
             fail_fast: true,
             no_shrink: true,
             no_sweep: false,
+            coverage: false,
             json: false,
             quiet: true,
         }

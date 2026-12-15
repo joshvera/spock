@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use super::Rng;
 
-pub const NUM_ARCHETYPES: usize = 15;
+pub const NUM_ARCHETYPES: usize = 17;
 
 pub fn synthesize_spec(archetype: usize, rng: &mut Rng) -> String {
     match archetype % NUM_ARCHETYPES {
@@ -21,12 +21,14 @@ pub fn synthesize_spec(archetype: usize, rng: &mut Rng) -> String {
         5 => synth_rationals(rng),
         6 => synth_unicode_text(rng),
         7 => synth_liveness_fairness_terminal(rng),
-        8 => synth_branching_past_prob(rng),
-        9 => synth_nested_maps_hofs_enabled(rng),
-        10 => synth_generics_traits(rng),
-        11 => synth_coi_ghost_inductive(rng),
-        12 => synth_actors(rng),
-        13 => synth_edge_exprs(rng),
+        8 => synth_branching(rng),
+        9 => synth_past_history(rng),
+        10 => synth_probabilistic_mdp(rng),
+        11 => synth_nested_maps_hofs_enabled(rng),
+        12 => synth_generics_traits(rng),
+        13 => synth_coi_ghost_inductive(rng),
+        14 => synth_actors(rng),
+        15 => synth_edge_exprs(rng),
         _ => synth_type_directed_random(rng),
     }
 }
@@ -166,8 +168,6 @@ fn synth_sets_ranges_nat(rng: &mut Rng) -> String {
     let n = rng.range(3, 4);
     let limit = rng.range(2, 4);
     let deadlock = rng.chance(35);
-    let use_choose = rng.chance(60);
-    let use_subsets = rng.chance(60);
     let violate_range = rng.chance(20);
     let cap_hi = if violate_range { n + 1 } else { n };
 
@@ -195,11 +195,7 @@ fn synth_sets_ranges_nat(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    action take_elem(self) -> State {{");
     let _ = writeln!(s, "        require !self.bag.is_empty();");
     let _ = writeln!(s, "        require self.count < {limit};");
-    if use_choose {
-        let _ = writeln!(s, "        let x = choose e in self.bag {{ e >= 0 }};");
-    } else {
-        let _ = writeln!(s, "        let x = one_of(self.bag);");
-    }
+    let _ = writeln!(s, "        let x = choose e in self.bag {{ e >= 0 }};");
     let _ = writeln!(
         s,
         "        let next_score = if self.score < {cap_hi} {{ self.score + 1 }} else {{ self.score }};"
@@ -234,14 +230,10 @@ fn synth_sets_ranges_nat(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    fn bounds_ok(self) -> Bool {{");
-    if use_subsets {
-        let _ = writeln!(
-            s,
-            "        let ps = self.picked.subsets(); ps.flatten() == self.picked && sum_bounds(self.picked) <= 2 * N && self.count <= {limit}"
-        );
-    } else {
-        let _ = writeln!(s, "        sum_bounds(self.picked) <= 2 * N && self.count <= {limit}");
-    }
+    let _ = writeln!(
+        s,
+        "        let ps = self.picked.subsets(); ps.flatten() == self.picked && sum_bounds(self.picked) <= 2 * N && self.count <= {limit}"
+    );
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "}}");
 
@@ -412,6 +404,13 @@ fn synth_bitvec_widths(rng: &mut Rng) -> String {
         s,
         "        let next_acc = (((self.acc ^ {step_v}{usuf}) | (self.acc >> 1{usuf})) & {mask}{usuf});"
     );
+    let _ = writeln!(s, "        let q = self.acc / 2{usuf};");
+    let _ = writeln!(s, "        let r = self.acc % 2{usuf};");
+    let _ = writeln!(s, "        let inv_bits = (!self.acc) & {mask}{usuf};");
+    let _ = writeln!(
+        s,
+        "        let _neg_ok = (-self.signed) <= 100{isuf} && inv_bits <= {mask}{usuf} && self.acc >= 0{usuf} && q <= self.acc && r < 2{usuf};"
+    );
     let _ = writeln!(s, "        let next_signed = self.signed.wrapping_mul(-1{isuf});");
     let _ = writeln!(
         s,
@@ -424,7 +423,18 @@ fn synth_bitvec_widths(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    fn acc_masked(self) -> Bool {{");
-    let _ = writeln!(s, "        self.acc.to_int() <= {bound} && self.signed.to_int() >= -100");
+    let _ = writeln!(
+        s,
+        "        let wide = self.acc.to_u64();"
+    );
+    let _ = writeln!(
+        s,
+        "        let zero_tag = match self.acc {{ 0{usuf} => true, _ => self.acc > 0{usuf} }};"
+    );
+    let _ = writeln!(
+        s,
+        "        zero_tag && wide >= 0u64 && self.acc.to_int() <= {bound} && self.signed.to_int() >= -100"
+    );
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "}}");
 
@@ -501,12 +511,22 @@ fn synth_floats_ieee_fp8(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    fn float_sanity(self) -> Bool {{");
+    let _ = writeln!(s, "        let z = 0.0{ft};");
+    let _ = writeln!(s, "        let one = {ft}::from_int(1);");
+    let _ = writeln!(
+        s,
+        "        let fpat = match self.x {{ 0.0{ft} => true, _ => true }};"
+    );
+    let _ = writeln!(
+        s,
+        "        let finite_checks = if self.x.is_finite() {{ let a = self.x.abs(); let s = (a + one).sqrt(); let m = (a * one - z) % one; a.floor() <= a.ceil() && a.round().min(a.max(z)) >= z && s >= one && m >= z && a.to_int() >= 0 && (a == a) && !(a != a) && !(a < z) && (a <= a) && (s > z) }} else {{ true }};"
+    );
     if inject_bug {
-        let _ = writeln!(s, "        self.x.is_finite() && self.x.total_eq(self.x)");
+        let _ = writeln!(s, "        fpat && self.x.is_finite() && finite_checks && self.x.total_eq(self.x)");
     } else {
         let _ = writeln!(
             s,
-            "        self.x.total_eq(self.x) && (self.x.is_nan() || self.x.is_finite() || self.x.is_infinite())"
+            "        fpat && finite_checks && self.x.total_eq(self.x) && (self.x.is_nan() || self.x.is_finite() || self.x.is_infinite())"
         );
     }
     let _ = writeln!(s, "    }}");
@@ -541,8 +561,9 @@ fn synth_rationals(rng: &mut Rng) -> String {
 
     let _ = writeln!(s, "    action add_frac(self) -> State {{");
     let _ = writeln!(s, "        require self.steps < {max_steps};");
-    let _ = writeln!(s, "        let delta = Rational::new(1, {den});");
-    let _ = writeln!(s, "        Self {{ q: self.q + delta, steps: self.steps + 1 }}");
+    let _ = writeln!(s, "        let delta = Rational::new(self.steps + 1, {den});");
+    let _ = writeln!(s, "        let adj = (self.q + delta) - Rational::new(self.steps, {den});");
+    let _ = writeln!(s, "        Self {{ q: adj / Rational::from_int(1), steps: self.steps + 1 }}");
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    action scale_neg(self) -> State {{");
@@ -562,13 +583,15 @@ fn synth_rationals(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    fn rat_invariants(self) -> Bool {{");
+    let _ = writeln!(s, "        let rpat = match self.q {{ 0 => true, _ => true }};");
+    let _ = writeln!(
+        s,
+        "        let z = Rational::from_int(0); let ok = rpat && self.q.den() > 0 && (self.q.num() != 0 || self.q.is_int()) && self.q.floor() <= self.q.ceil() && self.q.round() >= self.q.floor() && self.q.abs() >= z && !(self.q.abs() < z) && (self.q.abs() <= self.q.abs()) && (self.q.abs() + Rational::from_int(1) > z) && (self.q.trunc() <= self.q.ceil());"
+    );
     if inject_bug {
-        let _ = writeln!(s, "        self.q.is_int() && self.q.den() > 0");
+        let _ = writeln!(s, "        ok && self.q.is_int()");
     } else {
-        let _ = writeln!(
-            s,
-            "        self.q.den() > 0 && self.q.floor() <= self.q.ceil() && self.q.abs() >= Rational::from_int(0) && (self.q.trunc() <= self.q.ceil())"
-        );
+        let _ = writeln!(s, "        ok");
     }
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "}}");
@@ -628,12 +651,24 @@ fn synth_unicode_text(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    fn utf8_ok(self) -> Bool {{");
+    let _ = writeln!(
+        s,
+        "        let c_pat = match self.ch {{ 'a' => true, _ => self.ch.is_ascii() || self.ch.len_utf8() > 1 }};"
+    );
+    let _ = writeln!(
+        s,
+        "        let s_pat = match self.text {{ \"hi\" => true, _ => self.text.ends_with(\"a\") || self.text.len() >= 1 }};"
+    );
+    let _ = writeln!(
+        s,
+        "        let ord_ok = (self.text <= self.text) && (self.text >= self.text) && !(self.text < self.text) && !(self.text > self.text);"
+    );
     if inject_bug {
-        let _ = writeln!(s, "        self.text.len() == self.text.byte_len()");
+        let _ = writeln!(s, "        c_pat && s_pat && ord_ok && self.text.len() == self.text.byte_len()");
     } else {
         let _ = writeln!(
             s,
-            "        self.text.len() <= {max_len} && self.text.byte_len() >= self.text.len() && self.text.bytes().len() == self.text.byte_len() && self.ch.len_utf8() >= 1 && self.ch.code() >= 0 && (self.text.starts_with(\"h\") ==> self.text.contains(\"h\"))"
+            "        c_pat && s_pat && ord_ok && self.text.len() <= {max_len} && self.text.byte_len() >= self.text.len() && self.text.bytes().len() == self.text.byte_len() && self.ch.len_utf8() >= 1 && self.ch.code() >= 0 && (self.text.starts_with(\"h\") ==> self.text.contains(\"h\"))"
         );
     }
     let _ = writeln!(s, "    }}");
@@ -648,15 +683,14 @@ fn synth_unicode_text(rng: &mut Rng) -> String {
     s
 }
 
-/// Archetype 7: LTL Liveness (`always`, `eventually`, `leads_to`), `weakly_fair`, `strongly_fair`,
-/// parameterized fairness, and `terminal` with `deadlock = true`.
+/// Archetype 7: LTL Liveness (`always`, `eventually`, `leads_to`, `all`/`exists` temporal),
+/// `weakly_fair`, `strongly_fair`, `view`, and `terminal` with `deadlock = true`.
 fn synth_liveness_fairness_terminal(rng: &mut Rng) -> String {
-    let target = rng.range(2, 4);
-    let use_strong = rng.chance(55);
+    let target = rng.range(2, 3);
     let use_leads_to = rng.chance(55);
-    let use_terminal = rng.chance(40);
 
     let mut s = String::new();
+    let _ = writeln!(s, "type Lane;");
     let _ = writeln!(s, "struct State {{");
     let _ = writeln!(s, "    pos: 0..={target},");
     let _ = writeln!(s, "    stalled: Bool,");
@@ -677,122 +711,169 @@ fn synth_liveness_fairness_terminal(rng: &mut Rng) -> String {
     let _ = writeln!(s, "        Self {{ ..self, stalled: !self.stalled }}");
     let _ = writeln!(s, "    }}");
 
-    if !use_terminal {
-        let _ = writeln!(s, "    action restart(self) -> State {{");
-        let _ = writeln!(s, "        require self.pos == {target};");
-        let _ = writeln!(s, "        Self {{ pos: 0, stalled: false }}");
-        let _ = writeln!(s, "    }}");
-    }
+    let _ = writeln!(s, "    action restart(self) -> State {{");
+    let _ = writeln!(s, "        require self.pos == {target};");
+    let _ = writeln!(s, "        Self {{ pos: 0, stalled: false }}");
+    let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    action next(self) -> State {{");
-    if use_terminal {
-        let _ = writeln!(s, "        any {{ self.advance(), self.toggle_stall() }}");
-    } else {
-        let _ =
-            writeln!(s, "        any {{ self.advance(), self.toggle_stall(), self.restart() }}");
-    }
+    let _ = writeln!(s, "        any {{ self.advance(), self.toggle_stall(), self.restart() }}");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    action next_term(self) -> State {{");
+    let _ = writeln!(s, "        any {{ self.advance(), self.toggle_stall() }}");
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    fn is_done(self) -> Bool {{ self.pos == {target} }}");
     let _ = writeln!(s, "    fn at_start(self) -> Bool {{ self.pos == 0 }}");
+    let _ = writeln!(s, "    fn lane_ok(self, _l: Lane) -> Bool {{ self.pos <= {target} }}");
+    let _ = writeln!(s, "    fn step_ok(self, next: State) -> Bool {{ next.pos <= {target} }}");
+    let _ = writeln!(s, "    fn proj_view(self) -> 0..={target} {{ self.pos }}");
 
     let _ = writeln!(s, "    fn live_prop() -> Temporal {{");
     if use_leads_to {
-        let _ = writeln!(s, "        leads_to(State::at_start, State::is_done)");
+        let _ = writeln!(
+            s,
+            "        leads_to(State::at_start, State::is_done) && always(State::step_ok) && always(!State::at_start || State::at_start) && (always(State::at_start) ==> eventually(State::at_start))"
+        );
     } else {
-        let _ = writeln!(s, "        eventually(State::is_done)");
+        let _ = writeln!(
+            s,
+            "        eventually(State::is_done) && always(State::step_ok) && leads_to(State::at_start, State::is_done) && always(!State::at_start || State::at_start) && (always(State::at_start) ==> eventually(State::at_start))"
+        );
     }
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    fn quant_prop() -> Temporal {{");
+    let _ = writeln!(
+        s,
+        "        (all l: Lane {{ always(fn(s: State) {{ s.lane_ok(l) }}) }}) && (exists l: Lane {{ eventually(fn(s: State) {{ s.lane_ok(l) }}) }})"
+    );
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "}}");
 
     let _ = writeln!(s, "model m {{");
+    let _ = writeln!(s, "    type Lane = {{l1, l2}};");
     let _ = writeln!(s, "    init = State::init;");
     let _ = writeln!(s, "    next = State::next;");
-    let _ = writeln!(s, "    properties = [State::live_prop];");
-    if use_strong {
-        let _ = writeln!(
-            s,
-            "    fairness = [strongly_fair(State::advance), weakly_fair(State::toggle_stall)];"
-        );
-    } else {
-        let _ = writeln!(
-            s,
-            "    fairness = [weakly_fair(State::advance), weakly_fair(State::toggle_stall)];"
-        );
-    }
-    if use_terminal {
-        let _ = writeln!(s, "    deadlock = true;");
-        let _ = writeln!(s, "    terminal = State::is_done;");
-    } else {
-        let _ = writeln!(s, "    deadlock = false;");
-    }
+    let _ = writeln!(s, "    properties = [State::live_prop, State::quant_prop];");
+    let _ = writeln!(
+        s,
+        "    fairness = [strongly_fair(State::advance), weakly_fair(State::toggle_stall)];"
+    );
+    let _ = writeln!(s, "    deadlock = false;");
+    let _ = writeln!(s, "    view = State::proj_view;");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "model m_term {{");
+    let _ = writeln!(s, "    type Lane = {{l1, l2}};");
+    let _ = writeln!(s, "    init = State::init;");
+    let _ = writeln!(s, "    next = State::next_term;");
+    let _ = writeln!(s, "    deadlock = true;");
+    let _ = writeln!(s, "    terminal = State::is_done;");
     let _ = writeln!(s, "}}");
     s
 }
 
-/// Archetype 8: Branching (`possibly`, `inevitably`, `within`), Past-Time (`previously`,
-/// `weak_previously`, `once`, `since`), and Qualitative Probability (`almost_surely`).
-fn synth_branching_past_prob(rng: &mut Rng) -> String {
-    let target = rng.range(2, 4);
-    let mode = rng.usize(4);
+/// Archetype 8: Branching-time temporal logic (`possibly`, `always`, `inevitably`,
+/// `potentially_always`, `possibly_next`, `possibly_fair`, `within`).
+fn synth_branching(rng: &mut Rng) -> String {
+    let target = rng.range(2, 3);
+    let bound = target + 2;
 
     let mut s = String::new();
-    let _ = writeln!(s, "struct State {{");
-    let _ = writeln!(s, "    x: 0..={target},");
-    let _ = writeln!(s, "    armed: Bool,");
-    let _ = writeln!(s, "}}");
-
+    let _ = writeln!(s, "struct State {{ x: 0..={target}, armed: Bool }}");
     let _ = writeln!(s, "impl State {{");
-    let _ = writeln!(s, "    action init() -> State {{");
-    let _ = writeln!(s, "        State {{ x: 0, armed: false }}");
-    let _ = writeln!(s, "    }}");
-
-    let _ = writeln!(s, "    action arm(self) -> State {{");
-    let _ = writeln!(s, "        require !self.armed;");
-    let _ = writeln!(s, "        Self {{ ..self, armed: true }}");
-    let _ = writeln!(s, "    }}");
-
-    let _ = writeln!(s, "    action inc(self) -> State {{");
-    let _ = writeln!(s, "        require self.armed && self.x < {target};");
-    let _ = writeln!(s, "        Self {{ ..self, x: self.x + 1 }}");
-    let _ = writeln!(s, "    }}");
-
-    let _ = writeln!(s, "    action reset(self) -> State {{");
-    let _ = writeln!(s, "        require self.x == {target};");
-    let _ = writeln!(s, "        Self {{ x: 0, armed: false }}");
-    let _ = writeln!(s, "    }}");
-
-    let _ = writeln!(s, "    action next(self) -> State {{");
-    let _ = writeln!(s, "        any {{ self.arm(), self.inc(), self.reset() }}");
-    let _ = writeln!(s, "    }}");
-
+    let _ = writeln!(s, "    action init() -> State {{ State {{ x: 0, armed: false }} }}");
+    let _ = writeln!(s, "    action arm(self) -> State {{ require !self.armed; Self {{ ..self, armed: true }} }}");
+    let _ = writeln!(s, "    action inc(self) -> State {{ require self.armed && self.x < {target}; Self {{ ..self, x: self.x + 1 }} }}");
+    let _ = writeln!(s, "    action reset(self) -> State {{ require self.x == {target}; Self {{ x: 0, armed: false }} }}");
+    let _ = writeln!(s, "    action next(self) -> State {{ any {{ self.arm(), self.inc(), self.reset() }} }}");
     let _ = writeln!(s, "    fn is_goal(self) -> Bool {{ self.x == {target} }}");
     let _ = writeln!(s, "    fn is_armed(self) -> Bool {{ self.armed }}");
-    let _ = writeln!(s, "    fn is_zero(self) -> Bool {{ self.x == 0 }}");
-
-    let _ = writeln!(s, "    fn prop() -> Temporal {{");
-    match mode {
-        0 => {
-            let _ = writeln!(s, "        always(possibly(State::is_goal))");
-        }
-        1 => {
-            let bound = target + 2;
-            let _ = writeln!(s, "        within({bound}) {{ possibly(State::is_goal) }}");
-        }
-        2 => {
-            let _ = writeln!(s, "        always(State::is_goal ==> once(State::is_armed))");
-        }
-        _ => {
-            let _ = writeln!(s, "        almost_surely(eventually(State::is_goal))");
-        }
-    }
-    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    fn is_valid(self) -> Bool {{ self.x <= {target} }}");
+    let _ = writeln!(s, "    fn p_always_poss() -> Temporal {{ always(possibly(State::is_goal)) }}");
+    let _ = writeln!(s, "    fn p_within() -> Temporal {{ within({bound}) {{ possibly(State::is_goal) }} }}");
+    let _ = writeln!(s, "    fn p_inev() -> Temporal {{ inevitably(State::is_valid) }}");
+    let _ = writeln!(s, "    fn p_pot() -> Temporal {{ potentially_always(State::is_valid) }}");
+    let _ = writeln!(s, "    fn p_next() -> Temporal {{ possibly_next(State::is_armed) }}");
+    let _ = writeln!(s, "    fn p_fair() -> Temporal {{ possibly_fair(State::is_goal) }}");
     let _ = writeln!(s, "}}");
-
     let _ = writeln!(s, "model m {{");
     let _ = writeln!(s, "    init = State::init;");
     let _ = writeln!(s, "    next = State::next;");
-    let _ = writeln!(s, "    properties = [State::prop];");
+    let _ = writeln!(
+        s,
+        "    properties = [State::p_always_poss, State::p_within, State::p_inev, State::p_pot, State::p_next, State::p_fair];"
+    );
+    let _ = writeln!(s, "    deadlock = false;");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// Archetype 9: Past-time history logic (`once`, `historically`, `since`, `previously`,
+/// `weak_previously`, `prev_distinct`).
+fn synth_past_history(rng: &mut Rng) -> String {
+    let target = rng.range(2, 3);
+
+    let mut s = String::new();
+    let _ = writeln!(s, "struct State {{ x: 0..={target}, armed: Bool }}");
+    let _ = writeln!(s, "impl State {{");
+    let _ = writeln!(s, "    action init() -> State {{ State {{ x: 0, armed: false }} }}");
+    let _ = writeln!(s, "    action arm(self) -> State {{ require !self.armed; Self {{ ..self, armed: true }} }}");
+    let _ = writeln!(s, "    action inc(self) -> State {{ require self.armed && self.x < {target}; Self {{ ..self, x: self.x + 1 }} }}");
+    let _ = writeln!(s, "    action reset(self) -> State {{ require self.x == {target}; Self {{ x: 0, armed: false }} }}");
+    let _ = writeln!(s, "    action next(self) -> State {{ any {{ self.arm(), self.inc(), self.reset() }} }}");
+    let _ = writeln!(s, "    fn is_goal(self) -> Bool {{ self.x == {target} }}");
+    let _ = writeln!(s, "    fn is_armed(self) -> Bool {{ self.armed }}");
+    let _ = writeln!(s, "    fn is_zero(self) -> Bool {{ self.x == 0 }}");
+    let _ = writeln!(s, "    fn is_valid(self) -> Bool {{ self.x <= {target} }}");
+    let _ = writeln!(s, "    fn p_once() -> Temporal {{ always(State::is_goal ==> once(State::is_armed)) }}");
+    let _ = writeln!(s, "    fn p_hist() -> Temporal {{ always(historically(State::is_valid)) }}");
+    let _ = writeln!(s, "    fn p_since() -> Temporal {{ always(since(State::is_valid, State::is_zero)) }}");
+    let _ = writeln!(s, "    fn p_prev() -> Temporal {{ always(weak_previously(State::is_valid)) }}");
+    let _ = writeln!(s, "    fn p_p2() -> Temporal {{ always(!State::is_goal || previously(State::is_armed)) }}");
+    let _ = writeln!(s, "    fn p_pdist() -> Temporal {{ always(!State::is_goal || prev_distinct(State::is_armed)) }}");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "model m {{");
+    let _ = writeln!(s, "    init = State::init;");
+    let _ = writeln!(s, "    next = State::next;");
+    let _ = writeln!(
+        s,
+        "    properties = [State::p_once, State::p_hist, State::p_since, State::p_prev, State::p_p2, State::p_pdist];"
+    );
+    let _ = writeln!(s, "    deadlock = false;");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// Archetype 10: Qualitative probabilistic MDP (`random` step + `almost_surely`,
+/// `positively_all`, `positively_exists`).
+fn synth_probabilistic_mdp(rng: &mut Rng) -> String {
+    let target = rng.range(2, 3);
+
+    let mut s = String::new();
+    let _ = writeln!(s, "const FACES: Set<Int> = {{0, 1}};");
+    let _ = writeln!(s, "struct State {{ x: 0..={target} }}");
+    let _ = writeln!(s, "impl State {{");
+    let _ = writeln!(s, "    action init() -> State {{ State {{ x: 0 }} }}");
+    let _ = writeln!(s, "    action next(self) -> State {{");
+    let _ = writeln!(s, "        any {{");
+    let _ = writeln!(
+        s,
+        "            {{ require self.x < {target}; random d in FACES {{ State {{ x: self.x + d }} }} }},"
+    );
+    let _ = writeln!(s, "            {{ require self.x == {target}; State {{ x: 0 }} }},");
+    let _ = writeln!(s, "        }}");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    fn is_goal(self) -> Bool {{ self.x == {target} }}");
+    let _ = writeln!(s, "    fn p_as() -> Temporal {{ almost_surely(eventually(State::is_goal)) }}");
+    let _ = writeln!(s, "    fn p_pa() -> Temporal {{ positively_all(eventually(State::is_goal)) }}");
+    let _ = writeln!(s, "    fn p_pe() -> Temporal {{ positively_exists(eventually(State::is_goal)) }}");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "model m {{");
+    let _ = writeln!(s, "    init = State::init;");
+    let _ = writeln!(s, "    next = State::next;");
+    let _ = writeln!(s, "    properties = [State::p_as, State::p_pa, State::p_pe];");
     let _ = writeln!(s, "    deadlock = false;");
     let _ = writeln!(s, "}}");
     s
@@ -807,7 +888,11 @@ fn synth_nested_maps_hofs_enabled(rng: &mut Rng) -> String {
 
     let mut s = String::new();
     let _ = writeln!(s, "type Node;");
+    let _ = writeln!(s, "const PRIMARY: Node;");
     let _ = writeln!(s, "struct Slot {{ val: 0..={max_n}, active: Bool }}");
+    let _ = writeln!(s, "fn sum_down(k: Int) -> Int {{");
+    let _ = writeln!(s, "    if k <= 0 {{ 0 }} else {{ k + sum_down(k - 1) }}");
+    let _ = writeln!(s, "}}");
     let _ = writeln!(s, "struct State {{");
     let _ = writeln!(s, "    slots: Map<Node, Slot>,");
     let _ = writeln!(s, "    log: Seq<Int>,");
@@ -862,19 +947,26 @@ fn synth_nested_maps_hofs_enabled(rng: &mut Rng) -> String {
         "        let ks = self.slots.keys().filter(fn(k: Node) {{ self.slots[k].val <= {cap} }});"
     );
     let _ = writeln!(s, "        let vals = self.log.map(fn(x: Int) {{ x + 1 }});");
-    let _ = writeln!(
-        s,
-        "        let any_en = exists n: Node {{ enabled(self.activate(n)) || enabled(self.bump(n)) || enabled(self.drop_node(n)) }};"
-    );
-    let _ = writeln!(
-        s,
-        "        ks.len() == self.slots.len() && vals.len() == self.log.len() && (self.slots.is_empty() ==> !any_en)"
-    );
+    let _ = writeln!(s, "        let tiny_map: Map<Int, Int> = {{ 0 -> 1 }};");
+    let _ = writeln!(s, "        let all_maps = maps({{0}}, {{0, 1}});");
+        let _ = writeln!(
+            s,
+            "        let pat_ok = all k in self.slots.keys() {{ match self.slots[k] {{ Slot {{ active: true, .. }} => true, Slot {{ active: false, .. }} => true }} }};"
+        );
+        let _ = writeln!(
+            s,
+            "        let any_en = exists n: Node {{ enabled(self.activate(n)) || enabled(self.bump(n)) || enabled(self.drop_node(n)) }};"
+        );
+        let _ = writeln!(
+            s,
+            "        (PRIMARY == PRIMARY) && pat_ok && tiny_map[0] == 1 && all_maps.len() == 2 && sum_down(self.log.len()) >= 0 && ks.len() == self.slots.len() && vals.len() == self.log.len() && (self.slots.is_empty() ==> !any_en)"
+        );
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "}}");
 
     let _ = writeln!(s, "model m {{");
     let _ = writeln!(s, "    type Node = {{n1, n2}};");
+    let _ = writeln!(s, "    const PRIMARY = n1;");
     let _ = writeln!(s, "    init = State::init;");
     let _ = writeln!(s, "    next = State::next;");
     let _ = writeln!(s, "    invariants = [State::hof_and_enabled];");
@@ -957,9 +1049,6 @@ fn synth_generics_traits(rng: &mut Rng) -> String {
 fn synth_coi_ghost_inductive(rng: &mut Rng) -> String {
     let max_n = rng.range(3, 5);
     let use_view = rng.chance(30);
-    let use_constraint = rng.chance(40);
-    let use_step_constraint = rng.chance(30);
-    let use_inductive = rng.chance(55);
     let fn_name = *rng.pick(&["tri", "sum_down", "accum_fn", "z_helper"]);
 
     let mut s = String::new();
@@ -1005,12 +1094,8 @@ fn synth_coi_ghost_inductive(rng: &mut Rng) -> String {
 
     let _ = writeln!(s, "    fn non_neg(self) -> Bool {{ self.acc >= 0 && self.n >= 0 }}");
 
-    if use_constraint {
-        let _ = writeln!(s, "    fn cap_c(self) -> Bool {{ self.n <= CAP }}");
-    }
-    if use_step_constraint {
-        let _ = writeln!(s, "    fn step_c(self, next: State) -> Bool {{ next.n >= self.n }}");
-    }
+    let _ = writeln!(s, "    fn cap_c(self) -> Bool {{ self.n <= CAP }}");
+    let _ = writeln!(s, "    fn step_c(self, next: State) -> Bool {{ next.n >= self.n }}");
     if use_view {
         let _ = writeln!(s, "    fn state_view(self) -> (Int, Int) {{ (self.n, self.acc) }}");
     }
@@ -1022,15 +1107,10 @@ fn synth_coi_ghost_inductive(rng: &mut Rng) -> String {
     let _ = writeln!(s, "    init = State::init;");
     let _ = writeln!(s, "    next = State::next;");
     let _ = writeln!(s, "    invariants = [State::matches_closed_form, State::non_neg];");
-    if use_inductive {
-        let _ = writeln!(s, "    inductive = [State::non_neg];");
-    }
-    if use_constraint {
-        let _ = writeln!(s, "    constraints = [State::cap_c];");
-    }
-    if use_step_constraint {
-        let _ = writeln!(s, "    step_constraints = [State::step_c];");
-    }
+    let _ = writeln!(s, "    inductive = [State::non_neg];");
+    let _ = writeln!(s, "    constraints = [State::cap_c];");
+    let _ = writeln!(s, "    step_constraints = [State::step_c];");
+    let _ = writeln!(s, "    hidden = [State::bump_dead];");
     if use_view {
         let _ = writeln!(s, "    view = State::state_view;");
     }
@@ -1260,7 +1340,7 @@ fn gen_bool_expr(fields: &[FieldSpec], rng: &mut Rng, depth: usize) -> String {
         }
         2 => {
             let a = gen_bool_expr(fields, rng, depth - 1);
-            format!("(!{a})")
+            format!("(!({a}))")
         }
         3 => {
             let q = *rng.pick(&["all", "exists"]);
