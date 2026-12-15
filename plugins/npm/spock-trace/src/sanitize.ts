@@ -11,17 +11,22 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 
 /**
  * Convert an arbitrary JS runtime value into a safe Spock JSON value, or {@link SKIP}
- * if it is a non-JSON runtime object (functions, symbols, undefined, NaN/Infinity,
- * Buffers/TypedArrays, circular references, or framework class instances such as
- * Sockets, Requests, or Docs).
+ * if it is a non-JSON runtime object (functions, symbols, undefined, Buffers/TypedArrays,
+ * circular references, or framework class instances such as Sockets, Requests, or Docs).
+ *
+ * Numeric observations are never silently dropped into wildcards: `NaN`, `Infinity`, and
+ * `-Infinity` are encoded using Spock's special float strings (`"NaN"`, `"Infinity"`,
+ * `"-Infinity"`), and finite numbers (including large magnitudes `>= 2^53`) are preserved
+ * for downstream validation rather than stripped.
  */
 export function sanitizeValue(value: unknown, seen: Set<object> = new Set()): unknown {
   if (value === null || typeof value === "boolean" || typeof value === "string") {
     return value;
   }
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) return SKIP;
-    if (Number.isInteger(value) && !Number.isSafeInteger(value)) return SKIP;
+    if (Number.isNaN(value)) return "NaN";
+    if (value === Infinity) return "Infinity";
+    if (value === -Infinity) return "-Infinity";
     return value;
   }
   if (typeof value === "bigint") {

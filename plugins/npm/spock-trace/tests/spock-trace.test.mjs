@@ -338,9 +338,33 @@ describe("spock-trace", () => {
       ok: "yes",
       count: 3,
       big: 42,
+      nan: "NaN",
+      inf: "Infinity",
       cyclic: { a: 1 },
       nested: { keep: true },
     });
+  });
+
+  test("observeEmitter never turns NaN, Infinity, or large numbers into wildcards (issue #65)", () => {
+    const rec = createRecorder();
+    const emitter = new EventEmitter();
+    rec.observeEmitter(emitter, ["init", "step"]);
+    emitter.emit("init", { x: 1.0 });
+    emitter.emit("step", { x: Number.NaN });
+    emitter.emit("step", { x: Infinity });
+    emitter.emit("step", { x: -Infinity });
+
+    const lines = rec.trace.lines();
+    assert.deepEqual(lines.map((l) => l.state), [
+      { x: 1 },
+      { x: "NaN" },
+      { x: "Infinity" },
+      { x: "-Infinity" },
+    ]);
+
+    assert.throws(() => {
+      emitter.emit("step", { x: 1e20 });
+    }, RangeError);
   });
 
   test("createTrace validates strictly and snapshots immutably", () => {
