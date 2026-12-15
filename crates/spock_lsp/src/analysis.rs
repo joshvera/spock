@@ -1338,3 +1338,217 @@ fn body_locals<'a>(program: &'a Program, body: &BodyRef) -> Option<&'a [ir::Loca
 
 // Redirect the earlier searches through the real walker. The placeholders stay so the
 // match in `resolve` reads in order; they delegate.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RICH_SPEC: &str = r#"
+type Node;
+const CAP: Nat;
+type Msg = | Ping(Int) | Done
+
+fn helper(xs: Set<Int>, seq: Seq<Int>, tbl: Map<Node, Int>, k: Node) -> Int {
+    let f = { x for x in xs if x > 0 };
+    let b = all x in f { x >= 1 } && exists y in seq.elements() { y == 0 };
+    let v = match Ping(1) {
+        Ping(n) => n,
+        Done => 0,
+    };
+    let base = if tbl.contains_key(k) { tbl[k] } else { 0 };
+    let _ = seq.len() + seq.head() + seq.tail().len() + seq.slice(0, 1).len();
+    let _ = f.subsets().flatten().min() + f.max() + f.is_empty().then_or_zero();
+    let _ = maps({0}, {1});
+    if b { v + base } else { 0 }
+}
+
+struct State {
+    active: Set<Node>,
+    log: Seq<Int>,
+    vals: Map<Node, Int>,
+    flag: Bool,
+    w: u8,
+    #ghost: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: {},
+            log: [0],
+            vals: { n -> 0 for n: Node },
+            flag: false,
+            w: 0u8,
+            #ghost: 0,
+        }
+    }
+
+    action step(self, n: Node) -> State {
+        require !(n in self.active);
+        let next_log = self.log.push(1);
+        let next_vals = self.vals.update(n, self.w.to_int());
+        let next_w = self.w.wrapping_add(1u8);
+        let chosen = choose k in self.vals.keys() { k == n };
+        Self {
+            ..self,
+            active: self.active | {chosen},
+            log: next_log,
+            vals: next_vals,
+            w: next_w,
+            #ghost: self.#ghost + 1,
+        }
+    }
+
+    action drop_one(self) -> State {
+        require !self.active.is_empty();
+        let n = one_of(self.active);
+        Self { ..self, active: self.active - {n}, vals: self.vals.remove(n) }
+    }
+
+    action next(self) -> State {
+        any {
+            any n: Node { self.step(n) },
+            self.drop_one(),
+        }
+    }
+
+    fn inv(self) -> Bool {
+        let _ = enabled(self.drop_one());
+        self.log.len() >= 1 && self.#ghost >= 0
+    }
+
+    fn live() -> Temporal {
+        always(State::inv) && eventually(State::inv)
+    }
+}
+
+model m {
+    type Node = {a, b};
+    const CAP = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    properties = [State::live];
+    fairness = [weakly_fair(State::drop_one)];
+    deadlock = false;
+}
+"#;
+
+    #[test]
+    fn analysis_covers_symbols_inlays_hover_definitions_lints_and_errors() {
+        // Fix valid helper without nonexistent `.then_or_zero()` so the spec lowers cleanly.
+        let src = RICH_SPEC.replace(" + f.is_empty().then_or_zero()", "");
+        let buffers = HashMap::new();
+        let checked = Checked::new("rich.spock", &src, &buffers);
+
+        // Lowered cleanly, with static lint diagnostics (symmetry-undeclared on Node)
+        let diags = checked.diagnostics();
+        assert!(
+            diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+            "unexpected errors: {diags:#?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("symmetry-undeclared")),
+            "expected static lint diagnostic, got: {diags:#?}"
+        );
+
+        // Outline symbols & inlays
+        let syms = checked.symbols();
+        assert!(syms.iter().any(|s| s.name == "State" && s.kind == SymbolKind::Struct));
+        assert!(syms.iter().any(|s| s.name == "Msg" && s.kind == SymbolKind::Enum));
+        assert!(syms.iter().any(|s| s.name == "CAP" && s.kind == SymbolKind::Constant));
+        assert!(syms.iter().any(|s| s.name == "helper" && s.kind == SymbolKind::Function));
+        let inlays = checked.inlays();
+        assert!(!inlays.is_empty());
+
+        // Format returns either unchanged or formatted without error
+        assert!(checked.format().is_ok());
+
+        // Sweep hover_at and definitions_at across key tokens & byte offsets to exercise all AST/IR walkers
+        let mut hover_hits = 0usize;
+        let mut def_hits = 0usize;
+        for needle in [
+            "Node",
+            "CAP",
+            "Ping",
+            "Set<Int>",
+            "Seq<Int>",
+            "Map<Node, Int>",
+            "Bool",
+            "u8",
+            "Temporal",
+            "helper",
+            "contains_key",
+            "subsets",
+            "flatten",
+            "wrapping_add",
+            "to_int",
+            "push",
+            "update",
+            "remove",
+            "keys",
+            "elements",
+            "maps(",
+            "one_of",
+            "enabled",
+            "always",
+            "eventually",
+            "weakly_fair",
+            "State::init",
+            "self.step",
+            "self.drop_one",
+            "next_log",
+            "chosen",
+        ] {
+            if let Some(pos) = src.find(needle) {
+                let offset = pos as u32 + 1;
+                if checked.hover_at(offset).is_some() {
+                    hover_hits += 1;
+                }
+                if !checked.definitions_at(offset).is_empty() {
+                    def_hits += 1;
+                }
+            }
+        }
+        // Dense scan every 16 bytes across the entire file to exercise deep AST/IR traversal
+        for offset in (0..src.len() as u32).step_by(16) {
+            let _ = checked.hover_at(offset);
+            let _ = checked.definitions_at(offset);
+        }
+        assert!(hover_hits >= 15, "expected many hover hits, got {hover_hits}");
+        assert!(def_hits >= 5, "expected multiple goto-def hits, got {def_hits}");
+
+        // Syntax error & type error buffers
+        let syntax_bad = Checked::new("bad.spock", "struct Broken { x: ", &buffers);
+        assert!(syntax_bad.diagnostics().iter().any(|d| d.severity == DiagnosticSeverity::Error));
+        assert!(syntax_bad.format().is_err());
+        assert!(syntax_bad.symbols().is_empty());
+
+        // Actor + use statement hover/def/symbols
+        let actor_src = r#"
+use foo::bar;
+struct W { n: 0..=2 }
+actor Worker(W) {
+    init() { W { n: 0 } }
+    done(self) { self.n == 2 }
+    action tick(self) {
+        send(self, Tick);
+        W { n: self.n }
+    }
+    loop(self) {
+        receive {
+            Tick => W { n: self.n },
+        }
+    }
+}
+"#;
+        let actor_checked = Checked::new("actor.spock", actor_src, &buffers);
+        let syms = actor_checked.symbols();
+        assert!(!syms.is_empty(), "expected parsed symbols for actor_src");
+        if let Some(pos) = actor_src.find("foo::bar") {
+            let off = pos as u32 + 1;
+            assert!(actor_checked.hover_at(off).is_some());
+            assert!(!actor_checked.definitions_at(off).is_empty());
+        }
+    }
+}
