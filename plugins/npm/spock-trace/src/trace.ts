@@ -97,11 +97,64 @@ export function validateTraceLine(line: TraceLine, lineNumber?: number): TraceLi
   return out;
 }
 
+/**
+ * Serialize a JSON value like `JSON.stringify`, except JavaScript `-0` is emitted
+ * as `-0` instead of `0` so floating-point specs (`f64`/`f32`/`f16`/`f8`) preserve
+ * signed-zero conformance while integer specs continue to accept `-0` as `0`.
+ */
+export function stringifyJson(value: unknown): string {
+  const seen = new Set<object>();
+  function encode(v: unknown): string | undefined {
+    if (v === null) return "null";
+    const t = typeof v;
+    if (t === "boolean") return v ? "true" : "false";
+    if (t === "number") {
+      if (Object.is(v, -0)) return "-0";
+      return Number.isFinite(v) ? String(v) : "null";
+    }
+    if (t === "string") return JSON.stringify(v);
+    if (t === "bigint") {
+      throw new TypeError("Do not know how to serialize a BigInt");
+    }
+    if (t !== "object") return undefined;
+    const obj = v as Record<string, unknown>;
+    if (typeof obj.toJSON === "function") {
+      return encode((obj.toJSON as () => unknown)());
+    }
+    if (seen.has(obj)) {
+      throw new TypeError("Converting circular structure to JSON");
+    }
+    seen.add(obj);
+    try {
+      if (Array.isArray(obj)) {
+        const parts: string[] = [];
+        for (let i = 0; i < obj.length; i += 1) {
+          const item = encode(obj[i]);
+          parts.push(item === undefined ? "null" : item);
+        }
+        return `[${parts.join(",")}]`;
+      }
+      const parts: string[] = [];
+      for (const key of Object.keys(obj)) {
+        const item = encode(obj[key]);
+        if (item !== undefined) {
+          parts.push(`${JSON.stringify(key)}:${item}`);
+        }
+      }
+      return `{${parts.join(",")}}`;
+    } finally {
+      seen.delete(obj);
+    }
+  }
+  const encoded = encode(value);
+  return encoded === undefined ? "null" : encoded;
+}
+
 /** Serialize trace lines to NDJSON expected by `spock trace`, rejecting invalid values. */
 export function toNdjson(lines: readonly TraceLine[]): string {
   if (lines.length === 0) return "";
   return `${lines
-    .map((line, i) => JSON.stringify(validateTraceLine(line, i + 1)))
+    .map((line, i) => stringifyJson(validateTraceLine(line, i + 1)))
     .join("\n")}\n`;
 }
 

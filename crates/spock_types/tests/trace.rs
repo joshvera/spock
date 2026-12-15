@@ -496,3 +496,97 @@ fn json_duplicate_key_check_handles_escaped_and_unescaped_keys_and_memoized_path
     .expect("multi-event trace with repeated indexed paths must parse");
     assert_eq!(ok.events.len(), 3);
 }
+
+#[test]
+fn json_trace_float_literals_single_round_like_source_literals() {
+    use spock_ir::float::{FloatType, FloatVal};
+    let source = r#"
+struct State { a: f16, b: f8, c: f32 }
+impl State {
+    action init() -> State { State { a: 0.0, b: 0.0, c: 0.0 } }
+    action step(self) -> State { self }
+}
+model m { init = State::init; next = State::step; }
+"#;
+    let program = spock_types::load("floats.spock", source, Some("m")).expect("loads");
+    let trace = read(
+        &program,
+        r#"{"state":{"a":1.0004882812500000001,"b":1.0625000000000000001,"c":1.000000059604644775390625}}"#,
+    );
+    let float = |ty, bits| Seen::Is(Value::Float(FloatVal::from_bits(ty, bits)));
+    assert_eq!(
+        trace.events[0].state,
+        Seen::Fields(vec![
+            float(FloatType::F16, 0x3C01),
+            float(FloatType::F8, 0x39),
+            float(FloatType::F32, 0x3F80_0000),
+        ])
+    );
+}
+
+#[test]
+fn json_trace_accepts_signed_zero_for_float_and_int_and_exact_rational() {
+    use spock_ir::float::{FloatType, FloatVal};
+    let source = r#"
+struct State { f: f64, i: Int, n: Nat, q: Rational }
+impl State {
+    action init() -> State { State { f: -0.0, i: 0, n: 0, q: Rational::new(0, 1) } }
+    action step(self) -> State { self }
+}
+model m { init = State::init; next = State::step; }
+"#;
+    let program = spock_types::load("negzero.spock", source, Some("m")).expect("loads");
+    let trace = read(&program, r#"{"state":{"f":-0,"i":-0,"n":-0,"q":1.000000000000000001}}"#);
+    assert_eq!(
+        trace.events[0].state,
+        Seen::Fields(vec![
+            Seen::Is(Value::Float(FloatVal::from_bits(FloatType::F64, 0x8000_0000_0000_0000))),
+            Seen::Is(Value::Int(0)),
+            Seen::Is(Value::Int(0)),
+            Seen::Is(Value::Rational(
+                spock_ir::Rational::new(1_000_000_000_000_000_001, 1_000_000_000_000_000_000)
+                    .unwrap()
+            )),
+        ])
+    );
+    // `-0.0` (fractional) is still rejected for `Int`.
+    let err = spock_types::trace(&program, "bad.jsonl", "{\"state\":{\"i\":-0.0}}\n")
+        .expect_err("fractional -0.0 must not parse as Int");
+    assert!(err[0].message.contains("expected a value of Int"), "{}", err[0].message);
+}
+
+#[test]
+fn json_trace_reads_values_nested_past_128_levels_issue_18() {
+    let depth = 150usize;
+    let mut source = String::new();
+    for i in 0..depth {
+        source.push_str(&format!("struct S{i} {{ inner: S{} }}\n", i + 1));
+    }
+    source.push_str(&format!("struct S{depth} {{ v: Int }}\n"));
+    source.push_str(
+        "struct State { root: S0 }\nimpl State {\n    action init() -> State { State { root: ",
+    );
+    for i in 0..depth {
+        source.push_str(&format!("S{i} {{ inner: "));
+    }
+    source.push_str(&format!("S{depth} {{ v: 7 }}"));
+    for _ in 0..depth {
+        source.push_str(" }");
+    }
+    source.push_str(" } }\n    action step(self) -> State { self }\n}\nmodel m { init = State::init; next = State::step; }\n");
+    let program = spock_types::load("deep.spock", &source, Some("m")).expect("loads");
+
+    let mut json = String::from("{\"state\":{\"root\":");
+    for _ in 0..depth {
+        json.push_str("{\"inner\":");
+    }
+    json.push_str("{\"v\":7}");
+    for _ in 0..depth {
+        json.push('}');
+    }
+    json.push_str("}}\n");
+
+    let trace = spock_types::trace(&program, "deep.jsonl", &json)
+        .expect("150-deep nested JSON trace must parse without hitting serde_json recursion limit");
+    assert_eq!(trace.events.len(), 1);
+}

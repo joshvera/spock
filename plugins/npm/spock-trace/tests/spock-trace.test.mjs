@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  DstEmitter,
   SpockConformanceError,
   SpockProtocolError,
   assertConforms,
@@ -476,5 +477,44 @@ describe("spock-trace", () => {
     });
     const fallback = await dispatch('{"op":"step","action":"State::inc","args":[2]}');
     assert.deepEqual(fallback, { response: { state: { action: "inc", args: [2] } }, quit: false });
+  });
+
+  test("trace serialization preserves signed zeros", () => {
+    const state = { neg: -0, pos: 0 };
+    const trace = createTrace(state);
+    const decoded = JSON.parse(trace.toNdjson());
+
+    assert.ok(Object.is(decoded.state.neg, -0));
+    assert.ok(Object.is(decoded.state.pos, 0));
+
+    const lines = [];
+    const emit = new DstEmitter((line) => lines.push(line));
+    emit.init(state);
+    emit.step("step", [-0], state);
+
+    const init = JSON.parse(lines[0]);
+    const step = JSON.parse(lines[1]);
+    assert.ok(Object.is(init.state.neg, -0));
+    assert.ok(Object.is(init.state.pos, 0));
+    assert.ok(Object.is(step.state.neg, -0));
+    assert.ok(Object.is(step.args[0], -0));
+  });
+
+  test("runDrive preserves signed zero in its JSON response", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const chunks = [];
+    output.on("data", (chunk) => chunks.push(chunk));
+
+    const loop = runDrive(
+      { reset: () => ({ x: -0 }) },
+      { input, output, exitOnQuit: false },
+    );
+
+    input.end('{"op":"reset"}\n{"op":"quit"}\n');
+    await loop;
+
+    const response = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    assert.ok(Object.is(response.state.x, -0));
   });
 });

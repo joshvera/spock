@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
 import { findSpockBinary } from "./binary.js";
-import { normalizeTraceInput } from "./trace.js";
+import { normalizeTraceInput, stringifyJson } from "./trace.js";
 import {
   SpockConformanceError,
   SpockProtocolError,
@@ -257,7 +257,7 @@ function formatBehavior(steps: readonly MatchedStep[], failLine: number, tag: st
       hasFail = true;
       marker = `  <-- ${tag}`;
     }
-    lines.push(`    ${paddedLine}  ${paddedAct} ${JSON.stringify(s.state)}${marker}`);
+    lines.push(`    ${paddedLine}  ${paddedAct} ${stringifyJson(s.state)}${marker}`);
   }
   if (failLine > 0 && !hasFail) {
     lines.push(`    ${String(failLine).padStart(2, " ")}  x ${tag}`);
@@ -287,7 +287,7 @@ export function formatReportSummary(report: TraceReport): string {
             const diffs = miss.why.differences
               .map(
                 (d) =>
-                  `${d.path}: spec expects ${JSON.stringify(d.spec)}, observed ${JSON.stringify(d.seen)}`,
+                  `${d.path}: spec expects ${stringifyJson(d.spec)}, observed ${stringifyJson(d.seen)}`,
               )
               .join(", ");
             whyLines.push(`    ${act} -> ${diffs}`);
@@ -296,7 +296,7 @@ export function formatReportSummary(report: TraceReport): string {
             whyLines.push(`    action is not enabled after ${from}`);
           } else if (miss.why.kind === "arguments") {
             whyLines.push(
-              `    action enabled only with arguments: ${JSON.stringify(miss.why.arguments)}`,
+              `    action enabled only with arguments: ${stringifyJson(miss.why.arguments)}`,
             );
           }
         }
