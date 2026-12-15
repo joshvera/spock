@@ -17,7 +17,7 @@ pub fn mutate_spec(source: &str, rng: &mut Rng) -> String {
 
     let n_mutations = rng.range(1, 3) as usize;
     for _ in 0..n_mutations {
-        match rng.usize(11) {
+        match rng.usize(12) {
             // 0: Toggle `deadlock = false;` <-> `deadlock = true;`
             0 => {
                 for line in &mut lines {
@@ -190,11 +190,46 @@ pub fn mutate_spec(source: &str, rng: &mut Rng) -> String {
                 }
             }
             // 10: Reverse the order of arms inside `any { a, b, ... }`
-            _ => {
+            10 => {
                 for line in &mut lines {
                     if let Some(rewritten) = reverse_any_arms(line) {
                         *line = rewritten;
                         break;
+                    }
+                }
+            }
+            // 11: Mutate actor mailbox transport properties & fault injection settings
+            _ => {
+                let mb_flips = [
+                    ("Ordered", "Selective"),
+                    ("Selective", "Unordered"),
+                    ("Unordered", "Ordered"),
+                    ("RepeatsAllowed", "Deduplicated"),
+                    ("Deduplicated", "RepeatsAllowed"),
+                    ("Ephemeral", "Durable"),
+                    ("Durable", "Ephemeral"),
+                ];
+                let (from, to) = *rng.pick(&mb_flips);
+                let mut mutated = false;
+                for line in &mut lines {
+                    if line.trim().starts_with("mailbox =") && line.contains(from) {
+                        *line = line.replacen(from, to, 1);
+                        mutated = true;
+                        break;
+                    }
+                }
+                if !mutated {
+                    for line in &mut lines {
+                        if line.trim().starts_with("faults =") {
+                            let new_fault = *rng.pick(&[
+                                "    faults = [drop];",
+                                "    faults = [duplicate];",
+                                "    faults = [crash];",
+                                "    faults = [drop, duplicate];",
+                            ]);
+                            *line = new_fault.to_owned();
+                            break;
+                        }
                     }
                 }
             }
@@ -254,7 +289,7 @@ pub fn metamorphic_equivalent(source: &str, rng: &mut Rng) -> Option<String> {
     let mut lines: Vec<String> = source.lines().map(ToOwned::to_owned).collect();
     let mut changed = false;
 
-    match rng.usize(3) {
+    match rng.usize(6) {
         // 0: Reverse arms in `any { a, b, c }` -> `any { c, b, a }` (nondeterminism is commutative!)
         0 => {
             for line in &mut lines {
@@ -279,7 +314,7 @@ pub fn metamorphic_equivalent(source: &str, rng: &mut Rng) -> Option<String> {
             }
         }
         // 2: Wrap a single-line `fn ... -> Bool { <expr> }` body in `if true { <expr> } else { false }`
-        _ => {
+        2 => {
             for line in &mut lines {
                 let t = line.trim();
                 if t.starts_with("fn ")
@@ -301,6 +336,52 @@ pub fn metamorphic_equivalent(source: &str, rng: &mut Rng) -> Option<String> {
                         }
                     }
                 }
+            }
+        }
+        // 3: Double-negate a single-line `fn ... -> Bool { <expr> }` body (`!!(<expr>)`)
+        3 => {
+            for line in &mut lines {
+                let t = line.trim();
+                if t.starts_with("fn ")
+                    && t.contains("-> Bool {")
+                    && t.ends_with('}')
+                    && let Some(open) = line.find("-> Bool {")
+                    && let Some(close) = line.rfind('}')
+                {
+                    let body_start = open + "-> Bool {".len();
+                    if body_start < close {
+                        let body = line[body_start..close].trim();
+                        if !body.is_empty() && !body.contains(';') {
+                            *line = format!("{} !!({body}) }}", &line[..body_start]);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // 4: Hoist `require C;` into `let __meta_c = C; require __meta_c;` (tests let hoisting + COI + GPU)
+        4 => {
+            for (i, line) in lines.iter().enumerate() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("require ")
+                    && !rest.starts_with("let ")
+                    && let Some(cond) = rest.strip_suffix(';')
+                {
+                    let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                    lines[i] = format!("{indent}let __meta_c = {cond};");
+                    lines.insert(i + 1, format!("{indent}require __meta_c;"));
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        // 5: Prepend an unused constant + pure identity helper (tests symbol-table & COI invariance)
+        _ => {
+            if !source.contains("__FUZZ_UNUSED") {
+                lines.insert(0, "fn __fuzz_id(x: Int) -> Int { x }".to_owned());
+                lines.insert(0, "const __FUZZ_UNUSED: Int = 42;".to_owned());
+                changed = true;
             }
         }
     }

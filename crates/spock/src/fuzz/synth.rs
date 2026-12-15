@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use super::Rng;
 
-pub const NUM_ARCHETYPES: usize = 13;
+pub const NUM_ARCHETYPES: usize = 15;
 
 pub fn synthesize_spec(archetype: usize, rng: &mut Rng) -> String {
     match archetype % NUM_ARCHETYPES {
@@ -25,6 +25,8 @@ pub fn synthesize_spec(archetype: usize, rng: &mut Rng) -> String {
         9 => synth_nested_maps_hofs_enabled(rng),
         10 => synth_generics_traits(rng),
         11 => synth_coi_ghost_inductive(rng),
+        12 => synth_actors(rng),
+        13 => synth_edge_exprs(rng),
         _ => synth_type_directed_random(rng),
     }
 }
@@ -1323,4 +1325,218 @@ fn gen_typed_expr(ty: RType, fields: &[FieldSpec], rng: &mut Rng, depth: usize) 
             format!("(if {c} {{ Some({v}) }} else {{ None }})")
         }
     }
+}
+
+/// Archetype 12: RFD0026 Actor syntax, structural message typing, configurable transport
+/// mailboxes (`Ordered`/`Selective`/`Unordered` × `RepeatsAllowed`/`Deduplicated` ×
+/// `Ephemeral`/`Durable` × `Cap(N)`), `&self` PIDs, `send(self, msg)`, `send_all`, and faults.
+fn synth_actors(rng: &mut Rng) -> String {
+    let n_workers = rng.range(2, 3);
+    let workers: Vec<String> = (1..=n_workers).map(|i| format!("w{i}")).collect();
+    let ordering = *rng.pick(&["Ordered", "Selective", "Unordered"]);
+    let mult = *rng.pick(&["RepeatsAllowed", "Deduplicated"]);
+    let durability = *rng.pick(&["Ephemeral", "Durable"]);
+    let cap = rng.range(2, 3);
+    let use_sym = rng.chance(50);
+    let use_self_send = rng.chance(40);
+    let use_guard = rng.chance(55);
+    let inject_bug = rng.chance(25);
+
+    let mut faults = Vec::new();
+    if rng.chance(30) {
+        faults.push("drop");
+    }
+    if rng.chance(25) {
+        faults.push("duplicate");
+    }
+    if rng.chance(25) && ordering != "Unordered" {
+        faults.push("reorder");
+    }
+    if rng.chance(30) {
+        faults.push("crash");
+    }
+    let has_faults = !faults.is_empty();
+    let deadlock = !has_faults && rng.chance(55);
+
+    let mut s = String::new();
+    let _ = writeln!(s, "type W;");
+    let _ = writeln!(s, "type CPhase = | Collecting | Committed | Aborted");
+    let _ = writeln!(s, "type WPhase = | Idle | Ready | WCommitted | WAborted");
+    let _ = writeln!(s, "struct CoordState {{ phase: CPhase, ready: Set<W>, retries: 0..=2 }}");
+    let _ = writeln!(s, "struct WorkerState {{ phase: WPhase }}");
+
+    let _ = writeln!(s, "actor Coord(CoordState) {{");
+    let _ = writeln!(s, "    init() {{ CoordState {{ phase: Collecting, ready: {{}}, retries: 0 }} }}");
+    let _ = writeln!(s, "    done(self) {{ self.phase == Committed || self.phase == Aborted }}");
+    let _ = writeln!(s, "    action commit(self) {{");
+    if !inject_bug {
+        let _ = writeln!(s, "        require all w: W {{ w in self.ready }};");
+    } else {
+        let _ = writeln!(s, "        require !self.ready.is_empty();");
+    }
+    let _ = writeln!(s, "        send_all(W, Commit);");
+    let _ = writeln!(s, "        CoordState {{ ..self, phase: Committed }}");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    action abort(self) {{");
+    let _ = writeln!(s, "        send_all(W, Abort);");
+    let _ = writeln!(s, "        CoordState {{ ..self, phase: Aborted }}");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    loop(self) {{");
+    let _ = writeln!(s, "        any {{");
+    let _ = writeln!(s, "            receive {{");
+    if use_guard {
+        let _ = writeln!(
+            s,
+            "                Vote(w: W) if !(w in self.ready) => CoordState {{ ..self, ready: self.ready | {{w}} }},"
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "                Vote(w: W) => CoordState {{ ..self, ready: self.ready | {{w}} }},"
+        );
+    }
+    if use_self_send {
+        let _ = writeln!(
+            s,
+            "                Nudge => CoordState {{ ..self, retries: if self.retries < 2 {{ self.retries + 1 }} else {{ 2 }} }},"
+        );
+    }
+    let _ = writeln!(s, "            }},");
+    if use_self_send {
+        let _ = writeln!(s, "            {{");
+        let _ = writeln!(s, "                require self.retries < 1;");
+        let _ = writeln!(s, "                send(self, Nudge);");
+        let _ = writeln!(s, "                CoordState {{ ..self, retries: self.retries + 1 }}");
+        let _ = writeln!(s, "            }},");
+    }
+    let _ = writeln!(s, "            self.commit(),");
+    let _ = writeln!(s, "            self.abort(),");
+    let _ = writeln!(s, "        }}");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "actor Worker(WorkerState) {{");
+    let _ = writeln!(s, "    init() {{ WorkerState {{ phase: Idle }} }}");
+    let _ = writeln!(s, "    done(self) {{ self.phase == WCommitted || self.phase == WAborted }}");
+    let _ = writeln!(s, "    loop(self) {{");
+    let _ = writeln!(s, "        if self.phase == Idle {{");
+    let _ = writeln!(s, "            any {{");
+    let _ = writeln!(s, "                {{");
+    let _ = writeln!(s, "                    send(coord, Vote(&self));");
+    let _ = writeln!(s, "                    WorkerState {{ phase: Ready }}");
+    let _ = writeln!(s, "                }},");
+    let _ = writeln!(s, "                WorkerState {{ phase: WAborted }},");
+    let _ = writeln!(s, "            }}");
+    let _ = writeln!(s, "        }} else {{");
+    let _ = writeln!(s, "            receive {{");
+    let _ = writeln!(s, "                Commit => WorkerState {{ phase: WCommitted }},");
+    let _ = writeln!(s, "                Abort => WorkerState {{ phase: WAborted }},");
+    let _ = writeln!(s, "            }}");
+    let _ = writeln!(s, "        }}");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "struct ActorSys {{ coord: Coord, workers: Map<W, Worker> }}");
+    let _ = writeln!(s, "impl ActorSys {{");
+    let _ = writeln!(s, "    fn consistent(self) -> Bool {{");
+    let _ = writeln!(
+        s,
+        "        all a: W, b: W {{ !(self.workers[a].phase == WCommitted && self.workers[b].phase == WAborted) }}"
+    );
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "model m {{");
+    let _ = writeln!(s, "    type W = {{{}}};", workers.join(", "));
+    let _ = writeln!(s, "    init = ActorSys::init;");
+    let _ = writeln!(s, "    next = ActorSys::next;");
+    let _ = writeln!(s, "    mailbox = [{ordering}, {durability}, {mult}, Cap({cap})];");
+    if has_faults {
+        let _ = writeln!(s, "    faults = [{}];", faults.join(", "));
+    }
+    let _ = writeln!(s, "    invariants = [ActorSys::consistent];");
+    if use_sym {
+        let _ = writeln!(s, "    symmetry = [W];");
+    }
+    if !deadlock {
+        let _ = writeln!(s, "    deadlock = false;");
+    }
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// Archetype 13: Tricky expression edge cases — negative Euclidean `/` and `%`, match guards
+/// with or-patterns, tuple destructuring, nested set/map comprehensions, shifts, and boundary
+/// signed/unsigned bitvec arithmetic (`i8`/`u8`).
+fn synth_edge_exprs(rng: &mut Rng) -> String {
+    let lo = -rng.range(2, 4);
+    let hi = rng.range(2, 4);
+    let divisor = rng.range(2, 3);
+    let inject_bug = rng.chance(25);
+    let deadlock = rng.chance(40);
+
+    let mut s = String::new();
+    let _ = writeln!(s, "type Tag = | Zero | Small({lo}..={hi}) | Pair({lo}..={hi}, Bool)");
+    let _ = writeln!(s, "struct State {{");
+    let _ = writeln!(s, "    x: {lo}..={hi},");
+    let _ = writeln!(s, "    tag: Tag,");
+    let _ = writeln!(s, "    b: i8,");
+    let _ = writeln!(s, "    seen: Set<{lo}..={hi}>,");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "fn pair_step(v: {lo}..={hi}) -> (Int, Int) {{");
+    let _ = writeln!(s, "    let q = v / {divisor};");
+    let _ = writeln!(s, "    let r = v % {divisor};");
+    let _ = writeln!(s, "    (q, r)");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "impl State {{");
+    let _ = writeln!(s, "    action init() -> State {{");
+    let _ = writeln!(s, "        State {{ x: 0, tag: Zero, b: 0i8, seen: {{0}} }}");
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    action step_neg_mod(self) -> State {{");
+    let _ = writeln!(s, "        let nx = one_of({lo}..={hi});");
+    let _ = writeln!(s, "        let (q, r) = pair_step(nx);");
+    let _ = writeln!(s, "        let next_tag = match self.tag {{");
+    let _ = writeln!(s, "            Zero | Small(0) => Small(nx),");
+    let _ = writeln!(s, "            Small(k) if k < 0 => Pair(k, r >= 0),");
+    let _ = writeln!(s, "            Small(_) => Pair(nx, q <= nx),");
+    let _ = writeln!(s, "            Pair(a, ok) if ok => Small(a),");
+    let _ = writeln!(s, "            Pair(_, _) => Zero,");
+    let _ = writeln!(s, "        }};");
+    let _ = writeln!(
+        s,
+        "        let nb = if nx < 0 {{ self.b.saturating_sub(1i8) }} else {{ self.b.saturating_add(1i8) }};"
+    );
+    let _ = writeln!(
+        s,
+        "        Self {{ x: nx, tag: next_tag, b: nb, seen: self.seen | {{nx}} }}"
+    );
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    action next(self) -> State {{");
+    let _ = writeln!(s, "        self.step_neg_mod()");
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    fn div_mod_identity(self) -> Bool {{");
+    let _ = writeln!(s, "        let (q, r) = pair_step(self.x);");
+    if inject_bug {
+        let _ = writeln!(s, "        q * {divisor} + r == self.x && self.x >= 0");
+    } else {
+        let _ = writeln!(
+            s,
+            "        q * {divisor} + r == self.x && r >= 0 && r < {divisor} && (self.x in self.seen)"
+        );
+    }
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "model m {{");
+    let _ = writeln!(s, "    init = State::init;");
+    let _ = writeln!(s, "    next = State::next;");
+    let _ = writeln!(s, "    invariants = [State::div_mod_identity];");
+    let _ = writeln!(s, "    deadlock = {deadlock};");
+    let _ = writeln!(s, "}}");
+    s
 }

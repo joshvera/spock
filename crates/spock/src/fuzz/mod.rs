@@ -5,23 +5,25 @@
 //!   (`spock_engine::check_vm_with_coverage`), IR/type/temporal structural edges, and oracle
 //!   outcome edges — with hit-count bucketing, virgin-bits novelty detection, `top_rated` favored
 //!   corpus selection, and exponential rarity power scheduling.
-//! - **13 full-language `.spock` archetypes** (~95%+ language surface: atoms, maps, sets, seqs,
+//! - **14 full-language `.spock` archetypes** (~95%+ language surface: atoms, maps, sets, seqs,
 //!   bitvecs `u8..i64`, floats `f8/f16/f32/f64`, exact `Rational`, Unicode `Char`/`String`, LTL,
 //!   weak/strong fairness, `terminal`, branching/bounded/past/probabilistic properties, HOFs,
-//!   `enabled`, generics, traits, `#ghost`, COI, `view`, `constraints`, `assumptions`, `inductive`)
-//!   **plus a true type-directed random expression/action/struct generator**.
+//!   `enabled`, generics, traits, `#ghost`, COI, `view`, `constraints`, `assumptions`, `inductive`,
+//!   and RFD0026 actors/mailboxes/faults) **plus a true type-directed random expression/action/struct generator**.
 //! - **Multi-stage AFL mutator, crossover splice, metamorphic transforms, parser havoc, and DDMIN
 //!   delta shrinking**.
-//! - **8 differential & soundness oracles**:
+//! - **11 differential & soundness oracles**:
 //!   1. Cranelift JIT (`MachineCode`) vs bytecode VM (`Vm`, simultaneously collecting AFL edges)
 //!   2. 1-worker vs N-worker parallel BFS
 //!   3. `--exact` (no COI/POR) vs default COI + POR reductions
 //!   4. `spock fmt` roundtrip & idempotence (`fmt(fmt(s)) == fmt(s)` + identical checking semantics)
-//!   5. Metamorphic equivalence (`--metamorphic`: semantics-preserving transforms must agree)
-//!   6. Optional GPU (`--gpu`, Metal / CUDA) vs exact CPU
-//!   7. Optional bounded SMT (`--smt`, Z3 / cvc5) vs exact CPU
-//!   8. Optional inductive proofs (`--prove`: `Proved` must never contradict a CPU violation) +
-//!      optional `--lint` panic check.
+//!   5. Counterexample trace round-trip (`spock_report::show::trace` -> `spock_types::trace` -> `Session::validate`)
+//!   6. Metamorphic equivalence (`--metamorphic`: semantics-preserving transforms must agree)
+//!   7. Optional GPU (`--gpu`, Metal / CUDA) vs exact CPU
+//!   8. Optional bounded SMT (`--smt`, Z3 / cvc5) vs exact CPU
+//!   9. Optional inductive proofs (`--prove`: `Proved` must never contradict a CPU violation)
+//!  10. Optional reverse migration (`--migrate`: `.spock` -> TLA+ / Quint) & live TLC parity (`--tlc`)
+//!  11. Optional `--lint` and `--lsp` (`spock_types::author`) panic checks.
 
 pub mod cov;
 pub mod mutate;
@@ -30,7 +32,7 @@ pub mod synth;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -38,6 +40,7 @@ use spock_engine::{Backend, Options, Outcome, Report};
 use spock_gpu::{GpuCheckResult, GpuOptions};
 use spock_ir::Program;
 use spock_lint::LintOptions;
+use spock_migrate::{ExportOptions, ExportTarget, export_spock_str};
 use spock_smt::{ProveOptions, ProveOutcome, Solver, SymbolicOptions, SymbolicOutcome};
 
 use crate::prove::SolverArg;
@@ -54,8 +57,8 @@ pub struct FuzzArgs {
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 
-    /// Starting PRNG seed for reproducible fuzzing runs.
-    #[arg(long, default_value_t = 0x590C_F022)]
+    /// Starting PRNG seed for reproducible fuzzing runs (decimal or `0x`-prefixed hex).
+    #[arg(long, default_value_t = 0x590C_F022, value_parser = parse_seed)]
     pub seed: u64,
 
     /// Maximum number of fuzz iterations (0 = unlimited until `--seconds`).
@@ -90,6 +93,10 @@ pub struct FuzzArgs {
     #[arg(long)]
     pub no_fmt: bool,
 
+    /// Disable in-process counterexample trace replay round-trip checking.
+    #[arg(long)]
+    pub no_trace: bool,
+
     /// Also check semantics-preserving metamorphic rewrites for exact equivalence.
     #[arg(long)]
     pub metamorphic: bool,
@@ -113,6 +120,19 @@ pub struct FuzzArgs {
     /// Also run `spock_lint` on every checked model to catch panics in lint analyses.
     #[arg(long)]
     pub lint: bool,
+
+    /// Also run `spock_types::author` (the LSP hover/inlay-hints engine) on every spec and havoc input.
+    #[arg(long)]
+    pub lsp: bool,
+
+    /// Also fuzz reverse `spock migrate` export (`.spock` -> TLA+ and Quint) for panics.
+    #[arg(long)]
+    pub migrate: bool,
+
+    /// Also run real TLC on warning-free exported `.tla`/`.cfg` specs for live Spock-vs-TLC parity
+    /// (implies `--migrate`; uses `~/.cache/spock/tlc-deps/tools/tla2tools.jar`).
+    #[arg(long)]
+    pub tlc: bool,
 
     /// Unrolling depth for `--smt` differential checking.
     #[arg(long, default_value_t = 6)]
@@ -149,6 +169,15 @@ pub struct FuzzArgs {
     /// Suppress per-iteration progress output.
     #[arg(long, short)]
     pub quiet: bool,
+}
+
+fn parse_seed(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim().replace('_', "");
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex seed `{raw}`: {e}"))
+    } else {
+        trimmed.parse::<u64>().map_err(|e| format!("invalid seed `{raw}`: {e}"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +219,7 @@ struct FuzzSummary {
     worker_checks: usize,
     reduce_checks: usize,
     fmt_checks: usize,
+    trace_checks: usize,
     metamorphic_checks: usize,
     parser_havoc_checks: usize,
     gpu_checks: usize,
@@ -199,6 +229,10 @@ struct FuzzSummary {
     prove_checks: usize,
     prove_skipped: usize,
     lint_checks: usize,
+    lsp_checks: usize,
+    migrate_checks: usize,
+    tlc_checks: usize,
+    tlc_skipped: usize,
     afl_edges: usize,
     afl_buckets: usize,
     afl_density_pct: f64,
@@ -452,8 +486,8 @@ pub fn run(args: FuzzArgs) -> ExitCode {
             && !args.quiet
             && (summary.iterations.is_multiple_of(25) || summary.iterations == 1)
         {
-            eprintln!(
-                "spock x fuzz: {} iters, {} models | AFL {} edges ({:.2}%), {} buckets, {} corpus ({} favored) | vm {} nw {} red {} fmt {} gpu {} smt {} prove {} | {} findings ({:.1}s)",
+                eprintln!(
+                "spock x fuzz: {} iters, {} models | AFL {} edges ({:.2}%), {} buckets, {} corpus ({} favored) | vm {} nw {} red {} fmt {} tr {} gpu {} smt {} prove {} mig {} tlc {} lsp {} | {} findings ({:.1}s)",
                 summary.iterations,
                 summary.models_checked,
                 queue.total_edges,
@@ -465,9 +499,13 @@ pub fn run(args: FuzzArgs) -> ExitCode {
                 summary.worker_checks,
                 summary.reduce_checks,
                 summary.fmt_checks,
+                summary.trace_checks,
                 summary.gpu_checks,
                 summary.smt_checks,
                 summary.prove_checks,
+                summary.migrate_checks,
+                summary.tlc_checks,
+                summary.lsp_checks,
                 summary.findings,
                 started.elapsed().as_secs_f64(),
             );
@@ -487,7 +525,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
         let term = crate::ui::Term::stdout();
         if findings.is_empty() {
             println!(
-                "{} {} iterations, {} models checked | AFL {} edges ({:.2}%), {} buckets, {} corpus ({} favored) | vm {}, workers {}, reduce {}, fmt {}, meta {}, gpu {}, smt {}, prove {}, lint {} in {:.2}s — 0 disagreements",
+                "{} {} iterations, {} models checked | AFL {} edges ({:.2}%), {} buckets, {} corpus ({} favored) | vm {}, workers {}, reduce {}, fmt {}, trace {}, meta {}, gpu {}, smt {}, prove {}, lint {}, lsp {}, migrate {}, tlc {} in {:.2}s — 0 disagreements",
                 term.green("spock x fuzz: ok"),
                 summary.iterations,
                 summary.models_checked,
@@ -500,11 +538,15 @@ pub fn run(args: FuzzArgs) -> ExitCode {
                 summary.worker_checks,
                 summary.reduce_checks,
                 summary.fmt_checks,
+                summary.trace_checks,
                 summary.metamorphic_checks,
                 summary.gpu_checks,
                 summary.smt_checks,
                 summary.prove_checks,
                 summary.lint_checks,
+                summary.lsp_checks,
+                summary.migrate_checks,
+                summary.tlc_checks,
                 summary.elapsed_secs,
             );
         } else {
@@ -625,6 +667,40 @@ fn fuzz_parser_havoc(
             summary,
             findings,
         );
+        return;
+    }
+
+    if args.lsp {
+        summary.lsp_checks += 1;
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            let root = spock_syntax::SourceRoot::new(".");
+            let entry = spock_types::Entry {
+                path: "<havoc>.spock",
+                source,
+                root: &root,
+                files: &spock_types::Disk,
+            };
+            spock_types::author(&parsed, entry)
+        })) {
+            let msg = panic_message(&payload);
+            record_finding(
+                origin,
+                source,
+                "<lsp>",
+                iteration,
+                iter_seed,
+                Disagreement {
+                    oracle: "lsp_panic",
+                    reason: format!("panic in spock_types::author under havoc: {msg}"),
+                    lhs: OutcomeSummary::panic("spock_types::author", msg),
+                    rhs: OutcomeSummary::expected_ok(),
+                },
+                args,
+                out_dir,
+                summary,
+                findings,
+            );
+        }
     }
 }
 
@@ -1344,6 +1420,336 @@ fn check_program_differentially(
         }
     }
 
+    // 10. Counterexample trace round-trip validation (on by default; disable with `--no-trace`).
+    //     Any counterexample trace printed by Spock (without symmetry/view quotienting) MUST parse
+    //     back cleanly and validate via `spock_engine::trace::Session`, reproducing the exact same
+    //     invariant/step-property failure without diverging or erroring!
+    if !args.no_trace
+        && !jit_1w.outcome.trace().is_empty()
+        && program.model.symmetry.is_empty()
+        && program.model.view.is_none()
+        && program.model.constraints.is_empty()
+        && program.model.step_constraints.is_empty()
+    {
+        summary.trace_checks += 1;
+        let trace_res = catch_unwind(AssertUnwindSafe(|| {
+            let printed = spock_report::show::trace(program, jit_1w.outcome.trace());
+            let parsed_trace = spock_types::trace(program, "<fuzz-trace>", &printed)
+                .map_err(|diags| {
+                    let msg = diags.into_iter().map(|d| d.message).collect::<Vec<_>>().join("; ");
+                    format!("printed counterexample failed to parse back: {msg}")
+                })?;
+            let topts = spock_engine::trace::Options::default();
+            let mut session = spock_engine::trace::Session::open(program, &topts)
+                .map_err(|o| format!("failed to open trace session: {o:?}"))?;
+            Ok::<_, String>(session.validate(&parsed_trace))
+        }));
+        match trace_res {
+            Ok(Ok(trep)) => {
+                trace.record_feature(25, 1);
+                if let Some(reason) = compare_trace_roundtrip(&jit_1w, &trep) {
+                    return Some(Disagreement {
+                        oracle: "trace_roundtrip",
+                        reason,
+                        lhs: summarize("cpu-exact", &jit_1w),
+                        rhs: OutcomeSummary::panic("trace", format!("{:?}", trep.outcome)),
+                    });
+                }
+            }
+            Ok(Err(msg)) => {
+                // Trace validation intentionally declines branching/probabilistic/past temporal models.
+                if msg.contains("does not check branching")
+                    || msg.contains("does not check probabilistic")
+                    || msg.contains("does not check")
+                {
+                    // Expected unsupported trace-session kind; skip.
+                } else {
+                    return Some(Disagreement {
+                        oracle: "trace_roundtrip",
+                        reason: msg.clone(),
+                        lhs: summarize("cpu-exact", &jit_1w),
+                        rhs: OutcomeSummary::panic("trace", msg),
+                    });
+                }
+            }
+            Err(payload) => {
+                let msg = panic_message(&payload);
+                return Some(Disagreement {
+                    oracle: "trace_panic",
+                    reason: format!("trace round-trip panicked: {msg}"),
+                    lhs: summarize("cpu-exact", &jit_1w),
+                    rhs: OutcomeSummary::panic("trace", msg),
+                });
+            }
+        }
+    }
+
+    // 11. Optional LSP authoring engine check (`--lsp`).
+    if args.lsp
+        && let Ok(parsed_for_lsp) = spock_syntax::parse(source)
+    {
+        summary.lsp_checks += 1;
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            let root = spock_syntax::SourceRoot::new(".");
+            let entry = spock_types::Entry {
+                path: path_for_lower,
+                source,
+                root: &root,
+                files: &spock_types::Disk,
+            };
+            spock_types::author(&parsed_for_lsp, entry)
+        })) {
+            let msg = panic_message(&payload);
+            return Some(Disagreement {
+                oracle: "lsp_panic",
+                reason: format!("spock_types::author panicked: {msg}"),
+                lhs: summarize("cpu-exact", &jit_1w),
+                rhs: OutcomeSummary::panic("spock_types::author", msg),
+            });
+        }
+    }
+
+    // 12. Optional reverse migration (`--migrate`) & live TLC parity (`--tlc`).
+    if args.migrate || args.tlc {
+        summary.migrate_checks += 1;
+        let opts = ExportOptions {
+            model: Some(model_name.to_owned()),
+            module_name: Some("FuzzSpec".to_owned()),
+        };
+        let tla_res = catch_unwind(AssertUnwindSafe(|| {
+            export_spock_str(source, ExportTarget::Tla, &opts)
+        }));
+        let qnt_res = catch_unwind(AssertUnwindSafe(|| {
+            export_spock_str(source, ExportTarget::Quint, &opts)
+        }));
+        if let Err(payload) = qnt_res {
+            let msg = panic_message(&payload);
+            return Some(Disagreement {
+                oracle: "migrate_quint_panic",
+                reason: format!("export_spock_str(Quint) panicked: {msg}"),
+                lhs: summarize("cpu-exact", &jit_1w),
+                rhs: OutcomeSummary::panic("migrate-quint", msg),
+            });
+        }
+        match tla_res {
+            Err(payload) => {
+                let msg = panic_message(&payload);
+                return Some(Disagreement {
+                    oracle: "migrate_tla_panic",
+                    reason: format!("export_spock_str(Tla) panicked: {msg}"),
+                    lhs: summarize("cpu-exact", &jit_1w),
+                    rhs: OutcomeSummary::panic("migrate-tla", msg),
+                });
+            }
+            Ok(Ok(exp))
+                if args.tlc
+                    && exp.warnings.is_empty()
+                    && jit_1w.distinct < args.max_distinct
+                    && program.model.symmetry.is_empty()
+                    && program.model.view.is_none()
+                    && program.model.properties.is_empty()
+                    && program.model.step_properties.is_empty()
+                    && program.model.constraints.is_empty()
+                    && program.model.step_constraints.is_empty()
+                    && program.model.terminal.is_none() =>
+            {
+                if let Some(cfg) = &exp.cfg {
+                    match run_tlc_check(&exp.code, cfg, program.model.deadlock, iter_seed) {
+                        TlcRun::Skipped => summary.tlc_skipped += 1,
+                        TlcRun::Done(tlc) => {
+                            summary.tlc_checks += 1;
+                            trace.record_feature(26, 1);
+                            if let Some(bug) = compare_spock_vs_tlc(&jit_1w, &tlc) {
+                                return Some(bug);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) if args.tlc => summary.tlc_skipped += 1,
+            Ok(_) => {}
+        }
+    }
+
+    None
+}
+
+fn compare_trace_roundtrip(
+    check: &Report,
+    trep: &spock_engine::trace::Report,
+) -> Option<String> {
+    use spock_engine::trace::Outcome as TO;
+    match (&check.outcome, &trep.outcome) {
+        (Outcome::InvariantViolated { name, .. }, TO::InvariantViolated { name: tname, .. }) => {
+            if name == tname {
+                None
+            } else {
+                Some(format!(
+                    "trace replay violated different invariant: check={name}, trace={tname}"
+                ))
+            }
+        }
+        (Outcome::InvariantViolated { name, .. }, TO::Error { message, .. })
+            if message.contains("outside its type") && message.contains(name.as_str()) =>
+        {
+            // Type-range invariants (e.g. `State.x: 0..=CAP`) are reported by `spock trace` as
+            // an outside-its-type error naming the same field and type.
+            None
+        }
+        (Outcome::InvariantViolated { name, .. }, other) => Some(format!(
+            "check violated invariant `{name}`, but trace replay returned {other:?}"
+        )),
+        (Outcome::PropertyViolated { name, .. }, TO::PropertyViolated { name: tname, .. }) => {
+            if name == tname {
+                None
+            } else {
+                Some(format!(
+                    "trace replay violated different step property: check={name}, trace={tname}"
+                ))
+            }
+        }
+        (Outcome::PropertyViolated { name, .. }, other) => Some(format!(
+            "check violated step property `{name}`, but trace replay returned {other:?}"
+        )),
+        (Outcome::Error { message: m1, .. }, TO::Error { message: m2, .. }) if m1 == m2 => None,
+        (_, TO::Diverges { at, .. }) => {
+            Some(format!("counterexample trace diverged during replay at event #{at}"))
+        }
+        (_, TO::Error { message, .. }) => {
+            Some(format!("counterexample trace replay errored: {message}"))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+struct TlcVerdict {
+    kind: String,
+    distinct: Option<u64>,
+}
+
+enum TlcRun {
+    Skipped,
+    Done(TlcVerdict),
+}
+
+fn find_java_and_tlc() -> Option<(PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME")?;
+    let jar = PathBuf::from(home).join(".cache/spock/tlc-deps/tools/tla2tools.jar");
+    if !jar.is_file() {
+        return None;
+    }
+    let brew_java = PathBuf::from("/opt/homebrew/opt/openjdk/bin/java");
+    let java = if brew_java.is_file() { brew_java } else { PathBuf::from("java") };
+    Some((java, jar))
+}
+
+fn run_tlc_check(tla_code: &str, cfg_code: &str, deadlock: bool, seed: u64) -> TlcRun {
+    let Some((java, jar)) = find_java_and_tlc() else {
+        return TlcRun::Skipped;
+    };
+    let dir = std::env::temp_dir().join(format!("spock_fuzz_tlc_{}_{seed:016x}", std::process::id()));
+    if fs::create_dir_all(&dir).is_err() {
+        return TlcRun::Skipped;
+    }
+    let tla_path = dir.join("FuzzSpec.tla");
+    let cfg_path = dir.join("FuzzSpec.cfg");
+    if fs::write(&tla_path, tla_code).is_err() || fs::write(&cfg_path, cfg_code).is_err() {
+        let _ = fs::remove_dir_all(&dir);
+        return TlcRun::Skipped;
+    }
+
+    let mut cmd = Command::new(java);
+    cmd.arg("-XX:+UseParallelGC")
+        .arg("-cp")
+        .arg(jar)
+        .arg("tlc2.TLC")
+        .arg("-workers")
+        .arg("1")
+        .arg("-cleanup");
+    if !deadlock {
+        cmd.arg("-deadlock");
+    }
+    cmd.arg("-config").arg(&cfg_path).arg(&tla_path).current_dir(&dir);
+
+    let out = cmd.output();
+    let _ = fs::remove_dir_all(&dir);
+    let Ok(out) = out else {
+        return TlcRun::Skipped;
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Parse distinct state count: "<N> states generated, <M> distinct states found"
+    let distinct = text.lines().rev().find_map(|line| {
+        let idx = line.find(" distinct states found")?;
+        let before = line[..idx].trim();
+        let num = before.rsplit(|c: char| !c.is_ascii_digit()).next()?;
+        num.parse::<u64>().ok()
+    });
+
+    let kind = if text.contains("Model checking completed. No error has been found.") {
+        "ok".to_owned()
+    } else if text.contains("Invariant ") && text.contains(" is violated.") {
+        "invariant".to_owned()
+    } else if text.contains("Deadlock reached.") {
+        "deadlock".to_owned()
+    } else {
+        // Parse/semantic error in TLC (e.g. approximate TLA+ export); skip rather than false-positive.
+        return TlcRun::Skipped;
+    };
+
+    TlcRun::Done(TlcVerdict { kind, distinct })
+}
+
+fn compare_spock_vs_tlc(spock: &Report, tlc: &TlcVerdict) -> Option<Disagreement> {
+    let spock_kind = match &spock.outcome {
+        Outcome::Ok => "ok",
+        Outcome::InvariantViolated { .. } => "invariant",
+        Outcome::Deadlock { .. } => "deadlock",
+        _ => return None,
+    };
+    if spock_kind != tlc.kind {
+        return Some(Disagreement {
+            oracle: "spock_vs_tlc",
+            reason: format!("outcome mismatch: spock={spock_kind}, tlc={}", tlc.kind),
+            lhs: summarize("spock-exact", spock),
+            rhs: OutcomeSummary {
+                engine: "tlc".to_owned(),
+                kind: tlc.kind.clone(),
+                name: None,
+                distinct: tlc.distinct.unwrap_or(0),
+                depth: 0,
+                trace_len: 0,
+                error: None,
+            },
+        });
+    }
+    if spock_kind == "ok"
+        && let Some(td) = tlc.distinct
+        && spock.distinct != td
+    {
+        return Some(Disagreement {
+            oracle: "spock_vs_tlc",
+            reason: format!(
+                "distinct state count mismatch on ok model: spock={}, tlc={td}",
+                spock.distinct
+            ),
+            lhs: summarize("spock-exact", spock),
+            rhs: OutcomeSummary {
+                engine: "tlc".to_owned(),
+                kind: tlc.kind.clone(),
+                name: None,
+                distinct: td,
+                depth: 0,
+                trace_len: 0,
+                error: None,
+            },
+        });
+    }
     None
 }
 
@@ -1785,12 +2191,16 @@ mod tests {
             no_workers: false,
             no_reduce: false,
             no_fmt: false,
+            no_trace: false,
             metamorphic: true,
             parser_havoc: false,
             gpu: false,
             smt: false,
             prove: false,
             lint: true,
+            lsp: true,
+            migrate: true,
+            tlc: false,
             smt_depth: 4,
             solver: SolverArg::Z3,
             out: None,
