@@ -382,6 +382,25 @@ impl<'a> CombinedTheory<'a> {
                 if self.is_numeric_sort(term) {
                     self.mark_shared_numeric(term, sink);
                 }
+                // Eager level-0 folding for `select(const(v), idx)` and `select(store(base, si, sv), idx)`
+                // when `idx == si` or `const_eq(idx, si) == Some(false)`.
+                match self.arena.term(arr).clone() {
+                    Term::ConstArray { value, .. } => {
+                        let eq = self.encode_eq(term, value, sink);
+                        sink.add_clause(vec![eq], TheoryLemmaKind::ArrayConst);
+                    }
+                    Term::Store(base, si, sv) => {
+                        if idx == si || self.arena.const_eq(idx, si, 0) == Some(true) {
+                            let eq = self.encode_eq(term, sv, sink);
+                            sink.add_clause(vec![eq], TheoryLemmaKind::ArrayRow1);
+                        } else if self.arena.const_eq(idx, si, 0) == Some(false) {
+                            let bsel = self.arena.mk_select(base, idx);
+                            let eq = self.encode_eq(term, bsel, sink);
+                            sink.add_clause(vec![eq], TheoryLemmaKind::ArrayRow2);
+                        }
+                    }
+                    _ => {}
+                }
                 n
             }
             Term::Store(arr, idx, val) => {
@@ -959,6 +978,66 @@ impl<'a> CombinedTheory<'a> {
         // Array equality: register for extensionality checking when assigned `False`.
         if matches!(self.arena.sort(sort), Sort::Array(_, _)) {
             self.arrays.register_array_eq(a, b, na, nb, out);
+        }
+
+        // Eager ADT clash, injectivity, and 1-constructor struct field projection at level 0/1:
+        // avoids waiting for `check_full` to propagate `s_1 = mk_T(a_0..a_k) => sel_j(s_1) = a_j`
+        // across symbolic unrolling steps!
+        match (self.arena.term(a).clone(), self.arena.term(b).clone()) {
+            (
+                Term::App { func: fa, args: aa, .. },
+                Term::App { func: fb, args: ab, .. },
+            ) if self.arena.ctor_lookup.contains_key(fa.as_str())
+                && self.arena.ctor_lookup.contains_key(fb.as_str()) =>
+            {
+                if fa != fb {
+                    sink.add_clause(vec![out.not()], TheoryLemmaKind::Adt);
+                } else {
+                    for (&xa, &xb) in aa.iter().zip(ab.iter()) {
+                        let feq = self.encode_eq(xa, xb, sink);
+                        sink.add_clause(vec![out.not(), feq], TheoryLemmaKind::Adt);
+                    }
+                }
+            }
+            (Term::Var { .. }, Term::App { func, args, .. })
+                if args.len() <= 12
+                    && self.arena.ctor_lookup.contains_key(func.as_str()) =>
+            {
+                if let Some((dt_name, ctor_idx)) = self.arena.ctor_lookup.get(func.as_str()).cloned()
+                    && let Some(dt) = self.arena.datatypes.get(&dt_name).cloned()
+                    && dt.ctors.len() == 1
+                {
+                    let fields = dt.ctors[ctor_idx].fields.clone();
+                    for ((sel_name, sel_sort), &arg_t) in fields.iter().zip(args.iter()) {
+                        let sel_t = self.arena.intern_term(
+                            Term::App { func: sel_name.clone(), args: vec![a], sort: *sel_sort },
+                            *sel_sort,
+                        );
+                        let feq = self.encode_eq(sel_t, arg_t, sink);
+                        sink.add_clause(vec![out.not(), feq], TheoryLemmaKind::Adt);
+                    }
+                }
+            }
+            (Term::App { func, args, .. }, Term::Var { .. })
+                if args.len() <= 12
+                    && self.arena.ctor_lookup.contains_key(func.as_str()) =>
+            {
+                if let Some((dt_name, ctor_idx)) = self.arena.ctor_lookup.get(func.as_str()).cloned()
+                    && let Some(dt) = self.arena.datatypes.get(&dt_name).cloned()
+                    && dt.ctors.len() == 1
+                {
+                    let fields = dt.ctors[ctor_idx].fields.clone();
+                    for ((sel_name, sel_sort), &arg_t) in fields.iter().zip(args.iter()) {
+                        let sel_t = self.arena.intern_term(
+                            Term::App { func: sel_name.clone(), args: vec![b], sort: *sel_sort },
+                            *sel_sort,
+                        );
+                        let feq = self.encode_eq(sel_t, arg_t, sink);
+                        sink.add_clause(vec![out.not(), feq], TheoryLemmaKind::Adt);
+                    }
+                }
+            }
+            _ => {}
         }
 
         out
