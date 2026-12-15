@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use super::Rng;
 
-pub const NUM_ARCHETYPES: usize = 17;
+pub const NUM_ARCHETYPES: usize = 18;
 
 pub fn synthesize_spec(archetype: usize, rng: &mut Rng) -> String {
     match archetype % NUM_ARCHETYPES {
@@ -29,6 +29,7 @@ pub fn synthesize_spec(archetype: usize, rng: &mut Rng) -> String {
         13 => synth_coi_ghost_inductive(rng),
         14 => synth_actors(rng),
         15 => synth_edge_exprs(rng),
+        16 => synth_try_op_sroa_por(rng),
         _ => synth_type_directed_random(rng),
     }
 }
@@ -1545,7 +1546,115 @@ fn synth_actors(rng: &mut Rng) -> String {
     s
 }
 
-/// Archetype 13: Tricky expression edge cases — negative Euclidean `/` and `%`, match guards
+/// Archetype 16: `?` try-operator (`Option`/`Result`), nested struct SROA flattening,
+/// and disjoint invisible concurrent arms that trigger Peled C0/C1/C2/C3-BFS Partial-Order Reduction.
+fn synth_try_op_sroa_por(rng: &mut Rng) -> String {
+    let max_local = rng.range(2, 3);
+    let max_shared = rng.range(2, 3);
+    let inject_bug = rng.chance(25);
+    let deadlock = rng.chance(35);
+    let inv_cap = if inject_bug { max_shared - 1 } else { max_shared };
+
+    let mut s = String::new();
+    let _ = writeln!(s, "struct Worker {{");
+    let _ = writeln!(s, "    local: 0..={max_local},");
+    let _ = writeln!(s, "    ready: Bool,");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "struct State {{");
+    let _ = writeln!(s, "    left: Worker,");
+    let _ = writeln!(s, "    right: Worker,");
+    let _ = writeln!(s, "    shared: 0..={max_shared},");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "fn try_opt_add(a: Option<Int>, b: Option<Int>) -> Option<Int> {{");
+    let _ = writeln!(s, "    let x = a?;");
+    let _ = writeln!(s, "    let y = b?;");
+    let _ = writeln!(s, "    Some(x + y)");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "fn try_res_inc(r: Result<Int, Bool>) -> Result<Int, Bool> {{");
+    let _ = writeln!(s, "    let v = r?;");
+    let _ = writeln!(s, "    Ok(v + 1)");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "impl State {{");
+    let _ = writeln!(s, "    action init() -> State {{");
+    let _ = writeln!(
+        s,
+        "        State {{ left: Worker {{ local: 0, ready: false }}, right: Worker {{ local: 0, ready: false }}, shared: 0 }}"
+    );
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    action left_local(self) -> State {{");
+    let _ = writeln!(s, "        require self.left.local < {max_local};");
+    let _ = writeln!(
+        s,
+        "        let nv = match try_opt_add(Some(self.left.local), Some(1)) {{ Some(v) => v, None => self.left.local }};"
+    );
+    let _ = writeln!(
+        s,
+        "        Self {{ ..self, left: Worker {{ local: nv, ready: nv == {max_local} }} }}"
+    );
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    action right_local(self) -> State {{");
+    let _ = writeln!(s, "        require self.right.local < {max_local};");
+    let _ = writeln!(
+        s,
+        "        let nv = match try_res_inc(Ok(self.right.local)) {{ Ok(v) => v, Err(_) => self.right.local }};"
+    );
+    let _ = writeln!(
+        s,
+        "        Self {{ ..self, right: Worker {{ local: nv, ready: nv == {max_local} }} }}"
+    );
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    action left_sync(self) -> State {{");
+    let _ = writeln!(s, "        require self.left.ready && self.shared < {max_shared};");
+    let _ = writeln!(
+        s,
+        "        Self {{ ..self, left: Worker {{ local: 0, ready: false }}, shared: self.shared + 1 }}"
+    );
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    action right_sync(self) -> State {{");
+    let _ = writeln!(s, "        require self.right.ready && self.shared < {max_shared};");
+    let _ = writeln!(
+        s,
+        "        Self {{ ..self, right: Worker {{ local: 0, ready: false }}, shared: self.shared + 1 }}"
+    );
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    action next(self) -> State {{");
+    let _ = writeln!(
+        s,
+        "        any {{ self.left_local(), self.right_local(), self.left_sync(), self.right_sync() }}"
+    );
+    let _ = writeln!(s, "    }}");
+
+    let _ = writeln!(s, "    fn shared_ok(self) -> Bool {{");
+    let _ = writeln!(
+        s,
+        "        let none_check = match try_opt_add(None, Some(1)) {{ None => true, Some(_) => false }};"
+    );
+    let _ = writeln!(
+        s,
+        "        let err_check = match try_res_inc(Err(true)) {{ Err(b) => b, Ok(_) => false }};"
+    );
+    let _ = writeln!(s, "        none_check && err_check && self.shared <= {inv_cap}");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+
+    let _ = writeln!(s, "model m {{");
+    let _ = writeln!(s, "    init = State::init;");
+    let _ = writeln!(s, "    next = State::next;");
+    let _ = writeln!(s, "    invariants = [State::shared_ok];");
+    let _ = writeln!(s, "    deadlock = {deadlock};");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// Archetype 15: Tricky expression edge cases — negative Euclidean `/` and `%`, match guards
 /// with or-patterns, tuple destructuring, nested set/map comprehensions, shifts, and boundary
 /// signed/unsigned bitvec arithmetic (`i8`/`u8`).
 fn synth_edge_exprs(rng: &mut Rng) -> String {

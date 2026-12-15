@@ -1543,32 +1543,23 @@ fn check_program_differentially(
         }
     }
 
-    // 11. Optional LSP authoring engine check (`--lsp`).
-    if args.lsp
-        && let Ok(parsed_for_lsp) = spock_syntax::parse(source)
-    {
+    // 11. Optional LSP authoring + hover/definition/inlay/lint check (`--lsp`).
+    if args.lsp {
         summary.lsp_checks += 1;
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-            let root = spock_syntax::SourceRoot::new(".");
-            let entry = spock_types::Entry {
-                path: path_for_lower,
-                source,
-                root: &root,
-                files: &spock_types::Disk,
-            };
-            spock_types::author(&parsed_for_lsp, entry)
+            spock_lsp::smoke_check(path_for_lower, source);
         })) {
             let msg = panic_message(&payload);
             return Some(Disagreement {
                 oracle: "lsp_panic",
-                reason: format!("spock_types::author panicked: {msg}"),
+                reason: format!("spock_lsp::smoke_check panicked: {msg}"),
                 lhs: summarize("cpu-exact", &jit_1w),
-                rhs: OutcomeSummary::panic("spock_types::author", msg),
+                rhs: OutcomeSummary::panic("spock_lsp", msg),
             });
         }
     }
 
-    // 12. Optional reverse migration (`--migrate`) & live TLC parity (`--tlc`).
+    // 12. Optional reverse migration + round-trip re-import (`--migrate`) & live TLC parity (`--tlc`).
     if args.migrate || args.tlc {
         summary.migrate_checks += 1;
         let opts = ExportOptions {
@@ -1581,14 +1572,34 @@ fn check_program_differentially(
         let qnt_res = catch_unwind(AssertUnwindSafe(|| {
             export_spock_str(source, ExportTarget::Quint, &opts)
         }));
-        if let Err(payload) = qnt_res {
-            let msg = panic_message(&payload);
-            return Some(Disagreement {
-                oracle: "migrate_quint_panic",
-                reason: format!("export_spock_str(Quint) panicked: {msg}"),
-                lhs: summarize("cpu-exact", &jit_1w),
-                rhs: OutcomeSummary::panic("migrate-quint", msg),
-            });
+        match &qnt_res {
+            Err(payload) => {
+                let msg = panic_message(payload);
+                return Some(Disagreement {
+                    oracle: "migrate_quint_panic",
+                    reason: format!("export_spock_str(Quint) panicked: {msg}"),
+                    lhs: summarize("cpu-exact", &jit_1w),
+                    rhs: OutcomeSummary::panic("migrate-quint", msg),
+                });
+            }
+            Ok(Ok(exp)) if args.migrate => {
+                // Round-trip re-import: exported Quint must never panic `migrate_quint_str`.
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    spock_migrate::migrate_quint_str(
+                        &exp.code,
+                        &spock_migrate::MigrateOptions::default(),
+                    )
+                })) {
+                    let msg = panic_message(&payload);
+                    return Some(Disagreement {
+                        oracle: "migrate_quint_reimport_panic",
+                        reason: format!("migrate_quint_str panicked on exported Quint: {msg}"),
+                        lhs: summarize("cpu-exact", &jit_1w),
+                        rhs: OutcomeSummary::panic("migrate-quint-reimport", msg),
+                    });
+                }
+            }
+            Ok(_) => {}
         }
         match tla_res {
             Err(payload) => {
@@ -1600,7 +1611,25 @@ fn check_program_differentially(
                     rhs: OutcomeSummary::panic("migrate-tla", msg),
                 });
             }
-            Ok(Ok(exp))
+            Ok(Ok(exp)) => {
+                if args.migrate {
+                    // Round-trip re-import: exported TLA+ + .cfg must never panic `migrate_str`.
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                        spock_migrate::migrate_str(
+                            &exp.code,
+                            exp.cfg.as_deref(),
+                            &spock_migrate::MigrateOptions::default(),
+                        )
+                    })) {
+                        let msg = panic_message(&payload);
+                        return Some(Disagreement {
+                            oracle: "migrate_tla_reimport_panic",
+                            reason: format!("migrate_str panicked on exported TLA+: {msg}"),
+                            lhs: summarize("cpu-exact", &jit_1w),
+                            rhs: OutcomeSummary::panic("migrate-tla-reimport", msg),
+                        });
+                    }
+                }
                 if args.tlc
                     && exp.warnings.is_empty()
                     && jit_1w.distinct < args.max_distinct
@@ -1610,23 +1639,26 @@ fn check_program_differentially(
                     && program.model.step_properties.is_empty()
                     && program.model.constraints.is_empty()
                     && program.model.step_constraints.is_empty()
-                    && program.model.terminal.is_none() =>
-            {
-                if let Some(cfg) = &exp.cfg {
-                    match run_tlc_check(&exp.code, cfg, program.model.deadlock, iter_seed) {
-                        TlcRun::Skipped => summary.tlc_skipped += 1,
-                        TlcRun::Done(tlc) => {
-                            summary.tlc_checks += 1;
-                            trace.record_feature(26, 1);
-                            if let Some(bug) = compare_spock_vs_tlc(&jit_1w, &tlc) {
-                                return Some(bug);
+                    && program.model.terminal.is_none()
+                {
+                    if let Some(cfg) = &exp.cfg {
+                        match run_tlc_check(&exp.code, cfg, program.model.deadlock, iter_seed) {
+                            TlcRun::Skipped => summary.tlc_skipped += 1,
+                            TlcRun::Done(tlc) => {
+                                summary.tlc_checks += 1;
+                                trace.record_feature(26, 1);
+                                if let Some(bug) = compare_spock_vs_tlc(&jit_1w, &tlc) {
+                                    return Some(bug);
+                                }
                             }
                         }
                     }
+                } else if args.tlc {
+                    summary.tlc_skipped += 1;
                 }
             }
-            Ok(_) if args.tlc => summary.tlc_skipped += 1,
-            Ok(_) => {}
+            Ok(Err(_)) if args.tlc => summary.tlc_skipped += 1,
+            Ok(Err(_)) => {}
         }
     }
 
