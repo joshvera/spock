@@ -1,7 +1,7 @@
 //! SMT-backed bounded symbolic checking and automatic inductive proofs for spock (RFD0009).
 //!
-//! Translates [`spock_ir::Program`] into typed SMT-LIB2 and checks it with an external solver
-//! (`z3` by default, or `cvc5`):
+//! Translates [`spock_ir::Program`] into typed SMT-LIB2 and checks it with the built-in
+//! pure-Rust proof-producing solver (`native` by default, or optional external `z3` / `cvc5`):
 //!
 //! - [`check_symbolic`]: bounded symbolic model checking up to `depth` steps (Apalache's niche).
 //! - [`prove`]: automatic inductive-invariant proofs split per `(action, conjunct)` in parallel,

@@ -732,8 +732,8 @@ model counter {
     assert_eq!(cloud_json["outcome"], local_json["outcome"]);
     assert_eq!(cloud_json["states"]["distinct"], local_json["states"]["distinct"]);
 
-    // If `z3` is on PATH, also verify `spock prove --cloud --json` matches local.
-    if Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    // Verify `spock prove --cloud --json` matches local (using the built-in native solver).
+    {
         let cloud_prove = spock_cmd(&cfg_path)
             .current_dir(&proj)
             .args(["prove", "spec/counter.spock", "--cloud", "--json"])

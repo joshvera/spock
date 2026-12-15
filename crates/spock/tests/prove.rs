@@ -6,9 +6,6 @@ fn spock() -> Command {
     Command::new(env!("CARGO_BIN_EXE_spock"))
 }
 
-fn has_z3() -> bool {
-    Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success())
-}
 
 fn write_spec(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
     let path = dir.path().join(name);
@@ -18,9 +15,6 @@ fn write_spec(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
 
 #[test]
 fn prove_succeeds_and_emits_json() {
-    if !has_z3() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let spec = write_spec(
         &dir,
@@ -56,9 +50,6 @@ model m {
 
 #[test]
 fn prove_reports_cti_and_quote_on_failure() {
-    if !has_z3() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let spec = write_spec(
         &dir,
@@ -99,9 +90,6 @@ model m {
 
 #[test]
 fn check_symbolic_finds_bug_and_passes_safe_model() {
-    if !has_z3() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let bad = write_spec(
         &dir,
@@ -154,9 +142,6 @@ model m {
 
 #[test]
 fn prove_handles_unbound_abstract_types_and_consts() {
-    if !has_z3() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let spec = write_spec(
         &dir,
@@ -274,9 +259,6 @@ model unbounded {
 
 #[test]
 fn prove_and_symbolic_report_unchecked_deadlock_and_liveness() {
-    if !has_z3() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let spec = write_spec(
         &dir,
@@ -340,9 +322,6 @@ model m {
 
 #[test]
 fn prove_conjunct_failure_shows_source_span_and_liveness_only_says_nothing_to_prove() {
-    if !has_z3() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let split = write_spec(
         &dir,
@@ -414,9 +393,6 @@ model m {
 
 #[test]
 fn prove_exits_10_on_contradictory_assumptions() {
-    if !has_z3() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let vacuous = write_spec(
         &dir,
@@ -452,9 +428,6 @@ model m {
 
 #[test]
 fn prove_triages_reachable_and_unreachable_ctis() {
-    if !has_z3() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
 
     // Unreachable CTI: y is always 0, so x_nonneg holds on all reachable states, but isn't

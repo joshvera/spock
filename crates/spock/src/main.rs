@@ -139,8 +139,8 @@ struct CheckArgs {
     /// Maximum step depth for `--symbolic`.
     #[arg(long, value_name = "N", default_value_t = 10)]
     depth: usize,
-    /// SMT solver for `--symbolic` (`z3` or `cvc5`).
-    #[arg(long, value_enum, default_value_t = prove::SolverArg::Z3)]
+    /// SMT solver for `--symbolic` (`native`, `z3`, or `cvc5`).
+    #[arg(long, value_enum, default_value_t = prove::SolverArg::Native)]
     solver: prove::SolverArg,
     /// Per-query solver timeout in seconds for `--symbolic`.
     #[arg(long, value_name = "SECS", default_value_t = 30)]

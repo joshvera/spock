@@ -839,12 +839,12 @@ impl EngineState {
         };
         let (_source, program) =
             load_program(&spec_path, p.model.as_deref(), root_path.as_deref())?;
-        let solver = match p.solver.as_deref().unwrap_or("z3") {
+        let solver = match p.solver.as_deref().unwrap_or("native") {
+            "native" => Solver::Native,
             "z3" => Solver::Z3,
             "cvc5" => Solver::Cvc5,
-            "native" => Solver::Native,
             other => {
-                return Err(format!("unknown solver `{other}` (expected `z3`, `cvc5`, or `native`)"));
+                return Err(format!("unknown solver `{other}` (expected `native`, `z3`, or `cvc5`)"));
             }
         };
         let opts = ProveOptions {

@@ -1,4 +1,5 @@
-//! External SMT-LIB2 solver driver (`z3` or `cvc5`) over stdin/stdout pipes.
+//! SMT-LIB2 solver driver: built-in pure-Rust CDCL(T) solver (`native`, default) plus optional
+//! external solver subprocesses (`z3` or `cvc5`) for differential checking.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -18,22 +19,22 @@ use crate::sexp::{self, Sexp};
 /// Which SMT-LIB2 solver backend to invoke.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Solver {
+    /// Built-in pure-Rust proof-producing CDCL(T) solver (zero external binaries).
     #[default]
+    Native,
     Z3,
     Cvc5,
-    /// Built-in pure-Rust proof-producing CDCL(T) solver (zero external binaries).
-    Native,
 }
 
 impl Solver {
     /// Default solver for `ProveOptions` / `SymbolicOptions`.
-    /// Honors `SPOCK_SMT_SOLVER=native|z3|cvc5` when set for differential / parity runs.
+    /// Uses `Solver::Native` by default; honors `SPOCK_SMT_SOLVER=native|z3|cvc5` when set.
     #[must_use]
     pub fn default_from_env() -> Self {
         match std::env::var("SPOCK_SMT_SOLVER").ok().as_deref() {
-            Some("native") => Solver::Native,
+            Some("z3") => Solver::Z3,
             Some("cvc5") => Solver::Cvc5,
-            _ => Solver::Z3,
+            _ => Solver::Native,
         }
     }
 

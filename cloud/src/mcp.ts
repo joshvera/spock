@@ -197,14 +197,14 @@ export const MCP_TOOLS = [
   {
     name: "spock_cloud_prove",
     description:
-      "Run inductive Z3 proof obligations on an inline .spock specification inside a spock cloud Cloudflare Container.",
+      "Run inductive SMT proof obligations on an inline .spock specification inside a spock cloud Cloudflare Container.",
     inputSchema: {
       type: "object",
       properties: {
         source: { type: "string", description: "Full .spock specification source text" },
         filename: { type: "string", default: "spec/inline.spock" },
         model: { type: "string", description: "Optional specific model name" },
-        solver: { type: "string", enum: ["z3", "cvc5"], default: "z3" },
+        solver: { type: "string", enum: ["native", "z3", "cvc5"], default: "native" },
         timeout: { type: "integer", minimum: 1, maximum: 120, default: 15 },
         json: { type: "boolean", default: true },
       },

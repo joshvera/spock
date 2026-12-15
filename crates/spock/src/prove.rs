@@ -13,9 +13,9 @@ use crate::suite::{
 #[derive(Clone, Copy, Default, clap::ValueEnum)]
 pub enum SolverArg {
     #[default]
+    Native,
     Z3,
     Cvc5,
-    Native,
 }
 
 impl SolverArg {
@@ -44,8 +44,8 @@ pub struct ProveArgs {
     suite: SuiteArgs,
     #[command(flatten)]
     cloud: crate::cloud_cmd::CloudTargetArgs,
-    /// SMT solver to use (`z3` or `cvc5`).
-    #[arg(long, value_enum, default_value_t = SolverArg::Z3)]
+    /// SMT solver to use (`native`, `z3`, or `cvc5`).
+    #[arg(long, value_enum, default_value_t = SolverArg::Native)]
     solver: SolverArg,
     /// Per-obligation solver timeout in seconds.
     #[arg(long, value_name = "SECS", default_value_t = 10)]

@@ -168,8 +168,8 @@ struct Cli {
     /// (skips explicit `spock check`).
     #[arg(long)]
     smt_only: bool,
-    /// SMT solver for `--smt` / `--smt-only` (`z3` or `cvc5`).
-    #[arg(long, value_name = "SOLVER", default_value = "z3")]
+    /// SMT solver for `--smt` / `--smt-only` (`native`, `z3`, or `cvc5`).
+    #[arg(long, value_name = "SOLVER", default_value = "native")]
     smt_solver: String,
     /// Bounded symbolic depth for `--smt` / `--smt-only`.
     #[arg(long, value_name = "N", default_value_t = 6)]
