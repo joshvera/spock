@@ -35,12 +35,30 @@ fn prove_with(p: &Program, solver: Solver) -> ProveOutcome {
 }
 
 fn assert_smt2_unsat(label: &str, script: &str) {
+    // 1. Prove natively in pure Rust (`spock_smt::native` QF_BV bit-blaster + RUP verifier)
+    //    for all non-NIA theorems!
+    if !script.contains("QF_NIA") {
+        let nat = spock_smt::run_smt2_check_sat(
+            Solver::Native,
+            script,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap_or_else(|e| panic!("native SMT-LIB proof `{label}` errored: {e}"));
+        assert_eq!(
+            nat,
+            vec!["unsat".to_owned()],
+            "native SMT-LIB proof `{label}` did not return unsat: {nat:?}"
+        );
+    }
+
+    // 2. Also cross-check against external Z3/cvc5 when available.
     use std::io::Write;
     use std::process::{Command, Stdio};
     for solver in solvers() {
         let (bin, args): (&str, &[&str]) = match solver {
             Solver::Z3 => ("z3", &["-in"]),
             Solver::Cvc5 => ("cvc5", &["--lang", "smt2"]),
+            Solver::Native => unreachable!("raw external SMT helper only invokes Z3/Cvc5"),
         };
         let mut child = Command::new(bin)
             .args(args)

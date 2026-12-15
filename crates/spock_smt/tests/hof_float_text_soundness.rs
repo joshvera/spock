@@ -12,7 +12,7 @@ fn load(source: &str) -> Program {
 }
 
 fn solvers() -> Vec<Solver> {
-    let mut out = vec![Solver::Z3];
+    let mut out = vec![Solver::Native, Solver::Z3];
     if std::process::Command::new("cvc5").arg("--version").output().is_ok() {
         out.push(Solver::Cvc5);
     }
@@ -461,5 +461,50 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
             matches!(symbolic_with(&p, s), SymbolicOutcome::Error { .. }),
             "symbolic solver={s:?}"
         );
+    }
+}
+
+#[test]
+fn symbolic_float16_inductive_proof_and_cti_decoding() {
+    // 1. Unbounded inductive proof over symbolic f16 (proves monotonically bounded step).
+    let safe_src = r#"
+struct State { x: f16 }
+impl State {
+    action init() -> State { State { x: 0.0f16 } }
+    action next(self) -> State {
+        require self.x < 4.0f16;
+        State { x: self.x + 0.5f16 }
+    }
+    fn bounded(self) -> Bool { !self.x.is_nan() && self.x >= 0.0f16 && self.x <= 4.5f16 }
+}
+model m { init = State::init; next = State::next; invariants = [State::bounded]; deadlock = false; }
+"#;
+    let p_safe = load(safe_src);
+    for s in solvers() {
+        assert_eq!(prove_with(&p_safe, s), ProveOutcome::Proved, "solver={s:?}");
+        assert_eq!(symbolic_with(&p_safe, s), SymbolicOutcome::Ok, "solver={s:?}");
+    }
+
+    // 2. Symbolic counterexample over f16 with exact decoded float trace.
+    let bug_src = r#"
+struct State { x: f16 }
+impl State {
+    action init() -> State { State { x: 1.5f16 } }
+    action next(self) -> State { State { x: self.x * 2.0f16 } }
+    fn small(self) -> Bool { self.x < 4.0f16 }
+}
+model m { init = State::init; next = State::next; invariants = [State::small]; deadlock = false; }
+"#;
+    let p_bug = load(bug_src);
+    for s in solvers() {
+        let rep = check_symbolic(
+            &p_bug,
+            &SymbolicOptions { depth: 3, solver: s, ..SymbolicOptions::default() },
+        );
+        let SymbolicOutcome::InvariantViolated { name, trace } = rep.outcome else {
+            panic!("{s:?}: expected InvariantViolated, got {rep:?}");
+        };
+        assert_eq!(name, "State::small");
+        assert_eq!(trace.len(), 3, "{s:?}: expected 3-step trace (1.5 -> 3.0 -> 6.0)");
     }
 }

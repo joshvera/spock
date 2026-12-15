@@ -220,7 +220,7 @@ struct ProveToolArgs {
     model: Option<String>,
     /// Optional source root directory for `use` imports.
     root: Option<String>,
-    /// SMT solver: `"z3"` (default) or `"cvc5"`.
+    /// SMT solver: `"native"` (default), `"z3"`, or `"cvc5"`.
     solver: Option<String>,
     /// Per-obligation timeout in seconds (1..300, default 10).
     timeout_secs: Option<u64>,

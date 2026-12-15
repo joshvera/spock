@@ -2081,11 +2081,12 @@ model tiny { init = State::init; next = State::next; deadlock = false; invariant
         SymbolicOutcome::Ok
     );
     let sp_tiny = load_inline(seq_spec, Some("tiny"));
-    assert!(matches!(
-        check_symbolic(&sp_tiny, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() })
-            .outcome,
-        SymbolicOutcome::InvariantViolated { .. }
-    ));
+    let tiny_rep =
+        check_symbolic(&sp_tiny, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() });
+    assert!(
+        matches!(tiny_rep.outcome, SymbolicOutcome::InvariantViolated { .. }),
+        "unexpected sp_tiny outcome: {tiny_rep:#?}"
+    );
 
     let abs_derived = r#"
 const N: Int;

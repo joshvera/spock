@@ -9,10 +9,11 @@ use crate::suite::{
     run::{Engine, ProofSettings},
 };
 
-/// Which external SMT solver to run.
+/// Which SMT solver to run.
 #[derive(Clone, Copy, Default, clap::ValueEnum)]
 pub enum SolverArg {
     #[default]
+    Native,
     Z3,
     Cvc5,
 }
@@ -22,6 +23,7 @@ impl SolverArg {
         match self {
             SolverArg::Z3 => "z3",
             SolverArg::Cvc5 => "cvc5",
+            SolverArg::Native => "native",
         }
     }
 }
@@ -31,6 +33,7 @@ impl From<SolverArg> for Solver {
         match arg {
             SolverArg::Z3 => Solver::Z3,
             SolverArg::Cvc5 => Solver::Cvc5,
+            SolverArg::Native => Solver::Native,
         }
     }
 }
@@ -41,8 +44,8 @@ pub struct ProveArgs {
     suite: SuiteArgs,
     #[command(flatten)]
     cloud: crate::cloud_cmd::CloudTargetArgs,
-    /// SMT solver to use (`z3` or `cvc5`).
-    #[arg(long, value_enum, default_value_t = SolverArg::Z3)]
+    /// SMT solver to use (`native`, `z3`, or `cvc5`).
+    #[arg(long, value_enum, default_value_t = SolverArg::Native)]
     solver: SolverArg,
     /// Per-obligation solver timeout in seconds.
     #[arg(long, value_name = "SECS", default_value_t = 10)]

@@ -43,8 +43,8 @@ enum XCmd {
         /// Maximum step depth for `--symbolic`.
         #[arg(long, value_name = "N", default_value_t = 10)]
         depth: usize,
-        /// SMT solver (`z3` or `cvc5`).
-        #[arg(long, value_enum, default_value_t = SolverArg::Z3)]
+        /// SMT solver (`native`, `z3`, or `cvc5`).
+        #[arg(long, value_enum, default_value_t = SolverArg::Native)]
         solver: SolverArg,
         /// Per-query solver timeout in seconds.
         #[arg(long, value_name = "SECS", default_value_t = 10)]

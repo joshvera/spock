@@ -7,10 +7,12 @@
 use crate::source::Source;
 use std::time::{Duration, Instant};
 
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use spock_ir::{Program, Span, TypeDefKind};
 
 use crate::{
+    cache::VcCache,
     decode::{DecodedState, decode_int, decode_state_with_card},
     encode::{Branch, Encoded, NamedPred, encode_for, smt_and, smt_or},
     evidence::{CtiReachability, ObligationKind},
@@ -37,7 +39,7 @@ pub struct SymbolicOptions {
 impl Default for SymbolicOptions {
     fn default() -> Self {
         SymbolicOptions {
-            solver: Solver::Z3,
+            solver: Solver::default_from_env(),
             depth: 10,
             timeout: Duration::from_secs(30),
             dump_smt: false,
@@ -233,12 +235,37 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         }
     }
 
+    // Snapshot the validated preamble + assumptions for depth-independent 1-step lemma proofs.
+    let preamble_with_assumptions: String = base_script.as_str().to_owned();
+    let vc_cache = VcCache::open_with(
+        options.dump_smt,
+        None,
+        options.solver,
+        !enc.abstract_sorts.is_empty(),
+        &preamble_with_assumptions,
+        "symbolic_lemmas_v1",
+    );
+    let mut discharges = InductiveDischarges::default();
+
     // If `init` has no branches, no state is reachable.
     if enc.init_branches.is_empty() {
         return finish(options.depth, SymbolicOutcome::Ok, &session);
     }
 
     let state_ty = enc.state_ty.index();
+
+    let mut inc = IncCursor::new(
+        options.solver != Solver::Cvc5 && enc.abstract_sorts.is_empty() && !options.dump_smt,
+    );
+    if inc.enabled
+        && let Err(message) = session.reset()
+    {
+        return finish(
+            0,
+            SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+            &session,
+        );
+    }
 
     // Check `init` branch partial operations & `choose` witnesses BEFORE asserting `init` guards
     // so a later unsatisfiable guard (e.g. `let k = choose ...; require k == 0;`) cannot hide
@@ -247,11 +274,13 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         &enc,
         options.solver,
         &mut session,
+        &mut inc,
         &base_script,
         &enc.init_branches,
         None,
         0,
         &[],
+        &discharges,
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
@@ -273,11 +302,13 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         &enc,
         options.solver,
         &mut session,
+        &mut inc,
         &base_script,
         state_ty,
         0,
         &step_branch_args,
         true,
+        &discharges,
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
@@ -290,15 +321,56 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         }
     }
 
+    if enc.state_typeok {
+        writeln!(base_script, "(assert (typeok_{state_ty} s_0))");
+    }
+    append_proved_invariants(&enc, &mut base_script, 0);
+
+    // Depth-0 `typeok(s_0)` passed! First discover inductive total-map-domain lemmas (`dom_f*`)
+    // from `init` + `next` branches, then discharge depth-independent `typeok /\ dom_f* => eval_check`
+    // lemmas for constraints and invariants before checking constraints at depth 0.
+    let mut lemma_session = if !options.dump_smt {
+        Session::start(options.solver, options.timeout.min(Duration::from_secs(2)), false).ok()
+    } else {
+        None
+    };
+    if let Some(ls) = lemma_session.as_mut() {
+        discharges.discharge_total_map_domains(
+            &enc,
+            options.solver,
+            ls,
+            &base_script,
+            &preamble_with_assumptions,
+            state_ty,
+            vc_cache.as_ref(),
+            options.timeout.min(Duration::from_secs(2)),
+        );
+        for dom_fn in &discharges.proved_dom_fns {
+            writeln!(base_script, "(assert ({dom_fn} s_0))");
+        }
+        if enc.state_typeok || !discharges.proved_dom_fns.is_empty() {
+            discharges.discharge_state_eval_checks(
+                &enc,
+                options.solver,
+                ls,
+                &preamble_with_assumptions,
+                state_ty,
+                vc_cache.as_ref(),
+            );
+        }
+    }
+
     // Check evaluation well-definedness of state constraints on `s_0`, then enforce them before
     // exploring successors (matches `spock_engine`).
     match check_constraints_eval_checks(
         &enc,
         options.solver,
         &mut session,
+        &mut inc,
         &base_script,
         0,
         &step_branch_args,
+        &discharges,
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
@@ -312,16 +384,33 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
     }
     append_state_constraints(&enc, &mut base_script, 0);
 
+    // Discharge depth-independent `typeok /\ state_constraints => next_eval_check` lemmas once
+    // before checking `next` branches on `s_0..s_{depth}`.
+    if (enc.state_typeok || !discharges.proved_dom_fns.is_empty())
+        && let Some(ls) = lemma_session.as_mut()
+    {
+        discharges.discharge_next_branch_eval_checks(
+            &enc,
+            options.solver,
+            ls,
+            &preamble_with_assumptions,
+            state_ty,
+            vc_cache.as_ref(),
+        );
+    }
+
     // Verify `next` branch partial operations on `s_0` (matches `spock check` expanding `s_0`).
     match check_branches_eval_checks(
         &enc,
         options.solver,
         &mut session,
+        &mut inc,
         &base_script,
         &enc.next_branches,
         Some("s_0"),
         0,
         &step_branch_args,
+        &discharges,
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => return finish(0, outcome, &session),
@@ -332,6 +421,22 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
                 &session,
             );
         }
+    }
+
+    // Depth 0 passed completely! Discharge 1-step inductive `typeok` and invariant preservation
+    // lemmas (cached by BLAKE3 digest in `VcCache` for distributed/incremental reuse).
+    if options.depth >= 1 && !enc.next_branches.is_empty() && lemma_session.is_some() {
+        discharges.discharge_inductive_step_lemmas(
+            &enc,
+            options.solver,
+            &preamble_with_assumptions,
+            state_ty,
+            vc_cache.as_ref(),
+            options.timeout.min(Duration::from_secs(2)),
+        );
+    }
+    if let Some(cache) = &vc_cache {
+        cache.commit();
     }
 
     // Unroll steps 1..=depth.
@@ -347,11 +452,13 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             &enc,
             options.solver,
             &mut session,
+            &mut inc,
             &base_script,
             state_ty,
             d,
             &step_branch_args,
             false,
+            &discharges,
         ) {
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
@@ -364,15 +471,25 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             }
         }
 
+        if enc.state_typeok {
+            writeln!(base_script, "(assert (typeok_{state_ty} s_{d}))");
+        }
+        for dom_fn in &discharges.proved_dom_fns {
+            writeln!(base_script, "(assert ({dom_fn} s_{d}))");
+        }
+        append_proved_invariants(&enc, &mut base_script, d);
+
         // Check evaluation well-definedness of state & step constraints on `(s_{d-1}, s_d)`, then
         // enforce them before exploring depth `d + 1`.
         match check_constraints_eval_checks(
             &enc,
             options.solver,
             &mut session,
+            &mut inc,
             &base_script,
             d,
             &step_branch_args,
+            &discharges,
         ) {
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
@@ -392,11 +509,13 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             &enc,
             options.solver,
             &mut session,
+            &mut inc,
             &base_script,
             &enc.next_branches,
             Some(&cur),
             d,
             &step_branch_args,
+            &discharges,
         ) {
             Ok(None) => {}
             Ok(Some(outcome)) => return finish(d, outcome, &session),
@@ -415,6 +534,52 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
 
 const MAX_ABSTRACT_CROSSCHECK_CARD: usize = 8;
 const UNBOUNDED_SMALL_CHECK_CARD: usize = 4;
+
+/// Tracks incremental `push`/`pop` synchronization against a monotonically growing `base_script`.
+struct IncCursor {
+    synced_len: usize,
+    pushed: bool,
+    enabled: bool,
+}
+
+impl IncCursor {
+    fn new(enabled: bool) -> Self {
+        Self { synced_len: 0, pushed: false, enabled }
+    }
+
+    fn run_query(
+        &mut self,
+        enc: &Encoded<'_>,
+        solver: Solver,
+        session: &mut Session,
+        base_script: &str,
+        extra: &str,
+        minimize_sat: bool,
+    ) -> Result<(CheckSat, Option<usize>), String> {
+        if !self.enabled || !enc.abstract_sorts.is_empty() {
+            return run_query(enc, solver, session, base_script, extra, minimize_sat);
+        }
+        if self.pushed {
+            session.send("(pop 1)\n")?;
+            self.pushed = false;
+        }
+        if base_script.len() < self.synced_len {
+            session.reset()?;
+            self.synced_len = 0;
+        }
+        if self.synced_len < base_script.len() {
+            session.send(&base_script[self.synced_len..])?;
+            self.synced_len = base_script.len();
+        }
+        session.send("(push 1)\n")?;
+        self.pushed = true;
+        if !extra.is_empty() {
+            session.send(extra)?;
+        }
+        let sat = session.check_sat()?;
+        Ok((sat, None))
+    }
+}
 
 fn run_query(
     enc: &Encoded<'_>,
@@ -498,6 +663,596 @@ fn run_query(
     Ok((sat, None))
 }
 
+fn append_proved_invariants(enc: &Encoded<'_>, script: &mut Source, d: usize) {
+    let s_d = format!("s_{d}");
+    for inv in enc.invariants.iter().chain(&enc.inductive_invariants) {
+        if inv.skolems.is_empty() && inv.axioms.is_empty() {
+            let smt = replace_ident(&inv.smt, "s_cur", &s_d);
+            writeln!(script, "(assert {smt})");
+        }
+    }
+}
+
+/// Depth-independent, content-addressed 1-step lemmas proved once and reused across all BMC
+/// depths `0..=depth` (and persisted in `VcCache` for cross-run / distributed proof reuse).
+#[derive(Default)]
+struct InductiveDischarges {
+    /// Total-map-domain predicates (`dom_f*` / `dom2_f*`) proved inductive from `init` + `next`.
+    proved_dom_fns: Vec<String>,
+    /// `typeok(s) /\ dom_f*(s) /\ state_constraints(s) /\ Step(s, s') => typeok(s')` proved UNSAT.
+    typeok_inductive: bool,
+    /// Dedup keys of `next`-branch `choose_defined` checks proved from `typeok /\ dom_f* /\ state_constraints`.
+    next_chooses: FxHashSet<String>,
+    /// Dedup keys of `next`-branch `eval_checks` proved from `typeok /\ dom_f* /\ state_constraints`.
+    next_evals: FxHashSet<String>,
+    /// Dedup keys of constraint / invariant `choose_defined` checks proved from `typeok /\ dom_f*`.
+    state_chooses: FxHashSet<String>,
+    /// Dedup keys of constraint / invariant `eval_checks` proved from `typeok /\ dom_f*`.
+    state_evals: FxHashSet<String>,
+    /// Names of invariants proved inductive under `typeok /\ dom_f* /\ (/\ J) /\ state_constraints /\ Step`.
+    invariants: FxHashSet<String>,
+    /// Names of step properties proved 1-step valid across all `next` branches.
+    step_properties: FxHashSet<String>,
+}
+
+impl InductiveDischarges {
+    fn key(axioms: &[String], body: &str) -> String {
+        let mut s = String::new();
+        for a in axioms {
+            s.push_str(a);
+            s.push('\x1f');
+        }
+        s.push_str(body);
+        s
+    }
+
+    fn run_cached_unsat(
+        enc: &Encoded<'_>,
+        solver: Solver,
+        session: &mut Session,
+        base: &str,
+        extra: &str,
+        label: &str,
+        vc_cache: Option<&VcCache>,
+    ) -> bool {
+        let cache_key = vc_cache.map(|c| {
+            let mut full = String::with_capacity(label.len() + base.len() + extra.len() + 2);
+            full.push_str(label);
+            full.push('\n');
+            full.push_str(base);
+            full.push('\n');
+            full.push_str(extra);
+            c.key(&full)
+        });
+        if let (Some(c), Some(k)) = (vc_cache, cache_key)
+            && c.is_proved(k)
+        {
+            return true;
+        }
+        let ok = matches!(
+            run_query(enc, solver, session, base, extra, false),
+            Ok((CheckSat::Unsat, _))
+        );
+        if ok && let (Some(c), Some(k)) = (vc_cache, cache_key) {
+            c.record_proved(k);
+        }
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn discharge_total_map_domains(
+        &mut self,
+        enc: &Encoded<'_>,
+        solver: Solver,
+        session: &mut Session,
+        init_base_script: &str,
+        preamble_with_assumptions: &str,
+        state_ty: usize,
+        vc_cache: Option<&VcCache>,
+        lemma_timeout: Duration,
+    ) {
+        use rayon::prelude::*;
+
+        if enc.total_map_candidates.is_empty() {
+            return;
+        }
+        // Build per-branch step scripts once (reused for all total-map candidates).
+        let mut pre_base = Source::from(preamble_with_assumptions.to_owned());
+        writeln!(pre_base, "(declare-const s_0 {})", enc.state_sort);
+        if enc.state_typeok {
+            writeln!(pre_base, "(assert (typeok_{state_ty} s_0))");
+        }
+        append_state_constraints(enc, &mut pre_base, 0);
+        let branch_scripts: Vec<String> = enc
+            .next_branches
+            .iter()
+            .map(|b| {
+                let mut s = pre_base.clone();
+                let _ = append_step(enc, &mut s, std::slice::from_ref(b), Some("s_0"), 1);
+                s.as_str().to_owned()
+            })
+            .collect();
+
+        for (_, _, dom_fn) in &enc.total_map_candidates {
+            // 1. Holds in every initial state `s_0`.
+            let init_extra = format!("(assert (not ({dom_fn} s_0)))\n");
+            if !Self::run_cached_unsat(
+                enc,
+                solver,
+                session,
+                init_base_script,
+                &init_extra,
+                &format!("sym_dom_init:{dom_fn}"),
+                vc_cache,
+            ) {
+                continue;
+            }
+            // 2. Preserved by every `next` branch (in parallel per branch).
+            let step_extra = format!("(assert ({dom_fn} s_0))\n(assert (not ({dom_fn} s_1)))\n");
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            let preserved = branch_scripts.par_iter().enumerate().all(|(bi, b_script)| {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                let label = format!("sym_dom_step:{dom_fn}_b{bi}");
+                let cache_key = vc_cache.map(|c| {
+                    let mut full = String::with_capacity(
+                        label.len() + b_script.len() + step_extra.len() + 2,
+                    );
+                    full.push_str(&label);
+                    full.push('\n');
+                    full.push_str(b_script);
+                    full.push('\n');
+                    full.push_str(&step_extra);
+                    c.key(&full)
+                });
+                if let (Some(c), Some(k)) = (vc_cache, cache_key)
+                    && c.is_proved(k)
+                {
+                    return true;
+                }
+                let Ok(mut sess) = Session::start(solver, lemma_timeout, false) else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                };
+                let ok = matches!(
+                    run_query(enc, solver, &mut sess, b_script, &step_extra, false),
+                    Ok((CheckSat::Unsat, _))
+                );
+                if ok {
+                    if let (Some(c), Some(k)) = (vc_cache, cache_key) {
+                        c.record_proved(k);
+                    }
+                } else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                ok
+            });
+            if preserved {
+                self.proved_dom_fns.push(dom_fn.clone());
+            }
+        }
+    }
+
+    fn discharge_state_eval_checks(
+        &mut self,
+        enc: &Encoded<'_>,
+        solver: Solver,
+        session: &mut Session,
+        preamble_with_assumptions: &str,
+        state_ty: usize,
+        vc_cache: Option<&VcCache>,
+    ) {
+        let mut base = Source::from(preamble_with_assumptions.to_owned());
+        writeln!(base, "(declare-const s_0 {})", enc.state_sort);
+        if enc.state_typeok {
+            writeln!(base, "(assert (typeok_{state_ty} s_0))");
+        }
+        for dom_fn in &self.proved_dom_fns {
+            writeln!(base, "(assert ({dom_fn} s_0))");
+        }
+        let mut tried_chooses: FxHashSet<String> = FxHashSet::default();
+        let mut tried_evals: FxHashSet<String> = FxHashSet::default();
+
+        let preds = enc
+            .constraints
+            .iter()
+            .chain(&enc.invariants)
+            .chain(&enc.inductive_invariants);
+        for pred in preds {
+            if pred.eval_checks.is_empty() && pred.choose_defined.is_empty() {
+                continue;
+            }
+            let mut prefix = Source::default();
+            for sk in &pred.skolems {
+                sk.declare_as(&sk.name, &mut prefix);
+            }
+            for ax in &pred.axioms {
+                writeln!(prefix, "(assert {})", replace_ident(ax, "s_cur", "s_0"));
+            }
+            if !pred.choose_defined.is_empty() {
+                let joined = smt_and(&pred.choose_defined);
+                let key = Self::key(&pred.axioms, &joined);
+                if tried_chooses.insert(key.clone()) {
+                    let body = replace_ident(&joined, "s_cur", "s_0");
+                    let extra = format!("{prefix}(assert (not {body}))\n");
+                    if Self::run_cached_unsat(
+                        enc,
+                        solver,
+                        session,
+                        &base,
+                        &extra,
+                        "sym_state_choose",
+                        vc_cache,
+                    ) {
+                        self.state_chooses.insert(key);
+                    }
+                }
+            }
+            for ev in &pred.eval_checks {
+                let key = Self::key(&pred.axioms, &ev.smt);
+                if !tried_evals.insert(key.clone()) {
+                    continue;
+                }
+                if let Some(simple) = &ev.simple_smt {
+                    let body = replace_ident(simple, "s_cur", "s_0");
+                    let extra = format!("{prefix}(assert (not {body}))\n");
+                    if Self::run_cached_unsat(
+                        enc,
+                        solver,
+                        session,
+                        &base,
+                        &extra,
+                        "sym_state_eval_fast",
+                        vc_cache,
+                    ) {
+                        self.state_evals.insert(key);
+                        continue;
+                    }
+                }
+                let body = replace_ident(&ev.smt, "s_cur", "s_0");
+                let extra = format!("{prefix}(assert (not {body}))\n");
+                if Self::run_cached_unsat(
+                    enc,
+                    solver,
+                    session,
+                    &base,
+                    &extra,
+                    "sym_state_eval",
+                    vc_cache,
+                ) {
+                    self.state_evals.insert(key);
+                }
+            }
+        }
+    }
+
+    fn discharge_next_branch_eval_checks(
+        &mut self,
+        enc: &Encoded<'_>,
+        solver: Solver,
+        session: &mut Session,
+        preamble_with_assumptions: &str,
+        state_ty: usize,
+        vc_cache: Option<&VcCache>,
+    ) {
+        let mut base = Source::from(preamble_with_assumptions.to_owned());
+        writeln!(base, "(declare-const s_0 {})", enc.state_sort);
+        if enc.state_typeok {
+            writeln!(base, "(assert (typeok_{state_ty} s_0))");
+        }
+        for dom_fn in &self.proved_dom_fns {
+            writeln!(base, "(assert ({dom_fn} s_0))");
+        }
+        append_state_constraints(enc, &mut base, 0);
+
+        let mut tried_chooses: FxHashSet<String> = FxHashSet::default();
+        let mut tried_evals: FxHashSet<String> = FxHashSet::default();
+
+        for b in &enc.next_branches {
+            if b.eval_checks.is_empty() && b.choose_defined.is_empty() {
+                continue;
+            }
+            let mut prefix = Source::default();
+            for sk in &b.skolems {
+                sk.declare_as(&sk.name, &mut prefix);
+            }
+            for ax in &b.axioms {
+                writeln!(prefix, "(assert {})", replace_ident(ax, "s_cur", "s_0"));
+            }
+            if !b.choose_defined.is_empty() {
+                let joined = smt_and(&b.choose_defined);
+                let key = Self::key(&b.axioms, &joined);
+                if tried_chooses.insert(key.clone()) {
+                    let body = replace_ident(&joined, "s_cur", "s_0");
+                    let extra = format!("{prefix}(assert (not {body}))\n");
+                    if Self::run_cached_unsat(
+                        enc,
+                        solver,
+                        session,
+                        &base,
+                        &extra,
+                        "sym_next_choose",
+                        vc_cache,
+                    ) {
+                        self.next_chooses.insert(key);
+                    }
+                }
+            }
+            for ev in &b.eval_checks {
+                let key = Self::key(&b.axioms, &ev.smt);
+                if !tried_evals.insert(key.clone()) {
+                    continue;
+                }
+                if let Some(simple) = &ev.simple_smt {
+                    let body = replace_ident(simple, "s_cur", "s_0");
+                    let extra = format!("{prefix}(assert (not {body}))\n");
+                    if Self::run_cached_unsat(
+                        enc,
+                        solver,
+                        session,
+                        &base,
+                        &extra,
+                        "sym_next_eval_fast",
+                        vc_cache,
+                    ) {
+                        self.next_evals.insert(key);
+                        continue;
+                    }
+                }
+                let body = replace_ident(&ev.smt, "s_cur", "s_0");
+                let extra = format!("{prefix}(assert (not {body}))\n");
+                if Self::run_cached_unsat(
+                    enc,
+                    solver,
+                    session,
+                    &base,
+                    &extra,
+                    "sym_next_eval",
+                    vc_cache,
+                ) {
+                    self.next_evals.insert(key);
+                }
+            }
+        }
+    }
+
+    fn discharge_inductive_step_lemmas(
+        &mut self,
+        enc: &Encoded<'_>,
+        solver: Solver,
+        preamble_with_assumptions: &str,
+        state_ty: usize,
+        vc_cache: Option<&VcCache>,
+        lemma_timeout: Duration,
+    ) {
+        use rayon::prelude::*;
+
+        // Build shared pre-state script `s_0`: `typeok(s_0) /\ dom_f*(s_0) /\ state_constraints(s_0) /\ invs(s_0)`.
+        let mut pre_base = Source::from(preamble_with_assumptions.to_owned());
+        writeln!(pre_base, "(declare-const s_0 {})", enc.state_sort);
+        if enc.state_typeok {
+            writeln!(pre_base, "(assert (typeok_{state_ty} s_0))");
+        }
+        for dom_fn in &self.proved_dom_fns {
+            writeln!(pre_base, "(assert ({dom_fn} s_0))");
+        }
+        append_state_constraints(enc, &mut pre_base, 0);
+        append_proved_invariants(enc, &mut pre_base, 0);
+
+        // Pre-build one independent single-branch transition script per `next` branch!
+        // Because `(⋁_i B_i) => Q` iff `∀i, (B_i => Q)`, decomposing by branch gives 10x smaller
+        // SMT queries, instant short-circuiting on non-inductive predicates, per-action BLAKE3
+        // cache reuse, and embarrassing parallelism across threads / distributed workers.
+        let branch_scripts: Vec<String> = enc
+            .next_branches
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| {
+                let mut s = pre_base.clone();
+                let _ = append_step(enc, &mut s, std::slice::from_ref(b), Some("s_0"), 1);
+                let _ = bi;
+                s.as_str().to_owned()
+            })
+            .collect();
+
+        let check_all_branches = |extra: &str, label_prefix: &str, with_typeok_s1: bool| -> bool {
+            let suffix = if with_typeok_s1 && enc.state_typeok {
+                format!("(assert (typeok_{state_ty} s_1))\n{extra}")
+            } else {
+                extra.to_owned()
+            };
+            // Check cached hits first and short-circuit immediately on any counterexample branch.
+            // Run uncached branches in parallel with rayon, using an atomic abort flag so a
+            // non-inductive invariant stops sibling branches promptly.
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            branch_scripts.par_iter().enumerate().all(|(bi, b_script)| {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                let label = format!("{label_prefix}_b{bi}");
+                let cache_key = vc_cache.map(|c| {
+                    let mut full =
+                        String::with_capacity(label.len() + b_script.len() + suffix.len() + 2);
+                    full.push_str(&label);
+                    full.push('\n');
+                    full.push_str(b_script);
+                    full.push('\n');
+                    full.push_str(&suffix);
+                    c.key(&full)
+                });
+                if let (Some(c), Some(k)) = (vc_cache, cache_key)
+                    && c.is_proved(k)
+                {
+                    return true;
+                }
+                let Ok(mut sess) = Session::start(solver, lemma_timeout, false) else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                };
+                let ok = matches!(
+                    run_query(enc, solver, &mut sess, b_script, &suffix, false),
+                    Ok((CheckSat::Unsat, _))
+                );
+                if ok {
+                    if let (Some(c), Some(k)) = (vc_cache, cache_key) {
+                        c.record_proved(k);
+                    }
+                } else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                ok
+            })
+        };
+
+        // 1. Check 1-step inductive `typeok` preservation per branch.
+        if enc.state_typeok {
+            let extra = format!("(assert (not (typeok_{state_ty} s_1)))\n");
+            if check_all_branches(&extra, "sym_ind_typeok", false) {
+                self.typeok_inductive = true;
+            }
+        }
+
+        // 2. Check 1-step inductive preservation per branch for each clean invariant.
+        for inv in enc.invariants.iter().chain(&enc.inductive_invariants) {
+            let choose_ok = inv.choose_defined.is_empty()
+                || self
+                    .state_chooses
+                    .contains(&Self::key(&inv.axioms, &smt_and(&inv.choose_defined)));
+            let evals_ok = inv
+                .eval_checks
+                .iter()
+                .all(|ev| self.state_evals.contains(&Self::key(&inv.axioms, &ev.smt)));
+            if !choose_ok || !evals_ok {
+                continue;
+            }
+            let mut extra = Source::default();
+            let mut smt = replace_ident(&inv.smt, "s_cur", "s_1");
+            for sk in &inv.skolems {
+                let sk_d = format!("{}_ind1", sk.name);
+                sk.declare_as(&sk_d, &mut extra);
+                smt = replace_ident(&smt, &sk.name, &sk_d);
+            }
+            for ax in &inv.axioms {
+                let mut a = replace_ident(ax, "s_cur", "s_1");
+                for sk in &inv.skolems {
+                    a = replace_ident(&a, &sk.name, &format!("{}_ind1", sk.name));
+                }
+                writeln!(extra, "(assert {a})");
+            }
+            writeln!(extra, "(assert (not {smt}))");
+            if check_all_branches(
+                &extra,
+                &format!("sym_ind_inv:{}", inv.name),
+                self.typeok_inductive,
+            ) {
+                self.invariants.insert(inv.name.clone());
+            }
+        }
+
+        // 3. Check 1-step preservation per branch for each step property (e.g. `refines`).
+        //    In `check_depth`, step properties run AFTER `typeok(s_d)` and ALL invariants on `s_d`
+        //    have already been verified, so assuming `typeok(s_1)`, `dom_f*(s_1)`, and all
+        //    skolem-free invariants on `s_1` is 100% sound.
+        if !enc.step_properties.is_empty() {
+            let mut post_hyps = Source::default();
+            if enc.state_typeok {
+                writeln!(post_hyps, "(assert (typeok_{state_ty} s_1))");
+            }
+            for dom_fn in &self.proved_dom_fns {
+                writeln!(post_hyps, "(assert ({dom_fn} s_1))");
+            }
+            append_proved_invariants(enc, &mut post_hyps, 1);
+
+            for sp in &enc.step_properties {
+                let mut cmd = post_hyps.clone();
+                let mut smt = replace_ident(&sp.smt, "s_cur", "s_0");
+                smt = replace_ident(&smt, "s_next", "s_1");
+                for sk in &sp.skolems {
+                    let sk_d = format!("{}_indsp", sk.name);
+                    sk.declare_as(&sk_d, &mut cmd);
+                    smt = replace_ident(&smt, &sk.name, &sk_d);
+                }
+                for ax in &sp.axioms {
+                    let mut a = replace_ident(ax, "s_cur", "s_0");
+                    a = replace_ident(&a, "s_next", "s_1");
+                    for sk in &sp.skolems {
+                        a = replace_ident(&a, &sk.name, &format!("{}_indsp", sk.name));
+                    }
+                    writeln!(cmd, "(assert {a})");
+                }
+                writeln!(cmd, "(assert (not (= s_0 s_1)))");
+
+                let mut clean = true;
+                if !sp.choose_defined.is_empty() {
+                    let mut ch_terms = Vec::with_capacity(sp.choose_defined.len());
+                    for ch in &sp.choose_defined {
+                        let mut c = replace_ident(ch, "s_cur", "s_0");
+                        c = replace_ident(&c, "s_next", "s_1");
+                        for sk in &sp.skolems {
+                            c = replace_ident(&c, &sk.name, &format!("{}_indsp", sk.name));
+                        }
+                        ch_terms.push(c);
+                    }
+                    let ch_cmd = format!("{cmd}(assert (not {}))\n", smt_and(&ch_terms));
+                    if !check_all_branches(
+                        &ch_cmd,
+                        &format!("sym_ind_sp_ch:{}", sp.name),
+                        false,
+                    ) {
+                        clean = false;
+                    }
+                }
+                if clean {
+                    for (ei, ev) in sp.eval_checks.iter().enumerate() {
+                        let mut ok = false;
+                        if let Some(simple) = &ev.simple_smt {
+                            let mut sc = replace_ident(simple, "s_cur", "s_0");
+                            sc = replace_ident(&sc, "s_next", "s_1");
+                            for sk in &sp.skolems {
+                                sc = replace_ident(&sc, &sk.name, &format!("{}_indsp", sk.name));
+                            }
+                            let fast_cmd = format!("{cmd}(assert (not {sc}))\n");
+                            if check_all_branches(
+                                &fast_cmd,
+                                &format!("sym_ind_sp_evf:{}_{ei}", sp.name),
+                                false,
+                            ) {
+                                ok = true;
+                            }
+                        }
+                        if !ok {
+                            let mut c = replace_ident(&ev.smt, "s_cur", "s_0");
+                            c = replace_ident(&c, "s_next", "s_1");
+                            for sk in &sp.skolems {
+                                c = replace_ident(&c, &sk.name, &format!("{}_indsp", sk.name));
+                            }
+                            let ev_cmd = format!("{cmd}(assert (not {c}))\n");
+                            if check_all_branches(
+                                &ev_cmd,
+                                &format!("sym_ind_sp_ev:{}_{ei}", sp.name),
+                                false,
+                            ) {
+                                ok = true;
+                            }
+                        }
+                        if !ok {
+                            clean = false;
+                            break;
+                        }
+                    }
+                }
+                if clean {
+                    writeln!(cmd, "(assert (not {smt}))");
+                    if check_all_branches(&cmd, &format!("sym_ind_sp:{}", sp.name), false) {
+                        self.step_properties.insert(sp.name.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn append_state_constraints(enc: &Encoded<'_>, script: &mut Source, d: usize) {
     if enc.constraints.is_empty() {
         return;
@@ -521,13 +1276,16 @@ fn append_state_constraints(enc: &Encoded<'_>, script: &mut Source, d: usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_constraints_eval_checks(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
+    inc: &mut IncCursor,
     base_script: &str,
     d: usize,
     step_branch_args: &[StepBranchArgs],
+    discharges: &InductiveDischarges,
 ) -> Result<Option<SymbolicOutcome>, String> {
     let s_d = format!("s_{d}");
     for (ci, c) in enc.constraints.iter().enumerate() {
@@ -547,7 +1305,11 @@ fn check_constraints_eval_checks(
             writeln!(prefix, "(assert {a})");
         }
         let pred_span = enc.program.fns.iter().find(|f| f.name == c.name).map(|f| f.span);
-        if !c.choose_defined.is_empty() {
+        if !c.choose_defined.is_empty()
+            && !discharges
+                .state_chooses
+                .contains(&InductiveDischarges::key(&c.axioms, &smt_and(&c.choose_defined)))
+        {
             let defs: Vec<String> = c
                 .choose_defined
                 .iter()
@@ -560,7 +1322,7 @@ fn check_constraints_eval_checks(
                 })
                 .collect();
             let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
-            match run_query(enc, solver, session, base_script, &def_cmd, true)? {
+            match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     let trace =
@@ -580,6 +1342,9 @@ fn check_constraints_eval_checks(
             }
         }
         for ev in &c.eval_checks {
+            if discharges.state_evals.contains(&InductiveDischarges::key(&c.axioms, &ev.smt)) {
+                continue;
+            }
             if let Some(simple) = &ev.simple_smt {
                 let mut sr = replace_ident(simple, "s_cur", &s_d);
                 for sk in &c.skolems {
@@ -587,7 +1352,7 @@ fn check_constraints_eval_checks(
                 }
                 let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
                 if let Ok((CheckSat::Unsat, _)) =
-                    run_query(enc, solver, session, base_script, &fast_cmd, false)
+                    inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
                 {
                     continue;
                 }
@@ -597,7 +1362,7 @@ fn check_constraints_eval_checks(
                 r = replace_ident(&r, &sk.name, &format!("{}_ce{d}_{ci}", sk.name));
             }
             let ev_cmd = format!("{prefix}(assert (not {r}))\n");
-            match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+            match inc.run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     if ev.uncertain_order {
@@ -654,7 +1419,7 @@ fn check_constraints_eval_checks(
                     })
                     .collect();
                 let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
-                match run_query(enc, solver, session, base_script, &def_cmd, true)? {
+                match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         let trace = decode_trace(enc, session, d, step_branch_args, card)
@@ -682,7 +1447,7 @@ fn check_constraints_eval_checks(
                     }
                     let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
                     if let Ok((CheckSat::Unsat, _)) =
-                        run_query(enc, solver, session, base_script, &fast_cmd, false)
+                        inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
                     {
                         continue;
                     }
@@ -693,7 +1458,14 @@ fn check_constraints_eval_checks(
                     r = replace_ident(&r, &sk.name, &format!("{}_sce{d}_{ci}", sk.name));
                 }
                 let ev_cmd = format!("{prefix}(assert (not {r}))\n");
-                match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+                match inc.run_query(
+                    enc,
+                    solver,
+                    session,
+                    base_script,
+                    &ev_cmd,
+                    !ev.uncertain_order,
+                )? {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         if ev.uncertain_order {
@@ -803,16 +1575,19 @@ fn check_branches_eval_checks(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
+    inc: &mut IncCursor,
     base_script: &str,
     branches: &[Branch],
     state_var: Option<&str>,
     d: usize,
     step_branch_args: &[StepBranchArgs],
+    discharges: &InductiveDischarges,
 ) -> Result<Option<SymbolicOutcome>, String> {
     for (bi, b) in branches.iter().enumerate() {
         if b.eval_checks.is_empty() && b.choose_defined.is_empty() {
             continue;
         }
+        let is_next = state_var.is_some();
         let mut prefix = Source::default();
         let mut renames: Vec<(String, String)> = Vec::with_capacity(b.skolems.len());
         for sk in &b.skolems {
@@ -832,12 +1607,17 @@ fn check_branches_eval_checks(
         for ax in &b.axioms {
             writeln!(prefix, "(assert {})", rename_all(ax.clone()));
         }
-        if !b.choose_defined.is_empty() {
+        if !b.choose_defined.is_empty()
+            && !(is_next
+                && discharges
+                    .next_chooses
+                    .contains(&InductiveDischarges::key(&b.axioms, &smt_and(&b.choose_defined))))
+        {
             let renamed_defs: Vec<String> =
                 b.choose_defined.iter().map(|c| rename_all(c.clone())).collect();
             let cmd = format!("{prefix}(assert (not {}))\n", smt_and(&renamed_defs));
             let need_model = state_var.is_some();
-            match run_query(enc, solver, session, base_script, &cmd, need_model)? {
+            match inc.run_query(enc, solver, session, base_script, &cmd, need_model)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     let trace = if state_var.is_some() {
@@ -857,17 +1637,21 @@ fn check_branches_eval_checks(
             }
         }
         for ev in &b.eval_checks {
+            if is_next && discharges.next_evals.contains(&InductiveDischarges::key(&b.axioms, &ev.smt))
+            {
+                continue;
+            }
             if let Some(simple) = &ev.simple_smt {
                 let fast_cmd = format!("{prefix}(assert (not {}))\n", rename_all(simple.clone()));
                 if let Ok((CheckSat::Unsat, _)) =
-                    run_query(enc, solver, session, base_script, &fast_cmd, false)
+                    inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
                 {
                     continue;
                 }
             }
             let cmd = format!("{prefix}(assert (not {}))\n", rename_all(ev.smt.clone()));
             let need_model = !ev.uncertain_order && state_var.is_some();
-            match run_query(enc, solver, session, base_script, &cmd, need_model)? {
+            match inc.run_query(enc, solver, session, base_script, &cmd, need_model)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     if ev.uncertain_order {
@@ -902,17 +1686,19 @@ fn check_depth(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
+    inc: &mut IncCursor,
     base_script: &str,
     state_ty: usize,
     d: usize,
     step_branch_args: &[StepBranchArgs],
     is_init: bool,
+    discharges: &InductiveDischarges,
 ) -> Result<Option<SymbolicOutcome>, String> {
     let s_d = format!("s_{d}");
 
     // 1. Check state range types (`TypeOK`) first (RFD0001 order).
-    if enc.state_typeok {
-        match run_query(
+    if enc.state_typeok && (is_init || !discharges.typeok_inductive) {
+        match inc.run_query(
             enc,
             solver,
             session,
@@ -937,9 +1723,21 @@ fn check_depth(
 
     // 2. Check invariants (and `inductive` predicates not already listed) in declaration order.
     for inv in enc.invariants.iter().chain(&enc.inductive_invariants) {
-        if let Some(outcome) =
-            check_state_pred(enc, solver, session, base_script, inv, d, step_branch_args, false)?
-        {
+        if !is_init && discharges.invariants.contains(&inv.name) {
+            continue;
+        }
+        if let Some(outcome) = check_state_pred(
+            enc,
+            solver,
+            session,
+            inc,
+            base_script,
+            inv,
+            d,
+            step_branch_args,
+            false,
+            discharges,
+        )? {
             return Ok(Some(outcome));
         }
     }
@@ -951,11 +1749,13 @@ fn check_depth(
                 enc,
                 solver,
                 session,
+                inc,
                 base_script,
                 prop,
                 d,
                 step_branch_args,
                 true,
+                discharges,
             )? {
                 return Ok(Some(outcome));
             }
@@ -966,6 +1766,9 @@ fn check_depth(
     if d >= 1 {
         let s_prev = format!("s_{}", d - 1);
         for sp in &enc.step_properties {
+            if discharges.step_properties.contains(&sp.name) {
+                continue;
+            }
             let mut cmd = Source::default();
             let mut smt = replace_ident(&sp.smt, "s_cur", &s_prev);
             smt = replace_ident(&smt, "s_next", &s_d);
@@ -994,7 +1797,7 @@ fn check_depth(
                     ch_terms.push(c);
                 }
                 let ch_cmd = format!("{cmd}(assert (not {}))\n", crate::encode::smt_and(&ch_terms));
-                match run_query(enc, solver, session, base_script, &ch_cmd, true)? {
+                match inc.run_query(enc, solver, session, base_script, &ch_cmd, true)? {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         let span =
@@ -1024,7 +1827,7 @@ fn check_depth(
                     }
                     let fast_cmd = format!("{cmd}(assert (not {sc}))\n");
                     if let Ok((CheckSat::Unsat, _)) =
-                        run_query(enc, solver, session, base_script, &fast_cmd, false)
+                        inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
                     {
                         continue;
                     }
@@ -1035,7 +1838,8 @@ fn check_depth(
                     c = replace_ident(&c, &sk.name, &format!("{}_sp{d}", sk.name));
                 }
                 let ev_cmd = format!("{cmd}(assert (not {c}))\n");
-                match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+                match inc.run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)?
+                {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         if ev.uncertain_order {
@@ -1061,7 +1865,7 @@ fn check_depth(
                 }
             }
             writeln!(cmd, "(assert (not {smt}))");
-            match run_query(enc, solver, session, base_script, &cmd, true)? {
+            match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     let trace =
@@ -1086,11 +1890,13 @@ fn check_state_pred(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
+    inc: &mut IncCursor,
     base_script: &str,
     pred: &NamedPred,
     d: usize,
     step_branch_args: &[StepBranchArgs],
     as_property: bool,
+    discharges: &InductiveDischarges,
 ) -> Result<Option<SymbolicOutcome>, String> {
     let s_d = format!("s_{d}");
     let mut prefix = Source::default();
@@ -1109,7 +1915,11 @@ fn check_state_pred(
     }
     let pred_kind = if as_property { "property" } else { "invariant" };
     let pred_span = enc.program.fns.iter().find(|f| f.name == pred.name).map(|f| f.span);
-    if !pred.choose_defined.is_empty() {
+    if !pred.choose_defined.is_empty()
+        && !discharges
+            .state_chooses
+            .contains(&InductiveDischarges::key(&pred.axioms, &smt_and(&pred.choose_defined)))
+    {
         let defs: Vec<String> = pred
             .choose_defined
             .iter()
@@ -1122,7 +1932,7 @@ fn check_state_pred(
             })
             .collect();
         let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
-        match run_query(enc, solver, session, base_script, &def_cmd, true)? {
+        match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
                 let trace =
@@ -1142,6 +1952,9 @@ fn check_state_pred(
         }
     }
     for ev in &pred.eval_checks {
+        if discharges.state_evals.contains(&InductiveDischarges::key(&pred.axioms, &ev.smt)) {
+            continue;
+        }
         if let Some(simple) = &ev.simple_smt {
             let mut sr = replace_ident(simple, "s_cur", &s_d);
             for sk in &pred.skolems {
@@ -1149,7 +1962,7 @@ fn check_state_pred(
             }
             let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
             if let Ok((CheckSat::Unsat, _)) =
-                run_query(enc, solver, session, base_script, &fast_cmd, false)
+                inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
             {
                 continue;
             }
@@ -1159,7 +1972,7 @@ fn check_state_pred(
             r = replace_ident(&r, &sk.name, &format!("{}_p{d}", sk.name));
         }
         let ev_cmd = format!("{prefix}(assert (not {r}))\n");
-        match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+        match inc.run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
                 if ev.uncertain_order {
@@ -1182,7 +1995,7 @@ fn check_state_pred(
         }
     }
     let cmd = format!("{prefix}(assert (not {smt}))\n");
-    match run_query(enc, solver, session, base_script, &cmd, true)? {
+    match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
         (CheckSat::Unsat, _) => Ok(None),
         (CheckSat::Sat, card) => {
             let trace = decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
@@ -1231,7 +2044,11 @@ pub struct TriageOptions {
 
 impl Default for TriageOptions {
     fn default() -> Self {
-        TriageOptions { solver: Solver::Z3, max_depth: 6, timeout: Duration::from_secs(2) }
+        TriageOptions {
+            solver: Solver::default_from_env(),
+            max_depth: 6,
+            timeout: Duration::from_secs(2),
+        }
     }
 }
 
@@ -1311,14 +2128,52 @@ fn triage_failure_ctis_here(
         return vec![None; failures.len()];
     };
     let per_query = options.timeout.min(Duration::from_millis(750));
-    let Ok(mut session) = Session::start(options.solver, per_query, false) else {
-        return vec![None; failures.len()];
-    };
     let total_budget = options.timeout.saturating_mul(2).max(Duration::from_secs(3));
     let deadline = Instant::now() + total_budget;
     let bounded_opts =
         TriageOptions { solver: options.solver, max_depth: options.max_depth, timeout: per_query };
     observer.observe(TriageEvent::Planned { failures: failures.len() });
+    if failures.len() > 1 {
+        use rayon::prelude::*;
+        let computed: Vec<(Option<CtiReachability>, Vec<usize>)> = failures
+            .par_iter()
+            .map(|failure| {
+                let depths = std::cell::RefCell::new(Vec::new());
+                let res = Session::start(options.solver, per_query, false).ok().and_then(|mut s| {
+                    triage_failure(&enc, &mut s, failure, &bounded_opts, deadline, &|d| {
+                        depths.borrow_mut().push(d);
+                    })
+                });
+                (res, depths.into_inner())
+            })
+            .collect();
+        let mut out = Vec::with_capacity(computed.len());
+        for (index, ((result, depths), failure)) in
+            computed.into_iter().zip(failures.iter()).enumerate()
+        {
+            observer.observe(TriageEvent::CtiStarted {
+                failure: index,
+                kind: failure.kind,
+                label: failure.label.clone(),
+            });
+            for depth in depths {
+                observer.observe(TriageEvent::DepthStarted {
+                    failure: index,
+                    depth,
+                    max_depth: bounded_opts.max_depth,
+                });
+            }
+            observer.observe(TriageEvent::CtiFinished {
+                failure: index,
+                verdict: TriageVerdict::of(result.as_ref()),
+            });
+            out.push(result);
+        }
+        return out;
+    }
+    let Ok(mut session) = Session::start(options.solver, per_query, false) else {
+        return vec![None; failures.len()];
+    };
     failures
         .iter()
         .enumerate()
@@ -1511,6 +2366,14 @@ fn triage_single_cti(
             writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))");
         }
         let mut step_branch_args: Vec<StepBranchArgs> = vec![init_skolems];
+        let use_inc = options.solver != Solver::Cvc5
+            && enc.constraints.is_empty()
+            && enc.step_constraints.is_empty();
+        let mut synced_len = 0usize;
+        let mut pushed = false;
+        if use_inc && session.reset().is_err() {
+            return None;
+        }
 
         for d in 0..=options.max_depth {
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -1536,35 +2399,38 @@ fn triage_single_cti(
                 step_branch_args.push(skolems);
             }
 
-            let mut query_tail = Source::default();
+            let mut pre_tail = Source::default();
             let mut pre_eqs = Vec::with_capacity(pre_field_smts.len());
             for (fi, val_smt) in pre_field_smts.iter().enumerate() {
                 pre_eqs.push(format!("(= (T_{}_f{fi} s_{d}) {val_smt})", program.state.0));
             }
-            writeln!(query_tail, "(assert {})", smt_and(&pre_eqs));
+            writeln!(pre_tail, "(assert {})", smt_and(&pre_eqs));
 
             let s_d = format!("s_{d}");
+            let mut post_tail = Source::default();
             if let Some(post_smts) = &post_field_smts {
                 // Taking the CTI's failing step `s_d -> s_post` requires `s_d` (and the step into
                 // it, if `d > 0`) to be explored; `s_post` itself is checked even if it violates
                 // constraints, per RFD0001. When `post` is `None` (`SafetyInvariant`), `s_d` itself
                 // is the checked violating state, so neither constraint is asserted on `s_d`.
                 if d > 0 {
-                    append_step_constraints(enc, &mut query_tail, d);
+                    append_step_constraints(enc, &mut post_tail, d);
                 }
-                append_state_constraints(enc, &mut query_tail, d);
-                let post_step = d + 1;
-                let _ = append_step(enc, &mut query_tail, &post_branches, Some(&s_d), post_step);
+                append_state_constraints(enc, &mut post_tail, d);
+                // Distinct step tag avoids colliding with `s_{d+1}` declared in `base_script`
+                // on the next incremental iteration.
+                let post_step = 100_000 + d;
+                let _ = append_step(enc, &mut post_tail, &post_branches, Some(&s_d), post_step);
                 let checking_typeok = matches!(target, Some(TriageTarget::StateTypeOk));
                 if enc.state_typeok && !checking_typeok {
-                    writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))");
+                    writeln!(post_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))");
                 }
                 let mut post_eqs = Vec::with_capacity(post_smts.len());
                 for (fi, val_smt) in post_smts.iter().enumerate() {
                     post_eqs
                         .push(format!("(= (T_{}_f{fi} s_{post_step}) {val_smt})", program.state.0));
                 }
-                writeln!(query_tail, "(assert {})", smt_and(&post_eqs));
+                writeln!(post_tail, "(assert {})", smt_and(&post_eqs));
                 let s_post = format!("s_{post_step}");
                 match target {
                     Some(TriageTarget::StepPred(pred)) => {
@@ -1573,27 +2439,57 @@ fn triage_single_cti(
                             "s_next",
                             &s_post,
                         );
-                        writeln!(query_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))");
+                        writeln!(post_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))");
                     }
                     Some(TriageTarget::StatePred(pred)) => {
                         let smt = replace_ident(&pred.smt, "s_cur", &s_post);
-                        writeln!(query_tail, "(assert (not {smt}))");
+                        writeln!(post_tail, "(assert (not {smt}))");
                     }
                     Some(TriageTarget::StateTypeOk) if enc.state_typeok => {
-                        writeln!(query_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))");
+                        writeln!(post_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))");
                     }
                     Some(TriageTarget::StateTypeOk) | None => {}
                 }
             } else if let Some(TriageTarget::StatePred(pred)) = target {
                 let smt = replace_ident(&pred.smt, "s_cur", &s_d);
-                writeln!(query_tail, "(assert (not {smt}))");
+                writeln!(pre_tail, "(assert (not {smt}))");
             }
 
-            let check = session
-                .reset()
-                .and_then(|()| session.send(&base_script))
-                .and_then(|()| session.send(&query_tail))
-                .and_then(|()| session.check_sat());
+            let check = if use_inc {
+                let pop_res = if pushed {
+                    pushed = false;
+                    session.send("(pop 1)\n")
+                } else {
+                    Ok(())
+                };
+                // Two-stage incremental check: verify `s_d == pre` first without encoding
+                // `s_d -> s_post`; only append `post_tail` when `pre` is actually reachable at `d`.
+                let pre_check = pop_res
+                    .and_then(|()| {
+                        let delta = &base_script[synced_len..];
+                        synced_len = base_script.len();
+                        if delta.is_empty() { Ok(()) } else { session.send(delta) }
+                    })
+                    .and_then(|()| {
+                        pushed = true;
+                        session.send("(push 1)\n")
+                    })
+                    .and_then(|()| session.send(&pre_tail))
+                    .and_then(|()| session.check_sat());
+                match pre_check {
+                    Ok(CheckSat::Sat) if !post_tail.is_empty() => {
+                        session.send(&post_tail).and_then(|()| session.check_sat())
+                    }
+                    other => other,
+                }
+            } else {
+                session
+                    .reset()
+                    .and_then(|()| session.send(&base_script))
+                    .and_then(|()| session.send(&pre_tail))
+                    .and_then(|()| session.send(&post_tail))
+                    .and_then(|()| session.check_sat())
+            };
             match check {
                 Ok(CheckSat::Sat) => {
                     let witness =

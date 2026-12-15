@@ -49,7 +49,7 @@ pub struct ProveOptions {
 impl Default for ProveOptions {
     fn default() -> Self {
         ProveOptions {
-            solver: Solver::Z3,
+            solver: Solver::default_from_env(),
             timeout: Duration::from_secs(10),
             workers: 0,
             check_vacuity: true,
@@ -1797,23 +1797,41 @@ fn run_task_pooled(
     {
         return VcResult::Proved(ProofSource::Cache);
     }
-    // Reuse one warm solver process per worker thread, resetting via `(reset)` before each VC
-    // rather than `(push 1)`/`(pop 1)` so Z3 runs full non-incremental tactics and avoids its
-    // incremental `(push 1)` soundness bug.
+    // For the pure-Rust native solver on concrete models, load `enc.preamble + assumptions` once
+    // per worker thread and bracket each VC with `(push 1)` / `(pop 1)` to avoid re-parsing the
+    // preamble and to reuse base-scope learned clauses. External solvers (Z3/cvc5) reset via
+    // `(reset)` so Z3 runs full non-incremental tactics and avoids its `(push 1)` soundness bug.
+    let use_native_push_pop = options.solver == Solver::Native && enc.abstract_sorts.is_empty();
     if slot.is_none() {
         match Session::start(options.solver, options.timeout, false) {
-            Ok(s) => *slot = Some(s),
+            Ok(mut s) => {
+                if use_native_push_pop
+                    && let Err(e) = s.send(&enc.preamble).and_then(|()| s.send(assumptions))
+                {
+                    return VcResult::Error(e);
+                }
+                *slot = Some(s);
+            }
             Err(e) => return VcResult::Error(e),
         }
     }
     let session = slot.as_mut().expect("session initialized");
     for (i, fast_body) in task.fast_bodies.iter().enumerate() {
-        let fast_query = session
-            .reset()
-            .and_then(|()| session.send(&enc.preamble))
-            .and_then(|()| session.send(assumptions))
-            .and_then(|()| session.send(fast_body))
-            .and_then(|()| session.check_sat());
+        let fast_query = if use_native_push_pop {
+            let res = session
+                .send("(push 1)\n")
+                .and_then(|()| session.send(fast_body))
+                .and_then(|()| session.check_sat());
+            let _ = session.send("(pop 1)\n");
+            res
+        } else {
+            session
+                .reset()
+                .and_then(|()| session.send(&enc.preamble))
+                .and_then(|()| session.send(assumptions))
+                .and_then(|()| session.send(fast_body))
+                .and_then(|()| session.check_sat())
+        };
         if let Ok((CheckSat::Unsat, _)) =
             crosscheck_abstract_unsat(enc, session, assumptions, fast_body, fast_query, false)
         {
@@ -1823,12 +1841,19 @@ fn run_task_pooled(
             return VcResult::Proved(ProofSource::Solver);
         }
     }
-    let query = session
-        .reset()
-        .and_then(|()| session.send(&enc.preamble))
-        .and_then(|()| session.send(assumptions))
-        .and_then(|()| session.send(&task.body))
-        .and_then(|()| session.check_sat());
+    let query = if use_native_push_pop {
+        session
+            .send("(push 1)\n")
+            .and_then(|()| session.send(&task.body))
+            .and_then(|()| session.check_sat())
+    } else {
+        session
+            .reset()
+            .and_then(|()| session.send(&enc.preamble))
+            .and_then(|()| session.send(assumptions))
+            .and_then(|()| session.send(&task.body))
+            .and_then(|()| session.check_sat())
+    };
     let query = crosscheck_abstract_unsat(
         enc,
         session,
@@ -1838,6 +1863,9 @@ fn run_task_pooled(
         task.has_pre || task.has_post,
     );
     let res = finish_task(enc, session, task, query, scope);
+    if use_native_push_pop && session.send("(pop 1)\n").is_err() {
+        *slot = None;
+    }
     if matches!(res, VcResult::Proved(_))
         && let (Some(c), Some(k)) = (cache, body_key)
     {

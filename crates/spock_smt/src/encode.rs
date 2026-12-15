@@ -183,7 +183,7 @@ pub struct Encoded<'p> {
 impl Encoded<'_> {
     pub(crate) fn sort(&self, ty: spock_ir::Ty) -> String {
         match &self.program.tys[ty.index()] {
-            spock_ir::Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            spock_ir::Type::BitVec(bv) => format!("(_ BitVec {})", bv.width.bits()),
             spock_ir::Type::Bool => "Bool".to_owned(),
             spock_ir::Type::Int
             | spock_ir::Type::Nat
@@ -278,23 +278,9 @@ impl Encoded<'_> {
 /// When targeting `cvc5`, avoids Z3-only extensions (`(_ map ...)` and `(lambda ...)`) by
 /// emitting standard SMT-LIB2 Skolem arrays with pointwise `forall` axioms.
 pub fn encode_for(program: &Program, solver: crate::Solver) -> Result<Encoded<'_>, EncodeError> {
-    bitvec_eligibility(program)?;
     probability_eligibility(program)?;
     let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5));
     enc.run()
-}
-
-const BITVEC_UNSUPPORTED: &str = "SMT does not support fixed-width integers";
-
-fn bitvec_error(span: Option<Span>) -> EncodeError {
-    EncodeError::new(BITVEC_UNSUPPORTED, span)
-}
-
-pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), EncodeError> {
-    if program.uses_bitvec() {
-        return Err(bitvec_error(Some(program.model.span)));
-    }
-    Ok(())
 }
 
 const RANDOM_UNSUPPORTED: &str =
@@ -348,6 +334,7 @@ enum ErasedTy {
     Bool,
     Int,
     String,
+    BitVec(spock_ir::bitvec::IntWidth),
     Float(spock_ir::float::FloatType),
     Rational,
     Def(TypeId),
@@ -359,7 +346,7 @@ enum ErasedTy {
 
 fn erase_ty(p: &Program, ty: Ty) -> ErasedTy {
     match &p.tys[ty.index()] {
-        Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+        Type::BitVec(bv) => ErasedTy::BitVec(bv.width),
         Type::Bool => ErasedTy::Bool,
         Type::Int | Type::Nat | Type::Range { .. } | Type::Char => ErasedTy::Int,
         Type::String => ErasedTy::String,
@@ -610,7 +597,7 @@ impl<'p> Encoder<'p> {
 
     pub(crate) fn sort(&self, ty: Ty) -> String {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            Type::BitVec(bv) => format!("(_ BitVec {})", bv.width.bits()),
             Type::Bool => "Bool".to_owned(),
             Type::Int | Type::Nat | Type::Range { .. } | Type::Char => "Int".to_owned(),
             Type::String => "String".to_owned(),
@@ -1073,7 +1060,7 @@ impl<'p> Encoder<'p> {
                 }
                 TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
             },
-            Type::BitVec(_) => return Err(bitvec_error(None)),
+            Type::BitVec(_) => {}
             Type::Float(spock_ir::float::FloatType::F8) => {
                 return Err(EncodeError::new(
                     "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
@@ -1094,7 +1081,7 @@ impl<'p> Encoder<'p> {
 
     fn typeok_expr(&self, ty: Ty, var: &str) -> String {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            Type::BitVec(_) => "true".to_owned(),
             Type::Bool | Type::Int | Type::Float(_) | Type::Rational => "true".to_owned(),
             Type::Nat => format!("(<= 0 {var})"),
             Type::Char => format!(
@@ -2095,7 +2082,7 @@ impl<'p> Encoder<'p> {
                 "true".to_owned()
             }
             Pattern::Bool(b) => format!("(= {scr} {b})"),
-            Pattern::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            Pattern::BitVec(bv) => format!("(= {scr} {})", smt_bitvec(*bv)),
             Pattern::Int(n) => format!("(= {scr} {})", smt_int(*n)),
             Pattern::Char(c) => format!("(= {scr} {})", *c as u32),
             Pattern::Str(s) => format!("(= {scr} {})", smt_string_checked(s, None)?),
@@ -2352,7 +2339,14 @@ impl<'p> Encoder<'p> {
     /// element of a finite set literal `choose x in {e1, ..., ek} { P(x) }`.
     fn smt_value_lt(&self, ty: Ty, a: &str, b: &str) -> Option<String> {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => None,
+            Type::BitVec(bv) => Some(format!(
+                "({} {a} {b})",
+                if bv.signedness == spock_ir::bitvec::Signedness::Signed {
+                    "bvslt"
+                } else {
+                    "bvult"
+                }
+            )),
             Type::Bool => Some(format!("(and (not {a}) {b})")),
             Type::Int | Type::Nat | Type::Range { .. } | Type::Char => Some(format!("(< {a} {b})")),
             Type::String => Some(format!("(str.< {a} {b})")),
@@ -3274,7 +3268,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     fn expr_inner(&mut self, e: &Expr) -> Result<String, EncodeError> {
         match &e.kind {
             ExprKind::Bool(b) => Ok(b.to_string()),
-            ExprKind::BitVec(_) => Err(bitvec_error(Some(e.span))),
+            ExprKind::BitVec(bv) => Ok(smt_bitvec(*bv)),
             ExprKind::Int(n) => Ok(smt_int(*n)),
             ExprKind::Char(c) => Ok((*c as u32).to_string()),
             ExprKind::Str(s) => smt_string_checked(s, Some(e.span)),
@@ -4694,7 +4688,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         span: Span,
     ) -> Result<String, EncodeError> {
         match b {
-            Builtin::BitVec(_) => Err(bitvec_error(args.first().map(|arg| arg.span))),
+            Builtin::BitVec(op) => self.encode_bitvec_op(op, args, span),
             Builtin::Float(op) => self.encode_float_op(op, args, span),
             Builtin::Rational(op) => self.encode_rational_op(op, args, span),
             Builtin::Text(op) => self.encode_text_op(op, args, ret_ty, span),
@@ -4909,19 +4903,324 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         return Ok(chain);
                     }
                 }
-                let m = self
-                    .emit_skolem(if b == Builtin::Min { "min" } else { "max" }, "Int".to_owned());
+                let (el_sort, cmp) = match &self.enc.p.tys[et.index()] {
+                    Type::BitVec(bv) => {
+                        let c = match (b, bv.signedness) {
+                            (Builtin::Min, spock_ir::bitvec::Signedness::Signed) => "bvsle",
+                            (Builtin::Min, spock_ir::bitvec::Signedness::Unsigned) => "bvule",
+                            (_, spock_ir::bitvec::Signedness::Signed) => "bvsge",
+                            (_, spock_ir::bitvec::Signedness::Unsigned) => "bvuge",
+                        };
+                        (self.enc.sort(et), c)
+                    }
+                    _ => ("Int".to_owned(), if b == Builtin::Min { "<=" } else { ">=" }),
+                };
+                let m = self.emit_skolem(
+                    if b == Builtin::Min { "min" } else { "max" },
+                    el_sort.clone(),
+                );
                 let w = self.enc.fresh("w");
                 let x = self.enc.fresh("x");
-                let cmp = if b == Builtin::Min { "<=" } else { ">=" };
                 // Guard by non-emptiness so `.min()` / `.max()` on an unevaluated short-circuit
                 // branch (`s.is_empty() || d < s.min()`) never forces `s` to be non-empty.
                 self.emit_axiom(format!(
-                    "(=> (exists (({w} Int)) (select {set} {w})) \
+                    "(=> (exists (({w} {el_sort})) (select {set} {w})) \
                      (and (select {set} {m}) \
-                          (forall (({x} Int)) (=> (select {set} {x}) ({cmp} {m} {x})))))"
+                          (forall (({x} {el_sort})) (=> (select {set} {x}) ({cmp} {m} {x})))))"
                 ));
                 Ok(m)
+            }
+        }
+    }
+
+    fn encode_bitvec_op(
+        &mut self,
+        op: spock_ir::bitvec::BvOp,
+        args: &[Expr],
+        _span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::bitvec::{ArithMode, ArithOp, BitOp, BvOp, DivRemOp, Signedness};
+        match op {
+            BvOp::Cast(to) => {
+                let a = self.expr(&args[0])?;
+                let to_w = to.width.bits();
+                let (tmin, tmax) = to.bounds();
+                match self.enc.p.tys[args[0].ty.index()] {
+                    Type::BitVec(from) => {
+                        let from_w = from.width.bits();
+                        let (fmin, fmax) = from.bounds();
+                        let ext_op = if from.signedness == Signedness::Signed {
+                            "sign_extend"
+                        } else {
+                            "zero_extend"
+                        };
+                        if fmin < tmin || fmax > tmax {
+                            let ext_w = from_w.max(to_w) + 1;
+                            let a_ext = format!("((_ {ext_op} {}) {a})", ext_w - from_w);
+                            self.emit_eval_check(
+                                "fixed-width integer cast out of range",
+                                format!(
+                                    "(and (bvsle {} {a_ext}) (bvsle {a_ext} {}))",
+                                    smt_bv_const(tmin, ext_w),
+                                    smt_bv_const(tmax, ext_w),
+                                ),
+                            );
+                        }
+                        Ok(if to_w == from_w {
+                            a
+                        } else if to_w < from_w {
+                            format!("((_ extract {} 0) {a})", to_w - 1)
+                        } else {
+                            format!("((_ {ext_op} {}) {a})", to_w - from_w)
+                        })
+                    }
+                    _ => {
+                        self.emit_eval_check(
+                            "fixed-width integer cast out of range",
+                            format!(
+                                "(and (<= {} {a}) (<= {a} {}))",
+                                smt_i128(tmin),
+                                smt_i128(tmax),
+                            ),
+                        );
+                        Ok(format!("((_ int2bv {to_w}) {a})"))
+                    }
+                }
+            }
+            BvOp::ToInt => {
+                let a = self.expr(&args[0])?;
+                let Type::BitVec(from) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let w = from.width.bits();
+                match from.signedness {
+                    Signedness::Unsigned => {
+                        if w == 64 {
+                            self.emit_eval_check(
+                                "fixed-width integer does not fit in Int",
+                                format!("(bvule {a} (_ bv{} 64))", i64::MAX),
+                            );
+                        }
+                        Ok(format!("(bv2nat {a})"))
+                    }
+                    Signedness::Signed => {
+                        let two_w: u128 = 1u128 << w;
+                        let v = self.enc.fresh("bvi");
+                        Ok(format!(
+                            "(let (({v} {a})) (ite (= ((_ extract {} {}) {v}) (_ bv1 1)) (- (bv2nat {v}) {two_w}) (bv2nat {v})))",
+                            w - 1,
+                            w - 1,
+                        ))
+                    }
+                }
+            }
+            BvOp::Not => Ok(format!("(bvnot {})", self.expr(&args[0])?)),
+            BvOp::Neg => {
+                let a = self.expr(&args[0])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                match bv_ty.signedness {
+                    Signedness::Unsigned => {
+                        self.emit_eval_check(
+                            "fixed-width integer overflow",
+                            format!("(= {a} (_ bv0 {w}))"),
+                        );
+                    }
+                    Signedness::Signed => {
+                        let min_bits = 1u64 << (w - 1);
+                        self.emit_eval_check(
+                            "fixed-width integer overflow",
+                            format!("(not (= {a} (_ bv{min_bits} {w})))"),
+                        );
+                    }
+                }
+                Ok(format!("(bvneg {a})"))
+            }
+            BvOp::Lt | BvOp::Le | BvOp::Gt | BvOp::Ge => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let signed = bv_ty.signedness == Signedness::Signed;
+                let sym = match (op, signed) {
+                    (BvOp::Lt, false) => "bvult",
+                    (BvOp::Le, false) => "bvule",
+                    (BvOp::Gt, false) => "bvugt",
+                    (BvOp::Ge, false) => "bvuge",
+                    (BvOp::Lt, true) => "bvslt",
+                    (BvOp::Le, true) => "bvsle",
+                    (BvOp::Gt, true) => "bvsgt",
+                    (BvOp::Ge, true) => "bvsge",
+                    _ => unreachable!(),
+                };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            BvOp::Bits(bit_op) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                let shr = if bv_ty.signedness == Signedness::Signed { "bvashr" } else { "bvlshr" };
+                match bit_op {
+                    BitOp::And => Ok(format!("(bvand {a} {b})")),
+                    BitOp::Or => Ok(format!("(bvor {a} {b})")),
+                    BitOp::Xor => Ok(format!("(bvxor {a} {b})")),
+                    BitOp::Shl => {
+                        self.emit_eval_check(
+                            "shift count out of bounds",
+                            format!("(bvult {b} (_ bv{w} {w}))"),
+                        );
+                        Ok(format!("(bvshl {a} {b})"))
+                    }
+                    BitOp::Shr => {
+                        self.emit_eval_check(
+                            "shift count out of bounds",
+                            format!("(bvult {b} (_ bv{w} {w}))"),
+                        );
+                        Ok(format!("({shr} {a} {b})"))
+                    }
+                    BitOp::WrappingShl => {
+                        Ok(format!("(bvshl {a} (bvand {b} (_ bv{} {w})))", w - 1))
+                    }
+                    BitOp::WrappingShr => {
+                        Ok(format!("({shr} {a} (bvand {b} (_ bv{} {w})))", w - 1))
+                    }
+                }
+            }
+            BvOp::DivRem(dr_op) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                self.emit_eval_check("division by zero", format!("(not (= {b} (_ bv0 {w})))"));
+                let signed = bv_ty.signedness == Signedness::Signed;
+                if signed {
+                    let min_bits = 1u64 << (w - 1);
+                    let neg1 = bv_ty.width.mask();
+                    self.emit_eval_check(
+                        "fixed-width integer overflow",
+                        format!("(not (and (= {a} (_ bv{min_bits} {w})) (= {b} (_ bv{neg1} {w}))))"),
+                    );
+                }
+                let sym = match (dr_op, signed) {
+                    (DivRemOp::Div, false) => "bvudiv",
+                    (DivRemOp::Rem, false) => "bvurem",
+                    (DivRemOp::Div, true) => "bvsdiv",
+                    (DivRemOp::Rem, true) => "bvsrem",
+                };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            BvOp::Arith(arith_op, mode) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                let signed = bv_ty.signedness == Signedness::Signed;
+                let op_sym = match arith_op {
+                    ArithOp::Add => "bvadd",
+                    ArithOp::Sub => "bvsub",
+                    ArithOp::Mul => "bvmul",
+                };
+                match mode {
+                    ArithMode::Wrapping => Ok(format!("({op_sym} {a} {b})")),
+                    ArithMode::Checked => {
+                        match (arith_op, signed) {
+                            (ArithOp::Add, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(= ((_ extract {w} {w}) (bvadd ((_ zero_extend 1) {a}) ((_ zero_extend 1) {b}))) (_ bv0 1))"
+                                    ),
+                                );
+                            }
+                            (ArithOp::Sub, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!("(bvuge {a} {b})"),
+                                );
+                            }
+                            (ArithOp::Mul, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(= ((_ extract {} {w}) (bvmul ((_ zero_extend {w}) {a}) ((_ zero_extend {w}) {b}))) (_ bv0 {w}))",
+                                        2 * w - 1,
+                                    ),
+                                );
+                            }
+                            (ArithOp::Add | ArithOp::Sub, true) => {
+                                let v = self.enc.fresh("bvx");
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(let (({v} ({op_sym} ((_ sign_extend 1) {a}) ((_ sign_extend 1) {b})))) (= ((_ extract {w} {w}) {v}) ((_ extract {} {}) {v})))",
+                                        w - 1,
+                                        w - 1,
+                                    ),
+                                );
+                            }
+                            (ArithOp::Mul, true) => {
+                                let v = self.enc.fresh("bvm");
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(let (({v} (bvmul ((_ sign_extend {w}) {a}) ((_ sign_extend {w}) {b})))) (= {v} ((_ sign_extend {w}) ((_ extract {} 0) {v}))))",
+                                        w - 1,
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(format!("({op_sym} {a} {b})"))
+                    }
+                    ArithMode::Saturating => {
+                        let mask = bv_ty.width.mask();
+                        match (arith_op, signed) {
+                            (ArithOp::Add, false) => {
+                                let v = self.enc.fresh("bvs");
+                                Ok(format!(
+                                    "(let (({v} (bvadd ((_ zero_extend 1) {a}) ((_ zero_extend 1) {b})))) (ite (= ((_ extract {w} {w}) {v}) (_ bv1 1)) (_ bv{mask} {w}) ((_ extract {} 0) {v})))",
+                                    w - 1,
+                                ))
+                            }
+                            (ArithOp::Sub, false) => {
+                                let va = self.enc.fresh("bva");
+                                let vb = self.enc.fresh("bvb");
+                                Ok(format!(
+                                    "(let (({va} {a}) ({vb} {b})) (ite (bvuge {va} {vb}) (bvsub {va} {vb}) (_ bv0 {w})))"
+                                ))
+                            }
+                            (ArithOp::Mul, false) => {
+                                let v = self.enc.fresh("bvm");
+                                Ok(format!(
+                                    "(let (({v} (bvmul ((_ zero_extend {w}) {a}) ((_ zero_extend {w}) {b})))) (ite (= ((_ extract {} {w}) {v}) (_ bv0 {w})) ((_ extract {} 0) {v}) (_ bv{mask} {w})))",
+                                    2 * w - 1,
+                                    w - 1,
+                                ))
+                            }
+                            (_, true) => {
+                                let pad = if arith_op == ArithOp::Mul { w } else { 1 };
+                                let ext_w = w + pad;
+                                let (min, max) = bv_ty.bounds();
+                                let v = self.enc.fresh("bvs");
+                                let min_ext = smt_bv_const(min, ext_w);
+                                let max_ext = smt_bv_const(max, ext_w);
+                                let min_bv = smt_bv_const(min, w);
+                                let max_bv = smt_bv_const(max, w);
+                                Ok(format!(
+                                    "(let (({v} ({op_sym} ((_ sign_extend {pad}) {a}) ((_ sign_extend {pad}) {b})))) (ite (bvsgt {v} {max_ext}) {max_bv} (ite (bvslt {v} {min_ext}) {min_bv} ((_ extract {} 0) {v}))))",
+                                    w - 1,
+                                ))
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -6158,6 +6457,21 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
 
 pub fn smt_int(n: i64) -> String {
     if n < 0 { format!("(- {})", (n as i128).unsigned_abs()) } else { n.to_string() }
+}
+
+fn smt_i128(n: i128) -> String {
+    if n < 0 { format!("(- {})", n.unsigned_abs()) } else { n.to_string() }
+}
+
+fn smt_bitvec(bv: spock_ir::bitvec::BitVec) -> String {
+    format!("(_ bv{} {})", bv.bits(), bv.ty().width.bits())
+}
+
+fn smt_bv_const(value: i128, width: u32) -> String {
+    debug_assert!((1..=128).contains(&width));
+    let mask: u128 = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let bits = (value as u128) & mask;
+    format!("(_ bv{bits} {width})")
 }
 
 /// Encodes a Rust UTF-8 string as an SMT-LIB2 2.6 string literal (`""` for quote, `\u{5c}` for

@@ -79,12 +79,9 @@ function detectVersion() {
 }
 
 function detectRuntimes() {
-  const runtimes = ["check"];
+  const runtimes = ["check", "prove"];
   if (hasExecutable(SPOCK_DST_WASM_BIN)) {
     runtimes.unshift("wasm");
-  }
-  if (hasExecutable("z3") || hasExecutable("cvc5")) {
-    runtimes.push("prove");
   }
   if (hasExecutable("node")) {
     runtimes.push("js");
