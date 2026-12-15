@@ -129,12 +129,32 @@ impl ProofTrace {
                 return false;
             }
 
-            // Permanently add `step` to the verified database.
+            // Permanently add `step` to the verified database while preserving the 2WL invariant
+            // against already-assigned level-0 literals in `vals`.
             if step.is_empty() {
                 return true;
             }
-            if step.len() == 1 {
-                if !assign(&mut vals, &mut trail, step[0]) {
+            let mut active: Vec<Lit> = Vec::with_capacity(step.len());
+            let mut satisfied = false;
+            for &lit in step {
+                let v = vals[lit.var() as usize];
+                let want = if lit.is_neg() { -1i8 } else { 1i8 };
+                if v == want {
+                    satisfied = true;
+                    break;
+                }
+                if v == 0 {
+                    active.push(lit);
+                }
+            }
+            if satisfied {
+                continue;
+            }
+            if active.is_empty() {
+                return true;
+            }
+            if active.len() == 1 {
+                if !assign(&mut vals, &mut trail, active[0]) {
                     return true;
                 }
                 if propagate_rup(&mut clauses, &mut watches, &mut vals, &mut trail, &mut qhead) {
@@ -143,9 +163,9 @@ impl ProofTrace {
                 base_trail_len = trail.len();
             } else {
                 let cid = clauses.len();
-                watches[lit_idx(step[0])].push(cid);
-                watches[lit_idx(step[1])].push(cid);
-                clauses.push(step.clone());
+                watches[lit_idx(active[0])].push(cid);
+                watches[lit_idx(active[1])].push(cid);
+                clauses.push(active);
             }
         }
 

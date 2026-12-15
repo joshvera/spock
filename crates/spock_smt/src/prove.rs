@@ -49,7 +49,7 @@ pub struct ProveOptions {
 impl Default for ProveOptions {
     fn default() -> Self {
         ProveOptions {
-            solver: Solver::Z3,
+            solver: Solver::default_from_env(),
             timeout: Duration::from_secs(10),
             workers: 0,
             check_vacuity: true,

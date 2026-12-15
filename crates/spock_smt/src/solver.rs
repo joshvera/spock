@@ -26,6 +26,17 @@ pub enum Solver {
 }
 
 impl Solver {
+    /// Default solver for `ProveOptions` / `SymbolicOptions`.
+    /// Honors `SPOCK_SMT_SOLVER=native|z3|cvc5` when set for differential / parity runs.
+    #[must_use]
+    pub fn default_from_env() -> Self {
+        match std::env::var("SPOCK_SMT_SOLVER").ok().as_deref() {
+            Some("native") => Solver::Native,
+            Some("cvc5") => Solver::Cvc5,
+            _ => Solver::Z3,
+        }
+    }
+
     pub fn binary(self) -> &'static str {
         match self {
             Solver::Z3 => "z3",

@@ -21,6 +21,15 @@ pub enum ModelVal {
     Uninterpreted(String),
     Datatype { ctor: String, args: Vec<ModelVal> },
     Array { sort: SortId, default: Box<ModelVal>, entries: Vec<(ModelVal, ModelVal)> },
+    /// Pointwise-defined array `(lambda ((var var_sort)) body_term)` with optional `store` overrides.
+    Lambda {
+        sort: SortId,
+        var: String,
+        var_sort: SortId,
+        body_term: TermId,
+        body_sexp: Sexp,
+        overrides: Vec<(ModelVal, ModelVal)>,
+    },
 }
 
 impl ModelVal {
@@ -75,6 +84,25 @@ impl ModelVal {
                     default.to_sexp(arena),
                 ]);
                 for (k, v) in entries {
+                    acc = Sexp::List(vec![
+                        Sexp::Atom("store".to_owned()),
+                        acc,
+                        k.to_sexp(arena),
+                        v.to_sexp(arena),
+                    ]);
+                }
+                acc
+            }
+            ModelVal::Lambda { var, var_sort, body_sexp, overrides, .. } => {
+                let mut acc = Sexp::List(vec![
+                    Sexp::Atom("lambda".to_owned()),
+                    Sexp::List(vec![Sexp::List(vec![
+                        Sexp::Atom(var.clone()),
+                        sort_to_sexp(arena, *var_sort),
+                    ])]),
+                    body_sexp.clone(),
+                ]);
+                for (k, v) in overrides {
                     acc = Sexp::List(vec![
                         Sexp::Atom("store".to_owned()),
                         acc,
@@ -162,6 +190,8 @@ pub struct Model {
     pub func_tables: FxHashMap<String, Vec<(Vec<ModelVal>, ModelVal)>>,
     /// Direct values for interned terms present during solving.
     pub term_vals: FxHashMap<TermId, ModelVal>,
+    /// Finite universe of concrete atoms assigned to each `Uninterpreted(name)` sort in this model.
+    pub uninterp_domains: FxHashMap<String, Vec<String>>,
 }
 
 impl Model {
@@ -175,6 +205,7 @@ impl Model {
         lia: &LiaSolver,
         arrays: &ArrayTheory,
         adt: &AdtTheory,
+        has_active_quants: bool,
     ) -> Self {
         let lia_vals = lia.compute_concrete_model();
         let mut builder = ModelBuilder {
@@ -186,6 +217,7 @@ impl Model {
             lia_vals,
             arrays,
             adt,
+            has_active_quants,
             class_vals: FxHashMap::default(),
             uninterp_counters: FxHashMap::default(),
             in_progress: FxHashMap::default(),
@@ -287,40 +319,455 @@ impl Model {
             }
         }
 
+        // Record finite domains of every Uninterpreted sort present in this model.
+        for (name, &count) in &builder.uninterp_counters {
+            let n = count.max(1);
+            let dom = (0..n).map(|i| format!("{name}!val!{i}")).collect();
+            model.uninterp_domains.insert(name.clone(), dom);
+        }
+
         model
+    }
+
+    /// Installs pointwise-defined lambda interpretations `(var, var_sort, body_term)` onto
+    /// specified array EUF classes, updating `term_vals`, `var_vals`, and enclosing structs/stores.
+    pub fn apply_defined_arrays(
+        &mut self,
+        arena: &TermArena,
+        euf: &EufSolver,
+        arrays: &ArrayTheory,
+        defined: &FxHashMap<NodeId, (String, SortId, TermId)>,
+    ) {
+        if defined.is_empty() {
+            return;
+        }
+        let mut root_lambdas: FxHashMap<NodeId, ModelVal> = FxHashMap::default();
+        for (&root, (var, var_sort, body_term)) in defined {
+            let sort = arena.term_sort(euf.term_of(root));
+            let body_sexp = self.term_to_lambda_sexp(arena, *body_term, var, 0);
+            let lam = ModelVal::Lambda {
+                sort,
+                var: var.clone(),
+                var_sort: *var_sort,
+                body_term: *body_term,
+                body_sexp,
+                overrides: Vec::new(),
+            };
+            root_lambdas.insert(root, lam);
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for st in &arrays.stores {
+                let st_root = euf.find(st.node);
+                let base_root = euf.find(st.base_node);
+                if st_root == base_root || root_lambdas.contains_key(&st_root) {
+                    continue;
+                }
+                if let Some(ModelVal::Lambda {
+                    sort,
+                    var,
+                    var_sort,
+                    body_term,
+                    body_sexp,
+                    mut overrides,
+                }) = root_lambdas.get(&base_root).cloned()
+                {
+                    let k = self.eval(arena, st.idx_term);
+                    let v = self.eval(arena, st.val_term);
+                    overrides.retain(|(ek, _)| !ek.sem_eq(&k));
+                    overrides.push((k, v));
+                    root_lambdas.insert(
+                        st_root,
+                        ModelVal::Lambda { sort, var, var_sort, body_term, body_sexp, overrides },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        for tid_raw in 0..arena.num_terms() {
+            let tid = TermId(tid_raw as u32);
+            if let Some(node) = euf.node_of(tid)
+                && let Some(lam) = root_lambdas.get(&euf.find(node))
+            {
+                self.term_vals.insert(tid, lam.clone());
+                if let Term::Var { name, .. } = arena.term(tid) {
+                    self.var_vals.insert(name.clone(), lam.clone());
+                }
+            }
+        }
+        for tid_raw in 0..arena.num_terms() {
+            let tid = TermId(tid_raw as u32);
+            if let Sort::Datatype(dt_name) = arena.sort(arena.term_sort(tid)).clone()
+                && let Some(def) = arena.datatypes.get(&dt_name)
+                && def.ctors.len() == 1
+                && let Some(ModelVal::Datatype { ctor, args }) = self.term_vals.get(&tid).cloned()
+            {
+                let mut new_args = args;
+                let mut updated = false;
+                for (fi, (sel_name, _)) in def.ctors[0].fields.iter().enumerate() {
+                    if let Some(sel_tid) = (0..arena.num_terms()).find_map(|r| {
+                        let t = TermId(r as u32);
+                        match arena.term(t) {
+                            Term::App { func, args, .. }
+                                if func == sel_name
+                                    && args.len() == 1
+                                    && euf.node_of(args[0]).is_some()
+                                    && euf.node_of(tid).is_some()
+                                    && euf.are_equal(
+                                        euf.node_of(args[0]).unwrap(),
+                                        euf.node_of(tid).unwrap(),
+                                    ) =>
+                            {
+                                Some(t)
+                            }
+                            _ => None,
+                        }
+                    }) && let Some(sn) = euf.node_of(sel_tid)
+                        && let Some(lam) = root_lambdas.get(&euf.find(sn))
+                        && fi < new_args.len()
+                    {
+                        new_args[fi] = lam.clone();
+                        updated = true;
+                    }
+                }
+                if updated {
+                    let new_dt = ModelVal::Datatype { ctor, args: new_args };
+                    self.term_vals.insert(tid, new_dt.clone());
+                    if let Term::Var { name, .. } = arena.term(tid) {
+                        self.var_vals.insert(name.clone(), new_dt);
+                    }
+                }
+            }
+        }
+    }
+
+    fn term_to_lambda_sexp(
+        &self,
+        arena: &TermArena,
+        term: TermId,
+        bound_var: &str,
+        depth: usize,
+    ) -> Sexp {
+        if depth > 32 || !term_contains_var(arena, term, bound_var) {
+            return self.eval(arena, term).to_sexp(arena);
+        }
+        match arena.term(term).clone() {
+            Term::Var { name, .. } => Sexp::Atom(name),
+            Term::BoolConst(b) => Sexp::Atom(if b { "true" } else { "false" }.to_owned()),
+            Term::IntConst(n) => ModelVal::Int(n).to_sexp(arena),
+            Term::RealConst(r) => ModelVal::Real(r).to_sexp(arena),
+            Term::Not(a) => Sexp::List(vec![
+                Sexp::Atom("not".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+            ]),
+            Term::And(args) => {
+                let mut v = vec![Sexp::Atom("and".to_owned())];
+                v.extend(
+                    args.into_iter()
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                );
+                Sexp::List(v)
+            }
+            Term::Or(args) => {
+                let mut v = vec![Sexp::Atom("or".to_owned())];
+                v.extend(
+                    args.into_iter()
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                );
+                Sexp::List(v)
+            }
+            Term::Implies(a, b) => Sexp::List(vec![
+                Sexp::Atom("=>".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+            ]),
+            Term::Eq(a, b) => Sexp::List(vec![
+                Sexp::Atom("=".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+            ]),
+            Term::Ite(c, t, f) => Sexp::List(vec![
+                Sexp::Atom("ite".to_owned()),
+                self.term_to_lambda_sexp(arena, c, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, t, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, f, bound_var, depth + 1),
+            ]),
+            Term::Neg(a) => Sexp::List(vec![
+                Sexp::Atom("-".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+            ]),
+            Term::Add(args) => {
+                let mut v = vec![Sexp::Atom("+".to_owned())];
+                v.extend(
+                    args.into_iter()
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                );
+                Sexp::List(v)
+            }
+            Term::Sub(args) => {
+                let mut v = vec![Sexp::Atom("-".to_owned())];
+                v.extend(
+                    args.into_iter()
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                );
+                Sexp::List(v)
+            }
+            Term::Mul(args) => {
+                let mut v = vec![Sexp::Atom("*".to_owned())];
+                v.extend(
+                    args.into_iter()
+                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                );
+                Sexp::List(v)
+            }
+            Term::Lt(a, b) => Sexp::List(vec![
+                Sexp::Atom("<".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+            ]),
+            Term::Le(a, b) => Sexp::List(vec![
+                Sexp::Atom("<=".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+            ]),
+            Term::Gt(a, b) => Sexp::List(vec![
+                Sexp::Atom(">".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+            ]),
+            Term::Ge(a, b) => Sexp::List(vec![
+                Sexp::Atom(">=".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, depth + 1),
+            ]),
+            Term::Select(a, i) => Sexp::List(vec![
+                Sexp::Atom("select".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, depth + 1),
+                self.term_to_lambda_sexp(arena, i, bound_var, depth + 1),
+            ]),
+            Term::Tester { ctor, arg } => Sexp::List(vec![
+                Sexp::List(vec![
+                    Sexp::Atom("_".to_owned()),
+                    Sexp::Atom("is".to_owned()),
+                    Sexp::Atom(ctor),
+                ]),
+                self.term_to_lambda_sexp(arena, arg, bound_var, depth + 1),
+            ]),
+            Term::App { func, args, .. } => {
+                if args.is_empty() {
+                    Sexp::Atom(func)
+                } else {
+                    let mut v = vec![Sexp::Atom(func)];
+                    v.extend(
+                        args.into_iter()
+                            .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, depth + 1)),
+                    );
+                    Sexp::List(v)
+                }
+            }
+            _ => self.eval(arena, term).to_sexp(arena),
+        }
+    }
+
+    /// Extensional semantic equality between two [`ModelVal`]s in this model's universe.
+    pub fn val_eq(&self, arena: &TermArena, a: &ModelVal, b: &ModelVal) -> bool {
+        match (a, b) {
+            (
+                ModelVal::Array { sort, default: d1, entries: e1 },
+                ModelVal::Array { default: d2, entries: e2, .. },
+            ) => {
+                if let Sort::Array(key_sort, _) = *arena.sort(*sort)
+                    && let Some(dom) = self.finite_domain_vals(arena, key_sort, 64)
+                {
+                    return dom
+                        .iter()
+                        .all(|k| self.val_eq(arena, &a.array_select(k), &b.array_select(k)));
+                }
+                if !self.val_eq(arena, d1, d2) {
+                    return false;
+                }
+                for (k, _) in e1.iter().chain(e2.iter()) {
+                    if !self.val_eq(arena, &a.array_select(k), &b.array_select(k)) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (
+                ModelVal::Lambda { sort, body_term: b1, overrides: o1, .. },
+                ModelVal::Lambda { body_term: b2, overrides: o2, .. },
+            ) => {
+                if let Sort::Array(key_sort, _) = *arena.sort(*sort)
+                    && let Some(dom) = self.finite_domain_vals(arena, key_sort, 64)
+                {
+                    return dom.iter().all(|k| {
+                        self.val_eq(
+                            arena,
+                            &self.eval_array_select(arena, a, k),
+                            &self.eval_array_select(arena, b, k),
+                        )
+                    });
+                }
+                if b1 == b2 {
+                    return o1.iter().chain(o2.iter()).all(|(k, _)| {
+                        self.val_eq(
+                            arena,
+                            &self.eval_array_select(arena, a, k),
+                            &self.eval_array_select(arena, b, k),
+                        )
+                    });
+                }
+                false
+            }
+            (ModelVal::Lambda { sort, .. }, ModelVal::Array { .. })
+            | (ModelVal::Array { sort, .. }, ModelVal::Lambda { .. }) => {
+                if let Sort::Array(key_sort, _) = *arena.sort(*sort)
+                    && let Some(dom) = self.finite_domain_vals(arena, key_sort, 64)
+                {
+                    return dom.iter().all(|k| {
+                        self.val_eq(
+                            arena,
+                            &self.eval_array_select(arena, a, k),
+                            &self.eval_array_select(arena, b, k),
+                        )
+                    });
+                }
+                false
+            }
+            (
+                ModelVal::Datatype { ctor: c1, args: a1 },
+                ModelVal::Datatype { ctor: c2, args: a2 },
+            ) => {
+                c1 == c2
+                    && a1.len() == a2.len()
+                    && a1.iter().zip(a2).all(|(x, y)| self.val_eq(arena, x, y))
+            }
+            _ => a == b,
+        }
+    }
+
+    fn finite_domain_vals(
+        &self,
+        arena: &TermArena,
+        sort: SortId,
+        limit: usize,
+    ) -> Option<Vec<ModelVal>> {
+        match arena.sort(sort).clone() {
+            Sort::Bool => Some(vec![ModelVal::Bool(false), ModelVal::Bool(true)]),
+            Sort::Uninterpreted(name) => {
+                let atoms = self
+                    .uninterp_domains
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| vec![format!("{name}!val!0")]);
+                Some(atoms.into_iter().map(ModelVal::Uninterpreted).collect())
+            }
+            Sort::Datatype(dt_name) => {
+                let def = arena.datatypes.get(&dt_name)?;
+                let mut out = Vec::new();
+                for ctor in &def.ctors {
+                    if ctor.fields.is_empty() {
+                        out.push(ModelVal::Datatype { ctor: ctor.name.clone(), args: Vec::new() });
+                        if out.len() > limit {
+                            return None;
+                        }
+                    } else {
+                        let mut fdoms = Vec::with_capacity(ctor.fields.len());
+                        let mut prod = 1usize;
+                        for (_, fs) in &ctor.fields {
+                            if *fs == sort {
+                                return None; // recursive datatype
+                            }
+                            let fd = self.finite_domain_vals(arena, *fs, limit)?;
+                            prod = prod.saturating_mul(fd.len());
+                            if prod == 0 || out.len().saturating_add(prod) > limit {
+                                return None;
+                            }
+                            fdoms.push(fd);
+                        }
+                        let mut idx = vec![0usize; fdoms.len()];
+                        loop {
+                            let args = fdoms
+                                .iter()
+                                .enumerate()
+                                .map(|(i, fd)| fd[idx[i]].clone())
+                                .collect();
+                            out.push(ModelVal::Datatype { ctor: ctor.name.clone(), args });
+                            let mut pos = fdoms.len();
+                            while pos > 0 {
+                                pos -= 1;
+                                idx[pos] += 1;
+                                if idx[pos] < fdoms[pos].len() {
+                                    break;
+                                }
+                                idx[pos] = 0;
+                                if pos == 0 {
+                                    pos = usize::MAX;
+                                    break;
+                                }
+                            }
+                            if pos == usize::MAX {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
     }
 
     /// Evaluates an arbitrary term in this model.
     pub fn eval(&self, arena: &TermArena, term: TermId) -> ModelVal {
+        let empty = FxHashMap::default();
+        self.eval_with_env(arena, term, &empty)
+    }
+
+    /// Evaluates `term` in this model under a local bound-variable environment (used for lambdas).
+    pub fn eval_with_env(
+        &self,
+        arena: &TermArena,
+        term: TermId,
+        env: &FxHashMap<String, ModelVal>,
+    ) -> ModelVal {
         // Prefer direct structural evaluation for compound expressions so newly parsed
         // `(get-value ...)` queries (not in assertions) always evaluate accurately.
         match arena.term(term) {
             Term::BoolConst(b) => ModelVal::Bool(*b),
             Term::IntConst(n) => ModelVal::Int(n.clone()),
             Term::RealConst(r) => ModelVal::Real(r.clone()),
-            Term::Var { name, sort } => self
-                .var_vals
+            Term::Var { name, sort } => env
                 .get(name)
                 .cloned()
+                .or_else(|| self.var_vals.get(name).cloned())
                 .or_else(|| self.term_vals.get(&term).cloned())
                 .unwrap_or_else(|| default_val_for_sort(arena, *sort)),
-            Term::Not(a) => ModelVal::Bool(!self.eval_bool(arena, *a)),
-            Term::And(args) => ModelVal::Bool(args.iter().all(|&a| self.eval_bool(arena, a))),
-            Term::Or(args) => ModelVal::Bool(args.iter().any(|&a| self.eval_bool(arena, a))),
-            Term::Xor(a, b) => ModelVal::Bool(self.eval_bool(arena, *a) ^ self.eval_bool(arena, *b)),
-            Term::Implies(a, b) => {
-                ModelVal::Bool(!self.eval_bool(arena, *a) || self.eval_bool(arena, *b))
+            Term::Not(a) => ModelVal::Bool(!self.eval_bool_env(arena, *a, env)),
+            Term::And(args) => {
+                ModelVal::Bool(args.iter().all(|&a| self.eval_bool_env(arena, a, env)))
             }
+            Term::Or(args) => {
+                ModelVal::Bool(args.iter().any(|&a| self.eval_bool_env(arena, a, env)))
+            }
+            Term::Xor(a, b) => ModelVal::Bool(
+                self.eval_bool_env(arena, *a, env) ^ self.eval_bool_env(arena, *b, env),
+            ),
+            Term::Implies(a, b) => ModelVal::Bool(
+                !self.eval_bool_env(arena, *a, env) || self.eval_bool_env(arena, *b, env),
+            ),
             Term::Eq(a, b) => {
-                let va = self.eval(arena, *a);
-                let vb = self.eval(arena, *b);
-                ModelVal::Bool(va.sem_eq(&vb))
+                let va = self.eval_with_env(arena, *a, env);
+                let vb = self.eval_with_env(arena, *b, env);
+                ModelVal::Bool(self.val_eq(arena, &va, &vb))
             }
             Term::Distinct(args) => {
-                let vals: Vec<ModelVal> = args.iter().map(|&a| self.eval(arena, a)).collect();
+                let vals: Vec<ModelVal> =
+                    args.iter().map(|&a| self.eval_with_env(arena, a, env)).collect();
                 for i in 0..vals.len() {
                     for j in (i + 1)..vals.len() {
-                        if vals[i].sem_eq(&vals[j]) {
+                        if self.val_eq(arena, &vals[i], &vals[j]) {
                             return ModelVal::Bool(false);
                         }
                     }
@@ -328,13 +775,13 @@ impl Model {
                 ModelVal::Bool(true)
             }
             Term::Ite(c, t, f) => {
-                if self.eval_bool(arena, *c) {
-                    self.eval(arena, *t)
+                if self.eval_bool_env(arena, *c, env) {
+                    self.eval_with_env(arena, *t, env)
                 } else {
-                    self.eval(arena, *f)
+                    self.eval_with_env(arena, *f, env)
                 }
             }
-            Term::Neg(a) => match self.eval(arena, *a) {
+            Term::Neg(a) => match self.eval_with_env(arena, *a, env) {
                 ModelVal::Int(n) => ModelVal::Int(n.negate()),
                 ModelVal::Real(r) => ModelVal::Real(r.negate()),
                 other => other,
@@ -343,28 +790,28 @@ impl Model {
                 if arena.term_sort(term) == arena.real_sort {
                     let mut acc = BigRat::ZERO;
                     for &a in args {
-                        acc = acc.add_ref(&self.eval_rat(arena, a));
+                        acc = acc.add_ref(&self.eval_rat_env(arena, a, env));
                     }
                     ModelVal::Real(acc)
                 } else {
                     let mut acc = BigInt::ZERO;
                     for &a in args {
-                        acc = acc.add_ref(&self.eval_int(arena, a));
+                        acc = acc.add_ref(&self.eval_int_env(arena, a, env));
                     }
                     ModelVal::Int(acc)
                 }
             }
             Term::Sub(args) => {
                 if arena.term_sort(term) == arena.real_sort {
-                    let mut acc = self.eval_rat(arena, args[0]);
+                    let mut acc = self.eval_rat_env(arena, args[0], env);
                     for &a in &args[1..] {
-                        acc = acc.sub_ref(&self.eval_rat(arena, a));
+                        acc = acc.sub_ref(&self.eval_rat_env(arena, a, env));
                     }
                     ModelVal::Real(acc)
                 } else {
-                    let mut acc = self.eval_int(arena, args[0]);
+                    let mut acc = self.eval_int_env(arena, args[0], env);
                     for &a in &args[1..] {
-                        acc = acc.sub_ref(&self.eval_int(arena, a));
+                        acc = acc.sub_ref(&self.eval_int_env(arena, a, env));
                     }
                     ModelVal::Int(acc)
                 }
@@ -373,88 +820,102 @@ impl Model {
                 if arena.term_sort(term) == arena.real_sort {
                     let mut acc = BigRat::ONE;
                     for &a in args {
-                        acc = acc.mul_ref(&self.eval_rat(arena, a));
+                        acc = acc.mul_ref(&self.eval_rat_env(arena, a, env));
                     }
                     ModelVal::Real(acc)
                 } else {
                     let mut acc = BigInt::ONE;
                     for &a in args {
-                        acc = acc.mul_ref(&self.eval_int(arena, a));
+                        acc = acc.mul_ref(&self.eval_int_env(arena, a, env));
                     }
                     ModelVal::Int(acc)
                 }
             }
             Term::RealDiv(a, b) => {
-                let va = self.eval_rat(arena, *a);
-                let vb = self.eval_rat(arena, *b);
+                let va = self.eval_rat_env(arena, *a, env);
+                let vb = self.eval_rat_env(arena, *b, env);
                 if vb.is_zero() {
-                    self.term_vals
-                        .get(&term)
-                        .cloned()
-                        .unwrap_or(ModelVal::Real(BigRat::ZERO))
+                    self.term_vals.get(&term).cloned().unwrap_or(ModelVal::Real(BigRat::ZERO))
                 } else {
                     ModelVal::Real(va.div_ref(&vb))
                 }
             }
             Term::IntDiv(a, b) => {
-                let va = self.eval_int(arena, *a);
-                let vb = self.eval_int(arena, *b);
+                let va = self.eval_int_env(arena, *a, env);
+                let vb = self.eval_int_env(arena, *b, env);
                 if vb.is_zero() {
-                    self.term_vals
-                        .get(&term)
-                        .cloned()
-                        .unwrap_or(ModelVal::Int(BigInt::ZERO))
+                    self.term_vals.get(&term).cloned().unwrap_or(ModelVal::Int(BigInt::ZERO))
                 } else {
                     ModelVal::Int(va.div_rem_euclid(&vb).0)
                 }
             }
             Term::IntMod(a, b) => {
-                let va = self.eval_int(arena, *a);
-                let vb = self.eval_int(arena, *b);
+                let va = self.eval_int_env(arena, *a, env);
+                let vb = self.eval_int_env(arena, *b, env);
                 if vb.is_zero() {
-                    self.term_vals
-                        .get(&term)
-                        .cloned()
-                        .unwrap_or(ModelVal::Int(BigInt::ZERO))
+                    self.term_vals.get(&term).cloned().unwrap_or(ModelVal::Int(BigInt::ZERO))
                 } else {
                     ModelVal::Int(va.div_rem_euclid(&vb).1)
                 }
             }
-            Term::Abs(a) => match self.eval(arena, *a) {
+            Term::Abs(a) => match self.eval_with_env(arena, *a, env) {
                 ModelVal::Int(n) => ModelVal::Int(n.abs()),
                 ModelVal::Real(r) => ModelVal::Real(r.abs()),
                 other => other,
             },
-            Term::Lt(a, b) => ModelVal::Bool(self.eval_rat(arena, *a) < self.eval_rat(arena, *b)),
-            Term::Le(a, b) => ModelVal::Bool(self.eval_rat(arena, *a) <= self.eval_rat(arena, *b)),
-            Term::Gt(a, b) => ModelVal::Bool(self.eval_rat(arena, *a) > self.eval_rat(arena, *b)),
-            Term::Ge(a, b) => ModelVal::Bool(self.eval_rat(arena, *a) >= self.eval_rat(arena, *b)),
-            Term::ToReal(a) => ModelVal::Real(BigRat::from_bigint(self.eval_int(arena, *a))),
-            Term::ToInt(a) => ModelVal::Int(self.eval_rat(arena, *a).floor()),
-            Term::IsInt(a) => ModelVal::Bool(self.eval_rat(arena, *a).is_integer()),
+            Term::Lt(a, b) => {
+                ModelVal::Bool(self.eval_rat_env(arena, *a, env) < self.eval_rat_env(arena, *b, env))
+            }
+            Term::Le(a, b) => {
+                ModelVal::Bool(self.eval_rat_env(arena, *a, env) <= self.eval_rat_env(arena, *b, env))
+            }
+            Term::Gt(a, b) => {
+                ModelVal::Bool(self.eval_rat_env(arena, *a, env) > self.eval_rat_env(arena, *b, env))
+            }
+            Term::Ge(a, b) => {
+                ModelVal::Bool(self.eval_rat_env(arena, *a, env) >= self.eval_rat_env(arena, *b, env))
+            }
+            Term::ToReal(a) => {
+                ModelVal::Real(BigRat::from_bigint(self.eval_int_env(arena, *a, env)))
+            }
+            Term::ToInt(a) => ModelVal::Int(self.eval_rat_env(arena, *a, env).floor()),
+            Term::IsInt(a) => ModelVal::Bool(self.eval_rat_env(arena, *a, env).is_integer()),
             Term::Select(arr, idx) => {
-                let va = self.eval(arena, *arr);
-                let vi = self.eval(arena, *idx);
-                va.array_select(&vi)
+                let va = self.eval_with_env(arena, *arr, env);
+                let vi = self.eval_with_env(arena, *idx, env);
+                self.eval_array_select(arena, &va, &vi)
             }
             Term::Store(arr, idx, val) => {
-                let va = self.eval(arena, *arr);
-                let vi = self.eval(arena, *idx);
-                let vv = self.eval(arena, *val);
-                if let ModelVal::Array { sort, default, mut entries } = va {
-                    entries.push((vi, vv));
-                    ModelVal::Array { sort, default, entries }
-                } else {
-                    va
+                let va = self.eval_with_env(arena, *arr, env);
+                let vi = self.eval_with_env(arena, *idx, env);
+                let vv = self.eval_with_env(arena, *val, env);
+                match va {
+                    ModelVal::Array { sort, default, mut entries } => {
+                        entries.push((vi, vv));
+                        ModelVal::Array { sort, default, entries }
+                    }
+                    ModelVal::Lambda {
+                        sort,
+                        var,
+                        var_sort,
+                        body_term,
+                        body_sexp,
+                        mut overrides,
+                    } => {
+                        overrides.push((vi, vv));
+                        ModelVal::Lambda { sort, var, var_sort, body_term, body_sexp, overrides }
+                    }
+                    other => other,
                 }
             }
             Term::ConstArray { sort, value } => ModelVal::Array {
                 sort: *sort,
-                default: Box::new(self.eval(arena, *value)),
+                default: Box::new(self.eval_with_env(arena, *value, env)),
                 entries: Vec::new(),
             },
             Term::MapArray { op, args, sort } => {
-                let arg_arrs: Vec<ModelVal> = args.iter().map(|&a| self.eval(arena, a)).collect();
+                let arg_arrs: Vec<ModelVal> =
+                    args.iter().map(|&a| self.eval_with_env(arena, a, env)).collect();
                 let defaults: Vec<ModelVal> = arg_arrs
                     .iter()
                     .map(|a| match a {
@@ -475,7 +936,8 @@ impl Model {
                 }
                 let mut entries = Vec::new();
                 for k in keys {
-                    let vals: Vec<ModelVal> = arg_arrs.iter().map(|a| a.array_select(&k)).collect();
+                    let vals: Vec<ModelVal> =
+                        arg_arrs.iter().map(|a| self.eval_array_select(arena, a, &k)).collect();
                     let out_v = eval_map_op(op, &vals);
                     if !out_v.sem_eq(&default) {
                         entries.push((k, out_v));
@@ -484,7 +946,7 @@ impl Model {
                 ModelVal::Array { sort: *sort, default: Box::new(default), entries }
             }
             Term::Tester { ctor, arg } => {
-                let va = self.eval(arena, *arg);
+                let va = self.eval_with_env(arena, *arg, env);
                 match va {
                     ModelVal::Datatype { ctor: c, .. } => ModelVal::Bool(c == *ctor),
                     _ => ModelVal::Bool(false),
@@ -492,14 +954,15 @@ impl Model {
             }
             Term::App { func, args, sort } => {
                 if arena.ctor_lookup.contains_key(func.as_str()) {
-                    let eval_args = args.iter().map(|&a| self.eval(arena, a)).collect();
+                    let eval_args =
+                        args.iter().map(|&a| self.eval_with_env(arena, a, env)).collect();
                     return ModelVal::Datatype { ctor: func.clone(), args: eval_args };
                 }
                 if let Some((dt_name, ctor_idx, field_idx)) =
                     arena.selector_lookup.get(func.as_str())
                     && args.len() == 1
                 {
-                    let scr = self.eval(arena, args[0]);
+                    let scr = self.eval_with_env(arena, args[0], env);
                     if let ModelVal::Datatype { ctor, args: fields } = scr
                         && arena.datatypes[dt_name].ctors[*ctor_idx].name == ctor
                         && let Some(fv) = fields.get(*field_idx)
@@ -507,7 +970,8 @@ impl Model {
                         return fv.clone();
                     }
                 }
-                let arg_vals: Vec<ModelVal> = args.iter().map(|&a| self.eval(arena, a)).collect();
+                let arg_vals: Vec<ModelVal> =
+                    args.iter().map(|&a| self.eval_with_env(arena, a, env)).collect();
                 if let Some(table) = self.func_tables.get(func.as_str()) {
                     for (k, v) in table {
                         if k.len() == arg_vals.len()
@@ -527,6 +991,27 @@ impl Model {
                 .get(&term)
                 .cloned()
                 .unwrap_or_else(|| default_val_for_sort(arena, arena.term_sort(term))),
+        }
+    }
+
+    pub fn eval_array_select(
+        &self,
+        arena: &TermArena,
+        arr: &ModelVal,
+        idx: &ModelVal,
+    ) -> ModelVal {
+        match arr {
+            ModelVal::Lambda { var, body_term, overrides, .. } => {
+                for (k, v) in overrides.iter().rev() {
+                    if self.val_eq(arena, k, idx) {
+                        return v.clone();
+                    }
+                }
+                let mut env = FxHashMap::default();
+                env.insert(var.clone(), idx.clone());
+                self.eval_with_env(arena, *body_term, &env)
+            }
+            _ => arr.array_select(idx),
         }
     }
 
@@ -578,40 +1063,148 @@ impl Model {
         }
         let v = self.eval(arena, term);
         if v != ModelVal::Bool(true) {
-            let detail = match arena.term(term) {
-                Term::Eq(a, b) => format!(
-                    "Eq({:?}, {:?}) evaluated to lhs={:?}, rhs={:?}",
-                    arena.term(*a),
-                    arena.term(*b),
-                    self.eval(arena, *a),
-                    self.eval(arena, *b)
-                ),
-                other => format!("{other:?} evaluated to {v:?}"),
-            };
+            let detail = self.describe_term_eval(arena, term, 0);
             return Err(format!("term {}: {detail}", term.0));
         }
         Ok(())
     }
 
-    fn eval_bool(&self, arena: &TermArena, t: TermId) -> bool {
-        matches!(self.eval(arena, t), ModelVal::Bool(true))
+    fn describe_term_eval(&self, arena: &TermArena, term: TermId, depth: usize) -> String {
+        let v = self.eval(arena, term);
+        if depth >= 3 {
+            return format!("{:?}={v:?}", arena.term(term));
+        }
+        match arena.term(term) {
+            Term::Eq(a, b) => format!(
+                "Eq({:?}, {:?}) => lhs={:?}, rhs={:?}",
+                arena.term(*a),
+                arena.term(*b),
+                self.eval(arena, *a),
+                self.eval(arena, *b)
+            ),
+            Term::Implies(a, b) => format!(
+                "Implies({}, {}) => {v:?}",
+                self.describe_term_eval(arena, *a, depth + 1),
+                self.describe_term_eval(arena, *b, depth + 1)
+            ),
+            Term::Ite(c, t, f) => format!(
+                "Ite({}, {}, {}) => {v:?}",
+                self.describe_term_eval(arena, *c, depth + 1),
+                self.describe_term_eval(arena, *t, depth + 1),
+                self.describe_term_eval(arena, *f, depth + 1)
+            ),
+            Term::Not(a) => format!("Not({}) => {v:?}", self.describe_term_eval(arena, *a, depth + 1)),
+            Term::And(args) => {
+                let parts: Vec<String> = args
+                    .iter()
+                    .take(4)
+                    .map(|&a| self.describe_term_eval(arena, a, depth + 1))
+                    .collect();
+                format!("And([{}]) => {v:?}", parts.join(", "))
+            }
+            Term::Or(args) => {
+                let parts: Vec<String> = args
+                    .iter()
+                    .take(4)
+                    .map(|&a| self.describe_term_eval(arena, a, depth + 1))
+                    .collect();
+                format!("Or([{}]) => {v:?}", parts.join(", "))
+            }
+            other => format!("{other:?} => {v:?}"),
+        }
     }
 
-    fn eval_int(&self, arena: &TermArena, t: TermId) -> BigInt {
-        match self.eval(arena, t) {
+    fn eval_bool_env(
+        &self,
+        arena: &TermArena,
+        t: TermId,
+        env: &FxHashMap<String, ModelVal>,
+    ) -> bool {
+        matches!(self.eval_with_env(arena, t, env), ModelVal::Bool(true))
+    }
+
+    fn eval_int_env(
+        &self,
+        arena: &TermArena,
+        t: TermId,
+        env: &FxHashMap<String, ModelVal>,
+    ) -> BigInt {
+        match self.eval_with_env(arena, t, env) {
             ModelVal::Int(n) => n,
             ModelVal::Real(r) => r.floor(),
             _ => BigInt::ZERO,
         }
     }
 
-    fn eval_rat(&self, arena: &TermArena, t: TermId) -> BigRat {
-        match self.eval(arena, t) {
+    fn eval_rat_env(
+        &self,
+        arena: &TermArena,
+        t: TermId,
+        env: &FxHashMap<String, ModelVal>,
+    ) -> BigRat {
+        match self.eval_with_env(arena, t, env) {
             ModelVal::Real(r) => r,
             ModelVal::Int(n) => BigRat::from_bigint(n),
             _ => BigRat::ZERO,
         }
     }
+}
+
+pub fn term_contains_var(arena: &TermArena, t: TermId, var_name: &str) -> bool {
+    let mut stack = vec![t];
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        match arena.term(cur) {
+            Term::Var { name, .. } if name == var_name => return true,
+            Term::Not(a)
+            | Term::Neg(a)
+            | Term::Abs(a)
+            | Term::ToReal(a)
+            | Term::ToInt(a)
+            | Term::IsInt(a)
+            | Term::Tester { arg: a, .. }
+            | Term::ConstArray { value: a, .. } => stack.push(*a),
+            Term::Xor(a, b)
+            | Term::Implies(a, b)
+            | Term::Eq(a, b)
+            | Term::Lt(a, b)
+            | Term::Le(a, b)
+            | Term::Gt(a, b)
+            | Term::Ge(a, b)
+            | Term::RealDiv(a, b)
+            | Term::IntDiv(a, b)
+            | Term::IntMod(a, b)
+            | Term::Select(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Term::Ite(a, b, c) | Term::Store(a, b, c) => {
+                stack.push(*a);
+                stack.push(*b);
+                stack.push(*c);
+            }
+            Term::And(args)
+            | Term::Or(args)
+            | Term::Distinct(args)
+            | Term::Add(args)
+            | Term::Sub(args)
+            | Term::Mul(args)
+            | Term::App { args, .. }
+            | Term::MapArray { args, .. } => stack.extend(args),
+            Term::Forall { vars, body, .. }
+            | Term::Exists { vars, body, .. }
+            | Term::Lambda { vars, body, .. }
+                if !vars.iter().any(|(n, _)| n == var_name) =>
+            {
+                stack.push(*body);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn contains_quantifier(arena: &TermArena, t: TermId) -> bool {
@@ -689,6 +1282,7 @@ struct ModelBuilder<'a> {
     lia_vals: Vec<BigRat>,
     arrays: &'a ArrayTheory,
     adt: &'a AdtTheory,
+    has_active_quants: bool,
     class_vals: FxHashMap<NodeId, ModelVal>,
     uninterp_counters: FxHashMap<String, u32>,
     in_progress: FxHashMap<NodeId, bool>,
@@ -916,7 +1510,49 @@ impl<'a> ModelBuilder<'a> {
             }
             (def, ents)
         } else {
-            (default_val_for_sort(self.arena, val_sort), Vec::new())
+            // For unconstrained base arrays under active universal quantifiers, pick the
+            // majority observed `select` value as `default` so universal / co-finite / total-map
+            // axioms (`forall x. select(s, x)`, `dom_f0`, `x != 5`) converge immediately in MBQI!
+            let base_def = default_val_for_sort(self.arena, val_sort);
+            let chosen_def = if self.has_active_quants {
+                let mut counts: Vec<(ModelVal, usize)> = Vec::new();
+                for sel in &self.arrays.selects {
+                    if self.euf.find(sel.arr_node) == root {
+                        let v = self.resolve_node(sel.node, class_ctor, class_const_arr);
+                        if let Some((_, c)) = counts.iter_mut().find(|(ev, _)| ev.sem_eq(&v)) {
+                            *c += 1;
+                        } else {
+                            counts.push((v, 1));
+                        }
+                    }
+                }
+                let def_cnt = counts
+                    .iter()
+                    .find(|(ev, _)| ev.sem_eq(&base_def))
+                    .map(|(_, c)| *c)
+                    .unwrap_or(0);
+                let key_is_num = matches!(
+                    self.arena.sort(sort),
+                    Sort::Array(k, _)
+                        if *k == self.arena.int_sort || *k == self.arena.real_sort
+                );
+                counts
+                    .into_iter()
+                    .filter(|(v, _)| !v.sem_eq(&base_def))
+                    .max_by_key(|(_, c)| *c)
+                    .and_then(|(v, c)| {
+                        let ok = if key_is_num {
+                            c >= 2 && c > def_cnt
+                        } else {
+                            c >= 1 && c >= def_cnt
+                        };
+                        ok.then_some(v)
+                    })
+                    .unwrap_or(base_def)
+            } else {
+                base_def
+            };
+            (chosen_def, Vec::new())
         };
 
         // 2. Overlay all explicit `select` reads observed on this array class.

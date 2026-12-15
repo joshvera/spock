@@ -367,4 +367,21 @@ mod tests {
         assert_eq!(vals[1], Sexp::Atom("42".to_owned()));
         assert_eq!(vals[2], Sexp::Atom("true".to_owned()));
     }
+
+    #[test]
+    fn lost_update_depth0_wd_regression() {
+        let script = r#"
+            (declare-datatypes ((T_0 0)) (((T_0_a0)(T_0_a1))))
+            (declare-datatypes ((T_1 0)) (((T_1_c0)(T_1_c1)(T_1_c2))))
+            (declare-datatypes ((Opt_3 0)) (((OptNone_3) (OptSome_3 (opt_val_3 T_1)))))
+            (declare-datatypes ((Opt_1 0)) (((OptNone_1) (OptSome_1 (opt_val_1 Int)))))
+            (declare-datatypes ((T_2 0)) (((mk_T_2 (T_2_f0 Int) (T_2_f1 (Array T_0 Opt_3)) (T_2_f2 (Array T_0 Opt_1))))))
+            (declare-const s_0 T_2)
+            (declare-const act_0 Int)
+            (assert (and (= act_0 0) (= s_0 (mk_T_2 0 (store (store ((as const (Array T_0 Opt_3)) OptNone_3) T_0_a0 (OptSome_3 T_1_c0)) T_0_a1 (OptSome_3 T_1_c0)) (store (store ((as const (Array T_0 Opt_1)) OptNone_1) T_0_a0 (OptSome_1 0)) T_0_a1 (OptSome_1 0))))))
+            (declare-const __step_ch_2_ev0_1 T_0)
+            (assert (not (=> (= (opt_val_3 (select (T_2_f1 s_0) __step_ch_2_ev0_1)) T_1_c1) ((_ is OptSome_1) (select (T_2_f2 s_0) __step_ch_2_ev0_1)))))
+        "#;
+        check_native_vs_z3(script, CheckSat::Unsat);
+    }
 }

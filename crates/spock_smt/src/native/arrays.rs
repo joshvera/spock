@@ -94,9 +94,13 @@ pub struct ArrayTheory {
     seen_consts: FxHashSet<TermId>,
     seen_maps: FxHashSet<TermId>,
 
-    /// Dedup for ROW2 instantiations `(store_term, idx_term)` so termination is guaranteed.
+    /// Dedup for ROW1 instantiations `store_term` (unconditional `select(store(a,i,v), i) = v`).
+    row1_done: FxHashSet<TermId>,
+    /// Dedup for ROW2 instantiations `(store_term, idx_term)` (unconditional).
     row2_done: FxHashSet<(TermId, TermId)>,
-    /// Dedup for Map instantiations `(map_term, idx_term)`.
+    /// Dedup for ConstArray instantiations `(const_term, idx_term)` (unconditional).
+    const_done: FxHashSet<(TermId, TermId)>,
+    /// Dedup for Map instantiations `(map_term, idx_term)` (unconditional).
     map_done: FxHashSet<(TermId, TermId)>,
     /// Cached Skolem extensionality witness per unordered pair `(a, b)`.
     ext_witness: FxHashMap<(TermId, TermId), TermId>,
@@ -192,11 +196,24 @@ impl ArrayTheory {
             selects_by_root.entry(euf.find(sel.arr_node)).or_default().push(si);
         }
 
-        // 1. ROW1 (direct): `select(store(a, i, v), i) = v` for any matching select.
-        // 2. ROW2 (downward & upward): `i = j \/ select(store(a, i, v), j) = select(a, j)`.
+        // 1. ROW1 (unconditional): `select(store(a, i, v), i) = v` so congruence automatically
+        //    propagates to every `select(A, j)` where `A = store(a, i, v)` and `j = i` across
+        //    all backtracks and branches!
+        // 2. ROW2 (unconditional downward & upward):
+        //    `i = j \/ select(store(a, i, v), j) = select(a, j)`.
         for st in &self.stores {
             let st_root = euf.find(st.node);
             let base_root = euf.find(st.base_node);
+
+            if self.row1_done.insert(st.term) {
+                let direct_sel = arena.mk_select(st.term, st.idx_term);
+                out.push(ArrayLemma::ImplyEq {
+                    premises: Vec::new(),
+                    lhs: direct_sel,
+                    rhs: st.val_term,
+                    kind: TheoryLemmaKind::ArrayRow1,
+                });
+            }
 
             // Downward: selects on `st`'s class.
             if let Some(s_indices) = selects_by_root.get(&st_root) {
@@ -214,13 +231,13 @@ impl ArrayTheory {
                             });
                         }
                     } else if self.row2_done.insert((st.term, sel.idx_term)) {
+                        let st_sel = arena.mk_select(st.term, sel.idx_term);
                         let base_sel = arena.mk_select(st.base_term, sel.idx_term);
-                        let premises = euf.explain_as_conflict_lits(sel.arr_node, st.node);
                         out.push(ArrayLemma::Row2 {
-                            premises,
+                            premises: Vec::new(),
                             idx_a: st.idx_term,
                             idx_b: sel.idx_term,
-                            val_a: sel.term,
+                            val_a: st_sel,
                             val_b: base_sel,
                         });
                     }
@@ -235,30 +252,32 @@ impl ArrayTheory {
                         && self.row2_done.insert((st.term, sel.idx_term))
                     {
                         let st_sel = arena.mk_select(st.term, sel.idx_term);
-                        let premises = euf.explain_as_conflict_lits(sel.arr_node, st.base_node);
+                        let base_sel = arena.mk_select(st.base_term, sel.idx_term);
                         out.push(ArrayLemma::Row2 {
-                            premises,
+                            premises: Vec::new(),
                             idx_a: st.idx_term,
                             idx_b: sel.idx_term,
                             val_a: st_sel,
-                            val_b: sel.term,
+                            val_b: base_sel,
                         });
                     }
                 }
             }
         }
 
-        // 3. Const-Array: `select(((as const ...) v), j) = v`.
+        // 3. Const-Array (unconditional): `select(((as const ...) v), j) = v`.
         for ca in &self.consts {
             let ca_root = euf.find(ca.node);
             if let Some(s_indices) = selects_by_root.get(&ca_root) {
                 for &si in s_indices {
                     let sel = &self.selects[si];
-                    if !euf.are_equal(sel.node, ca.val_node) {
-                        let premises = euf.explain_as_conflict_lits(sel.arr_node, ca.node);
+                    if !euf.are_equal(sel.node, ca.val_node)
+                        && self.const_done.insert((ca.term, sel.idx_term))
+                    {
+                        let ca_sel = arena.mk_select(ca.term, sel.idx_term);
                         out.push(ArrayLemma::ImplyEq {
-                            premises,
-                            lhs: sel.term,
+                            premises: Vec::new(),
+                            lhs: ca_sel,
                             rhs: ca.val_term,
                             kind: TheoryLemmaKind::ArrayConst,
                         });
@@ -267,18 +286,84 @@ impl ArrayTheory {
             }
         }
 
-        // 4. Map-Array (`(_ map op) a_1 ... a_k`): pointwise evaluation on accessed indices.
+        // 3b. Const-Array == Const-Array: since every SMT sort is non-empty,
+        //     `const(v1) = const(v2) => v1 = v2`.
+        for i in 0..self.consts.len() {
+            for j in (i + 1)..self.consts.len() {
+                let c1 = &self.consts[i];
+                let c2 = &self.consts[j];
+                if euf.are_equal(c1.node, c2.node) && !euf.are_equal(c1.val_node, c2.val_node) {
+                    let premises = euf.explain_as_conflict_lits(c1.node, c2.node);
+                    out.push(ArrayLemma::ImplyEq {
+                        premises,
+                        lhs: c1.val_term,
+                        rhs: c2.val_term,
+                        kind: TheoryLemmaKind::ArrayConst,
+                    });
+                }
+            }
+        }
+
+        // 3c. Store == Const-Array (or any store chain rooted at a Const-Array equal to another
+        //     Const-Array): probe every ground term `k` of the array's key sort present in EUF so
+        //     `store(const(false), n_0, true) = const(true)` is properly checked against any
+        //     other ground key `n_1` (enforcing `|U| = 1` or refuting when `n_1 != n_0`).
+        if !self.stores.is_empty() && !self.consts.is_empty() {
+            let mut key_terms_by_sort: FxHashMap<crate::native::ast::SortId, Vec<TermId>> =
+                FxHashMap::default();
+            for st in &self.stores {
+                let st_root = euf.find(st.node);
+                let has_const_in_class =
+                    self.consts.iter().any(|ca| euf.find(ca.node) == st_root);
+                if !has_const_in_class {
+                    continue;
+                }
+                let key_sort = arena.term_sort(st.idx_term);
+                let keys = key_terms_by_sort.entry(key_sort).or_insert_with(|| {
+                    let mut ks = Vec::new();
+                    for tid_raw in 0..arena.num_terms() {
+                        let tid = TermId(tid_raw as u32);
+                        if arena.term_sort(tid) == key_sort && euf.node_of(tid).is_some() {
+                            ks.push(tid);
+                        }
+                    }
+                    ks
+                });
+                for &k in keys.iter() {
+                    if let Some(kn) = euf.node_of(k)
+                        && !euf.are_equal(st.idx_node, kn)
+                        && self.row2_done.insert((st.term, k))
+                    {
+                        let st_sel = arena.mk_select(st.term, k);
+                        let base_sel = arena.mk_select(st.base_term, k);
+                        out.push(ArrayLemma::Row2 {
+                            premises: Vec::new(),
+                            idx_a: st.idx_term,
+                            idx_b: k,
+                            val_a: st_sel,
+                            val_b: base_sel,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Map-Array (unconditional): `select(((_ map op) a_1 ... a_k), j) = op(...)`.
         for ma in &self.maps {
             let ma_root = euf.find(ma.node);
             if let Some(s_indices) = selects_by_root.get(&ma_root) {
                 for &si in s_indices {
                     let sel = &self.selects[si];
                     if self.map_done.insert((ma.term, sel.idx_term)) {
+                        let ma_sel = arena.mk_select(ma.term, sel.idx_term);
                         let arg_sels: Vec<TermId> =
                             ma.args.iter().map(|&a| arena.mk_select(a, sel.idx_term)).collect();
                         if let Some(rhs) = build_map_op(arena, &ma.op, arg_sels) {
-                            let premises = euf.explain_as_conflict_lits(sel.arr_node, ma.node);
-                            out.push(ArrayLemma::MapEval { premises, sel_map: sel.term, rhs });
+                            out.push(ArrayLemma::MapEval {
+                                premises: Vec::new(),
+                                sel_map: ma_sel,
+                                rhs,
+                            });
                         }
                     }
                 }

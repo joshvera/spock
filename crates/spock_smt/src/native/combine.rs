@@ -355,7 +355,23 @@ impl<'a> CombinedTheory<'a> {
             Term::Lambda { vars, body, .. } => {
                 let n = self.euf.ensure_node(term, false);
                 if vars.len() == 1 {
-                    self.quant.register_lambda(term, n, vars[0].0.clone(), body);
+                    // Axiomatize single-arg lambda as `(forall ((x S)) (= (select lam x) body))`
+                    // so E-matching, finite-domain expansion, and MBQI all verify it cleanly!
+                    let (vname, vsort) = vars[0].clone();
+                    let vterm = self.arena.mk_var(vname.clone(), vsort);
+                    let sel = self.arena.mk_select(term, vterm);
+                    let eq = self.arena.mk_eq(sel, body);
+                    let forall = self.arena.intern_term(
+                        Term::Forall {
+                            vars: vec![(vname.clone(), vsort)],
+                            body: eq,
+                            patterns: vec![vec![sel]],
+                        },
+                        self.arena.bool_sort,
+                    );
+                    let flit = self.encode_bool(forall, sink);
+                    sink.add_clause(vec![flit], TheoryLemmaKind::Axiom);
+                    self.quant.register_lambda(term, n, vname, body);
                 } else {
                     self.note_unsupported("multi-arg lambda");
                 }
@@ -459,16 +475,17 @@ impl<'a> CombinedTheory<'a> {
 
     fn axiomatize_int_div_mod(&mut self, a: TermId, b: TermId, sink: &mut dyn ClauseSink) {
         // Constant non-zero divisor `d`: add exact Euclidean division axioms!
-        let Term::IntConst(d) = self.arena.term(b).clone() else {
+        let Some(d) = eval_const_int(self.arena, b) else {
             self.note_unsupported("non-constant integer div/mod");
             return;
         };
         if d.is_zero() {
             return; // div/mod by 0 is uninterpreted in SMT-LIB2
         }
+        let d_term = self.arena.mk_int(d.clone());
         let q = self.arena.intern_term(Term::IntDiv(a, b), self.arena.int_sort);
         let r = self.arena.intern_term(Term::IntMod(a, b), self.arena.int_sort);
-        let dq = self.arena.intern_term(Term::Mul(vec![b, q]), self.arena.int_sort);
+        let dq = self.arena.intern_term(Term::Mul(vec![d_term, q]), self.arena.int_sort);
         let rhs = self.arena.intern_term(Term::Add(vec![dq, r]), self.arena.int_sort);
         let eq = self.encode_eq(a, rhs, sink);
         let zero = self.arena.mk_int(BigInt::ZERO);
@@ -586,13 +603,19 @@ impl<'a> CombinedTheory<'a> {
             }
             Term::Tester { ctor, arg } => {
                 let arg_node = self.register_term(arg, sink);
+                // `register_term(arg)` calls `ensure_datatype_axioms`, which may have
+                // already encoded this exact `Tester` term! Reuse its SAT literal if so.
+                if let Some(&existing) = self.term_to_lit.get(&term) {
+                    return existing;
+                }
                 let out = Lit::pos(sink.fresh_var());
                 self.ensure_hook_slot(out.var());
+                self.term_to_lit.insert(term, out);
                 if let Some((dt_name, ctor_idx)) = self.arena.ctor_lookup.get(ctor.as_str()).cloned()
                 {
                     self.adt.register_tester(arg, arg_node, dt_name, ctor_idx, out);
                 }
-                out
+                return out;
             }
             Term::Forall { vars, body, patterns } => {
                 if let Some(expanded) = try_expand_finite_quantifier(self.arena, true, &vars, body)
@@ -690,6 +713,9 @@ impl<'a> CombinedTheory<'a> {
 
         let na = self.register_term(a, sink);
         let nb = self.register_term(b, sink);
+        if let Some(&lit) = self.eq_to_lit.get(&(a, b)) {
+            return lit;
+        }
         let out = Lit::pos(sink.fresh_var());
         self.ensure_hook_slot(out.var());
         self.var_hooks[out.var() as usize].euf_eq = Some((na, nb));
@@ -1105,6 +1131,11 @@ impl TheorySolver for CombinedTheory<'_> {
             Err(e) => return TheoryAction::Unknown(e),
         }
 
+        // Collect lemmas across all theories without prematurely returning `Consistent` if a
+        // theory only emitted already-satisfied clauses!
+        let mut all_lemmas: Vec<(Vec<Lit>, TheoryLemmaKind)> = Vec::new();
+        let vars_before = ctx.num_vars();
+
         // 3. Algebraic Datatypes (clash, injectivity, projection, testers, acyclicity).
         let adt_lemmas = self.adt.check(self.arena, &self.euf, |l| ctx.value(l));
         if !adt_lemmas.is_empty() {
@@ -1112,8 +1143,14 @@ impl TheorySolver for CombinedTheory<'_> {
             if let Some(confl) = self.materialize_adt_lemmas(adt_lemmas, &mut sink) {
                 return TheoryAction::Conflict(confl, TheoryLemmaKind::Adt);
             }
-            if !sink.lemmas.is_empty() {
-                return TheoryAction::AddLemmas(sink.lemmas);
+            let lemmas = sink.lemmas;
+            all_lemmas.extend(lemmas);
+            if let Some(confl) = self.euf.check_conflict() {
+                all_lemmas.push((confl, TheoryLemmaKind::Euf));
+                return TheoryAction::AddLemmas(all_lemmas);
+            }
+            if ctx.num_vars() > vars_before || has_active_lemma(ctx, &all_lemmas) {
+                return TheoryAction::AddLemmas(all_lemmas);
             }
         }
 
@@ -1122,8 +1159,13 @@ impl TheorySolver for CombinedTheory<'_> {
         if !arr_lemmas.is_empty() {
             let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
             self.materialize_array_lemmas(arr_lemmas, &mut sink);
-            if !sink.lemmas.is_empty() {
-                return TheoryAction::AddLemmas(sink.lemmas);
+            all_lemmas.extend(sink.lemmas);
+            if let Some(confl) = self.euf.check_conflict() {
+                all_lemmas.push((confl, TheoryLemmaKind::Euf));
+                return TheoryAction::AddLemmas(all_lemmas);
+            }
+            if ctx.num_vars() > vars_before || has_active_lemma(ctx, &all_lemmas) {
+                return TheoryAction::AddLemmas(all_lemmas);
             }
         }
 
@@ -1136,20 +1178,33 @@ impl TheorySolver for CombinedTheory<'_> {
                 premises.push(eq);
                 sink.add_clause(premises, TheoryLemmaKind::ArrayMap);
             }
-            if !sink.lemmas.is_empty() {
-                return TheoryAction::AddLemmas(sink.lemmas);
+            all_lemmas.extend(sink.lemmas);
+            if let Some(confl) = self.euf.check_conflict() {
+                all_lemmas.push((confl, TheoryLemmaKind::Euf));
+                return TheoryAction::AddLemmas(all_lemmas);
+            }
+            if ctx.num_vars() > vars_before || has_active_lemma(ctx, &all_lemmas) {
+                return TheoryAction::AddLemmas(all_lemmas);
             }
         }
 
         // 5. Nelson–Oppen / Model-Based Theory Combination (EUF <-> LIA/LRA).
-        let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
-        let mbtc_changed = self.check_theory_combination(&mut sink);
-        if !sink.lemmas.is_empty() {
-            return TheoryAction::AddLemmas(sink.lemmas);
-        }
-        if mbtc_changed {
-            // New interface equality variables were allocated; resume SAT to branch on them.
-            return TheoryAction::Consistent;
+        {
+            let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
+            let mbtc_changed = self.check_theory_combination(&mut sink);
+            all_lemmas.extend(sink.lemmas);
+            if let Some(confl) = self.euf.check_conflict() {
+                all_lemmas.push((confl, TheoryLemmaKind::Euf));
+                return TheoryAction::AddLemmas(all_lemmas);
+            }
+            if mbtc_changed || ctx.num_vars() > vars_before || has_active_lemma(ctx, &all_lemmas) {
+                if !all_lemmas.is_empty() {
+                    return TheoryAction::AddLemmas(all_lemmas);
+                }
+                if mbtc_changed {
+                    return TheoryAction::Consistent;
+                }
+            }
         }
 
         // 6. Quantifier E-matching round for active universal quantifiers.
@@ -1160,13 +1215,31 @@ impl TheorySolver for CombinedTheory<'_> {
                 let inst_lit = self.encode_bool(inst_body, &mut sink);
                 sink.add_clause(vec![active_lit.not(), inst_lit], TheoryLemmaKind::Axiom);
             }
-            if !sink.lemmas.is_empty() {
-                return TheoryAction::AddLemmas(sink.lemmas);
+            all_lemmas.extend(sink.lemmas);
+            if let Some(confl) = self.euf.check_conflict() {
+                all_lemmas.push((confl, TheoryLemmaKind::Euf));
+                return TheoryAction::AddLemmas(all_lemmas);
             }
+            if ctx.num_vars() > vars_before || has_active_lemma(ctx, &all_lemmas) {
+                return TheoryAction::AddLemmas(all_lemmas);
+            }
+        }
+
+        if let Some(confl) = self.euf.check_conflict() {
+            return TheoryAction::Conflict(confl, TheoryLemmaKind::Euf);
+        }
+        if !all_lemmas.is_empty()
+            && (ctx.num_vars() > vars_before || has_active_lemma(ctx, &all_lemmas))
+        {
+            return TheoryAction::AddLemmas(all_lemmas);
         }
 
         TheoryAction::Consistent
     }
+}
+
+fn has_active_lemma(ctx: &SatContext<'_>, lemmas: &[(Vec<Lit>, TheoryLemmaKind)]) -> bool {
+    lemmas.iter().any(|(c, _)| !c.iter().any(|&l| ctx.value(l) == Some(true)))
 }
 
 const MAX_MBQI_ROUNDS: usize = 12;
@@ -1209,13 +1282,14 @@ fn solve_assertions_inner(
             CdclResult::Unsat(proof) => return NativeSolveResult::Unsat(proof),
             CdclResult::Unknown(reason) => return NativeSolveResult::Unknown(reason),
             CdclResult::Sat(sat_model) => {
-                if let Some(reason) = theory.unsupported_reason {
-                    return NativeSolveResult::Unknown(format!(
-                        "native solver incomplete for {reason}"
-                    ));
-                }
+                let unsupported_reason = theory.unsupported_reason.take();
 
-                let model = Model::build(
+                let has_active_quants = theory.quant.universals.iter().any(|q| {
+                    let v = sat_model.get(q.active_lit.var() as usize).copied().unwrap_or(false);
+                    if q.active_lit.is_neg() { !v } else { v }
+                });
+
+                let mut model = Model::build(
                     theory.arena,
                     &sat_model,
                     &theory.term_to_lit,
@@ -1223,7 +1297,22 @@ fn solve_assertions_inner(
                     &theory.lia,
                     &theory.arrays,
                     &theory.adt,
+                    has_active_quants,
                 );
+
+                // If an incomplete theory fragment was encountered (e.g. nonlinear multiplication
+                // or non-constant div/mod), a concrete model that directly satisfies EVERY
+                // quantifier-free assertion under exact evaluation is still 100% sound!
+                if let Some(reason) = unsupported_reason {
+                    let has_quants = !theory.quant.universals.is_empty();
+                    drop(theory);
+                    if !has_quants && model.verify_assertions(arena, assertions).is_ok() {
+                        return NativeSolveResult::Sat(model);
+                    }
+                    return NativeSolveResult::Unknown(format!(
+                        "native solver incomplete for {reason}"
+                    ));
+                }
 
                 struct ActiveQuant {
                     guard_term: TermId,
@@ -1249,6 +1338,75 @@ fn solve_assertions_inner(
                     })
                     .collect();
 
+                // Detect pointwise array definitions `(forall ((x K)) (= (select arr x) rhs(x)))`
+                // among active quantifiers and install them as exact `ModelVal::Lambda` values
+                // so MBQI and `get-value` decode wide/infinite comprehensions in O(1) rounds!
+                if !active_quants.is_empty() {
+                    let mut defined_arrays: FxHashMap<
+                        NodeId,
+                        (String, crate::native::ast::SortId, TermId),
+                    > = FxHashMap::default();
+                    let const_roots: FxHashSet<NodeId> = theory
+                        .arrays
+                        .consts
+                        .iter()
+                        .map(|c| theory.euf.find(c.node))
+                        .collect();
+                    let store_roots: FxHashSet<NodeId> = theory
+                        .arrays
+                        .stores
+                        .iter()
+                        .map(|s| theory.euf.find(s.node))
+                        .collect();
+                    for aq in &active_quants {
+                        if aq.vars.len() != 1 {
+                            continue;
+                        }
+                        let (ref vname, vsort) = aq.vars[0];
+                        let Some((arr_term, rhs_term)) =
+                            extract_pointwise_array_def(theory.arena, aq.body, vname)
+                        else {
+                            continue;
+                        };
+                        let Some(arr_node) = theory.euf.node_of(arr_term) else {
+                            continue;
+                        };
+                        let root = theory.euf.find(arr_node);
+                        if defined_arrays.contains_key(&root)
+                            || const_roots.contains(&root)
+                            || store_roots.contains(&root)
+                        {
+                            continue;
+                        }
+                        if term_mentions_euf_root(theory.arena, &theory.euf, rhs_term, root) {
+                            continue;
+                        }
+                        // Verify consistency with every observed ground `select` on `root`.
+                        let consistent = theory.arrays.selects.iter().all(|sel| {
+                            if theory.euf.find(sel.arr_node) != root {
+                                return true;
+                            }
+                            let k_val = model.eval(theory.arena, sel.idx_term);
+                            let mut env = FxHashMap::default();
+                            env.insert(vname.clone(), k_val);
+                            let rhs_val = model.eval_with_env(theory.arena, rhs_term, &env);
+                            let sel_val = model.eval(theory.arena, sel.term);
+                            model.val_eq(theory.arena, &rhs_val, &sel_val)
+                        });
+                        if consistent {
+                            defined_arrays.insert(root, (vname.clone(), vsort, rhs_term));
+                        }
+                    }
+                    if !defined_arrays.is_empty() {
+                        model.apply_defined_arrays(
+                            theory.arena,
+                            &theory.euf,
+                            &theory.arrays,
+                            &defined_arrays,
+                        );
+                    }
+                }
+
                 // Collect representative ground terms for Uninterpreted atoms in `model`.
                 let mut uninterp_reps: FxHashMap<String, TermId> = FxHashMap::default();
                 let mut uninterp_by_sort: FxHashMap<crate::native::ast::SortId, Vec<TermId>> =
@@ -1265,13 +1423,10 @@ fn solve_assertions_inner(
                     }
                 }
 
-                // Also track whether any unhandled Lambda remained without full verification.
-                let has_lambdas = !theory.quant.lambdas.is_empty();
-
                 // Release borrow on `theory.arena` before running MBQI sub-queries.
                 drop(theory);
 
-                if active_quants.is_empty() && !has_lambdas {
+                if active_quants.is_empty() {
                     if let Err(err) = model.verify_assertions_skip_quants(arena, assertions) {
                         return NativeSolveResult::Unknown(format!(
                             "model verification failed: {err}"
@@ -1280,8 +1435,8 @@ fn solve_assertions_inner(
                     return NativeSolveResult::Sat(model);
                 }
 
-                if !allow_mbqi || has_lambdas {
-                    return NativeSolveResult::Unknown("quantifier/lambda model unverified".into());
+                if !allow_mbqi {
+                    return NativeSolveResult::Unknown("quantifier model unverified".into());
                 }
 
                 // MBQI: verify each active universal quantifier against `model`.
@@ -1385,4 +1540,163 @@ fn solve_assertions_inner(
     }
 
     NativeSolveResult::Unknown("MBQI round limit reached".into())
+}
+
+/// Extracts `(arr_term, rhs_term)` from a pointwise array definition
+/// `(= (select arr x) rhs)` or `(= rhs (select arr x))` where `arr` does not mention `x`.
+fn extract_pointwise_array_def(
+    arena: &TermArena,
+    body: TermId,
+    vname: &str,
+) -> Option<(TermId, TermId)> {
+    let Term::Eq(lhs, rhs) = arena.term(body).clone() else {
+        return None;
+    };
+    let check = |sel_side: TermId, val_side: TermId| -> Option<(TermId, TermId)> {
+        if let Term::Select(arr, idx) = arena.term(sel_side).clone()
+            && let Term::Var { name, .. } = arena.term(idx)
+            && name == vname
+            && !crate::native::model::term_contains_var(arena, arr, vname)
+            && !term_has_quantifier(arena, val_side)
+        {
+            return Some((arr, val_side));
+        }
+        None
+    };
+    check(lhs, rhs).or_else(|| check(rhs, lhs))
+}
+
+fn term_has_quantifier(arena: &TermArena, t: TermId) -> bool {
+    let mut stack = vec![t];
+    let mut seen = FxHashSet::default();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        match arena.term(cur) {
+            Term::Forall { .. } | Term::Exists { .. } | Term::Lambda { .. } => return true,
+            Term::Not(a)
+            | Term::Neg(a)
+            | Term::Abs(a)
+            | Term::ToReal(a)
+            | Term::ToInt(a)
+            | Term::IsInt(a)
+            | Term::Tester { arg: a, .. }
+            | Term::ConstArray { value: a, .. } => stack.push(*a),
+            Term::Xor(a, b)
+            | Term::Implies(a, b)
+            | Term::Eq(a, b)
+            | Term::Lt(a, b)
+            | Term::Le(a, b)
+            | Term::Gt(a, b)
+            | Term::Ge(a, b)
+            | Term::RealDiv(a, b)
+            | Term::IntDiv(a, b)
+            | Term::IntMod(a, b)
+            | Term::Select(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Term::Ite(a, b, c) | Term::Store(a, b, c) => {
+                stack.push(*a);
+                stack.push(*b);
+                stack.push(*c);
+            }
+            Term::And(args)
+            | Term::Or(args)
+            | Term::Distinct(args)
+            | Term::Add(args)
+            | Term::Sub(args)
+            | Term::Mul(args)
+            | Term::App { args, .. }
+            | Term::MapArray { args, .. } => stack.extend(args),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn term_mentions_euf_root(arena: &TermArena, euf: &EufSolver, t: TermId, root: NodeId) -> bool {
+    let mut stack = vec![t];
+    let mut seen = FxHashSet::default();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if let Some(n) = euf.node_of(cur)
+            && euf.find(n) == root
+        {
+            return true;
+        }
+        match arena.term(cur) {
+            Term::Not(a)
+            | Term::Neg(a)
+            | Term::Abs(a)
+            | Term::ToReal(a)
+            | Term::ToInt(a)
+            | Term::IsInt(a)
+            | Term::Tester { arg: a, .. }
+            | Term::ConstArray { value: a, .. } => stack.push(*a),
+            Term::Xor(a, b)
+            | Term::Implies(a, b)
+            | Term::Eq(a, b)
+            | Term::Lt(a, b)
+            | Term::Le(a, b)
+            | Term::Gt(a, b)
+            | Term::Ge(a, b)
+            | Term::RealDiv(a, b)
+            | Term::IntDiv(a, b)
+            | Term::IntMod(a, b)
+            | Term::Select(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Term::Ite(a, b, c) | Term::Store(a, b, c) => {
+                stack.push(*a);
+                stack.push(*b);
+                stack.push(*c);
+            }
+            Term::And(args)
+            | Term::Or(args)
+            | Term::Distinct(args)
+            | Term::Add(args)
+            | Term::Sub(args)
+            | Term::Mul(args)
+            | Term::App { args, .. }
+            | Term::MapArray { args, .. } => stack.extend(args),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Evaluates constant integer expressions like `5`, `(- 1)`, `(+ 2 3)`, `(- 5 5)`.
+fn eval_const_int(arena: &TermArena, term: TermId) -> Option<BigInt> {
+    match arena.term(term).clone() {
+        Term::IntConst(n) => Some(n),
+        Term::Neg(a) => Some(eval_const_int(arena, a)?.negate()),
+        Term::Abs(a) => Some(eval_const_int(arena, a)?.abs()),
+        Term::Add(args) => {
+            let mut acc = BigInt::ZERO;
+            for a in args {
+                acc = acc.add_ref(&eval_const_int(arena, a)?);
+            }
+            Some(acc)
+        }
+        Term::Sub(args) if !args.is_empty() => {
+            let mut acc = eval_const_int(arena, args[0])?;
+            for a in &args[1..] {
+                acc = acc.sub_ref(&eval_const_int(arena, *a)?);
+            }
+            Some(acc)
+        }
+        Term::Mul(args) => {
+            let mut acc = BigInt::ONE;
+            for a in args {
+                acc = acc.mul_ref(&eval_const_int(arena, a)?);
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
 }

@@ -37,7 +37,7 @@ pub struct SymbolicOptions {
 impl Default for SymbolicOptions {
     fn default() -> Self {
         SymbolicOptions {
-            solver: Solver::Z3,
+            solver: Solver::default_from_env(),
             depth: 10,
             timeout: Duration::from_secs(30),
             dump_smt: false,
@@ -1231,7 +1231,11 @@ pub struct TriageOptions {
 
 impl Default for TriageOptions {
     fn default() -> Self {
-        TriageOptions { solver: Solver::Z3, max_depth: 6, timeout: Duration::from_secs(2) }
+        TriageOptions {
+            solver: Solver::default_from_env(),
+            max_depth: 6,
+            timeout: Duration::from_secs(2),
+        }
     }
 }
 

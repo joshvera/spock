@@ -192,7 +192,8 @@ impl AdtTheory {
             }
         }
 
-        // 3. Tester consistency against constructors in the same EUF class, plus lazy expansion.
+        // 3a. Tester consistency against constructors in the same EUF class (conflicts ONLY,
+        //     before mutating `expanded_testers` so no `ExpandTester` lemma can ever be dropped!).
         for t in &self.testers {
             let Some(val) = sat_val(t.lit) else {
                 continue;
@@ -211,21 +212,10 @@ impl AdtTheory {
                         return vec![AdtLemma::Conflict(clause)];
                     }
                 }
-            } else if val {
-                // `((_ is C_k) arg)` is True, and `arg`'s class has no constructor yet -> expand!
-                if self.expanded_testers.insert((t.arg_term, t.ctor_idx)) {
-                    out.push(AdtLemma::ExpandTester {
-                        tester_lit: t.lit,
-                        arg: t.arg_term,
-                        dt_name: t.dt_name.clone(),
-                        ctor_idx: t.ctor_idx,
-                    });
-                }
             }
         }
 
-        // 4. Tester agreement across equal terms: if `find(t1.arg) == find(t2.arg)` for same
-        //    datatype and `t1` is True while `t2` is True for a different ctor (or False for same).
+        // 4. Tester agreement across equal terms (conflicts ONLY, before `ExpandTester`).
         let mut class_true_tester: FxHashMap<NodeId, &TesterAtom> = FxHashMap::default();
         for t in &self.testers {
             if sat_val(t.lit) == Some(true) {
@@ -261,13 +251,28 @@ impl AdtTheory {
             }
         }
 
-        if !out.is_empty() {
-            return out;
-        }
-
-        // 5. Acyclicity (occurs check): detect any cycle `rep(C(a)) -> rep(a) -> ... -> rep(C(a))`.
+        // 5. Acyclicity (occurs check) BEFORE mutating `expanded_testers`.
         if let Some(conflict) = self.check_acyclicity(arena, euf, &class_ctors) {
             return vec![AdtLemma::Conflict(conflict)];
+        }
+
+        // 3b. Lazy tester expansion: `((_ is C_k) arg)` is True and `arg`'s class has no ctor yet.
+        //     Safe to mutate `expanded_testers` now because no conflict can discard `out`.
+        for t in &self.testers {
+            if sat_val(t.lit) != Some(true) {
+                continue;
+            }
+            let root = euf.find(t.arg_node);
+            if !class_ctors.contains_key(&root)
+                && self.expanded_testers.insert((t.arg_term, t.ctor_idx))
+            {
+                out.push(AdtLemma::ExpandTester {
+                    tester_lit: t.lit,
+                    arg: t.arg_term,
+                    dt_name: t.dt_name.clone(),
+                    ctor_idx: t.ctor_idx,
+                });
+            }
         }
 
         out

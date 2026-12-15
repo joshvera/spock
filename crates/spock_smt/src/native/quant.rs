@@ -805,6 +805,7 @@ pub fn model_val_to_term(
             }
             Some(acc)
         }
+        ModelVal::Lambda { .. } => None,
     }
 }
 
@@ -966,9 +967,45 @@ fn mbqi_subst_rec(
             arena.intern_term(Term::IsInt(sa), sort)
         }
         Term::Select(a, i) => {
-            let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
             let si = mbqi_subst_rec(arena, i, model, bound_vars, uninterp_reps, memo)?;
-            arena.mk_select(sa, si)
+            // If `a` is a ground array interpreted as a pointwise `ModelVal::Lambda`,
+            // beta-reduce `(select a si)` directly into `body[var := si]` (plus any store overrides)!
+            let bound_names: FxHashSet<&str> = bound_vars.keys().map(String::as_str).collect();
+            let mut a_vars = FxHashSet::default();
+            collect_free_bound_vars(arena, a, &bound_names, &mut a_vars);
+            if a_vars.is_empty()
+                && let ModelVal::Lambda {
+                    sort: asort,
+                    var,
+                    body_term,
+                    overrides,
+                    ..
+                } = model.eval(arena, a)
+            {
+                let mut inner_bound = bound_vars.clone();
+                inner_bound.insert(var, si);
+                let mut sub_memo = FxHashMap::default();
+                let mut acc = mbqi_subst_rec(
+                    arena,
+                    body_term,
+                    model,
+                    &inner_bound,
+                    uninterp_reps,
+                    &mut sub_memo,
+                )?;
+                if let Sort::Array(ksort, vsort) = *arena.sort(asort) {
+                    for (k, v) in overrides {
+                        let kt = model_val_to_term(arena, &k, ksort, uninterp_reps)?;
+                        let vt = model_val_to_term(arena, &v, vsort, uninterp_reps)?;
+                        let cond = arena.mk_eq(si, kt);
+                        acc = arena.mk_ite(cond, vt, acc);
+                    }
+                }
+                acc
+            } else {
+                let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
+                arena.mk_select(sa, si)
+            }
         }
         Term::Store(a, i, v) => {
             let sa = mbqi_subst_rec(arena, a, model, bound_vars, uninterp_reps, memo)?;
@@ -1025,7 +1062,110 @@ fn mbqi_subst_rec(
                 acc
             }
         }
-        _ => return None, // nested quantifiers / unsupported terms in MBQI body
+        Term::Forall { vars, body, .. } | Term::Exists { vars, body, .. } => {
+            let is_forall = matches!(arena.term(term), Term::Forall { .. });
+            // Try exact finite-domain expansion over the model's universe for Bool / finite
+            // Datatypes / Uninterpreted sorts so the MBQI sub-query stays quantifier-free!
+            let mut domains: Vec<Vec<TermId>> = Vec::with_capacity(vars.len());
+            let mut total_size = 1usize;
+            let mut all_finite = true;
+            for (vi, (_, vsort)) in vars.iter().enumerate() {
+                let dom = match arena.sort(*vsort).clone() {
+                    Sort::Bool => Some(vec![arena.false_term, arena.true_term]),
+                    Sort::Datatype(_) => enumerate_finite_sort(arena, *vsort, 64),
+                    Sort::Uninterpreted(_) => {
+                        let mut elems: Vec<TermId> = uninterp_reps
+                            .values()
+                            .copied()
+                            .filter(|&t| arena.term_sort(t) == *vsort)
+                            .collect();
+                        elems.sort_unstable();
+                        elems.dedup();
+                        // Include one fresh default element outside observed atoms.
+                        let fresh = arena.mk_var(
+                            format!("__mbqi_nested_def_{}_{vi}", vsort.0),
+                            *vsort,
+                        );
+                        elems.push(fresh);
+                        Some(elems)
+                    }
+                    _ => None,
+                };
+                if let Some(d) = dom
+                    && !d.is_empty()
+                    && total_size.saturating_mul(d.len()) <= 64
+                {
+                    total_size *= d.len();
+                    domains.push(d);
+                } else {
+                    all_finite = false;
+                    break;
+                }
+            }
+            if all_finite {
+                let mut instances = Vec::with_capacity(total_size);
+                let mut cur = vec![0usize; vars.len()];
+                loop {
+                    let mut inner_bound = bound_vars.clone();
+                    for (i, (vname, _)) in vars.iter().enumerate() {
+                        inner_bound.insert(vname.clone(), domains[i][cur[i]]);
+                    }
+                    let mut sub_memo = FxHashMap::default();
+                    instances.push(mbqi_subst_rec(
+                        arena,
+                        body,
+                        model,
+                        &inner_bound,
+                        uninterp_reps,
+                        &mut sub_memo,
+                    )?);
+                    let mut pos = vars.len();
+                    while pos > 0 {
+                        pos -= 1;
+                        cur[pos] += 1;
+                        if cur[pos] < domains[pos].len() {
+                            break;
+                        }
+                        cur[pos] = 0;
+                        if pos == 0 {
+                            pos = usize::MAX;
+                            break;
+                        }
+                    }
+                    if pos == usize::MAX {
+                        break;
+                    }
+                }
+                if is_forall {
+                    arena.mk_and(instances)
+                } else {
+                    arena.mk_or(instances)
+                }
+            } else {
+                // Keep non-finite inner quantifier symbolic, shadowing inner bound variables.
+                let mut inner_bound = bound_vars.clone();
+                for (vname, vsort) in &vars {
+                    let vt = arena.mk_var(vname.clone(), *vsort);
+                    inner_bound.insert(vname.clone(), vt);
+                }
+                let mut sub_memo = FxHashMap::default();
+                let sbody = mbqi_subst_rec(
+                    arena,
+                    body,
+                    model,
+                    &inner_bound,
+                    uninterp_reps,
+                    &mut sub_memo,
+                )?;
+                let qterm = if is_forall {
+                    Term::Forall { vars, body: sbody, patterns: Vec::new() }
+                } else {
+                    Term::Exists { vars, body: sbody, patterns: Vec::new() }
+                };
+                arena.intern_term(qterm, arena.bool_sort)
+            }
+        }
+        _ => return None, // unsupported terms in MBQI body
     };
     memo.insert(term, out);
     Some(out)
