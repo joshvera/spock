@@ -557,3 +557,186 @@ model Bounded {
     );
     assert_eq!(nat_b.outcome, ProveOutcome::Proved, "native bounded quant failed: {nat_b:#?}");
 }
+
+#[test]
+fn native_vs_z3_and_cvc5_seq_finite_enum_maps_and_multistep_bmc() {
+    let has_bin = |b: &str| {
+        std::process::Command::new(b)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let mut oracles = Vec::new();
+    if has_bin("z3") {
+        oracles.push(Solver::Z3);
+    }
+    if has_bin("cvc5") {
+        oracles.push(Solver::Cvc5);
+    }
+
+    // 1. Finite-domain ADT set (`Set<Msg>`) + enum map (`Map<Node, Int>`) over multi-step BMC
+    //    exercising eager finite-domain extensionality, InductiveDischarges, and IncCursor.
+    let finite_adt_spec = r#"
+type Node = n1 | n2 | n3;
+type Msg = Ping(Node) | Done;
+
+struct State {
+    counts: Map<Node, Int>,
+    msgs: Set<Msg>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            counts: { n -> 0 for n: Node },
+            msgs: {},
+        }
+    }
+
+    action send(self, n: Node) -> State {
+        require self.counts[n] < 2;
+        State {
+            counts: self.counts.update(n, self.counts[n] + 1),
+            msgs: self.msgs | {Ping(n)},
+        }
+    }
+
+    action finish(self) -> State {
+        require Ping(n1) in self.msgs && Ping(n2) in self.msgs;
+        State { ..self, msgs: self.msgs | {Done} }
+    }
+
+    action next(self) -> State {
+        any {
+            any n: Node { self.send(n) },
+            self.finish(),
+        }
+    }
+
+    fn no_done(self) -> Bool {
+        !(Done in self.msgs)
+    }
+
+    fn bounded_counts(self) -> Bool {
+        all n: Node { 0 <= self.counts[n] && self.counts[n] <= 2 }
+    }
+}
+
+model buggy {
+    init = State::init;
+    next = State::next;
+    invariants = [State::bounded_counts, State::no_done];
+}
+
+model safe {
+    init = State::init;
+    next = State::next;
+    inductive = [State::bounded_counts];
+    invariants = [State::bounded_counts];
+}
+"#;
+    let buggy = load_inline(finite_adt_spec, Some("buggy"));
+    let safe = load_inline(finite_adt_spec, Some("safe"));
+
+    let nat_safe = prove(
+        &safe,
+        &ProveOptions { solver: Solver::Native, no_cache: true, ..ProveOptions::default() },
+    );
+    assert_eq!(nat_safe.outcome, ProveOutcome::Proved, "native safe finite ADT: {nat_safe:#?}");
+
+    let nat_bug = check_symbolic(
+        &buggy,
+        &SymbolicOptions { solver: Solver::Native, depth: 4, ..SymbolicOptions::default() },
+    );
+    let SymbolicOutcome::InvariantViolated { name: ref nat_name, trace: ref nat_trace } =
+        nat_bug.outcome
+    else {
+        panic!("expected violation on buggy finite ADT, got: {nat_bug:#?}");
+    };
+    assert_eq!(nat_name, "State::no_done");
+    assert_eq!(nat_trace.len(), 4, "shortest trace: init -> send(n1) -> send(n2) -> finish");
+
+    for &oracle in &oracles {
+        let or_safe = prove(
+            &safe,
+            &ProveOptions { solver: oracle, no_cache: true, ..ProveOptions::default() },
+        );
+        assert_eq!(or_safe.outcome, ProveOutcome::Proved, "{oracle:?} safe mismatch");
+
+        let or_bug = check_symbolic(
+            &buggy,
+            &SymbolicOptions { solver: oracle, depth: 4, ..SymbolicOptions::default() },
+        );
+        match or_bug.outcome {
+            SymbolicOutcome::InvariantViolated { name, trace } => {
+                assert_eq!(name, *nat_name, "{oracle:?} violation name mismatch");
+                assert_eq!(trace.len(), nat_trace.len(), "{oracle:?} shortest depth mismatch");
+            }
+            SymbolicOutcome::Unknown { .. } if oracle == Solver::Cvc5 => {}
+            other => panic!("{oracle:?} buggy mismatch: {other:#?}"),
+        }
+    }
+
+    // 2. Multi-step `Seq<Int>` BMC across `IncCursor` (`d = 0..4`) verifying zero stale-arena bugs.
+    let seq_spec = r#"
+struct State {
+    buf: Seq<Int>,
+    total: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { buf: [1, 2, 3], total: 6 }
+    }
+
+    action inc_head(self) -> State {
+        require self.buf[0] < 4;
+        State {
+            buf: self.buf.update(0, self.buf[0] + 1),
+            total: self.total + 1,
+        }
+    }
+
+    action next(self) -> State { self.inc_head() }
+
+    fn sum_ok(self) -> Bool {
+        self.buf.len() == 3 && self.buf[0] + self.buf[1] + self.buf[2] == self.total
+    }
+
+    fn below_nine(self) -> Bool {
+        self.total < 9
+    }
+}
+
+model seq_bug {
+    init = State::init;
+    next = State::next;
+    invariants = [State::sum_ok, State::below_nine];
+}
+"#;
+    let seq_prog = load_inline(seq_spec, Some("seq_bug"));
+    let nat_seq = check_symbolic(
+        &seq_prog,
+        &SymbolicOptions { solver: Solver::Native, depth: 4, ..SymbolicOptions::default() },
+    );
+    let SymbolicOutcome::InvariantViolated { name: ref s_name, trace: ref s_trace } =
+        nat_seq.outcome
+    else {
+        panic!("expected Seq violation, got: {nat_seq:#?}");
+    };
+    assert_eq!(s_name, "State::below_nine");
+    assert_eq!(s_trace.len(), 4, "init(6) -> 7 -> 8 -> 9");
+
+    if oracles.contains(&Solver::Z3) {
+        let z3_seq = check_symbolic(
+            &seq_prog,
+            &SymbolicOptions { solver: Solver::Z3, depth: 4, ..SymbolicOptions::default() },
+        );
+        let SymbolicOutcome::InvariantViolated { name: z_name, trace: z_trace } = z3_seq.outcome
+        else {
+            panic!("z3 expected Seq violation, got: {z3_seq:#?}");
+        };
+        assert_eq!(z_name, *s_name);
+        assert_eq!(z_trace.len(), s_trace.len());
+    }
+}

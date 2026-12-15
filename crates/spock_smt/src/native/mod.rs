@@ -413,4 +413,142 @@ mod tests {
         native.send(script).unwrap();
         assert_eq!(native.check_sat().unwrap(), CheckSat::Sat);
     }
+
+    #[test]
+    fn incremental_push_pop_nested_scopes_match_z3_and_preserve_soundness() {
+        let has_z3 = std::process::Command::new("z3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+        // Exercise nested `(push 1)` / `(pop 1)` across LIA, EUF, Arrays, and finite-domain ADTs,
+        // ensuring base-scope learned clauses survive while popped assertions never leak.
+        let mut native = NativeSession::start(Duration::from_secs(5), false);
+        let mut z3 =
+            has_z3.then(|| Session::start(Solver::Z3, Duration::from_secs(5), false).unwrap());
+
+        let send_both = |n: &mut NativeSession, z: &mut Option<Session>, cmd: &str| {
+            n.send(cmd).expect("native send");
+            if let Some(zs) = z.as_mut() {
+                zs.send(cmd).expect("z3 send");
+            }
+        };
+        let check_both = |n: &mut NativeSession, z: &mut Option<Session>, label: &str| -> CheckSat {
+            let nr = n.check_sat().expect("native check_sat");
+            if let Some(zs) = z.as_mut() {
+                let zr = zs.check_sat().expect("z3 check_sat");
+                assert_eq!(nr, zr, "incremental push/pop mismatch vs Z3 at `{label}`");
+            }
+            nr
+        };
+
+        let preamble = r#"
+            (declare-datatypes ((RM 0)) (((r1) (r2) (r3))))
+            (declare-datatypes ((Msg 0)) (((Prep (p_rm RM)) (Commit) (Abort))))
+            (declare-const x Int)
+            (declare-const y Int)
+            (declare-const m (Array RM Int))
+            (declare-const msgs (Array Msg Bool))
+            (assert (and (<= 0 x) (<= x 10)))
+            (assert (and (<= 0 y) (<= y 10)))
+            (assert (= (select m r1) x))
+            (assert (= (select m r2) y))
+        "#;
+        send_both(&mut native, &mut z3, preamble);
+        assert_eq!(check_both(&mut native, &mut z3, "base_sat"), CheckSat::Sat);
+
+        // Deterministic seeded multi-scope sequence mixing SAT, UNSAT, nested pushes, and array stores.
+        let mut rng: u64 = 0x5EED_C0DE_1234_ABCD;
+        let mut next_u64 = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng
+        };
+
+        for round in 0..24 {
+            let a = (next_u64() % 13) as i64;
+            let b = (next_u64() % 13) as i64;
+            let add_commit = (next_u64() & 1) == 1;
+            let req_sum = (next_u64() % 25) as i64;
+
+            send_both(&mut native, &mut z3, "(push 1)\n");
+            let scope1 = format!(
+                "(assert (= (+ x y) {req_sum}))\n\
+                 (assert (= msgs (store ((as const (Array Msg Bool)) false) {} true)))\n",
+                if add_commit { "Commit" } else { "Abort" }
+            );
+            send_both(&mut native, &mut z3, &scope1);
+            let r1 = check_both(&mut native, &mut z3, &format!("round_{round}_scope1"));
+            assert_eq!(
+                r1,
+                if req_sum <= 20 { CheckSat::Sat } else { CheckSat::Unsat },
+                "round {round} scope1 arithmetic sanity"
+            );
+
+            // Nested scope 2: push a conflicting or satisfiable array + arithmetic constraint.
+            send_both(&mut native, &mut z3, "(push 1)\n");
+            let scope2 = format!(
+                "(assert (= (select (store m r3 {a}) r1) {b}))\n\
+                 (assert (select msgs Commit))\n"
+            );
+            send_both(&mut native, &mut z3, &scope2);
+            let r2 = check_both(&mut native, &mut z3, &format!("round_{round}_scope2"));
+            let expected_r2 = if req_sum <= 20 && add_commit && b <= 10 && req_sum - b >= 0 && req_sum - b <= 10 {
+                CheckSat::Sat
+            } else {
+                CheckSat::Unsat
+            };
+            assert_eq!(r2, expected_r2, "round {round} scope2 exact expectation");
+
+            send_both(&mut native, &mut z3, "(pop 1)\n");
+            // Popping scope 2 must restore scope 1's exact satisfiability!
+            assert_eq!(
+                check_both(&mut native, &mut z3, &format!("round_{round}_after_pop2")),
+                r1
+            );
+            send_both(&mut native, &mut z3, "(pop 1)\n");
+            // Popping scope 1 must restore base satisfiability (no leaked clauses)!
+            assert_eq!(
+                check_both(&mut native, &mut z3, &format!("round_{round}_after_pop1")),
+                CheckSat::Sat
+            );
+        }
+
+        // Also verify glue-clause export and ProofCert DRAT-trim + CertCache + tamper rejection.
+        let glue = native.engine.export_glue_clauses(4, 8);
+        assert!(glue.iter().all(|c| !c.is_empty() && c.len() <= 8));
+
+        let unsat_script = r#"
+            (declare-const a Int)
+            (declare-const b Int)
+            (declare-const arr (Array Int Int))
+            (assert (= (select (store arr 1 (+ a b)) 1) 10))
+            (assert (<= a 4))
+            (assert (<= b 5))
+        "#;
+        let mut arena = ast::TermArena::new();
+        let mut asserts = Vec::new();
+        for sexp in parse_sexps(unsat_script).unwrap() {
+            if let Command::Assert(t) = parse_command(&mut arena, &sexp).unwrap() {
+                asserts.push(t);
+            }
+        }
+        let NativeSolveResult::Unsat(trace) =
+            combine::solve_assertions(&mut arena, &asserts, ResourceBudget::default())
+        else {
+            panic!("expected UNSAT for cert roundtrip test");
+        };
+        let digest = spock_cache::Digest::of(&unsat_script);
+        let cert = cert::ProofCert::from_trace(digest, &trace);
+        assert!(cert.verify(), "trimmed ProofCert must verify");
+        let mut cache = cert::CertCache::default();
+        assert!(cache.insert_verified(cert.clone()), "valid ProofCert must be accepted by CertCache");
+        assert!(cache.get(&digest).is_some(), "CertCache lookup must hit");
+        let mut tampered = cert;
+        tampered.proof.rup_steps.pop();
+        assert!(!tampered.verify(), "tampered ProofCert must be rejected");
+        assert!(
+            !cache.insert_verified(tampered),
+            "CertCache must refuse unverified / tampered ProofCert"
+        );
+    }
 }
