@@ -107,7 +107,10 @@ export function heroBenchChart(): string {
               <h2>${esc(t.title)}</h2>
               <p>${esc(t.states)}</p>
             </div>
-            <button type="button" class="hero-replay-btn" data-bench-replay aria-label="Replay ${esc(t.title)} benchmark">▶ replay</button>
+            <div class="hero-chart-controls">
+              <span class="hero-warp-pill" data-bench-warp hidden aria-hidden="true"></span>
+              <button type="button" class="hero-replay-btn" data-bench-replay aria-label="Replay ${esc(t.title)} benchmark">▶ replay</button>
+            </div>
           </div>
           <div class="hero-bar-list">
             ${rows}

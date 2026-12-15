@@ -338,6 +338,21 @@ code, pre { font-family: var(--font-mono); font-variant-ligatures: none; }
   color: var(--ink);
 }
 .hero-chart-head p { margin: 0; font-size: 12px; color: var(--ink-3); }
+.hero-chart-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.hero-warp-pill {
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--teal-soft);
+  color: var(--teal);
+  font: 700 11px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .hero-replay-btn {
   flex: none;
   padding: 5px 10px;
@@ -1838,54 +1853,76 @@ body:not(.play) > main {
 .feat-stack {
   display: flex;
   flex-direction: column;
+  gap: clamp(48px, 6.5vw, 88px);
+  padding: clamp(32px, 5vw, 56px) 0 clamp(44px, 6vw, 72px);
 }
 .feat-section {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
-  gap: clamp(22px, 4vw, 44px);
-  align-items: start;
-  padding: 36px 0;
-  border-top: 1px solid var(--border);
-  scroll-margin-top: 72px;
+  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
+  gap: clamp(28px, 4.5vw, 60px);
+  align-items: center;
+  scroll-margin-top: 84px;
 }
-.feat-badge {
-  display: inline-block;
-  margin-bottom: 10px;
-  padding: 3px 9px;
+.feat-section.is-reversed {
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+}
+.feat-copy {
+  max-width: 46ch;
+}
+.feat-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.feat-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
   border-radius: 999px;
-  background: var(--teal-soft);
-  color: var(--teal);
-  font: 700 11.5px/1.3 var(--font-mono);
-  letter-spacing: 0.03em;
+  background: var(--teal);
+  color: #ffffff;
+  font: 700 11.5px/1 var(--font-mono);
+  letter-spacing: -0.02em;
+}
+.feat-tag {
+  font: 700 11.5px/1 var(--font-mono);
+  letter-spacing: 0.08em;
   text-transform: uppercase;
+  color: var(--teal);
 }
 .feat-copy h2 {
   margin: 0 0 12px;
   font-family: var(--font-display);
-  font-size: clamp(22px, 2.5vw, 28px);
+  font-size: clamp(22px, 2.4vw, 28px);
   font-weight: 800;
-  letter-spacing: -0.03em;
-  line-height: 1.15;
+  letter-spacing: -0.028em;
+  line-height: 1.16;
   color: var(--ink);
 }
-.feat-summary {
-  margin: 0 0 14px;
+.feat-summary,
+.feat-how {
+  margin: 0 0 12px;
   font-size: 15.5px;
-  line-height: 1.6;
+  line-height: 1.62;
   color: var(--ink-soft);
 }
-.feat-bullets {
-  margin: 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font-size: 14.5px;
-  line-height: 1.55;
-  color: var(--ink-soft);
+.feat-how {
+  margin-bottom: 0;
+  color: var(--ink-muted);
+}
+.feat-copy code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: var(--teal-soft);
+  padding: 1px 6px;
+  border-radius: 5px;
+  color: var(--ink);
 }
 .feat-note {
-  margin: 12px 0 0;
+  margin: 14px 0 0;
   padding: 8px 12px;
   border-left: 2px solid var(--teal);
   background: var(--surface-tint);
@@ -1894,12 +1931,25 @@ body:not(.play) > main {
   line-height: 1.5;
   color: var(--ink-muted);
 }
+.feat-art {
+  min-width: 0;
+}
 .feat-code {
   border: 1px solid var(--code-border);
   border-radius: 12px;
   background: var(--code-bg);
   overflow: hidden;
-  box-shadow: 0 10px 28px -18px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 16px 36px -22px rgba(0, 0, 0, 0.42);
+  transition: transform 0.28s ease, box-shadow 0.28s ease;
+}
+.feat-code.is-tilted-left {
+  transform: perspective(1200px) rotateX(1.6deg) rotateY(-2deg);
+}
+.feat-code.is-tilted-right {
+  transform: perspective(1200px) rotateX(1.6deg) rotateY(2deg);
+}
+.feat-code:hover {
+  transform: perspective(1200px) rotateX(0deg) rotateY(0deg);
 }
 .feat-code-bar {
   display: flex;
@@ -2259,8 +2309,15 @@ body:not(.play) > main {
 }
 
 @media (max-width: 960px) {
-  .hero-grid, .band-head, .code-split, .turn, .feat-section {
+  .hero-grid, .band-head, .code-split, .turn, .feat-section, .feat-section.is-reversed {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .feat-section.is-reversed .feat-copy {
+    order: -1;
+  }
+  .feat-code.is-tilted-left,
+  .feat-code.is-tilted-right {
+    transform: none;
   }
   .code-pane + .code-pane { border-left: 0; border-top: 1px solid var(--code-border); }
 }

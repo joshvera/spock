@@ -1,7 +1,7 @@
 /**
- * /features — Deep-dive reference to Spock's typed temporal logic, branching/past/bounded
- * and qualitative-probabilistic operators, reductions, inductive proofs, GPU/CPU engines,
- * and production trace conformance.
+ * /features — Human-first walkthrough of how Spock's language, temporal logics,
+ * reductions, inductive proofs, GPU/CPU engines, and live trace checking work,
+ * laid out in the same alternating left/right rhythm as the landing page.
  */
 import { highlight } from './highlight.ts';
 import { esc } from './html.ts';
@@ -11,10 +11,10 @@ import { pageHero, pageShell, sectionBand } from './ui.ts';
 interface FeatureSection {
   readonly id: string;
   readonly navLabel: string;
-  readonly badge: string;
+  readonly tag: string;
   readonly title: string;
-  readonly summary: string;
-  readonly bullets: readonly string[];
+  readonly leadHtml: string;
+  readonly howHtml: string;
   readonly file: string;
   readonly code: string;
   readonly note?: string;
@@ -24,15 +24,12 @@ const SECTIONS: readonly FeatureSection[] = [
   {
     id: 'types',
     navLabel: 'Type system',
-    badge: 'Static typing',
-    title: 'A typed temporal logic with machine & mathematical integers',
-    summary:
-      'Spock replaces untyped ZFC set theory with a many-sorted algebraic type system. TypeOK is enforced statically at compile time, out-of-domain map lookups and empty choose are explicit evaluation errors (never arbitrary values), and every type carries a deterministic canonical total order.',
-    bullets: [
-      'Unbounded Int and nonnegative Nat (rejects negatives without clamping), bounded intervals 0..N, and nominal fixed-width u8..u64 / i8..i64 with explicit checked, wrapping_add, saturating_add, and checked shift semantics.',
-      'Algebraic struct records, tagged enum sums with exhaustive match, finite Set<T>, Map<K, V>, Seq<T>, tuples, and trait / impl Trait for State with static totality guarantees.',
-      'Canonical total order across every value makes choose deterministic and exact-state storage collision-free.',
-    ],
+    tag: 'Static typing',
+    title: 'Types that catch spec bugs before you run the checker',
+    leadHtml:
+      'In untyped spec languages, a misspelled field or bad map lookup silently turns into nonsense at runtime. Spock checks your model up front with algebraic <code>struct</code>s, tagged <code>enum</code>s with exhaustive <code>match</code>, sets, maps, sequences, and traits.',
+    howHtml:
+      'Use unbounded <code>Int</code> and nonnegative <code>Nat</code> for mathematical quantities, or fixed-width <code>u8</code>–<code>u64</code> and <code>i8</code>–<code>i64</code> when machine arithmetic matters. Writing <code>wrapping_add</code> models real 8-bit wraparound, while out-of-bounds map keys fail loudly instead of returning arbitrary values.',
     file: 'sequence_window.spock',
     code: `struct Window {
     head: u8,
@@ -59,15 +56,12 @@ impl Window {
   {
     id: 'actions',
     navLabel: 'Actions',
-    badge: 'TLA actions',
-    title: 'Nondeterministic actions, quantifiers, and exact-state search',
-    summary:
-      'Write state transitions as typed actions with require guards, multi-arm any { ... } choices, quantified any x: T { ... } steps, and Boolean exists / all quantifiers. Spock stores exact canonical states — zero lossy fingerprint collisions.',
-    bullets: [
-      'any { ... } and any p: Proc { ... } branch nondeterministically in actions; exists and all are pure Boolean quantifiers in expressions and invariants.',
-      'enabled(Action) tests transition availability directly; symmetry = [Proc] collapses isomorphic orbits canonically; view = ... and constraint / action_constraint bound exploration cleanly.',
-      'Deadlock checking is on by default (deadlock = false to opt out for terminating protocols) and every violation returns a shortest-depth counterexample trace.',
-    ],
+    tag: 'State transitions',
+    title: 'Describe every legal move — Spock explores them all',
+    leadHtml:
+      'Instead of hand-writing one test scenario at a time, you describe how your system can step forward as typed <code>action</code>s. A <code>require</code> line says when a move is allowed; <code>any { ... }</code> says any of these moves can happen next.',
+    howHtml:
+      'Starting from <code>init</code>, Spock explores every reachable interleaving, stores exact states (no hash-collision misses), catches deadlocks automatically, and prints the shortest trace to any broken invariant. Use <code>exists</code> and <code>all</code> in invariants, <code>enabled(Action)</code> to check readiness, and <code>symmetry</code> to fold identical nodes together.',
     file: 'two_phase.spock',
     code: `enum RmState { Working, Prepared, Committed, Aborted }
 
@@ -100,15 +94,12 @@ fn consistent(self) -> Bool {
   {
     id: 'ltl',
     navLabel: 'LTL & fairness',
-    badge: 'Linear time',
-    title: 'LTL liveness under weak and strong fairness',
-    summary:
-      'Verify eventual progress and response properties under explicit fairness assumptions. Spock lowers temporal formulas via an NNF Büchi tableau product and searches for accepting fair cycles with exact Tarjan SCC analysis.',
-    bullets: [
-      'Operators: always(P), eventually(P), leads_to(P, Q), always(eventually(P)), eventually(always(P)), plus action/step predicates inside always and eventually.',
-      'Fairness: weakly_fair(action) (if continuously enabled, must eventually occur) and strongly_fair(action) (if infinitely often enabled, must eventually occur).',
-      'Violations produce concrete stem + cycle lasso counterexamples showing exactly how progress stalls.',
-    ],
+    tag: 'Progress & liveness',
+    title: 'Check that good things eventually happen, not just that bad things don’t',
+    leadHtml:
+      'Safety invariants catch corrupted state, but a system that freezes forever passes every safety check. Liveness properties like <code>leads_to</code>, <code>eventually</code>, and <code>always</code> verify that requests actually complete and waiting workers get their turn.',
+    howHtml:
+      'Real protocols only make progress if healthy processes actually get scheduled. Mark actions <code>weakly_fair</code> (if it stays ready, it eventually runs) or <code>strongly_fair</code> (if it keeps becoming ready, it eventually runs). If progress can still stall, Spock prints the exact repeating loop that traps it.',
     file: 'fair_lock.spock',
     code: `fn starvation_free(p: Proc) -> Temporal {
     leads_to(
@@ -131,15 +122,12 @@ model fair_mutex {
   {
     id: 'past',
     navLabel: 'Past time',
-    badge: 'History logic',
-    title: 'Past-time LTL without manual ghost variables',
-    summary:
-      'Ask questions about what already happened on the current execution — such as "every published release was reviewed earlier on this same run" — without threading auxiliary history fields through Init and every action in Next.',
-    bullets: [
-      'Operators: once(P) (held at some earlier state), historically(P) (held at every state so far), since(P, Q) (Q happened and P held ever since), and prev_distinct(P) (held at the immediately preceding distinct state).',
-      'Compiled into a compact stutter-idempotent finite-bitmask monitor, proved sound and stutter-invariant in TypedTLA/Past.lean.',
-      'Eliminates a whole class of ghost-variable bugs where manual history flags drift out of sync with actions.',
-    ],
+    tag: 'History rules',
+    title: 'Ask what already happened — without threading flag fields everywhere',
+    leadHtml:
+      'Many real rules depend on history: “every published release was reviewed earlier on this run,” or “the artifact stayed frozen ever since review.” Normally you’d bolt extra boolean flags onto your state and hope no action forgets to update them.',
+    howHtml:
+      'Past-time operators — <code>once(P)</code>, <code>historically(P)</code>, <code>since(P, Q)</code>, and <code>prev_distinct(P)</code> — let you state those rules directly. Spock compiles a tiny internal monitor behind the scenes so your state stays clean and history can never drift out of sync.',
     file: 'signed_release.spock',
     code: `fn published(self) -> Bool { self.stage == Stage::Published }
 fn reviewed(self) -> Bool  { self.stage == Stage::Reviewed }
@@ -152,20 +140,17 @@ fn reviewed_before_publish() -> Temporal {
 fn frozen_since_review() -> Temporal {
     always(State::published ==> since(State::frozen, State::reviewed))
 }`,
-    note: 'Checked by spock check (explicit-state CPU/WASM). Not supported in spock prove or spock trace.',
+    note: 'Checked by spock check (CPU & WebAssembly); proved stutter-invariant in TypedTLA/Past.lean.',
   },
   {
     id: 'bounded',
     navLabel: 'Bounded time',
-    badge: 'Step deadlines',
-    title: 'Non-stuttering step bounds with within(k)',
-    summary:
-      'Express concrete step deadlines ("once a client asks to release its lease, it completes within two state changes") without polluting the state space with manual step-counter fields.',
-    bullets: [
-      'Syntax: within(k) { eventually(P) }, within(k) { leads_to(P, Q) }, within(k) { possibly(P) }, within(k) { inevitably(P) }, and within(k) { possibly_fair(P) }.',
-      'Counts non-stuttering state changes so TLA stuttering steps never trivialize deadlines (proved in TypedTLA/Bounded.lean).',
-      'Evaluated with exact k-round dynamic programming and bounded BFS — no manual counter explosion.',
-    ],
+    tag: 'Step deadlines',
+    title: 'Put real step budgets on recovery and handoffs',
+    leadHtml:
+      '“Eventually” can hide a protocol that takes 40 round-trips when you expected two. Wrapping a temporal property in <code>within(k)</code> turns a vague promise into a concrete deadline: once a lease release is requested, it must finish within two state changes.',
+    howHtml:
+      '<code>within(k)</code> wraps <code>eventually</code>, <code>leads_to</code>, <code>possibly</code>, <code>inevitably</code>, and <code>possibly_fair</code>. It counts only real state changes — ignoring no-op stuttering steps — and evaluates directly without blowing up your state space with manual counters.',
     file: 'lease_deadline.spock',
     code: `fn lease_releases_quickly() -> Temporal {
     within(2) {
@@ -176,23 +161,20 @@ fn frozen_since_review() -> Temporal {
 fn can_recover_in_one() -> Temporal {
     within(1) { possibly(State::healthy) }
 }`,
-    note: 'Checked by spock check (explicit-state CPU/WASM).',
+    note: 'Checked by spock check (CPU & WebAssembly); mechanized in TypedTLA/Bounded.lean.',
   },
   {
     id: 'branching',
     navLabel: 'Branching CTL',
-    badge: 'CTL ∖ X',
-    title: 'Branching-time properties TLA+ cannot express',
-    summary:
-      'Linear-time logics (LTL and TLA+) can only quantify over all paths. Spock adds stuttering-bisimulation-invariant CTL ∖ X so you can verify recoverability, resetability, and existential reachability across the full state graph.',
-    bullets: [
-      'always(possibly(P)) (AG EF — "from every reachable state, recovery is still possible") is mathematically inexpressible in LTL/TLA+.',
-      'Full operator suite: possibly(P) (EF), inevitably(P) (AF over progressing paths), potentially_always(P) (EG), possibly_fair(P) (fair EF), and possibly_next(P) (EX over non-stuttering steps).',
-      'Fixed-point decision procedures and stuttering bisimulation invariance are mechanized in TypedTLA/Branching.lean.',
-    ],
+    tag: 'Recoverability',
+    title: 'Verify that you can always find a way back out of trouble',
+    leadHtml:
+      'Linear-time logic only asks what happens on <em>every</em> path, so it literally cannot express “no matter what failures happen, recovery is still possible.” If one bad interleaving wedges your system with no way home, you want to know.',
+    howHtml:
+      '<code>always(possibly(P))</code> checks that from <em>every</em> reachable state, a path back to <code>P</code> still exists. Together with <code>inevitably(P)</code>, <code>potentially_always(P)</code>, <code>possibly_fair(P)</code>, and <code>possibly_next(P)</code>, you can check escape routes and resetability across the entire state graph.',
     file: 'recovery_routes.spock',
-    code: `// Provably inexpressible in linear-time LTL / TLA+:
-// from EVERY reachable state, there still exists a path back to Healthy.
+    code: `// Inexpressible in linear-time LTL / TLA+:
+// from EVERY reachable state, there is still a path back to Healthy.
 fn always_recoverable() -> Temporal {
     always(possibly(State::healthy))
 }
@@ -206,20 +188,17 @@ fn must_settle() -> Temporal {
 fn fair_recovery() -> Temporal {
     possibly_fair(State::repaired)
 }`,
-    note: 'Checked by spock check (explicit-state CPU/WASM).',
+    note: 'Checked by spock check (CPU & WebAssembly); stuttering-invariant CTL ∖ X proved in TypedTLA/Branching.lean.',
   },
   {
     id: 'probability',
     navLabel: 'Probability',
-    badge: 'Qualitative MDP',
-    title: 'Qualitative probability: random vs. demonic schedulers',
-    summary:
-      'Distinguish probabilistic coin flips and retries (random) from adversarial scheduler decisions (any) inside a single Markov Decision Process model — verified with exact, floating-point-free graph algorithms.',
-    bullets: [
-      'random x in S { ... } declares a uniform positive-probability draw, distinct from demonic any { ... } scheduling.',
-      'almost_surely(eventually(P)) holds iff probability is 1 under every scheduler (exact end-component trap check — zero floating-point rounding error).',
-      'positively_exists(eventually(P)) and positively_all(eventually(P)) check positive-probability reachability across existential or universal schedulers.',
-    ],
+    tag: 'Randomness vs. schedulers',
+    title: 'Separate real coin flips from adversarial schedulers',
+    leadHtml:
+      'Randomized backoff and packet retries rely on chance, while network drops and thread interleavings are adversarial. If you model a coin flip with plain nondeterminism, a worst-case scheduler just picks tails forever.',
+    howHtml:
+      'Use <code>random x in S { ... }</code> for genuine random draws and keep <code>any { ... }</code> for adversarial scheduling. Then <code>almost_surely(eventually(P))</code> checks whether <code>P</code> succeeds with probability 1 under <em>every</em> scheduler — using exact graph analysis with zero floating-point rounding error (alongside <code>positively_exists</code> and <code>positively_all</code>).',
     file: 'retry_delivery.spock',
     code: `action next(self) -> State {
     any {
@@ -235,20 +214,17 @@ fn fair_recovery() -> Temporal {
 fn delivery_guaranteed() -> Temporal {
     almost_surely(eventually(fn(s: State) { s.delivered }))
 }`,
-    note: 'Checked by spock check (explicit-state CPU/WASM) and mechanized in TypedTLA/Probability.lean. Refused cleanly by spock prove and spock trace.',
+    note: 'Checked by spock check (CPU & WebAssembly); proved sound in TypedTLA/Probability.lean.',
   },
   {
     id: 'proofs',
     navLabel: 'Proofs & SMT',
-    badge: 'Unbounded N',
-    title: 'Automatic inductive proofs, refinement, and bounded symbolic search',
-    summary:
-      'Prove safety invariants and stuttering refinements for every N — not just small finite models — using a pure-Rust EPR/CDCL/RUP prover backed by Z3 and cvc5.',
-    bullets: [
-      'spock prove checks initiation, consecution, and automatic well-definedness (wd-INV) obligations with 1D/2D total-map inference, interval discharge, and per-VC BLAKE3 caching.',
-      'Automatic CTI reachability triage (--triage-depth k) tells you immediately whether a consecution counterexample is a real reachable bug or a missing inductive strengthening lemma.',
-      'refines AbstractSpec via mapping verifies stuttering trace refinement; spock check --symbolic --depth k runs bounded SMT search on unbounded Int/Nat specs.',
-    ],
+    tag: 'Unbounded proofs',
+    title: 'Prove it for every N, not just three nodes',
+    leadHtml:
+      'Model checking explores finite sizes like 3 nodes or 8 messages — fast and great for catching bugs, but what about 10,000? <code>spock prove</code> checks your invariants inductively for <em>every</em> <code>N</code> at once.',
+    howHtml:
+      'Spock proves that your <code>inductive</code> invariants hold initially and stay true across every action, using a pure-Rust prover backed by Z3 and cvc5 with per-obligation caching. If a step fails, <code>--triage-depth</code> tells you whether you hit a real reachable bug or just need a stronger invariant. You can also check <code>refines</code> mappings or run bounded symbolic search (<code>--symbolic --depth k</code>).',
     file: 'stock_ledger.spock',
     code: `const STOCK: Int;
 
@@ -264,17 +240,14 @@ model conserved_any_n {
   {
     id: 'reductions',
     navLabel: 'Reductions',
-    badge: 'Mechanized in Lean 4',
-    title: 'Sound state-space reductions: COI, POR, and symmetry',
-    summary:
-      'Spock shrinks state spaces automatically without weakening safety or deadlock verdicts — with both reductions formally proved sound (and non-vacuous) in Lean 4.',
-    bullets: [
-      'Cone-of-Influence (COI) dead-field projection drops unobserved state fields (and replays counterexamples back onto the full concrete state); enabled by default on both CPU and GPU.',
-      'BFS Ample-Set Partial-Order Reduction (POR) exploits disjoint read/write field masks with Peled C1 and C3-BFS provisos; enabled by default on CPU safety/deadlock models.',
-      'Pass --exact (or --no-coi / --no-por) anytime you want raw unreduced TLC-exact state counts.',
-    ],
+    tag: 'Automatic speedups',
+    title: 'Skip redundant interleavings automatically — without missing bugs',
+    leadHtml:
+      'Checking millions of orderings of completely independent steps wastes time without discovering new bugs. Spock trims away irrelevant work automatically while preserving every safety and deadlock verdict.',
+    howHtml:
+      '<strong>Cone-of-Influence</strong> drops state fields your invariants never look at (and replays any counterexample back onto the full concrete state), while <strong>Partial-Order Reduction</strong> avoids exploring redundant interleavings of independent actions — both on by default and proved sound in Lean 4. Pass <code>--exact</code> anytime you want raw unreduced state counts.',
     file: 'reductions.sh',
-    code: `# Default: COI + POR on (preserves all safety & deadlock verdicts)
+    code: `# Default: COI + POR on (preserves every safety & deadlock verdict)
 spock check spec/protocol.spock
 
 # Raw unreduced state counts (1:1 TLC oracle parity)
@@ -286,19 +259,16 @@ spock check --gpu spec/protocol.spock`,
   {
     id: 'engines',
     navLabel: 'Engines & traces',
-    badge: 'End-to-end',
-    title: 'CPU JIT, Metal/CUDA GPU, WASM, and live trace conformance',
-    summary:
-      'One typed IR compiles to four execution targets and connects straight back to your production test suite across 10+ languages.',
-    bullets: [
-      'CPU: Cranelift JIT native machine code, zero-alloc streaming for maps/subsets, batched work splitting, and BLAKE3 incremental caching.',
-      'GPU (--gpu): Apple Metal MSL 3.2 and NVIDIA CUDA with 4 exact-state storage tiers (≤28-bit dense atomic bitmap, ≤52-bit bijective 32-bit quotienting, ≤62-bit inline, paged multi-word slabs) and persistent Metal binary archive caching.',
-      'Trace conformance: spock trace checks observed runs from vitest-spock, tear-spock, Rust spock_trace (including turmoil deterministic network simulation), tear_spock, and 10 language demos (Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, Swift, C#).',
-    ],
+    tag: 'From spec to production',
+    title: 'Run on CPU or GPU — then verify your real code against the spec',
+    leadHtml:
+      'A clean spec doesn’t help if your real implementation quietly drifts away from it. Spock compiles one typed spec to four targets — parallel Cranelift CPU JIT, Apple Metal & NVIDIA CUDA GPUs, and WebAssembly — and validates live traces straight from your tests.',
+    howHtml:
+      'Emit action-labeled JSONL events from your app or test suite using <code>vitest-spock</code>, <code>tear-spock</code>, Rust <code>spock_trace</code> (including <code>turmoil</code> deterministic network simulation), <code>tear_spock</code>, or any of 10+ language adapters, then run <code>spock trace</code> to verify every observed execution obeys your model.',
     file: 'cli.sh',
-    code: `spock check spec/                           # CPU Cranelift JIT (parallel BFS)
-spock check --gpu spec/two_phase.spock      # Metal / CUDA exact-state GPU
-spock prove spec/stock_ledger.spock         # Unbounded inductive proof (EPR + Z3/cvc5)
+    code: `spock check spec/                              # Parallel Cranelift CPU JIT
+spock check --gpu spec/two_phase.spock         # Exact-state Metal / CUDA GPU
+spock prove spec/stock_ledger.spock            # Unbounded inductive proof (EPR + Z3/cvc5)
 spock trace spec/stock_ledger.spock run.jsonl  # Validate implementation trace`,
   },
 ];
@@ -361,24 +331,29 @@ const LOGIC_MATRIX: readonly LogicRow[] = [
   },
 ];
 
-function renderSection(sec: FeatureSection): string {
-  const bullets = sec.bullets.map((b) => `<li>${esc(b)}</li>`).join('');
+function renderSection(sec: FeatureSection, idx: number): string {
+  const num = String(idx + 1).padStart(2, '0');
+  const reversed = idx % 2 === 1;
   const note = sec.note ? `<p class="feat-note">${esc(sec.note)}</p>` : '';
-  return `<section class="feat-section" id="${sec.id}" aria-labelledby="feat-${sec.id}">
-  <div class="feat-copy">
-    <span class="feat-badge">${esc(sec.badge)}</span>
+  const copy = `<div class="feat-copy">
+    <div class="feat-kicker"><span class="feat-num">${num}</span><span class="feat-tag">${esc(sec.tag)}</span></div>
     <h2 id="feat-${sec.id}">${esc(sec.title)}</h2>
-    <p class="feat-summary">${esc(sec.summary)}</p>
-    <ul class="feat-bullets">${bullets}</ul>
+    <p class="feat-summary">${sec.leadHtml}</p>
+    <p class="feat-how">${sec.howHtml}</p>
     ${note}
-  </div>
-  <div class="feat-code">
-    <div class="feat-code-bar">
-      <span class="pane-file">${esc(sec.file)}</span>
-      <button type="button" class="pane-copy" data-copy="${esc(sec.code)}" data-toast="Copied ${esc(sec.file)}">Copy</button>
+  </div>`;
+  const code = `<div class="feat-art">
+    <div class="feat-code${reversed ? ' is-tilted-right' : ' is-tilted-left'}">
+      <div class="feat-code-bar">
+        <span class="pane-file">${esc(sec.file)}</span>
+        <button type="button" class="pane-copy" data-copy="${esc(sec.code)}" data-toast="Copied ${esc(sec.file)}">Copy</button>
+      </div>
+      <pre class="code-body"><code>${highlight(sec.code, sec.file.endsWith('.sh') ? 'sh' : 'spock')}</code></pre>
     </div>
-    <pre class="code-body"><code>${highlight(sec.code, sec.file.endsWith('.sh') ? 'sh' : 'spock')}</code></pre>
-  </div>
+  </div>`;
+
+  return `<section class="feat-section${reversed ? ' is-reversed' : ''}" id="${sec.id}" aria-labelledby="feat-${sec.id}">
+  ${reversed ? `${code}\n  ${copy}` : `${copy}\n  ${code}`}
 </section>`;
 }
 
@@ -398,20 +373,21 @@ export function featuresPage(): string {
     title: 'Features & Logics — spock',
     ogUrl: 'https://spock.leostera.dev/features',
     description:
-      'Every logic, operator, reduction, proof engine, and trace checker in spock — typed TLA, LTL, past time, within(k), branching CTL, qualitative MDP probability, GPU search, and SMT proofs.',
+      'How Spock works, feature by feature — typed actions, LTL liveness, past time, step deadlines, branching recoverability, qualitative probability, inductive proofs, GPU search, and live trace conformance.',
     body: [
       pageHero({
         id: 'features-title',
         title: 'Features & Logics',
         ledeHtml:
-          'One statically typed language covering linear, past-time, bounded, branching-time, and qualitative-probabilistic verification — backed by Cranelift CPU, Metal/CUDA GPU, SMT proofs, and live trace conformance.',
+          'How Spock works, feature by feature — from typed actions and progress checks to unbounded proofs, GPU search, and checking your real production traces.',
         extraHtml: `<nav class="jump-bar" aria-label="Feature sections">${jumpLinks}</nav>`,
       }),
+      `<div class="container feat-stack">\n${SECTIONS.map(renderSection).join('\n')}\n</div>`,
       sectionBand({
         labelledBy: 'matrix-heading',
         content: `<div class="subpage-sec-head">
-        <h2 id="matrix-heading">Logic &amp; Engine Matrix</h2>
-        <p>Exact capability boundaries across Spock's engines and <a href="/research#lean">Lean 4 proofs</a>.</p>
+        <h2 id="matrix-heading">Quick reference: logics &amp; engines</h2>
+        <p>Where every operator runs and which <a href="/research#lean">Lean 4 module</a> proves it sound.</p>
       </div>
       <div class="table-card cl-table-wrap">
         <table class="logic-table">
@@ -429,7 +405,6 @@ export function featuresPage(): string {
         </table>
       </div>`,
       }),
-      `<div class="container feat-stack">\n${SECTIONS.map(renderSection).join('\n')}\n</div>`,
       sectionBand({
         labelledBy: 'examples',
         content: `<div class="subpage-sec-head">

@@ -31,8 +31,10 @@ for (const button of document.querySelectorAll('[data-copy]')) {
   });
 }
 
-// 1:1 real-time wall-clock replay animation for the hero benchmark chart:
-// a checker that took 0.136 s finishes in 0.136 s while one that took 49.5 s runs for 49.5 s.
+// Wall-clock replay animation for the hero benchmark chart:
+// Runs exact 1:1 real time for the first 4 seconds (so fast checkers finish in real time),
+// then smoothly accelerates any remaining long-running checkers over 2 more seconds (6 s total)
+// while showing the live time-warp multiplier.
 // Uses SVG presentation attributes (setAttribute) only — 100% strict CSP style-src 'self' compliant.
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const fmtTime = (secs) =>
@@ -41,6 +43,25 @@ const fmtTime = (secs) =>
     : secs >= 100
       ? Math.round(secs).toLocaleString('en-US') + ' s'
       : secs.toFixed(2) + ' s';
+
+const HERO_REALTIME_SECS = 4.0;
+const HERO_WARP_SECS = 2.0;
+
+// Map wall-clock seconds to simulated benchmark seconds with C¹ continuity at t = 4 s:
+// - t <= 4 s (or totalSecs <= 6 s): exact 1:1 wall-clock time.
+// - t in (4 s, 6 s] when totalSecs > 6 s: smooth cubic acceleration from 1× up to finish at 6 s.
+function benchSimState(wallSecs, totalSecs) {
+  const needsWarp = totalSecs > HERO_REALTIME_SECS + HERO_WARP_SECS;
+  if (!needsWarp || wallSecs <= HERO_REALTIME_SECS) {
+    return { simSecs: Math.min(totalSecs, wallSecs), speed: 1 };
+  }
+  const u = Math.min(1, (wallSecs - HERO_REALTIME_SECS) / HERO_WARP_SECS);
+  const rem = totalSecs - HERO_REALTIME_SECS;
+  const extra = rem - HERO_WARP_SECS;
+  const simSecs = Math.min(totalSecs, HERO_REALTIME_SECS + HERO_WARP_SECS * u + extra * u * u * u);
+  const speed = 1 + (3 * extra * u * u) / HERO_WARP_SECS;
+  return { simSecs, speed };
+}
 
 const activeFrames = new WeakMap();
 
@@ -52,7 +73,19 @@ function replayPanel(panel) {
   const rows = [...panel.querySelectorAll('[data-bench-row]')];
   if (rows.length === 0) return;
 
+  const warpPill = panel.querySelector('[data-bench-warp]');
   const totalSecs = Math.max(...rows.map((r) => Number(r.dataset.secs || 0)), 0.001);
+
+  const setWarp = (speed, done) => {
+    if (!warpPill) return;
+    if (done || speed < 1.5) {
+      warpPill.hidden = true;
+      warpPill.textContent = '';
+    } else {
+      warpPill.hidden = false;
+      warpPill.textContent = `⏩ ${Math.round(speed)}×`;
+    }
+  };
 
   const renderAt = (elapsedSecs) => {
     for (const row of rows) {
@@ -75,6 +108,7 @@ function replayPanel(panel) {
   };
 
   if (reducedMotion()) {
+    setWarp(1, true);
     renderAt(totalSecs);
     return;
   }
@@ -82,17 +116,22 @@ function replayPanel(panel) {
   const start = performance.now();
   const tick = (now) => {
     if (panel.hidden) {
+      setWarp(1, true);
       activeFrames.delete(panel);
       return;
     }
-    const elapsedSecs = (now - start) / 1000;
-    renderAt(elapsedSecs);
-    if (elapsedSecs < totalSecs) {
+    const wallSecs = (now - start) / 1000;
+    const { simSecs, speed } = benchSimState(wallSecs, totalSecs);
+    const done = simSecs >= totalSecs;
+    renderAt(simSecs);
+    setWarp(speed, done);
+    if (!done) {
       activeFrames.set(panel, requestAnimationFrame(tick));
     } else {
       activeFrames.delete(panel);
     }
   };
+  setWarp(1, false);
   renderAt(0);
   activeFrames.set(panel, requestAnimationFrame(tick));
 }

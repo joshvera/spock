@@ -365,6 +365,10 @@ describe('spock.leostera.dev worker', () => {
       'tear_spock',
       'turmoil',
     ]) expect(html).toContain(token);
+    expect(html).toContain('class="feat-section" id="types"');
+    expect(html).toContain('class="feat-section is-reversed" id="actions"');
+    expect(html).toContain('<span class="feat-num">01</span>');
+    expect(html).toContain('<span class="feat-num">10</span>');
     expect(handle(new Request('https://spock.leostera.dev/features/'))?.status).toBe(301);
     expect(handle(new Request('https://spock.leostera.dev/features', { method: 'POST' }))?.status).toBe(405);
   });
@@ -459,5 +463,29 @@ describe('spock.leostera.dev worker', () => {
         expect(html).toContain(needle);
       }
     }
+  });
+
+  test('landing hero benchmark replay runs 1:1 for 4s then time-warps remaining work into 2s', async () => {
+    const html = await handle(new Request('https://spock.leostera.dev/'))!.text();
+    expect(html).toContain('data-bench-warp');
+    const js = readFileSync(resolve(import.meta.dir, '../public/site.js'), 'utf8');
+    const fnMatch = js.match(/const HERO_REALTIME_SECS[\s\S]*?function benchSimState[\s\S]*?\n\}/);
+    expect(fnMatch).not.toBeNull();
+    const benchSimState = new Function(`${fnMatch![0]}; return benchSimState;`)() as (
+      wallSecs: number,
+      totalSecs: number,
+    ) => { simSecs: number; speed: number };
+
+    // Short run stays 1:1 real time
+    expect(benchSimState(3.5, 5)).toEqual({ simSecs: 3.5, speed: 1 });
+    // Long 50 s run stays 1:1 through 4 s, smoothly accelerates after 4 s, and finishes at 6 s
+    expect(benchSimState(0.5, 50)).toEqual({ simSecs: 0.5, speed: 1 });
+    expect(benchSimState(4.0, 50)).toEqual({ simSecs: 4.0, speed: 1 });
+    const mid = benchSimState(5.0, 50);
+    expect(mid.simSecs).toBeGreaterThan(5);
+    expect(mid.simSecs).toBeLessThan(50);
+    expect(mid.speed).toBeGreaterThan(10);
+    const end = benchSimState(6.0, 50);
+    expect(end.simSecs).toBe(50);
   });
 });
