@@ -16,6 +16,8 @@ export interface JobRecord {
   wallMs?: number;
   failedSeed?: number | null;
   runnerIds: string[];
+  executionTier?: "tier1-dynamic" | "tier2-container" | "tier2-promoted";
+  promotionReason?: string;
   summary?: string;
   output?: unknown;
 }

@@ -343,6 +343,30 @@ export function JobDetail({
                 {job.spec}
                 {job.testName ? `::${job.testName}` : ""}
               </span>
+              {job.executionTier === "tier1-dynamic" && (
+                <span
+                  title="Executed in containerless Tier-1 Dynamic Worker (zero containers)"
+                  className="px-1.5 py-0.5 rounded border border-teal-200 bg-teal-50 text-teal-800 dark:border-teal-800/60 dark:bg-teal-950/40 dark:text-teal-300 font-mono text-[10px] font-semibold shrink-0"
+                >
+                  Tier-1
+                </span>
+              )}
+              {job.executionTier === "tier2-promoted" && (
+                <span
+                  title={job.promotionReason ?? "Promoted from Tier-1 Dynamic Worker to Tier-2 Container"}
+                  className="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300 font-mono text-[10px] font-semibold shrink-0"
+                >
+                  Promoted → Tier-2
+                </span>
+              )}
+              {job.executionTier === "tier2-container" && (
+                <span
+                  title="Executed in Tier-2 Cloudflare Container"
+                  className="px-1.5 py-0.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[var(--spock-ink-3)] font-mono text-[10px] shrink-0"
+                >
+                  Tier-2
+                </span>
+              )}
             </div>
             <div className="text-[11px] font-mono text-[var(--spock-ink-3)] mt-0.5 flex flex-wrap items-center gap-x-2">
               <span>

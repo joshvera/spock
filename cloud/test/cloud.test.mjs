@@ -2582,4 +2582,186 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
     assert.equal(loaded?.securityTriage?.disclosurePath, "private_advisory");
     assert.deepEqual(loaded?.tags, ["security", "protocol", "safety"]);
   });
+
+  it("Tier-1 Dynamic Worker routing classifies WASI P1 vs Tier-2 and auto-promotes to Container on OOM", async () => {
+    const { classifyCheckTier1, classifyTestTier1, isTier1PromotableError, parseSpockTestBlock } =
+      await import("../src/tier1_dynamic.ts");
+
+    const leaseSpec = `
+model lease { init = S::init; next = S::next; }
+test wasm_rust {
+  model = lease;
+  mode = dst;
+  runtime = wasm;
+  entry = "build/lease.wasm";
+  steps = 30;
+  faults = { drop: 20 };
+}
+test wasm_rust_buggy {
+  ..wasm_rust;
+  args = ["--buggy"];
+  expect = diverges;
+}
+`;
+    const parsed = parseSpockTestBlock(leaseSpec, "wasm_rust_buggy");
+    assert.equal(parsed?.model, "lease");
+    assert.equal(parsed?.mode, "dst");
+    assert.equal(parsed?.runtime, "wasm");
+    assert.deepEqual(parsed?.args, ["--buggy"]);
+    assert.equal(parsed?.expect, "diverges");
+    assert.equal(parsed?.faults.drop, 20);
+
+    const coreWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    const compWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00]);
+    const files = [
+      { path: "lease.spock", hash: "a".repeat(64) },
+      { path: "build/lease.wasm", hash: "b".repeat(64) },
+    ];
+    assert.equal(classifyTestTier1(leaseSpec, "wasm_rust", files, coreWasm).eligible, true);
+    assert.equal(classifyTestTier1(leaseSpec, "wasm_rust", files, compWasm).eligible, false);
+    assert.equal(
+      classifyCheckTier1(leaseSpec, { files: [files[0]], symbolic: false }).eligible,
+      true,
+    );
+    assert.equal(
+      classifyCheckTier1(leaseSpec, { files: [files[0]], symbolic: true }).eligible,
+      false,
+    );
+    assert.equal(isTier1PromotableError("RangeError: WebAssembly.Memory out of memory"), true);
+    assert.equal(isTier1PromotableError("LeaseSafety invariant violated"), false);
+
+    // JobCoordinatorCore: Tier-1 OOM -> automatic Tier-2 Container promotion!
+    const storage = makeMemoryStorage();
+    const events = [];
+    const alarmMap = new Map();
+    const alarmStorage = {
+      put: async (k, v) => { alarmMap.set(k, v); },
+      get: async (k) => alarmMap.get(k),
+      delete: async (k) => alarmMap.delete(k),
+      setAlarm: async () => {},
+      deleteAlarm: async () => {},
+    };
+    await storage.createJob({
+      id: "job-promote-oom",
+      kind: "test",
+      spec: "lease.spock",
+      testName: "wasm_rust",
+      user: "leo@cloudflare.com",
+      shardsRequested: 2,
+      executionTier: "tier1-dynamic",
+    });
+    let tier1Calls = 0;
+    let tier2Calls = 0;
+    const coord = new JobCoordinatorCore({
+      storage,
+      publish: (e) => events.push(e),
+      alarmStorage,
+      dispatchTier1Shard: async (_t1, _body, shard) => {
+        tier1Calls += 1;
+        if (shard.index === 1) {
+          return {
+            ok: false,
+            promotable: true,
+            reason: "RangeError: WebAssembly.Memory out of memory",
+          };
+        }
+        return {
+          ok: true,
+          shard: {
+            shard_index: shard.index,
+            seed_start: shard.seed_start,
+            seed_end: shard.seed_end,
+            elapsed_ms: 12,
+            runner_id: `tier1-dynamic-s${shard.index}`,
+            result: {
+              name: "wasm_rust",
+              spec: "lease.spock",
+              model: "lease",
+              runtime: "wasm",
+              entry: "build/lease.wasm",
+              mode: "dst",
+              expected: "ok",
+              actual: "ok",
+              passed: true,
+              seeds_run: shard.seed_end - shard.seed_start,
+              failed_seed: null,
+              seconds: 0.012,
+              seeds_per_sec: 833,
+              actions_covered: 4,
+              actions_total: 4,
+              fields_covered: 3,
+              fields_total: 3,
+              missing_actions: [],
+              missing_fields: [],
+            },
+          },
+        };
+      },
+      dispatchShard: async (runnerName, req) => {
+        tier2Calls += 1;
+        return Response.json({
+          shard_index: req.seed_start === 0 ? 0 : 1,
+          seed_start: req.seed_start,
+          seed_end: req.seed_end,
+          elapsed_ms: 45,
+          runner_id: runnerName,
+          result: {
+            name: "wasm_rust",
+            spec: "lease.spock",
+            model: "lease",
+            runtime: "wasm",
+            entry: "build/lease.wasm",
+            mode: "dst",
+            expected: "ok",
+            actual: "ok",
+            passed: true,
+            seeds_run: req.seed_end - req.seed_start,
+            failed_seed: null,
+            seconds: 0.045,
+            seeds_per_sec: 222,
+            actions_covered: 4,
+            actions_total: 4,
+            fields_covered: 3,
+            fields_total: 3,
+            missing_actions: [],
+            missing_fields: [],
+          },
+        });
+      },
+    });
+    const out = await coord.run({
+      jobId: "job-promote-oom",
+      body: {
+        files,
+        spec: "lease.spock",
+        test_name: "wasm_rust",
+        seed_start: 0,
+        seed_end: 20,
+      },
+      shards: [
+        { index: 0, seed_start: 0, seed_end: 10 },
+        { index: 1, seed_start: 10, seed_end: 20 },
+      ],
+      effectiveInstanceType: "standard-1",
+      poolTag: "w-11111111-",
+      cwasmSnapId: null,
+      shardTimeoutMs: 30_000,
+      stopOnFail: true,
+      started: Date.now(),
+      tier1: {
+        wasmHash: "b".repeat(64),
+        specHash: "a".repeat(64),
+        specPath: "lease.spock",
+        testConfig: parseSpockTestBlock(leaseSpec, "wasm_rust"),
+      },
+    });
+    assert.equal(out.ok, true);
+    assert.equal(tier1Calls >= 1, true);
+    assert.equal(tier2Calls, 2, "must transparently re-run all shards on Tier-2 Container");
+    assert.equal(out.payload.execution_tier, "tier2-promoted");
+    const finished = await storage.getJob("job-promote-oom");
+    assert.equal(finished?.status, "passed");
+    assert.equal(finished?.executionTier, "tier2-promoted");
+    assert.match(finished?.promotionReason ?? "", /out of memory/i);
+  });
 });

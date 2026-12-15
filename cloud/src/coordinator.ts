@@ -10,12 +10,20 @@ import {
   aggregateTestShards,
   isSemanticFailure,
 } from "./protocol.ts";
-import type { InstanceTypeName, SpockStorage } from "./storage.ts";
+import type { ExecutionTier, InstanceTypeName, SpockStorage } from "./storage.ts";
+import type { ParsedSpockTestConfig } from "./tier1_dynamic.ts";
 
 export interface ShardRange {
   readonly index: number;
   readonly seed_start: number;
   readonly seed_end: number;
+}
+
+export interface Tier1JobMetadata {
+  readonly wasmHash: string;
+  readonly specHash: string;
+  readonly specPath: string;
+  readonly testConfig: ParsedSpockTestConfig;
 }
 
 export interface CoordinatedJobInput {
@@ -28,6 +36,8 @@ export interface CoordinatedJobInput {
   readonly shardTimeoutMs: number;
   readonly stopOnFail: boolean;
   readonly started: number;
+  readonly tier1?: Tier1JobMetadata;
+  readonly tier1SkipReason?: string;
 }
 
 export interface CoordinatorOutcome {
@@ -53,6 +63,15 @@ export interface CoordinatorDeps {
     shardReq: TestShardRequest,
     signal: AbortSignal,
   ) => Promise<Response>;
+  readonly dispatchTier1Shard?: (
+    tier1: Tier1JobMetadata,
+    body: CloudTestRequest,
+    shard: ShardRange,
+    signal: AbortSignal,
+  ) => Promise<
+    | { readonly ok: true; readonly shard: ShardResponse }
+    | { readonly ok: false; readonly promotable: boolean; readonly reason: string }
+  >;
 }
 
 export class JobCoordinatorCore {
@@ -115,94 +134,220 @@ export class JobCoordinatorCore {
     await this.deps.alarmStorage.setAlarm(watchdogAt);
 
     let stoppedEarly = false;
-    const completed: ShardResponse[] = [];
-    const errors: string[] = [];
+    let completed: ShardResponse[] = [];
+    let errors: string[] = [];
+    let executionTier: ExecutionTier = "tier2-container";
+    let promotionReason: string | undefined;
 
     try {
-      await Promise.all(
-        shards.map(async (shard) => {
-          if (controller.signal.aborted) return;
-          const curJob = await this.deps.storage.getJob(jobId);
-          if (curJob?.status === "cancelled") {
-            controller.abort(new Error(curJob.summary ?? "cancelled"));
-            return;
-          }
-          const runnerName = `shard-${effectiveInstanceType}-${poolTag}${shard.index}`;
-          const shardReq: TestShardRequest = {
-            files: body.files,
-            spec: body.spec,
-            test_name: body.test_name,
-            seed_start: shard.seed_start,
-            seed_end: shard.seed_end,
-            steps: body.steps,
-            root: body.root,
-            single_seed: body.single_seed && shards.length === 1,
-            instance_type: effectiveInstanceType,
-            shard_timeout_ms: shardTimeoutMs,
-            ...(body.snapshot_id ? { snapshot_id: body.snapshot_id } : {}),
-            ...(cwasmSnapId ? { cwasm_snapshot_id: cwasmSnapId } : {}),
-            ...(Array.isArray(body.entry_bins) && body.entry_bins.length > 0
-              ? { entry_bins: body.entry_bins }
-              : {}),
-          };
+      let runTier2 = true;
+      if (input.tier1 && this.deps.dispatchTier1Shard) {
+        executionTier = "tier1-dynamic";
+        const tier1Meta = input.tier1;
+        const dispatchT1 = this.deps.dispatchTier1Shard;
+        await this.log(
+          jobId,
+          "info",
+          "tier1-dynamic",
+          `routing ${shards.length} shard(s) to Tier-1 Dynamic Workers (core WASI P1 <= 16 MiB, zero containers)`,
+        );
+        const t1Controller = new AbortController();
+        const onParentCancel = () => t1Controller.abort(controller.signal.reason);
+        controller.signal.addEventListener("abort", onParentCancel, { once: true });
+        let promoted: string | null = null;
+
+        try {
+          await Promise.all(
+            shards.map(async (shard) => {
+              if (t1Controller.signal.aborted || controller.signal.aborted) return;
+              const curJob = await this.deps.storage.getJob(jobId);
+              if (curJob?.status === "cancelled") {
+                controller.abort(new Error(curJob.summary ?? "cancelled"));
+                return;
+              }
+              const shardAc = new AbortController();
+              const onT1Abort = () => shardAc.abort(t1Controller.signal.reason);
+              t1Controller.signal.addEventListener("abort", onT1Abort, { once: true });
+              const t1Timer = setTimeout(() => {
+                shardAc.abort(
+                  new Error(`tier1 shard timed out after ${Math.min(shardTimeoutMs, 240_000)}ms`),
+                );
+              }, Math.min(shardTimeoutMs, 240_000));
+              if (typeof (t1Timer as unknown as { unref?: () => void }).unref === "function") {
+                (t1Timer as unknown as { unref: () => void }).unref();
+              }
+              try {
+                const res = await dispatchT1(tier1Meta, body, shard, shardAc.signal);
+                if (t1Controller.signal.aborted || controller.signal.aborted) return;
+                if (!res.ok) {
+                  if (res.promotable) {
+                    if (!promoted) {
+                      promoted = `shard ${shard.index}: ${res.reason}`;
+                      t1Controller.abort(new Error(promoted));
+                    }
+                    return;
+                  }
+                  errors.push(`tier1 shard ${shard.index}: ${res.reason}`);
+                  await this.log(jobId, "error", `tier1-dynamic-s${shard.index}`, res.reason);
+                  return;
+                }
+                completed.push(res.shard);
+                await this.deps.storage.updateJobProgress(jobId, {
+                  shardsCompleted: completed.length,
+                  runnerIds: completed.map((s) => s.runner_id),
+                  executionTier: "tier1-dynamic",
+                });
+                const updatedJob = await this.deps.storage.getJob(jobId);
+                if (updatedJob) this.deps.publish({ type: "job:updated", job: updatedJob });
+                await this.log(
+                  jobId,
+                  isSemanticFailure(res.shard.result) ? "warn" : "info",
+                  res.shard.runner_id,
+                  `shard [${shard.seed_start}, ${shard.seed_end}) -> ${res.shard.result.actual} (${res.shard.result.seeds_run} seeds in ${res.shard.elapsed_ms}ms${res.shard.result.failed_seed !== null ? `, failed_seed=${res.shard.result.failed_seed}` : ""})`,
+                );
+                if (stopOnFail && isSemanticFailure(res.shard.result)) {
+                  stoppedEarly = true;
+                  t1Controller.abort();
+                }
+              } catch (err) {
+                if (!t1Controller.signal.aborted && !controller.signal.aborted) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  if (!promoted) {
+                    promoted = `shard ${shard.index}: ${msg}`;
+                    t1Controller.abort(new Error(promoted));
+                  }
+                }
+              } finally {
+                clearTimeout(t1Timer);
+                t1Controller.signal.removeEventListener("abort", onT1Abort);
+              }
+            }),
+          );
+        } finally {
+          controller.signal.removeEventListener("abort", onParentCancel);
+        }
+
+        if (promoted && !controller.signal.aborted) {
+          executionTier = "tier2-promoted";
+          promotionReason = promoted;
+          completed = [];
+          errors = [];
+          stoppedEarly = false;
           await this.log(
             jobId,
-            "info",
-            runnerName,
-            `dispatching seeds [${shard.seed_start}, ${shard.seed_end}) on ${effectiveInstanceType}${body.snapshot_id ? ` snapshot=${body.snapshot_id.slice(0, 12)}` : ""}${cwasmSnapId ? ` cwasm=${cwasmSnapId.slice(0, 12)}` : ""}`,
+            "warn",
+            "coordinator",
+            `[tier1 -> tier2] ${promoted}; automatically promoting job to Tier-2 Container (SpockRunner)`,
           );
-          const shardAc = new AbortController();
-          const onParentAbort = () => shardAc.abort(controller.signal.reason);
-          if (controller.signal.aborted) {
-            shardAc.abort(controller.signal.reason);
-          } else {
-            controller.signal.addEventListener("abort", onParentAbort, { once: true });
-          }
-          const shardTimer = setTimeout(() => {
-            shardAc.abort(new Error(`shard timed out after ${shardTimeoutMs}ms`));
-          }, shardTimeoutMs);
-          if (typeof (shardTimer as unknown as { unref?: () => void }).unref === "function") {
-            (shardTimer as unknown as { unref: () => void }).unref();
-          }
-          try {
-            const res = await this.deps.dispatchShard(runnerName, shardReq, shardAc.signal);
-            if (!res.ok) {
-              const text = await res.text();
-              errors.push(`shard ${shard.index}: runner HTTP ${res.status}: ${text}`);
-              await this.log(jobId, "error", runnerName, `HTTP ${res.status}: ${text}`);
+          await this.deps.storage.updateJobProgress(jobId, {
+            shardsCompleted: 0,
+            runnerIds: [],
+            executionTier: "tier2-promoted",
+            promotionReason: promoted,
+          });
+          const promotedJob = await this.deps.storage.getJob(jobId);
+          if (promotedJob) this.deps.publish({ type: "job:updated", job: promotedJob });
+          runTier2 = true;
+        } else {
+          runTier2 = false;
+        }
+      } else if (input.tier1SkipReason) {
+        await this.log(
+          jobId,
+          "info",
+          "coordinator",
+          `routing to Tier-2 container: ${input.tier1SkipReason}`,
+        );
+      }
+
+      if (runTier2) {
+        await Promise.all(
+          shards.map(async (shard) => {
+            if (controller.signal.aborted) return;
+            const curJob = await this.deps.storage.getJob(jobId);
+            if (curJob?.status === "cancelled") {
+              controller.abort(new Error(curJob.summary ?? "cancelled"));
               return;
             }
-            const data = (await res.json()) as ShardResponse;
-            if (controller.signal.aborted) return;
-            completed.push(data);
-            await this.deps.storage.updateJobProgress(jobId, {
-              shardsCompleted: completed.length,
-              runnerIds: completed.map((s) => s.runner_id),
-            });
-            const updatedJob = await this.deps.storage.getJob(jobId);
-            if (updatedJob) this.deps.publish({ type: "job:updated", job: updatedJob });
+            const runnerName = `shard-${effectiveInstanceType}-${poolTag}${shard.index}`;
+            const shardReq: TestShardRequest = {
+              files: body.files,
+              spec: body.spec,
+              test_name: body.test_name,
+              seed_start: shard.seed_start,
+              seed_end: shard.seed_end,
+              steps: body.steps,
+              root: body.root,
+              single_seed: body.single_seed && shards.length === 1,
+              instance_type: effectiveInstanceType,
+              shard_timeout_ms: shardTimeoutMs,
+              ...(body.snapshot_id ? { snapshot_id: body.snapshot_id } : {}),
+              ...(cwasmSnapId ? { cwasm_snapshot_id: cwasmSnapId } : {}),
+              ...(Array.isArray(body.entry_bins) && body.entry_bins.length > 0
+                ? { entry_bins: body.entry_bins }
+                : {}),
+            };
             await this.log(
               jobId,
-              isSemanticFailure(data.result) ? "warn" : "info",
-              data.runner_id,
-              `shard [${shard.seed_start}, ${shard.seed_end}) -> ${data.result.actual} (${data.result.seeds_run} seeds in ${data.elapsed_ms}ms${data.result.failed_seed !== null ? `, failed_seed=${data.result.failed_seed}` : ""})`,
+              "info",
+              runnerName,
+              `dispatching seeds [${shard.seed_start}, ${shard.seed_end}) on ${effectiveInstanceType}${body.snapshot_id ? ` snapshot=${body.snapshot_id.slice(0, 12)}` : ""}${cwasmSnapId ? ` cwasm=${cwasmSnapId.slice(0, 12)}` : ""}`,
             );
-            if (stopOnFail && isSemanticFailure(data.result)) {
-              stoppedEarly = true;
-              controller.abort();
+            const shardAc = new AbortController();
+            const onParentAbort = () => shardAc.abort(controller.signal.reason);
+            if (controller.signal.aborted) {
+              shardAc.abort(controller.signal.reason);
+            } else {
+              controller.signal.addEventListener("abort", onParentAbort, { once: true });
             }
-          } catch (err) {
-            if (!controller.signal.aborted) {
-              const msg = err instanceof Error ? err.message : String(err);
-              errors.push(`shard ${shard.index}: ${msg}`);
-              await this.log(jobId, "error", runnerName, msg);
+            const shardTimer = setTimeout(() => {
+              shardAc.abort(new Error(`shard timed out after ${shardTimeoutMs}ms`));
+            }, shardTimeoutMs);
+            if (typeof (shardTimer as unknown as { unref?: () => void }).unref === "function") {
+              (shardTimer as unknown as { unref: () => void }).unref();
             }
-          } finally {
-            clearTimeout(shardTimer);
-            controller.signal.removeEventListener("abort", onParentAbort);
-          }
-        }),
-      );
+            try {
+              const res = await this.deps.dispatchShard(runnerName, shardReq, shardAc.signal);
+              if (!res.ok) {
+                const text = await res.text();
+                errors.push(`shard ${shard.index}: runner HTTP ${res.status}: ${text}`);
+                await this.log(jobId, "error", runnerName, `HTTP ${res.status}: ${text}`);
+                return;
+              }
+              const data = (await res.json()) as ShardResponse;
+              if (controller.signal.aborted) return;
+              completed.push(data);
+              await this.deps.storage.updateJobProgress(jobId, {
+                shardsCompleted: completed.length,
+                runnerIds: completed.map((s) => s.runner_id),
+                executionTier,
+                ...(promotionReason ? { promotionReason } : {}),
+              });
+              const updatedJob = await this.deps.storage.getJob(jobId);
+              if (updatedJob) this.deps.publish({ type: "job:updated", job: updatedJob });
+              await this.log(
+                jobId,
+                isSemanticFailure(data.result) ? "warn" : "info",
+                data.runner_id,
+                `shard [${shard.seed_start}, ${shard.seed_end}) -> ${data.result.actual} (${data.result.seeds_run} seeds in ${data.elapsed_ms}ms${data.result.failed_seed !== null ? `, failed_seed=${data.result.failed_seed}` : ""})`,
+              );
+              if (stopOnFail && isSemanticFailure(data.result)) {
+                stoppedEarly = true;
+                controller.abort();
+              }
+            } catch (err) {
+              if (!controller.signal.aborted) {
+                const msg = err instanceof Error ? err.message : String(err);
+                errors.push(`shard ${shard.index}: ${msg}`);
+                await this.log(jobId, "error", runnerName, msg);
+              }
+            } finally {
+              clearTimeout(shardTimer);
+              controller.signal.removeEventListener("abort", onParentAbort);
+            }
+          }),
+        );
+      }
 
       const wallMs = Date.now() - started;
       const latestJob = await this.deps.storage.getJob(jobId);
@@ -224,6 +369,8 @@ export class JobCoordinatorCore {
           shardsCompleted: 0,
           wallMs,
           runnerIds: [],
+          executionTier,
+          ...(promotionReason ? { promotionReason } : {}),
           summary: msg,
           output: { error: msg } as unknown as JsonValue,
         });
@@ -232,13 +379,20 @@ export class JobCoordinatorCore {
       }
 
       const aggregated = aggregateTestShards(body, completed, shards.length, stoppedEarly, wallMs);
-      const fullPayload = { ...aggregated, job_id: jobId };
+      const fullPayload = {
+        ...aggregated,
+        job_id: jobId,
+        execution_tier: executionTier,
+        ...(promotionReason ? { promotion_reason: promotionReason } : {}),
+      };
       const finished = await this.deps.storage.finishJob(jobId, {
         status: aggregated.result.passed ? "passed" : "failed",
         shardsCompleted: completed.length,
         wallMs,
         runnerIds: completed.map((s) => s.runner_id),
         failedSeed: aggregated.result.failed_seed,
+        executionTier,
+        ...(promotionReason ? { promotionReason } : {}),
         summary: `${aggregated.result.actual} (${aggregated.result.seeds_run} seeds, ${aggregated.result.actions_covered}/${aggregated.result.actions_total} actions)`,
         output: fullPayload as unknown as JsonValue,
       });
