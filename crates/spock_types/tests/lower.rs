@@ -1486,3 +1486,125 @@ fn quantifying_over_seq_suggests_index_binder() {
     assert!(err.message.contains("`in` takes a set"), "got: {}", err.message);
     assert!(err.message.contains("0..seq.len()"), "got: {}", err.message);
 }
+
+#[test]
+fn deep_use_chain_and_diamond_use_issue_8() {
+    use spock_syntax::{FileIdentity, FileIdentityError, Files};
+    use std::collections::HashMap;
+
+    struct MemFiles(HashMap<String, String>);
+    impl Files for MemFiles {
+        fn read(&self, path: &str) -> Result<String, String> {
+            self.0.get(path).cloned().ok_or_else(|| format!("not found: {path}"))
+        }
+        fn identity(&self, path: &str) -> Result<FileIdentity, FileIdentityError> {
+            if path == "root" || self.0.contains_key(path) {
+                Ok(FileIdentity::lexical(path))
+            } else {
+                Err(FileIdentityError::Canonicalize {
+                    path: std::path::PathBuf::from(path),
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+                })
+            }
+        }
+    }
+
+    // 1) Diamond `use`: `main` uses `types` and `net`; `net` uses `types`.
+    let mut diamond = HashMap::new();
+    diamond.insert(
+        "root/types.spock".to_owned(),
+        "struct Msg { v: 0..=1 }\nfn flip(m: Msg) -> Msg { Msg { v: 1 - m.v } }\n".to_owned(),
+    );
+    diamond.insert(
+        "root/net.spock".to_owned(),
+        "use types;\nfn send(m: types::Msg) -> types::Msg { types::flip(m) }\n".to_owned(),
+    );
+    let main_src = "
+        use types;
+        use net;
+        struct State { m: types::Msg }
+        impl State {
+            action init() -> State { State { m: types::Msg { v: 0 } } }
+            action next(self) -> State { Self { m: net::send(self.m) } }
+        }
+        model m { init = State::init; next = State::next; }
+    ";
+    diamond.insert("root/main.spock".to_owned(), main_src.to_owned());
+    spock_types::load_all_with("root/main.spock", main_src, Some("m"), &MemFiles(diamond))
+        .expect("diamond use shares parameter-free types");
+
+    // 2) Deep 300-module parameterized `use` chain on a tiny 256 KiB stack (iterative `read_graph`
+    // + bounded prefix length).
+    const DEPTH: usize = 300;
+    let mut chain = HashMap::new();
+    chain.insert(
+        format!("root/m{DEPTH}.spock"),
+        "const K: Int;\nfn val() -> Int { K }\n".to_owned(),
+    );
+    for i in (1..DEPTH).rev() {
+        chain.insert(
+            format!("root/m{i}.spock"),
+            format!(
+                "const K: Int;\nuse m{} {{ const K = K; }}\nfn val() -> Int {{ m{}::val() }}\n",
+                i + 1,
+                i + 1
+            ),
+        );
+    }
+    let entry_src = "
+        use m1 { const K = 1; }
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: m1::val() } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }
+    ";
+    chain.insert("root/entry.spock".to_owned(), entry_src.to_owned());
+
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let program = spock_types::load_all_with(
+                "root/entry.spock",
+                entry_src,
+                Some("m"),
+                &MemFiles(chain),
+            )
+            .expect("300-deep parameterized use chain lowers iteratively");
+            // Prefix length stays bounded instead of growing O(depth^2).
+            let max_const_name = program.consts.iter().map(|c| c.name.len()).max().unwrap_or(0);
+            assert!(
+                max_const_name < 200,
+                "expected bounded prefix length, got max const name len {max_const_name}"
+            );
+        })
+        .expect("spawn thread")
+        .join()
+        .expect("deep use chain succeeded without stack overflow");
+}
+
+#[test]
+fn deep_const_dependency_chain_orders_iteratively_issue_9() {
+    let mut src = String::from("const C0: Int = 0;\n");
+    for i in 1..=600 {
+        src.push_str(&format!("const C{i}: Int = C{} + 1;\n", i - 1));
+    }
+    src.push_str(
+        "struct State { x: Int }\n\
+         impl State {\n\
+             action init() -> State { State { x: C600 } }\n\
+             action next(self) -> State { self }\n\
+         }\n\
+         model m { init = State::init; next = State::next; }\n",
+    );
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            spock_types::load("consts.spock", &src, Some("m"))
+                .expect("600-deep const chain orders iteratively");
+        })
+        .expect("spawn thread")
+        .join()
+        .expect("deep const chain ordered without stack overflow");
+}

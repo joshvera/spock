@@ -345,11 +345,17 @@ pub enum Domain {
     Type(Ty),
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Ty,
     pub span: Span,
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        clone_expr_iter(self)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1390,6 +1396,461 @@ pub fn drop_step(step: Step) {
     drain(vec![DropItem::Step(step)]);
 }
 
+/// Drops `expr` in a loop without call-stack recursion.
+pub fn drop_expr(expr: Expr) {
+    drain(vec![DropItem::Expr(expr)]);
+}
+
+/// Clones an [`Expr`] iteratively without call-stack recursion (issue #9).
+///
+/// Deeply nested expression trees (e.g. 10,000+ chained binary ops or `let`s) would overflow
+/// a thread stack or WebKit Worker stack under a derived recursive `Clone`.
+fn clone_expr_iter(root: &Expr) -> Expr {
+    enum DomainShape {
+        Type(Ty),
+        Set,
+    }
+    enum PathStepShape {
+        Field(u32),
+        Component(u32),
+        Index,
+    }
+    enum Build<'a> {
+        Field(u32),
+        Component(u32),
+        Index,
+        Unary(UnOp),
+        Binary(BinOp),
+        Builtin(Builtin, usize),
+        Call(FnId, usize),
+        If,
+        Match { patterns: Vec<&'a Pattern> },
+        Let(LocalId),
+        Struct(TypeId, usize),
+        Ctor(TypeId, u32, usize),
+        Tuple(usize),
+        Set(usize),
+        Seq(usize),
+        Map(usize),
+        Update { step_shapes: Vec<Vec<PathStepShape>> },
+        Quant { exists: bool, binders: Vec<(LocalId, DomainShape)> },
+        Choose { local: LocalId, domain: DomainShape },
+        SetOf { binders: Vec<(LocalId, DomainShape)>, has_filter: bool },
+        MapOf { local: LocalId, domain: DomainShape },
+        Enabled(ActionId, usize),
+    }
+    enum Task<'a> {
+        Visit(&'a Expr),
+        Assemble { build: Build<'a>, ty: Ty, span: Span },
+    }
+
+    fn push_domain<'a>(tasks: &mut Vec<Task<'a>>, domain: &'a Domain) -> DomainShape {
+        match domain {
+            Domain::Type(ty) => DomainShape::Type(*ty),
+            Domain::Set(e) => {
+                tasks.push(Task::Visit(e));
+                DomainShape::Set
+            }
+        }
+    }
+
+    let mut tasks: Vec<Task<'_>> = vec![Task::Visit(root)];
+    let mut out: Vec<Expr> = Vec::new();
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Visit(e) => {
+                let ty = e.ty;
+                let span = e.span;
+                match &e.kind {
+                    ExprKind::Bool(v) => out.push(Expr { kind: ExprKind::Bool(*v), ty, span }),
+                    ExprKind::Int(v) => out.push(Expr { kind: ExprKind::Int(*v), ty, span }),
+                    ExprKind::Atom(id, idx) => {
+                        out.push(Expr { kind: ExprKind::Atom(*id, *idx), ty, span })
+                    }
+                    ExprKind::Const(id) => out.push(Expr { kind: ExprKind::Const(*id), ty, span }),
+                    ExprKind::Local(id) => out.push(Expr { kind: ExprKind::Local(*id), ty, span }),
+                    ExprKind::BitVec(v) => out.push(Expr { kind: ExprKind::BitVec(*v), ty, span }),
+                    ExprKind::Float(v) => out.push(Expr { kind: ExprKind::Float(*v), ty, span }),
+                    ExprKind::Rational(v) => {
+                        out.push(Expr { kind: ExprKind::Rational(*v), ty, span })
+                    }
+                    ExprKind::Char(v) => out.push(Expr { kind: ExprKind::Char(*v), ty, span }),
+                    ExprKind::Str(s) => out.push(Expr { kind: ExprKind::Str(s.clone()), ty, span }),
+                    ExprKind::Field(inner, idx) => {
+                        tasks.push(Task::Assemble { build: Build::Field(*idx), ty, span });
+                        tasks.push(Task::Visit(inner));
+                    }
+                    ExprKind::Component(inner, idx) => {
+                        tasks.push(Task::Assemble { build: Build::Component(*idx), ty, span });
+                        tasks.push(Task::Visit(inner));
+                    }
+                    ExprKind::Index(a, b) => {
+                        tasks.push(Task::Assemble { build: Build::Index, ty, span });
+                        tasks.push(Task::Visit(b));
+                        tasks.push(Task::Visit(a));
+                    }
+                    ExprKind::Unary(op, inner) => {
+                        tasks.push(Task::Assemble { build: Build::Unary(*op), ty, span });
+                        tasks.push(Task::Visit(inner));
+                    }
+                    ExprKind::Binary(op, a, b) => {
+                        tasks.push(Task::Assemble { build: Build::Binary(*op), ty, span });
+                        tasks.push(Task::Visit(b));
+                        tasks.push(Task::Visit(a));
+                    }
+                    ExprKind::Builtin(b, args) => {
+                        tasks.push(Task::Assemble {
+                            build: Build::Builtin(*b, args.len()),
+                            ty,
+                            span,
+                        });
+                        for a in args.iter().rev() {
+                            tasks.push(Task::Visit(a));
+                        }
+                    }
+                    ExprKind::Call(f, args) => {
+                        tasks.push(Task::Assemble { build: Build::Call(*f, args.len()), ty, span });
+                        for a in args.iter().rev() {
+                            tasks.push(Task::Visit(a));
+                        }
+                    }
+                    ExprKind::If { cond, then, otherwise } => {
+                        tasks.push(Task::Assemble { build: Build::If, ty, span });
+                        tasks.push(Task::Visit(otherwise));
+                        tasks.push(Task::Visit(then));
+                        tasks.push(Task::Visit(cond));
+                    }
+                    ExprKind::Match { scrutinee, arms } => {
+                        let patterns = arms.iter().map(|(p, _)| p).collect();
+                        tasks.push(Task::Assemble { build: Build::Match { patterns }, ty, span });
+                        for (_, body) in arms.iter().rev() {
+                            tasks.push(Task::Visit(body));
+                        }
+                        tasks.push(Task::Visit(scrutinee));
+                    }
+                    ExprKind::Let { local, value, body } => {
+                        tasks.push(Task::Assemble { build: Build::Let(*local), ty, span });
+                        tasks.push(Task::Visit(body));
+                        tasks.push(Task::Visit(value));
+                    }
+                    ExprKind::Struct(id, fields) => {
+                        tasks.push(Task::Assemble {
+                            build: Build::Struct(*id, fields.len()),
+                            ty,
+                            span,
+                        });
+                        for f in fields.iter().rev() {
+                            tasks.push(Task::Visit(f));
+                        }
+                    }
+                    ExprKind::Ctor(id, idx, fields) => {
+                        tasks.push(Task::Assemble {
+                            build: Build::Ctor(*id, *idx, fields.len()),
+                            ty,
+                            span,
+                        });
+                        for f in fields.iter().rev() {
+                            tasks.push(Task::Visit(f));
+                        }
+                    }
+                    ExprKind::Tuple(items) => {
+                        tasks.push(Task::Assemble { build: Build::Tuple(items.len()), ty, span });
+                        for item in items.iter().rev() {
+                            tasks.push(Task::Visit(item));
+                        }
+                    }
+                    ExprKind::Set(items) => {
+                        tasks.push(Task::Assemble { build: Build::Set(items.len()), ty, span });
+                        for item in items.iter().rev() {
+                            tasks.push(Task::Visit(item));
+                        }
+                    }
+                    ExprKind::Seq(items) => {
+                        tasks.push(Task::Assemble { build: Build::Seq(items.len()), ty, span });
+                        for item in items.iter().rev() {
+                            tasks.push(Task::Visit(item));
+                        }
+                    }
+                    ExprKind::Map(entries) => {
+                        tasks.push(Task::Assemble { build: Build::Map(entries.len()), ty, span });
+                        for (k, v) in entries.iter().rev() {
+                            tasks.push(Task::Visit(v));
+                            tasks.push(Task::Visit(k));
+                        }
+                    }
+                    ExprKind::Update { base, updates } => {
+                        let mut step_shapes = Vec::with_capacity(updates.len());
+                        for (path, _) in updates {
+                            let shapes = path
+                                .iter()
+                                .map(|s| match s {
+                                    PathStep::Field(i) => PathStepShape::Field(*i),
+                                    PathStep::Component(i) => PathStepShape::Component(*i),
+                                    PathStep::Index(_) => PathStepShape::Index,
+                                })
+                                .collect();
+                            step_shapes.push(shapes);
+                        }
+                        tasks.push(Task::Assemble {
+                            build: Build::Update { step_shapes },
+                            ty,
+                            span,
+                        });
+                        for (path, val) in updates.iter().rev() {
+                            tasks.push(Task::Visit(val));
+                            for step in path.iter().rev() {
+                                if let PathStep::Index(idx) = step {
+                                    tasks.push(Task::Visit(idx));
+                                }
+                            }
+                        }
+                        tasks.push(Task::Visit(base));
+                    }
+                    ExprKind::Quant { exists, binders, body } => {
+                        let mut shapes = Vec::with_capacity(binders.len());
+                        let mut child_tasks = Vec::new();
+                        for (local, domain) in binders {
+                            shapes.push((*local, push_domain(&mut child_tasks, domain)));
+                        }
+                        tasks.push(Task::Assemble {
+                            build: Build::Quant { exists: *exists, binders: shapes },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(body));
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::Choose { local, domain, body } => {
+                        let mut child_tasks = Vec::new();
+                        let dom_shape = push_domain(&mut child_tasks, domain);
+                        tasks.push(Task::Assemble {
+                            build: Build::Choose { local: *local, domain: dom_shape },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(body));
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::SetOf { binders, filter, value } => {
+                        let mut shapes = Vec::with_capacity(binders.len());
+                        let mut child_tasks = Vec::new();
+                        for (local, domain) in binders {
+                            shapes.push((*local, push_domain(&mut child_tasks, domain)));
+                        }
+                        tasks.push(Task::Assemble {
+                            build: Build::SetOf { binders: shapes, has_filter: filter.is_some() },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(value));
+                        if let Some(f) = filter {
+                            tasks.push(Task::Visit(f));
+                        }
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::MapOf { local, domain, value } => {
+                        let mut child_tasks = Vec::new();
+                        let dom_shape = push_domain(&mut child_tasks, domain);
+                        tasks.push(Task::Assemble {
+                            build: Build::MapOf { local: *local, domain: dom_shape },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(value));
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::Enabled(a, args) => {
+                        tasks.push(Task::Assemble {
+                            build: Build::Enabled(*a, args.len()),
+                            ty,
+                            span,
+                        });
+                        for arg in args.iter().rev() {
+                            tasks.push(Task::Visit(arg));
+                        }
+                    }
+                }
+            }
+            Task::Assemble { build, ty, span } => {
+                let kind = match build {
+                    Build::Field(idx) => ExprKind::Field(Box::new(out.pop().expect("field")), idx),
+                    Build::Component(idx) => {
+                        ExprKind::Component(Box::new(out.pop().expect("component")), idx)
+                    }
+                    Build::Index => {
+                        let b = out.pop().expect("index b");
+                        let a = out.pop().expect("index a");
+                        ExprKind::Index(Box::new(a), Box::new(b))
+                    }
+                    Build::Unary(op) => ExprKind::Unary(op, Box::new(out.pop().expect("unary"))),
+                    Build::Binary(op) => {
+                        let b = out.pop().expect("bin b");
+                        let a = out.pop().expect("bin a");
+                        ExprKind::Binary(op, Box::new(a), Box::new(b))
+                    }
+                    Build::Builtin(b, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Builtin(b, out.drain(start..).collect())
+                    }
+                    Build::Call(f, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Call(f, out.drain(start..).collect())
+                    }
+                    Build::If => {
+                        let otherwise = out.pop().expect("if else");
+                        let then = out.pop().expect("if then");
+                        let cond = out.pop().expect("if cond");
+                        ExprKind::If {
+                            cond: Box::new(cond),
+                            then: Box::new(then),
+                            otherwise: Box::new(otherwise),
+                        }
+                    }
+                    Build::Match { patterns } => {
+                        let n = patterns.len();
+                        let start = out.len() - n;
+                        let bodies: Vec<Expr> = out.drain(start..).collect();
+                        let scrutinee = out.pop().expect("match scrutinee");
+                        let arms = patterns.into_iter().cloned().zip(bodies).collect();
+                        ExprKind::Match { scrutinee: Box::new(scrutinee), arms }
+                    }
+                    Build::Let(local) => {
+                        let body = out.pop().expect("let body");
+                        let value = out.pop().expect("let value");
+                        ExprKind::Let { local, value: Box::new(value), body: Box::new(body) }
+                    }
+                    Build::Struct(id, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Struct(id, out.drain(start..).collect())
+                    }
+                    Build::Ctor(id, idx, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Ctor(id, idx, out.drain(start..).collect())
+                    }
+                    Build::Tuple(n) => {
+                        let start = out.len() - n;
+                        ExprKind::Tuple(out.drain(start..).collect())
+                    }
+                    Build::Set(n) => {
+                        let start = out.len() - n;
+                        ExprKind::Set(out.drain(start..).collect())
+                    }
+                    Build::Seq(n) => {
+                        let start = out.len() - n;
+                        ExprKind::Seq(out.drain(start..).collect())
+                    }
+                    Build::Map(n) => {
+                        let start = out.len() - 2 * n;
+                        let mut flat = out.drain(start..);
+                        let mut entries = Vec::with_capacity(n);
+                        while let (Some(k), Some(v)) = (flat.next(), flat.next()) {
+                            entries.push((k, v));
+                        }
+                        ExprKind::Map(entries)
+                    }
+                    Build::Update { step_shapes } => {
+                        let expr_count: usize = step_shapes
+                            .iter()
+                            .map(|ps| {
+                                1 + ps.iter().filter(|s| matches!(s, PathStepShape::Index)).count()
+                            })
+                            .sum();
+                        let start = out.len() - expr_count;
+                        let mut iter = out.drain(start..);
+                        let mut updates = Vec::with_capacity(step_shapes.len());
+                        for shapes in step_shapes {
+                            let mut path = Vec::with_capacity(shapes.len());
+                            for s in shapes {
+                                path.push(match s {
+                                    PathStepShape::Field(i) => PathStep::Field(i),
+                                    PathStepShape::Component(i) => PathStep::Component(i),
+                                    PathStepShape::Index => {
+                                        PathStep::Index(iter.next().expect("update index"))
+                                    }
+                                });
+                            }
+                            let val = iter.next().expect("update value");
+                            updates.push((path, val));
+                        }
+                        drop(iter);
+                        let base = out.pop().expect("update base");
+                        ExprKind::Update { base: Box::new(base), updates }
+                    }
+                    Build::Quant { exists, binders: shapes } => {
+                        let body = out.pop().expect("quant body");
+                        let set_count =
+                            shapes.iter().filter(|(_, d)| matches!(d, DomainShape::Set)).count();
+                        let start = out.len() - set_count;
+                        let mut iter = out.drain(start..);
+                        let binders = shapes
+                            .into_iter()
+                            .map(|(local, d)| {
+                                let dom = match d {
+                                    DomainShape::Type(ty) => Domain::Type(ty),
+                                    DomainShape::Set => {
+                                        Domain::Set(iter.next().expect("quant domain"))
+                                    }
+                                };
+                                (local, dom)
+                            })
+                            .collect();
+                        ExprKind::Quant { exists, binders, body: Box::new(body) }
+                    }
+                    Build::Choose { local, domain } => {
+                        let body = out.pop().expect("choose body");
+                        let domain = match domain {
+                            DomainShape::Type(ty) => Domain::Type(ty),
+                            DomainShape::Set => Domain::Set(out.pop().expect("choose domain")),
+                        };
+                        ExprKind::Choose { local, domain: Box::new(domain), body: Box::new(body) }
+                    }
+                    Build::SetOf { binders: shapes, has_filter } => {
+                        let value = out.pop().expect("set_of value");
+                        let filter = if has_filter {
+                            Some(Box::new(out.pop().expect("set_of filter")))
+                        } else {
+                            None
+                        };
+                        let set_count =
+                            shapes.iter().filter(|(_, d)| matches!(d, DomainShape::Set)).count();
+                        let start = out.len() - set_count;
+                        let mut iter = out.drain(start..);
+                        let binders = shapes
+                            .into_iter()
+                            .map(|(local, d)| {
+                                let dom = match d {
+                                    DomainShape::Type(ty) => Domain::Type(ty),
+                                    DomainShape::Set => {
+                                        Domain::Set(iter.next().expect("set_of domain"))
+                                    }
+                                };
+                                (local, dom)
+                            })
+                            .collect();
+                        ExprKind::SetOf { binders, filter, value: Box::new(value) }
+                    }
+                    Build::MapOf { local, domain } => {
+                        let value = out.pop().expect("map_of value");
+                        let domain = match domain {
+                            DomainShape::Type(ty) => Domain::Type(ty),
+                            DomainShape::Set => Domain::Set(out.pop().expect("map_of domain")),
+                        };
+                        ExprKind::MapOf { local, domain: Box::new(domain), value: Box::new(value) }
+                    }
+                    Build::Enabled(a, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Enabled(a, out.drain(start..).collect())
+                    }
+                };
+                out.push(Expr { kind, ty, span });
+            }
+        }
+    }
+    debug_assert_eq!(out.len(), 1);
+    out.pop().expect("cloned root expr")
+}
+
 /// Drops the trees in `work`, and theirs, without recursion.
 fn drain(mut work: Vec<DropItem>) {
     while let Some(item) = work.pop() {
@@ -1605,5 +2066,40 @@ mod tests {
             .expect("spawn 64 KiB thread")
             .join()
             .expect("visit 100k step chain without overflow");
+    }
+
+    #[test]
+    fn expr_clone_is_iterative_on_deep_trees_issue_9() {
+        let span = Span::default();
+        let ty = Ty(0);
+        let mut deep = Expr { kind: ExprKind::Int(0), ty, span };
+        for i in 1..=20_000i64 {
+            deep = Expr {
+                kind: ExprKind::Binary(
+                    BinOp::Add,
+                    Box::new(deep),
+                    Box::new(Expr { kind: ExprKind::Int(i), ty, span }),
+                ),
+                ty,
+                span,
+            };
+        }
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let cloned = deep.clone();
+                // Verify structural match at the root and tear both down iteratively.
+                match (&deep.kind, &cloned.kind) {
+                    (ExprKind::Binary(BinOp::Add, _, r1), ExprKind::Binary(BinOp::Add, _, r2)) => {
+                        assert_eq!(r1.kind, r2.kind);
+                    }
+                    other => panic!("unexpected cloned shape: {other:?}"),
+                }
+                drop_expr(deep);
+                drop_expr(cloned);
+            })
+            .expect("spawn 128 KiB thread")
+            .join()
+            .expect("clone 20k expr chain without stack overflow");
     }
 }

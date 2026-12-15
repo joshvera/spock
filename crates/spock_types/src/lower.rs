@@ -383,7 +383,8 @@ pub(super) fn units<'a>(
     path: &str,
     graph: &'a crate::files::Graph<'_>,
 ) -> R<Vec<Unit<'a>>> {
-    let mut paths = vec![path.to_owned()];
+    let mut path_indices: HashMap<String, u32> = HashMap::new();
+    path_indices.insert(path.to_owned(), 0);
     let mut units = vec![Unit {
         file,
         path: path.to_owned(),
@@ -396,6 +397,8 @@ pub(super) fn units<'a>(
     }];
     // Share parameter-free units across diamond `use`s (`file_index -> unit_idx`).
     let mut shared_units: HashMap<u32, usize> = HashMap::new();
+    // Cap accumulated prefix length so deep parameterized `use` chains stay O(n) memory (issue #8).
+    const MAX_PREFIX_LEN: usize = 128;
     let mut next = 0;
     while next < units.len() {
         let parent = next;
@@ -411,23 +414,20 @@ pub(super) fn units<'a>(
                 .in_file(&parent_path));
             };
             let used_path = source.path.clone();
-            let index = match paths.iter().position(|p| *p == used_path) {
-                Some(i) => i as u32,
-                None => {
-                    paths.push(used_path.clone());
-                    (paths.len() - 1) as u32
-                }
-            };
+            let next_idx = path_indices.len() as u32;
+            let index = *path_indices.entry(used_path.clone()).or_insert(next_idx);
             let shareable = u.givens.is_empty() && !file_has_unbound_params(&source.file);
             let child = if shareable && let Some(&existing) = shared_units.get(&index) {
                 existing
             } else {
+                let id = units.len();
                 let prefix = if shareable {
                     format!("{}::", resolved.module_name())
+                } else if units[parent].prefix.len() >= MAX_PREFIX_LEN {
+                    format!("{}#{}::", resolved.module_name(), id)
                 } else {
                     format!("{}{}::", units[parent].prefix, u.name().text)
                 };
-                let id = units.len();
                 if shareable {
                     shared_units.insert(index, id);
                 }
@@ -2258,6 +2258,9 @@ impl<'a> Lowerer<'a> {
         }
         if self.const_stack.iter().any(|n| n == name) {
             return err(span, format!("constant {name}'s type depends on itself"));
+        }
+        if self.const_stack.len() >= MAX_EXPR_DEPTH {
+            return err(span, too_deep_kind("constant type chain"));
         }
         self.const_stack.push(name.to_owned());
         let def = self.const_items[name];
@@ -5251,6 +5254,11 @@ impl<'a> Lowerer<'a> {
     /// takes a tuple apart, `(a, b) in s`, binds the whole tuple, and the `let`s of its parts
     /// go around what the binders scope.
     fn binders(&mut self, b: &mut Body, binders: &[ast::Binder]) -> R<Bound> {
+        if self.depth + binders.len() > MAX_EXPR_DEPTH
+            && let Some(first) = binders.first()
+        {
+            return err(first.pattern.span, too_deep_kind("binder list"));
+        }
         let mut out = Bound { binders: Vec::new(), parts: Vec::new() };
         for binder in binders {
             let (domain, ty) = self.domain(b, &binder.domain)?;

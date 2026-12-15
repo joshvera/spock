@@ -2,7 +2,7 @@
 //! through other modules, each found under the graph's one source root and read and parsed
 //! once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use spock_syntax::{Diagnostic, FileIdentity, Files, SourceRoot, ast};
 
@@ -72,6 +72,11 @@ pub(crate) fn read_graph<'a>(
     root: &'a SourceRoot,
     files: &dyn Files,
 ) -> Result<Graph<'a>, Diagnostic> {
+    let entry_id = files.identity(path).ok();
+    let mut in_chain = HashSet::new();
+    if let Some(id) = &entry_id {
+        in_chain.insert(id.clone());
+    }
     let mut reader = Reader {
         root,
         files,
@@ -80,8 +85,9 @@ pub(crate) fn read_graph<'a>(
             module: root.module_of(path).unwrap_or_else(|| path.to_owned()),
             // An entry that isn't a file the reader has, as a buffer the wasm build checks,
             // can't be used, so it can't be in a cycle.
-            identity: files.identity(path).ok(),
+            identity: entry_id,
         }],
+        in_chain,
         read: HashMap::new(),
         graph: Graph {
             sources: Vec::new(),
@@ -89,7 +95,7 @@ pub(crate) fn read_graph<'a>(
             _root: std::marker::PhantomData,
         },
     };
-    reader.read_uses(file, path)?;
+    reader.read_all(file, path)?;
     Ok(reader.graph)
 }
 
@@ -107,35 +113,81 @@ struct Reader<'r, 'a> {
     root_identity: Option<FileIdentity>,
     /// The entry, and the modules being read, outermost first.
     chain: Vec<Link>,
+    /// O(1) membership mirror of `chain`'s identities for fast cycle detection.
+    in_chain: HashSet<FileIdentity>,
     /// The sources read, by identity.
     read: HashMap<FileIdentity, usize>,
     graph: Graph<'a>,
 }
 
+/// Pending module frame for iterative DFS in [`Reader::read_all`].
+struct Frame {
+    path: String,
+    /// Index in `graph.sources` (None for the entry file).
+    source_idx: Option<usize>,
+    /// Pre-collected `use` items to process in order (`next_use` is the cursor).
+    uses: Vec<ast::UseItem>,
+    next_use: usize,
+    /// Identity to remove from `in_chain` when this frame finishes.
+    identity: Option<FileIdentity>,
+}
+
 impl Reader<'_, '_> {
-    fn read_uses(&mut self, file: &ast::File, path: &str) -> Result<(), Diagnostic> {
-        for u in uses(file) {
-            self.read_use(path, u).map_err(|d| d.in_file(path))?;
+    /// Iteratively traverses the transitive `use` graph without call-stack recursion (issue #8).
+    fn read_all(&mut self, entry_file: &ast::File, entry_path: &str) -> Result<(), Diagnostic> {
+        let mut stack = vec![Frame {
+            path: entry_path.to_owned(),
+            source_idx: None,
+            uses: uses(entry_file).cloned().collect(),
+            next_use: 0,
+            identity: None,
+        }];
+
+        while let Some(top) = stack.last_mut() {
+            if top.next_use >= top.uses.len() {
+                let done = stack.pop().expect("frame");
+                if done.source_idx.is_some() {
+                    self.chain.pop();
+                    if let Some(id) = done.identity {
+                        self.in_chain.remove(&id);
+                    }
+                }
+                continue;
+            }
+            let u = top.uses[top.next_use].clone();
+            let parent_path = top.path.clone();
+            top.next_use += 1;
+
+            if let Some(child_frame) =
+                self.read_use(&parent_path, &u).map_err(|d| d.in_file(&parent_path))?
+            {
+                stack.push(child_frame);
+            }
         }
         Ok(())
     }
 
-    /// Reads the module `u` names (or its parent module for `use base::net::Item;`), and what it
-    /// uses, unless the graph has it already.
-    fn read_use(&mut self, parent_file_path: &str, u: &ast::UseItem) -> Result<(), Diagnostic> {
+    /// Reads the module `u` names (or its parent module for `use base::net::Item;`), returning a
+    /// new DFS [`Frame`] if the module was freshly parsed and its own `use` items must be visited.
+    fn read_use(
+        &mut self,
+        parent_file_path: &str,
+        u: &ast::UseItem,
+    ) -> Result<Option<Frame>, Diagnostic> {
         let can_be_item = u.imports == ast::UseImports::Path && u.givens.is_empty();
         if can_be_item && let Some(parent_mod) = u.module.parent() {
-            let full_path = self.root.module_file(&u.module);
             match self.try_load_module(&u.module, u.module.span)? {
-                Some(source) => {
+                Some((source, frame)) => {
                     self.graph.by_use.insert(
                         (parent_file_path.to_owned(), u.span),
                         ResolvedUse::Module { source, module_name: u.module.text() },
                     );
-                    return Ok(());
+                    return Ok(frame);
                 }
                 None => {
-                    if let Some(source) = self.try_load_module(&parent_mod, u.module.span)? {
+                    if let Some((source, frame)) =
+                        self.try_load_module(&parent_mod, u.module.span)?
+                    {
                         self.graph.by_use.insert(
                             (parent_file_path.to_owned(), u.span),
                             ResolvedUse::Item {
@@ -144,18 +196,17 @@ impl Reader<'_, '_> {
                                 item: u.module.file.text.clone(),
                             },
                         );
-                        return Ok(());
+                        return Ok(frame);
                     }
-                    let _ = full_path;
                 }
             }
         }
-        let source = self.load_module(&u.module, u.module.span)?;
+        let (source, frame) = self.load_module(&u.module, u.module.span)?;
         self.graph.by_use.insert(
             (parent_file_path.to_owned(), u.span),
             ResolvedUse::Module { source, module_name: u.module.text() },
         );
-        Ok(())
+        Ok(frame)
     }
 
     /// Tries to load `mod_path`, returning `Ok(None)` if the file does not exist / cannot be read,
@@ -164,7 +215,7 @@ impl Reader<'_, '_> {
         &mut self,
         mod_path: &ast::ModulePath,
         span: spock_syntax::Span,
-    ) -> Result<Option<usize>, Diagnostic> {
+    ) -> Result<Option<(usize, Option<Frame>)>, Diagnostic> {
         let module = mod_path.text();
         let path = self.root.module_file(mod_path);
         let at_use = |message: String| Diagnostic::new(span, message);
@@ -176,7 +227,7 @@ impl Reader<'_, '_> {
             if let Some(cycle) = self.cycle_to(&identity, &module) {
                 return Err(at_use(format!("`use {module}` closes a cycle: {cycle}")));
             }
-            return Ok(Some(index));
+            return Ok(Some((index, None)));
         }
         let Ok(text) = self.files.read(&path) else {
             return Ok(None);
@@ -192,7 +243,7 @@ impl Reader<'_, '_> {
         &mut self,
         mod_path: &ast::ModulePath,
         span: spock_syntax::Span,
-    ) -> Result<usize, Diagnostic> {
+    ) -> Result<(usize, Option<Frame>), Diagnostic> {
         let module = mod_path.text();
         let path = self.root.module_file(mod_path);
         let at_use = |message: String| Diagnostic::new(span, message);
@@ -204,7 +255,7 @@ impl Reader<'_, '_> {
             return Err(at_use(format!("`use {module}` closes a cycle: {cycle}")));
         }
         if let Some(&index) = self.read.get(&identity) {
-            return Ok(index);
+            return Ok((index, None));
         }
         let text = self.files.read(&path).map_err(|e| {
             at_use(format!("`use {module}` names {path}, which can't be read: {e}"))
@@ -218,16 +269,27 @@ impl Reader<'_, '_> {
         path: String,
         identity: FileIdentity,
         text: String,
-    ) -> Result<usize, Diagnostic> {
+    ) -> Result<(usize, Option<Frame>), Diagnostic> {
         let parsed = spock_syntax::parse(&text).map_err(|d| d.in_file(&path))?;
-        self.chain.push(Link { module, identity: Some(identity.clone()) });
-        let read = crate::grow_stack(|| self.read_uses(&parsed, &path));
-        self.chain.pop();
-        read?;
+        let child_uses: Vec<ast::UseItem> = uses(&parsed).cloned().collect();
         let index = self.graph.sources.len();
-        self.graph.sources.push(Source { path, file: parsed });
-        self.read.insert(identity, index);
-        Ok(index)
+        self.graph.sources.push(Source { path: path.clone(), file: parsed });
+        self.read.insert(identity.clone(), index);
+        if child_uses.is_empty() {
+            return Ok((index, None));
+        }
+        self.in_chain.insert(identity.clone());
+        self.chain.push(Link { module, identity: Some(identity.clone()) });
+        Ok((
+            index,
+            Some(Frame {
+                path,
+                source_idx: Some(index),
+                uses: child_uses,
+                next_use: 0,
+                identity: Some(identity),
+            }),
+        ))
     }
 
     /// A module path can't leave the root lexically, but a link under the root can point
@@ -261,6 +323,9 @@ impl Reader<'_, '_> {
 
     /// `b -> lib/a -> b` when the module `module` at `identity` is being read already.
     fn cycle_to(&self, identity: &FileIdentity, module: &str) -> Option<String> {
+        if !self.in_chain.contains(identity) {
+            return None;
+        }
         let at = self.chain.iter().position(|link| link.identity.as_ref() == Some(identity))?;
         let names: Vec<&str> = self.chain[at..].iter().map(|link| link.module.as_str()).collect();
         Some(format!("{} -> {module}", names.join(" -> ")))

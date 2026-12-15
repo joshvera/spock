@@ -190,7 +190,7 @@ pub(crate) fn inspect(args: SuiteArgs, allow_abstract: bool) -> ExitCode {
             ),
         };
         let write = match result {
-            Ok(loaded) => writeln!(io::stdout().lock(), "{:#?}", loaded.program),
+            Ok(loaded) => write_capped_ir(&mut io::stdout().lock(), &loaded.program),
             Err(problem) => {
                 failed = true;
                 write!(io::stderr().lock(), "{}", problem.detail)
@@ -201,4 +201,63 @@ pub(crate) fn inspect(args: SuiteArgs, allow_abstract: bool) -> ExitCode {
         }
     }
     if failed { ExitCode::from(crate::SPEC_ERROR) } else { ExitCode::SUCCESS }
+}
+
+/// Writes `{program:#?}` while capping per-line leading indentation so deeply nested IR trees do
+/// not blow up into O(n^2) whitespace output (issue #9).
+fn write_capped_ir(out: &mut dyn io::Write, program: &spock_ir::Program) -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    struct Capped<'a> {
+        out: &'a mut dyn io::Write,
+        at_line_start: bool,
+        indent_emitted: usize,
+        err: Option<io::Error>,
+    }
+
+    const MAX_INDENT: usize = 32;
+
+    impl std::fmt::Write for Capped<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            if self.err.is_some() {
+                return Err(std::fmt::Error);
+            }
+            for chunk in s.split_inclusive('\n') {
+                let mut rest = chunk;
+                if self.at_line_start {
+                    let spaces = rest.bytes().take_while(|&b| b == b' ').count();
+                    let keep = spaces.min(MAX_INDENT.saturating_sub(self.indent_emitted));
+                    if keep > 0
+                        && let Err(e) = self.out.write_all(&rest.as_bytes()[..keep])
+                    {
+                        self.err = Some(e);
+                        return Err(std::fmt::Error);
+                    }
+                    self.indent_emitted += keep;
+                    rest = &rest[spaces..];
+                    if !rest.is_empty() {
+                        self.at_line_start = false;
+                    }
+                }
+                if !rest.is_empty() {
+                    if let Err(e) = self.out.write_all(rest.as_bytes()) {
+                        self.err = Some(e);
+                        return Err(std::fmt::Error);
+                    }
+                    if rest.ends_with('\n') {
+                        self.at_line_start = true;
+                        self.indent_emitted = 0;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut w = Capped { out, at_line_start: true, indent_emitted: 0, err: None };
+    let _ = writeln!(w, "{program:#?}");
+    match w.err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
