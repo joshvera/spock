@@ -1487,6 +1487,7 @@ fn check_program_differentially(
         && program.model.view.is_none()
         && program.model.constraints.is_empty()
         && program.model.step_constraints.is_empty()
+        && !matches!(program.probability_model(), Ok(true))
     {
         summary.trace_checks += 1;
         let trace_res = catch_unwind(AssertUnwindSafe(|| {
@@ -1518,6 +1519,7 @@ fn check_program_differentially(
                 if msg.contains("does not check branching")
                     || msg.contains("does not check probabilistic")
                     || msg.contains("does not check")
+                    || msg.contains("does not support")
                 {
                     // Expected unsupported trace-session kind; skip.
                 } else {
