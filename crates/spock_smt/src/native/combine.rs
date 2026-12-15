@@ -220,9 +220,9 @@ impl<'a> CombinedTheory<'a> {
                 self.euf.ensure_node(term, true)
             }
             Term::StrConst(_) | Term::SeqEmpty(_) => self.euf.ensure_node(term, true),
-            Term::SeqUnit(e, _) => {
+            Term::SeqUnit(e, ssort) => {
                 let ne = self.register_term(e, sink);
-                self.euf.ensure_app(term, FuncTag::Other(10), vec![ne])
+                self.euf.ensure_app(term, FuncTag::SeqUnit(ssort), vec![ne])
             }
             Term::SeqConcat(a, b) => {
                 let na = self.register_term(a, sink);
@@ -328,9 +328,9 @@ impl<'a> CombinedTheory<'a> {
                 self.arrays.register_store(term, n, arr, na, idx, ni, val, nv);
                 n
             }
-            Term::ConstArray { value, .. } => {
+            Term::ConstArray { sort: arr_sort, value } => {
                 let nv = self.register_term(value, sink);
-                let n = self.euf.ensure_app(term, FuncTag::ConstArray, vec![nv]);
+                let n = self.euf.ensure_app(term, FuncTag::ConstArray(arr_sort), vec![nv]);
                 self.arrays.register_const(term, n, value, nv);
                 n
             }
@@ -772,6 +772,13 @@ impl<'a> CombinedTheory<'a> {
         if a == b {
             return self.true_lit;
         }
+        debug_assert_eq!(
+            self.arena.term_sort(a),
+            self.arena.term_sort(b),
+            "cross-sort equality between {:?} and {:?}",
+            self.arena.term(a),
+            self.arena.term(b)
+        );
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         if let Some(&lit) = self.eq_to_lit.get(&(a, b)) {
             return lit;

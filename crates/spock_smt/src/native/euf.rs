@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cdcl::Lit;
-use crate::native::ast::TermId;
+use crate::native::ast::{SortId, TermId};
 
 /// Node identifier inside the EUF solver.
 pub type NodeId = u32;
@@ -20,7 +20,8 @@ pub enum FuncTag {
     App(String),
     Select,
     Store,
-    ConstArray,
+    ConstArray(SortId),
+    SeqUnit(SortId),
     Tester(String),
     MapArray(String),
     Other(u32),

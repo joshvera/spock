@@ -385,4 +385,23 @@ mod tests {
         "#;
         check_native_vs_z3(script, CheckSat::Unsat);
     }
+
+    #[test]
+    fn p1k_sets_wd_regression() {
+        let script = r#"
+            (declare-datatypes ((T_0 0)) (((T_0_a0)(T_0_a1))))
+            (declare-datatypes ((Tup_3 0)) (((mk_Tup_3 (tup_3_0 Int) (tup_3_1 Int)))))
+            (declare-datatypes ((T_2 0)) (((T_2_c0)(T_2_c1 (T_2_c1_f0 Int)))))
+            (declare-datatypes ((T_1 0)) (((mk_T_1 (T_1_f0 (Array Int Bool)) (T_1_f1 (Array Tup_3 Bool)) (T_1_f2 (Array Tup_3 Bool)) (T_1_f3 (Array Bool Bool)) (T_1_f4 (Array (Array Int Bool) Bool)) (T_1_f5 (Array T_2 Bool)) (T_1_f6 Int) (T_1_f7 (Array T_0 Bool))))))
+            (declare-const c_0 T_0)
+            (assert (= c_0 T_0_a0))
+            (declare-const s_0 T_1)
+            (declare-const act_0 Int)
+            (assert (and (= act_0 0) (= s_0 (mk_T_1 (store (store ((as const (Array Int Bool)) false) 0 true) 1 true) (store (store ((as const (Array Tup_3 Bool)) false) (mk_Tup_3 0 5) true) (mk_Tup_3 1 1) true) (store (store ((as const (Array Tup_3 Bool)) false) (mk_Tup_3 0 9) true) (mk_Tup_3 1 1) true) (store (store ((as const (Array Bool Bool)) false) true true) false true) (store (store ((as const (Array (Array Int Bool) Bool)) false) (store ((as const (Array Int Bool)) false) 1 true) true) (store (store ((as const (Array Int Bool)) false) 0 true) 1 true) true) (store (store ((as const (Array T_2 Bool)) false) T_2_c0 true) (T_2_c1 0) true) 0 ((as const (Array T_0 Bool)) true)))))
+            (assert (not (forall ((__q_12 (Array Int Bool))) (=> (select (T_1_f4 s_0) __q_12) (=> (not (and (exists ((__u0_14 Int)) (select __q_12 __u0_14)) (forall ((__u1_15 Int) (__u2_16 Int)) (=> (and (select __q_12 __u1_15) (select __q_12 __u2_16)) (= __u1_15 __u2_16))))) (not (= (T_1_f6 s_0) 0)))))))
+        "#;
+        let mut native = NativeSession::start(Duration::from_secs(5), false);
+        native.send(script).unwrap();
+        assert_eq!(native.check_sat().unwrap(), CheckSat::Sat);
+    }
 }
