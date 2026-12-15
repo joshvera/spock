@@ -125,23 +125,28 @@ pub(crate) fn load_sibling(
     model: &str,
     root: Option<&std::path::Path>,
 ) -> Option<Program> {
-    let source_root = match root {
-        Some(dir) => Some(spock_syntax::SourceRoot::new(dir)),
-        None => spock_syntax::SourceRoot::infer_on_disk(spec).ok(),
-    };
-    if let Some(source_root) = source_root {
-        let entry = spock_types::Entry {
-            path: spec,
-            source,
-            root: &source_root,
-            files: &spock_report::Disk,
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let source_root = match root {
+            Some(dir) => Some(spock_syntax::SourceRoot::new(dir)),
+            None => spock_syntax::SourceRoot::infer_on_disk(spec).ok(),
         };
-        if let Ok(loaded) =
-            spock_types::load_entry(entry, Some(model), spock_types::Constants::Bound)
-        {
-            return Some(loaded.program);
+        if let Some(source_root) = source_root {
+            let entry = spock_types::Entry {
+                path: spec,
+                source,
+                root: &source_root,
+                files: &spock_report::Disk,
+            };
+            if let Ok(loaded) =
+                spock_types::load_entry(entry, Some(model), spock_types::Constants::Bound)
+            {
+                return Some(loaded.program);
+            }
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = root;
     spock_types::load(spec, source, Some(model)).ok()
 }
 
