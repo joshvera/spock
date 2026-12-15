@@ -27,18 +27,20 @@ use std::time::Instant;
 
 use rustc_hash::FxHashMap;
 
-use crate::native::ast::{TermArena, TermId};
-use crate::native::combine::{NativeSolveResult, solve_assertions};
+use crate::native::ast::TermId;
+use crate::native::combine::{IncrementalEngine, NativeSolveResult};
 use crate::native::model::Model;
 use crate::native::parser::{Command, parse_command, parse_one_raw, parse_sexps, parse_term};
 use crate::native::sat::ResourceBudget;
 use crate::sexp::Sexp;
 use crate::solver::CheckSat;
 
-/// In-process pure-Rust SMT-LIB2 session implementing the same protocol as external Z3/cvc5.
+/// In-process pure-Rust SMT-LIB2 session implementing the same protocol as external Z3/cvc5,
+/// with persistent incremental `push`/`pop` solving via assumption activation literals.
 pub struct NativeSession {
-    arena: TermArena,
+    engine: IncrementalEngine,
     assertions: Vec<TermId>,
+    assertion_scopes: Vec<usize>,
     scope_marks: Vec<usize>,
     last_model: Option<Model>,
     timeout: Duration,
@@ -49,8 +51,9 @@ pub struct NativeSession {
 impl NativeSession {
     pub fn start(timeout: Duration, record: bool) -> Self {
         Self {
-            arena: TermArena::new(),
+            engine: IncrementalEngine::new(),
             assertions: Vec::new(),
+            assertion_scopes: Vec::new(),
             scope_marks: Vec::new(),
             last_model: None,
             timeout,
@@ -64,8 +67,9 @@ impl NativeSession {
     }
 
     pub fn reset(&mut self) {
-        self.arena = TermArena::new();
+        self.engine = IncrementalEngine::new();
         self.assertions.clear();
+        self.assertion_scopes.clear();
         self.scope_marks.clear();
         self.last_model = None;
     }
@@ -76,7 +80,7 @@ impl NativeSession {
         }
         let sexps = parse_sexps(commands)?;
         for sexp in &sexps {
-            let cmd = parse_command(&mut self.arena, sexp)?;
+            let cmd = parse_command(self.engine.arena_mut(), sexp)?;
             match cmd {
                 Command::SetLogic(_)
                 | Command::SetOption(_, _)
@@ -89,10 +93,12 @@ impl NativeSession {
                 Command::Assert(term) => {
                     self.last_model = None;
                     self.assertions.push(term);
+                    self.assertion_scopes.push(self.scope_marks.len());
                 }
                 Command::Push(n) => {
                     for _ in 0..n {
                         self.scope_marks.push(self.assertions.len());
+                        self.engine.push();
                     }
                 }
                 Command::Pop(n) => {
@@ -100,6 +106,8 @@ impl NativeSession {
                     for _ in 0..n {
                         if let Some(mark) = self.scope_marks.pop() {
                             self.assertions.truncate(mark);
+                            self.assertion_scopes.truncate(mark);
+                            self.engine.pop(mark);
                         }
                     }
                 }
@@ -123,7 +131,7 @@ impl NativeSession {
                 .flatten(),
             max_steps: self.max_steps,
         };
-        match solve_assertions(&mut self.arena, &self.assertions, budget) {
+        match self.engine.check_sat(&self.assertions, &self.assertion_scopes, budget) {
             NativeSolveResult::Sat(model) => {
                 self.last_model = Some(model);
                 Ok(CheckSat::Sat)
@@ -161,9 +169,9 @@ impl NativeSession {
         let mut out = Vec::with_capacity(exprs.len());
         for expr in exprs {
             let sexp = parse_one_raw(expr)?;
-            let term = parse_term(&mut self.arena, &sexp, &env)?;
-            let val = model.eval(&self.arena, term);
-            out.push(val.to_sexp(&self.arena));
+            let term = parse_term(self.engine.arena_mut(), &sexp, &env)?;
+            let val = model.eval(self.engine.arena(), term);
+            out.push(val.to_sexp(self.engine.arena()));
         }
         Ok(out)
     }

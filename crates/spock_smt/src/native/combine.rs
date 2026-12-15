@@ -80,8 +80,8 @@ impl ClauseSink for DynamicSink<'_, '_> {
 }
 
 /// Combined theory state plugged into [`CdclT`].
-struct CombinedTheory<'a> {
-    arena: &'a mut TermArena,
+pub(crate) struct CombinedTheory {
+    pub(crate) arena: TermArena,
     euf: EufSolver,
     lia: LiaSolver,
     arrays: ArrayTheory,
@@ -122,8 +122,8 @@ struct CombinedTheory<'a> {
     lia_dirty: bool,
 }
 
-impl<'a> CombinedTheory<'a> {
-    fn new(arena: &'a mut TermArena, sat: &mut CdclT, budget: ResourceBudget) -> Self {
+impl CombinedTheory {
+    fn new(arena: TermArena, sat: &mut CdclT, budget: ResourceBudget) -> Self {
         let mut euf = EufSolver::new();
         let true_term = arena.true_term;
         let false_term = arena.false_term;
@@ -182,6 +182,15 @@ impl<'a> CombinedTheory<'a> {
     /// `bcast_byz`) to EUF congruence and array read-over-write at decision level 0/1 instead
     /// of waiting for MBTC at `check_full`.
     fn emit_bounded_int_domains<S: ClauseSink>(&mut self, sink: &mut S) {
+        let mut emitted = FxHashSet::default();
+        self.emit_bounded_int_domains_incremental(&mut emitted, sink);
+    }
+
+    fn emit_bounded_int_domains_incremental<S: ClauseSink>(
+        &mut self,
+        emitted: &mut FxHashSet<(TermId, i64, i64)>,
+        sink: &mut S,
+    ) {
         let mut splits: Vec<(TermId, i64, Lit, i64, Lit)> = Vec::new();
         for &term in &self.shared_numeric_terms {
             if self.arena.term_sort(term) != self.arena.int_sort {
@@ -202,7 +211,7 @@ impl<'a> CombinedTheory<'a> {
             for w in chain.windows(2) {
                 if let (Some(lo), Some(hi)) = (w[0].0.to_i64(), w[1].0.to_i64()) {
                     let span = hi.saturating_sub(lo);
-                    if (1..=8).contains(&span) {
+                    if (1..=8).contains(&span) && emitted.insert((term, lo, hi)) {
                         splits.push((term, lo, w[0].1, hi, w[1].1));
                     }
                 }
@@ -231,6 +240,16 @@ impl<'a> CombinedTheory<'a> {
         known_supports: &FxHashMap<TermId, Vec<TermId>>,
         sink: &mut S,
     ) {
+        let mut emitted = FxHashSet::default();
+        self.emit_finite_support_selects_incremental(known_supports, &mut emitted, sink);
+    }
+
+    fn emit_finite_support_selects_incremental<S: ClauseSink>(
+        &mut self,
+        known_supports: &FxHashMap<TermId, Vec<TermId>>,
+        emitted: &mut FxHashSet<TermId>,
+        sink: &mut S,
+    ) {
         if known_supports.is_empty() {
             return;
         }
@@ -244,6 +263,7 @@ impl<'a> CombinedTheory<'a> {
             }
             if let Some(elems) = known_supports.get(&sel.arr_term)
                 && elems.len() <= 16
+                && emitted.insert(sel.term)
             {
                 to_emit.push((sel.term, sel.idx_term, elems.clone()));
             }
@@ -556,7 +576,7 @@ impl<'a> CombinedTheory<'a> {
             Term::Lambda { vars, body, .. } => {
                 let n = self.euf.ensure_node(term, false);
                 if vars.len() == 1 {
-                    let body = simplify_inner_quants_der(self.arena, body, 0);
+                    let body = simplify_inner_quants_der(&mut self.arena, body, 0);
                     let (vname, vsort) = vars[0].clone();
                     // If `(lambda ((x K)) (or (and c_1 (= x e_1)) ... (and c_k (= x e_k))))`
                     // is a (possibly guarded) finite set comprehension, equate it directly to the
@@ -565,7 +585,7 @@ impl<'a> CombinedTheory<'a> {
                     vset.insert(vname.as_str());
                     if self.arena.term_sort(body) == self.arena.bool_sort {
                         if let Some((_, elems)) =
-                            extract_finite_member_domain(self.arena, body, &vset)
+                            extract_finite_member_domain(&self.arena, body, &vset)
                         {
                             let lam_sort = self.arena.term_sort(term);
                             let f_term = self.arena.false_term;
@@ -583,7 +603,7 @@ impl<'a> CombinedTheory<'a> {
                             return n;
                         }
                         if let Some(guarded) =
-                            extract_guarded_finite_member_domain(self.arena, body, &vname)
+                            extract_guarded_finite_member_domain(&mut self.arena, body, &vname)
                         {
                             let lam_sort = self.arena.term_sort(term);
                             let f_term = self.arena.false_term;
@@ -660,7 +680,7 @@ impl<'a> CombinedTheory<'a> {
         }
 
         // Register sequence/string terms and assert their universally valid structural axioms.
-        let seq_axioms = self.seq.register_term(term, self.arena);
+        let seq_axioms = self.seq.register_term(term, &mut self.arena);
         for ax in seq_axioms {
             let lit = self.encode_bool(ax, sink);
             sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
@@ -700,7 +720,8 @@ impl<'a> CombinedTheory<'a> {
             );
             let is_recursive = def.ctors[0].fields.iter().any(|(_, fs)| *fs == def.sort);
             if !is_ctor_app && !is_recursive {
-                let expanded = AdtTheory::build_ctor_from_selectors(self.arena, dt_name, 0, term);
+                let expanded =
+                    AdtTheory::build_ctor_from_selectors(&mut self.arena, dt_name, 0, term);
                 let eq = self.encode_eq(term, expanded, sink);
                 sink.add_clause(vec![eq], TheoryLemmaKind::Adt);
             }
@@ -732,7 +753,7 @@ impl<'a> CombinedTheory<'a> {
 
     fn axiomatize_int_div_mod(&mut self, a: TermId, b: TermId, sink: &mut dyn ClauseSink) {
         // Constant non-zero divisor `d`: add exact Euclidean division axioms!
-        let Some(d) = eval_const_int(self.arena, b) else {
+        let Some(d) = eval_const_int(&self.arena, b) else {
             if self.div_mod_set.insert((a, b)) {
                 self.div_mod_pairs.push((a, b));
                 // Add lightweight universal identities for common divisors (1, -1).
@@ -913,13 +934,14 @@ impl<'a> CombinedTheory<'a> {
                 return out;
             }
             Term::Forall { vars, body, patterns } => {
-                let (vars, body) = simplify_quantifier_der(self.arena, true, &vars, body);
+                let (vars, body) = simplify_quantifier_der(&mut self.arena, true, &vars, body);
                 if vars.is_empty() {
                     let lit = self.encode_bool(body, sink);
                     self.term_to_lit.insert(term, lit);
                     return lit;
                 }
-                if let Some(expanded) = try_expand_finite_quantifier(self.arena, true, &vars, body)
+                if let Some(expanded) =
+                    try_expand_finite_quantifier(&mut self.arena, true, &vars, body)
                 {
                     let lit = self.encode_bool(expanded, sink);
                     self.term_to_lit.insert(term, lit);
@@ -931,24 +953,25 @@ impl<'a> CombinedTheory<'a> {
                 // Negative polarity (`!out`): Skolemize `exists vars. !body`.
                 let mut sk_subst = FxHashMap::default();
                 for (vname, vsort) in &vars {
-                    let sk = self.quant.fresh_skolem(self.arena, vname, *vsort);
+                    let sk = self.quant.fresh_skolem(&mut self.arena, vname, *vsort);
                     sk_subst.insert(vname.clone(), sk);
                 }
-                let sk_body = substitute(self.arena, body, &sk_subst);
+                let sk_body = substitute(&mut self.arena, body, &sk_subst);
                 let sk_lit = self.encode_bool(sk_body, sink);
                 sink.add_clause(vec![out, sk_lit.not()], TheoryLemmaKind::Axiom);
                 // Positive polarity (`out`): register universal for E-matching & MBQI.
-                self.quant.register_universal(self.arena, out, term, vars, body, patterns);
+                self.quant.register_universal(&self.arena, out, term, vars, body, patterns);
                 return out;
             }
             Term::Exists { vars, body, patterns } => {
-                let (vars, body) = simplify_quantifier_der(self.arena, false, &vars, body);
+                let (vars, body) = simplify_quantifier_der(&mut self.arena, false, &vars, body);
                 if vars.is_empty() {
                     let lit = self.encode_bool(body, sink);
                     self.term_to_lit.insert(term, lit);
                     return lit;
                 }
-                if let Some(expanded) = try_expand_finite_quantifier(self.arena, false, &vars, body)
+                if let Some(expanded) =
+                    try_expand_finite_quantifier(&mut self.arena, false, &vars, body)
                 {
                     let lit = self.encode_bool(expanded, sink);
                     self.term_to_lit.insert(term, lit);
@@ -960,17 +983,17 @@ impl<'a> CombinedTheory<'a> {
                 // Positive polarity (`out`): Skolemize `exists vars. body`.
                 let mut sk_subst = FxHashMap::default();
                 for (vname, vsort) in &vars {
-                    let sk = self.quant.fresh_skolem(self.arena, vname, *vsort);
+                    let sk = self.quant.fresh_skolem(&mut self.arena, vname, *vsort);
                     sk_subst.insert(vname.clone(), sk);
                 }
-                let sk_body = substitute(self.arena, body, &sk_subst);
+                let sk_body = substitute(&mut self.arena, body, &sk_subst);
                 let sk_lit = self.encode_bool(sk_body, sink);
                 sink.add_clause(vec![out.not(), sk_lit], TheoryLemmaKind::Axiom);
                 // Negative polarity (`!out`): register universal `forall vars. !body`.
                 let neg_body = self.arena.mk_not(body);
                 let guard = self.arena.mk_not(term);
                 self.quant.register_universal(
-                    self.arena,
+                    &self.arena,
                     out.not(),
                     guard,
                     vars,
@@ -1444,8 +1467,12 @@ impl<'a> CombinedTheory<'a> {
                     sink.add_clause(premises, TheoryLemmaKind::Adt);
                 }
                 AdtLemma::ExpandTester { tester_lit, arg, dt_name, ctor_idx } => {
-                    let ctor_term =
-                        AdtTheory::build_ctor_from_selectors(self.arena, &dt_name, ctor_idx, arg);
+                    let ctor_term = AdtTheory::build_ctor_from_selectors(
+                        &mut self.arena,
+                        &dt_name,
+                        ctor_idx,
+                        arg,
+                    );
                     let eq = self.encode_eq(arg, ctor_term, sink);
                     sink.add_clause(vec![tester_lit.not(), eq], TheoryLemmaKind::Adt);
                 }
@@ -1562,7 +1589,7 @@ impl<'a> CombinedTheory<'a> {
     }
 }
 
-impl TheorySolver for CombinedTheory<'_> {
+impl TheorySolver for CombinedTheory {
     fn on_assign(&mut self, lit: Lit, level: u32) {
         let v = lit.var() as usize;
         if v >= self.var_hooks.len() {
@@ -1688,7 +1715,7 @@ impl TheorySolver for CombinedTheory<'_> {
         let vars_before = ctx.num_vars();
 
         // 3. Algebraic Datatypes (clash, injectivity, projection, testers, acyclicity).
-        let adt_lemmas = self.adt.check(self.arena, &self.euf, |l| ctx.value(l));
+        let adt_lemmas = self.adt.check(&self.arena, &self.euf, |l| ctx.value(l));
         if !adt_lemmas.is_empty() {
             let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
             if let Some(confl) = self.materialize_adt_lemmas(adt_lemmas, &mut sink) {
@@ -1709,7 +1736,7 @@ impl TheorySolver for CombinedTheory<'_> {
         //    Loop if a batch of eager-folded ROW1/ROW2 lemmas were already satisfied so they
         //    can never shadow Extensionality!
         loop {
-            let arr_lemmas = self.arrays.check(self.arena, &self.euf, |l| ctx.value(l));
+            let arr_lemmas = self.arrays.check(&mut self.arena, &self.euf, |l| ctx.value(l));
             if arr_lemmas.is_empty() {
                 break;
             }
@@ -1726,7 +1753,8 @@ impl TheorySolver for CombinedTheory<'_> {
         }
 
         // 4b. Lambda beta-reduction (`select((lambda ((x K)) body), k) = body[x := k]`).
-        let lam_lemmas = self.quant.check_lambdas(self.arena, &self.euf, &self.arrays.selects);
+        let lam_lemmas =
+            self.quant.check_lambdas(&mut self.arena, &self.euf, &self.arrays.selects);
         if !lam_lemmas.is_empty() {
             let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
             for (mut premises, sel_term, rhs) in lam_lemmas {
@@ -1764,7 +1792,7 @@ impl TheorySolver for CombinedTheory<'_> {
         }
 
         // 6. Quantifier E-matching round for active universal quantifiers.
-        let q_insts = self.quant.ematch_round(self.arena, &self.euf, |l| ctx.value(l));
+        let q_insts = self.quant.ematch_round(&mut self.arena, &self.euf, |l| ctx.value(l));
         if !q_insts.is_empty() {
             let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
             for (active_lit, inst_body) in q_insts {
@@ -1826,10 +1854,32 @@ fn solve_assertions_inner(
         .collect();
     let mut extra_clauses_terms: Vec<TermId> = Vec::new();
 
+    struct ArenaGuard<'a> {
+        dest: &'a mut TermArena,
+        theory: Option<CombinedTheory>,
+    }
+    impl ArenaGuard<'_> {
+        fn get(&mut self) -> &mut CombinedTheory {
+            self.theory.as_mut().expect("theory present")
+        }
+    }
+    impl Drop for ArenaGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(th) = self.theory.take() {
+                *self.dest = th.arena;
+            }
+        }
+    }
+
     for round in 0..=MAX_MBQI_ROUNDS {
         let mut sat = CdclT::new();
         sat.set_budget(budget.clone());
-        let mut theory = CombinedTheory::new(arena, &mut sat, budget.clone());
+        let owned_arena = std::mem::take(arena);
+        let mut guard = ArenaGuard {
+            dest: arena,
+            theory: Some(CombinedTheory::new(owned_arena, &mut sat, budget.clone())),
+        };
+        let theory = guard.get();
 
         #[cfg(not(target_arch = "wasm32"))]
         let t_enc = std::time::Instant::now();
@@ -1851,7 +1901,7 @@ fn solve_assertions_inner(
         #[cfg(not(target_arch = "wasm32"))]
         let t_solve = std::time::Instant::now();
 
-        let solve_res = sat.solve(&mut theory);
+        let solve_res = sat.solve(theory);
         #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("SPOCK_SMT_PROFILE").is_some() {
             let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
@@ -1888,7 +1938,7 @@ fn solve_assertions_inner(
                 });
 
                 let mut model = Model::build(
-                    theory.arena,
+                    &theory.arena,
                     &sat_model,
                     &theory.term_to_lit,
                     &theory.euf,
@@ -1903,23 +1953,23 @@ fn solve_assertions_inner(
                 // exact `*`/`div`/`mod`), return `Sat` immediately without nonlinear refinement.
                 if !has_active_quants
                     && !theory.seq.has_seq_terms()
-                    && model.verify_assertions_skip_quants(theory.arena, assertions).is_ok()
+                    && model.verify_assertions_skip_quants(&theory.arena, assertions).is_ok()
                 {
-                    drop(theory);
+                    drop(guard);
                     return NativeSolveResult::Sat(model);
                 }
 
                 // Model-driven exact linearization for non-constant `div`/`mod` and nonlinear `Mul`.
                 let mut arith_lemmas = Vec::new();
                 for &(a, b) in &theory.div_mod_pairs {
-                    let vb = match model.eval(theory.arena, b) {
+                    let vb = match model.eval(&theory.arena, b) {
                         ModelVal::Int(n) => n,
                         _ => continue,
                     };
                     if vb.is_zero() {
                         continue; // div/mod by 0 is uninterpreted in SMT-LIB2
                     }
-                    let va = match model.eval(theory.arena, a) {
+                    let va = match model.eval(&theory.arena, a) {
                         ModelVal::Int(n) => n,
                         _ => continue,
                     };
@@ -1966,35 +2016,35 @@ fn solve_assertions_inner(
                     };
                     let msort = theory.arena.term_sort(mt);
                     let cur_val = model.term_vals.get(&mt).cloned();
-                    let exact_val = model.eval(theory.arena, mt);
-                    if cur_val.as_ref().is_some_and(|cv| !model.val_eq(theory.arena, cv, &exact_val))
+                    let exact_val = model.eval(&theory.arena, mt);
+                    if cur_val.as_ref().is_some_and(|cv| !model.val_eq(&theory.arena, cv, &exact_val))
                     {
                         if args.len() == 2 {
                             let (a, b) = (args[0], args[1]);
-                            let va_val = model.eval(theory.arena, a);
-                            let vb_val = model.eval(theory.arena, b);
+                            let va_val = model.eval(&theory.arena, a);
+                            let vb_val = model.eval(&theory.arena, b);
                             let mk_const = |arena: &mut TermArena, v: &ModelVal| match v {
                                 ModelVal::Int(n) => Some(arena.mk_int(n.clone())),
                                 ModelVal::Real(r) => Some(arena.mk_real(r.clone())),
                                 _ => None,
                             };
-                            if let Some(ca) = mk_const(theory.arena, &va_val) {
-                                let guard = theory.arena.mk_eq(a, ca);
+                            if let Some(ca) = mk_const(&mut theory.arena, &va_val) {
+                                let guard_t = theory.arena.mk_eq(a, ca);
                                 let lin = theory.arena.intern_term(Term::Mul(vec![ca, b]), msort);
                                 let eq = theory.arena.mk_eq(mt, lin);
-                                arith_lemmas.push(theory.arena.mk_implies(guard, eq));
+                                arith_lemmas.push(theory.arena.mk_implies(guard_t, eq));
                             }
-                            if let Some(cb) = mk_const(theory.arena, &vb_val) {
-                                let guard = theory.arena.mk_eq(b, cb);
+                            if let Some(cb) = mk_const(&mut theory.arena, &vb_val) {
+                                let guard_t = theory.arena.mk_eq(b, cb);
                                 let lin = theory.arena.intern_term(Term::Mul(vec![cb, a]), msort);
                                 let eq = theory.arena.mk_eq(mt, lin);
-                                arith_lemmas.push(theory.arena.mk_implies(guard, eq));
+                                arith_lemmas.push(theory.arena.mk_implies(guard_t, eq));
                             }
                         } else {
                             let mut guards = Vec::with_capacity(args.len());
                             let mut ok = true;
                             for &a in &args {
-                                let av = model.eval(theory.arena, a);
+                                let av = model.eval(&theory.arena, a);
                                 let ct = match av {
                                     ModelVal::Int(n) => theory.arena.mk_int(n),
                                     ModelVal::Real(r) => theory.arena.mk_real(r),
@@ -2028,7 +2078,7 @@ fn solve_assertions_inner(
                         }
                     }
                     if extra_clauses_terms.len() > prev_len {
-                        drop(theory);
+                        drop(guard);
                         continue;
                     }
                 }
@@ -2038,7 +2088,7 @@ fn solve_assertions_inner(
                 // quantifier-free assertion under exact evaluation is still 100% sound!
                 if let Some(reason) = unsupported_reason {
                     let has_quants = !theory.quant.universals.is_empty();
-                    drop(theory);
+                    drop(guard);
                     if !has_quants && model.verify_assertions(arena, assertions).is_ok() {
                         return NativeSolveResult::Sat(model);
                     }
@@ -2097,7 +2147,7 @@ fn solve_assertions_inner(
                         }
                         let (ref vname, vsort) = aq.vars[0];
                         let Some((arr_term, rhs_term)) =
-                            extract_pointwise_array_def(theory.arena, aq.body, vname)
+                            extract_pointwise_array_def(&mut theory.arena, aq.body, vname)
                         else {
                             continue;
                         };
@@ -2111,7 +2161,7 @@ fn solve_assertions_inner(
                         {
                             continue;
                         }
-                        if term_mentions_euf_root(theory.arena, &theory.euf, rhs_term, root) {
+                        if term_mentions_euf_root(&theory.arena, &theory.euf, rhs_term, root) {
                             continue;
                         }
                         // Verify consistency with every observed ground `select` on `root`.
@@ -2119,12 +2169,12 @@ fn solve_assertions_inner(
                             if theory.euf.find(sel.arr_node) != root {
                                 return true;
                             }
-                            let k_val = model.eval(theory.arena, sel.idx_term);
+                            let k_val = model.eval(&theory.arena, sel.idx_term);
                             let mut env = FxHashMap::default();
                             env.insert(vname.clone(), k_val);
-                            let rhs_val = model.eval_with_env(theory.arena, rhs_term, &env);
-                            let sel_val = model.eval(theory.arena, sel.term);
-                            model.val_eq(theory.arena, &rhs_val, &sel_val)
+                            let rhs_val = model.eval_with_env(&theory.arena, rhs_term, &env);
+                            let sel_val = model.eval(&theory.arena, sel.term);
+                            model.val_eq(&theory.arena, &rhs_val, &sel_val)
                         });
                         if consistent {
                             defined_arrays.insert(root, (vname.clone(), vsort, rhs_term));
@@ -2132,7 +2182,7 @@ fn solve_assertions_inner(
                     }
                     if !defined_arrays.is_empty() {
                         model.apply_defined_arrays(
-                            theory.arena,
+                            &theory.arena,
                             &theory.euf,
                             &theory.arrays,
                             &defined_arrays,
@@ -2144,14 +2194,14 @@ fn solve_assertions_inner(
                 // char-range regexes, `str.contains`, `str.<`).
                 if theory.seq.has_seq_terms() {
                     let (seq_lemmas, seq_hit_cap) =
-                        theory.seq.refine_from_model(theory.arena, &theory.euf, &model);
+                        theory.seq.refine_from_model(&mut theory.arena, &theory.euf, &model);
                     if !seq_lemmas.is_empty() {
-                        drop(theory);
+                        drop(guard);
                         extra_clauses_terms.extend(seq_lemmas);
                         continue;
                     }
                     if seq_hit_cap {
-                        drop(theory);
+                        drop(guard);
                         return NativeSolveResult::Unknown(
                             "sequence length exceeds model refinement cap".into(),
                         );
@@ -2179,7 +2229,7 @@ fn solve_assertions_inner(
                 }
 
                 // Release borrow on `theory.arena` before running MBQI sub-queries.
-                drop(theory);
+                drop(guard);
 
                 if active_quants.is_empty() {
                     if let Err(err) = model.verify_assertions_skip_quants(arena, assertions) {
@@ -2937,5 +2987,329 @@ fn eval_const_int(arena: &TermArena, term: TermId) -> Option<BigInt> {
             Some(acc)
         }
         _ => None,
+    }
+}
+
+/// Persistent incremental CDCL(T) engine backing [`crate::native::NativeSession`].
+///
+/// Reuses base-scope learned clauses, EUF congruence structure, LIA tableau rows, and array/ADT
+/// lemmas across `push`/`pop`/`check-sat` calls via MiniSat-style assumption activation literals,
+/// falling back transparently to multi-round MBQI / nonlinear refinement when needed.
+pub(crate) struct IncrementalEngine {
+    sat: CdclT,
+    theory: CombinedTheory,
+    /// Activation literal per active `push` scope (`scope_acts[k - 1]` guards scope `k`).
+    scope_acts: Vec<Lit>,
+    /// Index up to which `NativeSession::assertions` have already been encoded into `sat`.
+    encoded_len: usize,
+    /// Ground constants `var -> const_term` collected solely from permanent scope-0 equalities.
+    base_consts: FxHashMap<String, TermId>,
+    /// Provable finite boolean array supports collected solely from permanent scope-0 assertions.
+    known_supports: FxHashMap<TermId, Vec<TermId>>,
+    /// Already-emitted 1D bounded-int domain splits `(term, lo, hi)`.
+    emitted_bounded_keys: FxHashSet<(TermId, i64, i64)>,
+    /// Already-emitted finite-support select axioms (`select_term`).
+    emitted_support_selects: FxHashSet<TermId>,
+}
+
+fn term_has_seq_or_str(arena: &TermArena, t: TermId) -> bool {
+    let mut stack = vec![t];
+    let mut seen = FxHashSet::default();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if matches!(arena.sort(arena.term_sort(cur)), Sort::Seq(_) | Sort::String) {
+            return true;
+        }
+        match arena.term(cur) {
+            Term::StrConst(_)
+            | Term::SeqEmpty(_)
+            | Term::SeqUnit(_, _)
+            | Term::SeqConcat(_, _)
+            | Term::SeqLen(_)
+            | Term::SeqNth(_, _)
+            | Term::SeqExtract(_, _, _)
+            | Term::StrFromCode(_)
+            | Term::StrToCode(_)
+            | Term::StrPrefixOf(_, _)
+            | Term::StrSuffixOf(_, _)
+            | Term::StrContains(_, _)
+            | Term::StrLt(_, _)
+            | Term::StrLe(_, _)
+            | Term::StrInCharRanges { .. } => return true,
+            Term::Not(a)
+            | Term::Neg(a)
+            | Term::Abs(a)
+            | Term::ToReal(a)
+            | Term::ToInt(a)
+            | Term::IsInt(a)
+            | Term::Tester { arg: a, .. }
+            | Term::ConstArray { value: a, .. } => stack.push(*a),
+            Term::Xor(a, b)
+            | Term::Implies(a, b)
+            | Term::Eq(a, b)
+            | Term::Lt(a, b)
+            | Term::Le(a, b)
+            | Term::Gt(a, b)
+            | Term::Ge(a, b)
+            | Term::RealDiv(a, b)
+            | Term::IntDiv(a, b)
+            | Term::IntMod(a, b)
+            | Term::Select(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Term::Ite(a, b, c) | Term::Store(a, b, c) => {
+                stack.push(*a);
+                stack.push(*b);
+                stack.push(*c);
+            }
+            Term::And(args)
+            | Term::Or(args)
+            | Term::Distinct(args)
+            | Term::Add(args)
+            | Term::Sub(args)
+            | Term::Mul(args)
+            | Term::App { args, .. }
+            | Term::MapArray { args, .. } => stack.extend(args),
+            Term::Forall { body, .. }
+            | Term::Exists { body, .. }
+            | Term::Lambda { body, .. } => stack.push(*body),
+            _ => {}
+        }
+    }
+    false
+}
+
+impl IncrementalEngine {
+    pub(crate) fn new() -> Self {
+        let mut sat = CdclT::new();
+        let theory = CombinedTheory::new(TermArena::new(), &mut sat, ResourceBudget::default());
+        Self {
+            sat,
+            theory,
+            scope_acts: Vec::new(),
+            encoded_len: 0,
+            base_consts: FxHashMap::default(),
+            known_supports: FxHashMap::default(),
+            emitted_bounded_keys: FxHashSet::default(),
+            emitted_support_selects: FxHashSet::default(),
+        }
+    }
+
+    pub(crate) fn arena(&self) -> &TermArena {
+        &self.theory.arena
+    }
+
+    pub(crate) fn arena_mut(&mut self) -> &mut TermArena {
+        &mut self.theory.arena
+    }
+
+    pub(crate) fn push(&mut self) {
+        let act = Lit::pos(self.sat.fresh_var());
+        self.scope_acts.push(act);
+    }
+
+    pub(crate) fn pop(&mut self, new_assertions_len: usize) {
+        self.sat.reset_to_root(&mut self.theory);
+        if let Some(act) = self.scope_acts.pop() {
+            // Permanently deactivate the popped scope so its guarded clauses become satisfied
+            // and can be collected by `reduce_db`, while all pure base-scope clauses survive!
+            self.sat.add_clause(vec![act.not()]);
+        }
+        self.encoded_len = self.encoded_len.min(new_assertions_len);
+    }
+
+    pub(crate) fn export_glue_clauses(&self, max_lbd: u16, max_len: usize) -> Vec<Vec<Lit>> {
+        self.sat.export_glue_clauses(max_lbd, max_len)
+    }
+
+    pub(crate) fn check_sat(
+        &mut self,
+        assertions: &[TermId],
+        assertion_scopes: &[usize],
+        budget: ResourceBudget,
+    ) -> NativeSolveResult {
+        // Queries using sequences/strings or uneliminable quantifiers need the full multi-round
+        // Seq / MBQI / constant-propagation solver; route them directly without polluting `self.sat`.
+        if assertions.iter().any(|&a| term_has_seq_or_str(&self.theory.arena, a)) {
+            return solve_assertions(&mut self.theory.arena, assertions, budget);
+        }
+
+        self.sat.set_budget(budget.clone());
+        self.theory.budget = budget.clone();
+        self.sat.reset_to_root(&mut self.theory);
+
+        // 1. Collect newly added permanent scope-0 constant bindings and finite array supports.
+        let mut pending_encoded: Vec<(usize, TermId)> = Vec::new();
+        if self.encoded_len < assertions.len() {
+            let mut new_base_eqs: Vec<(TermId, TermId)> = Vec::new();
+            let mut new_base_terms: Vec<TermId> = Vec::new();
+            for i in self.encoded_len..assertions.len() {
+                if assertion_scopes[i] == 0 {
+                    let t = assertions[i];
+                    new_base_terms.push(t);
+                    if let Term::Eq(a, b) = *self.theory.arena.term(t) {
+                        new_base_eqs.push((a, b));
+                    }
+                }
+            }
+            if !new_base_eqs.is_empty() {
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for &(a, b) in &new_base_eqs {
+                        let resolve = |t: TermId, map: &FxHashMap<String, TermId>, arena: &TermArena| {
+                            if let Term::Var { name, .. } = arena.term(t) {
+                                return map.get(name.as_str()).copied();
+                            }
+                            if is_ground_const_term(arena, t, 0) {
+                                return Some(t);
+                            }
+                            None
+                        };
+                        if let Term::Var { name, .. } = self.theory.arena.term(a)
+                            && !self.base_consts.contains_key(name.as_str())
+                            && let Some(ct) = resolve(b, &self.base_consts, &self.theory.arena)
+                        {
+                            self.base_consts.insert(name.clone(), ct);
+                            changed = true;
+                        } else if let Term::Var { name, .. } = self.theory.arena.term(b)
+                            && !self.base_consts.contains_key(name.as_str())
+                            && let Some(ct) = resolve(a, &self.base_consts, &self.theory.arena)
+                        {
+                            self.base_consts.insert(name.clone(), ct);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !new_base_terms.is_empty() {
+                let sub_terms: Vec<TermId> = if self.base_consts.is_empty() {
+                    new_base_terms
+                } else {
+                    new_base_terms
+                        .into_iter()
+                        .map(|t| substitute(&mut self.theory.arena, t, &self.base_consts))
+                        .collect()
+                };
+                let added_supports = collect_known_array_supports(&self.theory.arena, &sub_terms);
+                for (k, v) in added_supports {
+                    self.known_supports.entry(k).or_insert(v);
+                }
+            }
+
+            // Pre-simplify new assertions and verify none retain uneliminated quantifiers/lambdas.
+            for i in self.encoded_len..assertions.len() {
+                let raw = assertions[i];
+                let scope = assertion_scopes[i];
+                let eff = if self.base_consts.is_empty() {
+                    raw
+                } else {
+                    let is_def = matches!(
+                        *self.theory.arena.term(raw),
+                        Term::Eq(a, b)
+                            if matches!(self.theory.arena.term(a), Term::Var { name, .. } if self.base_consts.contains_key(name.as_str()))
+                                || matches!(self.theory.arena.term(b), Term::Var { name, .. } if self.base_consts.contains_key(name.as_str()))
+                    );
+                    if is_def {
+                        raw
+                    } else {
+                        substitute(&mut self.theory.arena, raw, &self.base_consts)
+                    }
+                };
+                let simp = simplify_inner_quants_der_with_supports(
+                    &mut self.theory.arena,
+                    eff,
+                    &self.known_supports,
+                    0,
+                );
+                if term_has_quantifier(&self.theory.arena, simp) {
+                    // Defer to full `solve_assertions` (with ctor_fields + MBQI) without
+                    // encoding uneliminated quantifiers into the incremental CDCL state.
+                    return solve_assertions(&mut self.theory.arena, assertions, budget);
+                }
+                pending_encoded.push((scope, simp));
+            }
+
+            // 2. Incrementally encode all newly simplified quantifier-free assertions.
+            let mut sink = InitSink(&mut self.sat);
+            for (scope, simp) in pending_encoded {
+                let lit = self.theory.encode_bool(simp, &mut sink);
+                if scope == 0 {
+                    sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
+                } else {
+                    let act = self.scope_acts[scope - 1];
+                    sink.add_clause(vec![act.not(), lit], TheoryLemmaKind::Axiom);
+                }
+            }
+            self.encoded_len = assertions.len();
+            self.theory
+                .emit_bounded_int_domains_incremental(&mut self.emitted_bounded_keys, &mut sink);
+            self.theory.emit_finite_support_selects_incremental(
+                &self.known_supports,
+                &mut self.emitted_support_selects,
+                &mut sink,
+            );
+        }
+
+        // 3. Solve under active scope assumptions (reusing all base-scope learned clauses!).
+        #[cfg(not(target_arch = "wasm32"))]
+        let t_solve = std::time::Instant::now();
+        let solve_res = self.sat.solve_with_assumptions(&self.scope_acts, &mut self.theory);
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var_os("SPOCK_SMT_PROFILE").is_some() {
+            let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
+            if solve_ms >= 20.0 {
+                let tag = match &solve_res {
+                    CdclResult::Sat(_) => "SAT",
+                    CdclResult::Unsat(_) => "UNSAT",
+                    CdclResult::Unknown(_) => "UNK",
+                };
+                eprintln!(
+                    "[PROF-INC] {tag:5} scopes={} solve={solve_ms:7.1}ms rup={:6.1}ms vars={:5} cls={:6} confl={:6} prop={:8} thlem={:5} red={}",
+                    self.scope_acts.len(),
+                    self.sat.stat_rup_us as f64 / 1000.0,
+                    self.sat.num_vars(),
+                    self.sat.num_clauses(),
+                    self.sat.stat_conflicts,
+                    self.sat.stat_propagations,
+                    self.sat.num_theory_lemmas(),
+                    self.sat.stat_reductions,
+                );
+            }
+        }
+
+        match solve_res {
+            CdclResult::Unsat(proof) => NativeSolveResult::Unsat(proof),
+            CdclResult::Unknown(reason) => NativeSolveResult::Unknown(reason),
+            CdclResult::Sat(sat_model) => {
+                let has_active_quants = self.theory.quant.universals.iter().any(|q| {
+                    let v = sat_model.get(q.active_lit.var() as usize).copied().unwrap_or(false);
+                    if q.active_lit.is_neg() { !v } else { v }
+                });
+                if !has_active_quants
+                    && !self.theory.seq.has_seq_terms()
+                    && self.theory.unsupported_reason.is_none()
+                {
+                    let model = Model::build(
+                        &self.theory.arena,
+                        &sat_model,
+                        &self.theory.term_to_lit,
+                        &self.theory.euf,
+                        &self.theory.lia,
+                        &self.theory.arrays,
+                        &self.theory.adt,
+                        false,
+                    );
+                    if model.verify_assertions_skip_quants(&self.theory.arena, assertions).is_ok() {
+                        return NativeSolveResult::Sat(model);
+                    }
+                }
+                // Fall back to full multi-round MBQI / nonlinear / Seq refinement solver.
+                solve_assertions(&mut self.theory.arena, assertions, budget)
+            }
+        }
     }
 }

@@ -277,12 +277,18 @@ impl Model {
                     }
                 }
                 Term::SeqLen(s) => {
-                    if let Some(sn) = euf.node_of(*s) {
+                    if let Some(sn) = euf.node_of(*s)
+                        && (euf.node_of(tid).is_some() || lia.var_of(tid).is_some())
+                    {
                         builder.class_seq_len.entry(euf.find(sn)).or_insert(tid);
                     }
                 }
                 Term::SeqNth(s, idx) => {
-                    if let Some(sn) = euf.node_of(*s) {
+                    if let Some(sn) = euf.node_of(*s)
+                        && (euf.node_of(tid).is_some()
+                            || lia.var_of(tid).is_some()
+                            || term_to_lit.contains_key(&tid))
+                    {
                         builder.class_seq_nth.entry(euf.find(sn)).or_default().push((*idx, tid));
                     }
                 }

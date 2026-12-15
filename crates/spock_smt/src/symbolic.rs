@@ -254,6 +254,19 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
 
     let state_ty = enc.state_ty.index();
 
+    let mut inc = IncCursor::new(
+        options.solver != Solver::Cvc5 && enc.abstract_sorts.is_empty() && !options.dump_smt,
+    );
+    if inc.enabled
+        && let Err(message) = session.reset()
+    {
+        return finish(
+            0,
+            SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+            &session,
+        );
+    }
+
     // Check `init` branch partial operations & `choose` witnesses BEFORE asserting `init` guards
     // so a later unsatisfiable guard (e.g. `let k = choose ...; require k == 0;`) cannot hide
     // an empty-choice or evaluation failure.
@@ -261,6 +274,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         &enc,
         options.solver,
         &mut session,
+        &mut inc,
         &base_script,
         &enc.init_branches,
         None,
@@ -288,6 +302,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         &enc,
         options.solver,
         &mut session,
+        &mut inc,
         &base_script,
         state_ty,
         0,
@@ -351,6 +366,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         &enc,
         options.solver,
         &mut session,
+        &mut inc,
         &base_script,
         0,
         &step_branch_args,
@@ -388,6 +404,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         &enc,
         options.solver,
         &mut session,
+        &mut inc,
         &base_script,
         &enc.next_branches,
         Some("s_0"),
@@ -435,6 +452,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             &enc,
             options.solver,
             &mut session,
+            &mut inc,
             &base_script,
             state_ty,
             d,
@@ -467,6 +485,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             &enc,
             options.solver,
             &mut session,
+            &mut inc,
             &base_script,
             d,
             &step_branch_args,
@@ -490,6 +509,7 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             &enc,
             options.solver,
             &mut session,
+            &mut inc,
             &base_script,
             &enc.next_branches,
             Some(&cur),
@@ -514,6 +534,52 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
 
 const MAX_ABSTRACT_CROSSCHECK_CARD: usize = 8;
 const UNBOUNDED_SMALL_CHECK_CARD: usize = 4;
+
+/// Tracks incremental `push`/`pop` synchronization against a monotonically growing `base_script`.
+struct IncCursor {
+    synced_len: usize,
+    pushed: bool,
+    enabled: bool,
+}
+
+impl IncCursor {
+    fn new(enabled: bool) -> Self {
+        Self { synced_len: 0, pushed: false, enabled }
+    }
+
+    fn run_query(
+        &mut self,
+        enc: &Encoded<'_>,
+        solver: Solver,
+        session: &mut Session,
+        base_script: &str,
+        extra: &str,
+        minimize_sat: bool,
+    ) -> Result<(CheckSat, Option<usize>), String> {
+        if !self.enabled || !enc.abstract_sorts.is_empty() {
+            return run_query(enc, solver, session, base_script, extra, minimize_sat);
+        }
+        if self.pushed {
+            session.send("(pop 1)\n")?;
+            self.pushed = false;
+        }
+        if base_script.len() < self.synced_len {
+            session.reset()?;
+            self.synced_len = 0;
+        }
+        if self.synced_len < base_script.len() {
+            session.send(&base_script[self.synced_len..])?;
+            self.synced_len = base_script.len();
+        }
+        session.send("(push 1)\n")?;
+        self.pushed = true;
+        if !extra.is_empty() {
+            session.send(extra)?;
+        }
+        let sat = session.check_sat()?;
+        Ok((sat, None))
+    }
+}
 
 fn run_query(
     enc: &Encoded<'_>,
@@ -1215,6 +1281,7 @@ fn check_constraints_eval_checks(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
+    inc: &mut IncCursor,
     base_script: &str,
     d: usize,
     step_branch_args: &[StepBranchArgs],
@@ -1255,7 +1322,7 @@ fn check_constraints_eval_checks(
                 })
                 .collect();
             let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
-            match run_query(enc, solver, session, base_script, &def_cmd, true)? {
+            match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     let trace =
@@ -1285,7 +1352,7 @@ fn check_constraints_eval_checks(
                 }
                 let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
                 if let Ok((CheckSat::Unsat, _)) =
-                    run_query(enc, solver, session, base_script, &fast_cmd, false)
+                    inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
                 {
                     continue;
                 }
@@ -1295,7 +1362,7 @@ fn check_constraints_eval_checks(
                 r = replace_ident(&r, &sk.name, &format!("{}_ce{d}_{ci}", sk.name));
             }
             let ev_cmd = format!("{prefix}(assert (not {r}))\n");
-            match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+            match inc.run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     if ev.uncertain_order {
@@ -1352,7 +1419,7 @@ fn check_constraints_eval_checks(
                     })
                     .collect();
                 let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
-                match run_query(enc, solver, session, base_script, &def_cmd, true)? {
+                match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         let trace = decode_trace(enc, session, d, step_branch_args, card)
@@ -1380,7 +1447,7 @@ fn check_constraints_eval_checks(
                     }
                     let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
                     if let Ok((CheckSat::Unsat, _)) =
-                        run_query(enc, solver, session, base_script, &fast_cmd, false)
+                        inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
                     {
                         continue;
                     }
@@ -1391,7 +1458,14 @@ fn check_constraints_eval_checks(
                     r = replace_ident(&r, &sk.name, &format!("{}_sce{d}_{ci}", sk.name));
                 }
                 let ev_cmd = format!("{prefix}(assert (not {r}))\n");
-                match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+                match inc.run_query(
+                    enc,
+                    solver,
+                    session,
+                    base_script,
+                    &ev_cmd,
+                    !ev.uncertain_order,
+                )? {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         if ev.uncertain_order {
@@ -1501,6 +1575,7 @@ fn check_branches_eval_checks(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
+    inc: &mut IncCursor,
     base_script: &str,
     branches: &[Branch],
     state_var: Option<&str>,
@@ -1542,7 +1617,7 @@ fn check_branches_eval_checks(
                 b.choose_defined.iter().map(|c| rename_all(c.clone())).collect();
             let cmd = format!("{prefix}(assert (not {}))\n", smt_and(&renamed_defs));
             let need_model = state_var.is_some();
-            match run_query(enc, solver, session, base_script, &cmd, need_model)? {
+            match inc.run_query(enc, solver, session, base_script, &cmd, need_model)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     let trace = if state_var.is_some() {
@@ -1569,14 +1644,14 @@ fn check_branches_eval_checks(
             if let Some(simple) = &ev.simple_smt {
                 let fast_cmd = format!("{prefix}(assert (not {}))\n", rename_all(simple.clone()));
                 if let Ok((CheckSat::Unsat, _)) =
-                    run_query(enc, solver, session, base_script, &fast_cmd, false)
+                    inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
                 {
                     continue;
                 }
             }
             let cmd = format!("{prefix}(assert (not {}))\n", rename_all(ev.smt.clone()));
             let need_model = !ev.uncertain_order && state_var.is_some();
-            match run_query(enc, solver, session, base_script, &cmd, need_model)? {
+            match inc.run_query(enc, solver, session, base_script, &cmd, need_model)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     if ev.uncertain_order {
@@ -1611,6 +1686,7 @@ fn check_depth(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
+    inc: &mut IncCursor,
     base_script: &str,
     state_ty: usize,
     d: usize,
@@ -1622,7 +1698,7 @@ fn check_depth(
 
     // 1. Check state range types (`TypeOK`) first (RFD0001 order).
     if enc.state_typeok && (is_init || !discharges.typeok_inductive) {
-        match run_query(
+        match inc.run_query(
             enc,
             solver,
             session,
@@ -1654,6 +1730,7 @@ fn check_depth(
             enc,
             solver,
             session,
+            inc,
             base_script,
             inv,
             d,
@@ -1672,6 +1749,7 @@ fn check_depth(
                 enc,
                 solver,
                 session,
+                inc,
                 base_script,
                 prop,
                 d,
@@ -1719,7 +1797,7 @@ fn check_depth(
                     ch_terms.push(c);
                 }
                 let ch_cmd = format!("{cmd}(assert (not {}))\n", crate::encode::smt_and(&ch_terms));
-                match run_query(enc, solver, session, base_script, &ch_cmd, true)? {
+                match inc.run_query(enc, solver, session, base_script, &ch_cmd, true)? {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         let span =
@@ -1749,7 +1827,7 @@ fn check_depth(
                     }
                     let fast_cmd = format!("{cmd}(assert (not {sc}))\n");
                     if let Ok((CheckSat::Unsat, _)) =
-                        run_query(enc, solver, session, base_script, &fast_cmd, false)
+                        inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
                     {
                         continue;
                     }
@@ -1760,7 +1838,8 @@ fn check_depth(
                     c = replace_ident(&c, &sk.name, &format!("{}_sp{d}", sk.name));
                 }
                 let ev_cmd = format!("{cmd}(assert (not {c}))\n");
-                match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+                match inc.run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)?
+                {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         if ev.uncertain_order {
@@ -1786,7 +1865,7 @@ fn check_depth(
                 }
             }
             writeln!(cmd, "(assert (not {smt}))");
-            match run_query(enc, solver, session, base_script, &cmd, true)? {
+            match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     let trace =
@@ -1811,6 +1890,7 @@ fn check_state_pred(
     enc: &Encoded<'_>,
     solver: Solver,
     session: &mut Session,
+    inc: &mut IncCursor,
     base_script: &str,
     pred: &NamedPred,
     d: usize,
@@ -1852,7 +1932,7 @@ fn check_state_pred(
             })
             .collect();
         let def_cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
-        match run_query(enc, solver, session, base_script, &def_cmd, true)? {
+        match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
                 let trace =
@@ -1882,7 +1962,7 @@ fn check_state_pred(
             }
             let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
             if let Ok((CheckSat::Unsat, _)) =
-                run_query(enc, solver, session, base_script, &fast_cmd, false)
+                inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
             {
                 continue;
             }
@@ -1892,7 +1972,7 @@ fn check_state_pred(
             r = replace_ident(&r, &sk.name, &format!("{}_p{d}", sk.name));
         }
         let ev_cmd = format!("{prefix}(assert (not {r}))\n");
-        match run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
+        match inc.run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
                 if ev.uncertain_order {
@@ -1915,7 +1995,7 @@ fn check_state_pred(
         }
     }
     let cmd = format!("{prefix}(assert (not {smt}))\n");
-    match run_query(enc, solver, session, base_script, &cmd, true)? {
+    match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
         (CheckSat::Unsat, _) => Ok(None),
         (CheckSat::Sat, card) => {
             let trace = decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
@@ -2248,6 +2328,14 @@ fn triage_single_cti(
             writeln!(base_script, "(assert (typeok_{state_ty_idx} s_0))");
         }
         let mut step_branch_args: Vec<StepBranchArgs> = vec![init_skolems];
+        let use_inc = options.solver != Solver::Cvc5
+            && enc.constraints.is_empty()
+            && enc.step_constraints.is_empty();
+        let mut synced_len = 0usize;
+        let mut pushed = false;
+        if use_inc && session.reset().is_err() {
+            return None;
+        }
 
         for d in 0..=options.max_depth {
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -2290,7 +2378,9 @@ fn triage_single_cti(
                     append_step_constraints(enc, &mut query_tail, d);
                 }
                 append_state_constraints(enc, &mut query_tail, d);
-                let post_step = d + 1;
+                // Distinct step tag avoids colliding with `s_{d+1}` declared in `base_script`
+                // on the next incremental iteration.
+                let post_step = 100_000 + d;
                 let _ = append_step(enc, &mut query_tail, &post_branches, Some(&s_d), post_step);
                 let checking_typeok = matches!(target, Some(TriageTarget::StateTypeOk));
                 if enc.state_typeok && !checking_typeok {
@@ -2326,11 +2416,32 @@ fn triage_single_cti(
                 writeln!(query_tail, "(assert (not {smt}))");
             }
 
-            let check = session
-                .reset()
-                .and_then(|()| session.send(&base_script))
-                .and_then(|()| session.send(&query_tail))
-                .and_then(|()| session.check_sat());
+            let check = if use_inc {
+                let pop_res = if pushed {
+                    pushed = false;
+                    session.send("(pop 1)\n")
+                } else {
+                    Ok(())
+                };
+                pop_res
+                    .and_then(|()| {
+                        let delta = &base_script[synced_len..];
+                        synced_len = base_script.len();
+                        if delta.is_empty() { Ok(()) } else { session.send(delta) }
+                    })
+                    .and_then(|()| {
+                        pushed = true;
+                        session.send("(push 1)\n")
+                    })
+                    .and_then(|()| session.send(&query_tail))
+                    .and_then(|()| session.check_sat())
+            } else {
+                session
+                    .reset()
+                    .and_then(|()| session.send(&base_script))
+                    .and_then(|()| session.send(&query_tail))
+                    .and_then(|()| session.check_sat())
+            };
             match check {
                 Ok(CheckSat::Sat) => {
                     let witness =
