@@ -216,8 +216,15 @@ pub enum Why {
     Arguments(Vec<Vec<Value>>),
     /// No step the event allows reaches a state that matches it. `step` is the closest, the
     /// one with the fewest differences, or the stutter when it is None. `differences` are
-    /// where it differs from what the event saw.
-    Differs { step: Option<State>, differences: Vec<Difference> },
+    /// where it differs from what the event saw. When multiple candidate outcomes were compared
+    /// (`candidates > 1`), `allowed` lists the distinct legal values at the single differing path
+    /// if every candidate differs only there and there are at most `ARGUMENTS` distinct values.
+    Differs {
+        step: Option<State>,
+        differences: Vec<Difference>,
+        candidates: usize,
+        allowed: Vec<Value>,
+    },
 }
 
 /// A place where a state differs from what an event saw of it.
@@ -243,8 +250,41 @@ pub enum Select {
 
 /// How many of the states before an event a divergence says why the event fails from.
 const MISSES: usize = 3;
-/// How many lists of arguments [`Why::Arguments`] gives.
+/// How many lists of arguments [`Why::Arguments`] gives (and distinct allowed values in
+/// [`Why::Differs::allowed`]).
 const ARGUMENTS: usize = 8;
+
+/// When multiple candidates were evaluated and every candidate differs from the observation only
+/// at the same single path, collects up to `ARGUMENTS` distinct legal values allowed there
+/// (issue #44). Returns empty when there is only one candidate, when candidates differ on
+/// different paths, or when there are more than `ARGUMENTS` distinct values.
+fn collect_allowed<T>(evaluated: &[(T, Vec<Difference>)], best: &[Difference]) -> Vec<Value> {
+    if evaluated.len() <= 1 {
+        return Vec::new();
+    }
+    let [Difference { path, seen: Some(_), spec: Some(_) }] = best else {
+        return Vec::new();
+    };
+    let mut allowed = Vec::new();
+    for (_, diffs) in evaluated {
+        let [Difference { path: p, spec: Some(spec), .. }] = diffs.as_slice() else {
+            return Vec::new();
+        };
+        if p != path {
+            return Vec::new();
+        }
+        if !allowed.contains(spec) {
+            if allowed.len() == ARGUMENTS {
+                return Vec::new();
+            }
+            allowed.push(spec.clone());
+        }
+    }
+    if allowed.len() <= 1 {
+        return Vec::new();
+    }
+    allowed
+}
 /// How many steps a miss compares with the event, to find the closest.
 const CANDIDATES: usize = 10_000;
 /// The parent of an initial state.
@@ -2332,15 +2372,23 @@ impl<'s> Check<'_, 's> {
             return self.stopped(0, Stop::Spec { error, from: None });
         }
         let line = &m.lines[0];
-        let closest = states
+        let mut evaluated: Vec<(&[Word], Vec<Difference>)> = states
             .iter()
-            .map(|state| (state, m.differences(heap, state, &line.state)))
-            .min_by_key(|(_, differences)| differences.len());
-        let why = match closest {
+            .map(|state| (state.as_slice(), m.differences(heap, state, &line.state)))
+            .collect();
+        let candidates = evaluated.len();
+        let best_idx = evaluated
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, differences))| differences.len())
+            .map(|(idx, _)| idx);
+        let why = match best_idx {
             None => Why::NotEnabled,
-            Some((state, differences)) => {
+            Some(idx) => {
+                let allowed = collect_allowed(&evaluated, &evaluated[idx].1);
+                let (state, differences) = evaluated.swap_remove(idx);
                 let step = State { action: None, args: Vec::new(), fields: m.fields(state) };
-                Why::Differs { step: Some(step), differences }
+                Why::Differs { step: Some(step), differences, candidates, allowed }
             }
         };
         Outcome::Diverges { at: 0, behavior: Vec::new(), misses: vec![Miss { from: None, why }] }
@@ -2398,6 +2446,7 @@ impl<'s> Check<'_, 's> {
         };
         let Some((action, pats)) = &line.action else {
             // Any step, or the stutter, which comes last among the candidates.
+            let candidates = succs.len() + 1;
             let mut closest: Option<(Option<&Succ>, Vec<Difference>)> = None;
             for candidate in succs.iter().map(Some).chain([None]) {
                 let slots = candidate.map_or(&cur[..], |s| &s.slots[..]);
@@ -2407,7 +2456,12 @@ impl<'s> Check<'_, 's> {
                 }
             }
             let (candidate, differences) = closest.expect("the stutter is a candidate");
-            return Ok(Why::Differs { step: candidate.map(step), differences });
+            return Ok(Why::Differs {
+                step: candidate.map(step),
+                differences,
+                candidates,
+                allowed: Vec::new(),
+            });
         };
         let of_action: Vec<&Succ> =
             succs.iter().filter(|s| m.site(s.site).action == *action).collect();
@@ -2432,12 +2486,20 @@ impl<'s> Check<'_, 's> {
             }
             return Ok(Why::Arguments(args));
         }
-        let (succ, differences) = with_args
+        let mut evaluated: Vec<(&Succ, Vec<Difference>)> = with_args
             .into_iter()
             .map(|s| (s, m.differences(heap, &s.slots, &line.state)))
-            .min_by_key(|(_, differences)| differences.len())
+            .collect();
+        let candidates = evaluated.len();
+        let best_idx = evaluated
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, differences))| differences.len())
+            .map(|(idx, _)| idx)
             .expect("a step with the event's arguments");
-        Ok(Why::Differs { step: Some(step(succ)), differences })
+        let allowed = collect_allowed(&evaluated, &evaluated[best_idx].1);
+        let (succ, differences) = evaluated.swap_remove(best_idx);
+        Ok(Why::Differs { step: Some(step(succ)), differences, candidates, allowed })
     }
 
     fn stopped(&self, i: usize, stop: Stop) -> Outcome {

@@ -311,7 +311,13 @@ action receive(self, p: Proc) -> State {
   process, all from the same state. The successors are all of theirs. `any` only chooses
   steps: for "there is", a `Bool`, write `exists p: Proc { .. }`.
 - A step is named by the innermost action it reaches through calls on `self` in tail
-  position. Reports and traces use that name.
+  position — including `let s = self.helper(x); s`, which still names `helper(x)` rather
+  than the outer wrapper. Reports, JSON witnesses, and traces use that innermost name and
+  its arguments. To keep a stable public action boundary (with the external request's
+  name and arguments) while sharing state-update logic across actions, put the shared
+  update in a pure `fn` that returns `State` and call it from the public `action` (e.g.
+  `fn with_value(self, n: Int) -> State { Self { ..self, value: n } }` called by
+  `action publish(self, req: Int) -> State { self.with_value(req + 1) }`).
 - A `fn` can't call an action, except inside `enabled(..)` and `steps_to(..)`, and actions
   can't be recursive. `one_of`, `require` and `any` around steps appear only in actions.
 
@@ -569,9 +575,12 @@ that file. This checks the shape of an observation, not whether the step is poss
 still pass the recorded lines to `spock trace`.
 
 - A line without an action is any step, or none. Leave a field out to say it wasn't
-  observed; `null` is `None` in an `Option` (and an unknown positional argument in `args`),
-  and both `null` for a non-`Option` field and `{}` for a non-empty struct are errors. A
-  line may give one key of a map as a path: `{"status[w1]": "Idle"}`.
+  observed; `null` for a non-`Option` field and `{}` for a non-empty struct are errors.
+  In `args`, `null` means `Option::None` for an `Option<T>` parameter (the same as
+  `"None"`) and an unknown positional argument only for non-`Option` parameters. To leave
+  an `Option<T>` argument unknown in a JSON trace, omit `"args"` on that line (JSON has
+  no per-slot wildcard distinct from `None`; behavior-text traces accept `_` in any slot).
+  A line may give one key of a map as a path: `{"status[w1]": "Idle"}`.
 - Steps the system can't log, such as a lost message, go in the model's `hidden`. Any
   number of them may come between two lines.
 - Log a step while the code still holds what makes it atomic, such as its lock. Otherwise

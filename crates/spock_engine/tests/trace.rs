@@ -173,6 +173,8 @@ fn a_lost_update_diverges_at_the_line_no_behavior_explains() {
     let why = Why::Differs {
         step: Some(step(incr, vec![b.clone()], vec![int(2), set(vec![a, b])])),
         differences: vec![x],
+        candidates: 1,
+        allowed: vec![],
     };
     assert_eq!(misses, &[Miss { from: Some(after_a), why }]);
     assert_eq!(report.matched, 2);
@@ -212,7 +214,8 @@ fn a_first_line_no_initial_state_matches_diverges_there() {
     let report = check(&program, "{\"state\": {\"x\": 1}}\n");
     let x = Difference { path: vec![Select::Field(0)], seen: Some(int(1)), spec: Some(int(0)) };
     let initial = step(None, vec![], vec![int(0), set(vec![])]);
-    let why = Why::Differs { step: Some(initial), differences: vec![x] };
+    let why =
+        Why::Differs { step: Some(initial), differences: vec![x], candidates: 1, allowed: vec![] };
     assert_eq!(
         report.outcome,
         Outcome::Diverges { at: 0, behavior: vec![], misses: vec![Miss { from: None, why }] }
@@ -244,14 +247,17 @@ fn a_line_without_an_action_is_any_step_or_a_stutter() {
     let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
     let x = Difference { path: vec![Select::Field(0)], seen: Some(int(5)), spec: Some(int(1)) };
     let first = step(incr, vec![a.clone()], vec![int(1), set(vec![a])]);
-    assert_eq!(misses[0].why, Why::Differs { step: Some(first), differences: vec![x] });
+    assert_eq!(
+        misses[0].why,
+        Why::Differs { step: Some(first), differences: vec![x], candidates: 3, allowed: vec![] }
+    );
     // A stutter that differs is the closest when no step comes closer.
     let report = check(
         &program,
         "{\"state\": {\"x\": 0}}\n{\"state\": {\"x\": 0, \"done\": [\"b\", \"a\"]}}\n",
     );
     let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
-    let Why::Differs { step: None, differences } = &misses[0].why else { panic!("{misses:?}") };
+    let Why::Differs { step: None, differences, .. } = &misses[0].why else { panic!("{misses:?}") };
     assert_eq!(differences.len(), 1);
 }
 

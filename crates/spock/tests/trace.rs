@@ -654,3 +654,76 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(v["coverage"]["observed_fields"], serde_json::json!(["n"]));
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
 }
+
+#[test]
+fn nondeterministic_mismatch_lists_allowed_or_notes_multiple_candidates_issue_44() {
+    let d = tempfile::tempdir().unwrap();
+    // 1) Few legal outcomes (`one_of({1, 2})`): diagnostic lists all allowed values (`1 or 2`).
+    std::fs::write(
+        d.path().join("choices.spock"),
+        r#"
+struct State { result: Int }
+impl State {
+    action init() -> State { State { result: 0 } }
+    action choose_result(self) -> State {
+        require self.result == 0;
+        let x = one_of({1, 2});
+        Self { result: x }
+    }
+    fn done(self) -> Bool { self.result != 0 }
+}
+model choices { init = State::init; next = State::choose_result; terminal = State::done; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("bad.jsonl"),
+        "{\"state\":{\"result\":0}}\n{\"action\":\"choose_result\",\"args\":[],\"state\":{\"result\":3}}\n",
+    )
+    .unwrap();
+    let run = spock(d.path(), &["trace", "--no-daemon", "choices.spock", "bad.jsonl"]);
+    assert_eq!(run.code, 14, "{}", run.stdout);
+    assert!(
+        run.stdout.contains(
+            "the spec's State::choose_result gives result = 1 or 2, and the line says result = 3"
+        ),
+        "{}",
+        run.stdout
+    );
+    let (code, v) = json(d.path(), &["trace", "--no-daemon", "choices.spock", "bad.jsonl"]);
+    assert_eq!(code, 14, "{v}");
+    assert_eq!(v["outcome"]["misses"][0]["why"]["candidates"], serde_json::json!(2));
+    assert_eq!(v["outcome"]["misses"][0]["why"]["allowed"], serde_json::json!([1, 2]));
+
+    // 2) Many legal outcomes (`one_of(1..=12)`): falls back to noting one candidate of N.
+    std::fs::write(
+        d.path().join("many.spock"),
+        r#"
+struct State { result: Int }
+impl State {
+    action init() -> State { State { result: 0 } }
+    action choose_result(self) -> State {
+        require self.result == 0;
+        let x = one_of(1..=12);
+        Self { result: x }
+    }
+    fn done(self) -> Bool { self.result != 0 }
+}
+model many { init = State::init; next = State::choose_result; terminal = State::done; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("bad_many.jsonl"),
+        "{\"state\":{\"result\":0}}\n{\"action\":\"choose_result\",\"args\":[],\"state\":{\"result\":99}}\n",
+    )
+    .unwrap();
+    let run = spock(d.path(), &["trace", "--no-daemon", "many.spock", "bad_many.jsonl"]);
+    assert_eq!(run.code, 14, "{}", run.stdout);
+    assert!(
+        run.stdout.contains("one candidate of the spec's State::choose_result gives result =")
+            && run.stdout.contains("(none of 12 candidates matched)"),
+        "{}",
+        run.stdout
+    );
+}

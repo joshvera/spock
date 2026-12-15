@@ -284,7 +284,13 @@ impl Run<'_> {
                     lists.iter().map(|args| show::call(program, &action, args)).collect();
                 vec![format!("the spec takes {action} here only as {}", or_list(&calls))]
             }
-            Why::Differs { step, differences } => {
+            Why::Differs { step, differences, candidates, allowed } => {
+                let multiple = *candidates > 1;
+                let has_explicit_subject = matches!(
+                    (step, &event.action),
+                    (Some(State { action: None, .. }), _)
+                        | (Some(State { action: Some(_), .. }), Some(_))
+                );
                 let subject = match (step, &event.action) {
                     (None, _) => "the closest step is a stutter, which".to_owned(),
                     (Some(State { action: None, .. }), _) => {
@@ -301,14 +307,39 @@ impl Run<'_> {
                 match differences.as_slice() {
                     [Difference { path, seen: Some(seen), spec: Some(spec) }] => {
                         let path = show::path(program, path);
-                        vec![format!(
-                            "{subject} {verb} {path} = {}, and the line says {path} = {}",
-                            show::value(program, spec),
-                            show::value(program, seen)
-                        )]
+                        if !allowed.is_empty() {
+                            let options: Vec<String> =
+                                allowed.iter().map(|v| show::value(program, v)).collect();
+                            vec![format!(
+                                "{subject} {verb} {path} = {}, and the line says {path} = {}",
+                                or_list(&options),
+                                show::value(program, seen)
+                            )]
+                        } else if multiple && has_explicit_subject {
+                            vec![format!(
+                                "one candidate of {subject} {verb} {path} = {}, and the line says \
+                                 {path} = {} (none of {candidates} candidates matched)",
+                                show::value(program, spec),
+                                show::value(program, seen)
+                            )]
+                        } else {
+                            vec![format!(
+                                "{subject} {verb} {path} = {}, and the line says {path} = {}",
+                                show::value(program, spec),
+                                show::value(program, seen)
+                            )]
+                        }
                     }
                     _ => {
-                        let mut lines = vec![format!("{subject} differs from the line:")];
+                        let header = if multiple && has_explicit_subject {
+                            format!(
+                                "one candidate of {subject} differs from the line \
+                                 (none of {candidates} candidates matched):"
+                            )
+                        } else {
+                            format!("{subject} differs from the line:")
+                        };
+                        let mut lines = vec![header];
                         lines.extend(
                             differences.iter().map(|d| format!("  {}", self.difference(d))),
                         );

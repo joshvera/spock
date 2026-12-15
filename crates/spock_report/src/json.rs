@@ -1089,7 +1089,7 @@ impl Serialize for WhyJson<'_> {
                     lists.iter().map(|args| each(program, args).collect()).collect();
                 map.serialize_entry("arguments", &lists)?;
             }
-            Why::Differs { step, differences } => {
+            Why::Differs { step, differences, candidates, allowed } => {
                 map.serialize_entry("kind", "differs")?;
                 map.serialize_entry("step", &step.as_ref().map(|state| Step { program, state }))?;
                 let differences: Vec<DifferenceJson> = differences
@@ -1097,6 +1097,14 @@ impl Serialize for WhyJson<'_> {
                     .map(|difference| DifferenceJson { program, difference })
                     .collect();
                 map.serialize_entry("differences", &differences)?;
+                if *candidates > 1 {
+                    map.serialize_entry("candidates", candidates)?;
+                }
+                if !allowed.is_empty() {
+                    let allowed: Vec<JsonValue> =
+                        allowed.iter().map(|value| JsonValue { program, value }).collect();
+                    map.serialize_entry("allowed", &allowed)?;
+                }
             }
         }
         map.end()

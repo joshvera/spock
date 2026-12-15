@@ -30,7 +30,11 @@ const DIVERGES: u8 = 14;
 const COVERAGE: u8 = 16;
 
 #[derive(clap::Args)]
-#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    after_long_help = "JSON trace arguments:\n  In `args`, `null` means `Option::None` for an `Option<T>` parameter (the same as \"None\")\n  and an unknown positional argument only for non-`Option` parameters. Omit `args` on a line\n  to leave an `Option<T>` argument unknown in JSONL (behavior-text traces accept `_` in any slot)."
+)]
 pub struct TraceArgs {
     #[command(subcommand)]
     cmd: Option<TraceCmd>,
