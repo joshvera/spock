@@ -165,6 +165,11 @@ impl Ctl {
         Self::connect().ok()
     }
 
+    /// Construct a control-plane client from an explicit `(writer, reader)` file pair.
+    pub fn from_files(writer: File, reader: File) -> Self {
+        Self { writer, reader: BufReader::new(reader) }
+    }
+
     /// Send a raw JSON request to `/dev/spock_ctl` and parse the JSON reply.
     pub fn call(&mut self, req: &Value) -> io::Result<Value> {
         let mut line = serde_json::to_string(req)
