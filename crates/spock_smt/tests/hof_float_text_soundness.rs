@@ -430,3 +430,36 @@ model m { init = S::init; next = S::step; invariants = [S::ok]; }
         assert_eq!(symbolic_with(&p, s), SymbolicOutcome::Ok, "solver={s:?}");
     }
 }
+
+#[test]
+fn concrete_rational_const_overflow_is_rejected_by_prove_and_symbolic() {
+    let src = r#"
+const Q: Rational = Rational::new(1, 3037000500) + Rational::new(1, 3037000501);
+struct State { q: Rational }
+impl State {
+    action init() -> State { State { q: Q } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.q == Q }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#;
+    let good = load(&src.replace(
+        "Rational::new(1, 3037000500) + Rational::new(1, 3037000501)",
+        "Rational::new(1, 3037000499) + Rational::new(1, 3037000500)",
+    ));
+    assert!(matches!(check(&good, &Options::default()).outcome, Outcome::Ok));
+    for s in solvers() {
+        assert_eq!(prove_with(&good, s), ProveOutcome::Proved, "good prove solver={s:?}");
+        assert_eq!(symbolic_with(&good, s), SymbolicOutcome::Ok, "good symbolic solver={s:?}");
+    }
+
+    let p = load(src);
+    assert!(matches!(check(&p, &Options::default()).outcome, Outcome::Error { .. }));
+    for s in solvers() {
+        assert!(matches!(prove_with(&p, s), ProveOutcome::Error { .. }), "prove solver={s:?}");
+        assert!(
+            matches!(symbolic_with(&p, s), SymbolicOutcome::Error { .. }),
+            "symbolic solver={s:?}"
+        );
+    }
+}

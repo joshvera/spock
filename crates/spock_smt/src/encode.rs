@@ -5086,6 +5086,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             }
         }
         let is_const_rat = |e: &Expr| eval_const_rat(self.enc.p, e);
+        let emit_rat_overflow = |this: &mut Self| {
+            if this.eval_mode == EvalCheckMode::ConstConcrete {
+                this.emit_eval_check("rational overflow", "false".to_owned());
+            }
+        };
         match op {
             RO::New => {
                 // Keep SMT inside linear LIRA and total (no variable divisor / div-by-zero).
@@ -5098,6 +5103,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 if d == 0 {
                     return Err(EncodeError::new("division by zero in Rational::new", Some(span)));
                 }
+                if let Some(n) = eval_const_int(self.enc.p, &args[0])
+                    && spock_ir::Rational::new(n as i128, d as i128).is_none()
+                {
+                    emit_rat_overflow(self);
+                }
                 let a = self.expr(&args[0])?;
                 Ok(format!("(/ (to_real {a}) {})", smt_real_int(d)))
             }
@@ -5106,6 +5116,12 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(to_real {a})"))
             }
             RO::Add | RO::Sub => {
+                if let (Some(ra), Some(rb)) = (is_const_rat(&args[0]), is_const_rat(&args[1])) {
+                    let res = if op == RO::Add { ra.checked_add(rb) } else { ra.checked_sub(rb) };
+                    if res.is_none() {
+                        emit_rat_overflow(self);
+                    }
+                }
                 let a = self.expr(&args[0])?;
                 let b = self.expr(&args[1])?;
                 let sym = if op == RO::Add { "+" } else { "-" };
@@ -5115,11 +5131,18 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 // Soundness guard: Q and R are elementarily equivalent for linear arithmetic,
                 // but diverge for nonlinear constraints (e.g. x * x == 2). Require at least one
                 // constant operand so the encoded formula stays strictly inside linear LIRA.
-                if is_const_rat(&args[0]).is_none() && is_const_rat(&args[1]).is_none() {
+                let ra = is_const_rat(&args[0]);
+                let rb = is_const_rat(&args[1]);
+                if ra.is_none() && rb.is_none() {
                     return Err(EncodeError::new(
                         "nonlinear Rational multiplication is not supported in SMT (to preserve soundness between Q and R)",
                         Some(span),
                     ));
+                }
+                if let (Some(ra), Some(rb)) = (ra, rb)
+                    && ra.checked_mul(rb).is_none()
+                {
+                    emit_rat_overflow(self);
                 }
                 let a = self.expr(&args[0])?;
                 let b = self.expr(&args[1])?;
@@ -5138,15 +5161,30 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         Some(span),
                     ));
                 }
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.checked_div(rhs).is_none()
+                {
+                    emit_rat_overflow(self);
+                }
                 let a = self.expr(&args[0])?;
                 let b = self.expr(&args[1])?;
                 Ok(format!("(/ {a} {b})"))
             }
             RO::Neg => {
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.checked_neg().is_none()
+                {
+                    emit_rat_overflow(self);
+                }
                 let a = self.expr(&args[0])?;
                 Ok(format!("(- {a})"))
             }
             RO::Abs => {
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.abs().is_none()
+                {
+                    emit_rat_overflow(self);
+                }
                 let a = self.expr(&args[0])?;
                 Ok(format!("(ite (< {a} 0.0) (- {a}) {a})"))
             }

@@ -1566,10 +1566,10 @@ impl<'a> Lowerer<'a> {
         id
     }
 
-    /// Iterative-squaring transitive closure `fn __rel_closure(acc: Set<(A, A)>) -> Set<(A, A)>`:
-    /// `let next = acc | { (p.0, q.1) | p in acc, q in acc, p.1 == q.0 }; if next == acc { acc } else { __rel_closure(next) }`
+    /// Iterative-squaring transitive closure `fn $rel_closure(acc: Set<(A, A)>) -> Set<(A, A)>`:
+    /// `let next = acc | { (p.0, q.1) | p in acc, q in acc, p.1 == q.0 }; if next == acc { acc } else { $rel_closure(next) }`
     fn intern_rel_closure_fn(&mut self, a: Ty, pair_ty: Ty, rel_ty: Ty, span: Span) -> FnId {
-        let key = format!("__rel_closure_{}", rel_ty.0);
+        let key = format!("$rel_closure_{}", rel_ty.0);
         if let Some(&id) = self.helper_fns.get(&key) {
             return id;
         }
@@ -1634,8 +1634,8 @@ impl<'a> Lowerer<'a> {
         id
     }
 
-    /// Fixed-point BFS reachability `fn __rel_reach(r: Set<(A, A)>, seen: Set<A>) -> Set<A>`:
-    /// `let next = seen | { p.1 | p in r, p.0 in seen }; if next == seen { seen } else { __rel_reach(r, next) }`
+    /// Fixed-point BFS reachability `fn $rel_reach(r: Set<(A, A)>, seen: Set<A>) -> Set<A>`:
+    /// `let next = seen | { p.1 | p in r, p.0 in seen }; if next == seen { seen } else { $rel_reach(r, next) }`
     fn intern_rel_reachable_fn(
         &mut self,
         a: Ty,
@@ -1644,7 +1644,7 @@ impl<'a> Lowerer<'a> {
         set_a: Ty,
         span: Span,
     ) -> FnId {
-        let key = format!("__rel_reach_{}", rel_ty.0);
+        let key = format!("$rel_reach_{}", rel_ty.0);
         if let Some(&id) = self.helper_fns.get(&key) {
             return id;
         }

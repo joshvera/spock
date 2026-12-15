@@ -157,3 +157,80 @@ fn composable_actions_returning_primitives_and_tuples() {
     assert_eq!(exact.outcome, Outcome::Ok);
     assert_eq!(exact.distinct, 6);
 }
+
+#[test]
+fn user_fn_named_rel_closure_or_reach_is_not_hijacked_issue_70() {
+    let closure_src = "
+fn __rel_closure_keep(r: Set<(Int, Int)>) -> Set<(Int, Int)> { r - r }
+struct S { x: Int, done: Bool }
+impl S {
+    action init() -> S { S { x: 1, done: false } }
+    action next(self) -> S {
+        require !self.done;
+        S { x: __rel_closure_keep({(self.x, 0)}).len(), done: true }
+    }
+    fn ok(self) -> Bool { !self.done || self.x == 0 }
+}
+model m { init = S::init; next = S::next; invariants = [S::ok]; deadlock = false; }
+";
+    let p = load(closure_src, "m");
+    assert_eq!(check_both(&p).outcome, Outcome::Ok);
+    assert_eq!(
+        spock_engine::check_arms(&p, &spock_engine::Options::default()).0.outcome,
+        Outcome::Ok
+    );
+
+    let reach_src = "
+fn __rel_reach_keep(r: Set<(Int, Int)>, roots: Set<Int>) -> Set<Int> { roots - roots }
+struct S { x: Int, done: Bool }
+impl S {
+    action init() -> S { S { x: 1, done: false } }
+    action next(self) -> S {
+        require !self.done;
+        S { x: __rel_reach_keep({(self.x, 0)}, {self.x}).len(), done: true }
+    }
+    fn ok(self) -> Bool { !self.done || self.x == 0 }
+}
+model m { init = S::init; next = S::next; invariants = [S::ok]; deadlock = false; }
+";
+    let p2 = load(reach_src, "m");
+    assert_eq!(check_both(&p2).outcome, Outcome::Ok);
+    assert_eq!(
+        spock_engine::check_arms(&p2, &spock_engine::Options::default()).0.outcome,
+        Outcome::Ok
+    );
+}
+
+#[test]
+fn check_and_check_arms_agree_at_recursion_limit_issue_71() {
+    let src = "
+fn inner(n: Int) -> Int { if n == 0 { 1 } else { inner(n - 1) + 0 } }
+fn outer(n: Int) -> Int { if n == 0 { inner(0) } else { outer(n - 1) + 0 } }
+struct S { x: Int, done: Bool }
+impl S {
+    action init() -> S { S { x: 99999, done: false } }
+    action next(self) -> S { require !self.done; S { x: outer(self.x), done: true } }
+    fn ok(self) -> Bool { !self.done || self.x == 1 }
+}
+model m { init = S::init; next = S::next; invariants = [S::ok]; deadlock = false; }
+";
+    let p = load(src, "m");
+    let opts = spock_engine::Options { workers: 1, max_distinct: Some(5), ..Default::default() };
+    let r_check = check_both(&p);
+    let r_arms = spock_engine::check_arms(&p, &opts).0;
+    assert!(
+        matches!(r_check.outcome, Outcome::Error { .. }),
+        "expected Error, got {:?}",
+        r_check.outcome
+    );
+    assert!(
+        matches!(r_arms.outcome, Outcome::Error { .. }),
+        "expected Error, got {:?}",
+        r_arms.outcome
+    );
+
+    // At 99998 (99,999 outer calls + 1 inner call = 100,000), both succeed.
+    let p_ok = load(&src.replace("99999", "99998"), "m");
+    assert_eq!(check_both(&p_ok).outcome, Outcome::Ok);
+    assert_eq!(spock_engine::check_arms(&p_ok, &opts).0.outcome, Outcome::Ok);
+}

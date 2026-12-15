@@ -561,6 +561,9 @@ struct Compiler<'p, 'h, 's> {
     arms: Option<HashMap<crate::report::Arm, u32>>,
     /// True while evaluating a `const` declaration or compile-time constant fold.
     in_const: bool,
+    /// True while compiling a `CallFn` subroutine body (`functions()`), where runtime call
+    /// depth can be nonzero and folding a recursive callee would mask `MAX_DEPTH`.
+    in_fn: bool,
     /// Cached compile-time evaluations of 0-arg pure functions (`None` = cannot fold / exceeded budget).
     const_fns: HashMap<FnId, Option<Word>>,
     /// Per-entry lazy memoization for costly `self`-only methods (`FnId -> (cache_reg, thunk_lbl)`).
@@ -615,6 +618,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             splits: false,
             arms: None,
             in_const: false,
+            in_fn: false,
             const_fns: HashMap::new(),
             cur_memo: None,
             cur_memo_pending: Vec::new(),
@@ -769,6 +773,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let reads = self.reads.take();
         let splits = std::mem::replace(&mut self.splits, false);
         let inlined = std::mem::replace(&mut self.inlined, 0);
+        let in_fn = std::mem::replace(&mut self.in_fn, false);
         let saved_span = self.span;
         self.in_const = true;
 
@@ -790,6 +795,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.reads = reads;
         self.splits = splits;
         self.inlined = inlined;
+        self.in_fn = in_fn;
         self.span = saved_span;
         self.in_const = false;
 
@@ -1133,8 +1139,30 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     /// Compiles the subroutine functions called so far (recursive, or past `MAX_INLINED`),
     /// each into registers of its own.
+    /// Returns true if `root` is recursive or transitively calls any recursive function.
+    fn reaches_recursive(&self, root: FnId) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut fn_stack = vec![root];
+        while let Some(fid) = fn_stack.pop() {
+            if !seen.insert(fid) {
+                continue;
+            }
+            let func = &self.p.fns[fid.index()];
+            if func.recursive {
+                return true;
+            }
+            func.body.visit(&mut |e| {
+                if let ExprKind::Call(callee, _) = &e.kind {
+                    fn_stack.push(*callee);
+                }
+            });
+        }
+        false
+    }
+
     fn functions(&mut self) -> R<()> {
         let p = self.p;
+        let prev_in_fn = std::mem::replace(&mut self.in_fn, true);
         while let Some(f) = self.pending.pop() {
             let func = &p.fns[f.index()];
             let index = self.fns[&f] as usize;
@@ -1150,9 +1178,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.span = func.span;
             let at = self.code.functions[index].at;
             self.place(at);
-            let result = self.expr(&func.body, &mut scope)?;
+            let result = match self.expr(&func.body, &mut scope) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.in_fn = prev_in_fn;
+                    return Err(e);
+                }
+            };
             self.emit(Inst::RetFn { src: result });
-            self.check_size()?;
+            if let Err(e) = self.check_size() {
+                self.in_fn = prev_in_fn;
+                return Err(e);
+            }
             let code = &mut self.code;
             code.functions[index] = FnCode {
                 at,
@@ -1162,6 +1199,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 builders: (builders, code.builders),
             };
         }
+        self.in_fn = prev_in_fn;
         Ok(())
     }
 
@@ -3252,7 +3290,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let func = &p.fns[f.index()];
-        if args.is_empty() && !self.in_const && self.arms.is_none() {
+        if args.is_empty()
+            && !self.in_const
+            && self.arms.is_none()
+            && !(self.in_fn && self.reaches_recursive(f))
+        {
             if let Some(cached) = self.const_fns.get(&f).copied() {
                 if let Some(w) = cached {
                     return Ok(self.konst(w));
@@ -3300,6 +3342,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if !args.is_empty()
             && !self.in_const
             && self.arms.is_none()
+            && !(self.in_fn && self.reaches_recursive(f))
             && args.iter().all(|a| self.is_closed_const_root(a))
         {
             let synthetic =
@@ -3310,11 +3353,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 return Ok(self.konst(w));
             }
         }
-        if func.name.starts_with("__rel_closure_") && args.len() == 1 {
+        if func.name.starts_with("$rel_closure_") && args.len() == 1 {
             let rel = self.expr(&args[0], scope)?;
             return Ok(self.op1(Op1::RelClosure, rel));
         }
-        if func.name.starts_with("__rel_reach_") && args.len() == 2 {
+        if func.name.starts_with("$rel_reach_") && args.len() == 2 {
             let rel = self.expr(&args[0], scope)?;
             let roots = self.expr(&args[1], scope)?;
             return Ok(self.op2(Op2::RelReachable, rel, roots));
