@@ -6,10 +6,364 @@
 
 #![allow(dead_code)]
 
+pub mod adt;
+pub mod arrays;
 pub mod ast;
+pub mod combine;
 pub mod euf;
 pub mod lia;
+pub mod model;
 pub mod parser;
 pub mod proof;
 pub mod rational;
 pub mod sat;
+
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
+use rustc_hash::FxHashMap;
+
+use crate::native::ast::{TermArena, TermId};
+use crate::native::combine::{NativeSolveResult, solve_assertions};
+use crate::native::model::Model;
+use crate::native::parser::{Command, parse_command, parse_sexps, parse_term};
+use crate::native::sat::ResourceBudget;
+use crate::sexp::Sexp;
+use crate::solver::CheckSat;
+
+/// In-process pure-Rust SMT-LIB2 session implementing the same protocol as external Z3/cvc5.
+pub struct NativeSession {
+    arena: TermArena,
+    assertions: Vec<TermId>,
+    scope_marks: Vec<usize>,
+    last_model: Option<Model>,
+    timeout: Duration,
+    max_steps: Option<u64>,
+    transcript: Option<String>,
+}
+
+impl NativeSession {
+    pub fn start(timeout: Duration, record: bool) -> Self {
+        Self {
+            arena: TermArena::new(),
+            assertions: Vec::new(),
+            scope_marks: Vec::new(),
+            last_model: None,
+            timeout,
+            max_steps: None,
+            transcript: record.then(String::new),
+        }
+    }
+
+    pub fn set_max_steps(&mut self, max_steps: Option<u64>) {
+        self.max_steps = max_steps;
+    }
+
+    pub fn reset(&mut self) {
+        self.arena = TermArena::new();
+        self.assertions.clear();
+        self.scope_marks.clear();
+        self.last_model = None;
+    }
+
+    pub fn send(&mut self, commands: &str) -> Result<(), String> {
+        if let Some(log) = &mut self.transcript {
+            log.push_str(commands);
+        }
+        let sexps = parse_sexps(commands)?;
+        for sexp in &sexps {
+            let cmd = parse_command(&mut self.arena, sexp)?;
+            match cmd {
+                Command::SetLogic(_)
+                | Command::SetOption(_, _)
+                | Command::SetInfo(_, _)
+                | Command::DeclareSort { .. }
+                | Command::DeclareDatatypes(_)
+                | Command::DeclareFun { .. }
+                | Command::DefineFun { .. }
+                | Command::Exit => {}
+                Command::Assert(term) => {
+                    self.last_model = None;
+                    self.assertions.push(term);
+                }
+                Command::Push(n) => {
+                    for _ in 0..n {
+                        self.scope_marks.push(self.assertions.len());
+                    }
+                }
+                Command::Pop(n) => {
+                    self.last_model = None;
+                    for _ in 0..n {
+                        if let Some(mark) = self.scope_marks.pop() {
+                            self.assertions.truncate(mark);
+                        }
+                    }
+                }
+                Command::Reset => {
+                    self.reset();
+                }
+                Command::CheckSat | Command::GetValue(_) | Command::GetInfo(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_sat(&mut self) -> Result<CheckSat, String> {
+        if let Some(log) = &mut self.transcript {
+            log.push_str("(check-sat)\n");
+        }
+        let budget = ResourceBudget {
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: (!self.timeout.is_zero())
+                .then(|| Instant::now().checked_add(self.timeout))
+                .flatten(),
+            max_steps: self.max_steps,
+        };
+        match solve_assertions(&mut self.arena, &self.assertions, budget) {
+            NativeSolveResult::Sat(model) => {
+                self.last_model = Some(model);
+                Ok(CheckSat::Sat)
+            }
+            NativeSolveResult::Unsat(_proof) => {
+                self.last_model = None;
+                Ok(CheckSat::Unsat)
+            }
+            NativeSolveResult::Unknown(reason) => {
+                self.last_model = None;
+                Ok(CheckSat::Unknown(reason))
+            }
+        }
+    }
+
+    pub fn get_values(&mut self, exprs: &[String]) -> Result<Vec<Sexp>, String> {
+        if exprs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(log) = &mut self.transcript {
+            log.push_str("(get-value (");
+            for (i, e) in exprs.iter().enumerate() {
+                if i > 0 {
+                    log.push(' ');
+                }
+                log.push_str(e);
+            }
+            log.push_str("))\n");
+        }
+        let model = self
+            .last_model
+            .as_ref()
+            .ok_or_else(|| "get-value called without a Sat model".to_owned())?;
+        let env = FxHashMap::default();
+        let mut out = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            let (sexp, _) = crate::sexp::parse_one(expr)?;
+            let term = parse_term(&mut self.arena, &sexp, &env)?;
+            let val = model.eval(&self.arena, term);
+            out.push(val.to_sexp(&self.arena));
+        }
+        Ok(out)
+    }
+
+    pub fn transcript(&self) -> Option<&str> {
+        self.transcript.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::{Session, Solver};
+
+    fn check_native_vs_z3(script: &str, expected: CheckSat) {
+        let mut native = NativeSession::start(Duration::from_secs(5), false);
+        native.send(script).expect("native parse failed");
+        let n_res = native.check_sat().expect("native check_sat failed");
+        assert_eq!(n_res, expected, "native verdict mismatch on:\n{script}");
+
+        let mut z3 = Session::start(Solver::Z3, Duration::from_secs(5), false)
+            .expect("z3 must be installed");
+        z3.send(script).expect("z3 send failed");
+        let z_res = z3.check_sat().expect("z3 check_sat failed");
+        assert_eq!(n_res, z_res, "native vs z3 mismatch on:\n{script}");
+    }
+
+    #[test]
+    fn phase1_euf_congruence_and_uninterpreted_sorts_match_z3() {
+        check_native_vs_z3(
+            r#"
+            (declare-sort T 0)
+            (declare-const a T)
+            (declare-const b T)
+            (declare-const c T)
+            (declare-fun f (T) T)
+            (assert (= a b))
+            (assert (= b c))
+            (assert (not (= (f (f a)) (f (f c)))))
+            "#,
+            CheckSat::Unsat,
+        );
+        check_native_vs_z3(
+            r#"
+            (declare-sort T 0)
+            (declare-const a T)
+            (declare-const b T)
+            (declare-fun f (T) T)
+            (assert (not (= (f a) (f b))))
+            "#,
+            CheckSat::Sat,
+        );
+    }
+
+    #[test]
+    fn phase1_lia_and_lra_branch_and_bound_gcd_and_div_mod_match_z3() {
+        // Strict LRA conflict
+        check_native_vs_z3(
+            r#"
+            (declare-const x Real)
+            (declare-const y Real)
+            (assert (> x 1.5))
+            (assert (> y 2.5))
+            (assert (<= (+ x y) 4.0))
+            "#,
+            CheckSat::Unsat,
+        );
+        // LIA GCD infeasibility (2x + 2y = 1)
+        check_native_vs_z3(
+            r#"
+            (declare-const x Int)
+            (declare-const y Int)
+            (assert (= (+ (* 2 x) (* 2 y)) 1))
+            "#,
+            CheckSat::Unsat,
+        );
+        // LIA branch-and-bound: 2x + 3y = 7, x >= 0, y >= 0, x <= 1 -> only y = 7/3 or y = 5/3 (UNSAT!)
+        check_native_vs_z3(
+            r#"
+            (declare-const x Int)
+            (declare-const y Int)
+            (assert (= (+ (* 2 x) (* 3 y)) 7))
+            (assert (>= x 0))
+            (assert (<= x 1))
+            (assert (>= y 0))
+            "#,
+            CheckSat::Unsat,
+        );
+        // Same with x <= 2 -> SAT (x = 2, y = 1)
+        check_native_vs_z3(
+            r#"
+            (declare-const x Int)
+            (declare-const y Int)
+            (assert (= (+ (* 2 x) (* 3 y)) 7))
+            (assert (>= x 0))
+            (assert (<= x 2))
+            (assert (>= y 0))
+            "#,
+            CheckSat::Sat,
+        );
+        // Euclidean div/mod + abs
+        check_native_vs_z3(
+            r#"
+            (declare-const x Int)
+            (assert (= x (- 7)))
+            (assert (not (and (= (div x 3) (- 3)) (= (mod x 3) 2) (= (abs x) 7))))
+            "#,
+            CheckSat::Unsat,
+        );
+    }
+
+    #[test]
+    fn phase1_arrays_row1_row2_const_ext_and_mbtc_match_z3() {
+        // ROW1 + ROW2 + ConstArray
+        check_native_vs_z3(
+            r#"
+            (declare-const a (Array Int Int))
+            (declare-const i Int)
+            (declare-const j Int)
+            (assert (= a (store ((as const (Array Int Int)) 0) i 42)))
+            (assert (not (= i j)))
+            (assert (not (= (select a j) 0)))
+            "#,
+            CheckSat::Unsat,
+        );
+        // Extensionality: a != b, yet a and b are equal stores
+        check_native_vs_z3(
+            r#"
+            (declare-const a (Array Int Bool))
+            (declare-const b (Array Int Bool))
+            (declare-const k Int)
+            (assert (= a (store b k (select b k))))
+            (assert (not (= a b)))
+            "#,
+            CheckSat::Unsat,
+        );
+        // Combined EUF + LIA + Arrays (MBTC): x + 1 = y + 1 => f(x) = f(y)
+        check_native_vs_z3(
+            r#"
+            (declare-const x Int)
+            (declare-const y Int)
+            (declare-fun f (Int) Int)
+            (assert (= (+ x 1) (+ y 1)))
+            (assert (not (= (f x) (f y))))
+            "#,
+            CheckSat::Unsat,
+        );
+        // Combined EUF + LIA: f(x) != f(y) /\ 0 <= x <= 1 /\ 0 <= y <= 1 /\ x + y = 1 -> SAT!
+        check_native_vs_z3(
+            r#"
+            (declare-const x Int)
+            (declare-const y Int)
+            (declare-fun f (Int) Int)
+            (assert (not (= (f x) (f y))))
+            (assert (>= x 0)) (assert (<= x 1))
+            (assert (>= y 0)) (assert (<= y 1))
+            (assert (= (+ x y) 1))
+            "#,
+            CheckSat::Sat,
+        );
+    }
+
+    #[test]
+    fn phase1_adts_structs_enums_options_and_match_match_z3() {
+        // Spock-like State struct + Opt_0 map + match
+        let script = r#"
+            (declare-datatypes ((Opt_0 0) (State 0)) (
+              ((OptNone_0) (OptSome_0 (opt_val_0 Int)))
+              ((mk_State (T_0_f0 Int) (T_0_f1 (Array Int Opt_0))))
+            ))
+            (declare-const s0 State)
+            (declare-const s1 State)
+            (assert (= (T_0_f0 s0) 0))
+            (assert (= (T_0_f1 s0) ((as const (Array Int Opt_0)) OptNone_0)))
+            (assert (= s1 (mk_State (+ (T_0_f0 s0) 1) (store (T_0_f1 s0) 5 (OptSome_0 99)))))
+            (assert (match (select (T_0_f1 s1) 5)
+              ((OptNone_0 true)
+               ((OptSome_0 v) (not (= (+ v (T_0_f0 s1)) 100))))))
+        "#;
+        check_native_vs_z3(script, CheckSat::Unsat);
+
+        // Satisfiable ADT + model extraction via `get_values`
+        let sat_script = r#"
+            (declare-datatypes ((Opt_0 0) (State 0)) (
+              ((OptNone_0) (OptSome_0 (opt_val_0 Int)))
+              ((mk_State (T_0_f0 Int) (T_0_f1 (Array Int Opt_0))))
+            ))
+            (declare-const s0 State)
+            (assert (= (T_0_f0 s0) 7))
+            (assert (= (select (T_0_f1 s0) 3) (OptSome_0 42)))
+        "#;
+        let mut native = NativeSession::start(Duration::from_secs(5), false);
+        native.send(sat_script).unwrap();
+        assert_eq!(native.check_sat().unwrap(), CheckSat::Sat);
+        let vals = native
+            .get_values(&[
+                "(T_0_f0 s0)".to_owned(),
+                "(opt_val_0 (select (T_0_f1 s0) 3))".to_owned(),
+                "((_ is OptSome_0) (select (T_0_f1 s0) 3))".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(vals[0], Sexp::Atom("7".to_owned()));
+        assert_eq!(vals[1], Sexp::Atom("42".to_owned()));
+        assert_eq!(vals[2], Sexp::Atom("true".to_owned()));
+    }
+}

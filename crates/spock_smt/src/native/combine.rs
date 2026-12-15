@@ -1,0 +1,1116 @@
+//! CDCL(T) orchestrator combining SAT, EUF, LIA/LRA, Arrays, and Algebraic Datatypes
+//! via Model-Based Theory Combination (MBTC).
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::cdcl::{Lit, Var};
+use crate::native::adt::{AdtLemma, AdtTheory};
+use crate::native::arrays::{ArrayLemma, ArrayTheory};
+use crate::native::ast::{Sort, Term, TermArena, TermId};
+use crate::native::euf::{EufSolver, FuncTag, NodeId};
+use crate::native::lia::{ArithCheck, ArithVar, LiaSolver};
+use crate::native::model::Model;
+use crate::native::proof::{ProofTrace, TheoryLemmaKind};
+use crate::native::rational::{BigInt, BigRat};
+use crate::native::sat::{CdclResult, CdclT, ResourceBudget, SatContext, TheoryAction, TheorySolver};
+
+/// Result of solving an SMT problem with the native CDCL(T) engine.
+#[derive(Debug, Clone)]
+pub enum NativeSolveResult {
+    Sat(Model),
+    Unsat(ProofTrace),
+    Unknown(String),
+}
+
+/// Key identifying a canonical linear bound atom: `var <= bound` (or `<`, `>=`, `>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ArithAtomKey {
+    var: ArithVar,
+    bound: BigRat,
+    is_upper: bool,
+    strict: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VarHooks {
+    /// If this SAT var tracks a `Bool`-sorted EUF node, link its truth value to `true`/`false`.
+    euf_bool_node: Option<NodeId>,
+    /// If this SAT var represents `lhs = rhs` in EUF.
+    euf_eq: Option<(NodeId, NodeId)>,
+    /// If this SAT var represents a linear arithmetic bound.
+    arith_bound: Option<ArithAtomKey>,
+}
+
+/// Abstraction over initial clausification (`CdclT`) vs mid-search lemma emission (`SatContext`).
+trait ClauseSink {
+    fn fresh_var(&mut self) -> Var;
+    fn add_clause(&mut self, lits: Vec<Lit>, kind: TheoryLemmaKind);
+}
+
+struct InitSink<'a>(&'a mut CdclT);
+
+impl ClauseSink for InitSink<'_> {
+    fn fresh_var(&mut self) -> Var {
+        self.0.fresh_var()
+    }
+    fn add_clause(&mut self, lits: Vec<Lit>, _kind: TheoryLemmaKind) {
+        self.0.add_clause(lits);
+    }
+}
+
+struct DynamicSink<'a, 'b> {
+    ctx: &'a mut SatContext<'b>,
+    lemmas: Vec<(Vec<Lit>, TheoryLemmaKind)>,
+}
+
+impl ClauseSink for DynamicSink<'_, '_> {
+    fn fresh_var(&mut self) -> Var {
+        self.ctx.fresh_var()
+    }
+    fn add_clause(&mut self, lits: Vec<Lit>, kind: TheoryLemmaKind) {
+        self.lemmas.push((lits, kind));
+    }
+}
+
+/// Combined theory state plugged into [`CdclT`].
+struct CombinedTheory<'a> {
+    arena: &'a mut TermArena,
+    euf: EufSolver,
+    lia: LiaSolver,
+    arrays: ArrayTheory,
+    adt: AdtTheory,
+
+    true_lit: Lit,
+    true_node: NodeId,
+    false_node: NodeId,
+
+    term_to_lit: FxHashMap<TermId, Lit>,
+    eq_to_lit: FxHashMap<(TermId, TermId), Lit>,
+    arith_atoms: FxHashMap<ArithAtomKey, Lit>,
+    var_hooks: Vec<VarHooks>,
+
+    /// Numeric terms that also appear inside EUF/Arrays/ADTs (candidates for MBTC).
+    shared_numeric_terms: Vec<TermId>,
+    shared_numeric_set: FxHashSet<TermId>,
+    registered_terms: FxHashSet<TermId>,
+
+    /// Set when the input contains constructs outside the Phase-1 complete QF fragment
+    /// (quantifiers, nonlinear arithmetic, strings/seqs/bv). UNSAT remains 100% sound;
+    /// SAT downgrades to `Unknown` unless verified.
+    unsupported_reason: Option<String>,
+}
+
+impl<'a> CombinedTheory<'a> {
+    fn new(arena: &'a mut TermArena, sat: &mut CdclT) -> Self {
+        let mut euf = EufSolver::new();
+        let true_term = arena.true_term;
+        let false_term = arena.false_term;
+        let true_node = euf.ensure_node(true_term, true);
+        let false_node = euf.ensure_node(false_term, true);
+
+        let true_var = sat.fresh_var();
+        let true_lit = Lit::pos(true_var);
+        sat.add_clause(vec![true_lit]);
+
+        let mut th = Self {
+            arena,
+            euf,
+            lia: LiaSolver::new(),
+            arrays: ArrayTheory::new(),
+            adt: AdtTheory::new(),
+            true_lit,
+            true_node,
+            false_node,
+            term_to_lit: FxHashMap::default(),
+            eq_to_lit: FxHashMap::default(),
+            arith_atoms: FxHashMap::default(),
+            var_hooks: vec![VarHooks::default()],
+            shared_numeric_terms: Vec::new(),
+            shared_numeric_set: FxHashSet::default(),
+            registered_terms: FxHashSet::default(),
+            unsupported_reason: None,
+        };
+        th.term_to_lit.insert(true_term, true_lit);
+        th.term_to_lit.insert(false_term, true_lit.not());
+        th
+    }
+
+    fn ensure_hook_slot(&mut self, v: Var) {
+        let idx = v as usize;
+        if idx >= self.var_hooks.len() {
+            self.var_hooks.resize_with(idx + 1, VarHooks::default);
+        }
+    }
+
+    fn note_unsupported(&mut self, reason: &str) {
+        if self.unsupported_reason.is_none() {
+            self.unsupported_reason = Some(reason.to_owned());
+        }
+    }
+
+    fn is_numeric_sort(&self, term: TermId) -> bool {
+        let s = self.arena.term_sort(term);
+        s == self.arena.int_sort || s == self.arena.real_sort
+    }
+
+    fn mark_shared_numeric(&mut self, term: TermId, sink: &mut dyn ClauseSink) {
+        if self.is_numeric_sort(term) && self.shared_numeric_set.insert(term) {
+            self.shared_numeric_terms.push(term);
+            let is_int = self.arena.term_sort(term) == self.arena.int_sort;
+            let av = self.lia.ensure_var(term, is_int);
+            // If `term` is a numeric constant or linear expression, bind `av` to its value in LIA!
+            match self.arena.term(term).clone() {
+                Term::IntConst(n) => {
+                    let r = BigRat::from_bigint(n);
+                    self.lia.assert_lower(av, r.clone(), false, None, 0);
+                    self.lia.assert_upper(av, r, false, None, 0);
+                }
+                Term::RealConst(r) => {
+                    self.lia.assert_lower(av, r.clone(), false, None, 0);
+                    self.lia.assert_upper(av, r, false, None, 0);
+                }
+                Term::Add(_) | Term::Sub(_) | Term::Neg(_) | Term::Mul(_) | Term::RealDiv(_, _)
+                | Term::ToReal(_) => {
+                    if let Some((lin_terms, lin_const)) = self.extract_linear(term, sink) {
+                        // Bind `av = sum lin_terms + lin_const`, i.e., `av - sum lin_terms = lin_const`.
+                        let mut diff = vec![(av, BigRat::ONE)];
+                        for (v, c) in lin_terms {
+                            diff.push((v, c.negate()));
+                        }
+                        let slack = self.lia.ensure_linear_expr(diff);
+                        self.lia.assert_lower(slack, lin_const.clone(), false, None, 0);
+                        self.lia.assert_upper(slack, lin_const, false, None, 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Registers a non-Boolean (or Boolean-in-term-position) term in EUF, Arrays, ADTs, and LIA.
+    fn register_term(&mut self, term: TermId, sink: &mut dyn ClauseSink) -> NodeId {
+        if let Some(n) = self.euf.node_of(term)
+            && self.registered_terms.contains(&term)
+        {
+            return n;
+        }
+        self.registered_terms.insert(term);
+
+        let sort = self.arena.term_sort(term);
+        let t_clone = self.arena.term(term).clone();
+        let node = match t_clone {
+            Term::BoolConst(true) => self.true_node,
+            Term::BoolConst(false) => self.false_node,
+            Term::IntConst(_) | Term::RealConst(_) => {
+                let n = self.euf.ensure_node(term, true);
+                self.mark_shared_numeric(term, sink);
+                n
+            }
+            Term::BvConst { .. } | Term::StrConst(_) => {
+                self.note_unsupported("bitvector/string term");
+                self.euf.ensure_node(term, true)
+            }
+            Term::Var { .. } => {
+                let n = self.euf.ensure_node(term, false);
+                if self.is_numeric_sort(term) {
+                    self.mark_shared_numeric(term, sink);
+                }
+                n
+            }
+            Term::Ite(c, t, f) => {
+                let c_lit = self.encode_bool(c, sink);
+                let _nt = self.register_term(t, sink);
+                let _nf = self.register_term(f, sink);
+                let n = self.euf.ensure_node(term, false);
+                if self.is_numeric_sort(term) {
+                    self.mark_shared_numeric(term, sink);
+                }
+                let eq_t = self.encode_eq(term, t, sink);
+                let eq_f = self.encode_eq(term, f, sink);
+                sink.add_clause(vec![c_lit.not(), eq_t], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![c_lit, eq_f], TheoryLemmaKind::Axiom);
+                n
+            }
+            Term::Select(arr, idx) => {
+                let na = self.register_term(arr, sink);
+                let ni = self.register_term(idx, sink);
+                let n = self.euf.ensure_app(term, FuncTag::Select, vec![na, ni]);
+                self.arrays.register_select(term, n, arr, na, idx, ni);
+                if self.is_numeric_sort(term) {
+                    self.mark_shared_numeric(term, sink);
+                }
+                n
+            }
+            Term::Store(arr, idx, val) => {
+                let na = self.register_term(arr, sink);
+                let ni = self.register_term(idx, sink);
+                let nv = self.register_term(val, sink);
+                let n = self.euf.ensure_app(term, FuncTag::Store, vec![na, ni, nv]);
+                self.arrays.register_store(term, n, arr, na, idx, ni, val, nv);
+                n
+            }
+            Term::ConstArray { value, .. } => {
+                let nv = self.register_term(value, sink);
+                let n = self.euf.ensure_app(term, FuncTag::ConstArray, vec![nv]);
+                self.arrays.register_const(term, n, value, nv);
+                n
+            }
+            Term::MapArray { op, args, .. } => {
+                let mut arg_nodes = Vec::with_capacity(args.len());
+                for &a in &args {
+                    arg_nodes.push(self.register_term(a, sink));
+                }
+                let n = self.euf.ensure_app(term, FuncTag::MapArray(op.clone()), arg_nodes);
+                self.arrays.register_map(term, n, op, args);
+                n
+            }
+            Term::App { func, args, .. } => {
+                let mut arg_nodes = Vec::with_capacity(args.len());
+                let mut arg_pairs = Vec::with_capacity(args.len());
+                for &a in &args {
+                    let an = self.register_term(a, sink);
+                    arg_nodes.push(an);
+                    arg_pairs.push((a, an));
+                }
+                let n = self.euf.ensure_app(term, FuncTag::App(func.clone()), arg_nodes);
+                if let Some((dt_name, ctor_idx)) = self.arena.ctor_lookup.get(func.as_str()).cloned()
+                {
+                    self.adt.register_ctor(term, n, dt_name, ctor_idx, arg_pairs);
+                } else if let Some((dt_name, ctor_idx, field_idx)) =
+                    self.arena.selector_lookup.get(func.as_str()).cloned()
+                    && args.len() == 1
+                {
+                    let (arg_term, arg_node) = arg_pairs[0];
+                    self.adt.register_selector(
+                        term, n, arg_term, arg_node, dt_name, ctor_idx, field_idx,
+                    );
+                }
+                if self.is_numeric_sort(term) {
+                    self.mark_shared_numeric(term, sink);
+                }
+                n
+            }
+            Term::Abs(a) => {
+                let _na = self.register_term(a, sink);
+                let n = self.euf.ensure_node(term, false);
+                self.mark_shared_numeric(term, sink);
+                // x >= 0 => abs(x) = x; x < 0 => abs(x) = -x
+                let zero = if sort == self.arena.real_sort {
+                    self.arena.mk_real(BigRat::ZERO)
+                } else {
+                    self.arena.mk_int(BigInt::ZERO)
+                };
+                let neg_a = self.arena.intern_term(Term::Neg(a), sort);
+                let ge0 = self.arena.intern_term(Term::Ge(a, zero), self.arena.bool_sort);
+                let ge0_lit = self.encode_bool(ge0, sink);
+                let eq_pos = self.encode_eq(term, a, sink);
+                let eq_neg = self.encode_eq(term, neg_a, sink);
+                sink.add_clause(vec![ge0_lit.not(), eq_pos], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![ge0_lit, eq_neg], TheoryLemmaKind::Axiom);
+                n
+            }
+            Term::IntDiv(a, b) | Term::IntMod(a, b) => {
+                let na = self.register_term(a, sink);
+                let nb = self.register_term(b, sink);
+                let tag = if matches!(self.arena.term(term), Term::IntDiv(_, _)) {
+                    FuncTag::Other(1)
+                } else {
+                    FuncTag::Other(2)
+                };
+                let n = self.euf.ensure_app(term, tag, vec![na, nb]);
+                self.mark_shared_numeric(term, sink);
+                self.axiomatize_int_div_mod(a, b, sink);
+                n
+            }
+            Term::ToInt(a) => {
+                let na = self.register_term(a, sink);
+                let n = self.euf.ensure_app(term, FuncTag::Other(3), vec![na]);
+                self.mark_shared_numeric(term, sink);
+                // to_real(to_int(a)) <= a /\ a < to_real(to_int(a)) + 1
+                let as_real = self.arena.intern_term(Term::ToReal(term), self.arena.real_sort);
+                let one = self.arena.mk_real(BigRat::ONE);
+                let plus_one = self
+                    .arena
+                    .intern_term(Term::Add(vec![as_real, one]), self.arena.real_sort);
+                let c1 = self.arena.intern_term(Term::Le(as_real, a), self.arena.bool_sort);
+                let c2 = self.arena.intern_term(Term::Lt(a, plus_one), self.arena.bool_sort);
+                let l1 = self.encode_bool(c1, sink);
+                let l2 = self.encode_bool(c2, sink);
+                sink.add_clause(vec![l1], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![l2], TheoryLemmaKind::Axiom);
+                n
+            }
+            Term::Add(_) | Term::Sub(_) | Term::Neg(_) | Term::Mul(_) | Term::RealDiv(_, _)
+            | Term::ToReal(_) => {
+                let n = self.euf.ensure_node(term, false);
+                self.mark_shared_numeric(term, sink);
+                n
+            }
+            Term::Forall { .. } | Term::Exists { .. } | Term::Lambda { .. } => {
+                self.note_unsupported("quantifier/lambda");
+                self.euf.ensure_node(term, false)
+            }
+            // Boolean-sorted formula used in a term position (e.g. `select(s, x)` or `f(p)`):
+            _ => {
+                let n = self.euf.ensure_node(term, false);
+                if sort == self.arena.bool_sort {
+                    let lit = self.encode_bool(term, sink);
+                    self.link_bool_node(lit, n);
+                }
+                n
+            }
+        };
+
+        // Link Boolean term nodes to SAT so `p = true` merges `p` with `true_node` in EUF.
+        if sort == self.arena.bool_sort
+            && !matches!(self.arena.term(term), Term::BoolConst(_))
+        {
+            let lit = self.encode_bool(term, sink);
+            self.link_bool_node(lit, node);
+        }
+
+        // For any Datatype-sorted term, ensure exhaustiveness & single-constructor expansion.
+        if let Sort::Datatype(dt_name) = self.arena.sort(sort).clone()
+            && self.adt.mark_exhaustiveness_done(term)
+        {
+            self.ensure_datatype_axioms(term, node, &dt_name, sink);
+        }
+
+        node
+    }
+
+    fn link_bool_node(&mut self, lit: Lit, node: NodeId) {
+        let v = lit.var();
+        self.ensure_hook_slot(v);
+        if self.var_hooks[v as usize].euf_bool_node.is_none() && !lit.is_neg() {
+            self.var_hooks[v as usize].euf_bool_node = Some(node);
+        }
+    }
+
+    fn ensure_datatype_axioms(
+        &mut self,
+        term: TermId,
+        _node: NodeId,
+        dt_name: &str,
+        sink: &mut dyn ClauseSink,
+    ) {
+        let Some(def) = self.arena.datatypes.get(dt_name).cloned() else {
+            return;
+        };
+        if def.ctors.is_empty() {
+            return;
+        }
+        // Single-constructor struct/tuple: if `term` isn't already a constructor application,
+        // assert `term = C_0(sel_0(term), ..., sel_{m-1}(term))` (except for recursive self-sorts).
+        if def.ctors.len() == 1 {
+            let is_ctor_app = matches!(
+                self.arena.term(term),
+                Term::App { func, .. } if func == &def.ctors[0].name
+            );
+            let is_recursive = def.ctors[0].fields.iter().any(|(_, fs)| *fs == def.sort);
+            if !is_ctor_app && !is_recursive {
+                let expanded = AdtTheory::build_ctor_from_selectors(self.arena, dt_name, 0, term);
+                let eq = self.encode_eq(term, expanded, sink);
+                sink.add_clause(vec![eq], TheoryLemmaKind::Adt);
+            }
+            return;
+        }
+
+        // Multi-constructor enum/sum (e.g. `Opt_N`, enums): emit exhaustiveness + mutual exclusion
+        // over tester literals `((_ is C_k) term)`.
+        let mut tester_lits = Vec::with_capacity(def.ctors.len());
+        for ctor in &def.ctors {
+            let tester = self.arena.intern_term(
+                Term::Tester { ctor: ctor.name.clone(), arg: term },
+                self.arena.bool_sort,
+            );
+            tester_lits.push(self.encode_bool(tester, sink));
+        }
+        // Exhaustiveness: at least one constructor matches.
+        sink.add_clause(tester_lits.clone(), TheoryLemmaKind::Adt);
+        // Mutual exclusion: at most one constructor matches.
+        for i in 0..tester_lits.len() {
+            for j in (i + 1)..tester_lits.len() {
+                sink.add_clause(
+                    vec![tester_lits[i].not(), tester_lits[j].not()],
+                    TheoryLemmaKind::Adt,
+                );
+            }
+        }
+    }
+
+    fn axiomatize_int_div_mod(&mut self, a: TermId, b: TermId, sink: &mut dyn ClauseSink) {
+        // Constant non-zero divisor `d`: add exact Euclidean division axioms!
+        let Term::IntConst(d) = self.arena.term(b).clone() else {
+            self.note_unsupported("non-constant integer div/mod");
+            return;
+        };
+        if d.is_zero() {
+            return; // div/mod by 0 is uninterpreted in SMT-LIB2
+        }
+        let q = self.arena.intern_term(Term::IntDiv(a, b), self.arena.int_sort);
+        let r = self.arena.intern_term(Term::IntMod(a, b), self.arena.int_sort);
+        let dq = self.arena.intern_term(Term::Mul(vec![b, q]), self.arena.int_sort);
+        let rhs = self.arena.intern_term(Term::Add(vec![dq, r]), self.arena.int_sort);
+        let eq = self.encode_eq(a, rhs, sink);
+        let zero = self.arena.mk_int(BigInt::ZERO);
+        let abs_d = self.arena.mk_int(d.abs());
+        let r_ge_0 = self.arena.intern_term(Term::Ge(r, zero), self.arena.bool_sort);
+        let r_lt_d = self.arena.intern_term(Term::Lt(r, abs_d), self.arena.bool_sort);
+        let l1 = self.encode_bool(r_ge_0, sink);
+        let l2 = self.encode_bool(r_lt_d, sink);
+        sink.add_clause(vec![eq], TheoryLemmaKind::Axiom);
+        sink.add_clause(vec![l1], TheoryLemmaKind::Axiom);
+        sink.add_clause(vec![l2], TheoryLemmaKind::Axiom);
+    }
+
+    /// Encodes a Boolean term into a SAT [`Lit`] via Tseitin transformation.
+    fn encode_bool(&mut self, term: TermId, sink: &mut dyn ClauseSink) -> Lit {
+        if let Some(&lit) = self.term_to_lit.get(&term) {
+            return lit;
+        }
+        let lit = match self.arena.term(term).clone() {
+            Term::BoolConst(true) => self.true_lit,
+            Term::BoolConst(false) => self.true_lit.not(),
+            Term::Not(a) => self.encode_bool(a, sink).not(),
+            Term::And(args) => {
+                let lits: Vec<Lit> = args.into_iter().map(|a| self.encode_bool(a, sink)).collect();
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                let mut big = Vec::with_capacity(lits.len() + 1);
+                big.push(out);
+                for l in lits {
+                    sink.add_clause(vec![out.not(), l], TheoryLemmaKind::Axiom);
+                    big.push(l.not());
+                }
+                sink.add_clause(big, TheoryLemmaKind::Axiom);
+                out
+            }
+            Term::Or(args) => {
+                let lits: Vec<Lit> = args.into_iter().map(|a| self.encode_bool(a, sink)).collect();
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                let mut big = Vec::with_capacity(lits.len() + 1);
+                big.push(out.not());
+                for l in lits {
+                    sink.add_clause(vec![out, l.not()], TheoryLemmaKind::Axiom);
+                    big.push(l);
+                }
+                sink.add_clause(big, TheoryLemmaKind::Axiom);
+                out
+            }
+            Term::Xor(a, b) => {
+                let la = self.encode_bool(a, sink);
+                let lb = self.encode_bool(b, sink);
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                sink.add_clause(vec![out.not(), la, lb], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![out.not(), la.not(), lb.not()], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![out, la.not(), lb], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![out, la, lb.not()], TheoryLemmaKind::Axiom);
+                out
+            }
+            Term::Implies(a, b) => {
+                let la = self.encode_bool(a, sink);
+                let lb = self.encode_bool(b, sink);
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                sink.add_clause(vec![out, la], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![out, lb.not()], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![out.not(), la.not(), lb], TheoryLemmaKind::Axiom);
+                out
+            }
+            Term::Ite(c, t, f) => {
+                let lc = self.encode_bool(c, sink);
+                let lt = self.encode_bool(t, sink);
+                let lf = self.encode_bool(f, sink);
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                sink.add_clause(vec![out.not(), lc.not(), lt], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![out.not(), lc, lf], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![out, lc.not(), lt.not()], TheoryLemmaKind::Axiom);
+                sink.add_clause(vec![out, lc, lf.not()], TheoryLemmaKind::Axiom);
+                out
+            }
+            Term::Eq(a, b) => self.encode_eq(a, b, sink),
+            Term::Distinct(args) => {
+                let mut neqs = Vec::new();
+                for i in 0..args.len() {
+                    for j in (i + 1)..args.len() {
+                        neqs.push(self.encode_eq(args[i], args[j], sink).not());
+                    }
+                }
+                if neqs.is_empty() {
+                    self.true_lit
+                } else if neqs.len() == 1 {
+                    neqs[0]
+                } else {
+                    let out = Lit::pos(sink.fresh_var());
+                    self.ensure_hook_slot(out.var());
+                    let mut big = Vec::with_capacity(neqs.len() + 1);
+                    big.push(out);
+                    for l in neqs {
+                        sink.add_clause(vec![out.not(), l], TheoryLemmaKind::Axiom);
+                        big.push(l.not());
+                    }
+                    sink.add_clause(big, TheoryLemmaKind::Axiom);
+                    out
+                }
+            }
+            Term::Lt(a, b) => self.encode_arith_cmp(a, b, true, sink),
+            Term::Le(a, b) => self.encode_arith_cmp(a, b, false, sink),
+            Term::Gt(a, b) => self.encode_arith_cmp(b, a, true, sink),
+            Term::Ge(a, b) => self.encode_arith_cmp(b, a, false, sink),
+            Term::IsInt(a) => {
+                let ti = self.arena.intern_term(Term::ToInt(a), self.arena.int_sort);
+                let tr = self.arena.intern_term(Term::ToReal(ti), self.arena.real_sort);
+                self.encode_eq(a, tr, sink)
+            }
+            Term::Tester { ctor, arg } => {
+                let arg_node = self.register_term(arg, sink);
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                if let Some((dt_name, ctor_idx)) = self.arena.ctor_lookup.get(ctor.as_str()).cloned()
+                {
+                    self.adt.register_tester(arg, arg_node, dt_name, ctor_idx, out);
+                }
+                out
+            }
+            Term::Forall { .. } | Term::Exists { .. } => {
+                self.note_unsupported("quantifier");
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                out
+            }
+            // Atomic Boolean variable or Boolean-valued application (`select(set, k)`, `p(x)`):
+            _ => {
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                self.term_to_lit.insert(term, out);
+                let node = self.register_term(term, sink);
+                self.var_hooks[out.var() as usize].euf_bool_node = Some(node);
+                return out;
+            }
+        };
+
+        self.term_to_lit.insert(term, lit);
+        lit
+    }
+
+    /// Encodes `lhs = rhs`, wiring EUF, LIA/LRA (for numeric sorts), and Arrays (for extensionality).
+    fn encode_eq(&mut self, a: TermId, b: TermId, sink: &mut dyn ClauseSink) -> Lit {
+        if a == b {
+            return self.true_lit;
+        }
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        if let Some(&lit) = self.eq_to_lit.get(&(a, b)) {
+            return lit;
+        }
+
+        let sort = self.arena.term_sort(a);
+        if sort == self.arena.bool_sort {
+            let la = self.encode_bool(a, sink);
+            let lb = self.encode_bool(b, sink);
+            let out = Lit::pos(sink.fresh_var());
+            self.ensure_hook_slot(out.var());
+            sink.add_clause(vec![out.not(), la.not(), lb], TheoryLemmaKind::Axiom);
+            sink.add_clause(vec![out.not(), la, lb.not()], TheoryLemmaKind::Axiom);
+            sink.add_clause(vec![out, la, lb], TheoryLemmaKind::Axiom);
+            sink.add_clause(vec![out, la.not(), lb.not()], TheoryLemmaKind::Axiom);
+            self.eq_to_lit.insert((a, b), out);
+            return out;
+        }
+
+        let na = self.register_term(a, sink);
+        let nb = self.register_term(b, sink);
+        let out = Lit::pos(sink.fresh_var());
+        self.ensure_hook_slot(out.var());
+        self.var_hooks[out.var() as usize].euf_eq = Some((na, nb));
+        self.eq_to_lit.insert((a, b), out);
+
+        // Numeric equality: link `out <=> (a <= b /\ b <= a)` so LIA handles both `=` and `!=`!
+        if sort == self.arena.int_sort || sort == self.arena.real_sort {
+            let le = self.encode_arith_cmp(a, b, false, sink);
+            let ge = self.encode_arith_cmp(b, a, false, sink);
+            sink.add_clause(vec![out.not(), le], TheoryLemmaKind::Axiom);
+            sink.add_clause(vec![out.not(), ge], TheoryLemmaKind::Axiom);
+            sink.add_clause(vec![out, le.not(), ge.not()], TheoryLemmaKind::Axiom);
+        }
+
+        // Array equality: register for extensionality checking when assigned `False`.
+        if matches!(self.arena.sort(sort), Sort::Array(_, _)) {
+            self.arrays.register_array_eq(a, b, na, nb, out);
+        }
+
+        out
+    }
+
+    /// Encodes `a <= b` (`strict == false`) or `a < b` (`strict == true`) as a canonical LRA/LIA atom.
+    fn encode_arith_cmp(
+        &mut self,
+        a: TermId,
+        b: TermId,
+        strict: bool,
+        sink: &mut dyn ClauseSink,
+    ) -> Lit {
+        let Some((ta, ca)) = self.extract_linear(a, sink) else {
+            self.note_unsupported("nonlinear arithmetic");
+            let v = sink.fresh_var();
+            self.ensure_hook_slot(v);
+            return Lit::pos(v);
+        };
+        let Some((tb, cb)) = self.extract_linear(b, sink) else {
+            self.note_unsupported("nonlinear arithmetic");
+            let v = sink.fresh_var();
+            self.ensure_hook_slot(v);
+            return Lit::pos(v);
+        };
+
+        // Build `(a - b) <= 0` (or `< 0`): `sum terms + c_diff <= 0` => `sum terms <= -c_diff`.
+        let mut combined: Vec<(ArithVar, BigRat)> = ta;
+        for (v, c) in tb {
+            combined.push((v, c.negate()));
+        }
+        let c_diff = ca.sub_ref(&cb);
+        let rhs = c_diff.negate();
+
+        // Normalize linear terms.
+        combined.sort_by_key(|&(v, _)| v);
+        let mut norm: Vec<(ArithVar, BigRat)> = Vec::new();
+        for (v, c) in combined {
+            if c.is_zero() {
+                continue;
+            }
+            if let Some(last) = norm.last_mut()
+                && last.0 == v
+            {
+                last.1 = last.1.add_ref(&c);
+                if last.1.is_zero() {
+                    norm.pop();
+                }
+            } else {
+                norm.push((v, c));
+            }
+        }
+
+        // Constant comparison `0 <= rhs` or `0 < rhs`.
+        if norm.is_empty() {
+            let holds = if strict { rhs.is_pos() } else { !rhs.is_neg() };
+            return if holds { self.true_lit } else { self.true_lit.not() };
+        }
+
+        // Canonicalize sign of leading coefficient so `x <= c` and `x >= c` share one `ArithVar`.
+        let mut is_upper = true;
+        let mut bound = rhs;
+        let lead_coeff = norm[0].1.clone();
+        if lead_coeff.is_neg() {
+            for (_, c) in &mut norm {
+                *c = c.negate();
+            }
+            bound = bound.negate();
+            is_upper = false;
+        }
+        // If single variable `c * x op bound`, divide by `c > 0` to bound `x` directly!
+        let var = if norm.len() == 1 {
+            let c = &norm[0].1;
+            if !c.is_one() {
+                bound = bound.div_ref(c);
+            }
+            norm[0].0
+        } else {
+            self.lia.ensure_linear_expr(norm)
+        };
+
+        self.get_or_create_arith_atom(var, bound, is_upper, strict, sink)
+    }
+
+    fn get_or_create_arith_atom(
+        &mut self,
+        var: ArithVar,
+        bound: BigRat,
+        is_upper: bool,
+        strict: bool,
+        sink: &mut dyn ClauseSink,
+    ) -> Lit {
+        let key = ArithAtomKey { var, bound, is_upper, strict };
+        if let Some(&lit) = self.arith_atoms.get(&key) {
+            return lit;
+        }
+        let v = sink.fresh_var();
+        self.ensure_hook_slot(v);
+        self.var_hooks[v as usize].arith_bound = Some(key.clone());
+        let lit = Lit::pos(v);
+        self.arith_atoms.insert(key, lit);
+        lit
+    }
+
+    /// Extracts an exact linear combination `(terms, constant)` for a numeric `term`.
+    fn extract_linear(
+        &mut self,
+        term: TermId,
+        sink: &mut dyn ClauseSink,
+    ) -> Option<(Vec<(ArithVar, BigRat)>, BigRat)> {
+        match self.arena.term(term).clone() {
+            Term::IntConst(n) => Some((Vec::new(), BigRat::from_bigint(n))),
+            Term::RealConst(r) => Some((Vec::new(), r)),
+            Term::Neg(a) => {
+                let (mut t, c) = self.extract_linear(a, sink)?;
+                for (_, coeff) in &mut t {
+                    *coeff = coeff.negate();
+                }
+                Some((t, c.negate()))
+            }
+            Term::Add(args) => {
+                let mut acc_t = Vec::new();
+                let mut acc_c = BigRat::ZERO;
+                for a in args {
+                    let (t, c) = self.extract_linear(a, sink)?;
+                    acc_t.extend(t);
+                    acc_c = acc_c.add_ref(&c);
+                }
+                Some((acc_t, acc_c))
+            }
+            Term::Sub(args) => {
+                let (mut acc_t, mut acc_c) = self.extract_linear(args[0], sink)?;
+                for &a in &args[1..] {
+                    let (t, c) = self.extract_linear(a, sink)?;
+                    for (v, coeff) in t {
+                        acc_t.push((v, coeff.negate()));
+                    }
+                    acc_c = acc_c.sub_ref(&c);
+                }
+                Some((acc_t, acc_c))
+            }
+            Term::Mul(args) => {
+                let mut const_prod = BigRat::ONE;
+                let mut non_const: Option<(Vec<(ArithVar, BigRat)>, BigRat)> = None;
+                for a in args {
+                    let (t, c) = self.extract_linear(a, sink)?;
+                    if t.is_empty() {
+                        const_prod = const_prod.mul_ref(&c);
+                    } else if non_const.is_none() {
+                        non_const = Some((t, c));
+                    } else {
+                        // Nonlinear product of two non-constant expressions!
+                        self.note_unsupported("nonlinear multiplication");
+                        let _ = self.register_term(term, sink);
+                        let is_int = self.arena.term_sort(term) == self.arena.int_sort;
+                        let av = self.lia.ensure_var(term, is_int);
+                        return Some((vec![(av, BigRat::ONE)], BigRat::ZERO));
+                    }
+                }
+                if const_prod.is_zero() {
+                    return Some((Vec::new(), BigRat::ZERO));
+                }
+                match non_const {
+                    None => Some((Vec::new(), const_prod)),
+                    Some((mut t, c)) => {
+                        for (_, coeff) in &mut t {
+                            *coeff = coeff.mul_ref(&const_prod);
+                        }
+                        Some((t, c.mul_ref(&const_prod)))
+                    }
+                }
+            }
+            Term::RealDiv(a, b) => {
+                let (tb, cb) = self.extract_linear(b, sink)?;
+                if tb.is_empty() && !cb.is_zero() {
+                    let (mut ta, ca) = self.extract_linear(a, sink)?;
+                    let inv = cb.recip();
+                    for (_, coeff) in &mut ta {
+                        *coeff = coeff.mul_ref(&inv);
+                    }
+                    Some((ta, ca.mul_ref(&inv)))
+                } else {
+                    self.note_unsupported("nonlinear/zero division");
+                    let _ = self.register_term(term, sink);
+                    let av = self.lia.ensure_var(term, false);
+                    Some((vec![(av, BigRat::ONE)], BigRat::ZERO))
+                }
+            }
+            Term::ToReal(a) => self.extract_linear(a, sink),
+            // Leaf or alien term (`Var`, `App`, `Select`, `Ite`, `Abs`, `IntDiv`, `IntMod`, `ToInt`)
+            _ => {
+                let _ = self.register_term(term, sink);
+                let is_int = self.arena.term_sort(term) == self.arena.int_sort;
+                let av = self.lia.ensure_var(term, is_int);
+                Some((vec![(av, BigRat::ONE)], BigRat::ZERO))
+            }
+        }
+    }
+
+    /// Converts ADT lemmas into SAT clauses dynamically.
+    fn materialize_adt_lemmas(
+        &mut self,
+        adt_lemmas: Vec<AdtLemma>,
+        sink: &mut DynamicSink<'_, '_>,
+    ) -> Option<Vec<Lit>> {
+        for lemma in adt_lemmas {
+            match lemma {
+                AdtLemma::Conflict(c) => return Some(c),
+                AdtLemma::ImplyEq { mut premises, lhs, rhs } => {
+                    let eq = self.encode_eq(lhs, rhs, sink);
+                    premises.push(eq);
+                    sink.add_clause(premises, TheoryLemmaKind::Adt);
+                }
+                AdtLemma::ExpandTester { tester_lit, arg, dt_name, ctor_idx } => {
+                    let ctor_term =
+                        AdtTheory::build_ctor_from_selectors(self.arena, &dt_name, ctor_idx, arg);
+                    let eq = self.encode_eq(arg, ctor_term, sink);
+                    sink.add_clause(vec![tester_lit.not(), eq], TheoryLemmaKind::Adt);
+                }
+            }
+        }
+        None
+    }
+
+    /// Converts Array lemmas into SAT clauses dynamically.
+    fn materialize_array_lemmas(
+        &mut self,
+        arr_lemmas: Vec<ArrayLemma>,
+        sink: &mut DynamicSink<'_, '_>,
+    ) {
+        for lemma in arr_lemmas {
+            match lemma {
+                ArrayLemma::ImplyEq { mut premises, lhs, rhs, kind } => {
+                    let eq = self.encode_eq(lhs, rhs, sink);
+                    premises.push(eq);
+                    sink.add_clause(premises, kind);
+                }
+                ArrayLemma::Row2 { mut premises, idx_a, idx_b, val_a, val_b } => {
+                    let eq_idx = self.encode_eq(idx_a, idx_b, sink);
+                    let eq_val = self.encode_eq(val_a, val_b, sink);
+                    premises.push(eq_idx);
+                    premises.push(eq_val);
+                    sink.add_clause(premises, TheoryLemmaKind::ArrayRow2);
+                }
+                ArrayLemma::Ext { eq_lit, sel_a, sel_b } => {
+                    let eq_sel = self.encode_eq(sel_a, sel_b, sink);
+                    sink.add_clause(vec![eq_lit, eq_sel.not()], TheoryLemmaKind::ArrayExt);
+                }
+                ArrayLemma::MapEval { mut premises, sel_map, rhs } => {
+                    let eq = self.encode_eq(sel_map, rhs, sink);
+                    premises.push(eq);
+                    sink.add_clause(premises, TheoryLemmaKind::ArrayMap);
+                }
+            }
+        }
+    }
+
+    /// Model-Based Theory Combination (MBTC) between EUF and LIA/LRA on shared numeric terms.
+    fn check_theory_combination(&mut self, sink: &mut DynamicSink<'_, '_>) -> bool {
+        if self.shared_numeric_terms.len() < 2 {
+            return false;
+        }
+        let lia_vals = self.lia.compute_concrete_model();
+        let mut added = false;
+
+        // 1. EUF -> LIA: equal in EUF, unequal in LIA -> propagate equality to LIA.
+        // 2. LIA -> EUF: equal in LIA, unequal in EUF -> create interface equality atom to split.
+        let n = self.shared_numeric_terms.len();
+        for i in 0..n {
+            let t1 = self.shared_numeric_terms[i];
+            let (Some(n1), Some(v1)) = (self.euf.node_of(t1), self.lia.var_of(t1)) else {
+                continue;
+            };
+            for j in (i + 1)..n {
+                let t2 = self.shared_numeric_terms[j];
+                if self.arena.term_sort(t1) != self.arena.term_sort(t2) {
+                    continue;
+                }
+                let (Some(n2), Some(v2)) = (self.euf.node_of(t2), self.lia.var_of(t2)) else {
+                    continue;
+                };
+                let euf_eq = self.euf.are_equal(n1, n2);
+                let lia_eq = lia_vals[v1 as usize] == lia_vals[v2 as usize];
+                if euf_eq && !lia_eq {
+                    let mut clause = self.euf.explain_as_conflict_lits(n1, n2);
+                    let eq = self.encode_eq(t1, t2, sink);
+                    clause.push(eq);
+                    sink.add_clause(clause, TheoryLemmaKind::TheoryCombination);
+                    added = true;
+                } else if lia_eq && !euf_eq {
+                    // Create interface equality atom `t1 = t2`; if unassigned, CDCL will branch
+                    // on it (merging in EUF or separating in LIA).
+                    let _eq = self.encode_eq(t1, t2, sink);
+                    added = true;
+                }
+            }
+        }
+        added
+    }
+}
+
+impl TheorySolver for CombinedTheory<'_> {
+    fn on_assign(&mut self, lit: Lit, level: u32) {
+        let v = lit.var() as usize;
+        if v >= self.var_hooks.len() {
+            return;
+        }
+        let hooks = self.var_hooks[v].clone();
+        let is_pos = !lit.is_neg();
+
+        if let Some(bnode) = hooks.euf_bool_node {
+            let target = if is_pos { self.true_node } else { self.false_node };
+            self.euf.assert_eq(bnode, target, lit, level);
+        }
+        if let Some((a, b)) = hooks.euf_eq {
+            if is_pos {
+                self.euf.assert_eq(a, b, lit, level);
+            } else {
+                // `lit` is `neg(eq_var)`, so `lit.not()` is `pos(eq_var)` (currently False!).
+                self.euf.assert_neq(a, b, lit.not(), level);
+            }
+        }
+        if let Some(ab) = hooks.arith_bound {
+            if is_pos {
+                if ab.is_upper {
+                    self.lia.assert_upper(ab.var, ab.bound, ab.strict, Some(lit), level);
+                } else {
+                    self.lia.assert_lower(ab.var, ab.bound, ab.strict, Some(lit), level);
+                }
+            } else if ab.is_upper {
+                // Negation of `x <= c` is `x > c`; negation of `x < c` is `x >= c`.
+                self.lia.assert_lower(ab.var, ab.bound, !ab.strict, Some(lit), level);
+            } else {
+                // Negation of `x >= c` is `x < c`; negation of `x > c` is `x <= c`.
+                self.lia.assert_upper(ab.var, ab.bound, !ab.strict, Some(lit), level);
+            }
+        }
+    }
+
+    fn on_backtrack(&mut self, target_level: u32) {
+        self.euf.backtrack(target_level);
+        self.lia.backtrack(target_level);
+    }
+
+    fn check_partial(&mut self, _ctx: &mut SatContext<'_>) -> TheoryAction {
+        if let Some(confl) = self.euf.check_conflict() {
+            return TheoryAction::Conflict(confl, TheoryLemmaKind::Euf);
+        }
+        match self.lia.check(false) {
+            Ok(ArithCheck::Conflict { clause, is_gcd }) => {
+                let kind =
+                    if is_gcd { TheoryLemmaKind::LiaGcd } else { TheoryLemmaKind::LraFarkas };
+                return TheoryAction::Conflict(clause, kind);
+            }
+            Ok(_) => {}
+            Err(e) => return TheoryAction::Unknown(e),
+        }
+        TheoryAction::Consistent
+    }
+
+    fn check_full(&mut self, ctx: &mut SatContext<'_>) -> TheoryAction {
+        // 1. EUF consistency.
+        if let Some(confl) = self.euf.check_conflict() {
+            return TheoryAction::Conflict(confl, TheoryLemmaKind::Euf);
+        }
+
+        // 2. Full LRA + LIA check (GCD + branch-and-bound).
+        match self.lia.check(true) {
+            Ok(ArithCheck::Conflict { clause, is_gcd }) => {
+                let kind =
+                    if is_gcd { TheoryLemmaKind::LiaGcd } else { TheoryLemmaKind::LraFarkas };
+                return TheoryAction::Conflict(clause, kind);
+            }
+            Ok(ArithCheck::NeedIntBranch { var, floor, ceil }) => {
+                let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
+                let le_lit = self.get_or_create_arith_atom(
+                    var,
+                    BigRat::from_bigint(floor),
+                    true,
+                    false,
+                    &mut sink,
+                );
+                let ge_lit = self.get_or_create_arith_atom(
+                    var,
+                    BigRat::from_bigint(ceil),
+                    false,
+                    false,
+                    &mut sink,
+                );
+                sink.add_clause(vec![le_lit, ge_lit], TheoryLemmaKind::LiaSplit);
+                return TheoryAction::AddLemmas(sink.lemmas);
+            }
+            Ok(ArithCheck::Consistent) => {}
+            Err(e) => return TheoryAction::Unknown(e),
+        }
+
+        // 3. Algebraic Datatypes (clash, injectivity, projection, testers, acyclicity).
+        let adt_lemmas = self.adt.check(self.arena, &self.euf, |l| ctx.value(l));
+        if !adt_lemmas.is_empty() {
+            let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
+            if let Some(confl) = self.materialize_adt_lemmas(adt_lemmas, &mut sink) {
+                return TheoryAction::Conflict(confl, TheoryLemmaKind::Adt);
+            }
+            if !sink.lemmas.is_empty() {
+                return TheoryAction::AddLemmas(sink.lemmas);
+            }
+        }
+
+        // 4. Arrays (ROW1, ROW2, Const, Map, Extensionality).
+        let arr_lemmas = self.arrays.check(self.arena, &self.euf, |l| ctx.value(l));
+        if !arr_lemmas.is_empty() {
+            let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
+            self.materialize_array_lemmas(arr_lemmas, &mut sink);
+            if !sink.lemmas.is_empty() {
+                return TheoryAction::AddLemmas(sink.lemmas);
+            }
+        }
+
+        // 5. Nelson–Oppen / Model-Based Theory Combination (EUF <-> LIA/LRA).
+        let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
+        let mbtc_changed = self.check_theory_combination(&mut sink);
+        if !sink.lemmas.is_empty() {
+            return TheoryAction::AddLemmas(sink.lemmas);
+        }
+        if mbtc_changed {
+            // New interface equality variables were allocated; resume SAT to branch on them.
+            return TheoryAction::Consistent;
+        }
+
+        TheoryAction::Consistent
+    }
+}
+
+/// Solves `assertions` in `arena` using the native proof-producing CDCL(T) engine.
+pub fn solve_assertions(
+    arena: &mut TermArena,
+    assertions: &[TermId],
+    budget: ResourceBudget,
+) -> NativeSolveResult {
+    let mut sat = CdclT::new();
+    sat.set_budget(budget);
+    let mut theory = CombinedTheory::new(arena, &mut sat);
+
+    {
+        let mut sink = InitSink(&mut sat);
+        for &a in assertions {
+            let lit = theory.encode_bool(a, &mut sink);
+            sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
+        }
+    }
+
+    match sat.solve(&mut theory) {
+        CdclResult::Unsat(proof) => NativeSolveResult::Unsat(proof),
+        CdclResult::Unknown(reason) => NativeSolveResult::Unknown(reason),
+        CdclResult::Sat(sat_model) => {
+            if let Some(reason) = theory.unsupported_reason {
+                return NativeSolveResult::Unknown(format!("native solver incomplete for {reason}"));
+            }
+            let model = Model::build(
+                theory.arena,
+                &sat_model,
+                &theory.term_to_lit,
+                &theory.euf,
+                &theory.lia,
+                &theory.arrays,
+                &theory.adt,
+            );
+            if let Err(err) = model.verify_assertions(theory.arena, assertions) {
+                return NativeSolveResult::Unknown(format!("model verification failed: {err}"));
+            }
+            NativeSolveResult::Sat(model)
+        }
+    }
+}
