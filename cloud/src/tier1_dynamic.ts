@@ -988,15 +988,18 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
 let warmSnap = null;
 
 function mapTraceOutcome(report) {
-  const kind = report && report.outcome && report.outcome.kind ? String(report.outcome.kind) : "ok";
-  if (kind === "ok") return { actual: "ok", ok: true };
-  if (kind === "diverged" || kind === "divergence") return { actual: "diverges", ok: false };
+  const kind = report && report.outcome && report.outcome.kind ? String(report.outcome.kind) : "matches";
+  if (kind === "matches" || kind === "ok") return { actual: "ok", ok: true };
+  if (kind === "diverges" || kind === "diverged" || kind === "divergence") {
+    return { actual: "diverges", ok: false };
+  }
   if (kind === "invariant" && report.outcome.name) {
     return { actual: "invariant(" + report.outcome.name + ")", ok: false };
   }
-  if (kind === "property" && report.outcome.name) {
+  if ((kind === "step_property" || kind === "property") && report.outcome.name) {
     return { actual: "property(" + report.outcome.name + ")", ok: false };
   }
+  if (kind === "coverage") return { actual: "coverage", ok: false };
   if (kind === "deadlock") return { actual: "deadlock", ok: false };
   return { actual: kind, ok: false };
 }
@@ -1121,8 +1124,14 @@ export default {
         });
         const cov = traceReport && traceReport.coverage;
         if (cov) {
-          actionsTotal = Math.max(actionsTotal, Number(cov.actions_total ?? 0));
-          fieldsTotal = Math.max(fieldsTotal, Number(cov.fields_total ?? 0));
+          const leafTotal = Array.isArray(cov.leaf_actions)
+            ? cov.leaf_actions.length
+            : Number(cov.actions_total ?? 0);
+          const fieldTotal = Array.isArray(cov.spec_fields)
+            ? cov.spec_fields.length
+            : Number(cov.fields_total ?? 0);
+          actionsTotal = Math.max(actionsTotal, leafTotal);
+          fieldsTotal = Math.max(fieldsTotal, fieldTotal);
           const ma = new Set(Array.isArray(cov.missing_actions) ? cov.missing_actions : []);
           const mf = new Set(Array.isArray(cov.missing_fields) ? cov.missing_fields : []);
           if (missingActionsSet === null) {
