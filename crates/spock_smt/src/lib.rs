@@ -16,6 +16,7 @@ mod decode;
 mod encode;
 mod epr;
 mod evidence;
+pub(crate) mod native;
 mod progress;
 mod prove;
 mod sexp;

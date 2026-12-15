@@ -1,0 +1,1006 @@
+//! SMT-LIB2 script and expression parser targeting [`TermArena`].
+
+use rustc_hash::FxHashMap;
+
+use crate::native::ast::{CtorDef, DatatypeDef, DefinedFun, Sort, SortId, Term, TermArena, TermId};
+use crate::native::rational::{BigInt, BigRat};
+use crate::sexp::Sexp;
+
+/// Parsed SMT-LIB2 top-level command.
+#[derive(Debug, Clone)]
+pub enum Command {
+    SetLogic(String),
+    SetOption(String, Sexp),
+    SetInfo(String, Sexp),
+    DeclareSort { name: String, arity: u32 },
+    DeclareDatatypes(Vec<DatatypeDef>),
+    DeclareFun { name: String, params: Vec<SortId>, ret: SortId },
+    DefineFun { name: String, def: DefinedFun },
+    Assert(TermId),
+    CheckSat,
+    GetValue(Vec<TermId>),
+    GetInfo(String),
+    Push(u32),
+    Pop(u32),
+    Reset,
+    Exit,
+}
+
+/// Parses all S-expressions from an SMT-LIB2 snippet.
+pub fn parse_sexps(input: &str) -> Result<Vec<Sexp>, String> {
+    let mut out = Vec::new();
+    let mut rest = input.trim();
+    while !rest.is_empty() {
+        // Skip leading whitespace and `;` comments before checking EOF.
+        rest = skip_ws_and_comments(rest);
+        if rest.is_empty() {
+            break;
+        }
+        let (sexp, next) = crate::sexp::parse_one(rest)?;
+        out.push(sexp);
+        rest = next;
+    }
+    Ok(out)
+}
+
+fn skip_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix(';') {
+            match rest.find('\n') {
+                Some(idx) => s = &rest[idx + 1..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Parses a single SMT-LIB2 command, updating `arena` declarations immediately so subsequent
+/// commands in the same script can reference newly declared sorts, datatypes, and functions.
+pub fn parse_command(arena: &mut TermArena, sexp: &Sexp) -> Result<Command, String> {
+    let items = sexp.as_list().ok_or_else(|| format!("expected command list, got {sexp:?}"))?;
+    let head = items
+        .first()
+        .and_then(Sexp::as_atom)
+        .ok_or_else(|| format!("expected command name, got {sexp:?}"))?;
+
+    match head {
+        "set-logic" => {
+            let logic = items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .ok_or("set-logic expects a logic name")?
+                .to_owned();
+            Ok(Command::SetLogic(logic))
+        }
+        "set-option" => {
+            let key = items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .ok_or("set-option expects a keyword")?
+                .to_owned();
+            let val = items.get(2).cloned().unwrap_or_else(|| Sexp::Atom("true".to_owned()));
+            Ok(Command::SetOption(key, val))
+        }
+        "set-info" => {
+            let key = items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .ok_or("set-info expects a keyword")?
+                .to_owned();
+            let val = items.get(2).cloned().unwrap_or_else(|| Sexp::Atom(String::new()));
+            Ok(Command::SetInfo(key, val))
+        }
+        "declare-sort" => {
+            let name = items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .ok_or("declare-sort expects a sort name")?
+                .to_owned();
+            let arity = items
+                .get(2)
+                .and_then(Sexp::as_atom)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            arena.declare_sort(name.clone());
+            Ok(Command::DeclareSort { name, arity })
+        }
+        "declare-datatypes" => {
+            if items.len() != 3 {
+                return Err("declare-datatypes expects 2 arguments".to_owned());
+            }
+            let sort_decls = items[1].as_list().ok_or("declare-datatypes sort decls must be list")?;
+            let dt_bodies = items[2].as_list().ok_or("declare-datatypes bodies must be list")?;
+            if sort_decls.len() != dt_bodies.len() {
+                return Err("declare-datatypes count mismatch".to_owned());
+            }
+            // Pre-register all datatype sorts so mutually recursive field sorts resolve.
+            let mut names = Vec::with_capacity(sort_decls.len());
+            for sd in sort_decls {
+                let sd_list = sd.as_list().ok_or("datatype sort decl must be (Name arity)")?;
+                let name = sd_list
+                    .first()
+                    .and_then(Sexp::as_atom)
+                    .ok_or("datatype sort decl missing name")?
+                    .to_owned();
+                let sort_id = arena.intern_sort(Sort::Datatype(name.clone()));
+                arena.named_sorts.insert(name.clone(), sort_id);
+                names.push((name, sort_id));
+            }
+            let mut defs = Vec::with_capacity(names.len());
+            for ((name, sort_id), body) in names.into_iter().zip(dt_bodies.iter()) {
+                let ctor_list = body.as_list().ok_or("datatype constructors must be a list")?;
+                let mut ctors = Vec::with_capacity(ctor_list.len());
+                for c_sexp in ctor_list {
+                    let c_items = c_sexp.as_list().ok_or("constructor decl must be a list")?;
+                    let ctor_name = c_items
+                        .first()
+                        .and_then(Sexp::as_atom)
+                        .ok_or("constructor missing name")?
+                        .to_owned();
+                    let mut fields = Vec::with_capacity(c_items.len().saturating_sub(1));
+                    for f_sexp in &c_items[1..] {
+                        let f_items = f_sexp.as_list().ok_or("selector decl must be (name sort)")?;
+                        if f_items.len() != 2 {
+                            return Err(format!("selector decl must have 2 elements: {f_sexp:?}"));
+                        }
+                        let sel_name = f_items[0]
+                            .as_atom()
+                            .ok_or("selector name must be atom")?
+                            .to_owned();
+                        let sel_sort = parse_sort(arena, &f_items[1])?;
+                        fields.push((sel_name, sel_sort));
+                    }
+                    ctors.push(CtorDef { name: ctor_name, fields });
+                }
+                let def = DatatypeDef { name, sort: sort_id, ctors };
+                arena.declare_datatype(def.clone());
+                defs.push(def);
+            }
+            Ok(Command::DeclareDatatypes(defs))
+        }
+        "declare-const" => {
+            if items.len() != 3 {
+                return Err(format!("declare-const expects 2 args, got {sexp:?}"));
+            }
+            let name = items[1].as_atom().ok_or("declare-const name must be atom")?.to_owned();
+            let ret = parse_sort(arena, &items[2])?;
+            arena.declare_fun(name.clone(), Vec::new(), ret);
+            Ok(Command::DeclareFun { name, params: Vec::new(), ret })
+        }
+        "declare-fun" => {
+            if items.len() != 4 {
+                return Err(format!("declare-fun expects 3 args, got {sexp:?}"));
+            }
+            let name = items[1].as_atom().ok_or("declare-fun name must be atom")?.to_owned();
+            let param_list = items[2].as_list().ok_or("declare-fun params must be a list")?;
+            let mut params = Vec::with_capacity(param_list.len());
+            for p in param_list {
+                params.push(parse_sort(arena, p)?);
+            }
+            let ret = parse_sort(arena, &items[3])?;
+            arena.declare_fun(name.clone(), params.clone(), ret);
+            Ok(Command::DeclareFun { name, params, ret })
+        }
+        "define-fun" => {
+            if items.len() != 5 {
+                return Err(format!("define-fun expects 4 args, got {sexp:?}"));
+            }
+            let name = items[1].as_atom().ok_or("define-fun name must be atom")?.to_owned();
+            let param_list = items[2].as_list().ok_or("define-fun params must be a list")?;
+            let mut params = Vec::with_capacity(param_list.len());
+            for p in param_list {
+                let pair = p.as_list().ok_or("define-fun param must be (name sort)")?;
+                if pair.len() != 2 {
+                    return Err(format!("define-fun param must have 2 items: {p:?}"));
+                }
+                let pname = pair[0].as_atom().ok_or("param name must be atom")?.to_owned();
+                let psort = parse_sort(arena, &pair[1])?;
+                params.push((pname, psort));
+            }
+            let ret = parse_sort(arena, &items[3])?;
+            let def = DefinedFun { params, ret, body: items[4].clone() };
+            arena.defined_funs.insert(name.clone(), def.clone());
+            Ok(Command::DefineFun { name, def })
+        }
+        "assert" => {
+            if items.len() != 2 {
+                return Err(format!("assert expects 1 arg, got {sexp:?}"));
+            }
+            let env = FxHashMap::default();
+            let term = parse_term(arena, &items[1], &env)?;
+            Ok(Command::Assert(term))
+        }
+        "check-sat" => Ok(Command::CheckSat),
+        "get-value" => {
+            if items.len() != 2 {
+                return Err("get-value expects 1 arg".to_owned());
+            }
+            let exprs = items[1].as_list().ok_or("get-value arg must be a list")?;
+            let env = FxHashMap::default();
+            let mut terms = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                terms.push(parse_term(arena, e, &env)?);
+            }
+            Ok(Command::GetValue(terms))
+        }
+        "get-info" => {
+            let key = items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .ok_or("get-info expects a keyword")?
+                .to_owned();
+            Ok(Command::GetInfo(key))
+        }
+        "push" => {
+            let n = items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            Ok(Command::Push(n))
+        }
+        "pop" => {
+            let n = items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            Ok(Command::Pop(n))
+        }
+        "reset" => Ok(Command::Reset),
+        "exit" => Ok(Command::Exit),
+        other => Err(format!("unsupported SMT-LIB2 command `{other}`")),
+    }
+}
+
+/// Parses an SMT-LIB2 sort expression.
+pub fn parse_sort(arena: &mut TermArena, sexp: &Sexp) -> Result<SortId, String> {
+    match sexp {
+        Sexp::Atom(name) => {
+            if let Some(&id) = arena.named_sorts.get(name.as_str()) {
+                Ok(id)
+            } else {
+                Err(format!("unknown sort `{name}`"))
+            }
+        }
+        Sexp::List(items) => {
+            let head = items
+                .first()
+                .and_then(Sexp::as_atom)
+                .ok_or_else(|| format!("invalid sort {sexp:?}"))?;
+            match head {
+                "Array" if items.len() == 3 => {
+                    let k = parse_sort(arena, &items[1])?;
+                    let v = parse_sort(arena, &items[2])?;
+                    Ok(arena.intern_sort(Sort::Array(k, v)))
+                }
+                "Seq" if items.len() == 2 => {
+                    let e = parse_sort(arena, &items[1])?;
+                    Ok(arena.intern_sort(Sort::Seq(e)))
+                }
+                "_" if items.len() == 3 && items[1].as_atom() == Some("BitVec") => {
+                    let w = items[2]
+                        .as_atom()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or_else(|| format!("invalid BitVec width in {sexp:?}"))?;
+                    Ok(arena.intern_sort(Sort::BitVec(w)))
+                }
+                _ => Err(format!("unsupported sort `{sexp:?}`")),
+            }
+        }
+    }
+}
+
+/// Parses an SMT-LIB2 term in a lexical environment `env` (for `let`, `define-fun`, quantifiers).
+pub fn parse_term(
+    arena: &mut TermArena,
+    sexp: &Sexp,
+    env: &FxHashMap<String, TermId>,
+) -> Result<TermId, String> {
+    match sexp {
+        Sexp::Atom(a) => parse_atom(arena, a, env),
+        Sexp::List(items) => parse_list(arena, items, env),
+    }
+}
+
+fn parse_atom(
+    arena: &mut TermArena,
+    a: &str,
+    env: &FxHashMap<String, TermId>,
+) -> Result<TermId, String> {
+    if let Some(&tid) = env.get(a) {
+        return Ok(tid);
+    }
+    match a {
+        "true" => return Ok(arena.true_term),
+        "false" => return Ok(arena.false_term),
+        _ => {}
+    }
+    // Bitvector binary `#b...` or hex `#x...`
+    if let Some(bits) = a.strip_prefix("#b") {
+        let width = bits.len() as u32;
+        let val = parse_radix_bigint(bits, 2)?;
+        let sort = arena.intern_sort(Sort::BitVec(width));
+        return Ok(arena.intern_term(Term::BvConst { value: val, width }, sort));
+    }
+    if let Some(hex) = a.strip_prefix("#x") {
+        let width = (hex.len() as u32) * 4;
+        let val = parse_radix_bigint(hex, 16)?;
+        let sort = arena.intern_sort(Sort::BitVec(width));
+        return Ok(arena.intern_term(Term::BvConst { value: val, width }, sort));
+    }
+    // Numeric literal (integer or decimal)
+    if let Some(first) = a.as_bytes().first()
+        && first.is_ascii_digit()
+    {
+        if a.contains('.') {
+            let r = BigRat::parse_decimal(a)?;
+            return Ok(arena.mk_real(r));
+        }
+        let n = BigInt::parse_dec(a)?;
+        return Ok(arena.mk_int(n));
+    }
+    // 0-ary `define-fun`
+    if let Some(def) = arena.defined_funs.get(a).cloned()
+        && def.params.is_empty()
+    {
+        let empty = FxHashMap::default();
+        return parse_term(arena, &def.body, &empty);
+    }
+    // 0-ary declared constant / constructor
+    if let Some(sig) = arena.funcs.get(a).cloned()
+        && sig.params.is_empty()
+    {
+        if arena.ctor_lookup.contains_key(a) {
+            return Ok(arena.intern_term(
+                Term::App { func: a.to_owned(), args: Vec::new(), sort: sig.ret },
+                sig.ret,
+            ));
+        }
+        return Ok(arena.mk_var(a.to_owned(), sig.ret));
+    }
+    Err(format!("undeclared symbol `{a}`"))
+}
+
+fn parse_list(
+    arena: &mut TermArena,
+    items: &[Sexp],
+    env: &FxHashMap<String, TermId>,
+) -> Result<TermId, String> {
+    if items.is_empty() {
+        return Err("empty S-expression list in term".to_owned());
+    }
+
+    // Compound heads: `((as const (Array K V)) val)`, `((_ is Ctor) x)`, `((_ map op) a b)`
+    if let Sexp::List(head_list) = &items[0] {
+        return parse_compound_head(arena, head_list, &items[1..], env);
+    }
+
+    let head = items[0]
+        .as_atom()
+        .ok_or_else(|| format!("expected operator in term {items:?}"))?;
+    let rest = &items[1..];
+
+    match head {
+        // Annotations: `(! body :pattern (...) :named ...)`
+        "!" => {
+            if rest.is_empty() {
+                return Err("`!` annotation missing term".to_owned());
+            }
+            parse_term(arena, &rest[0], env)
+        }
+
+        // Indexed constants: `(_ bvN W)`
+        "_" => {
+            if rest.len() == 2
+                && let Some(bv) = rest[0].as_atom().and_then(|s| s.strip_prefix("bv"))
+                && let Some(w) = rest[1].as_atom().and_then(|s| s.parse::<u32>().ok())
+            {
+                let val = BigInt::parse_dec(bv)?;
+                let sort = arena.intern_sort(Sort::BitVec(w));
+                return Ok(arena.intern_term(Term::BvConst { value: val, width: w }, sort));
+            }
+            Err(format!("unsupported indexed identifier `(_ {rest:?})`"))
+        }
+
+        // `let ((x e1) ...) body`
+        "let" => {
+            if rest.len() != 2 {
+                return Err("let expects bindings and body".to_owned());
+            }
+            let bindings = rest[0].as_list().ok_or("let bindings must be a list")?;
+            let mut new_env = env.clone();
+            // Parallel binding: evaluate all RHS expressions in the outer `env`.
+            let mut bound = Vec::with_capacity(bindings.len());
+            for b in bindings {
+                let pair = b.as_list().ok_or("let binding must be (var expr)")?;
+                if pair.len() != 2 {
+                    return Err(format!("invalid let binding {b:?}"));
+                }
+                let vname = pair[0].as_atom().ok_or("let var must be atom")?.to_owned();
+                let val = parse_term(arena, &pair[1], env)?;
+                bound.push((vname, val));
+            }
+            for (k, v) in bound {
+                new_env.insert(k, v);
+            }
+            parse_term(arena, &rest[1], &new_env)
+        }
+
+        // Pattern matching: `(match scr ((pat body) ...))`
+        "match" => {
+            if rest.len() != 2 {
+                return Err("match expects scrutinee and arm list".to_owned());
+            }
+            let scr = parse_term(arena, &rest[0], env)?;
+            let arms = rest[1].as_list().ok_or("match arms must be a list")?;
+            desugar_match(arena, scr, arms, env)
+        }
+
+        // Quantifiers
+        "forall" | "exists" => {
+            if rest.len() != 2 {
+                return Err(format!("{head} expects bindings and body"));
+            }
+            let bindings = rest[0].as_list().ok_or("quantifier bindings must be a list")?;
+            let mut vars = Vec::with_capacity(bindings.len());
+            let mut inner_env = env.clone();
+            for b in bindings {
+                let pair = b.as_list().ok_or("quantifier binding must be (var sort)")?;
+                if pair.len() != 2 {
+                    return Err(format!("invalid quantifier binding {b:?}"));
+                }
+                let vname = pair[0].as_atom().ok_or("bound var must be atom")?.to_owned();
+                let vsort = parse_sort(arena, &pair[1])?;
+                let vterm = arena.mk_var(vname.clone(), vsort);
+                inner_env.insert(vname.clone(), vterm);
+                vars.push((vname, vsort));
+            }
+            let (body_sexp, pattern_sexps) = extract_patterns(&rest[1]);
+            let body = parse_term(arena, body_sexp, &inner_env)?;
+            let mut patterns = Vec::with_capacity(pattern_sexps.len());
+            for pat_group in pattern_sexps {
+                let mut group = Vec::with_capacity(pat_group.len());
+                for p in pat_group {
+                    group.push(parse_term(arena, p, &inner_env)?);
+                }
+                patterns.push(group);
+            }
+            let term = if head == "forall" {
+                Term::Forall { vars, body, patterns }
+            } else {
+                Term::Exists { vars, body, patterns }
+            };
+            Ok(arena.intern_term(term, arena.bool_sort))
+        }
+
+        "lambda" => {
+            if rest.len() != 2 {
+                return Err("lambda expects bindings and body".to_owned());
+            }
+            let bindings = rest[0].as_list().ok_or("lambda bindings must be a list")?;
+            let mut vars = Vec::with_capacity(bindings.len());
+            let mut inner_env = env.clone();
+            for b in bindings {
+                let pair = b.as_list().ok_or("lambda binding must be (var sort)")?;
+                if pair.len() != 2 {
+                    return Err(format!("invalid lambda binding {b:?}"));
+                }
+                let vname = pair[0].as_atom().ok_or("lambda var must be atom")?.to_owned();
+                let vsort = parse_sort(arena, &pair[1])?;
+                let vterm = arena.mk_var(vname.clone(), vsort);
+                inner_env.insert(vname.clone(), vterm);
+                vars.push((vname, vsort));
+            }
+            let body = parse_term(arena, &rest[1], &inner_env)?;
+            let body_sort = arena.term_sort(body);
+            let lam_sort = if vars.len() == 1 {
+                arena.intern_sort(Sort::Array(vars[0].1, body_sort))
+            } else {
+                body_sort
+            };
+            Ok(arena.intern_term(Term::Lambda { vars, body, sort: lam_sort }, lam_sort))
+        }
+
+        // Core Boolean
+        "not" => {
+            check_arity("not", rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            Ok(arena.mk_not(a))
+        }
+        "and" => {
+            let mut args = Vec::with_capacity(rest.len());
+            for r in rest {
+                args.push(parse_term(arena, r, env)?);
+            }
+            Ok(arena.mk_and(args))
+        }
+        "or" => {
+            let mut args = Vec::with_capacity(rest.len());
+            for r in rest {
+                args.push(parse_term(arena, r, env)?);
+            }
+            Ok(arena.mk_or(args))
+        }
+        "xor" => {
+            if rest.len() < 2 {
+                return Err("xor requires at least 2 args".to_owned());
+            }
+            let mut acc = parse_term(arena, &rest[0], env)?;
+            for r in &rest[1..] {
+                let b = parse_term(arena, r, env)?;
+                acc = arena.intern_term(Term::Xor(acc, b), arena.bool_sort);
+            }
+            Ok(acc)
+        }
+        "=>" => {
+            if rest.len() < 2 {
+                return Err("=> requires at least 2 args".to_owned());
+            }
+            // Right-associative: (=> a b c) == (=> a (=> b c))
+            let mut acc = parse_term(arena, rest.last().unwrap(), env)?;
+            for r in rest[..rest.len() - 1].iter().rev() {
+                let a = parse_term(arena, r, env)?;
+                acc = arena.mk_implies(a, acc);
+            }
+            Ok(acc)
+        }
+        "ite" => {
+            check_arity("ite", rest, 3)?;
+            let c = parse_term(arena, &rest[0], env)?;
+            let t = parse_term(arena, &rest[1], env)?;
+            let f = parse_term(arena, &rest[2], env)?;
+            let (t, f) = coerce_numeric_pair(arena, t, f);
+            Ok(arena.mk_ite(c, t, f))
+        }
+        "=" => {
+            if rest.len() < 2 {
+                return Err("= requires at least 2 args".to_owned());
+            }
+            let mut parsed = Vec::with_capacity(rest.len());
+            for r in rest {
+                parsed.push(parse_term(arena, r, env)?);
+            }
+            let mut eqs = Vec::with_capacity(parsed.len() - 1);
+            for w in parsed.windows(2) {
+                let (a, b) = coerce_numeric_pair(arena, w[0], w[1]);
+                eqs.push(arena.mk_eq(a, b));
+            }
+            Ok(arena.mk_and(eqs))
+        }
+        "distinct" => {
+            if rest.len() < 2 {
+                return Ok(arena.true_term);
+            }
+            let mut parsed = Vec::with_capacity(rest.len());
+            for r in rest {
+                parsed.push(parse_term(arena, r, env)?);
+            }
+            if parsed.len() == 2 {
+                let (a, b) = coerce_numeric_pair(arena, parsed[0], parsed[1]);
+                let eq = arena.mk_eq(a, b);
+                return Ok(arena.mk_not(eq));
+            }
+            Ok(arena.intern_term(Term::Distinct(parsed), arena.bool_sort))
+        }
+
+        // Arithmetic
+        "+" => {
+            if rest.is_empty() {
+                return Err("+ requires at least 1 arg".to_owned());
+            }
+            let mut args = Vec::with_capacity(rest.len());
+            for r in rest {
+                args.push(parse_term(arena, r, env)?);
+            }
+            let sort = coerce_numeric_vec(arena, &mut args);
+            if args.len() == 1 {
+                return Ok(args[0]);
+            }
+            Ok(arena.intern_term(Term::Add(args), sort))
+        }
+        "-" => {
+            if rest.is_empty() {
+                return Err("- requires at least 1 arg".to_owned());
+            }
+            if rest.len() == 1 {
+                let a = parse_term(arena, &rest[0], env)?;
+                // Constant-fold unary negation of numeric literals immediately.
+                match arena.term(a).clone() {
+                    Term::IntConst(n) => return Ok(arena.mk_int(n.negate())),
+                    Term::RealConst(r) => return Ok(arena.mk_real(r.negate())),
+                    _ => {}
+                }
+                let sort = arena.term_sort(a);
+                return Ok(arena.intern_term(Term::Neg(a), sort));
+            }
+            let mut args = Vec::with_capacity(rest.len());
+            for r in rest {
+                args.push(parse_term(arena, r, env)?);
+            }
+            let sort = coerce_numeric_vec(arena, &mut args);
+            Ok(arena.intern_term(Term::Sub(args), sort))
+        }
+        "*" => {
+            if rest.is_empty() {
+                return Err("* requires at least 1 arg".to_owned());
+            }
+            let mut args = Vec::with_capacity(rest.len());
+            for r in rest {
+                args.push(parse_term(arena, r, env)?);
+            }
+            let sort = coerce_numeric_vec(arena, &mut args);
+            if args.len() == 1 {
+                return Ok(args[0]);
+            }
+            Ok(arena.intern_term(Term::Mul(args), sort))
+        }
+        "/" => {
+            check_arity("/", rest, 2)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let b = parse_term(arena, &rest[1], env)?;
+            let a = coerce_to_real(arena, a);
+            let b = coerce_to_real(arena, b);
+            // Constant-fold exact rational literals `(/ 3 2)`.
+            if let (Term::RealConst(ra), Term::RealConst(rb)) =
+                (arena.term(a).clone(), arena.term(b).clone())
+                && !rb.is_zero()
+            {
+                return Ok(arena.mk_real(ra.div_ref(&rb)));
+            }
+            Ok(arena.intern_term(Term::RealDiv(a, b), arena.real_sort))
+        }
+        "div" => {
+            check_arity("div", rest, 2)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let b = parse_term(arena, &rest[1], env)?;
+            Ok(arena.intern_term(Term::IntDiv(a, b), arena.int_sort))
+        }
+        "mod" => {
+            check_arity("mod", rest, 2)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let b = parse_term(arena, &rest[1], env)?;
+            Ok(arena.intern_term(Term::IntMod(a, b), arena.int_sort))
+        }
+        "abs" => {
+            check_arity("abs", rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            let sort = arena.term_sort(a);
+            Ok(arena.intern_term(Term::Abs(a), sort))
+        }
+        "<" | "<=" | ">" | ">=" => {
+            if rest.len() < 2 {
+                return Err(format!("{head} requires at least 2 args"));
+            }
+            let mut parsed = Vec::with_capacity(rest.len());
+            for r in rest {
+                parsed.push(parse_term(arena, r, env)?);
+            }
+            let mut cmps = Vec::with_capacity(parsed.len() - 1);
+            for w in parsed.windows(2) {
+                let (a, b) = coerce_numeric_pair(arena, w[0], w[1]);
+                let t = match head {
+                    "<" => Term::Lt(a, b),
+                    "<=" => Term::Le(a, b),
+                    ">" => Term::Gt(a, b),
+                    ">=" => Term::Ge(a, b),
+                    _ => unreachable!(),
+                };
+                cmps.push(arena.intern_term(t, arena.bool_sort));
+            }
+            Ok(arena.mk_and(cmps))
+        }
+        "to_real" => {
+            check_arity("to_real", rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            Ok(coerce_to_real(arena, a))
+        }
+        "to_int" => {
+            check_arity("to_int", rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            Ok(arena.intern_term(Term::ToInt(a), arena.int_sort))
+        }
+        "is_int" => {
+            check_arity("is_int", rest, 1)?;
+            let a = parse_term(arena, &rest[0], env)?;
+            Ok(arena.intern_term(Term::IsInt(a), arena.bool_sort))
+        }
+
+        // Arrays
+        "select" => {
+            check_arity("select", rest, 2)?;
+            let arr = parse_term(arena, &rest[0], env)?;
+            let idx = parse_term(arena, &rest[1], env)?;
+            Ok(arena.mk_select(arr, idx))
+        }
+        "store" => {
+            check_arity("store", rest, 3)?;
+            let arr = parse_term(arena, &rest[0], env)?;
+            let idx = parse_term(arena, &rest[1], env)?;
+            let val = parse_term(arena, &rest[2], env)?;
+            Ok(arena.mk_store(arr, idx, val))
+        }
+
+        // Qualified identifier as term `(as seq.empty (Seq T))`
+        "as" => {
+            if rest.len() == 2
+                && let Some(sym) = rest[0].as_atom()
+            {
+                let sort = parse_sort(arena, &rest[1])?;
+                return Ok(arena.intern_term(
+                    Term::App { func: sym.to_owned(), args: Vec::new(), sort },
+                    sort,
+                ));
+            }
+            Err(format!("unsupported `as` expression: {items:?}"))
+        }
+
+        // User-defined `define-fun` or declared function / constructor / selector
+        _ => {
+            if let Some(def) = arena.defined_funs.get(head).cloned() {
+                if def.params.len() != rest.len() {
+                    return Err(format!(
+                        "`{head}` expects {} args, got {}",
+                        def.params.len(),
+                        rest.len()
+                    ));
+                }
+                let mut call_env = FxHashMap::default();
+                for ((pname, _), arg_sexp) in def.params.iter().zip(rest.iter()) {
+                    let arg_val = parse_term(arena, arg_sexp, env)?;
+                    call_env.insert(pname.clone(), arg_val);
+                }
+                return parse_term(arena, &def.body, &call_env);
+            }
+            if let Some(sig) = arena.funcs.get(head).cloned() {
+                if sig.params.len() != rest.len() {
+                    return Err(format!(
+                        "`{head}` expects {} args, got {}",
+                        sig.params.len(),
+                        rest.len()
+                    ));
+                }
+                let mut args = Vec::with_capacity(rest.len());
+                for r in rest {
+                    args.push(parse_term(arena, r, env)?);
+                }
+                return Ok(arena.intern_term(
+                    Term::App { func: head.to_owned(), args, sort: sig.ret },
+                    sig.ret,
+                ));
+            }
+            Err(format!("undeclared function `{head}`"))
+        }
+    }
+}
+
+fn parse_compound_head(
+    arena: &mut TermArena,
+    head_list: &[Sexp],
+    args_sexp: &[Sexp],
+    env: &FxHashMap<String, TermId>,
+) -> Result<TermId, String> {
+    let head = head_list
+        .first()
+        .and_then(Sexp::as_atom)
+        .ok_or_else(|| format!("invalid compound head {head_list:?}"))?;
+
+    match head {
+        // `((as const (Array K V)) val)`
+        "as" if head_list.len() == 3 && head_list[1].as_atom() == Some("const") => {
+            check_arity("as const", args_sexp, 1)?;
+            let sort = parse_sort(arena, &head_list[2])?;
+            let val = parse_term(arena, &args_sexp[0], env)?;
+            Ok(arena.intern_term(Term::ConstArray { sort, value: val }, sort))
+        }
+        // `((_ is Ctor) x)`
+        "_" if head_list.len() == 3 && head_list[1].as_atom() == Some("is") => {
+            check_arity("_ is", args_sexp, 1)?;
+            let ctor = head_list[2].as_atom().ok_or("tester ctor must be atom")?.to_owned();
+            let arg = parse_term(arena, &args_sexp[0], env)?;
+            Ok(arena.intern_term(Term::Tester { ctor, arg }, arena.bool_sort))
+        }
+        // `((_ map op) a b)`
+        "_" if head_list.len() == 3 && head_list[1].as_atom() == Some("map") => {
+            let op = head_list[2].as_atom().ok_or("map op must be atom")?.to_owned();
+            let mut args = Vec::with_capacity(args_sexp.len());
+            for a in args_sexp {
+                args.push(parse_term(arena, a, env)?);
+            }
+            let sort = args
+                .first()
+                .map(|&a| arena.term_sort(a))
+                .ok_or("map requires at least one array arg")?;
+            Ok(arena.intern_term(Term::MapArray { op, args, sort }, sort))
+        }
+        _ => Err(format!("unsupported compound head `{head_list:?}`")),
+    }
+}
+
+/// Desugars `(match scr ((pat body) ...))` into nested `ite` expressions using `Tester` and
+/// datatype selectors.
+fn desugar_match(
+    arena: &mut TermArena,
+    scr: TermId,
+    arms: &[Sexp],
+    env: &FxHashMap<String, TermId>,
+) -> Result<TermId, String> {
+    if arms.is_empty() {
+        return Err("match has no arms".to_owned());
+    }
+    let mut parsed_arms: Vec<(Option<TermId>, TermId)> = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let pair = arm.as_list().ok_or("match arm must be (pat body)")?;
+        if pair.len() != 2 {
+            return Err(format!("invalid match arm {arm:?}"));
+        }
+        let mut arm_env = env.clone();
+        let cond = match &pair[0] {
+            Sexp::Atom(sym) => {
+                if arena.ctor_lookup.contains_key(sym.as_str()) {
+                    Some(arena.intern_term(
+                        Term::Tester { ctor: sym.clone(), arg: scr },
+                        arena.bool_sort,
+                    ))
+                } else {
+                    // Wildcard / variable binding pattern
+                    arm_env.insert(sym.clone(), scr);
+                    None
+                }
+            }
+            Sexp::List(pat_items) => {
+                let ctor = pat_items
+                    .first()
+                    .and_then(Sexp::as_atom)
+                    .ok_or("match constructor pattern missing name")?;
+                let (dt_name, ctor_idx) = arena
+                    .ctor_lookup
+                    .get(ctor)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown constructor `{ctor}` in match"))?;
+                let fields = arena.datatypes[&dt_name].ctors[ctor_idx].fields.clone();
+                if fields.len() != pat_items.len() - 1 {
+                    return Err(format!(
+                        "constructor `{ctor}` expects {} bindings, got {}",
+                        fields.len(),
+                        pat_items.len() - 1
+                    ));
+                }
+                for ((sel_name, sel_sort), bind_sexp) in fields.iter().zip(pat_items[1..].iter()) {
+                    let bname = bind_sexp.as_atom().ok_or("match field binding must be atom")?;
+                    let sel_term = arena.intern_term(
+                        Term::App { func: sel_name.clone(), args: vec![scr], sort: *sel_sort },
+                        *sel_sort,
+                    );
+                    arm_env.insert(bname.to_owned(), sel_term);
+                }
+                Some(arena.intern_term(
+                    Term::Tester { ctor: ctor.to_owned(), arg: scr },
+                    arena.bool_sort,
+                ))
+            }
+        };
+        let body = parse_term(arena, &pair[1], &arm_env)?;
+        parsed_arms.push((cond, body));
+    }
+
+    // Build nested `ite` from last arm backward.
+    let mut acc = parsed_arms.pop().unwrap().1;
+    for (cond, body) in parsed_arms.into_iter().rev() {
+        acc = match cond {
+            None => body,
+            Some(c) => arena.mk_ite(c, body, acc),
+        };
+    }
+    Ok(acc)
+}
+
+fn extract_patterns(sexp: &Sexp) -> (&Sexp, Vec<Vec<&Sexp>>) {
+    if let Sexp::List(items) = sexp
+        && items.first().and_then(Sexp::as_atom) == Some("!")
+        && items.len() >= 2
+    {
+        let mut patterns = Vec::new();
+        let mut i = 2;
+        while i + 1 < items.len() {
+            if items[i].as_atom() == Some(":pattern")
+                && let Some(pat_list) = items[i + 1].as_list()
+            {
+                patterns.push(pat_list.iter().collect());
+            }
+            i += 2;
+        }
+        return (&items[1], patterns);
+    }
+    (sexp, Vec::new())
+}
+
+fn coerce_to_real(arena: &mut TermArena, t: TermId) -> TermId {
+    if arena.term_sort(t) == arena.real_sort {
+        return t;
+    }
+    if let Term::IntConst(n) = arena.term(t).clone() {
+        return arena.mk_real(BigRat::from_bigint(n));
+    }
+    arena.intern_term(Term::ToReal(t), arena.real_sort)
+}
+
+fn coerce_numeric_pair(arena: &mut TermArena, a: TermId, b: TermId) -> (TermId, TermId) {
+    let sa = arena.term_sort(a);
+    let sb = arena.term_sort(b);
+    if sa == arena.real_sort && sb == arena.int_sort {
+        (a, coerce_to_real(arena, b))
+    } else if sa == arena.int_sort && sb == arena.real_sort {
+        (coerce_to_real(arena, a), b)
+    } else {
+        (a, b)
+    }
+}
+
+fn coerce_numeric_vec(arena: &mut TermArena, args: &mut [TermId]) -> SortId {
+    let has_real = args.iter().any(|&a| arena.term_sort(a) == arena.real_sort);
+    if has_real {
+        for a in args.iter_mut() {
+            *a = coerce_to_real(arena, *a);
+        }
+        arena.real_sort
+    } else {
+        arena.int_sort
+    }
+}
+
+fn check_arity(name: &str, args: &[Sexp], expected: usize) -> Result<(), String> {
+    if args.len() != expected {
+        Err(format!("`{name}` expects {expected} arg(s), got {}", args.len()))
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_radix_bigint(digits: &str, radix: u32) -> Result<BigInt, String> {
+    let base = BigInt::from_i64(i64::from(radix));
+    let mut acc = BigInt::ZERO;
+    for ch in digits.chars() {
+        let d = ch
+            .to_digit(radix)
+            .ok_or_else(|| format!("invalid base-{radix} digit `{ch}`"))?;
+        acc = acc.mul_ref(&base).add_ref(&BigInt::from_i64(i64::from(d)));
+    }
+    Ok(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_declarations_define_fun_let_and_match() {
+        let script = r#"
+            (set-logic ALL)
+            (declare-sort Node 0)
+            (declare-datatypes ((Opt_0 0)) (((OptNone_0) (OptSome_0 (opt_val_0 Int)))))
+            (declare-const a Int)
+            (declare-const m (Array Node Opt_0))
+            (declare-const n Node)
+            (define-fun inc ((x Int)) Int (+ x 1))
+            (assert (let ((y (inc a)))
+              (match (select m n)
+                ((OptNone_0 (= y 0))
+                 ((OptSome_0 v) (> (+ v y) 10))))))
+            (check-sat)
+        "#;
+        let sexps = parse_sexps(script).unwrap();
+        let mut arena = TermArena::new();
+        let mut cmds = Vec::new();
+        for s in &sexps {
+            cmds.push(parse_command(&mut arena, s).unwrap());
+        }
+        assert!(matches!(cmds.last(), Some(Command::CheckSat)));
+        assert!(arena.datatypes.contains_key("Opt_0"));
+        assert!(arena.funcs.contains_key("opt_val_0"));
+        assert!(arena.defined_funs.contains_key("inc"));
+    }
+}

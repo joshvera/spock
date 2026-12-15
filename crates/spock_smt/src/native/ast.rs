@@ -1,0 +1,388 @@
+//! Hash-consed SMT-LIB2 sorts, terms, and symbol declarations.
+
+use rustc_hash::FxHashMap;
+
+use crate::native::rational::{BigInt, BigRat};
+use crate::sexp::Sexp;
+
+/// Interned sort identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SortId(pub u32);
+
+/// Interned term identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TermId(pub u32);
+
+/// An SMT-LIB2 sort.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Sort {
+    Bool,
+    Int,
+    Real,
+    BitVec(u32),
+    String,
+    Seq(SortId),
+    Array(SortId, SortId),
+    Uninterpreted(String),
+    Datatype(String),
+}
+
+/// A declared algebraic datatype constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtorDef {
+    pub name: String,
+    pub fields: Vec<(String, SortId)>,
+}
+
+/// A declared algebraic datatype.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatatypeDef {
+    pub name: String,
+    pub sort: SortId,
+    pub ctors: Vec<CtorDef>,
+}
+
+/// Signature of a declared function or constant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncSig {
+    pub params: Vec<SortId>,
+    pub ret: SortId,
+}
+
+/// A `define-fun` macro definition expanded on demand during parsing.
+#[derive(Debug, Clone)]
+pub struct DefinedFun {
+    pub params: Vec<(String, SortId)>,
+    pub ret: SortId,
+    pub body: Sexp,
+}
+
+/// Hash-consed SMT-LIB2 term.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Term {
+    BoolConst(bool),
+    IntConst(BigInt),
+    RealConst(BigRat),
+    BvConst { value: BigInt, width: u32 },
+    StrConst(String),
+    Var { name: String, sort: SortId },
+
+    // Core Boolean / Equality
+    Not(TermId),
+    And(Vec<TermId>),
+    Or(Vec<TermId>),
+    Xor(TermId, TermId),
+    Implies(TermId, TermId),
+    Eq(TermId, TermId),
+    Distinct(Vec<TermId>),
+    Ite(TermId, TermId, TermId),
+
+    // Arithmetic (LIA / LRA / LIRA)
+    Neg(TermId),
+    Add(Vec<TermId>),
+    Sub(Vec<TermId>),
+    Mul(Vec<TermId>),
+    RealDiv(TermId, TermId),
+    IntDiv(TermId, TermId),
+    IntMod(TermId, TermId),
+    Abs(TermId),
+    Lt(TermId, TermId),
+    Le(TermId, TermId),
+    Gt(TermId, TermId),
+    Ge(TermId, TermId),
+    ToReal(TermId),
+    ToInt(TermId),
+    IsInt(TermId),
+
+    // Theory of Arrays
+    Select(TermId, TermId),
+    Store(TermId, TermId, TermId),
+    ConstArray { sort: SortId, value: TermId },
+    MapArray { op: String, args: Vec<TermId>, sort: SortId },
+
+    // Uninterpreted functions, datatype constructors/selectors, and generic ops
+    App { func: String, args: Vec<TermId>, sort: SortId },
+    Tester { ctor: String, arg: TermId },
+
+    // Quantifiers and lambdas
+    Forall { vars: Vec<(String, SortId)>, body: TermId, patterns: Vec<Vec<TermId>> },
+    Exists { vars: Vec<(String, SortId)>, body: TermId, patterns: Vec<Vec<TermId>> },
+    Lambda { vars: Vec<(String, SortId)>, body: TermId, sort: SortId },
+}
+
+/// Hash-consed arena storing all sorts, terms, and SMT-LIB2 symbol declarations.
+#[derive(Debug)]
+pub struct TermArena {
+    sorts: Vec<Sort>,
+    sort_map: FxHashMap<Sort, SortId>,
+    terms: Vec<Term>,
+    term_sorts: Vec<SortId>,
+    term_map: FxHashMap<Term, TermId>,
+
+    pub bool_sort: SortId,
+    pub int_sort: SortId,
+    pub real_sort: SortId,
+    pub string_sort: SortId,
+
+    pub true_term: TermId,
+    pub false_term: TermId,
+
+    // Declarations
+    pub named_sorts: FxHashMap<String, SortId>,
+    pub funcs: FxHashMap<String, FuncSig>,
+    pub defined_funs: FxHashMap<String, DefinedFun>,
+    pub datatypes: FxHashMap<String, DatatypeDef>,
+    /// Constructor name -> (datatype name, ctor index).
+    pub ctor_lookup: FxHashMap<String, (String, usize)>,
+    /// Selector name -> (datatype name, ctor index, field index).
+    pub selector_lookup: FxHashMap<String, (String, usize, usize)>,
+}
+
+impl Default for TermArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TermArena {
+    pub fn new() -> Self {
+        let mut arena = Self {
+            sorts: Vec::new(),
+            sort_map: FxHashMap::default(),
+            terms: Vec::new(),
+            term_sorts: Vec::new(),
+            term_map: FxHashMap::default(),
+            bool_sort: SortId(0),
+            int_sort: SortId(0),
+            real_sort: SortId(0),
+            string_sort: SortId(0),
+            true_term: TermId(0),
+            false_term: TermId(0),
+            named_sorts: FxHashMap::default(),
+            funcs: FxHashMap::default(),
+            defined_funs: FxHashMap::default(),
+            datatypes: FxHashMap::default(),
+            ctor_lookup: FxHashMap::default(),
+            selector_lookup: FxHashMap::default(),
+        };
+        arena.bool_sort = arena.intern_sort(Sort::Bool);
+        arena.int_sort = arena.intern_sort(Sort::Int);
+        arena.real_sort = arena.intern_sort(Sort::Real);
+        arena.string_sort = arena.intern_sort(Sort::String);
+        arena.named_sorts.insert("Bool".to_owned(), arena.bool_sort);
+        arena.named_sorts.insert("Int".to_owned(), arena.int_sort);
+        arena.named_sorts.insert("Real".to_owned(), arena.real_sort);
+        arena.named_sorts.insert("String".to_owned(), arena.string_sort);
+        arena.true_term = arena.intern_term(Term::BoolConst(true), arena.bool_sort);
+        arena.false_term = arena.intern_term(Term::BoolConst(false), arena.bool_sort);
+        arena
+    }
+
+    pub fn intern_sort(&mut self, sort: Sort) -> SortId {
+        if let Some(&id) = self.sort_map.get(&sort) {
+            return id;
+        }
+        let id = SortId(self.sorts.len() as u32);
+        self.sorts.push(sort.clone());
+        self.sort_map.insert(sort, id);
+        id
+    }
+
+    #[inline]
+    pub fn sort(&self, id: SortId) -> &Sort {
+        &self.sorts[id.0 as usize]
+    }
+
+    pub fn format_sort(&self, id: SortId) -> String {
+        match self.sort(id) {
+            Sort::Bool => "Bool".to_owned(),
+            Sort::Int => "Int".to_owned(),
+            Sort::Real => "Real".to_owned(),
+            Sort::BitVec(w) => format!("(_ BitVec {w})"),
+            Sort::String => "String".to_owned(),
+            Sort::Seq(e) => format!("(Seq {})", self.format_sort(*e)),
+            Sort::Array(k, v) => format!("(Array {} {})", self.format_sort(*k), self.format_sort(*v)),
+            Sort::Uninterpreted(name) | Sort::Datatype(name) => name.clone(),
+        }
+    }
+
+    pub fn declare_sort(&mut self, name: String) -> SortId {
+        let id = self.intern_sort(Sort::Uninterpreted(name.clone()));
+        self.named_sorts.insert(name, id);
+        id
+    }
+
+    pub fn declare_fun(&mut self, name: String, params: Vec<SortId>, ret: SortId) {
+        self.funcs.insert(name, FuncSig { params, ret });
+    }
+
+    pub fn declare_datatype(&mut self, def: DatatypeDef) {
+        let dt_name = def.name.clone();
+        let dt_sort = def.sort;
+        self.named_sorts.insert(dt_name.clone(), dt_sort);
+        for (ci, ctor) in def.ctors.iter().enumerate() {
+            let param_sorts: Vec<SortId> = ctor.fields.iter().map(|(_, s)| *s).collect();
+            self.funcs.insert(ctor.name.clone(), FuncSig { params: param_sorts, ret: dt_sort });
+            self.ctor_lookup.insert(ctor.name.clone(), (dt_name.clone(), ci));
+            for (fi, (sel, fsort)) in ctor.fields.iter().enumerate() {
+                self.funcs.insert(sel.clone(), FuncSig { params: vec![dt_sort], ret: *fsort });
+                self.selector_lookup.insert(sel.clone(), (dt_name.clone(), ci, fi));
+            }
+        }
+        self.datatypes.insert(dt_name, def);
+    }
+
+    pub fn intern_term(&mut self, term: Term, sort: SortId) -> TermId {
+        if let Some(&id) = self.term_map.get(&term) {
+            return id;
+        }
+        let id = TermId(self.terms.len() as u32);
+        self.terms.push(term.clone());
+        self.term_sorts.push(sort);
+        self.term_map.insert(term, id);
+        id
+    }
+
+    #[inline]
+    pub fn term(&self, id: TermId) -> &Term {
+        &self.terms[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn term_sort(&self, id: TermId) -> SortId {
+        self.term_sorts[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn num_terms(&self) -> usize {
+        self.terms.len()
+    }
+
+    // --- Smart constructors with local simplification ---
+
+    pub fn mk_bool(&mut self, b: bool) -> TermId {
+        if b { self.true_term } else { self.false_term }
+    }
+
+    pub fn mk_int(&mut self, v: BigInt) -> TermId {
+        self.intern_term(Term::IntConst(v), self.int_sort)
+    }
+
+    pub fn mk_real(&mut self, v: BigRat) -> TermId {
+        self.intern_term(Term::RealConst(v), self.real_sort)
+    }
+
+    pub fn mk_var(&mut self, name: String, sort: SortId) -> TermId {
+        self.intern_term(Term::Var { name, sort }, sort)
+    }
+
+    pub fn mk_not(&mut self, a: TermId) -> TermId {
+        if a == self.true_term {
+            return self.false_term;
+        }
+        if a == self.false_term {
+            return self.true_term;
+        }
+        if let Term::Not(inner) = *self.term(a) {
+            return inner;
+        }
+        self.intern_term(Term::Not(a), self.bool_sort)
+    }
+
+    pub fn mk_and(&mut self, args: Vec<TermId>) -> TermId {
+        let mut flat = Vec::with_capacity(args.len());
+        for a in args {
+            if a == self.false_term {
+                return self.false_term;
+            }
+            if a == self.true_term {
+                continue;
+            }
+            flat.push(a);
+        }
+        flat.sort_unstable();
+        flat.dedup();
+        match flat.len() {
+            0 => self.true_term,
+            1 => flat[0],
+            _ => self.intern_term(Term::And(flat), self.bool_sort),
+        }
+    }
+
+    pub fn mk_or(&mut self, args: Vec<TermId>) -> TermId {
+        let mut flat = Vec::with_capacity(args.len());
+        for a in args {
+            if a == self.true_term {
+                return self.true_term;
+            }
+            if a == self.false_term {
+                continue;
+            }
+            flat.push(a);
+        }
+        flat.sort_unstable();
+        flat.dedup();
+        match flat.len() {
+            0 => self.false_term,
+            1 => flat[0],
+            _ => self.intern_term(Term::Or(flat), self.bool_sort),
+        }
+    }
+
+    pub fn mk_implies(&mut self, a: TermId, b: TermId) -> TermId {
+        if a == self.false_term || b == self.true_term {
+            return self.true_term;
+        }
+        if a == self.true_term {
+            return b;
+        }
+        if b == self.false_term {
+            return self.mk_not(a);
+        }
+        self.intern_term(Term::Implies(a, b), self.bool_sort)
+    }
+
+    pub fn mk_eq(&mut self, a: TermId, b: TermId) -> TermId {
+        if a == b {
+            return self.true_term;
+        }
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        if let (Term::BoolConst(va), Term::BoolConst(vb)) = (self.term(a), self.term(b)) {
+            return self.mk_bool(*va == *vb);
+        }
+        if let (Term::IntConst(va), Term::IntConst(vb)) = (self.term(a), self.term(b)) {
+            return self.mk_bool(va == vb);
+        }
+        if let (Term::RealConst(va), Term::RealConst(vb)) = (self.term(a), self.term(b)) {
+            return self.mk_bool(va == vb);
+        }
+        self.intern_term(Term::Eq(a, b), self.bool_sort)
+    }
+
+    pub fn mk_ite(&mut self, c: TermId, t: TermId, f: TermId) -> TermId {
+        if c == self.true_term {
+            return t;
+        }
+        if c == self.false_term {
+            return f;
+        }
+        if t == f {
+            return t;
+        }
+        let sort = self.term_sort(t);
+        self.intern_term(Term::Ite(c, t, f), sort)
+    }
+
+    pub fn mk_select(&mut self, arr: TermId, idx: TermId) -> TermId {
+        let val_sort = match *self.sort(self.term_sort(arr)) {
+            Sort::Array(_, v) => v,
+            _ => self.int_sort,
+        };
+        self.intern_term(Term::Select(arr, idx), val_sort)
+    }
+
+    pub fn mk_store(&mut self, arr: TermId, idx: TermId, val: TermId) -> TermId {
+        let arr_sort = self.term_sort(arr);
+        self.intern_term(Term::Store(arr, idx, val), arr_sort)
+    }
+}
