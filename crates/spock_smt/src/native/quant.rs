@@ -1902,6 +1902,51 @@ pub fn simplify_quantifier_der(
         }
 
         let Some((vname, rhs)) = eliminated else {
+            // Also check finite-set / finite-disjunction domain constraints on a bound var:
+            // `exists x. (x in {e_1, ..., e_k} /\ P(x))` -> `OR_i P(e_i)`
+            // `forall x. ((x in {e_1, ..., e_k} /\ A(x)) => B(x))` -> `AND_i (A(e_i) => B(e_i))`
+            let mut domain_conjs = Vec::new();
+            if is_forall {
+                let mut cur = cur_body;
+                loop {
+                    match arena.term(cur).clone() {
+                        Term::Implies(ant, cons) => {
+                            collect_conjuncts(arena, ant, &mut domain_conjs);
+                            cur = cons;
+                        }
+                        Term::Not(inner) => {
+                            collect_conjuncts(arena, inner, &mut domain_conjs);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            } else {
+                collect_conjuncts(arena, cur_body, &mut domain_conjs);
+            }
+            let mut finite_elim: Option<(String, Vec<TermId>)> = None;
+            for c in domain_conjs {
+                if let Some((vname, elems)) = extract_finite_member_domain(arena, c, &var_set)
+                    && elems.len() <= 32
+                {
+                    finite_elim = Some((vname, elems));
+                    break;
+                }
+            }
+            if let Some((vname, elems)) = finite_elim {
+                let mut insts = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let mut subst = FxHashMap::default();
+                    subst.insert(vname.clone(), e);
+                    insts.push(substitute(arena, cur_body, &subst));
+                }
+                cur_body = if is_forall { arena.mk_and(insts) } else { arena.mk_or(insts) };
+                rem_vars.retain(|(n, _)| n != &vname);
+                if rem_vars.is_empty() {
+                    break;
+                }
+                continue;
+            }
             break;
         };
         let mut subst = FxHashMap::default();
@@ -1924,6 +1969,93 @@ fn collect_conj_eqs(arena: &TermArena, term: TermId, out: &mut Vec<(TermId, Term
             out.push((a, b));
         }
     }
+}
+
+/// Recognizes a finite membership constraint on a bound variable `v in var_set`:
+/// - `(select (store (... (store ((as const _) false) e_1 true) ...) e_k true) v)`
+/// - `(or (= v e_1) ... (= v e_k))`
+/// - `(ite (= v e_1) true (ite (= v e_2) true ... false))`
+///
+/// Returns `Some((v_name, [e_1, ..., e_k]))` when none of the `e_i` mention `v_name`.
+fn extract_finite_member_domain(
+    arena: &TermArena,
+    term: TermId,
+    var_set: &FxHashSet<&str>,
+) -> Option<(String, Vec<TermId>)> {
+    if let Term::Select(arr, idx) = *arena.term(term)
+        && let Term::Var { name, .. } = arena.term(idx)
+        && var_set.contains(name.as_str())
+    {
+        let mut elems = Vec::new();
+        let mut cur = arr;
+        loop {
+            match *arena.term(cur) {
+                Term::ConstArray { value, .. } if value == arena.false_term => {
+                    return Some((name.clone(), elems));
+                }
+                Term::Store(base, k, v)
+                    if v == arena.true_term
+                        && !crate::native::model::term_contains_var(arena, k, name) =>
+                {
+                    elems.push(k);
+                    if elems.len() > 32 {
+                        return None;
+                    }
+                    cur = base;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    // Disjunction / ITE-true chain of equalities `(= v e_i)`.
+    let mut target_var: Option<String> = None;
+    let mut elems = Vec::new();
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        match arena.term(cur) {
+            Term::BoolConst(false) => {}
+            Term::Or(args) => stack.extend(args.iter().copied()),
+            Term::Ite(c, t, f) if *t == arena.true_term => {
+                stack.push(*c);
+                stack.push(*f);
+            }
+            Term::Eq(a, b) => {
+                let pair = match (arena.term(*a), arena.term(*b)) {
+                    (Term::Var { name, .. }, _)
+                        if var_set.contains(name.as_str())
+                            && !crate::native::model::term_contains_var(arena, *b, name) =>
+                    {
+                        Some((name.as_str(), *b))
+                    }
+                    (_, Term::Var { name, .. })
+                        if var_set.contains(name.as_str())
+                            && !crate::native::model::term_contains_var(arena, *a, name) =>
+                    {
+                        Some((name.as_str(), *a))
+                    }
+                    _ => None,
+                }?;
+                if let Some(ref tv) = target_var {
+                    if tv != pair.0 {
+                        return None;
+                    }
+                } else {
+                    target_var = Some(pair.0.to_owned());
+                }
+                elems.push(pair.1);
+                if elems.len() > 32 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let vname = target_var?;
+    if elems.is_empty() {
+        return None;
+    }
+    Some((vname, elems))
 }
 
 /// Solves `lhs == rhs` for a single bound variable `v in var_set` appearing linearly on `lhs`

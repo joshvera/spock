@@ -382,9 +382,13 @@ impl CdclT {
                         StepOutcome::Continue => continue,
                         StepOutcome::Consistent => {
                             // Make sure no fresh variables were left unassigned.
-                            if self.pick_branch_var().is_some() {
+                            if self.has_unassigned_var() {
                                 continue;
                             }
+                            debug_assert!(
+                                self.vals.iter().all(|&v| v != Val::Unassigned),
+                                "CdclT::solve returned Sat with unassigned variables"
+                            );
                             let model = self.vals.iter().map(|&v| v == Val::True).collect();
                             return CdclResult::Sat(model);
                         }
@@ -462,7 +466,7 @@ impl CdclT {
                         LemmaEffect::Added => {}
                     }
                 }
-                if did_progress || self.pick_branch_var().is_some() {
+                if did_progress || self.has_unassigned_var() {
                     StepOutcome::Continue
                 } else {
                     StepOutcome::Consistent
@@ -872,6 +876,22 @@ impl CdclT {
         }
         self.order_heap[i] = v;
         self.heap_pos[v] = i;
+    }
+
+    fn has_unassigned_var(&mut self) -> bool {
+        while let Some(&v) = self.order_heap.first() {
+            if self.vals[v] == Val::Unassigned {
+                return true;
+            }
+            let last = self.order_heap.pop().unwrap();
+            self.heap_pos[v] = usize::MAX;
+            if !self.order_heap.is_empty() {
+                self.order_heap[0] = last;
+                self.heap_pos[last] = 0;
+                self.heap_sift_down(0);
+            }
+        }
+        false
     }
 
     fn pick_branch_var(&mut self) -> Option<usize> {

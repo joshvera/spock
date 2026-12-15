@@ -393,16 +393,116 @@ impl TermArena {
             return self.true_term;
         }
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        if let (Term::BoolConst(va), Term::BoolConst(vb)) = (self.term(a), self.term(b)) {
-            return self.mk_bool(*va == *vb);
-        }
-        if let (Term::IntConst(va), Term::IntConst(vb)) = (self.term(a), self.term(b)) {
-            return self.mk_bool(va == vb);
-        }
-        if let (Term::RealConst(va), Term::RealConst(vb)) = (self.term(a), self.term(b)) {
-            return self.mk_bool(va == vb);
+        if let Some(eq) = self.const_eq(a, b, 0) {
+            return self.mk_bool(eq);
         }
         self.intern_term(Term::Eq(a, b), self.bool_sort)
+    }
+
+    /// Exact constant-folding equality for ground constants (`Bool`, `Int`, `Real`, `String`,
+    /// ground ADT constructors, and ground `ConstArray`/`Store` chains). Returns `None` if
+    /// either side is non-constant or undecidable without full sort cardinality.
+    pub fn const_eq(&self, a: TermId, b: TermId, depth: usize) -> Option<bool> {
+        if a == b {
+            return Some(true);
+        }
+        if depth > 16 {
+            return None;
+        }
+        match (self.term(a), self.term(b)) {
+            (Term::BoolConst(va), Term::BoolConst(vb)) => Some(va == vb),
+            (Term::IntConst(va), Term::IntConst(vb)) => Some(va == vb),
+            (Term::RealConst(va), Term::RealConst(vb)) => Some(va == vb),
+            (Term::StrConst(va), Term::StrConst(vb)) => Some(va == vb),
+            (Term::App { func: fa, args: aa, .. }, Term::App { func: fb, args: ab, .. })
+                if self.ctor_lookup.contains_key(fa.as_str())
+                    && self.ctor_lookup.contains_key(fb.as_str()) =>
+            {
+                if fa != fb {
+                    return Some(false);
+                }
+                if aa.len() != ab.len() {
+                    return Some(false);
+                }
+                let mut all_known_eq = true;
+                for (&xa, &xb) in aa.iter().zip(ab) {
+                    match self.const_eq(xa, xb, depth + 1) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_known_eq = false,
+                    }
+                }
+                if all_known_eq { Some(true) } else { None }
+            }
+            (
+                Term::ConstArray { .. } | Term::Store(_, _, _),
+                Term::ConstArray { .. } | Term::Store(_, _, _),
+            ) => self.const_array_eq(a, b, depth + 1),
+            _ => None,
+        }
+    }
+
+    fn unpack_const_array(&self, mut t: TermId) -> Option<(TermId, Vec<(TermId, TermId)>)> {
+        let mut writes = Vec::new();
+        for _ in 0..64 {
+            match *self.term(t) {
+                Term::ConstArray { value, .. } => {
+                    writes.reverse();
+                    return Some((value, writes));
+                }
+                Term::Store(base, k, v) => {
+                    writes.push((k, v));
+                    t = base;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn const_array_lookup(
+        &self,
+        def: TermId,
+        writes: &[(TermId, TermId)],
+        key: TermId,
+        depth: usize,
+    ) -> Option<TermId> {
+        for &(wk, wv) in writes.iter().rev() {
+            if self.const_eq(wk, key, depth + 1)? {
+                return Some(wv);
+            }
+        }
+        Some(def)
+    }
+
+    fn const_array_eq(&self, a: TermId, b: TermId, depth: usize) -> Option<bool> {
+        let (def_a, writes_a) = self.unpack_const_array(a)?;
+        let (def_b, writes_b) = self.unpack_const_array(b)?;
+        // Check all keys written in either chain.
+        for &(k, _) in writes_a.iter().chain(writes_b.iter()) {
+            let va = self.const_array_lookup(def_a, &writes_a, k, depth)?;
+            let vb = self.const_array_lookup(def_b, &writes_b, k, depth)?;
+            if !self.const_eq(va, vb, depth + 1)? {
+                return Some(false);
+            }
+        }
+        match self.const_eq(def_a, def_b, depth + 1)? {
+            true => Some(true),
+            false => {
+                // Distinct defaults differ on infinitely many keys when key sort is infinite.
+                let Sort::Array(ks, _) = *self.sort(self.term_sort(a)) else {
+                    return None;
+                };
+                if matches!(
+                    self.sort(ks),
+                    Sort::Int | Sort::Real | Sort::String | Sort::Seq(_)
+                ) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn mk_ite(&mut self, c: TermId, t: TermId, f: TermId) -> TermId {

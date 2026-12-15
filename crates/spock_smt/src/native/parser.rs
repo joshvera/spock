@@ -1281,9 +1281,44 @@ fn try_beta_reduce_select(
             Some(crate::native::quant::substitute(arena, body, &subst))
         }
         Term::Store(base, k, v) => {
+            if let Some(eq) = arena.const_eq(idx, k, 0) {
+                return if eq {
+                    Some(v)
+                } else {
+                    try_beta_reduce_select(arena, base, idx, depth + 1)
+                };
+            }
             let rest = try_beta_reduce_select(arena, base, idx, depth + 1)?;
             let cond = arena.mk_eq(idx, k);
             Some(arena.mk_ite(cond, v, rest))
+        }
+        Term::ConstArray { value, .. } => Some(value),
+        Term::MapArray { op, args, .. } => {
+            // Only push `select` through `MapArray` if at least one argument reduces
+            // (e.g. contains a `Lambda`, `ConstArray`, or nested reducible `MapArray`).
+            let reduced: Vec<Option<TermId>> = args
+                .iter()
+                .map(|&a| try_beta_reduce_select(arena, a, idx, depth + 1))
+                .collect();
+            if !reduced.iter().any(Option::is_some) {
+                return None;
+            }
+            let arg_sels: Vec<TermId> = args
+                .into_iter()
+                .zip(reduced)
+                .map(|(a, r)| r.unwrap_or_else(|| arena.mk_select(a, idx)))
+                .collect();
+            match op.as_str() {
+                "and" => Some(arena.mk_and(arg_sels)),
+                "or" => Some(arena.mk_or(arg_sels)),
+                "not" if arg_sels.len() == 1 => Some(arena.mk_not(arg_sels[0])),
+                "=>" if arg_sels.len() == 2 => Some(arena.mk_implies(arg_sels[0], arg_sels[1])),
+                "xor" if arg_sels.len() == 2 => {
+                    Some(arena.intern_term(Term::Xor(arg_sels[0], arg_sels[1]), arena.bool_sort))
+                }
+                "=" if arg_sels.len() == 2 => Some(arena.mk_eq(arg_sels[0], arg_sels[1])),
+                _ => None,
+            }
         }
         _ => None,
     }

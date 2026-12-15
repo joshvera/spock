@@ -28,9 +28,15 @@ pub enum FuncTag {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SigArgs {
+    Inline { len: u8, data: [NodeId; 4] },
+    Heap(Vec<NodeId>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Sig {
     func: FuncTag,
-    args: Vec<NodeId>,
+    args: SigArgs,
 }
 
 /// Justification for a single edge in the EUF proof forest.
@@ -98,8 +104,11 @@ pub struct EufSolver {
     class_members: Vec<Vec<NodeId>>,
     use_list: Vec<Vec<NodeId>>,
     sig_table: FxHashMap<Sig, NodeId>,
-    /// Application nodes created at decision level > 0, re-indexed into `sig_table` on backtrack.
-    dynamic_apps: Vec<NodeId>,
+    /// Application nodes created at decision level > 0, paired with the lowest level
+    /// at which they have already been indexed into `use_list` and `sig_table`.
+    /// Entries are only re-indexed when backtracking strictly below `seen_lvl` and are
+    /// dropped permanently once indexed at level 0 (O(depth) total work per dynamic app).
+    dynamic_apps: Vec<(u32, NodeId)>,
 
     // Timestamped proof forest: edges[idx] was added at timestamp `idx`.
     edges: Vec<ProofEdge>,
@@ -111,6 +120,8 @@ pub struct EufSolver {
 
     // Pending conflict detected during a merge (e.g. two distinct constants merged).
     pending_conflict: Option<Vec<Lit>>,
+    /// True whenever a merge has occurred since the last conflict-free `diseqs` scan.
+    merges_dirty: bool,
 
     // Backtracking stack
     current_level: u32,
@@ -162,8 +173,13 @@ impl EufSolver {
     fn attach_app(&mut self, id: NodeId, func: FuncTag, args: Vec<NodeId>) {
         // Insert `id` into `use_list` of every node along each argument's `a -> ... -> find(a)`
         // chain so `use_list` remains exact across any future backtrack level.
-        let mut rep_args = Vec::with_capacity(args.len());
-        for &a in &args {
+        let mut rep_buf = [0u32; 4];
+        let mut rep_heap: Vec<NodeId> = Vec::new();
+        let use_heap = args.len() > 4;
+        if use_heap {
+            rep_heap.reserve(args.len());
+        }
+        for (idx, &a) in args.iter().enumerate() {
             let mut cur = a;
             loop {
                 if !self.use_list[cur as usize].contains(&id) {
@@ -171,16 +187,25 @@ impl EufSolver {
                 }
                 let p = self.parent[cur as usize];
                 if p == cur {
-                    rep_args.push(cur);
+                    if use_heap {
+                        rep_heap.push(cur);
+                    } else {
+                        rep_buf[idx] = cur;
+                    }
                     break;
                 }
                 cur = p;
             }
         }
-        let sig = Sig { func: func.clone(), args: rep_args };
+        let sig_args = if use_heap {
+            SigArgs::Heap(rep_heap)
+        } else {
+            SigArgs::Inline { len: args.len() as u8, data: rep_buf }
+        };
+        let sig = Sig { func: func.clone(), args: sig_args };
         self.apps[id as usize] = Some(AppInfo { func, args });
         if self.current_level > 0 {
-            self.dynamic_apps.push(id);
+            self.dynamic_apps.push((self.current_level, id));
         }
         if let Some(&existing) = self.sig_table.get(&sig)
             && self.compute_sig(existing) == sig
@@ -256,6 +281,13 @@ impl EufSolver {
         self.ensure_level(level);
         self.diseqs.push((a, b, eq_lit));
         self.undo_ops.push(UndoOp::DiseqPush);
+        if self.pending_conflict.is_none() && self.find(a) == self.find(b) {
+            let mut clause = self.explain_as_conflict_lits(a, b);
+            clause.push(eq_lit);
+            clause.sort_unstable();
+            clause.dedup();
+            self.pending_conflict = Some(clause);
+        }
     }
 
     /// Checks whether any active disequality or distinct-constant pair is violated.
@@ -263,6 +295,9 @@ impl EufSolver {
     pub fn check_conflict(&mut self) -> Option<Vec<Lit>> {
         if let Some(c) = self.pending_conflict.take() {
             return Some(c);
+        }
+        if !self.merges_dirty {
+            return None;
         }
         for &(a, b, eq_lit) in &self.diseqs {
             if self.find(a) == self.find(b) {
@@ -274,6 +309,7 @@ impl EufSolver {
                 return Some(clause);
             }
         }
+        self.merges_dirty = false;
         None
     }
 
@@ -291,6 +327,7 @@ impl EufSolver {
     pub fn backtrack(&mut self, target_level: u32) {
         self.current_level = target_level;
         self.pending_conflict = None;
+        self.merges_dirty = true;
         let mut target_len = self.undo_ops.len();
         while let Some(&(lvl, mark)) = self.checkpoints.last() {
             if lvl > target_level {
@@ -333,12 +370,25 @@ impl EufSolver {
                 }
             }
         }
-        // Re-index any application nodes created at a higher level so both their `use_list`
-        // memberships (which `UndoOp::Merge::truncate` may have trimmed) and their `sig_table`
-        // entries remain exact for congruence closure at `target_level`.
+        // Re-index only dynamic application nodes whose `seen_lvl > target_level`.
+        // Once indexed at level 0, they are permanent and dropped from `dynamic_apps`.
         if !self.dynamic_apps.is_empty() {
-            let dyn_apps = self.dynamic_apps.clone();
-            for app_node in dyn_apps {
+            let mut to_reindex = Vec::new();
+            let mut i = 0;
+            while i < self.dynamic_apps.len() {
+                let (seen_lvl, app_node) = self.dynamic_apps[i];
+                if seen_lvl > target_level {
+                    to_reindex.push(app_node);
+                    if target_level == 0 {
+                        self.dynamic_apps.swap_remove(i);
+                        continue;
+                    } else {
+                        self.dynamic_apps[i].0 = target_level;
+                    }
+                }
+                i += 1;
+            }
+            for app_node in to_reindex {
                 if let Some(app) = self.apps[app_node as usize].clone() {
                     for &a in &app.args {
                         let mut cur = a;
@@ -387,6 +437,7 @@ impl EufSolver {
             if rx == ry {
                 continue;
             }
+            self.merges_dirty = true;
 
             // Record proof forest edge first so timestamps strictly precede subsequent congruences.
             let edge_idx = self.edges.len();
@@ -459,7 +510,19 @@ impl EufSolver {
 
     fn compute_sig(&self, app_node: NodeId) -> Sig {
         let info = self.apps[app_node as usize].as_ref().expect("app_node must have AppInfo");
-        let args = info.args.iter().map(|&a| self.find(a)).collect();
+        let args = if info.args.len() <= 4 {
+            let mut data = [0u32; 4];
+            for (i, &a) in info.args.iter().enumerate() {
+                data[i] = self.find(a);
+            }
+            SigArgs::Inline { len: info.args.len() as u8, data }
+        } else {
+            let mut v = Vec::with_capacity(info.args.len());
+            for &a in &info.args {
+                v.push(self.find(a));
+            }
+            SigArgs::Heap(v)
+        };
         Sig { func: info.func.clone(), args }
     }
 
