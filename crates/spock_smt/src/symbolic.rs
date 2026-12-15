@@ -2128,14 +2128,52 @@ fn triage_failure_ctis_here(
         return vec![None; failures.len()];
     };
     let per_query = options.timeout.min(Duration::from_millis(750));
-    let Ok(mut session) = Session::start(options.solver, per_query, false) else {
-        return vec![None; failures.len()];
-    };
     let total_budget = options.timeout.saturating_mul(2).max(Duration::from_secs(3));
     let deadline = Instant::now() + total_budget;
     let bounded_opts =
         TriageOptions { solver: options.solver, max_depth: options.max_depth, timeout: per_query };
     observer.observe(TriageEvent::Planned { failures: failures.len() });
+    if failures.len() > 1 {
+        use rayon::prelude::*;
+        let computed: Vec<(Option<CtiReachability>, Vec<usize>)> = failures
+            .par_iter()
+            .map(|failure| {
+                let depths = std::cell::RefCell::new(Vec::new());
+                let res = Session::start(options.solver, per_query, false).ok().and_then(|mut s| {
+                    triage_failure(&enc, &mut s, failure, &bounded_opts, deadline, &|d| {
+                        depths.borrow_mut().push(d);
+                    })
+                });
+                (res, depths.into_inner())
+            })
+            .collect();
+        let mut out = Vec::with_capacity(computed.len());
+        for (index, ((result, depths), failure)) in
+            computed.into_iter().zip(failures.iter()).enumerate()
+        {
+            observer.observe(TriageEvent::CtiStarted {
+                failure: index,
+                kind: failure.kind,
+                label: failure.label.clone(),
+            });
+            for depth in depths {
+                observer.observe(TriageEvent::DepthStarted {
+                    failure: index,
+                    depth,
+                    max_depth: bounded_opts.max_depth,
+                });
+            }
+            observer.observe(TriageEvent::CtiFinished {
+                failure: index,
+                verdict: TriageVerdict::of(result.as_ref()),
+            });
+            out.push(result);
+        }
+        return out;
+    }
+    let Ok(mut session) = Session::start(options.solver, per_query, false) else {
+        return vec![None; failures.len()];
+    };
     failures
         .iter()
         .enumerate()
@@ -2361,37 +2399,38 @@ fn triage_single_cti(
                 step_branch_args.push(skolems);
             }
 
-            let mut query_tail = Source::default();
+            let mut pre_tail = Source::default();
             let mut pre_eqs = Vec::with_capacity(pre_field_smts.len());
             for (fi, val_smt) in pre_field_smts.iter().enumerate() {
                 pre_eqs.push(format!("(= (T_{}_f{fi} s_{d}) {val_smt})", program.state.0));
             }
-            writeln!(query_tail, "(assert {})", smt_and(&pre_eqs));
+            writeln!(pre_tail, "(assert {})", smt_and(&pre_eqs));
 
             let s_d = format!("s_{d}");
+            let mut post_tail = Source::default();
             if let Some(post_smts) = &post_field_smts {
                 // Taking the CTI's failing step `s_d -> s_post` requires `s_d` (and the step into
                 // it, if `d > 0`) to be explored; `s_post` itself is checked even if it violates
                 // constraints, per RFD0001. When `post` is `None` (`SafetyInvariant`), `s_d` itself
                 // is the checked violating state, so neither constraint is asserted on `s_d`.
                 if d > 0 {
-                    append_step_constraints(enc, &mut query_tail, d);
+                    append_step_constraints(enc, &mut post_tail, d);
                 }
-                append_state_constraints(enc, &mut query_tail, d);
+                append_state_constraints(enc, &mut post_tail, d);
                 // Distinct step tag avoids colliding with `s_{d+1}` declared in `base_script`
                 // on the next incremental iteration.
                 let post_step = 100_000 + d;
-                let _ = append_step(enc, &mut query_tail, &post_branches, Some(&s_d), post_step);
+                let _ = append_step(enc, &mut post_tail, &post_branches, Some(&s_d), post_step);
                 let checking_typeok = matches!(target, Some(TriageTarget::StateTypeOk));
                 if enc.state_typeok && !checking_typeok {
-                    writeln!(query_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))");
+                    writeln!(post_tail, "(assert (typeok_{state_ty_idx} s_{post_step}))");
                 }
                 let mut post_eqs = Vec::with_capacity(post_smts.len());
                 for (fi, val_smt) in post_smts.iter().enumerate() {
                     post_eqs
                         .push(format!("(= (T_{}_f{fi} s_{post_step}) {val_smt})", program.state.0));
                 }
-                writeln!(query_tail, "(assert {})", smt_and(&post_eqs));
+                writeln!(post_tail, "(assert {})", smt_and(&post_eqs));
                 let s_post = format!("s_{post_step}");
                 match target {
                     Some(TriageTarget::StepPred(pred)) => {
@@ -2400,20 +2439,20 @@ fn triage_single_cti(
                             "s_next",
                             &s_post,
                         );
-                        writeln!(query_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))");
+                        writeln!(post_tail, "(assert (and (not (= {s_d} {s_post})) (not {smt})))");
                     }
                     Some(TriageTarget::StatePred(pred)) => {
                         let smt = replace_ident(&pred.smt, "s_cur", &s_post);
-                        writeln!(query_tail, "(assert (not {smt}))");
+                        writeln!(post_tail, "(assert (not {smt}))");
                     }
                     Some(TriageTarget::StateTypeOk) if enc.state_typeok => {
-                        writeln!(query_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))");
+                        writeln!(post_tail, "(assert (not (typeok_{state_ty_idx} {s_post})))");
                     }
                     Some(TriageTarget::StateTypeOk) | None => {}
                 }
             } else if let Some(TriageTarget::StatePred(pred)) = target {
                 let smt = replace_ident(&pred.smt, "s_cur", &s_d);
-                writeln!(query_tail, "(assert (not {smt}))");
+                writeln!(pre_tail, "(assert (not {smt}))");
             }
 
             let check = if use_inc {
@@ -2423,7 +2462,9 @@ fn triage_single_cti(
                 } else {
                     Ok(())
                 };
-                pop_res
+                // Two-stage incremental check: verify `s_d == pre` first without encoding
+                // `s_d -> s_post`; only append `post_tail` when `pre` is actually reachable at `d`.
+                let pre_check = pop_res
                     .and_then(|()| {
                         let delta = &base_script[synced_len..];
                         synced_len = base_script.len();
@@ -2433,13 +2474,20 @@ fn triage_single_cti(
                         pushed = true;
                         session.send("(push 1)\n")
                     })
-                    .and_then(|()| session.send(&query_tail))
-                    .and_then(|()| session.check_sat())
+                    .and_then(|()| session.send(&pre_tail))
+                    .and_then(|()| session.check_sat());
+                match pre_check {
+                    Ok(CheckSat::Sat) if !post_tail.is_empty() => {
+                        session.send(&post_tail).and_then(|()| session.check_sat())
+                    }
+                    other => other,
+                }
             } else {
                 session
                     .reset()
                     .and_then(|()| session.send(&base_script))
-                    .and_then(|()| session.send(&query_tail))
+                    .and_then(|()| session.send(&pre_tail))
+                    .and_then(|()| session.send(&post_tail))
                     .and_then(|()| session.check_sat())
             };
             match check {

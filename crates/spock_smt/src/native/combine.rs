@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::cdcl::{Lit, Var};
 use crate::native::adt::{AdtLemma, AdtTheory};
 use crate::native::arrays::{ArrayLemma, ArrayTheory};
-use crate::native::ast::{Sort, Term, TermArena, TermId};
+use crate::native::ast::{Sort, SortId, Term, TermArena, TermId};
 use crate::native::euf::{EufSolver, FuncTag, NodeId};
 use crate::native::lia::{ArithCheck, ArithVar, LiaSolver};
 use crate::native::model::{Model, ModelVal};
@@ -447,8 +447,7 @@ impl CombinedTheory {
                 if self.is_numeric_sort(term) {
                     self.mark_shared_numeric(term, sink);
                 }
-                // Eager level-0 folding for `select(const(v), idx)` and `select(store(base, si, sv), idx)`
-                // when `idx == si` or `const_eq(idx, si) == Some(false)`.
+                // Eager level-0 folding for `select(const(v), idx)` and `select(store(base, si, sv), idx)`.
                 match self.arena.term(arr).clone() {
                     Term::ConstArray { value, .. } => {
                         let eq = self.encode_eq(term, value, sink);
@@ -462,6 +461,17 @@ impl CombinedTheory {
                             let bsel = self.arena.mk_select(base, idx);
                             let eq = self.encode_eq(term, bsel, sink);
                             sink.add_clause(vec![eq], TheoryLemmaKind::ArrayRow2);
+                        } else if is_ground_const_term(&self.arena, idx, 0) {
+                            // Eager ROW1/ROW2 split for concrete index lookups into symbolic
+                            // store chains (e.g. `contents_6[j1]` or `towers_5[1]`): lets BCP
+                            // and LIA resolve array reads immediately without waiting for
+                            // full-assignment `check_full`.
+                            let keq = self.encode_eq(idx, si, sink);
+                            let eq_sv = self.encode_eq(term, sv, sink);
+                            let bsel = self.arena.mk_select(base, idx);
+                            let eq_base = self.encode_eq(term, bsel, sink);
+                            sink.add_clause(vec![keq.not(), eq_sv], TheoryLemmaKind::ArrayRow1);
+                            sink.add_clause(vec![keq, eq_base], TheoryLemmaKind::ArrayRow2);
                         }
                     }
                     _ => {}
@@ -1067,9 +1077,32 @@ impl CombinedTheory {
             sink.add_clause(vec![out, le.not(), ge.not()], TheoryLemmaKind::Axiom);
         }
 
-        // Array equality: register for extensionality checking when assigned `False`.
-        if matches!(self.arena.sort(sort), Sort::Array(_, _)) {
-            self.arrays.register_array_eq(a, b, na, nb, out);
+        // Array equality: for tiny exhaustive finite key sorts (`|K| <= 6`, non-array value
+        // sort, e.g. `Map<Jug, Int>`, `Map<RM, RMState>`, `Set<Message>`), eagerly blast
+        // pointwise extensionality `a = b <=> /\_{k in K} select(a, k) = select(b, k)` so BCP +
+        // LIA/EUF propagate directly without waiting for `check_full`. Otherwise register lazily.
+        if let Sort::Array(key_sort, val_sort) = *self.arena.sort(sort) {
+            let finite_keys: Option<Vec<TermId>> =
+                if !matches!(self.arena.sort(val_sort), Sort::Array(_, _)) {
+                    enum_finite_domain_terms(&mut self.arena, key_sort, 6)
+                } else {
+                    None
+                };
+
+            if let Some(keys) = finite_keys {
+                let mut conv = Vec::with_capacity(keys.len() + 1);
+                conv.push(out);
+                for k in keys {
+                    let sa = self.arena.mk_select(a, k);
+                    let sb = self.arena.mk_select(b, k);
+                    let eq_k = self.encode_eq(sa, sb, sink);
+                    sink.add_clause(vec![out.not(), eq_k], TheoryLemmaKind::ArrayExt);
+                    conv.push(eq_k.not());
+                }
+                sink.add_clause(conv, TheoryLemmaKind::ArrayExt);
+            } else {
+                self.arrays.register_array_eq(a, b, na, nb, out);
+            }
         }
 
         // Eager ADT clash, injectivity, and 1-constructor struct field projection at level 0/1:
@@ -1101,7 +1134,10 @@ impl CombinedTheory {
                 {
                     let fields = dt.ctors[ctor_idx].fields.clone();
                     for ((sel_name, sel_sort), &arg_t) in fields.iter().zip(args.iter()) {
-                        if matches!(self.arena.sort(*sel_sort), Sort::Array(_, _)) {
+                        if let Sort::Array(ks, vs) = *self.arena.sort(*sel_sort)
+                            && (matches!(self.arena.sort(ks), Sort::Datatype(_))
+                                || matches!(self.arena.sort(vs), Sort::Array(_, _)))
+                        {
                             continue;
                         }
                         let key =
@@ -1123,7 +1159,10 @@ impl CombinedTheory {
                 {
                     let fields = dt.ctors[ctor_idx].fields.clone();
                     for ((sel_name, sel_sort), &arg_t) in fields.iter().zip(args.iter()) {
-                        if matches!(self.arena.sort(*sel_sort), Sort::Array(_, _)) {
+                        if let Sort::Array(ks, vs) = *self.arena.sort(*sel_sort)
+                            && (matches!(self.arena.sort(ks), Sort::Datatype(_))
+                                || matches!(self.arena.sort(vs), Sort::Array(_, _)))
+                        {
                             continue;
                         }
                         let key =
@@ -3012,6 +3051,69 @@ pub(crate) struct IncrementalEngine {
     emitted_support_selects: FxHashSet<TermId>,
 }
 
+/// Enumerates all ground terms of a small finite non-recursive datatype / `Bool` sort up to
+/// `limit` inhabitants (e.g. `Jug = {j1, j2}`, `RM = {r1, r2, r3}`, `Message = Prepared(RM) | Commit | Abort`).
+fn enum_finite_domain_terms(
+    arena: &mut TermArena,
+    sort: SortId,
+    limit: usize,
+) -> Option<Vec<TermId>> {
+    match arena.sort(sort).clone() {
+        Sort::Bool if limit >= 2 => Some(vec![arena.false_term, arena.true_term]),
+        Sort::Datatype(dt_name) => {
+            let ctors = arena.datatypes.get(&dt_name)?.ctors.clone();
+            let mut out = Vec::new();
+            for ctor in ctors {
+                if ctor.fields.is_empty() {
+                    let t = arena.intern_term(
+                        Term::App { func: ctor.name, args: Vec::new(), sort },
+                        sort,
+                    );
+                    out.push(t);
+                    if out.len() > limit {
+                        return None;
+                    }
+                } else {
+                    let mut fdoms = Vec::with_capacity(ctor.fields.len());
+                    let mut prod = 1usize;
+                    for (_, fs) in &ctor.fields {
+                        if *fs == sort {
+                            return None; // recursive datatype
+                        }
+                        let fd = enum_finite_domain_terms(arena, *fs, limit)?;
+                        prod = prod.saturating_mul(fd.len());
+                        if prod == 0 || out.len().saturating_add(prod) > limit {
+                            return None;
+                        }
+                        fdoms.push(fd);
+                    }
+                    let mut combos: Vec<Vec<TermId>> = vec![Vec::new()];
+                    for fd in fdoms {
+                        let mut next = Vec::with_capacity(combos.len() * fd.len());
+                        for c in &combos {
+                            for &v in &fd {
+                                let mut nc = c.clone();
+                                nc.push(v);
+                                next.push(nc);
+                            }
+                        }
+                        combos = next;
+                    }
+                    for args in combos {
+                        let t = arena.intern_term(
+                            Term::App { func: ctor.name.clone(), args, sort },
+                            sort,
+                        );
+                        out.push(t);
+                    }
+                }
+            }
+            if out.is_empty() || out.len() > limit { None } else { Some(out) }
+        }
+        _ => None,
+    }
+}
+
 fn term_has_seq_or_str(arena: &TermArena, t: TermId) -> bool {
     let mut stack = vec![t];
     let mut seen = FxHashSet::default();
@@ -3085,6 +3187,7 @@ fn term_has_seq_or_str(arena: &TermArena, t: TermId) -> bool {
 impl IncrementalEngine {
     pub(crate) fn new() -> Self {
         let mut sat = CdclT::new();
+        sat.set_materialize_proof(false);
         let theory = CombinedTheory::new(TermArena::new(), &mut sat, ResourceBudget::default());
         Self {
             sat,

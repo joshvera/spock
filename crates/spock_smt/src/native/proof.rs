@@ -36,6 +36,155 @@ struct RupWatch {
     cid: u32,
 }
 
+/// Streaming / incremental blocking-literal 2WL RUP verifier.
+///
+/// Verifies every learned clause and assumption-guarded UNSAT derivation in O(delta) time across
+/// incremental `push`/`pop` queries without rebuilding the watch database or cloning proof traces.
+#[derive(Default)]
+pub struct IncrementalRupVerifier {
+    clauses: Vec<Vec<Lit>>,
+    watches: Vec<Vec<RupWatch>>,
+    vals: Vec<i8>,
+    trail: Vec<Lit>,
+    qhead: usize,
+    base_unsat: bool,
+}
+
+impl IncrementalRupVerifier {
+    pub fn ensure_vars(&mut self, num_vars: usize) {
+        if num_vars > self.vals.len() {
+            self.vals.resize(num_vars, 0);
+            self.watches.resize(num_vars * 2, Vec::new());
+        }
+    }
+
+    #[inline]
+    fn assign_lit(&mut self, lit: Lit) -> bool {
+        let v = lit.var() as usize;
+        if v >= self.vals.len() {
+            self.ensure_vars(v + 1);
+        }
+        let want = if lit.is_neg() { -1i8 } else { 1i8 };
+        if self.vals[v] == want {
+            return true;
+        }
+        if self.vals[v] == -want {
+            return false;
+        }
+        self.vals[v] = want;
+        self.trail.push(lit);
+        true
+    }
+
+    pub fn add_axiom_clause(&mut self, clause: &[Lit]) {
+        if self.base_unsat {
+            return;
+        }
+        if clause.is_empty() {
+            self.base_unsat = true;
+            return;
+        }
+        let mut active: Vec<Lit> = Vec::with_capacity(clause.len());
+        for &lit in clause {
+            let v = lit.var() as usize;
+            if v >= self.vals.len() {
+                self.ensure_vars(v + 1);
+            }
+            let want = if lit.is_neg() { -1i8 } else { 1i8 };
+            if self.vals[v] == want {
+                return;
+            }
+            if self.vals[v] == 0 {
+                active.push(lit);
+            }
+        }
+        if active.is_empty() {
+            self.base_unsat = true;
+            return;
+        }
+        if active.len() == 1 {
+            if !self.assign_lit(active[0])
+                || propagate_rup(
+                    &mut self.clauses,
+                    &mut self.watches,
+                    &mut self.vals,
+                    &mut self.trail,
+                    &mut self.qhead,
+                )
+            {
+                self.base_unsat = true;
+            }
+            return;
+        }
+        let cid = self.clauses.len() as u32;
+        self.watches[lit_idx(active[0])].push(RupWatch { blocker: active[1], cid });
+        self.watches[lit_idx(active[1])].push(RupWatch { blocker: active[0], cid });
+        self.clauses.push(active);
+    }
+
+    pub fn verify_and_add_rup(&mut self, step: &[Lit]) -> bool {
+        if self.base_unsat {
+            return true;
+        }
+        let base_trail_len = self.trail.len();
+        let mut conflict = false;
+        for &lit in step {
+            if !self.assign_lit(lit.not()) {
+                conflict = true;
+                break;
+            }
+        }
+        if !conflict {
+            conflict = propagate_rup(
+                &mut self.clauses,
+                &mut self.watches,
+                &mut self.vals,
+                &mut self.trail,
+                &mut self.qhead,
+            );
+        }
+        while self.trail.len() > base_trail_len {
+            let lit = self.trail.pop().unwrap();
+            self.vals[lit.var() as usize] = 0;
+        }
+        self.qhead = base_trail_len;
+        if !conflict {
+            return false;
+        }
+        self.add_axiom_clause(step);
+        true
+    }
+
+    pub fn verify_unsat_under(&mut self, assumptions: &[Lit]) -> bool {
+        if self.base_unsat {
+            return true;
+        }
+        let base_trail_len = self.trail.len();
+        let mut conflict = false;
+        for &a in assumptions {
+            if !self.assign_lit(a) {
+                conflict = true;
+                break;
+            }
+        }
+        if !conflict {
+            conflict = propagate_rup(
+                &mut self.clauses,
+                &mut self.watches,
+                &mut self.vals,
+                &mut self.trail,
+                &mut self.qhead,
+            );
+        }
+        while self.trail.len() > base_trail_len {
+            let lit = self.trail.pop().unwrap();
+            self.vals[lit.var() as usize] = 0;
+        }
+        self.qhead = base_trail_len;
+        conflict
+    }
+}
+
 /// Complete propositional + theory-lemma proof certificate for an `Unsat` result.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProofTrace {

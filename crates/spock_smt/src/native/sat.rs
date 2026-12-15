@@ -12,7 +12,7 @@
 use std::time::Instant;
 
 use crate::cdcl::{Lit, Var};
-use crate::native::proof::{ProofTrace, TheoryLemmaKind};
+use crate::native::proof::{IncrementalRupVerifier, ProofTrace, TheoryLemmaKind};
 
 /// Resource limit checked periodically during CDCL(T) search (wasm32- and cloud-friendly).
 #[derive(Debug, Clone, Default)]
@@ -190,11 +190,16 @@ pub struct CdclT {
     next_reduce: u64,
     reduce_inc: u64,
 
-    // Proof recording
+    // Proof recording & streaming RUP verification
     unsat_at_root: bool,
     original_clauses: Vec<Vec<Lit>>,
     theory_lemmas: Vec<(Vec<Lit>, TheoryLemmaKind)>,
     rup_steps: Vec<Vec<Lit>>,
+    rup_verifier: IncrementalRupVerifier,
+    verified_orig_len: usize,
+    verified_th_len: usize,
+    verified_rup_len: usize,
+    materialize_proof: bool,
 
     // Optional resource budget for bounded / cloud / wasm queries
     budget: ResourceBudget,
@@ -248,6 +253,11 @@ impl CdclT {
             original_clauses: Vec::new(),
             theory_lemmas: Vec::new(),
             rup_steps: Vec::new(),
+            rup_verifier: IncrementalRupVerifier::default(),
+            verified_orig_len: 0,
+            verified_th_len: 0,
+            verified_rup_len: 0,
+            materialize_proof: true,
             budget: ResourceBudget::default(),
             verify_proofs: true,
             stat_conflicts: 0,
@@ -282,6 +292,10 @@ impl CdclT {
 
     pub fn set_verify_proofs(&mut self, verify: bool) {
         self.verify_proofs = verify;
+    }
+
+    pub fn set_materialize_proof(&mut self, materialize: bool) {
+        self.materialize_proof = materialize;
     }
 
     /// Returns all currently active low-LBD glue learned clauses (for distributed clause sharing).
@@ -1283,30 +1297,51 @@ impl CdclT {
     }
 
     fn finish_unsat(&mut self, assumptions: &[Lit]) -> CdclResult {
-        let mut orig = self.original_clauses.clone();
-        for &a in assumptions {
-            orig.push(vec![a]);
-        }
-        let mut steps = self.rup_steps.clone();
-        steps.push(Vec::new());
-        let proof = ProofTrace {
-            num_vars: self.num_vars,
-            original_clauses: orig,
-            theory_lemmas: self.theory_lemmas.clone(),
-            rup_steps: steps,
-        };
         if self.verify_proofs {
             #[cfg(not(target_arch = "wasm32"))]
             let t0 = std::time::Instant::now();
+            self.rup_verifier.ensure_vars(self.num_vars);
+            for c in &self.original_clauses[self.verified_orig_len..] {
+                self.rup_verifier.add_axiom_clause(c);
+            }
+            self.verified_orig_len = self.original_clauses.len();
+            for (c, _) in &self.theory_lemmas[self.verified_th_len..] {
+                self.rup_verifier.add_axiom_clause(c);
+            }
+            self.verified_th_len = self.theory_lemmas.len();
+            for step in &self.rup_steps[self.verified_rup_len..] {
+                assert!(
+                    self.rup_verifier.verify_and_add_rup(step),
+                    "internal soundness error: CDCL(T) learned clause failed incremental RUP verification"
+                );
+            }
+            self.verified_rup_len = self.rup_steps.len();
+            let check_assumps = if self.unsat_at_root { &[] } else { assumptions };
             assert!(
-                proof.verify_propositional(),
-                "internal soundness error: CDCL(T) UNSAT proof failed RUP verification"
+                self.rup_verifier.verify_unsat_under(check_assumps),
+                "internal soundness error: CDCL(T) UNSAT proof failed incremental RUP verification"
             );
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.stat_rup_us += t0.elapsed().as_micros() as u64;
             }
         }
+        let proof = if self.materialize_proof {
+            let mut orig = self.original_clauses.clone();
+            for &a in assumptions {
+                orig.push(vec![a]);
+            }
+            let mut steps = self.rup_steps.clone();
+            steps.push(Vec::new());
+            ProofTrace {
+                num_vars: self.num_vars,
+                original_clauses: orig,
+                theory_lemmas: self.theory_lemmas.clone(),
+                rup_steps: steps,
+            }
+        } else {
+            ProofTrace::default()
+        };
         CdclResult::Unsat(proof)
     }
 }
