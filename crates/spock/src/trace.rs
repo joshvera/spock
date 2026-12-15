@@ -206,13 +206,13 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         }
     };
 
-    // Use `spockd` automatically if already running (or auto-start if `--daemon`), unless `--no-daemon`.
+    // Use `spock daemon` automatically if already running (or auto-start if `--daemon`), unless `--no-daemon`.
     if !args.no_daemon {
         let socket = args.socket.clone().unwrap_or_else(default_socket_path);
         let client_opt = if args.daemon {
             match Client::connect_or_start(Some(&socket)) {
                 Ok(c) => Some(c),
-                Err(err) => return cannot(&err, None, &format!("spockd: {err}\n")),
+                Err(err) => return cannot(&err, None, &format!("spock daemon: {err}\n")),
             }
         } else {
             Client::connect(Some(&socket)).ok()
@@ -254,7 +254,7 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
                     return ExitCode::from(res.exit_code);
                 }
                 Err(err) if args.daemon => {
-                    return cannot(&err, None, &format!("spockd: {err}\n"));
+                    return cannot(&err, None, &format!("spock daemon: {err}\n"));
                 }
                 Err(_) => {
                     // Fall back cleanly to local checking if opportunistic daemon call failed.
@@ -344,7 +344,7 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
 fn run_gen(args: TraceGenArgs) -> ExitCode {
     let color = !args.json && in_color(&std::io::stderr());
 
-    // Try `spockd` if running or `--daemon`.
+    // Try `spock daemon` if running or `--daemon`.
     let daemon_res: Option<TraceGenResult> = if !args.no_daemon {
         let socket = args.socket.clone().unwrap_or_else(default_socket_path);
         let client_opt = if args.daemon {

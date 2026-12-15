@@ -1,4 +1,4 @@
-//! `spock daemon`: manage the local `spockd` JSON-RPC 2.0 daemon.
+//! `spock daemon`: manage the local Spock JSON-RPC 2.0 daemon.
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -105,7 +105,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                 let term = crate::ui::Term::stdout();
                 term.check_line(&format!(
                     "{} {} {}",
-                    term.bold("spockd"),
+                    term.bold("spock daemon"),
                     term.cyan(&format!("v{}", ping.version)),
                     term.dim(&format!("(pid {})", ping.pid)),
                 ));
@@ -126,7 +126,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                             json!({ "status": "not_running", "socket": socket.display().to_string() })
                         );
                     } else {
-                        println!("spockd is not running ({})", socket.display());
+                        println!("spock daemon is not running ({})", socket.display());
                     }
                     return ExitCode::SUCCESS;
                 }
@@ -140,7 +140,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             } else {
                 let term = crate::ui::Term::stdout();
                 term.check_line(&format!(
-                    "spockd stopped {}",
+                    "spock daemon stopped {}",
                     term.dim(&format!("({})", socket.display()))
                 ));
             }
@@ -156,7 +156,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                             json!({ "running": false, "socket": socket.display().to_string(), "error": err })
                         );
                     } else {
-                        println!("spockd is not running ({})", socket.display());
+                        println!("spock daemon is not running ({})", socket.display());
                     }
                     return ExitCode::FAILURE;
                 }
@@ -174,7 +174,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                 let term = crate::ui::Term::stdout();
                 println!(
                     "{} {}  {}",
-                    term.ok_badge(&term.bold("spockd")),
+                    term.ok_badge(&term.bold("spock daemon")),
                     term.cyan(&format!("v{}", info.version)),
                     term.dim(&format!("pid {} · up {}ms", info.pid, info.uptime_ms)),
                 );
@@ -268,7 +268,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                 match mesh::spawn_mesh_server(mopts) {
                     Ok(h) => Some(h),
                     Err(err) => {
-                        eprintln!("spockd mesh note: {err}");
+                        eprintln!("spock daemon mesh note: {err}");
                         None
                     }
                 }
@@ -285,7 +285,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             match res {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("spockd: {err}");
+                    eprintln!("spock daemon: {err}");
                     ExitCode::FAILURE
                 }
             }

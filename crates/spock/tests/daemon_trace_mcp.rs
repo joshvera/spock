@@ -374,7 +374,7 @@ fn spock_mcp_hardened_stdio_protocol_and_root_containment() {
         }),
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "spock-mcp");
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("spockd"));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("spock daemon"));
 
     // Send initialized notification (no response expected).
     writeln!(stdin, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))

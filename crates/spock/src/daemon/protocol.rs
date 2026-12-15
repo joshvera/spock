@@ -1,5 +1,5 @@
 //! Typed RPC parameter and result structs spoken over JSON-RPC 2.0 (`jsonrpc-core`)
-//! between `spockd` and clients (`spock`, `spock mcp`, plugins).
+//! between `spock daemon` and clients (`spock`, `spock mcp`, plugins).
 
 use std::collections::BTreeMap;
 

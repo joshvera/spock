@@ -1,12 +1,12 @@
 //! `spock mcp`: hardened stdio Model Context Protocol server built on the official `rmcp`
-//! Rust SDK, backed by the long-lived `spockd` daemon (auto-started on connect).
+//! Rust SDK, backed by the long-lived `spock daemon` (auto-started on connect).
 //!
 //! Hardening:
 //! - Workspace root containment (`--root DIR`, default current working directory): every file
 //!   path is canonicalized and verified to remain within the workspace root unless
 //!   `--allow-any-path` is explicitly enabled.
 //! - Defensive bounds on NDJSON payloads (8 MiB), trace generation counts/steps, session IDs,
-//!   and JSON event validation before hitting `spockd`.
+//!   and JSON event validation before hitting `spock daemon`.
 
 use std::{
     fs,
@@ -53,7 +53,7 @@ const MAX_MCP_STEP_LIMIT: usize = 256;
 
 #[derive(clap::Args)]
 pub struct McpArgs {
-    /// Override the `spockd` Unix domain socket path.
+    /// Override the `spock daemon` Unix domain socket path.
     #[arg(long, value_name = "PATH")]
     socket: Option<PathBuf>,
 
@@ -171,7 +171,7 @@ struct EmptyArgs {}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WatchToolArgs {
-    /// File or directory path of `.spock` specs to watch and pre-warm in `spockd`.
+    /// File or directory path of `.spock` specs to watch and pre-warm in `spock daemon`.
     path: String,
 }
 
@@ -446,7 +446,7 @@ impl ServerHandler for SpockMcpServer {
         );
         info.server_info = Implementation::new("spock-mcp", env!("CARGO_PKG_VERSION"));
         info.instructions = Some(
-            "Spock formal verification, interactive model REPL, and trace-driving MCP server backed by spockd. \
+            "Spock formal verification, interactive model REPL, and trace-driving MCP server backed by `spock daemon`. \
              Use spock_check for bounded model checking, spock_prove for unbounded SMT proofs, \
              spock_lint for static and state-space model linting, spock_fmt for formatting, \
              spock_test_list / spock_test_run for simulation & drive tests, \
@@ -474,15 +474,17 @@ impl ServerHandler for SpockMcpServer {
         skill.mime_type = Some("text/markdown".into());
 
         let mut status = Resource::new("spock://daemon/status", "spock-daemon-status");
-        status.title = Some("spockd Daemon Status".into());
-        status.description =
-            Some("Live spockd warm JIT cache, watched directories, and active sessions.".into());
+        status.title = Some("Spock Daemon Status".into());
+        status.description = Some(
+            "Live `spock daemon` warm JIT cache, watched directories, and active sessions.".into(),
+        );
         status.mime_type = Some("application/json".into());
 
         let mut violations = Resource::new("spock://violations", "spock-violations");
         violations.title = Some("Recent Spock Violations".into());
-        violations.description =
-            Some("Most recent check, proof, and trace violations recorded by spockd.".into());
+        violations.description = Some(
+            "Most recent check, proof, and trace violations recorded by `spock daemon`.".into(),
+        );
         violations.mime_type = Some("application/json".into());
 
         Ok(ListResourcesResult::with_all_items(vec![skill, status, violations]))
@@ -546,7 +548,7 @@ impl ServerHandler for SpockMcpServer {
 impl SpockMcpServer {
     #[tool(
         name = "spock_daemon_status",
-        description = "Inspect the running spockd daemon: warm JIT model cache, pre-warm count, watched directories, active sessions, and recent violations."
+        description = "Inspect the running `spock daemon`: warm JIT model cache, pre-warm count, watched directories, active sessions, and recent violations."
     )]
     fn spock_daemon_status(&self, Parameters(_): Parameters<EmptyArgs>) -> Result<String, String> {
         let mut client = self.client()?;
@@ -556,7 +558,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_watch",
-        description = "Register a `.spock` file or directory with spockd so specs are automatically pre-warmed in JIT cache whenever saved."
+        description = "Register a `.spock` file or directory with `spock daemon` so specs are automatically pre-warmed in JIT cache whenever saved."
     )]
     fn spock_watch(&self, Parameters(args): Parameters<WatchToolArgs>) -> Result<String, String> {
         let path = self.resolve_path(&args.path, "watch")?;
@@ -568,7 +570,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_check",
-        description = "Model-check a `.spock` specification via spockd and return distinct state count, depth, verdict, and any counterexample."
+        description = "Model-check a `.spock` specification via `spock daemon` and return distinct state count, depth, verdict, and any counterexample."
     )]
     fn spock_check(&self, Parameters(args): Parameters<CheckToolArgs>) -> Result<String, String> {
         let spec = self.resolve_path(&args.spec, "spec")?.display().to_string();
@@ -590,7 +592,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_prove",
-        description = "Run an unbounded SMT inductive proof (Z3 or cvc5) on a `.spock` specification via spockd."
+        description = "Run an unbounded SMT inductive proof (Z3 or cvc5) on a `.spock` specification via `spock daemon`."
     )]
     fn spock_prove(&self, Parameters(args): Parameters<ProveToolArgs>) -> Result<String, String> {
         let spec = self.resolve_path(&args.spec, "spec")?.display().to_string();
@@ -712,7 +714,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_trace_check",
-        description = "Validate an NDJSON execution trace (inline `ndjson` or `trace_path` file) against a `.spock` model using spockd's warm JIT cache with optional coverage gates."
+        description = "Validate an NDJSON execution trace (inline `ndjson` or `trace_path` file) against a `.spock` model using `spock daemon`'s warm JIT cache with optional coverage gates."
     )]
     fn spock_trace_check(
         &self,
@@ -800,7 +802,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_session_open",
-        description = "Open a live incremental trace/drive session in spockd against a `.spock` model."
+        description = "Open a live incremental trace/drive/REPL session in `spock daemon` against a `.spock` model."
     )]
     fn spock_session_open(
         &self,
@@ -840,7 +842,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_session_choose",
-        description = "Ask spockd to select the next enabled `(action, args)` step for an open live session using `coverage` (least-visited action first) or `random` strategy."
+        description = "Ask `spock daemon` to select the next enabled `(action, args)` step for an open live session using `coverage` (least-visited action first) or `random` strategy."
     )]
     fn spock_session_choose(
         &self,
@@ -888,7 +890,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_session_finish",
-        description = "Close a live session in spockd, enforce optional coverage gates, and return its final verdict and coverage summary."
+        description = "Close a live session in `spock daemon`, enforce optional coverage gates, and return its final verdict and coverage summary."
     )]
     fn spock_session_finish(
         &self,
@@ -912,7 +914,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_session_list",
-        description = "List all currently active live trace/drive sessions in spockd."
+        description = "List all currently active live trace/drive/REPL sessions in `spock daemon`."
     )]
     fn spock_session_list(&self, Parameters(_): Parameters<EmptyArgs>) -> Result<String, String> {
         let mut client = self.client()?;
@@ -922,7 +924,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_violations",
-        description = "Return the most recent check, proof, and trace violations recorded by spockd."
+        description = "Return the most recent check, proof, and trace violations recorded by `spock daemon`."
     )]
     fn spock_violations(&self, Parameters(_): Parameters<EmptyArgs>) -> Result<String, String> {
         let mut client = self.client()?;

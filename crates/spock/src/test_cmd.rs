@@ -67,10 +67,10 @@ pub struct TestArgs {
     /// Optional container isolation pool tag on `spock cloud` for concurrent campaigns.
     #[arg(long, hide = true, value_name = "TAG")]
     pool: Option<String>,
-    /// Target a specific peer node ID in a P2P `spockd` mesh.
+    /// Target a specific peer node ID in a P2P `spock daemon` mesh.
     #[arg(long, hide = true, value_name = "NODE_ID")]
     node: Option<String>,
-    /// Require peer capability tag(s) in a P2P `spockd` mesh (repeatable, e.g. `--tag gpu`).
+    /// Require peer capability tag(s) in a P2P `spock daemon` mesh (repeatable, e.g. `--tag gpu`).
     #[arg(long = "tag", hide = true, value_name = "TAG")]
     tags: Vec<String>,
     /// Require at least this Spock version on mesh peers (e.g. `0.17.0`).

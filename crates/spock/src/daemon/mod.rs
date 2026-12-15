@@ -1,4 +1,4 @@
-//! `spockd`: long-lived local Spock daemon speaking JSON-RPC 2.0 (`jsonrpc-core`) over a
+//! `spock daemon`: long-lived local Spock daemon speaking JSON-RPC 2.0 (`jsonrpc-core`) over a
 //! Unix domain socket (or `--stdio`) with warm Cranelift JIT model caching, `notify`
 //! background file-watching pre-warming, trace generation, and live trace/drive sessions.
 
@@ -9,7 +9,7 @@ pub mod server;
 
 use std::path::PathBuf;
 
-/// Returns the default Unix domain socket path for `spockd`.
+/// Returns the default Unix domain socket path for `spock daemon`.
 ///
 /// Precedence:
 /// 1. `SPOCK_DAEMON_SOCKET` environment variable (explicit override)

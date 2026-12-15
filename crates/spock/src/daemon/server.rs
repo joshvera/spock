@@ -1,4 +1,4 @@
-//! Hardened JSON-RPC 2.0 `spockd` server built on `jsonrpc-core` + `notify` background cache warming.
+//! Hardened JSON-RPC 2.0 `spock daemon` server built on `jsonrpc-core` + `notify` background cache warming.
 //!
 //! Architecture & hardening:
 //! - Standard JSON-RPC 2.0 dispatch via `jsonrpc_core::IoHandler` (serving Unix domain sockets
@@ -162,12 +162,12 @@ fn build_rpc_handler(tx: mpsc::Sender<EngineMsg>, shutdown: Arc<AtomicBool>) -> 
             tx.send(EngineMsg::Rpc { method: method_owned.clone(), params: val, reply: reply_tx })
                 .map_err(|_| RpcError {
                     code: ErrorCode::InternalError,
-                    message: "spockd engine channel closed".into(),
+                    message: "spock daemon engine channel closed".into(),
                     data: None,
                 })?;
             let result = reply_rx.recv().map_err(|_| RpcError {
                 code: ErrorCode::InternalError,
-                message: "spockd engine dropped reply".into(),
+                message: "spock daemon engine dropped reply".into(),
                 data: None,
             })?;
             if method_owned == "shutdown" {
@@ -190,7 +190,7 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
     if opts.socket.exists() {
         // Refuse to clobber an already-live daemon on the same socket.
         if UnixStream::connect(&opts.socket).is_ok() {
-            return Err(format!("spockd is already running on {}", opts.socket.display()));
+            return Err(format!("spock daemon is already running on {}", opts.socket.display()));
         }
         let _ = fs::remove_file(&opts.socket);
     }
@@ -258,7 +258,8 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
 
 #[cfg(not(unix))]
 pub fn serve_unix(_opts: ServeOptions) -> Result<(), String> {
-    Err("spockd Unix domain socket mode is only supported on Unix platforms (use --stdio)".into())
+    Err("spock daemon Unix domain socket mode is only supported on Unix platforms (use --stdio)"
+        .into())
 }
 
 /// Serves JSON-RPC 2.0 line-by-line over stdin/stdout (works on all platforms).

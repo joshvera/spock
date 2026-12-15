@@ -34,9 +34,9 @@ pub struct CloudArgs {
 
 #[derive(clap::Subcommand)]
 enum CloudCommand {
-    /// Connect to a `spock cloud` Worker or join a P2P `spockd` mesh peer.
+    /// Connect to a `spock cloud` Worker or join a P2P `spock daemon` mesh peer.
     Connect {
-        /// Base URL of a `spock cloud` Worker (e.g. `https://spock.example.com`) or a P2P `spockd` peer (e.g. `http://192.168.0.98:7420`).
+        /// Base URL of a `spock cloud` Worker (e.g. `https://spock.example.com`) or a P2P `spock daemon` peer (e.g. `http://192.168.0.98:7420`).
         url: String,
         /// Optional static Bearer auth token (falls back to `$SPOCK_CLOUD_TOKEN` / `$SPOCK_MESH_TOKEN`; omit to use Cloudflare Access).
         #[arg(long, value_name = "TOKEN")]
@@ -47,16 +47,16 @@ enum CloudCommand {
         /// Automatically route `spock test`, `spock check`, and `spock prove` to the cloud/cluster by default.
         #[arg(long)]
         default: bool,
-        /// Reachable URL to advertise when joining a P2P `spockd` mesh (defaults to auto-detected LAN IP).
+        /// Reachable URL to advertise when joining a P2P `spock daemon` mesh (defaults to auto-detected LAN IP).
         #[arg(long, value_name = "URL")]
         advertise: Option<String>,
-        /// Custom node ID when joining a P2P `spockd` mesh (defaults to sanitized hostname).
+        /// Custom node ID when joining a P2P `spock daemon` mesh (defaults to sanitized hostname).
         #[arg(long, value_name = "ID")]
         node_id: Option<String>,
-        /// Max concurrent shard slots advertised when joining a P2P `spockd` mesh.
+        /// Max concurrent shard slots advertised when joining a P2P `spock daemon` mesh.
         #[arg(long, value_name = "N")]
         slots: Option<u32>,
-        /// Extra capability tags when joining a P2P `spockd` mesh (repeatable).
+        /// Extra capability tags when joining a P2P `spock daemon` mesh (repeatable).
         #[arg(long = "tag", value_name = "TAG")]
         tags: Vec<String>,
         /// Emit machine-readable JSON.
@@ -1102,7 +1102,7 @@ fn run_mesh_join(
             term.check_line(&format!(
                 "Connected to P2P mesh via {} {}",
                 term.bold(&peer_url),
-                term.dim(&format!("(local spockd at {local_base})")),
+                term.dim(&format!("(local spock daemon at {local_base})")),
             ));
             if let Some(arr) = val["peers"].as_array() {
                 let peers: Vec<mesh::PeerRecord> =
@@ -1129,7 +1129,7 @@ fn run_mesh_join(
         std::thread::sleep(Duration::from_millis(350));
     }
     if let Err(e) = Client::connect_or_start(Some(&sock)) {
-        emit_error(as_json, &format!("failed to start spockd: {e}"));
+        emit_error(as_json, &format!("failed to start spock daemon: {e}"));
         return ExitCode::from(1);
     }
 
@@ -1148,7 +1148,10 @@ fn run_mesh_join(
         std::thread::sleep(Duration::from_millis(120));
     }
 
-    emit_error(as_json, &format!("spockd started, but joining {peer_url} failed: {last_err}"));
+    emit_error(
+        as_json,
+        &format!("spock daemon started, but joining {peer_url} failed: {last_err}"),
+    );
     ExitCode::from(1)
 }
 
