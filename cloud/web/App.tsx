@@ -1309,6 +1309,14 @@ export function App() {
                           </span>
                         </div>
                         <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate mt-0.5 pl-5">
+                          {job.executionTier === "tier1-dynamic" && (
+                            <span className="text-[var(--spock-teal)] font-semibold">T1 · </span>
+                          )}
+                          {job.executionTier === "tier2-promoted" && (
+                            <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                              T1→T2 ·{" "}
+                            </span>
+                          )}
                           {job.shardsCompleted}/{job.shardsRequested} shards
                           {job.wallMs != null ? ` · ${job.wallMs}ms` : ""}
                           {job.user ? ` · ${job.user.split("@")[0]}` : ""}

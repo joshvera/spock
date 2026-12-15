@@ -64,6 +64,7 @@ export default defineConfig(({ mode }) => {
         ASSETS: bindings.assets(),
         SPOCK_CLOUD_VERSION: bindings.text("0.17.0"),
         AI: bindings.ai(),
+        LOADER: bindings.workerLoader(),
         SNAPSHOTS: bindings.r2({ name: "spock-cloud-snapshots" }),
         FINDING_REPOS: bindings.artifacts({ namespace: "spock-findings" }),
         SPOCK_RUNNER: bindings.durableObject({

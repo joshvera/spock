@@ -30,8 +30,17 @@ import {
   type CoordinatedJobInput,
   JobCoordinatorCore,
   type R2ListableBucket,
+  type Tier1JobMetadata,
   sweepExpiredR2Artifacts,
 } from "./coordinator.ts";
+import {
+  TIER1_MAX_WASM_BYTES,
+  type WorkerLoaderBindingLike,
+  classifyCheckTier1,
+  classifyTestTier1,
+  runCheckInTier1Dynamic,
+  runDstShardInTier1Dynamic,
+} from "./tier1_dynamic.ts";
 import {
   type ArtifactsBindingLike,
   buildAgentReproPrompt,
@@ -97,6 +106,7 @@ const MAX_SHARDS_PER_REQUEST = 64;
 export interface Env extends KeystoneServiceEnv, AuthEnv {
   ASSETS?: Fetcher;
   AI?: AiBindingLike;
+  LOADER?: WorkerLoaderBindingLike;
   SNAPSHOTS?: R2Bucket;
   FINDING_REPOS?: ArtifactsBindingLike;
   SPOCK_RUNNER: DurableObjectNamespace<SpockRunner>;
@@ -170,13 +180,34 @@ function makePublisher(
 // and a Durable Object watchdog alarm so jobs never get stuck "running".
 // ---------------------------------------------------------------------------
 
+async function readStoredArtifactBytes(
+  env: Env,
+  storage: SpockStorage,
+  hash: string,
+  maxBytes?: number,
+): Promise<Uint8Array | null> {
+  const meta = await storage.getArtifactMeta(hash);
+  if (!meta) return null;
+  if (maxBytes !== undefined && meta.size > maxBytes) return null;
+  if (meta.storage === "r2" && meta.r2Key) {
+    if (!env.SNAPSHOTS) return null;
+    const obj = await env.SNAPSHOTS.get(meta.r2Key);
+    if (!obj) return null;
+    return new Uint8Array(await obj.arrayBuffer());
+  }
+  const raw = await storage.getArtifact(hash);
+  return raw ? new Uint8Array(raw) : null;
+}
+
 export class SpockJobCoordinator extends DurableObject<Env> {
   private readonly core: JobCoordinatorCore;
+  private readonly artifactBytesCache = new Map<string, Uint8Array>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    const storage = openStorage(env, (p) => ctx.waitUntil(p));
     this.core = new JobCoordinatorCore({
-      storage: openStorage(env, (p) => ctx.waitUntil(p)),
+      storage,
       publish: makePublisher(env, (p) => ctx.waitUntil(p)),
       alarmStorage: {
         put: (k, v) => ctx.storage.put(k, v),
@@ -193,6 +224,56 @@ export class SpockJobCoordinator extends DurableObject<Env> {
           body: JSON.stringify(shardReq),
           signal,
         });
+      },
+      dispatchTier1Shard: async (tier1, body, shard, signal) => {
+        if (!env.LOADER || !env.ASSETS) {
+          return {
+            ok: false,
+            promotable: true,
+            reason: "LOADER or ASSETS binding unavailable",
+          };
+        }
+        let specBytes = this.artifactBytesCache.get(tier1.specHash);
+        if (!specBytes) {
+          const loaded = await readStoredArtifactBytes(env, storage, tier1.specHash, 2 * 1024 * 1024);
+          if (!loaded) {
+            return { ok: false, promotable: true, reason: "spec artifact unreadable for Tier-1" };
+          }
+          this.artifactBytesCache.set(tier1.specHash, loaded);
+          specBytes = loaded;
+        }
+        let wasmBytes = this.artifactBytesCache.get(tier1.wasmHash);
+        if (!wasmBytes) {
+          const loaded = await readStoredArtifactBytes(
+            env,
+            storage,
+            tier1.wasmHash,
+            TIER1_MAX_WASM_BYTES,
+          );
+          if (!loaded) {
+            return { ok: false, promotable: true, reason: "wasm artifact exceeds Tier-1 size cap" };
+          }
+          this.artifactBytesCache.set(tier1.wasmHash, loaded);
+          wasmBytes = loaded;
+        }
+        const specSource = new TextDecoder().decode(specBytes);
+        return runDstShardInTier1Dynamic(
+          env.LOADER,
+          env.ASSETS,
+          {
+            wasmHash: tier1.wasmHash,
+            wasmBytes,
+            specSource,
+            specPath: tier1.specPath,
+            testName: body.test_name,
+            testConfig: tier1.testConfig,
+            shardIndex: shard.index,
+            seedStart: shard.seed_start,
+            seedEnd: shard.seed_end,
+            stepsOverride: body.steps,
+          },
+          signal,
+        );
       },
     });
   }
@@ -1003,14 +1084,114 @@ async function runCommandInContainer(
   const specLabel = (body.paths && body.paths[0]) || body.files[0].path;
 
   const jobId = crypto.randomUUID();
+  let executionTier: "tier1-dynamic" | "tier2-container" | "tier2-promoted" = "tier2-container";
+  let promotionReason: string | undefined;
+
   const created = await storage.createJob({
     id: jobId,
     kind,
     spec: specLabel,
     user: identity.user,
     shardsRequested: 1,
+    executionTier: kind === "check" && env.LOADER && env.ASSETS ? "tier1-dynamic" : "tier2-container",
   });
   publish({ type: "job:created", job: created });
+
+  // Tier-1 Dynamic Worker fast path for single-file pure `.spock` check (zero containers).
+  // Any OOM / RangeError / CPU limit / isolate error fails closed and promotes to Tier-2 below!
+  if (kind === "check" && env.LOADER && env.ASSETS) {
+    const checkBody = body as CloudCheckRequest;
+    const specFile = body.files[0];
+    const specBytes = await readStoredArtifactBytes(env, storage, specFile.hash, 2 * 1024 * 1024);
+    if (specBytes) {
+      const specSource = new TextDecoder().decode(specBytes);
+      const elig = classifyCheckTier1(specSource, checkBody);
+      if (elig.eligible) {
+        await appendAndBroadcastLog(
+          storage,
+          publish,
+          jobId,
+          "info",
+          "tier1-dynamic",
+          `running spock check on ${specLabel} via Tier-1 Dynamic Worker (zero containers)`,
+        );
+        const t1 = await runCheckInTier1Dynamic(
+          env.LOADER,
+          env.ASSETS,
+          specSource,
+          specLabel,
+          checkBody,
+        );
+        if (t1.ok) {
+          const wallMs = Date.now() - started;
+          const result = t1.response;
+          if (result.stdout.trim()) {
+            await appendAndBroadcastLog(
+              storage,
+              publish,
+              jobId,
+              "info",
+              result.runner_id,
+              result.stdout.trim().slice(0, 4000),
+            );
+          }
+          if (result.stderr.trim()) {
+            await appendAndBroadcastLog(
+              storage,
+              publish,
+              jobId,
+              "warn",
+              result.runner_id,
+              result.stderr.trim().slice(0, 4000),
+            );
+          }
+          const finished = await storage.finishJob(jobId, {
+            status: result.exit_code === 0 ? "passed" : "failed",
+            shardsCompleted: 1,
+            wallMs,
+            runnerIds: [result.runner_id],
+            executionTier: "tier1-dynamic",
+            summary: `exit_code=${result.exit_code}`,
+            output: { ...result, execution_tier: "tier1-dynamic" } as unknown as JsonValue,
+          });
+          if (finished) publish({ type: "job:finished", job: finished });
+          return {
+            status: 200,
+            jobId,
+            body: { ...result, job_id: jobId, execution_tier: "tier1-dynamic" },
+          };
+        }
+        if (t1.promotable) {
+          executionTier = "tier2-promoted";
+          promotionReason = t1.reason;
+          await appendAndBroadcastLog(
+            storage,
+            publish,
+            jobId,
+            "warn",
+            "coordinator",
+            `[tier1 -> tier2] ${t1.reason}; automatically promoting check to Tier-2 Container (${runnerName})`,
+          );
+          await storage.updateJobProgress(jobId, {
+            executionTier: "tier2-promoted",
+            promotionReason: t1.reason,
+          });
+          const updated = await storage.getJob(jobId);
+          if (updated) publish({ type: "job:updated", job: updated });
+        }
+      } else {
+        await appendAndBroadcastLog(
+          storage,
+          publish,
+          jobId,
+          "info",
+          "coordinator",
+          `routing check to Tier-2 container: ${elig.reason}`,
+        );
+      }
+    }
+  }
+
   await appendAndBroadcastLog(
     storage,
     publish,
@@ -1084,12 +1265,27 @@ async function runCommandInContainer(
     shardsCompleted: 1,
     wallMs,
     runnerIds: [result.runner_id],
+    executionTier,
+    ...(promotionReason ? { promotionReason } : {}),
     summary: `exit_code=${result.exit_code}`,
-    output: result as unknown as JsonValue,
+    output: {
+      ...result,
+      execution_tier: executionTier,
+      ...(promotionReason ? { promotion_reason: promotionReason } : {}),
+    } as unknown as JsonValue,
   });
   if (finished) publish({ type: "job:finished", job: finished });
 
-  return { status: 200, jobId, body: { ...result, job_id: jobId } };
+  return {
+    status: 200,
+    jobId,
+    body: {
+      ...result,
+      job_id: jobId,
+      execution_tier: executionTier,
+      ...(promotionReason ? { promotion_reason: promotionReason } : {}),
+    },
+  };
 }
 
 function buildHealthPayload(
@@ -3169,6 +3365,47 @@ app.post("/v1/test", async (c) => {
   }
   const cwasmSnap = wasmFile ? await storage.findCwasmSnapshot(wasmFile.hash) : null;
 
+  // Automatic Tier-1 (Dynamic Worker) eligibility classification for WASI P1 DST <= 16 MiB.
+  let tier1Meta: Tier1JobMetadata | undefined;
+  let tier1SkipReason: string | undefined;
+  if (c.env.LOADER && c.env.ASSETS) {
+    const specEntry =
+      body.files.find((f) => f.path === body.spec) ??
+      body.files.find((f) => f.path.endsWith(".spock"));
+    if (!specEntry) {
+      tier1SkipReason = "spec artifact entry not found in files list";
+    } else if (!wasmFile) {
+      tier1SkipReason = "no Wasm SUT artifact (non-WASI runtime uses Tier-2 container)";
+    } else {
+      const wasmMeta = await storage.getArtifactMeta(wasmFile.hash);
+      if (wasmMeta && wasmMeta.size > TIER1_MAX_WASM_BYTES) {
+        const mib = (wasmMeta.size / (1024 * 1024)).toFixed(1);
+        tier1SkipReason = `Wasm binary ${mib} MiB exceeds 16 MiB Tier-1 Dynamic Worker limit`;
+      } else {
+        const [specBytes, wasmBytes] = await Promise.all([
+          readStoredArtifactBytes(c.env, storage, specEntry.hash, 2 * 1024 * 1024),
+          readStoredArtifactBytes(c.env, storage, wasmFile.hash, TIER1_MAX_WASM_BYTES),
+        ]);
+        if (!specBytes) {
+          tier1SkipReason = "spec artifact exceeds 2 MiB Tier-1 read cap";
+        } else {
+          const specSource = new TextDecoder().decode(specBytes);
+          const elig = classifyTestTier1(specSource, body.test_name, body.files, wasmBytes);
+          if (elig.eligible && elig.testConfig) {
+            tier1Meta = {
+              wasmHash: wasmFile.hash,
+              specHash: specEntry.hash,
+              specPath: body.spec,
+              testConfig: elig.testConfig,
+            };
+          } else {
+            tier1SkipReason = elig.reason;
+          }
+        }
+      }
+    }
+  }
+
   const jobId = crypto.randomUUID();
   const created = await storage.createJob({
     id: jobId,
@@ -3177,6 +3414,7 @@ app.post("/v1/test", async (c) => {
     testName: body.test_name,
     user: identity.user,
     shardsRequested: shards.length,
+    executionTier: tier1Meta ? "tier1-dynamic" : "tier2-container",
   });
   publish({ type: "job:created", job: created });
 
@@ -3197,6 +3435,8 @@ app.post("/v1/test", async (c) => {
       stopOnFail,
       started,
       async: isAsync,
+      ...(tier1Meta ? { tier1: tier1Meta } : {}),
+      ...(tier1SkipReason ? { tier1SkipReason } : {}),
     }),
   });
   const text = await coordRes.text();

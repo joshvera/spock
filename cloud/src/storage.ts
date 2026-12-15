@@ -57,6 +57,7 @@ export interface KeystoneTableLike {
 
 export type JobKind = "test" | "check" | "prove";
 export type JobStatus = "running" | "passed" | "failed" | "error" | "cancelled";
+export type ExecutionTier = "tier1-dynamic" | "tier2-container" | "tier2-promoted";
 
 export interface JobRecord {
   readonly id: string;
@@ -73,6 +74,8 @@ export interface JobRecord {
   readonly wallMs?: number;
   readonly failedSeed?: number | null;
   readonly runnerIds: readonly string[];
+  readonly executionTier?: ExecutionTier;
+  readonly promotionReason?: string;
   readonly summary?: string;
   readonly output?: JsonValue;
 }
@@ -548,6 +551,7 @@ export class SpockStorage {
     testName?: string;
     user: string;
     shardsRequested: number;
+    executionTier?: ExecutionTier;
   }): Promise<JobRecord> {
     const now = Date.now();
     const record: JobRecord = {
@@ -562,6 +566,7 @@ export class SpockStorage {
       startedAt: now,
       updatedAt: now,
       runnerIds: [],
+      ...(input.executionTier ? { executionTier: input.executionTier } : {}),
     };
     const inv = invertTs(now);
     const json = record as unknown as JsonValue;
@@ -584,6 +589,8 @@ export class SpockStorage {
     patch: {
       shardsCompleted?: number;
       runnerIds?: readonly string[];
+      executionTier?: ExecutionTier;
+      promotionReason?: string;
       summary?: string;
     },
   ): Promise<void> {
@@ -595,10 +602,12 @@ export class SpockStorage {
       ...prev,
       shardsCompleted: patch.shardsCompleted ?? prev.shardsCompleted,
       runnerIds: patch.runnerIds ?? prev.runnerIds,
+      ...(patch.executionTier !== undefined ? { executionTier: patch.executionTier } : {}),
+      ...(patch.promotionReason !== undefined ? { promotionReason: patch.promotionReason } : {}),
       ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
       updatedAt: Date.now(),
     };
-    const json = next as unknown as JsonValue;
+    const json = sanitizeKeystoneJson(next);
     await Promise.all([
       this.jobs.put(["active", jobId], json),
       this.jobs.put(["job", wrap.inv, jobId], json),
@@ -614,6 +623,8 @@ export class SpockStorage {
       wallMs: number;
       runnerIds: readonly string[];
       failedSeed?: number | null;
+      executionTier?: ExecutionTier;
+      promotionReason?: string;
       summary: string;
       output?: JsonValue;
     },
@@ -632,6 +643,8 @@ export class SpockStorage {
       wallMs: outcome.wallMs,
       runnerIds: outcome.runnerIds,
       ...(outcome.failedSeed !== undefined ? { failedSeed: outcome.failedSeed } : {}),
+      ...(outcome.executionTier !== undefined ? { executionTier: outcome.executionTier } : {}),
+      ...(outcome.promotionReason !== undefined ? { promotionReason: outcome.promotionReason } : {}),
       summary: outcome.summary,
       ...(outcome.output !== undefined ? { output: outcome.output } : {}),
     };
