@@ -117,6 +117,9 @@ struct CombinedTheory<'a> {
     /// SAT downgrades to `Unknown` unless verified.
     unsupported_reason: Option<String>,
     budget: ResourceBudget,
+    /// Dirty flags set by `on_assign` so `check_partial` is O(1) when a theory saw no new lits.
+    euf_dirty: bool,
+    lia_dirty: bool,
 }
 
 impl<'a> CombinedTheory<'a> {
@@ -156,6 +159,8 @@ impl<'a> CombinedTheory<'a> {
             nonlin_mul_set: FxHashSet::default(),
             unsupported_reason: None,
             budget,
+            euf_dirty: false,
+            lia_dirty: false,
         };
         th.term_to_lit.insert(true_term, true_lit);
         th.term_to_lit.insert(false_term, true_lit.not());
@@ -1563,15 +1568,19 @@ impl TheorySolver for CombinedTheory<'_> {
         if v >= self.var_hooks.len() {
             return;
         }
-        let hooks = self.var_hooks[v].clone();
+        let hooks = &self.var_hooks[v];
         let is_pos = !lit.is_neg();
 
-        for &(bnode, is_neg) in &hooks.euf_bool_nodes {
-            let eff_true = is_pos ^ is_neg;
-            let target = if eff_true { self.true_node } else { self.false_node };
-            self.euf.assert_eq(bnode, target, lit, level);
+        if !hooks.euf_bool_nodes.is_empty() {
+            self.euf_dirty = true;
+            for &(bnode, is_neg) in &hooks.euf_bool_nodes {
+                let eff_true = is_pos ^ is_neg;
+                let target = if eff_true { self.true_node } else { self.false_node };
+                self.euf.assert_eq(bnode, target, lit, level);
+            }
         }
         if let Some((a, b)) = hooks.euf_eq {
+            self.euf_dirty = true;
             if is_pos {
                 self.euf.assert_eq(a, b, lit, level);
             } else {
@@ -1579,19 +1588,20 @@ impl TheorySolver for CombinedTheory<'_> {
                 self.euf.assert_neq(a, b, lit.not(), level);
             }
         }
-        if let Some(ab) = hooks.arith_bound {
+        if let Some(ab) = &hooks.arith_bound {
+            self.lia_dirty = true;
             if is_pos {
                 if ab.is_upper {
-                    self.lia.assert_upper(ab.var, ab.bound, ab.strict, Some(lit), level);
+                    self.lia.assert_upper(ab.var, ab.bound.clone(), ab.strict, Some(lit), level);
                 } else {
-                    self.lia.assert_lower(ab.var, ab.bound, ab.strict, Some(lit), level);
+                    self.lia.assert_lower(ab.var, ab.bound.clone(), ab.strict, Some(lit), level);
                 }
             } else if ab.is_upper {
                 // Negation of `x <= c` is `x > c`; negation of `x < c` is `x >= c`.
-                self.lia.assert_lower(ab.var, ab.bound, !ab.strict, Some(lit), level);
+                self.lia.assert_lower(ab.var, ab.bound.clone(), !ab.strict, Some(lit), level);
             } else {
                 // Negation of `x >= c` is `x < c`; negation of `x > c` is `x <= c`.
-                self.lia.assert_upper(ab.var, ab.bound, !ab.strict, Some(lit), level);
+                self.lia.assert_upper(ab.var, ab.bound.clone(), !ab.strict, Some(lit), level);
             }
         }
     }
@@ -1599,20 +1609,28 @@ impl TheorySolver for CombinedTheory<'_> {
     fn on_backtrack(&mut self, target_level: u32) {
         self.euf.backtrack(target_level);
         self.lia.backtrack(target_level);
+        self.euf_dirty = false;
+        self.lia_dirty = false;
     }
 
     fn check_partial(&mut self, _ctx: &mut SatContext<'_>) -> TheoryAction {
-        if let Some(confl) = self.euf.check_conflict() {
-            return TheoryAction::Conflict(confl, TheoryLemmaKind::Euf);
-        }
-        match self.lia.check_with_budget(false, Some(&self.budget)) {
-            Ok(ArithCheck::Conflict { clause, is_gcd }) => {
-                let kind =
-                    if is_gcd { TheoryLemmaKind::LiaGcd } else { TheoryLemmaKind::LraFarkas };
-                return TheoryAction::Conflict(clause, kind);
+        if self.euf_dirty {
+            self.euf_dirty = false;
+            if let Some(confl) = self.euf.check_conflict() {
+                return TheoryAction::Conflict(confl, TheoryLemmaKind::Euf);
             }
-            Ok(_) => {}
-            Err(e) => return TheoryAction::Unknown(e),
+        }
+        if self.lia_dirty {
+            self.lia_dirty = false;
+            match self.lia.check_with_budget(false, Some(&self.budget)) {
+                Ok(ArithCheck::Conflict { clause, is_gcd }) => {
+                    let kind =
+                        if is_gcd { TheoryLemmaKind::LiaGcd } else { TheoryLemmaKind::LraFarkas };
+                    return TheoryAction::Conflict(clause, kind);
+                }
+                Ok(_) => {}
+                Err(e) => return TheoryAction::Unknown(e),
+            }
         }
         TheoryAction::Consistent
     }
@@ -1813,6 +1831,8 @@ fn solve_assertions_inner(
         sat.set_budget(budget.clone());
         let mut theory = CombinedTheory::new(arena, &mut sat, budget.clone());
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let t_enc = std::time::Instant::now();
         {
             let mut sink = InitSink(&mut sat);
             for &a in &effective_assertions {
@@ -1826,8 +1846,37 @@ fn solve_assertions_inner(
             theory.emit_bounded_int_domains(&mut sink);
             theory.emit_finite_support_selects(&known_supports, &mut sink);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let t_solve = std::time::Instant::now();
 
-        match sat.solve(&mut theory) {
+        let solve_res = sat.solve(&mut theory);
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var_os("SPOCK_SMT_PROFILE").is_some() {
+            let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
+            if enc_ms + solve_ms >= 20.0 {
+                let tag = match &solve_res {
+                    CdclResult::Sat(_) => "SAT",
+                    CdclResult::Unsat(_) => "UNSAT",
+                    CdclResult::Unknown(_) => "UNK",
+                };
+                eprintln!(
+                    "[PROF] {tag:5} r={round} enc={enc_ms:6.1}ms solve={solve_ms:7.1}ms rup={:6.1}ms vars={:5} cls={:6} confl={:6} prop={:8} pchk={:6} fchk={:5} thlem={:5} arr_eq={:3} sel={:4}",
+                    sat.stat_rup_us as f64 / 1000.0,
+                    sat.num_vars(),
+                    sat.num_clauses(),
+                    sat.stat_conflicts,
+                    sat.stat_propagations,
+                    sat.stat_partial_checks,
+                    sat.stat_full_checks,
+                    sat.num_theory_lemmas(),
+                    theory.arrays.array_eqs.len(),
+                    theory.arrays.selects.len(),
+                );
+            }
+        }
+        match solve_res {
             CdclResult::Unsat(proof) => return NativeSolveResult::Unsat(proof),
             CdclResult::Unknown(reason) => return NativeSolveResult::Unknown(reason),
             CdclResult::Sat(sat_model) => {

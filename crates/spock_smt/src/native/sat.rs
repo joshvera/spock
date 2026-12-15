@@ -142,11 +142,26 @@ enum Val {
     False,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Watch {
+    blocker: Lit,
+    cid: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClauseMeta {
+    learnt: bool,
+    deleted: bool,
+    lbd: u16,
+    activity: f32,
+}
+
 /// Incremental CDCL(T) SAT solver.
 pub struct CdclT {
     num_vars: usize,
     clauses: Vec<Vec<Lit>>,
-    watches: Vec<Vec<usize>>,
+    clause_meta: Vec<ClauseMeta>,
+    watches: Vec<Vec<Watch>>,
     vals: Vec<Val>,
     level: Vec<u32>,
     reason: Vec<Option<usize>>,
@@ -156,11 +171,24 @@ pub struct CdclT {
     theory_qhead: usize,
     activity: Vec<f64>,
     var_inc: f64,
+    clause_inc: f32,
     phase: Vec<bool>,
     /// Binary max-heap of candidate unassigned variables ordered by `activity` (O(log N) VSIDS).
     order_heap: Vec<usize>,
     /// Position of variable `v` in `order_heap`, or `usize::MAX` if not currently in heap.
     heap_pos: Vec<usize>,
+
+    // Reusable scratch buffers for zero-alloc 1-UIP conflict analysis, recursive minimization & LBD
+    seen: Vec<u32>,
+    seen_stamp: u32,
+    lbd_marks: Vec<u32>,
+    lbd_stamp: u32,
+    min_stack: Vec<usize>,
+    min_poison: Vec<u32>,
+    min_clear: Vec<u32>,
+    min_stamp: u32,
+    next_reduce: u64,
+    reduce_inc: u64,
 
     // Proof recording
     unsat_at_root: bool,
@@ -171,6 +199,13 @@ pub struct CdclT {
     // Optional resource budget for bounded / cloud / wasm queries
     budget: ResourceBudget,
     verify_proofs: bool,
+    // Lightweight counters for profiling
+    pub stat_conflicts: u64,
+    pub stat_propagations: u64,
+    pub stat_partial_checks: u64,
+    pub stat_full_checks: u64,
+    pub stat_rup_us: u64,
+    pub stat_reductions: u64,
 }
 
 impl Default for CdclT {
@@ -184,6 +219,7 @@ impl CdclT {
         Self {
             num_vars: 0,
             clauses: Vec::new(),
+            clause_meta: Vec::new(),
             watches: Vec::new(),
             vals: Vec::new(),
             level: Vec::new(),
@@ -194,16 +230,45 @@ impl CdclT {
             theory_qhead: 0,
             activity: Vec::new(),
             var_inc: 1.0,
+            clause_inc: 1.0,
             phase: Vec::new(),
             order_heap: Vec::new(),
             heap_pos: Vec::new(),
+            seen: Vec::new(),
+            seen_stamp: 0,
+            lbd_marks: Vec::new(),
+            lbd_stamp: 0,
+            min_stack: Vec::new(),
+            min_poison: Vec::new(),
+            min_clear: Vec::new(),
+            min_stamp: 0,
+            next_reduce: 2000,
+            reduce_inc: 300,
             unsat_at_root: false,
             original_clauses: Vec::new(),
             theory_lemmas: Vec::new(),
             rup_steps: Vec::new(),
             budget: ResourceBudget::default(),
             verify_proofs: true,
+            stat_conflicts: 0,
+            stat_propagations: 0,
+            stat_partial_checks: 0,
+            stat_full_checks: 0,
+            stat_rup_us: 0,
+            stat_reductions: 0,
         }
+    }
+
+    pub fn num_vars(&self) -> usize {
+        self.num_vars
+    }
+
+    pub fn num_clauses(&self) -> usize {
+        self.clauses.len()
+    }
+
+    pub fn num_theory_lemmas(&self) -> usize {
+        self.theory_lemmas.len()
     }
 
     pub fn set_budget(&mut self, budget: ResourceBudget) {
@@ -219,6 +284,21 @@ impl CdclT {
         self.verify_proofs = verify;
     }
 
+    /// Returns all currently active low-LBD glue learned clauses (for distributed clause sharing).
+    pub fn export_glue_clauses(&self, max_lbd: u16, max_len: usize) -> Vec<Vec<Lit>> {
+        self.clauses
+            .iter()
+            .zip(&self.clause_meta)
+            .filter(|(c, m)| m.learnt && !m.deleted && m.lbd <= max_lbd && !c.is_empty() && c.len() <= max_len)
+            .map(|(c, _)| c.clone())
+            .collect()
+    }
+
+    /// Backtracks to decision level 0 (used between incremental `check-sat` calls).
+    pub fn reset_to_root<T: TheorySolver>(&mut self, theory: &mut T) {
+        self.backtrack(0, theory);
+    }
+
     /// Allocates a fresh Boolean variable.
     pub fn fresh_var(&mut self) -> Var {
         let v = self.num_vars as Var;
@@ -231,12 +311,16 @@ impl CdclT {
         self.activity.push(0.0);
         self.phase.push(false);
         self.heap_pos.push(usize::MAX);
+        self.seen.push(0);
+        self.min_poison.push(0);
+        self.min_clear.push(0);
         self.heap_insert(v as usize);
         v
     }
 
-    /// Adds an original propositional clause before solving.
+    /// Adds an original propositional clause (must be called at decision level 0).
     pub fn add_clause(&mut self, lits: Vec<Lit>) {
+        debug_assert_eq!(self.decision_level(), 0, "add_clause requires decision level 0");
         let Some(c) = normalize_clause(lits) else {
             return; // tautology
         };
@@ -257,13 +341,35 @@ impl CdclT {
             }
             return;
         }
-        let cid = self.clauses.len();
+        let mut active: Vec<Lit> = Vec::with_capacity(c.len());
         for &l in &c {
+            match self.val(l) {
+                Val::True => return,
+                Val::False => {}
+                Val::Unassigned => active.push(l),
+            }
+        }
+        if active.is_empty() {
+            self.unsat_at_root = true;
+            return;
+        }
+        if active.len() == 1 {
+            self.enqueue(active[0], None);
+            return;
+        }
+        let cid = self.clauses.len() as u32;
+        for &l in &active {
             self.bump_var(l.var() as usize, 1.0);
         }
-        self.watches[lit_idx(c[0])].push(cid);
-        self.watches[lit_idx(c[1])].push(cid);
-        self.clauses.push(c);
+        self.watches[lit_idx(active[0])].push(Watch { blocker: active[1], cid });
+        self.watches[lit_idx(active[1])].push(Watch { blocker: active[0], cid });
+        self.clauses.push(active);
+        self.clause_meta.push(ClauseMeta {
+            learnt: false,
+            deleted: false,
+            lbd: 0,
+            activity: 0.0,
+        });
     }
 
     // --- Tseitin helpers ---
@@ -312,8 +418,19 @@ impl CdclT {
 
     /// Solves the formula coupled with `theory`.
     pub fn solve<T: TheorySolver>(&mut self, theory: &mut T) -> CdclResult {
+        self.solve_with_assumptions(&[], theory)
+    }
+
+    /// Solves the formula under temporary unit `assumptions` (MiniSat-style incremental solving).
+    /// Learned clauses derived without relying on an assumption persist permanently across calls.
+    pub fn solve_with_assumptions<T: TheorySolver>(
+        &mut self,
+        assumptions: &[Lit],
+        theory: &mut T,
+    ) -> CdclResult {
+        self.backtrack(0, theory);
         if self.unsat_at_root {
-            return self.finish_unsat();
+            return self.finish_unsat(assumptions);
         }
 
         let mut conflicts = 0u64;
@@ -324,6 +441,7 @@ impl CdclT {
         loop {
             ticks += 1;
             if (ticks & 0xFF) == 0 && self.budget.is_exhausted(ticks) {
+                self.backtrack(0, theory);
                 return CdclResult::Unknown("timeout".to_owned());
             }
 
@@ -331,10 +449,16 @@ impl CdclT {
             if let Some(confl) = self.propagate() {
                 conflicts += 1;
                 if self.decision_level() == 0 {
-                    return self.finish_unsat();
+                    self.unsat_at_root = true;
+                    return self.finish_unsat(assumptions);
                 }
                 self.handle_conflict(confl, theory);
-                self.bump_after_conflict(&mut conflicts, &mut restart_limit, &mut restart_idx, theory);
+                self.bump_after_conflict(
+                    &mut conflicts,
+                    &mut restart_limit,
+                    &mut restart_idx,
+                    theory,
+                );
                 continue;
             }
 
@@ -342,12 +466,14 @@ impl CdclT {
             self.sync_theory(theory);
 
             // 3. Partial theory consistency check.
+            self.stat_partial_checks += 1;
             let partial = {
                 let mut ctx = SatContext { solver: self };
                 theory.check_partial(&mut ctx)
             };
             match self.apply_theory_action(
                 partial,
+                assumptions,
                 theory,
                 &mut conflicts,
                 &mut restart_limit,
@@ -358,7 +484,33 @@ impl CdclT {
                 StepOutcome::Done(res) => return res,
             }
 
-            // 4. Pick next branching variable or run full theory check.
+            // 4. Assume pending assumptions first (at decision levels 1..=assumptions.len()),
+            //    then branch via VSIDS, or run full theory check once all variables are assigned.
+            let mut assumed = false;
+            while (self.decision_level() as usize) < assumptions.len() {
+                let a = assumptions[self.decision_level() as usize];
+                match self.val(a) {
+                    Val::True => {
+                        // Dummy decision level keeping assumption index aligned with level.
+                        self.trail_lim.push(self.trail.len());
+                    }
+                    Val::False => {
+                        // Conflict directly against assumption `a` -> UNSAT under `assumptions`!
+                        self.backtrack(0, theory);
+                        return self.finish_unsat(assumptions);
+                    }
+                    Val::Unassigned => {
+                        self.trail_lim.push(self.trail.len());
+                        self.enqueue(a, None);
+                        assumed = true;
+                        break;
+                    }
+                }
+            }
+            if assumed {
+                continue;
+            }
+
             match self.pick_branch_var() {
                 Some(v) => {
                     self.trail_lim.push(self.trail.len());
@@ -368,12 +520,14 @@ impl CdclT {
                 None => {
                     // All current Boolean variables are assigned — run full theory check.
                     self.sync_theory(theory);
+                    self.stat_full_checks += 1;
                     let full = {
                         let mut ctx = SatContext { solver: self };
                         theory.check_full(&mut ctx)
                     };
                     match self.apply_theory_action(
                         full,
+                        assumptions,
                         theory,
                         &mut conflicts,
                         &mut restart_limit,
@@ -381,7 +535,6 @@ impl CdclT {
                     ) {
                         StepOutcome::Continue => continue,
                         StepOutcome::Consistent => {
-                            // Make sure no fresh variables were left unassigned.
                             if self.has_unassigned_var() {
                                 continue;
                             }
@@ -402,6 +555,7 @@ impl CdclT {
     fn apply_theory_action<T: TheorySolver>(
         &mut self,
         action: TheoryAction,
+        assumptions: &[Lit],
         theory: &mut T,
         conflicts: &mut u64,
         restart_limit: &mut u64,
@@ -409,14 +563,21 @@ impl CdclT {
     ) -> StepOutcome {
         match action {
             TheoryAction::Consistent => StepOutcome::Consistent,
-            TheoryAction::Unknown(reason) => StepOutcome::Done(CdclResult::Unknown(reason)),
+            TheoryAction::Unknown(reason) => {
+                self.backtrack(0, theory);
+                StepOutcome::Done(CdclResult::Unknown(reason))
+            }
             TheoryAction::Conflict(lits, kind) => {
                 match self.inject_lemma(lits, kind, theory) {
-                    LemmaEffect::Unsat => StepOutcome::Done(self.finish_unsat()),
+                    LemmaEffect::Unsat => {
+                        self.unsat_at_root = true;
+                        StepOutcome::Done(self.finish_unsat(assumptions))
+                    }
                     LemmaEffect::Conflict(cid) => {
                         *conflicts += 1;
                         if self.decision_level() == 0 {
-                            return StepOutcome::Done(self.finish_unsat());
+                            self.unsat_at_root = true;
+                            return StepOutcome::Done(self.finish_unsat(assumptions));
                         }
                         self.handle_conflict(cid, theory);
                         self.bump_after_conflict(conflicts, restart_limit, restart_idx, theory);
@@ -429,11 +590,15 @@ impl CdclT {
                 let mut did_work = false;
                 for (_lit, clause, kind) in props {
                     match self.inject_lemma(clause, kind, theory) {
-                        LemmaEffect::Unsat => return StepOutcome::Done(self.finish_unsat()),
+                        LemmaEffect::Unsat => {
+                            self.unsat_at_root = true;
+                            return StepOutcome::Done(self.finish_unsat(assumptions));
+                        }
                         LemmaEffect::Conflict(cid) => {
                             *conflicts += 1;
                             if self.decision_level() == 0 {
-                                return StepOutcome::Done(self.finish_unsat());
+                                self.unsat_at_root = true;
+                                return StepOutcome::Done(self.finish_unsat(assumptions));
                             }
                             self.handle_conflict(cid, theory);
                             self.bump_after_conflict(conflicts, restart_limit, restart_idx, theory);
@@ -450,11 +615,15 @@ impl CdclT {
                 let mut did_progress = false;
                 for (clause, kind) in lemmas {
                     match self.inject_lemma(clause, kind, theory) {
-                        LemmaEffect::Unsat => return StepOutcome::Done(self.finish_unsat()),
+                        LemmaEffect::Unsat => {
+                            self.unsat_at_root = true;
+                            return StepOutcome::Done(self.finish_unsat(assumptions));
+                        }
                         LemmaEffect::Conflict(cid) => {
                             *conflicts += 1;
                             if self.decision_level() == 0 {
-                                return StepOutcome::Done(self.finish_unsat());
+                                self.unsat_at_root = true;
+                                return StepOutcome::Done(self.finish_unsat(assumptions));
                             }
                             self.handle_conflict(cid, theory);
                             self.bump_after_conflict(conflicts, restart_limit, restart_idx, theory);
@@ -473,6 +642,22 @@ impl CdclT {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn push_clause_watched(&mut self, c: Vec<Lit>, learnt: bool, lbd: u16) -> usize {
+        let cid = self.clauses.len();
+        let cid_u32 = cid as u32;
+        self.watches[lit_idx(c[0])].push(Watch { blocker: c[1], cid: cid_u32 });
+        self.watches[lit_idx(c[1])].push(Watch { blocker: c[0], cid: cid_u32 });
+        self.clauses.push(c);
+        self.clause_meta.push(ClauseMeta {
+            learnt,
+            deleted: false,
+            lbd,
+            activity: if learnt { self.clause_inc } else { 0.0 },
+        });
+        cid
     }
 
     /// Injects a theory lemma into the clause database while strictly maintaining the
@@ -522,6 +707,12 @@ impl CdclT {
                     }
                     let cid = self.clauses.len();
                     self.clauses.push(c);
+                    self.clause_meta.push(ClauseMeta {
+                        learnt: false,
+                        deleted: false,
+                        lbd: 0,
+                        activity: 0.0,
+                    });
                     return LemmaEffect::Conflict(cid);
                 }
             }
@@ -544,7 +735,6 @@ impl CdclT {
         let v1 = self.val(c[1]);
 
         match (v0, v1) {
-            // All literals are False -> conflict at highest false level `level(c[0])`.
             (Val::False, _) => {
                 let max_lvl = self.level[c[0].var() as usize];
                 if max_lvl == 0 {
@@ -553,72 +743,60 @@ impl CdclT {
                 if max_lvl < self.decision_level() {
                     self.backtrack(max_lvl, theory);
                 }
-                let cid = self.clauses.len();
-                self.watches[lit_idx(c[0])].push(cid);
-                self.watches[lit_idx(c[1])].push(cid);
-                self.clauses.push(c);
+                let cid = self.push_clause_watched(c, false, 0);
                 LemmaEffect::Conflict(cid)
             }
-            // Exactly 1 Unassigned (`c[0]`) and all others False (`c[1]` has max false level).
             (Val::Unassigned, Val::False) => {
                 let max_false_lvl = self.level[c[1].var() as usize];
                 if max_false_lvl < self.decision_level() {
                     self.backtrack(max_false_lvl, theory);
                 }
-                let cid = self.clauses.len();
                 let unit = c[0];
-                self.watches[lit_idx(c[0])].push(cid);
-                self.watches[lit_idx(c[1])].push(cid);
-                self.clauses.push(c);
+                let cid = self.push_clause_watched(c, false, 0);
                 self.enqueue(unit, Some(cid));
                 LemmaEffect::Propagated
             }
-            // Exactly 1 True (`c[0]`) and all others False (`c[1]` has max false level).
             (Val::True, Val::False) => {
                 let t_lvl = self.level[c[0].var() as usize];
                 let max_false_lvl = self.level[c[1].var() as usize];
                 if t_lvl > max_false_lvl {
-                    // Backtrack so `c[0]` is properly asserted at `max_false_lvl`, preserving 2WL.
                     self.backtrack(max_false_lvl, theory);
-                    let cid = self.clauses.len();
                     let unit = c[0];
-                    self.watches[lit_idx(c[0])].push(cid);
-                    self.watches[lit_idx(c[1])].push(cid);
-                    self.clauses.push(c);
+                    let cid = self.push_clause_watched(c, false, 0);
                     self.enqueue(unit, Some(cid));
                     LemmaEffect::Propagated
                 } else {
-                    let cid = self.clauses.len();
-                    self.watches[lit_idx(c[0])].push(cid);
-                    self.watches[lit_idx(c[1])].push(cid);
-                    self.clauses.push(c);
+                    self.push_clause_watched(c, false, 0);
                     LemmaEffect::Added
                 }
             }
-            // At least two non-False literals (`c[0]` and `c[1]` are True/Unassigned, with
-            // `c[0]` being lowest-level True if any): 2WL invariant holds for all backtracks.
             _ => {
-                let cid = self.clauses.len();
-                self.watches[lit_idx(c[0])].push(cid);
-                self.watches[lit_idx(c[1])].push(cid);
-                self.clauses.push(c);
+                self.push_clause_watched(c, false, 0);
                 LemmaEffect::Added
             }
         }
     }
 
     fn handle_conflict<T: TheorySolver>(&mut self, confl: usize, theory: &mut T) {
-        let (learnt, bt_level) = self.analyze(confl);
+        self.stat_conflicts += 1;
+        let (learnt, bt_level, lbd) = self.analyze_conflict(confl);
+        self.install_learnt(learnt, bt_level, lbd, theory);
+    }
+
+    fn install_learnt<T: TheorySolver>(
+        &mut self,
+        learnt: Vec<Lit>,
+        bt_level: u32,
+        lbd: u16,
+        theory: &mut T,
+    ) {
         self.rup_steps.push(learnt.clone());
         self.backtrack(bt_level, theory);
         if learnt.len() == 1 {
             self.enqueue(learnt[0], None);
         } else {
-            let cid = self.clauses.len();
             let asserted = learnt[0];
-            self.watches[lit_idx(learnt[0])].push(cid);
-            self.watches[lit_idx(learnt[1])].push(cid);
-            self.clauses.push(learnt);
+            let cid = self.push_clause_watched(learnt, true, lbd);
             self.enqueue(asserted, Some(cid));
         }
     }
@@ -637,11 +815,67 @@ impl CdclT {
             }
             self.var_inc *= 1e-100;
         }
+        self.clause_inc *= 1.0 / 0.999;
+        if self.clause_inc > 1e20 {
+            for m in &mut self.clause_meta {
+                if m.learnt && !m.deleted {
+                    m.activity *= 1e-20;
+                }
+            }
+            self.clause_inc *= 1e-20;
+        }
+        if *conflicts >= self.next_reduce {
+            self.reduce_db();
+            self.reduce_inc += 300;
+            self.next_reduce = *conflicts + self.reduce_inc;
+        }
         if *conflicts >= *restart_limit {
             self.backtrack(0, theory);
             *restart_idx += 1;
             *restart_limit = *conflicts + 100 * luby(*restart_idx);
         }
+    }
+
+    /// Glucose-style clause database reduction: deletes the bottom half of unlocked, high-LBD
+    /// learned clauses (`lbd > 2 && len > 2`) and compacts all watch lists.
+    fn reduce_db(&mut self) {
+        let mut locked = vec![false; self.clauses.len()];
+        for &lit in &self.trail {
+            if let Some(rcid) = self.reason[lit.var() as usize] {
+                locked[rcid] = true;
+            }
+        }
+        let mut candidates: Vec<usize> = Vec::new();
+        for (cid, meta) in self.clause_meta.iter().enumerate() {
+            if meta.learnt
+                && !meta.deleted
+                && !locked[cid]
+                && meta.lbd > 2
+                && self.clauses[cid].len() > 2
+            {
+                candidates.push(cid);
+            }
+        }
+        if candidates.len() < 256 {
+            return;
+        }
+        candidates.sort_unstable_by(|&a, &b| {
+            let ma = &self.clause_meta[a];
+            let mb = &self.clause_meta[b];
+            mb.lbd
+                .cmp(&ma.lbd)
+                .then_with(|| ma.activity.total_cmp(&mb.activity))
+        });
+        let to_remove = candidates.len() / 2;
+        for &cid in &candidates[..to_remove] {
+            self.clause_meta[cid].deleted = true;
+            self.clauses[cid].clear();
+            self.clauses[cid].shrink_to_fit();
+        }
+        for wl in &mut self.watches {
+            wl.retain(|w| !self.clause_meta[w.cid as usize].deleted);
+        }
+        self.stat_reductions += 1;
     }
 
     fn sync_theory<T: TheorySolver>(&mut self, theory: &mut T) {
@@ -713,31 +947,40 @@ impl CdclT {
         while self.qhead < self.trail.len() {
             let p = self.trail[self.qhead];
             self.qhead += 1;
+            self.stat_propagations += 1;
             let false_lit = p.not();
             let wi = lit_idx(false_lit);
             let mut i = 0;
             while i < self.watches[wi].len() {
-                let cid = self.watches[wi][i];
-                if self.clauses[cid][0] == false_lit {
-                    self.clauses[cid].swap(0, 1);
+                let w = self.watches[wi][i];
+                if self.val(w.blocker) == Val::True {
+                    i += 1;
+                    continue;
                 }
-                let first = self.clauses[cid][0];
-                if self.val(first) == Val::True {
+                let cid = w.cid as usize;
+                let vals = &self.vals;
+                let cl = &mut self.clauses[cid];
+                if cl[0] == false_lit {
+                    cl.swap(0, 1);
+                }
+                let first = cl[0];
+                if val_of(vals, first) == Val::True {
+                    self.watches[wi][i].blocker = first;
                     i += 1;
                     continue;
                 }
                 let mut found = None;
-                for k in 2..self.clauses[cid].len() {
-                    if self.val(self.clauses[cid][k]) != Val::False {
+                for (k, &lit) in cl.iter().enumerate().skip(2) {
+                    if val_of(vals, lit) != Val::False {
                         found = Some(k);
                         break;
                     }
                 }
                 if let Some(k) = found {
-                    self.clauses[cid].swap(1, k);
-                    let nw = self.clauses[cid][1];
+                    cl.swap(1, k);
+                    let nw = cl[1];
                     self.watches[wi].swap_remove(i);
-                    self.watches[lit_idx(nw)].push(cid);
+                    self.watches[lit_idx(nw)].push(Watch { blocker: first, cid: w.cid });
                 } else {
                     i += 1;
                     if self.val(first) == Val::False {
@@ -750,25 +993,128 @@ impl CdclT {
         None
     }
 
-    /// 1-UIP conflict analysis returning `(learned_clause, backtrack_level)`.
-    fn analyze(&mut self, confl: usize) -> (Vec<Lit>, u32) {
+    #[inline]
+    fn compute_clause_lbd(&mut self, cid: usize) -> u16 {
+        let max_lvl = self.decision_level() as usize + 1;
+        if self.lbd_marks.len() < max_lvl {
+            self.lbd_marks.resize(max_lvl, 0);
+        }
+        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
+        if self.lbd_stamp == 0 {
+            self.lbd_marks.fill(0);
+            self.lbd_stamp = 1;
+        }
+        let stamp = self.lbd_stamp;
+        let mut lbd = 0u32;
+        for &l in &self.clauses[cid] {
+            let lvl = self.level[l.var() as usize] as usize;
+            if lvl > 0 && self.lbd_marks[lvl] != stamp {
+                self.lbd_marks[lvl] = stamp;
+                lbd += 1;
+            }
+        }
+        lbd.min(u16::MAX as u32) as u16
+    }
+
+    #[inline]
+    fn compute_lbd(&mut self, lits: &[Lit]) -> u16 {
+        let max_lvl = self.decision_level() as usize + 1;
+        if self.lbd_marks.len() < max_lvl {
+            self.lbd_marks.resize(max_lvl, 0);
+        }
+        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
+        if self.lbd_stamp == 0 {
+            self.lbd_marks.fill(0);
+            self.lbd_stamp = 1;
+        }
+        let stamp = self.lbd_stamp;
+        let mut lbd = 0u32;
+        for &l in lits {
+            let lvl = self.level[l.var() as usize] as usize;
+            if lvl > 0 && self.lbd_marks[lvl] != stamp {
+                self.lbd_marks[lvl] = stamp;
+                lbd += 1;
+            }
+        }
+        lbd.min(u16::MAX as u32) as u16
+    }
+
+    /// Recursive 1-UIP learned-clause minimization (MiniSat `litRedundant`).
+    /// Strictly RUP-preserving: every eliminated literal is implied by existing reason clauses.
+    fn lit_redundant(&mut self, v: usize, seen_stamp: u32, abstract_levels: u64) -> bool {
+        self.min_stack.clear();
+        self.min_stack.push(v);
+        let min_stamp = self.min_stamp;
+        let mut to_clear: Vec<usize> = Vec::new();
+
+        while let Some(cur) = self.min_stack.pop() {
+            let Some(rcid) = self.reason[cur] else {
+                for u in to_clear {
+                    self.min_clear[u] = 0;
+                    self.min_poison[u] = min_stamp;
+                }
+                return false;
+            };
+            let clen = self.clauses[rcid].len();
+            for k in 1..clen {
+                let rv = self.clauses[rcid][k].var() as usize;
+                let rlvl = self.level[rv];
+                if rlvl == 0 || self.seen[rv] == seen_stamp || self.min_clear[rv] == min_stamp {
+                    continue;
+                }
+                if self.min_poison[rv] == min_stamp
+                    || self.reason[rv].is_none()
+                    || ((1u64 << (rlvl & 63)) & abstract_levels) == 0
+                {
+                    self.min_poison[rv] = min_stamp;
+                    for u in to_clear {
+                        self.min_clear[u] = 0;
+                        self.min_poison[u] = min_stamp;
+                    }
+                    return false;
+                }
+                self.min_clear[rv] = min_stamp;
+                to_clear.push(rv);
+                self.min_stack.push(rv);
+            }
+        }
+        self.min_clear[v] = min_stamp;
+        true
+    }
+
+    /// Zero-alloc 1-UIP conflict analysis returning `(learned_clause, backtrack_level, lbd)`.
+    fn analyze_conflict(&mut self, initial_cid: usize) -> (Vec<Lit>, u32, u16) {
         let cur_lvl = self.decision_level();
-        let mut seen = vec![false; self.num_vars];
+        self.seen_stamp = self.seen_stamp.wrapping_add(1);
+        if self.seen_stamp == 0 {
+            self.seen.fill(0);
+            self.seen_stamp = 1;
+        }
+        let stamp = self.seen_stamp;
         let mut learnt = vec![Lit::pos(0)];
         let mut counter = 0usize;
         let mut p: Option<Lit> = None;
-        let mut cid = Some(confl);
+        let mut cid = Some(initial_cid);
         let mut trail_idx = self.trail.len();
 
         loop {
             if let Some(c) = cid {
+                if self.clause_meta[c].learnt {
+                    self.clause_meta[c].activity += self.clause_inc;
+                    if self.clause_meta[c].lbd > 2 {
+                        let new_lbd = self.compute_clause_lbd(c);
+                        if new_lbd < self.clause_meta[c].lbd {
+                            self.clause_meta[c].lbd = new_lbd;
+                        }
+                    }
+                }
                 let start = usize::from(p.is_some());
                 let clause_len = self.clauses[c].len();
                 for k in start..clause_len {
                     let q = self.clauses[c][k];
                     let v = q.var() as usize;
-                    if !seen[v] && self.level[v] > 0 {
-                        seen[v] = true;
+                    if self.seen[v] != stamp && self.level[v] > 0 {
+                        self.seen[v] = stamp;
                         self.bump_var(v, self.var_inc);
                         if self.level[v] >= cur_lvl {
                             counter += 1;
@@ -781,14 +1127,14 @@ impl CdclT {
             let plit = loop {
                 trail_idx -= 1;
                 let lit = self.trail[trail_idx];
-                if seen[lit.var() as usize] {
+                if self.seen[lit.var() as usize] == stamp {
                     break lit;
                 }
             };
             p = Some(plit);
             let pv = plit.var() as usize;
             cid = self.reason[pv];
-            seen[pv] = false;
+            self.seen[pv] = 0;
             counter -= 1;
             if counter == 0 {
                 learnt[0] = plit.not();
@@ -797,31 +1143,32 @@ impl CdclT {
         }
 
         if learnt.len() == 1 {
-            return (learnt, 0);
+            return (learnt, 0, 1);
         }
-        // Local 1UIP learned-clause minimization (MiniSat self-subsumption): drop any non-asserting
-        // literal whose reason clause's other literals are all already in `seen` or at level 0.
-        // Strictly RUP-preserving since the reason clause immediately unit-propagates the dropped lit.
+
+        // Recursive 1UIP minimization (MiniSat `litRedundant`).
+        let mut abstract_levels = 0u64;
+        for &lit in &learnt[1..] {
+            abstract_levels |= 1u64 << (self.level[lit.var() as usize] & 63);
+        }
+        self.min_stamp = self.min_stamp.wrapping_add(1);
+        if self.min_stamp == 0 {
+            self.min_poison.fill(0);
+            self.min_clear.fill(0);
+            self.min_stamp = 1;
+        }
         let mut keep = 1usize;
         for i in 1..learnt.len() {
             let lit = learnt[i];
             let v = lit.var() as usize;
-            let redundant = if let Some(rcid) = self.reason[v] {
-                self.clauses[rcid].iter().skip(1).all(|&r| {
-                    let rv = r.var() as usize;
-                    self.level[rv] == 0 || seen[rv]
-                })
-            } else {
-                false
-            };
-            if !redundant {
+            if !self.lit_redundant(v, stamp, abstract_levels) {
                 learnt[keep] = lit;
                 keep += 1;
             }
         }
         learnt.truncate(keep);
         if learnt.len() == 1 {
-            return (learnt, 0);
+            return (learnt, 0, 1);
         }
         let mut max_i = 1;
         let mut max_lvl = self.level[learnt[1].var() as usize];
@@ -833,7 +1180,8 @@ impl CdclT {
             }
         }
         learnt.swap(1, max_i);
-        (learnt, max_lvl)
+        let lbd = self.compute_lbd(&learnt);
+        (learnt, max_lvl, lbd)
     }
 
     #[inline]
@@ -934,19 +1282,30 @@ impl CdclT {
         None
     }
 
-    fn finish_unsat(&mut self) -> CdclResult {
-        self.rup_steps.push(Vec::new());
+    fn finish_unsat(&mut self, assumptions: &[Lit]) -> CdclResult {
+        let mut orig = self.original_clauses.clone();
+        for &a in assumptions {
+            orig.push(vec![a]);
+        }
+        let mut steps = self.rup_steps.clone();
+        steps.push(Vec::new());
         let proof = ProofTrace {
             num_vars: self.num_vars,
-            original_clauses: self.original_clauses.clone(),
+            original_clauses: orig,
             theory_lemmas: self.theory_lemmas.clone(),
-            rup_steps: self.rup_steps.clone(),
+            rup_steps: steps,
         };
         if self.verify_proofs {
+            #[cfg(not(target_arch = "wasm32"))]
+            let t0 = std::time::Instant::now();
             assert!(
                 proof.verify_propositional(),
                 "internal soundness error: CDCL(T) UNSAT proof failed RUP verification"
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.stat_rup_us += t0.elapsed().as_micros() as u64;
+            }
         }
         CdclResult::Unsat(proof)
     }
@@ -974,6 +1333,27 @@ fn normalize_clause(mut lits: Vec<Lit>) -> Option<Vec<Lit>> {
         }
     }
     Some(lits)
+}
+
+#[inline]
+fn val_of(vals: &[Val], lit: Lit) -> Val {
+    match vals[lit.var() as usize] {
+        Val::Unassigned => Val::Unassigned,
+        Val::True => {
+            if lit.is_neg() {
+                Val::False
+            } else {
+                Val::True
+            }
+        }
+        Val::False => {
+            if lit.is_neg() {
+                Val::True
+            } else {
+                Val::False
+            }
+        }
+    }
 }
 
 #[inline]

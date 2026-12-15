@@ -353,7 +353,7 @@ impl EufSolver {
     pub fn backtrack(&mut self, target_level: u32) {
         self.current_level = target_level;
         self.pending_conflict = None;
-        self.merges_dirty = true;
+        self.merges_dirty = false;
         let mut target_len = self.undo_ops.len();
         while let Some(&(lvl, mark)) = self.checkpoints.last() {
             if lvl > target_level {
