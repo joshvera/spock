@@ -50,35 +50,52 @@ module Spock
       end
 
       def init(state = nil, **state_kwargs)
-        return self if closed?
-
-        state = state_kwargs if state.nil? && !state_kwargs.empty?
-        payload = @actions_only || state.nil? ? {} : Sanitizer.sanitize_state(state)
-        @trace.append_sanitized(:init, state: payload)
+        __record_if_open__(:init, state: state, state_kwargs: state_kwargs)
         self
       end
 
       def step(action, state = nil, args: nil, **state_kwargs)
-        return self if closed?
-
-        if state.nil? && !state_kwargs.empty?
-          state = state_kwargs
-        elsif state.is_a?(Hash) && !state_kwargs.empty?
-          state = state.merge(state_kwargs)
-        end
-        payload = @actions_only || state.nil? ? {} : Sanitizer.sanitize_state(state)
-        clean_args = args.nil? ? nil : Sanitizer.sanitize_args(args)
-        @trace.append_sanitized(:step, action: action, state: payload, args: clean_args)
+        __record_if_open__(:step, action: action, state: state, args: args, state_kwargs: state_kwargs)
         self
       end
 
       def observe(state = nil, **state_kwargs)
-        return self if closed?
-
-        state = state_kwargs if state.nil? && !state_kwargs.empty?
-        payload = @actions_only || state.nil? ? {} : Sanitizer.sanitize_state(state)
-        @trace.append_sanitized(:observe, state: payload)
+        __record_if_open__(:observe, state: state, state_kwargs: state_kwargs)
         self
+      end
+
+      # Atomically records an event if this recorder is still open, returning
+      # true if accepted and false if close! has already cut off recording.
+      # Synchronizes with close! via @mutex so no event can be dropped silently
+      # or appended after close! returns.
+      def __record_if_open__(kind, action: nil, state: nil, args: nil, state_kwargs: {})
+        case kind
+        when :init, :observe
+          state = state_kwargs if state.nil? && !state_kwargs.empty?
+          payload = @actions_only || state.nil? ? {} : Sanitizer.sanitize_state(state)
+          @mutex.synchronize do
+            return false if @closed
+
+            @trace.append_sanitized(kind, state: payload)
+            true
+          end
+        when :step
+          if state.nil? && !state_kwargs.empty?
+            state = state_kwargs
+          elsif state.is_a?(Hash) && !state_kwargs.empty?
+            state = state.merge(state_kwargs)
+          end
+          payload = @actions_only || state.nil? ? {} : Sanitizer.sanitize_state(state)
+          clean_args = args.nil? ? nil : Sanitizer.sanitize_args(args)
+          @mutex.synchronize do
+            return false if @closed
+
+            @trace.append_sanitized(:step, action: action, state: payload, args: clean_args)
+            true
+          end
+        else
+          raise ArgumentError, "spock-trace: unknown event kind #{kind.inspect}"
+        end
       end
 
       # Dispatches the return value of a logger_mapper or notifications mapper:

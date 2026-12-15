@@ -300,15 +300,25 @@ source.addEventListener('blur', () => {
 });
 formatButton.addEventListener('click', () => { void formatEditor({ manual: true }); });
 
+const HIGHLIGHT_MAX_CHARS = 65536;
+const HIGHLIGHT_MAX_LINES = 2000;
+
 function repaint() {
-  const lines = source.value.split('\n');
+  const text = source.value;
+  const lines = text.split('\n');
+  const highlight = text.length <= HIGHLIGHT_MAX_CHARS && lines.length <= HIGHLIGHT_MAX_LINES;
   paint.innerHTML =
     lines
       .map((line, i) => {
-        const c = line.indexOf('//');
-        const code = c < 0 ? line : line.slice(0, c);
-        let html = esc(code).replace(KEYWORDS, '<span class="k">$1</span>');
-        if (c >= 0) html += `<span class="c">${esc(line.slice(c))}</span>`;
+        let html;
+        if (highlight) {
+          const c = line.indexOf('//');
+          const code = c < 0 ? line : line.slice(0, c);
+          html = esc(code).replace(KEYWORDS, '<span class="k">$1</span>');
+          if (c >= 0) html += `<span class="c">${esc(line.slice(c))}</span>`;
+        } else {
+          html = esc(line);
+        }
         return i + 1 === marked ? `<span class="hit">${html || ' '}</span>` : html;
       })
       .join('\n') + '\n';
@@ -431,7 +441,7 @@ source.addEventListener('input', () => {
 
 /** Fills the model picker from the spec's `model` items, keeping the choice where it can. */
 function models(prefer) {
-  const names = [...source.value.matchAll(/^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)/gm)].map((m) => m[1]);
+  const names = [...source.value.matchAll(/^[ \t]*model[ \t]+([A-Za-z_][A-Za-z0-9_]*)/gm)].map((m) => m[1]);
   const keep = prefer ?? modelSelect.value;
   modelSelect.replaceChildren(
     ...(names.length ? names : ['']).map((name) => {

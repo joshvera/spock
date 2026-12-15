@@ -429,4 +429,70 @@ class SpockTraceTest < Minitest::Test
     daemon_report = Spock::Trace.assert_conforms(trace, SPEC, model: "conserved", daemon: true)
     assert daemon_report.matches?
   end
+
+  def test_close_cutoff_never_drops_or_appends_after_close_issue_74
+    notified = []
+    notify_mutex = Mutex.new
+    had_as = Object.const_defined?(:ActiveSupport)
+    unless had_as
+      as_mod = Module.new
+      notif_mod = Module.new do
+        define_singleton_method(:instrument) do |name, payload|
+          notify_mutex.synchronize { notified << [name, payload] }
+        end
+      end
+      as_mod.const_set(:Notifications, notif_mod)
+      Object.const_set(:ActiveSupport, as_mod)
+    end
+
+    begin
+      # 1. Deterministic race: worker paused right before acquiring recorder lock;
+      # close! wins, trace stays at 1, and emit falls back to ActiveSupport::Notifications.
+      r = Spock::Trace::Recorder.new(init: { n: 0 }, register_emitter: true)
+      paused = Queue.new
+      resume = Queue.new
+      t = Thread.new do
+        hook = TracePoint.new(:call) do |e|
+          next unless e.method_id == :__record_if_open__
+
+          paused << true
+          resume.pop
+        end
+        hook.enable { Spock::Trace.emit_observe(n: 1) }
+      end
+      paused.pop
+      r.close!
+      at_close = r.length
+      resume << true
+      t.join
+
+      assert_equal 1, at_close
+      assert_equal 1, r.length, "closed recorder must never grow after close! returns"
+      assert_equal 1, notified.length, "rejected emit must take ActiveSupport fallback instead of dropping"
+      assert_equal "spock.observe", notified[0][0]
+      assert_equal({ "n" => 1 }, notified[0][1])
+
+      # 2. Concurrent stress: 200 concurrent close! vs emit_observe races.
+      # Every emit must land in EITHER the recorder before close! returns OR ActiveSupport;
+      # trace length must never grow after close! returns.
+      200.times do |i|
+        notify_mutex.synchronize { notified.clear }
+        rec = Spock::Trace::Recorder.new(init: { n: 0 }, register_emitter: true)
+        worker = Thread.new { Spock::Trace.emit_observe(n: i + 1) }
+        Thread.pass if (i % 2).zero?
+        rec.close!
+        len_at_close = rec.length
+        worker.join
+        len_after = rec.length
+
+        assert_equal len_at_close, len_after, "trace grew after close! on iteration #{i}"
+        in_trace = len_at_close - 1
+        in_fallback = notify_mutex.synchronize { notified.length }
+        assert_equal 1, in_trace + in_fallback,
+                     "emit was dropped or duplicated on iteration #{i}: trace=#{in_trace} fallback=#{in_fallback}"
+      end
+    ensure
+      Object.send(:remove_const, :ActiveSupport) unless had_as
+    end
+  end
 end

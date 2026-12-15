@@ -142,32 +142,23 @@ module Spock
             current = Thread.current
             @collectors.select do |entry|
               owner = entry[:owner_thread]
-              (owner.nil? || owner == current) && !entry[:recorder].closed?
+              owner.nil? || owner == current
             end.map { |entry| entry[:recorder] }
           end
         end
 
-        if targets.empty?
-          if defined?(::ActiveSupport::Notifications)
-            payload = Sanitizer.sanitize_state(state)
-            if kind == :step
-              payload = payload.merge("action" => action.to_s)
-              payload["args"] = Sanitizer.sanitize_args(args) unless args.nil?
-            end
-            ::ActiveSupport::Notifications.instrument("spock.#{kind}", payload)
-          end
-          return nil
+        accepted = false
+        targets.each do |rec|
+          accepted = true if rec.__record_if_open__(kind, action: action, state: state, args: args)
         end
 
-        targets.each do |rec|
-          case kind
-          when :init
-            rec.init(state)
-          when :step
-            rec.step(action, state, args: args)
-          when :observe
-            rec.observe(state)
+        if !accepted && defined?(::ActiveSupport::Notifications)
+          payload = Sanitizer.sanitize_state(state)
+          if kind == :step
+            payload = payload.merge("action" => action.to_s)
+            payload["args"] = Sanitizer.sanitize_args(args) unless args.nil?
           end
+          ::ActiveSupport::Notifications.instrument("spock.#{kind}", payload)
         end
         nil
       end
