@@ -440,7 +440,8 @@ fn parse_list(
             desugar_match(arena, scr, arms, env)
         }
 
-        // Quantifiers
+        // Quantifiers (automatically flatten curried same-polarity quantifiers like
+        // `(forall ((x T)) (forall ((y T)) body))` -> `(forall ((x T) (y T)) body)`).
         "forall" | "exists" => {
             if rest.len() != 2 {
                 return Err(format!("{head} expects bindings and body"));
@@ -460,7 +461,7 @@ fn parse_list(
                 vars.push((vname, vsort));
             }
             let (body_sexp, pattern_sexps) = extract_patterns(&rest[1]);
-            let body = parse_term(arena, body_sexp, &inner_env)?;
+            let mut body = parse_term(arena, body_sexp, &inner_env)?;
             let mut patterns = Vec::with_capacity(pattern_sexps.len());
             for pat_group in pattern_sexps {
                 let mut group = Vec::with_capacity(pat_group.len());
@@ -468,6 +469,28 @@ fn parse_list(
                     group.push(parse_term(arena, p, &inner_env)?);
                 }
                 patterns.push(group);
+            }
+            // Flatten curried same-polarity quantifiers when there is no name collision.
+            if head == "forall"
+                && let Term::Forall { vars: ivars, body: ibody, patterns: ipats } =
+                    arena.term(body).clone()
+                && !ivars.iter().any(|(n, _)| vars.iter().any(|(vn, _)| vn == n))
+            {
+                vars.extend(ivars);
+                body = ibody;
+                if patterns.is_empty() {
+                    patterns = ipats;
+                }
+            } else if head == "exists"
+                && let Term::Exists { vars: ivars, body: ibody, patterns: ipats } =
+                    arena.term(body).clone()
+                && !ivars.iter().any(|(n, _)| vars.iter().any(|(vn, _)| vn == n))
+            {
+                vars.extend(ivars);
+                body = ibody;
+                if patterns.is_empty() {
+                    patterns = ipats;
+                }
             }
             let term = if head == "forall" {
                 Term::Forall { vars, body, patterns }

@@ -375,3 +375,185 @@ model Fuzz {{
         "fuzz distribution too skewed: sat={sat_count} unsat={unsat_count}"
     );
 }
+
+#[test]
+fn native_proves_quantified_tcommit_two_phase_and_bounded_int_quantifiers_without_epr() {
+    // 1. Unbounded abstract `type RM` Two-Phase Commit (bypassing EPR via dump_smt = true!)
+    let two_phase = r#"
+type RM;
+
+type RMState =
+    | Working
+    | Prepared
+    | Committed
+    | Aborted
+
+type TMState =
+    | Init
+    | Done { committed: Bool }
+
+struct State {
+    rm_state: Map<RM, RMState>,
+    tm_state: TMState,
+    tm_prepared: Set<RM>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            rm_state: { rm -> Working for rm: RM },
+            tm_state: Init,
+            tm_prepared: {},
+        }
+    }
+
+    action rm_prepare(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, Prepared),
+        }
+    }
+
+    action tm_rcv_prepared(self, rm: RM) -> State {
+        require self.tm_state == Init && self.rm_state[rm] == Prepared;
+        Self {
+            ..self,
+            tm_prepared: self.tm_prepared | {rm},
+        }
+    }
+
+    action tm_commit(self) -> State {
+        require self.tm_state == Init
+            && all rm: RM { rm in self.tm_prepared };
+        Self {
+            ..self,
+            tm_state: Done { committed: true },
+        }
+    }
+
+    action rm_commit(self, rm: RM) -> State {
+        require self.tm_state == Done { committed: true };
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, Committed),
+        }
+    }
+
+    action rm_abort(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, Aborted),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tm_commit(),
+            any rm: RM {
+                self.rm_prepare(rm),
+                self.tm_rcv_prepared(rm),
+                self.rm_commit(rm),
+                self.rm_abort(rm),
+            },
+        }
+    }
+
+    fn consistent(self) -> Bool {
+        all rm1: RM, rm2: RM {
+            !(self.rm_state[rm1] == Aborted && self.rm_state[rm2] == Committed)
+        }
+    }
+
+    fn inv_prepared(self) -> Bool {
+        all rm: RM {
+            !(rm in self.tm_prepared) || (self.rm_state[rm] != Working && self.rm_state[rm] != Aborted)
+        }
+    }
+
+    fn inv_tm_committed(self) -> Bool {
+        !(self.tm_state == Done { committed: true }) || all rm: RM { rm in self.tm_prepared }
+    }
+
+    fn inv_rm_committed(self) -> Bool {
+        all rm: RM {
+            !(self.rm_state[rm] == Committed) || (self.tm_state == Done { committed: true })
+        }
+    }
+}
+
+model TwoPhase {
+    init = State::init;
+    next = State::next;
+    inductive = [
+        State::consistent,
+        State::inv_prepared,
+        State::inv_tm_committed,
+        State::inv_rm_committed,
+    ];
+}
+"#;
+    let prog = spock_types::load_abstract("two_phase.spock", two_phase, Some("TwoPhase"))
+        .expect("valid abstract spec");
+    let nat = prove(
+        &prog,
+        &ProveOptions {
+            solver: Solver::Native,
+            dump_smt: true, // bypass EPR to test native E-matching + MBQI directly!
+            no_cache: true,
+            ..ProveOptions::default()
+        },
+    );
+    let z3 = prove(
+        &prog,
+        &ProveOptions {
+            solver: Solver::Z3,
+            dump_smt: true,
+            no_cache: true,
+            ..ProveOptions::default()
+        },
+    );
+    assert_eq!(nat.outcome, ProveOutcome::Proved, "native two-phase failed: {nat:#?}");
+    assert_eq!(z3.outcome, ProveOutcome::Proved, "z3 two-phase failed: {z3:#?}");
+
+    // 2. Bounded integer quantifier (`all i in 0..=4`) + Set operations!
+    let bounded_spec = r#"
+struct State {
+    scores: Map<Int, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { scores: { 0 -> 1, 1 -> 1, 2 -> 1, 3 -> 1, 4 -> 1 } }
+    }
+
+    action next(self) -> State {
+        any k in 0..=4 {
+            State { scores: self.scores.update(k, self.scores[k] + 1) }
+        }
+    }
+
+    fn all_positive(self) -> Bool {
+        all i in 0..=4 { self.scores[i] >= 1 }
+    }
+}
+
+model Bounded {
+    init = State::init;
+    next = State::next;
+    inductive = [State::all_positive];
+}
+"#;
+    let bprog = load_inline(bounded_spec, Some("Bounded"));
+    let nat_b = prove(
+        &bprog,
+        &ProveOptions {
+            solver: Solver::Native,
+            dump_smt: true,
+            no_cache: true,
+            ..ProveOptions::default()
+        },
+    );
+    assert_eq!(nat_b.outcome, ProveOutcome::Proved, "native bounded quant failed: {nat_b:#?}");
+}

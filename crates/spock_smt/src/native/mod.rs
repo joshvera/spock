@@ -15,6 +15,7 @@ pub mod lia;
 pub mod model;
 pub mod parser;
 pub mod proof;
+pub mod quant;
 pub mod rational;
 pub mod sat;
 

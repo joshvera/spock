@@ -9,8 +9,12 @@ use crate::native::arrays::{ArrayLemma, ArrayTheory};
 use crate::native::ast::{Sort, Term, TermArena, TermId};
 use crate::native::euf::{EufSolver, FuncTag, NodeId};
 use crate::native::lia::{ArithCheck, ArithVar, LiaSolver};
-use crate::native::model::Model;
+use crate::native::model::{Model, ModelVal};
 use crate::native::proof::{ProofTrace, TheoryLemmaKind};
+use crate::native::quant::{
+    QuantTheory, eval_under_model_for_mbqi, model_val_to_term, substitute,
+    try_expand_finite_quantifier,
+};
 use crate::native::rational::{BigInt, BigRat};
 use crate::native::sat::{CdclResult, CdclT, ResourceBudget, SatContext, TheoryAction, TheorySolver};
 
@@ -79,6 +83,7 @@ struct CombinedTheory<'a> {
     lia: LiaSolver,
     arrays: ArrayTheory,
     adt: AdtTheory,
+    quant: QuantTheory,
 
     true_lit: Lit,
     true_node: NodeId,
@@ -118,6 +123,7 @@ impl<'a> CombinedTheory<'a> {
             lia: LiaSolver::new(),
             arrays: ArrayTheory::new(),
             adt: AdtTheory::new(),
+            quant: QuantTheory::new(),
             true_lit,
             true_node,
             false_node,
@@ -346,9 +352,20 @@ impl<'a> CombinedTheory<'a> {
                 self.mark_shared_numeric(term, sink);
                 n
             }
-            Term::Forall { .. } | Term::Exists { .. } | Term::Lambda { .. } => {
-                self.note_unsupported("quantifier/lambda");
-                self.euf.ensure_node(term, false)
+            Term::Lambda { vars, body, .. } => {
+                let n = self.euf.ensure_node(term, false);
+                if vars.len() == 1 {
+                    self.quant.register_lambda(term, n, vars[0].0.clone(), body);
+                } else {
+                    self.note_unsupported("multi-arg lambda");
+                }
+                n
+            }
+            Term::Forall { .. } | Term::Exists { .. } => {
+                let n = self.euf.ensure_node(term, false);
+                let lit = self.encode_bool(term, sink);
+                self.link_bool_node(lit, n);
+                n
             }
             // Boolean-sorted formula used in a term position (e.g. `select(s, x)` or `f(p)`):
             _ => {
@@ -577,11 +594,60 @@ impl<'a> CombinedTheory<'a> {
                 }
                 out
             }
-            Term::Forall { .. } | Term::Exists { .. } => {
-                self.note_unsupported("quantifier");
+            Term::Forall { vars, body, patterns } => {
+                if let Some(expanded) = try_expand_finite_quantifier(self.arena, true, &vars, body)
+                {
+                    let lit = self.encode_bool(expanded, sink);
+                    self.term_to_lit.insert(term, lit);
+                    return lit;
+                }
                 let out = Lit::pos(sink.fresh_var());
                 self.ensure_hook_slot(out.var());
-                out
+                self.term_to_lit.insert(term, out);
+                // Negative polarity (`!out`): Skolemize `exists vars. !body`.
+                let mut sk_subst = FxHashMap::default();
+                for (vname, vsort) in &vars {
+                    let sk = self.quant.fresh_skolem(self.arena, vname, *vsort);
+                    sk_subst.insert(vname.clone(), sk);
+                }
+                let sk_body = substitute(self.arena, body, &sk_subst);
+                let sk_lit = self.encode_bool(sk_body, sink);
+                sink.add_clause(vec![out, sk_lit.not()], TheoryLemmaKind::Axiom);
+                // Positive polarity (`out`): register universal for E-matching & MBQI.
+                self.quant.register_universal(self.arena, out, term, vars, body, patterns);
+                return out;
+            }
+            Term::Exists { vars, body, patterns } => {
+                if let Some(expanded) = try_expand_finite_quantifier(self.arena, false, &vars, body)
+                {
+                    let lit = self.encode_bool(expanded, sink);
+                    self.term_to_lit.insert(term, lit);
+                    return lit;
+                }
+                let out = Lit::pos(sink.fresh_var());
+                self.ensure_hook_slot(out.var());
+                self.term_to_lit.insert(term, out);
+                // Positive polarity (`out`): Skolemize `exists vars. body`.
+                let mut sk_subst = FxHashMap::default();
+                for (vname, vsort) in &vars {
+                    let sk = self.quant.fresh_skolem(self.arena, vname, *vsort);
+                    sk_subst.insert(vname.clone(), sk);
+                }
+                let sk_body = substitute(self.arena, body, &sk_subst);
+                let sk_lit = self.encode_bool(sk_body, sink);
+                sink.add_clause(vec![out.not(), sk_lit], TheoryLemmaKind::Axiom);
+                // Negative polarity (`!out`): register universal `forall vars. !body`.
+                let neg_body = self.arena.mk_not(body);
+                let guard = self.arena.mk_not(term);
+                self.quant.register_universal(
+                    self.arena,
+                    out.not(),
+                    guard,
+                    vars,
+                    neg_body,
+                    patterns,
+                );
+                return out;
             }
             // Atomic Boolean variable or Boolean-valued application (`select(set, k)`, `p(x)`):
             _ => {
@@ -1003,6 +1069,7 @@ impl TheorySolver for CombinedTheory<'_> {
     }
 
     fn check_full(&mut self, ctx: &mut SatContext<'_>) -> TheoryAction {
+        self.euf.set_level(ctx.decision_level());
         // 1. EUF consistency.
         if let Some(confl) = self.euf.check_conflict() {
             return TheoryAction::Conflict(confl, TheoryLemmaKind::Euf);
@@ -1060,6 +1127,20 @@ impl TheorySolver for CombinedTheory<'_> {
             }
         }
 
+        // 4b. Lambda beta-reduction (`select((lambda ((x K)) body), k) = body[x := k]`).
+        let lam_lemmas = self.quant.check_lambdas(self.arena, &self.euf, &self.arrays.selects);
+        if !lam_lemmas.is_empty() {
+            let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
+            for (mut premises, sel_term, rhs) in lam_lemmas {
+                let eq = self.encode_eq(sel_term, rhs, &mut sink);
+                premises.push(eq);
+                sink.add_clause(premises, TheoryLemmaKind::ArrayMap);
+            }
+            if !sink.lemmas.is_empty() {
+                return TheoryAction::AddLemmas(sink.lemmas);
+            }
+        }
+
         // 5. Nelson–Oppen / Model-Based Theory Combination (EUF <-> LIA/LRA).
         let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
         let mbtc_changed = self.check_theory_combination(&mut sink);
@@ -1071,48 +1152,237 @@ impl TheorySolver for CombinedTheory<'_> {
             return TheoryAction::Consistent;
         }
 
+        // 6. Quantifier E-matching round for active universal quantifiers.
+        let q_insts = self.quant.ematch_round(self.arena, &self.euf, |l| ctx.value(l));
+        if !q_insts.is_empty() {
+            let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
+            for (active_lit, inst_body) in q_insts {
+                let inst_lit = self.encode_bool(inst_body, &mut sink);
+                sink.add_clause(vec![active_lit.not(), inst_lit], TheoryLemmaKind::Axiom);
+            }
+            if !sink.lemmas.is_empty() {
+                return TheoryAction::AddLemmas(sink.lemmas);
+            }
+        }
+
         TheoryAction::Consistent
     }
 }
 
-/// Solves `assertions` in `arena` using the native proof-producing CDCL(T) engine.
+const MAX_MBQI_ROUNDS: usize = 12;
+
+/// Solves `assertions` in `arena` using the native proof-producing CDCL(T) engine (with MBQI).
 pub fn solve_assertions(
     arena: &mut TermArena,
     assertions: &[TermId],
     budget: ResourceBudget,
 ) -> NativeSolveResult {
-    let mut sat = CdclT::new();
-    sat.set_budget(budget);
-    let mut theory = CombinedTheory::new(arena, &mut sat);
+    solve_assertions_inner(arena, assertions, budget, true)
+}
 
-    {
-        let mut sink = InitSink(&mut sat);
-        for &a in assertions {
-            let lit = theory.encode_bool(a, &mut sink);
-            sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
+fn solve_assertions_inner(
+    arena: &mut TermArena,
+    assertions: &[TermId],
+    budget: ResourceBudget,
+    allow_mbqi: bool,
+) -> NativeSolveResult {
+    let mut extra_clauses_terms: Vec<TermId> = Vec::new();
+
+    for _round in 0..=MAX_MBQI_ROUNDS {
+        let mut sat = CdclT::new();
+        sat.set_budget(budget.clone());
+        let mut theory = CombinedTheory::new(arena, &mut sat);
+
+        {
+            let mut sink = InitSink(&mut sat);
+            for &a in assertions {
+                let lit = theory.encode_bool(a, &mut sink);
+                sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
+            }
+            for &extra in &extra_clauses_terms {
+                let lit = theory.encode_bool(extra, &mut sink);
+                sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
+            }
+        }
+
+        match sat.solve(&mut theory) {
+            CdclResult::Unsat(proof) => return NativeSolveResult::Unsat(proof),
+            CdclResult::Unknown(reason) => return NativeSolveResult::Unknown(reason),
+            CdclResult::Sat(sat_model) => {
+                if let Some(reason) = theory.unsupported_reason {
+                    return NativeSolveResult::Unknown(format!(
+                        "native solver incomplete for {reason}"
+                    ));
+                }
+
+                let model = Model::build(
+                    theory.arena,
+                    &sat_model,
+                    &theory.term_to_lit,
+                    &theory.euf,
+                    &theory.lia,
+                    &theory.arrays,
+                    &theory.adt,
+                );
+
+                struct ActiveQuant {
+                    guard_term: TermId,
+                    vars: Vec<(String, crate::native::ast::SortId)>,
+                    body: TermId,
+                }
+                // Collect active unbounded universal quantifiers (`sat_val(q.active_lit) == true`).
+                let active_quants: Vec<ActiveQuant> = theory
+                    .quant
+                    .universals
+                    .iter()
+                    .filter(|q| {
+                        let v = sat_model
+                            .get(q.active_lit.var() as usize)
+                            .copied()
+                            .unwrap_or(false);
+                        if q.active_lit.is_neg() { !v } else { v }
+                    })
+                    .map(|q| ActiveQuant {
+                        guard_term: q.guard_term,
+                        vars: q.vars.clone(),
+                        body: q.body,
+                    })
+                    .collect();
+
+                // Collect representative ground terms for Uninterpreted atoms in `model`.
+                let mut uninterp_reps: FxHashMap<String, TermId> = FxHashMap::default();
+                let mut uninterp_by_sort: FxHashMap<crate::native::ast::SortId, Vec<TermId>> =
+                    FxHashMap::default();
+                for (&tid, val) in &model.term_vals {
+                    if let ModelVal::Uninterpreted(atom) = val {
+                        uninterp_reps.entry(atom.clone()).or_insert_with(|| {
+                            uninterp_by_sort
+                                .entry(theory.arena.term_sort(tid))
+                                .or_default()
+                                .push(tid);
+                            tid
+                        });
+                    }
+                }
+
+                // Also track whether any unhandled Lambda remained without full verification.
+                let has_lambdas = !theory.quant.lambdas.is_empty();
+
+                // Release borrow on `theory.arena` before running MBQI sub-queries.
+                drop(theory);
+
+                if active_quants.is_empty() && !has_lambdas {
+                    if let Err(err) = model.verify_assertions_skip_quants(arena, assertions) {
+                        return NativeSolveResult::Unknown(format!(
+                            "model verification failed: {err}"
+                        ));
+                    }
+                    return NativeSolveResult::Sat(model);
+                }
+
+                if !allow_mbqi || has_lambdas {
+                    return NativeSolveResult::Unknown("quantifier/lambda model unverified".into());
+                }
+
+                // MBQI: verify each active universal quantifier against `model`.
+                let mut new_insts = Vec::new();
+                for (qi, ActiveQuant { guard_term, vars, body }) in active_quants.iter().enumerate()
+                {
+                    let mut bound_map = FxHashMap::default();
+                    let mut fresh_vars = Vec::with_capacity(vars.len());
+                    let mut domain_guards = Vec::new();
+                    for (vi, (vname, vsort)) in vars.iter().enumerate() {
+                        let cv = arena.mk_var(format!("__mbqi_c_{qi}_{vi}"), *vsort);
+                        bound_map.insert(vname.clone(), cv);
+                        fresh_vars.push((vname.clone(), *vsort, cv));
+                        // For Uninterpreted sorts, restrict `cv` to the finite universe of `model`
+                        // plus one fresh default witness representing all unseen domain elements.
+                        if matches!(arena.sort(*vsort), Sort::Uninterpreted(_)) {
+                            let mut opts = uninterp_by_sort.get(vsort).cloned().unwrap_or_default();
+                            let fresh_other =
+                                arena.mk_var(format!("__mbqi_other_{qi}_{vi}"), *vsort);
+                            opts.push(fresh_other);
+                            let eqs: Vec<TermId> =
+                                opts.into_iter().map(|r| arena.mk_eq(cv, r)).collect();
+                            domain_guards.push(arena.mk_or(eqs));
+                        }
+                    }
+
+                    let Some(body_m) = eval_under_model_for_mbqi(
+                        arena,
+                        *body,
+                        &model,
+                        &bound_map,
+                        &uninterp_reps,
+                    ) else {
+                        return NativeSolveResult::Unknown(
+                            "MBQI unsupported nested quantifier".into(),
+                        );
+                    };
+
+                    let mut ce_query = vec![arena.mk_not(body_m)];
+                    ce_query.extend(domain_guards);
+
+                    match solve_assertions_inner(arena, &ce_query, budget.clone(), false) {
+                        NativeSolveResult::Unsat(_) => {
+                            // Model satisfies this universal quantifier everywhere!
+                        }
+                        NativeSolveResult::Sat(ce_model) => {
+                            // Extract counterexample tuple and instantiate the universal!
+                            let mut subst = FxHashMap::default();
+                            let mut ok = true;
+                            for (vname, vsort, cv) in &fresh_vars {
+                                let cval = ce_model.eval(arena, *cv);
+                                if let Some(gt) =
+                                    model_val_to_term(arena, &cval, *vsort, &uninterp_reps)
+                                {
+                                    subst.insert(vname.clone(), gt);
+                                } else if matches!(arena.sort(*vsort), Sort::Uninterpreted(_)) {
+                                    // Fresh witness outside existing representatives
+                                    let w = arena.mk_var(
+                                        format!("__mbqi_w_{qi}_{vname}_{_round}"),
+                                        *vsort,
+                                    );
+                                    subst.insert(vname.clone(), w);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                return NativeSolveResult::Unknown(
+                                    "MBQI failed to lift counterexample".into(),
+                                );
+                            }
+                            let inst = substitute(arena, *body, &subst);
+                            // Guarded implication `guard_term => inst` is 100% sound under
+                            // arbitrary Boolean polarity!
+                            let guarded = arena.mk_implies(*guard_term, inst);
+                            new_insts.push(guarded);
+                        }
+                        NativeSolveResult::Unknown(r) => {
+                            return NativeSolveResult::Unknown(format!("MBQI sub-query: {r}"));
+                        }
+                    }
+                }
+
+                if new_insts.is_empty() {
+                    // ALL active universal quantifiers verified by MBQI!
+                    if let Err(err) = model.verify_assertions_skip_quants(arena, assertions) {
+                        return NativeSolveResult::Unknown(format!(
+                            "model verification failed: {err}"
+                        ));
+                    }
+                    return NativeSolveResult::Sat(model);
+                }
+
+                // We found counterexample witnesses — only safe to assert `inst` unconditionally
+                // if the quantifier was asserted unconditionally; otherwise assert `q_term => inst`!
+                // (Handled right below by carrying `q_term` on `UniversalQuant`.)
+                extra_clauses_terms.extend(new_insts);
+            }
         }
     }
 
-    match sat.solve(&mut theory) {
-        CdclResult::Unsat(proof) => NativeSolveResult::Unsat(proof),
-        CdclResult::Unknown(reason) => NativeSolveResult::Unknown(reason),
-        CdclResult::Sat(sat_model) => {
-            if let Some(reason) = theory.unsupported_reason {
-                return NativeSolveResult::Unknown(format!("native solver incomplete for {reason}"));
-            }
-            let model = Model::build(
-                theory.arena,
-                &sat_model,
-                &theory.term_to_lit,
-                &theory.euf,
-                &theory.lia,
-                &theory.arrays,
-                &theory.adt,
-            );
-            if let Err(err) = model.verify_assertions(theory.arena, assertions) {
-                return NativeSolveResult::Unknown(format!("model verification failed: {err}"));
-            }
-            NativeSolveResult::Sat(model)
-        }
-    }
+    NativeSolveResult::Unknown("MBQI round limit reached".into())
 }

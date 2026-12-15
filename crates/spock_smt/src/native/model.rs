@@ -531,6 +531,7 @@ impl Model {
     }
 
     /// Verifies that every quantifier-free assertion evaluates to `true` in this model.
+    /// Verifies that every quantifier-free assertion evaluates to `true` in this model.
     pub fn verify_assertions(&self, arena: &TermArena, assertions: &[TermId]) -> Result<(), String> {
         for (i, &a) in assertions.iter().enumerate() {
             if let Err(detail) = self.verify_conjunct(arena, a) {
@@ -538,6 +539,34 @@ impl Model {
             }
         }
         Ok(())
+    }
+
+    /// Verifies all quantifier-free conjuncts; skips conjuncts containing quantifiers
+    /// already verified by MBQI / Skolemization.
+    pub fn verify_assertions_skip_quants(
+        &self,
+        arena: &TermArena,
+        assertions: &[TermId],
+    ) -> Result<(), String> {
+        for (i, &a) in assertions.iter().enumerate() {
+            if let Err(detail) = self.verify_conjunct_skip_quants(arena, a) {
+                return Err(format!("assertion #{i}: {detail}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_conjunct_skip_quants(&self, arena: &TermArena, term: TermId) -> Result<(), String> {
+        if let Term::And(args) = arena.term(term) {
+            for &sub in args {
+                self.verify_conjunct_skip_quants(arena, sub)?;
+            }
+            return Ok(());
+        }
+        if contains_quantifier(arena, term) {
+            return Ok(());
+        }
+        self.verify_conjunct(arena, term)
     }
 
     fn verify_conjunct(&self, arena: &TermArena, term: TermId) -> Result<(), String> {
@@ -583,6 +612,56 @@ impl Model {
             _ => BigRat::ZERO,
         }
     }
+}
+
+fn contains_quantifier(arena: &TermArena, t: TermId) -> bool {
+    let mut stack = vec![t];
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        match arena.term(cur) {
+            Term::Forall { .. } | Term::Exists { .. } | Term::Lambda { .. } => return true,
+            Term::Not(a)
+            | Term::Neg(a)
+            | Term::Abs(a)
+            | Term::ToReal(a)
+            | Term::ToInt(a)
+            | Term::IsInt(a)
+            | Term::Tester { arg: a, .. }
+            | Term::ConstArray { value: a, .. } => stack.push(*a),
+            Term::Xor(a, b)
+            | Term::Implies(a, b)
+            | Term::Eq(a, b)
+            | Term::Lt(a, b)
+            | Term::Le(a, b)
+            | Term::Gt(a, b)
+            | Term::Ge(a, b)
+            | Term::RealDiv(a, b)
+            | Term::IntDiv(a, b)
+            | Term::IntMod(a, b)
+            | Term::Select(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Term::Ite(a, b, c) | Term::Store(a, b, c) => {
+                stack.push(*a);
+                stack.push(*b);
+                stack.push(*c);
+            }
+            Term::And(args)
+            | Term::Or(args)
+            | Term::Distinct(args)
+            | Term::Add(args)
+            | Term::Sub(args)
+            | Term::Mul(args)
+            | Term::App { args, .. }
+            | Term::MapArray { args, .. } => stack.extend(args),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn eval_map_op(op: &str, args: &[ModelVal]) -> ModelVal {

@@ -97,6 +97,8 @@ pub struct EufSolver {
     class_members: Vec<Vec<NodeId>>,
     use_list: Vec<Vec<NodeId>>,
     sig_table: FxHashMap<Sig, NodeId>,
+    /// Application nodes created at decision level > 0, re-indexed into `sig_table` on backtrack.
+    dynamic_apps: Vec<NodeId>,
 
     // Timestamped proof forest: edges[idx] was added at timestamp `idx`.
     edges: Vec<ProofEdge>,
@@ -110,6 +112,7 @@ pub struct EufSolver {
     pending_conflict: Option<Vec<Lit>>,
 
     // Backtracking stack
+    current_level: u32,
     undo_ops: Vec<UndoOp>,
     /// `(decision_level, undo_ops.len())` checkpoints.
     checkpoints: Vec<(u32, usize)>,
@@ -118,6 +121,10 @@ pub struct EufSolver {
 impl EufSolver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_level(&mut self, level: u32) {
+        self.current_level = level;
     }
 
     /// Ensures `term` has a node in EUF (leaf / constant / variable).
@@ -152,16 +159,39 @@ impl EufSolver {
     }
 
     fn attach_app(&mut self, id: NodeId, func: FuncTag, args: Vec<NodeId>) {
-        let rep_args: Vec<NodeId> = args.iter().map(|&a| self.find(a)).collect();
-        for &r in &rep_args {
-            self.use_list[r as usize].push(id);
+        // Insert `id` into `use_list` of every node along each argument's `a -> ... -> find(a)`
+        // chain so `use_list` remains exact across any future backtrack level.
+        let mut rep_args = Vec::with_capacity(args.len());
+        for &a in &args {
+            let mut cur = a;
+            loop {
+                if !self.use_list[cur as usize].contains(&id) {
+                    self.use_list[cur as usize].push(id);
+                }
+                let p = self.parent[cur as usize];
+                if p == cur {
+                    rep_args.push(cur);
+                    break;
+                }
+                cur = p;
+            }
         }
         let sig = Sig { func: func.clone(), args: rep_args };
         self.apps[id as usize] = Some(AppInfo { func, args });
-        if let Some(&existing) = self.sig_table.get(&sig) {
+        if self.current_level > 0 {
+            self.dynamic_apps.push(id);
+        }
+        if let Some(&existing) = self.sig_table.get(&sig)
+            && self.compute_sig(existing) == sig
+        {
             if self.find(existing) != self.find(id) {
+                self.ensure_level(self.current_level);
                 self.merge_internal(id, existing, EdgeReason::Congruence(id, existing));
             }
+        } else if self.current_level > 0 {
+            self.ensure_level(self.current_level);
+            let prev = self.sig_table.insert(sig.clone(), id);
+            self.undo_ops.push(UndoOp::SigUpdate { sig, prev });
         } else {
             self.sig_table.insert(sig, id);
         }
@@ -203,18 +233,21 @@ impl EufSolver {
 
     /// Asserts `a = b` justified by SAT literal `lit` (currently `True`) at `level`.
     pub fn assert_eq(&mut self, a: NodeId, b: NodeId, lit: Lit, level: u32) {
+        self.current_level = level;
         self.ensure_level(level);
         self.merge_internal(a, b, EdgeReason::Direct(lit));
     }
 
     /// Asserts `a = b` justified by external active `True` premises at `level`.
     pub fn assert_external_eq(&mut self, a: NodeId, b: NodeId, premises: Vec<Lit>, level: u32) {
+        self.current_level = level;
         self.ensure_level(level);
         self.merge_internal(a, b, EdgeReason::External(premises));
     }
 
     /// Asserts `a != b` justified by `eq_lit` being `False` at `level`.
     pub fn assert_neq(&mut self, a: NodeId, b: NodeId, eq_lit: Lit, level: u32) {
+        self.current_level = level;
         self.ensure_level(level);
         self.diseqs.push((a, b, eq_lit));
         self.undo_ops.push(UndoOp::DiseqPush);
@@ -251,6 +284,7 @@ impl EufSolver {
 
     /// Undoes all merges and disequalities made strictly above `target_level`.
     pub fn backtrack(&mut self, target_level: u32) {
+        self.current_level = target_level;
         self.pending_conflict = None;
         let mut target_len = self.undo_ops.len();
         while let Some(&(lvl, mark)) = self.checkpoints.last() {
@@ -291,6 +325,32 @@ impl EufSolver {
                 }
                 UndoOp::ConstOwner { root, prev } => {
                     self.const_owner[root as usize] = prev;
+                }
+            }
+        }
+        // Re-index any application nodes created at a higher level so they remain visible
+        // to congruence closure at `target_level`.
+        if !self.dynamic_apps.is_empty() {
+            let dyn_apps = self.dynamic_apps.clone();
+            for app_node in dyn_apps {
+                let sig = self.compute_sig(app_node);
+                if let Some(&existing) = self.sig_table.get(&sig)
+                    && self.compute_sig(existing) == sig
+                {
+                    if self.find(existing) != self.find(app_node) {
+                        self.ensure_level(target_level);
+                        self.merge_internal(
+                            app_node,
+                            existing,
+                            EdgeReason::Congruence(app_node, existing),
+                        );
+                    }
+                } else if target_level > 0 {
+                    self.ensure_level(target_level);
+                    let prev = self.sig_table.insert(sig.clone(), app_node);
+                    self.undo_ops.push(UndoOp::SigUpdate { sig, prev });
+                } else {
+                    self.sig_table.insert(sig, app_node);
                 }
             }
         }
@@ -358,7 +418,9 @@ impl EufSolver {
             // Re-hash every application node whose argument representative just changed.
             for app_node in small_uses {
                 let sig = self.compute_sig(app_node);
-                if let Some(&existing) = self.sig_table.get(&sig) {
+                if let Some(&existing) = self.sig_table.get(&sig)
+                    && self.compute_sig(existing) == sig
+                {
                     if self.find(existing) != self.find(app_node) {
                         queue.push_back((
                             app_node,
