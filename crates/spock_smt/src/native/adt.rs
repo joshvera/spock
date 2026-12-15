@@ -55,6 +55,10 @@ pub enum AdtLemma {
     ImplyEq { premises: Vec<Lit>, lhs: TermId, rhs: TermId },
     /// Expand tester `((_ is C_k) arg)`: `not(tester_lit) \/ (arg = C_k(sel_0(arg), ...))`.
     ExpandTester { tester_lit: Lit, arg: TermId, dt_name: String, ctor_idx: usize },
+    /// Contrapositive congruence on disequal same-constructor applications:
+    /// `lhs = rhs \/ OR_i (a_i != b_i)` so nested array/ADT field disequalities trigger
+    /// extensionality.
+    CtorCongruence { lhs: TermId, rhs: TermId, arg_pairs: Vec<(TermId, TermId)> },
 }
 
 /// Tracks all datatype terms, constructors, selectors, and testers.
@@ -67,6 +71,8 @@ pub struct AdtTheory {
     selector_seen: FxHashSet<TermId>,
     /// Terms for which we have already emitted tester expansion `is_Ck(x) => x = Ck(sel(x)...)`.
     expanded_testers: FxHashSet<(TermId, usize)>,
+    /// Pairs of constructor terms for which `CtorCongruence` has already been emitted.
+    expanded_diseqs: FxHashSet<(TermId, TermId)>,
     /// Terms for which we have already emitted exhaustiveness + mutual exclusion.
     exhaustiveness_done: FxHashSet<TermId>,
 }
@@ -272,6 +278,38 @@ impl AdtTheory {
                     dt_name: t.dt_name.clone(),
                     ctor_idx: t.ctor_idx,
                 });
+            }
+        }
+
+        // 6. Contrapositive constructor congruence on active EUF disequalities:
+        //    if `C_k(a_0, ...) != C_k(b_0, ...)`, emit `C_k(a) = C_k(b) \/ OR_i (a_i != b_i)`
+        //    so field-level disequalities (especially on `Array` fields!) trigger extensionality.
+        for &(a, b, _eq_lit) in euf.active_diseqs() {
+            let ra = euf.find(a);
+            let rb = euf.find(b);
+            if ra == rb {
+                continue;
+            }
+            if let (Some(ca_list), Some(cb_list)) = (class_ctors.get(&ra), class_ctors.get(&rb)) {
+                let ca = &self.ctors[ca_list[0]];
+                let cb = &self.ctors[cb_list[0]];
+                if ca.dt_name == cb.dt_name && ca.ctor_idx == cb.ctor_idx && !ca.args.is_empty() {
+                    let key =
+                        if ca.term <= cb.term { (ca.term, cb.term) } else { (cb.term, ca.term) };
+                    if self.expanded_diseqs.insert(key) {
+                        let arg_pairs = ca
+                            .args
+                            .iter()
+                            .zip(cb.args.iter())
+                            .map(|(&(ta, _), &(tb, _))| (ta, tb))
+                            .collect();
+                        out.push(AdtLemma::CtorCongruence {
+                            lhs: ca.term,
+                            rhs: cb.term,
+                            arg_pairs,
+                        });
+                    }
+                }
             }
         }
 

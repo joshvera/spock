@@ -226,6 +226,10 @@ impl EufSolver {
         &self.class_members[r as usize]
     }
 
+    pub fn active_diseqs(&self) -> &[(NodeId, NodeId, Lit)] {
+        &self.diseqs
+    }
+
     fn ensure_level(&mut self, level: u32) {
         if self.checkpoints.last().is_none_or(|&(l, _)| l < level) {
             self.checkpoints.push((level, self.undo_ops.len()));
@@ -329,11 +333,27 @@ impl EufSolver {
                 }
             }
         }
-        // Re-index any application nodes created at a higher level so they remain visible
-        // to congruence closure at `target_level`.
+        // Re-index any application nodes created at a higher level so both their `use_list`
+        // memberships (which `UndoOp::Merge::truncate` may have trimmed) and their `sig_table`
+        // entries remain exact for congruence closure at `target_level`.
         if !self.dynamic_apps.is_empty() {
             let dyn_apps = self.dynamic_apps.clone();
             for app_node in dyn_apps {
+                if let Some(app) = self.apps[app_node as usize].clone() {
+                    for &a in &app.args {
+                        let mut cur = a;
+                        loop {
+                            if !self.use_list[cur as usize].contains(&app_node) {
+                                self.use_list[cur as usize].push(app_node);
+                            }
+                            let p = self.parent[cur as usize];
+                            if p == cur {
+                                break;
+                            }
+                            cur = p;
+                        }
+                    }
+                }
                 let sig = self.compute_sig(app_node);
                 if let Some(&existing) = self.sig_table.get(&sig)
                     && self.compute_sig(existing) == sig

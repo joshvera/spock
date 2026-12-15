@@ -92,6 +92,8 @@ pub struct LiaSolver {
     undo: Vec<UndoBound>,
     checkpoints: Vec<(u32, usize)>,
     pending_conflict: Option<(Vec<Lit>, bool)>,
+    /// True whenever a bound has been tightened since the last successful Simplex pass.
+    dirty: bool,
 
     /// Maximum Simplex pivots per check call before bailing out (safety net).
     max_pivots: usize,
@@ -310,6 +312,9 @@ impl LiaSolver {
         }
         if !self.is_basic[v] && self.vals[v] < val {
             self.update_non_basic(var, val);
+            self.dirty = true;
+        } else if self.is_basic[v] && self.vals[v] < val {
+            self.dirty = true;
         }
     }
 
@@ -347,6 +352,9 @@ impl LiaSolver {
         }
         if !self.is_basic[v] && self.vals[v] > val {
             self.update_non_basic(var, val);
+            self.dirty = true;
+        } else if self.is_basic[v] && self.vals[v] > val {
+            self.dirty = true;
         }
     }
 
@@ -362,6 +370,9 @@ impl LiaSolver {
                 break;
             }
         }
+        if self.undo.len() > target_len {
+            self.dirty = true;
+        }
         while self.undo.len() > target_len {
             match self.undo.pop().unwrap() {
                 UndoBound::Lower { var, prev } => self.lower[var as usize] = prev,
@@ -374,6 +385,10 @@ impl LiaSolver {
     pub fn check(&mut self, check_integers: bool) -> Result<ArithCheck, String> {
         if let Some((clause, is_gcd)) = self.pending_conflict.take() {
             return Ok(ArithCheck::Conflict { clause, is_gcd });
+        }
+
+        if !self.dirty && !check_integers {
+            return Ok(ArithCheck::Consistent);
         }
 
         // Phase 1: LRA Simplex with Bland's rule.
@@ -404,6 +419,7 @@ impl LiaSolver {
                 }
             }
         }
+        self.dirty = false;
 
         if !check_integers {
             return Ok(ArithCheck::Consistent);

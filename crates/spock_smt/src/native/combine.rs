@@ -12,7 +12,7 @@ use crate::native::lia::{ArithCheck, ArithVar, LiaSolver};
 use crate::native::model::{Model, ModelVal};
 use crate::native::proof::{ProofTrace, TheoryLemmaKind};
 use crate::native::quant::{
-    QuantTheory, eval_under_model_for_mbqi, model_val_to_term, substitute,
+    QuantTheory, eval_under_model_for_mbqi, model_val_to_term, simplify_quantifier_der, substitute,
     try_expand_finite_quantifier,
 };
 use crate::native::rational::{BigInt, BigRat};
@@ -730,6 +730,12 @@ impl<'a> CombinedTheory<'a> {
                 return out;
             }
             Term::Forall { vars, body, patterns } => {
+                let (vars, body) = simplify_quantifier_der(self.arena, true, &vars, body);
+                if vars.is_empty() {
+                    let lit = self.encode_bool(body, sink);
+                    self.term_to_lit.insert(term, lit);
+                    return lit;
+                }
                 if let Some(expanded) = try_expand_finite_quantifier(self.arena, true, &vars, body)
                 {
                     let lit = self.encode_bool(expanded, sink);
@@ -753,6 +759,12 @@ impl<'a> CombinedTheory<'a> {
                 return out;
             }
             Term::Exists { vars, body, patterns } => {
+                let (vars, body) = simplify_quantifier_der(self.arena, false, &vars, body);
+                if vars.is_empty() {
+                    let lit = self.encode_bool(body, sink);
+                    self.term_to_lit.insert(term, lit);
+                    return lit;
+                }
                 if let Some(expanded) = try_expand_finite_quantifier(self.arena, false, &vars, body)
                 {
                     let lit = self.encode_bool(expanded, sink);
@@ -1119,6 +1131,15 @@ impl<'a> CombinedTheory<'a> {
                         AdtTheory::build_ctor_from_selectors(self.arena, &dt_name, ctor_idx, arg);
                     let eq = self.encode_eq(arg, ctor_term, sink);
                     sink.add_clause(vec![tester_lit.not(), eq], TheoryLemmaKind::Adt);
+                }
+                AdtLemma::CtorCongruence { lhs, rhs, arg_pairs } => {
+                    let eq_top = self.encode_eq(lhs, rhs, sink);
+                    let mut clause = Vec::with_capacity(arg_pairs.len() + 1);
+                    clause.push(eq_top);
+                    for (a, b) in arg_pairs {
+                        clause.push(self.encode_eq(a, b, sink).not());
+                    }
+                    sink.add_clause(clause, TheoryLemmaKind::Adt);
                 }
             }
         }
@@ -1904,26 +1925,135 @@ fn solve_assertions_inner(
 
 /// Extracts `(arr_term, rhs_term)` from a pointwise array definition
 /// `(= (select arr x) rhs)` or `(= rhs (select arr x))` where `arr` does not mention `x`.
+/// Simplifies top-level inner `Exists`/`Forall` via linear DER so comprehensions like
+/// `{ x * 2 for x in 0..=300 }` become quantifier-free `ModelVal::Lambda` definitions!
 fn extract_pointwise_array_def(
-    arena: &TermArena,
+    arena: &mut TermArena,
     body: TermId,
     vname: &str,
 ) -> Option<(TermId, TermId)> {
-    let Term::Eq(lhs, rhs) = arena.term(body).clone() else {
-        return None;
+    let extract_eq_pair = |arena: &TermArena, eq_term: TermId| -> Option<(TermId, TermId)> {
+        let Term::Eq(lhs, rhs) = arena.term(eq_term).clone() else {
+            return None;
+        };
+        let check = |sel_side: TermId, val_side: TermId| -> Option<(TermId, TermId)> {
+            if let Term::Select(arr, idx) = arena.term(sel_side).clone()
+                && let Term::Var { name, .. } = arena.term(idx)
+                && name == vname
+                && !crate::native::model::term_contains_var(arena, arr, vname)
+            {
+                return Some((arr, val_side));
+            }
+            None
+        };
+        check(lhs, rhs).or_else(|| check(rhs, lhs))
     };
-    let check = |sel_side: TermId, val_side: TermId| -> Option<(TermId, TermId)> {
-        if let Term::Select(arr, idx) = arena.term(sel_side).clone()
-            && let Term::Var { name, .. } = arena.term(idx)
-            && name == vname
-            && !crate::native::model::term_contains_var(arena, arr, vname)
-            && !term_has_quantifier(arena, val_side)
-        {
-            return Some((arr, val_side));
+
+    // Case 1: direct `(= (select arr x) rhs)`.
+    if let Some((arr, val_side)) = extract_eq_pair(arena, body) {
+        let simplified = simplify_inner_quants_der(arena, val_side, 0);
+        if !term_has_quantifier(arena, simplified) {
+            return Some((arr, simplified));
         }
-        None
-    };
-    check(lhs, rhs).or_else(|| check(rhs, lhs))
+        return None;
+    }
+
+    // Case 2: map-comprehension guarded pair
+    // `(and (=> cond (= (select arr x) then_val)) (=> (not cond) (= (select arr x) else_val)))`.
+    if let Term::And(args) = arena.term(body).clone()
+        && args.len() == 2
+        && let (Term::Implies(c1, e1), Term::Implies(c2, e2)) =
+            (arena.term(args[0]).clone(), arena.term(args[1]).clone())
+        && let (Some((arr1, v1)), Some((arr2, v2))) =
+            (extract_eq_pair(arena, e1), extract_eq_pair(arena, e2))
+        && arr1 == arr2
+    {
+        let (cond, t_val, f_val) = if matches!(arena.term(c2), Term::Not(inner) if *inner == c1) {
+            (c1, v1, v2)
+        } else if matches!(arena.term(c1), Term::Not(inner) if *inner == c2) {
+            (c2, v2, v1)
+        } else {
+            return None;
+        };
+        let sc = simplify_inner_quants_der(arena, cond, 0);
+        let st = simplify_inner_quants_der(arena, t_val, 0);
+        let sf = simplify_inner_quants_der(arena, f_val, 0);
+        if !term_has_quantifier(arena, sc)
+            && !term_has_quantifier(arena, st)
+            && !term_has_quantifier(arena, sf)
+        {
+            return Some((arr1, arena.mk_ite(sc, st, sf)));
+        }
+    }
+
+    None
+}
+
+fn simplify_inner_quants_der(arena: &mut TermArena, term: TermId, depth: usize) -> TermId {
+    if depth > 16 {
+        return term;
+    }
+    match arena.term(term).clone() {
+        Term::Exists { vars, body, .. } => {
+            let b = simplify_inner_quants_der(arena, body, depth + 1);
+            let (rem, nb) = simplify_quantifier_der(arena, false, &vars, b);
+            if rem.is_empty() { nb } else { term }
+        }
+        Term::Forall { vars, body, .. } => {
+            let b = simplify_inner_quants_der(arena, body, depth + 1);
+            let (rem, nb) = simplify_quantifier_der(arena, true, &vars, b);
+            if rem.is_empty() { nb } else { term }
+        }
+        Term::Not(a) => {
+            let sa = simplify_inner_quants_der(arena, a, depth + 1);
+            if sa == a { term } else { arena.mk_not(sa) }
+        }
+        Term::And(args) => {
+            let mut changed = false;
+            let sargs: Vec<TermId> = args
+                .into_iter()
+                .map(|a| {
+                    let sa = simplify_inner_quants_der(arena, a, depth + 1);
+                    if sa != a {
+                        changed = true;
+                    }
+                    sa
+                })
+                .collect();
+            if changed { arena.mk_and(sargs) } else { term }
+        }
+        Term::Or(args) => {
+            let mut changed = false;
+            let sargs: Vec<TermId> = args
+                .into_iter()
+                .map(|a| {
+                    let sa = simplify_inner_quants_der(arena, a, depth + 1);
+                    if sa != a {
+                        changed = true;
+                    }
+                    sa
+                })
+                .collect();
+            if changed { arena.mk_or(sargs) } else { term }
+        }
+        Term::Implies(a, b) => {
+            let sa = simplify_inner_quants_der(arena, a, depth + 1);
+            let sb = simplify_inner_quants_der(arena, b, depth + 1);
+            if sa == a && sb == b { term } else { arena.mk_implies(sa, sb) }
+        }
+        Term::Ite(c, t, f) => {
+            let sc = simplify_inner_quants_der(arena, c, depth + 1);
+            let st = simplify_inner_quants_der(arena, t, depth + 1);
+            let sf = simplify_inner_quants_der(arena, f, depth + 1);
+            if sc == c && st == t && sf == f { term } else { arena.mk_ite(sc, st, sf) }
+        }
+        Term::Eq(a, b) => {
+            let sa = simplify_inner_quants_der(arena, a, depth + 1);
+            let sb = simplify_inner_quants_der(arena, b, depth + 1);
+            if sa == a && sb == b { term } else { arena.mk_eq(sa, sb) }
+        }
+        _ => term,
+    }
 }
 
 fn term_has_quantifier(arena: &TermArena, t: TermId) -> bool {

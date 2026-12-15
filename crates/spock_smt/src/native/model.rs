@@ -613,6 +613,16 @@ impl Model {
                 );
                 Sexp::List(v)
             }
+            Term::IntDiv(a, b) => Sexp::List(vec![
+                Sexp::Atom("div".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, bound_sexp, depth + 1),
+            ]),
+            Term::IntMod(a, b) => Sexp::List(vec![
+                Sexp::Atom("mod".to_owned()),
+                self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
+                self.term_to_lambda_sexp(arena, b, bound_var, bound_sexp, depth + 1),
+            ]),
             Term::Lt(a, b) => Sexp::List(vec![
                 Sexp::Atom("<".to_owned()),
                 self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1),
@@ -1386,7 +1396,7 @@ impl Model {
 
     fn describe_term_eval(&self, arena: &TermArena, term: TermId, depth: usize) -> String {
         let v = self.eval(arena, term);
-        if depth >= 3 {
+        if depth >= 5 {
             return format!("{:?}={v:?}", arena.term(term));
         }
         match arena.term(term) {

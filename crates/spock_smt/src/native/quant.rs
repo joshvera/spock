@@ -674,6 +674,7 @@ impl QuantTheory {
         // Index all ground terms currently registered in EUF by sort and by head operator.
         let mut ground_by_sort: FxHashMap<SortId, Vec<TermId>> = FxHashMap::default();
         let mut ground_selects: Vec<TermId> = Vec::new();
+        let mut ground_stores: Vec<TermId> = Vec::new();
         let mut ground_seq_nths: Vec<TermId> = Vec::new();
         let mut ground_apps: FxHashMap<String, Vec<TermId>> = FxHashMap::default();
         let mut ground_testers: FxHashMap<String, Vec<TermId>> = FxHashMap::default();
@@ -693,6 +694,7 @@ impl QuantTheory {
             }
             match arena.term(tid) {
                 Term::Select(_, _) => ground_selects.push(tid),
+                Term::Store(_, _, _) => ground_stores.push(tid),
                 Term::SeqNth(_, _) => ground_seq_nths.push(tid),
                 Term::App { func, .. } => {
                     ground_apps.entry(func.clone()).or_default().push(tid);
@@ -723,6 +725,7 @@ impl QuantTheory {
                         arena,
                         pat,
                         &ground_selects,
+                        &ground_stores,
                         &ground_seq_nths,
                         &ground_apps,
                         &ground_testers,
@@ -1412,6 +1415,28 @@ fn mbqi_subst_rec(
                 arena.intern_term(qterm, arena.bool_sort)
             }
         }
+        Term::Lambda { vars, body, sort: lsort } => {
+            let bound_names: FxHashSet<&str> = bound_vars.keys().map(String::as_str).collect();
+            let mut free_vars = FxHashSet::default();
+            collect_free_bound_vars(arena, term, &bound_names, &mut free_vars);
+            if free_vars.is_empty() {
+                let val = model.eval(arena, term);
+                if let Some(t) =
+                    model_val_to_term_in_mbqi(arena, &val, lsort, model, uninterp_reps)
+                {
+                    return Some(t);
+                }
+            }
+            let mut inner_bound = bound_vars.clone();
+            for (vname, vsort) in &vars {
+                let vt = arena.mk_var(vname.clone(), *vsort);
+                inner_bound.insert(vname.clone(), vt);
+            }
+            let mut sub_memo = FxHashMap::default();
+            let sbody =
+                mbqi_subst_rec(arena, body, model, &inner_bound, uninterp_reps, &mut sub_memo)?;
+            arena.intern_term(Term::Lambda { vars, body: sbody, sort: lsort }, sort)
+        }
         _ => return None, // unsupported terms in MBQI body
     };
     memo.insert(term, out);
@@ -1540,7 +1565,17 @@ fn collect_trigger_cands(
             collect_trigger_cands(arena, *a, var_names, visited, out);
             collect_trigger_cands(arena, *b, var_names, visited, out);
         }
-        Term::Ite(c, th, el) | Term::Store(c, th, el) | Term::SeqExtract(c, th, el) => {
+        Term::Store(a, i, v) => {
+            collect_trigger_cands(arena, *a, var_names, visited, out);
+            collect_trigger_cands(arena, *i, var_names, visited, out);
+            collect_trigger_cands(arena, *v, var_names, visited, out);
+            let mut vars = FxHashSet::default();
+            collect_free_bound_vars(arena, t, var_names, &mut vars);
+            if !vars.is_empty() {
+                out.push((t, vars));
+            }
+        }
+        Term::Ite(c, th, el) | Term::SeqExtract(c, th, el) => {
             collect_trigger_cands(arena, *c, var_names, visited, out);
             collect_trigger_cands(arena, *th, var_names, visited, out);
             collect_trigger_cands(arena, *el, var_names, visited, out);
@@ -1619,10 +1654,12 @@ fn collect_free_bound_vars(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn candidate_ground_terms_for_pattern(
     arena: &TermArena,
     pat: TermId,
     ground_selects: &[TermId],
+    ground_stores: &[TermId],
     ground_seq_nths: &[TermId],
     ground_apps: &FxHashMap<String, Vec<TermId>>,
     ground_testers: &FxHashMap<String, Vec<TermId>>,
@@ -1630,6 +1667,7 @@ fn candidate_ground_terms_for_pattern(
 ) -> Vec<TermId> {
     match arena.term(pat) {
         Term::Select(_, _) => ground_selects.to_vec(),
+        Term::Store(_, _, _) => ground_stores.to_vec(),
         Term::SeqNth(_, _) => ground_seq_nths.to_vec(),
         Term::App { func, .. } => ground_apps.get(func.as_str()).cloned().unwrap_or_default(),
         Term::Tester { ctor, .. } => ground_testers.get(ctor.as_str()).cloned().unwrap_or_default(),
@@ -1698,6 +1736,13 @@ fn ematch_term(
                     results.extend(ematch_term(arena, euf, *pi, *gi, var_names, &e1, false));
                 }
             }
+            (Term::Store(pa, pi, pv), Term::Store(ga, gi, gv)) => {
+                for e1 in ematch_term(arena, euf, *pa, *ga, var_names, env, false) {
+                    for e2 in ematch_term(arena, euf, *pi, *gi, var_names, &e1, false) {
+                        results.extend(ematch_term(arena, euf, *pv, *gv, var_names, &e2, false));
+                    }
+                }
+            }
             (Term::App { func: pf, args: pa, .. }, Term::App { func: gf, args: ga, .. })
                 if pf == gf && pa.len() == ga.len() =>
             {
@@ -1747,6 +1792,200 @@ fn canonical_witness_term(arena: &mut TermArena, sort: SortId) -> Option<TermId>
                 args.push(canonical_witness_term(arena, *fs)?);
             }
             Some(arena.intern_term(Term::App { func: ctor.name.clone(), args, sort }, sort))
+        }
+        _ => None,
+    }
+}
+
+/// Destructive Equality Resolution (DER): eliminates bound variables uniquely determined by
+/// top-level equalities (`forall x. (x = t => P(x))` -> `P(t)`, `exists x. (x = t /\ P(x))` ->
+/// `P(t)`), including single-constructor datatype projections `C(x_0, ..., x_{m-1}) = rhs`.
+pub fn simplify_quantifier_der(
+    arena: &mut TermArena,
+    is_forall: bool,
+    vars: &[(String, SortId)],
+    body: TermId,
+) -> (Vec<(String, SortId)>, TermId) {
+    let mut rem_vars = vars.to_vec();
+    let mut cur_body = body;
+
+    loop {
+        let var_set: FxHashSet<&str> = rem_vars.iter().map(|(n, _)| n.as_str()).collect();
+        let mut eqs: Vec<(TermId, TermId)> = Vec::new();
+
+        if is_forall {
+            let mut cur = cur_body;
+            loop {
+                match arena.term(cur).clone() {
+                    Term::Implies(ant, cons) => {
+                        collect_conj_eqs(arena, ant, &mut eqs);
+                        cur = cons;
+                    }
+                    Term::Not(inner) => {
+                        collect_conj_eqs(arena, inner, &mut eqs);
+                        break;
+                    }
+                    Term::Or(disj) => {
+                        for d in disj {
+                            if let Term::Not(inner) = arena.term(d).clone()
+                                && let Term::Eq(a, b) = arena.term(inner).clone()
+                            {
+                                eqs.push((a, b));
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        } else {
+            collect_conj_eqs(arena, cur_body, &mut eqs);
+        }
+
+        // Expand constructor equalities `C(a_0, ...) = C(b_0, ...)` and single-ctor `C(a_0, ...) = rhs`.
+        let mut idx = 0;
+        while idx < eqs.len() && eqs.len() < 64 {
+            let (a, b) = eqs[idx];
+            idx += 1;
+            match (arena.term(a).clone(), arena.term(b).clone()) {
+                (
+                    Term::App { func: fa, args: aa, .. },
+                    Term::App { func: fb, args: ab, .. },
+                ) if fa == fb
+                    && aa.len() == ab.len()
+                    && arena.ctor_lookup.contains_key(fa.as_str()) =>
+                {
+                    for (xa, xb) in aa.into_iter().zip(ab) {
+                        eqs.push((xa, xb));
+                    }
+                }
+                (Term::App { func: f, args, .. }, _) => {
+                    if let Some((dt_name, ci)) = arena.ctor_lookup.get(f.as_str()).cloned()
+                        && arena.datatypes[&dt_name].ctors.len() == 1
+                    {
+                        let fields = arena.datatypes[&dt_name].ctors[ci].fields.clone();
+                        for (arg, (sel, fsort)) in args.into_iter().zip(fields) {
+                            let sel_b = arena.intern_term(
+                                Term::App { func: sel, args: vec![b], sort: fsort },
+                                fsort,
+                            );
+                            eqs.push((arg, sel_b));
+                        }
+                    }
+                }
+                (_, Term::App { func: f, args, .. }) => {
+                    if let Some((dt_name, ci)) = arena.ctor_lookup.get(f.as_str()).cloned()
+                        && arena.datatypes[&dt_name].ctors.len() == 1
+                    {
+                        let fields = arena.datatypes[&dt_name].ctors[ci].fields.clone();
+                        for (arg, (sel, fsort)) in args.into_iter().zip(fields) {
+                            let sel_a = arena.intern_term(
+                                Term::App { func: sel, args: vec![a], sort: fsort },
+                                fsort,
+                            );
+                            eqs.push((arg, sel_a));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut eliminated: Option<(String, TermId)> = None;
+        for (a, b) in eqs {
+            if let Some(elim) = try_solve_eq_for_bound_var(arena, a, b, &var_set)
+                .or_else(|| try_solve_eq_for_bound_var(arena, b, a, &var_set))
+            {
+                eliminated = Some(elim);
+                break;
+            }
+        }
+
+        let Some((vname, rhs)) = eliminated else {
+            break;
+        };
+        let mut subst = FxHashMap::default();
+        subst.insert(vname.clone(), rhs);
+        cur_body = substitute(arena, cur_body, &subst);
+        rem_vars.retain(|(n, _)| n != &vname);
+        if rem_vars.is_empty() {
+            break;
+        }
+    }
+
+    (rem_vars, cur_body)
+}
+
+fn collect_conj_eqs(arena: &TermArena, term: TermId, out: &mut Vec<(TermId, TermId)>) {
+    let mut conjs = Vec::new();
+    collect_conjuncts(arena, term, &mut conjs);
+    for c in conjs {
+        if let Term::Eq(a, b) = *arena.term(c) {
+            out.push((a, b));
+        }
+    }
+}
+
+/// Solves `lhs == rhs` for a single bound variable `v in var_set` appearing linearly on `lhs`
+/// (and not on `rhs`), returning `(v, solution_term)`:
+/// - `v == rhs` -> `rhs`
+/// - `-v == rhs` -> `-rhs`
+/// - `v + r == rhs` (or `r + v == rhs`) -> `rhs - r`
+/// - `v - r == rhs` -> `rhs + r`; `r - v == rhs` -> `r - rhs`
+/// - `c * v == rhs` (or `v * c == rhs`, nonzero integer const `c`) -> `(div rhs c)`
+///   (substituting `v := (div rhs c)` preserves `c * (div rhs c) == rhs`, i.e. `c | rhs`!).
+fn try_solve_eq_for_bound_var(
+    arena: &mut TermArena,
+    lhs: TermId,
+    rhs: TermId,
+    var_set: &FxHashSet<&str>,
+) -> Option<(String, TermId)> {
+    let sort = arena.term_sort(lhs);
+    match arena.term(lhs).clone() {
+        Term::Var { name, .. }
+            if var_set.contains(name.as_str())
+                && !crate::native::model::term_contains_var(arena, rhs, &name) =>
+        {
+            Some((name, rhs))
+        }
+        Term::Neg(a) => {
+            let neg_rhs = arena.intern_term(Term::Neg(rhs), sort);
+            try_solve_eq_for_bound_var(arena, a, neg_rhs, var_set)
+        }
+        Term::Add(args) if args.len() == 2 => {
+            let (x, y) = (args[0], args[1]);
+            // Try solving for a bound var in `x` (when `y` is independent), or vice versa.
+            let sub_y = arena.intern_term(Term::Sub(vec![rhs, y]), sort);
+            if let Some(res) = try_solve_eq_for_bound_var(arena, x, sub_y, var_set) {
+                return Some(res);
+            }
+            let sub_x = arena.intern_term(Term::Sub(vec![rhs, x]), sort);
+            try_solve_eq_for_bound_var(arena, y, sub_x, var_set)
+        }
+        Term::Sub(args) if args.len() == 2 => {
+            let (x, y) = (args[0], args[1]);
+            let add_y = arena.intern_term(Term::Add(vec![rhs, y]), sort);
+            if let Some(res) = try_solve_eq_for_bound_var(arena, x, add_y, var_set) {
+                return Some(res);
+            }
+            let x_sub_rhs = arena.intern_term(Term::Sub(vec![x, rhs]), sort);
+            try_solve_eq_for_bound_var(arena, y, x_sub_rhs, var_set)
+        }
+        Term::Mul(args) if args.len() == 2 && sort == arena.int_sort => {
+            let (x, y) = (args[0], args[1]);
+            if let Term::IntConst(c) = arena.term(x).clone()
+                && !c.is_zero()
+            {
+                let div_t = arena.intern_term(Term::IntDiv(rhs, x), arena.int_sort);
+                return try_solve_eq_for_bound_var(arena, y, div_t, var_set);
+            }
+            if let Term::IntConst(c) = arena.term(y).clone()
+                && !c.is_zero()
+            {
+                let div_t = arena.intern_term(Term::IntDiv(rhs, y), arena.int_sort);
+                return try_solve_eq_for_bound_var(arena, x, div_t, var_set);
+            }
+            None
         }
         _ => None,
     }

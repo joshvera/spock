@@ -263,6 +263,28 @@ impl ArrayTheory {
                     }
                 }
             }
+            // Upward ROW2: if `select(base, j)` exists on the base of `store(base, i, v)`,
+            // propagate `i = j \/ select(store(base, i, v), j) = select(base, j)` upward so
+            // equalities/models on `store(base, i, v)` never drop keys read from `base`.
+            let base_root = euf.find(st.base_node);
+            if let Some(s_indices) = selects_by_root.get(&base_root) {
+                for &si in s_indices {
+                    let sel = &self.selects[si];
+                    if !euf.are_equal(st.idx_node, sel.idx_node)
+                        && self.row2_done.insert((st.term, sel.idx_term))
+                    {
+                        let st_sel = arena.mk_select(st.term, sel.idx_term);
+                        let base_sel = arena.mk_select(st.base_term, sel.idx_term);
+                        out.push(ArrayLemma::Row2 {
+                            premises: Vec::new(),
+                            idx_a: st.idx_term,
+                            idx_b: sel.idx_term,
+                            val_a: st_sel,
+                            val_b: base_sel,
+                        });
+                    }
+                }
+            }
         }
 
         // 3. Const-Array (unconditional): `select(((as const ...) v), j) = v`.
@@ -348,22 +370,81 @@ impl ArrayTheory {
             }
         }
 
-        // 4. Map-Array (unconditional): `select(((_ map op) a_1 ... a_k), j) = op(...)`.
-        for ma in &self.maps {
-            let ma_root = euf.find(ma.node);
-            if let Some(s_indices) = selects_by_root.get(&ma_root) {
-                for &si in s_indices {
-                    let sel = &self.selects[si];
-                    if self.map_done.insert((ma.term, sel.idx_term)) {
-                        let ma_sel = arena.mk_select(ma.term, sel.idx_term);
+        // 3d. MapArray == Const-Array: probe every ground key `k` of the array's key sort present
+        //     in EUF so `((_ map or) a b) = const(true)` or `((_ map and) a b) = const(false)` is
+        //     checked at every known ground key `k`.
+        if !self.maps.is_empty() && !self.consts.is_empty() {
+            let mut key_terms_by_sort: FxHashMap<crate::native::ast::SortId, Vec<TermId>> =
+                FxHashMap::default();
+            for ma in &self.maps {
+                let ma_root = euf.find(ma.node);
+                let has_const_in_class =
+                    self.consts.iter().any(|ca| euf.find(ca.node) == ma_root);
+                if !has_const_in_class {
+                    continue;
+                }
+                let Sort::Array(key_sort, _) = *arena.sort(arena.term_sort(ma.term)) else {
+                    continue;
+                };
+                let keys = key_terms_by_sort.entry(key_sort).or_insert_with(|| {
+                    let mut ks = Vec::new();
+                    for tid_raw in 0..arena.num_terms() {
+                        let tid = TermId(tid_raw as u32);
+                        if arena.term_sort(tid) == key_sort && euf.node_of(tid).is_some() {
+                            ks.push(tid);
+                        }
+                    }
+                    ks
+                });
+                for &k in keys.iter() {
+                    if self.map_done.insert((ma.term, k)) {
+                        let ma_sel = arena.mk_select(ma.term, k);
                         let arg_sels: Vec<TermId> =
-                            ma.args.iter().map(|&a| arena.mk_select(a, sel.idx_term)).collect();
+                            ma.args.iter().map(|&a| arena.mk_select(a, k)).collect();
                         if let Some(rhs) = build_map_op(arena, &ma.op, arg_sels) {
                             out.push(ArrayLemma::MapEval {
                                 premises: Vec::new(),
                                 sel_map: ma_sel,
                                 rhs,
                             });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Map-Array (unconditional): `select(((_ map op) a_1 ... a_k), j) = op(...)`,
+        //    both downward (from `select(map, j)`) and upward (from `select(a_r, j)` on any arg).
+        for ma in &self.maps {
+            let ma_root = euf.find(ma.node);
+            let mut candidate_roots = Vec::with_capacity(1 + ma.args.len());
+            candidate_roots.push(ma_root);
+            for &arg_t in &ma.args {
+                if let Some(an) = euf.node_of(arg_t) {
+                    let r = euf.find(an);
+                    if !candidate_roots.contains(&r) {
+                        candidate_roots.push(r);
+                    }
+                }
+            }
+            for root in candidate_roots {
+                if let Some(s_indices) = selects_by_root.get(&root) {
+                    for &si in s_indices {
+                        let sel = &self.selects[si];
+                        if self.map_done.insert((ma.term, sel.idx_term)) {
+                            let ma_sel = arena.mk_select(ma.term, sel.idx_term);
+                            let arg_sels: Vec<TermId> = ma
+                                .args
+                                .iter()
+                                .map(|&a| arena.mk_select(a, sel.idx_term))
+                                .collect();
+                            if let Some(rhs) = build_map_op(arena, &ma.op, arg_sels) {
+                                out.push(ArrayLemma::MapEval {
+                                    premises: Vec::new(),
+                                    sel_map: ma_sel,
+                                    rhs,
+                                });
+                            }
                         }
                     }
                 }

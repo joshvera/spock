@@ -275,12 +275,12 @@ impl Encoded<'_> {
 
 /// Encodes `program` into typed SMT-LIB2 targeting `solver`.
 ///
-/// When targeting `cvc5` or `native`, avoids Z3-only extensions (`(_ map ...)` and `(lambda ...)`) by
+/// When targeting `cvc5`, avoids Z3-only extensions (`(_ map ...)` and `(lambda ...)`) by
 /// emitting standard SMT-LIB2 Skolem arrays with pointwise `forall` axioms.
 pub fn encode_for(program: &Program, solver: crate::Solver) -> Result<Encoded<'_>, EncodeError> {
     bitvec_eligibility(program)?;
     probability_eligibility(program)?;
-    let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5 | crate::Solver::Native));
+    let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5));
     enc.run()
 }
 
