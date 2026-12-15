@@ -353,8 +353,7 @@ impl Model {
                     model.var_vals.insert(name.clone(), val);
                 }
                 Term::App { func, args, .. }
-                    if !arena.ctor_lookup.contains_key(func.as_str())
-                        && !arena.selector_lookup.contains_key(func.as_str()) =>
+                    if !arena.ctor_lookup.contains_key(func.as_str()) =>
                 {
                     let arg_vals: Vec<ModelVal> = args
                         .iter()
@@ -1160,7 +1159,22 @@ impl Model {
                 let va = self.eval_rat_env(arena, *a, env);
                 let vb = self.eval_rat_env(arena, *b, env);
                 if vb.is_zero() {
-                    self.term_vals.get(&term).cloned().unwrap_or(ModelVal::Real(BigRat::ZERO))
+                    self.term_vals
+                        .get(&term)
+                        .cloned()
+                        .or_else(|| {
+                            self.term_vals.iter().find_map(|(&tid, val)| {
+                                if let Term::RealDiv(ta, tb) = *arena.term(tid)
+                                    && self.eval_rat_env(arena, ta, env) == va
+                                    && self.eval_rat_env(arena, tb, env).is_zero()
+                                {
+                                    Some(val.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or(ModelVal::Real(BigRat::ZERO))
                 } else {
                     ModelVal::Real(va.div_ref(&vb))
                 }
@@ -1169,7 +1183,22 @@ impl Model {
                 let va = self.eval_int_env(arena, *a, env);
                 let vb = self.eval_int_env(arena, *b, env);
                 if vb.is_zero() {
-                    self.term_vals.get(&term).cloned().unwrap_or(ModelVal::Int(BigInt::ZERO))
+                    self.term_vals
+                        .get(&term)
+                        .cloned()
+                        .or_else(|| {
+                            self.term_vals.iter().find_map(|(&tid, val)| {
+                                if let Term::IntDiv(ta, tb) = *arena.term(tid)
+                                    && self.eval_int_env(arena, ta, env) == va
+                                    && self.eval_int_env(arena, tb, env).is_zero()
+                                {
+                                    Some(val.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or(ModelVal::Int(BigInt::ZERO))
                 } else {
                     ModelVal::Int(va.div_rem_euclid(&vb).0)
                 }
@@ -1178,7 +1207,22 @@ impl Model {
                 let va = self.eval_int_env(arena, *a, env);
                 let vb = self.eval_int_env(arena, *b, env);
                 if vb.is_zero() {
-                    self.term_vals.get(&term).cloned().unwrap_or(ModelVal::Int(BigInt::ZERO))
+                    self.term_vals
+                        .get(&term)
+                        .cloned()
+                        .or_else(|| {
+                            self.term_vals.iter().find_map(|(&tid, val)| {
+                                if let Term::IntMod(ta, tb) = *arena.term(tid)
+                                    && self.eval_int_env(arena, ta, env) == va
+                                    && self.eval_int_env(arena, tb, env).is_zero()
+                                {
+                                    Some(val.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or(ModelVal::Int(BigInt::ZERO))
                 } else {
                     ModelVal::Int(va.div_rem_euclid(&vb).1)
                 }

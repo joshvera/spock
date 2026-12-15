@@ -13,8 +13,9 @@ use crate::native::model::{Model, ModelVal};
 use crate::native::proof::{ProofTrace, TheoryLemmaKind};
 use crate::native::quant::{
     QuantTheory, eval_under_model_for_mbqi, extract_array_finite_support,
-    extract_finite_member_domain, model_val_to_term, simplify_quantifier_der,
-    simplify_quantifier_der_with_supports, substitute, try_expand_finite_quantifier,
+    extract_finite_member_domain, extract_guarded_finite_member_domain, model_val_to_term,
+    simplify_quantifier_der, simplify_quantifier_der_with_supports, substitute,
+    try_expand_finite_quantifier,
 };
 use crate::native::rational::{BigInt, BigRat};
 use crate::native::sat::{CdclResult, CdclT, ResourceBudget, SatContext, TheoryAction, TheorySolver};
@@ -212,6 +213,45 @@ impl<'a> CombinedTheory<'a> {
                 clause.push(eq);
             }
             sink.add_clause(clause, TheoryLemmaKind::LiaGcd);
+        }
+    }
+
+    /// For every registered `select(arr, idx)` where `arr` has a provable finite boolean support
+    /// `{e_1, ..., e_k}` (e.g. from `(assert (typeok s_1))`), emits the universally valid clause:
+    ///   `select(arr, idx) => (idx = e_1 \/ ... \/ idx = e_k)`.
+    /// This immediately exposes finite membership domains (like `p in self.corr` in `bcast_byz`)
+    /// to EUF congruence and array read-over-write at decision level 1!
+    fn emit_finite_support_selects<S: ClauseSink>(
+        &mut self,
+        known_supports: &FxHashMap<TermId, Vec<TermId>>,
+        sink: &mut S,
+    ) {
+        if known_supports.is_empty() {
+            return;
+        }
+        let mut to_emit: Vec<(TermId, TermId, Vec<TermId>)> = Vec::new();
+        for sel in &self.arrays.selects {
+            if self.arena.term_sort(sel.term) != self.arena.bool_sort {
+                continue;
+            }
+            if matches!(self.arena.term(sel.idx_term), Term::IntConst(_) | Term::BoolConst(_)) {
+                continue;
+            }
+            if let Some(elems) = known_supports.get(&sel.arr_term)
+                && elems.len() <= 16
+            {
+                to_emit.push((sel.term, sel.idx_term, elems.clone()));
+            }
+        }
+        for (sel_term, idx_term, elems) in to_emit {
+            let sel_lit = self.encode_bool(sel_term, sink);
+            let mut clause = Vec::with_capacity(1 + elems.len());
+            clause.push(sel_lit.not());
+            for e in elems {
+                let eq = self.encode_eq(idx_term, e, sink);
+                clause.push(eq);
+            }
+            sink.add_clause(clause, TheoryLemmaKind::Axiom);
         }
     }
 
@@ -513,29 +553,53 @@ impl<'a> CombinedTheory<'a> {
                 if vars.len() == 1 {
                     let body = simplify_inner_quants_der(self.arena, body, 0);
                     let (vname, vsort) = vars[0].clone();
-                    // If `(lambda ((x K)) (or (= x e_1) ... (= x e_k)))` is a finite set
-                    // comprehension, equate it directly to the quantifier-free store chain
-                    // `(store ... (store ((as const (Array K Bool)) false) e_1 true) ... e_k true)`!
+                    // If `(lambda ((x K)) (or (and c_1 (= x e_1)) ... (and c_k (= x e_k))))`
+                    // is a (possibly guarded) finite set comprehension, equate it directly to the
+                    // quantifier-free store/ite chain over `((as const (Array K Bool)) false)`!
                     let mut vset = FxHashSet::default();
                     vset.insert(vname.as_str());
-                    if self.arena.term_sort(body) == self.arena.bool_sort
-                        && let Some((_, elems)) =
+                    if self.arena.term_sort(body) == self.arena.bool_sort {
+                        if let Some((_, elems)) =
                             extract_finite_member_domain(self.arena, body, &vset)
-                    {
-                        let lam_sort = self.arena.term_sort(term);
-                        let f_term = self.arena.false_term;
-                        let t_term = self.arena.true_term;
-                        let mut acc = self.arena.intern_term(
-                            Term::ConstArray { sort: lam_sort, value: f_term },
-                            lam_sort,
-                        );
-                        for e in elems {
-                            acc = self.arena.mk_store(acc, e, t_term);
+                        {
+                            let lam_sort = self.arena.term_sort(term);
+                            let f_term = self.arena.false_term;
+                            let t_term = self.arena.true_term;
+                            let mut acc = self.arena.intern_term(
+                                Term::ConstArray { sort: lam_sort, value: f_term },
+                                lam_sort,
+                            );
+                            for e in elems {
+                                acc = self.arena.mk_store(acc, e, t_term);
+                            }
+                            let eq = self.encode_eq(term, acc, sink);
+                            sink.add_clause(vec![eq], TheoryLemmaKind::Axiom);
+                            self.quant.register_lambda(term, n, vname, body);
+                            return n;
                         }
-                        let eq = self.encode_eq(term, acc, sink);
-                        sink.add_clause(vec![eq], TheoryLemmaKind::Axiom);
-                        self.quant.register_lambda(term, n, vname, body);
-                        return n;
+                        if let Some(guarded) =
+                            extract_guarded_finite_member_domain(self.arena, body, &vname)
+                        {
+                            let lam_sort = self.arena.term_sort(term);
+                            let f_term = self.arena.false_term;
+                            let t_term = self.arena.true_term;
+                            let mut acc = self.arena.intern_term(
+                                Term::ConstArray { sort: lam_sort, value: f_term },
+                                lam_sort,
+                            );
+                            for (g, e) in guarded {
+                                if g == self.arena.true_term {
+                                    acc = self.arena.mk_store(acc, e, t_term);
+                                } else {
+                                    let with_e = self.arena.mk_store(acc, e, t_term);
+                                    acc = self.arena.mk_ite(g, with_e, acc);
+                                }
+                            }
+                            let eq = self.encode_eq(term, acc, sink);
+                            sink.add_clause(vec![eq], TheoryLemmaKind::Axiom);
+                            self.quant.register_lambda(term, n, vname, body);
+                            return n;
+                        }
                     }
                     // Axiomatize single-arg lambda as `(forall ((x S)) (= (select lam x) body))`
                     // so E-matching, finite-domain expansion, and MBQI all verify it cleanly!
@@ -1009,12 +1073,15 @@ impl<'a> CombinedTheory<'a> {
                 {
                     let fields = dt.ctors[ctor_idx].fields.clone();
                     for ((sel_name, sel_sort), &arg_t) in fields.iter().zip(args.iter()) {
-                        let sel_t = self.arena.intern_term(
-                            Term::App { func: sel_name.clone(), args: vec![a], sort: *sel_sort },
-                            *sel_sort,
-                        );
-                        let feq = self.encode_eq(sel_t, arg_t, sink);
-                        sink.add_clause(vec![out.not(), feq], TheoryLemmaKind::Adt);
+                        if matches!(self.arena.sort(*sel_sort), Sort::Array(_, _)) {
+                            continue;
+                        }
+                        let key =
+                            Term::App { func: sel_name.clone(), args: vec![a], sort: *sel_sort };
+                        if let Some(sel_t) = self.arena.lookup_term(&key) {
+                            let feq = self.encode_eq(sel_t, arg_t, sink);
+                            sink.add_clause(vec![out.not(), feq], TheoryLemmaKind::Adt);
+                        }
                     }
                 }
             }
@@ -1028,12 +1095,15 @@ impl<'a> CombinedTheory<'a> {
                 {
                     let fields = dt.ctors[ctor_idx].fields.clone();
                     for ((sel_name, sel_sort), &arg_t) in fields.iter().zip(args.iter()) {
-                        let sel_t = self.arena.intern_term(
-                            Term::App { func: sel_name.clone(), args: vec![b], sort: *sel_sort },
-                            *sel_sort,
-                        );
-                        let feq = self.encode_eq(sel_t, arg_t, sink);
-                        sink.add_clause(vec![out.not(), feq], TheoryLemmaKind::Adt);
+                        if matches!(self.arena.sort(*sel_sort), Sort::Array(_, _)) {
+                            continue;
+                        }
+                        let key =
+                            Term::App { func: sel_name.clone(), args: vec![b], sort: *sel_sort };
+                        if let Some(sel_t) = self.arena.lookup_term(&key) {
+                            let feq = self.encode_eq(sel_t, arg_t, sink);
+                            sink.add_clause(vec![out.not(), feq], TheoryLemmaKind::Adt);
+                        }
                     }
                 }
             }
@@ -1618,8 +1688,13 @@ impl TheorySolver for CombinedTheory<'_> {
         }
 
         // 4. Arrays (ROW1, ROW2, Const, Map, Extensionality).
-        let arr_lemmas = self.arrays.check(self.arena, &self.euf, |l| ctx.value(l));
-        if !arr_lemmas.is_empty() {
+        //    Loop if a batch of eager-folded ROW1/ROW2 lemmas were already satisfied so they
+        //    can never shadow Extensionality!
+        loop {
+            let arr_lemmas = self.arrays.check(self.arena, &self.euf, |l| ctx.value(l));
+            if arr_lemmas.is_empty() {
+                break;
+            }
             let mut sink = DynamicSink { ctx, lemmas: Vec::new() };
             self.materialize_array_lemmas(arr_lemmas, &mut sink);
             all_lemmas.extend(sink.lemmas);
@@ -1749,6 +1824,7 @@ fn solve_assertions_inner(
                 sink.add_clause(vec![lit], TheoryLemmaKind::Axiom);
             }
             theory.emit_bounded_int_domains(&mut sink);
+            theory.emit_finite_support_selects(&known_supports, &mut sink);
         }
 
         match sat.solve(&mut theory) {

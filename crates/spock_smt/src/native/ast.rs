@@ -278,6 +278,11 @@ impl TermArena {
         self.datatypes.insert(dt_name, def);
     }
 
+    /// Returns the existing `TermId` if `term` is already interned, without allocating a new term.
+    pub fn lookup_term(&self, term: &Term) -> Option<TermId> {
+        self.term_map.get(term).copied()
+    }
+
     pub fn intern_term(&mut self, term: Term, sort: SortId) -> TermId {
         if let Some(&id) = self.term_map.get(&term) {
             return id;

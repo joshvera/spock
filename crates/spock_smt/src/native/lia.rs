@@ -422,7 +422,7 @@ impl LiaSolver {
                     if pivots > self.max_pivots {
                         return Err("simplex pivot limit exceeded".to_owned());
                     }
-                    if pivots & 31 == 0
+                    if pivots & 7 == 0
                         && let Some(b) = budget
                         && b.is_exhausted(0)
                     {
@@ -591,20 +591,46 @@ impl LiaSolver {
                 // `0 >= 1` under active bounds -> direct integer conflict!
                 return Some(ArithCheck::Conflict { clause: premises, is_gcd: true });
             }
-            // Scale by LCM of denominators so coefficients are clean integers.
+            // Scale by LCM of denominators so coefficients are clean integers, and refuse
+            // cuts whose scaled coefficients overflow `i64` (prevents exponential BigInt blowup
+            // from iterated cuts on nonlinear tangent planes).
             let mut lcm_den = rhs.den().clone();
+            if lcm_den.to_i64().is_none() || lhs_terms.len() > 24 {
+                continue;
+            }
+            let mut overflow = false;
             for (_, c) in &lhs_terms {
                 let d = c.den();
                 if !d.is_one() {
                     let g = lcm_den.gcd(d);
                     let (q, _) = lcm_den.div_rem(&g);
                     lcm_den = q.mul_ref(d);
+                    if lcm_den.to_i64().is_none() {
+                        overflow = true;
+                        break;
+                    }
                 }
             }
+            if overflow {
+                continue;
+            }
             let scale = BigRat::from_bigint(lcm_den);
-            let scaled_terms: Vec<(ArithVar, BigRat)> =
-                lhs_terms.into_iter().map(|(v, c)| (v, c.mul_ref(&scale))).collect();
             let scaled_rhs = rhs.mul_ref(&scale);
+            if scaled_rhs.num().to_i64().is_none() {
+                continue;
+            }
+            let mut scaled_terms = Vec::with_capacity(lhs_terms.len());
+            for (v, c) in lhs_terms {
+                let sc = c.mul_ref(&scale);
+                if sc.num().to_i64().is_none() {
+                    overflow = true;
+                    break;
+                }
+                scaled_terms.push((v, sc));
+            }
+            if overflow {
+                continue;
+            }
             return Some(ArithCheck::GomoryCut { premises, terms: scaled_terms, rhs: scaled_rhs });
         }
         None

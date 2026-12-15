@@ -2184,6 +2184,81 @@ fn collect_conj_eqs(arena: &TermArena, term: TermId, out: &mut Vec<(TermId, Term
 /// - `(ite (= v e_1) true (ite (= v e_2) true ... false))`
 ///
 /// Returns `Some((v_name, [e_1, ..., e_k]))` when none of the `e_i` mention `v_name`.
+/// Recognizes a guarded finite set comprehension over bound variable `vname`:
+/// `(or (and c_1 (= vname e_1)) ... (and c_k (= vname e_k)))` (with optional unguarded `(= vname e_i)`).
+/// Returns `Some(vec![(guard_i, elem_i)])` when `k <= 32` and none of `guard_i`/`elem_i` mention `vname`.
+pub(crate) fn extract_guarded_finite_member_domain(
+    arena: &mut TermArena,
+    term: TermId,
+    vname: &str,
+) -> Option<Vec<(TermId, TermId)>> {
+    let mut out: Vec<(TermId, TermId)> = Vec::new();
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        match arena.term(cur).clone() {
+            Term::BoolConst(false) => {}
+            Term::Or(args) => stack.extend(args),
+            Term::Eq(a, b) => {
+                let elem = match (arena.term(a), arena.term(b)) {
+                    (Term::Var { name, .. }, _)
+                        if name == vname
+                            && !crate::native::model::term_contains_var(arena, b, vname) =>
+                    {
+                        b
+                    }
+                    (_, Term::Var { name, .. })
+                        if name == vname
+                            && !crate::native::model::term_contains_var(arena, a, vname) =>
+                    {
+                        a
+                    }
+                    _ => return None,
+                };
+                out.push((arena.true_term, elem));
+            }
+            Term::And(args) => {
+                let mut elem: Option<TermId> = None;
+                let mut guards: Vec<TermId> = Vec::new();
+                for a in args {
+                    if elem.is_none()
+                        && let Term::Eq(l, r) = *arena.term(a)
+                    {
+                        match (arena.term(l), arena.term(r)) {
+                            (Term::Var { name, .. }, _)
+                                if name == vname
+                                    && !crate::native::model::term_contains_var(arena, r, vname) =>
+                            {
+                                elem = Some(r);
+                                continue;
+                            }
+                            (_, Term::Var { name, .. })
+                                if name == vname
+                                    && !crate::native::model::term_contains_var(arena, l, vname) =>
+                            {
+                                elem = Some(l);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if crate::native::model::term_contains_var(arena, a, vname) {
+                        return None;
+                    }
+                    guards.push(a);
+                }
+                let e = elem?;
+                let g = if guards.is_empty() { arena.true_term } else { arena.mk_and(guards) };
+                out.push((g, e));
+            }
+            _ => return None,
+        }
+        if out.len() > 32 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn extract_finite_member_domain(
     arena: &TermArena,
     term: TermId,

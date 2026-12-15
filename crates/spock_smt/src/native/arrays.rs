@@ -246,12 +246,14 @@ impl ArrayTheory {
 
             if self.row1_done.insert(st.term) {
                 let direct_sel = arena.mk_select(st.term, st.idx_term);
-                out.push(ArrayLemma::ImplyEq {
-                    premises: Vec::new(),
-                    lhs: direct_sel,
-                    rhs: st.val_term,
-                    kind: TheoryLemmaKind::ArrayRow1,
-                });
+                if !euf.node_of(direct_sel).is_some_and(|dn| euf.are_equal(dn, st.val_node)) {
+                    out.push(ArrayLemma::ImplyEq {
+                        premises: Vec::new(),
+                        lhs: direct_sel,
+                        rhs: st.val_term,
+                        kind: TheoryLemmaKind::ArrayRow1,
+                    });
+                }
             }
 
             // Downward: selects on `st`'s class (deduplicated by index EUF class!).
