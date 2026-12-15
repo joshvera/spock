@@ -9,14 +9,15 @@
  * Strict-CSP safe: zero inline scripts or style attributes.
  */
 import { esc } from './html.ts';
+import { type CodeLang, highlight } from './highlight.ts';
 import { INSTALL_GUIDE_PATH } from './onboarding.ts';
 import { EXAMPLES_VERSION } from './preview.ts';
-import { paintCode, paintTerminal } from './sessions.ts';
+import { paintTerminal } from './sessions.ts';
 
 export const REPO = 'https://github.com/leostera/spock';
 export const LATEST_CHANGELOG_PATH = `/changelog/v${EXAMPLES_VERSION.replace(/\.0$/, '')}`;
 /** Cache-busting revision for /site.css, /site.js, and /changelog-viz.js. */
-const ASSET_REV = '20261214j';
+const ASSET_REV = '20261214k';
 
 export type NavSection =
   | 'home'
@@ -38,35 +39,8 @@ const PRIMARY_NAV: readonly { readonly id: NavSection | 'try'; readonly href: st
   { id: 'changelog', href: '/changelog', label: 'Changelog' },
 ];
 
-const SPOCK_KEYWORDS =
-  /\b(type|trait|struct|impl|action|spec|test|fn|model|const|use|let|require|any|all|exists|choose|as|in|if|else|match|for|self|Self|true|false)\b/g;
-
-function splitSpockComment(line: string): [string, string] {
-  let inStr = false;
-  for (let i = 0; i < line.length - 1; i++) {
-    const ch = line[i];
-    if (ch === '\\' && inStr) {
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      inStr = !inStr;
-    } else if (!inStr && ch === '/' && line[i + 1] === '/') {
-      return [line.slice(0, i), line.slice(i)];
-    }
-  }
-  return [line, ''];
-}
-
 export function paintSpock(text: string): string {
-  return text
-    .split('\n')
-    .map((line) => {
-      const [code, comment] = splitSpockComment(line);
-      const paintedCode = esc(code).replace(SPOCK_KEYWORDS, '<span class="k">$1</span>');
-      return comment ? `${paintedCode}<span class="c">${esc(comment)}</span>` : paintedCode;
-    })
-    .join('\n');
+  return highlight(text, 'spock');
 }
 
 /** Render safe inline prose (`code`, [label](href), **bold**, *italic*), escaping raw HTML. */
@@ -171,15 +145,10 @@ export function card(opts: { content: string; href?: string; className?: string 
 /** Canonical syntax-highlighted code frame. */
 export function codeBlock(opts: {
   code: string;
-  lang: 'spock' | 'rust' | 'ts' | 'terminal';
+  lang: CodeLang;
   captionHtml?: string;
 }): string {
-  const painted =
-    opts.lang === 'terminal'
-      ? paintTerminal(opts.code)
-      : opts.lang === 'spock'
-        ? paintSpock(opts.code)
-        : paintCode(opts.code);
+  const painted = opts.lang === 'terminal' ? paintTerminal(opts.code) : highlight(opts.code, opts.lang);
   const cls = opts.lang === 'terminal' ? 'cl-code cl-code-term' : 'cl-code';
   const head = opts.captionHtml
     ? `<figcaption class="cl-code-bar"><span>${opts.captionHtml}</span><span class="cl-code-lang">${esc(opts.lang)}</span></figcaption>`

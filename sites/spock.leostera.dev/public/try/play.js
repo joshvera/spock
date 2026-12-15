@@ -245,7 +245,112 @@ output.addEventListener('click', (event) => {
 // ── The editor ──────────────────────────────────────────────────────────────────────────────
 
 const KEYWORDS =
-  /\b(use|const|type|enum|struct|actor|trait|impl|fn|action|spec|model|let|require|any|all|exists|choose|as|in|if|else|match|receive|send|send_all|for|self|Self|true|false|via)\b/g;
+  /\b(use|const|type|enum|struct|actor|trait|impl|fn|action|spec|test|model|let|require|invariant|any|all|exists|choose|random|as|in|if|else|match|receive|send|send_all|for|self|Self|true|false|via|where|extends|expect)\b/g;
+
+const BUILTINS = new Set([
+  'always', 'eventually', 'leads_to', 'weakly_fair', 'strongly_fair',
+  'possibly', 'possibly_next', 'possibly_fair', 'inevitably', 'potentially_always',
+  'once', 'historically', 'since', 'previously', 'weak_previously', 'prev_distinct',
+  'within', 'almost_surely', 'positively', 'enabled', 'one_of', 'subsets', 'maps',
+  'Some', 'None', 'Ok', 'Err',
+]);
+
+const TYPES = new Set([
+  'Int', 'Nat', 'Bool', 'String', 'Char', 'Rational', 'Set', 'Map', 'Seq',
+  'Option', 'Result', 'Temporal', 'Fairness',
+  'u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64',
+  'f8', 'f16', 'f32', 'f64',
+]);
+
+const KW_SET = new Set([
+  'use', 'const', 'type', 'enum', 'struct', 'actor', 'trait', 'impl', 'fn', 'action',
+  'spec', 'test', 'model', 'let', 'require', 'invariant', 'any', 'all', 'exists',
+  'choose', 'random', 'as', 'in', 'if', 'else', 'match', 'receive', 'send', 'send_all',
+  'for', 'self', 'Self', 'true', 'false', 'via', 'where', 'extends', 'expect',
+]);
+
+const SPOCK_OPS = ['==>', '..=', '::', '->', '..', '==', '!=', '<=', '>=', '&&', '||', '?'];
+
+function paintSpockLine(line) {
+  let out = '';
+  let i = 0;
+  let prev = '';
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '/' && line[i + 1] === '/') {
+      out += `<span class="c">${esc(line.slice(i))}</span>`;
+      break;
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < line.length) {
+        if (line[j] === '\\') { j += 2; continue; }
+        if (line[j] === ch) { j++; break; }
+        j++;
+      }
+      out += `<span class="s">${esc(line.slice(i, j))}</span>`;
+      prev = '';
+      i = j;
+      continue;
+    }
+    if (ch === '#' && /[A-Za-z_]/.test(line[i + 1] ?? '')) {
+      let j = i + 2;
+      while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j++;
+      out += `<span class="g">${esc(line.slice(i, j))}</span>`;
+      prev = '';
+      i = j;
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      let j = i;
+      if (ch === '0' && (line[j + 1] === 'x' || line[j + 1] === 'X' || line[j + 1] === 'b' || line[j + 1] === 'B')) {
+        j += 2;
+        while (j < line.length && /[0-9a-fA-F_]/.test(line[j])) j++;
+      } else {
+        while (j < line.length && ((line[j] >= '0' && line[j] <= '9') || line[j] === '_')) j++;
+        if (line[j] === '.' && line[j + 1] !== '.' && line[j + 1] >= '0' && line[j + 1] <= '9') {
+          j++;
+          while (j < line.length && ((line[j] >= '0' && line[j] <= '9') || line[j] === '_')) j++;
+        }
+      }
+      if (j < line.length && /[A-Za-z_]/.test(line[j])) {
+        let k = j;
+        while (k < line.length && /[A-Za-z0-9_]/.test(line[k])) k++;
+        if (/^(?:[ui](?:8|16|32|64)|f(?:8|16|32|64)|r)$/.test(line.slice(j, k))) j = k;
+      }
+      out += `<span class="n">${esc(line.slice(i, j))}</span>`;
+      prev = '';
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j++;
+      const word = line.slice(i, j);
+      let k = j;
+      while (k < line.length && (line[k] === ' ' || line[k] === '\t')) k++;
+      if (KW_SET.has(word)) out += `<span class="k">${esc(word)}</span>`;
+      else if (BUILTINS.has(word)) out += `<span class="b">${esc(word)}</span>`;
+      else if (TYPES.has(word) || (word[0] >= 'A' && word[0] <= 'Z' && word.length > 1)) out += `<span class="t">${esc(word)}</span>`;
+      else if (prev === 'fn' || prev === 'action' || prev === 'invariant' || line[k] === '(') out += `<span class="f">${esc(word)}</span>`;
+      else out += esc(word);
+      prev = word;
+      i = j;
+      continue;
+    }
+    const op = SPOCK_OPS.find((o) => line.startsWith(o, i));
+    if (op) {
+      out += `<span class="o">${esc(op)}</span>`;
+      prev = '';
+      i += op.length;
+      continue;
+    }
+    out += esc(ch);
+    if (ch !== ' ' && ch !== '\t') prev = '';
+    i++;
+  }
+  return out;
+}
 
 /** The line spock pointed at, marked until the spec changes. */
 let marked = null;
@@ -310,15 +415,7 @@ function repaint() {
   paint.innerHTML =
     lines
       .map((line, i) => {
-        let html;
-        if (highlight) {
-          const c = line.indexOf('//');
-          const code = c < 0 ? line : line.slice(0, c);
-          html = esc(code).replace(KEYWORDS, '<span class="k">$1</span>');
-          if (c >= 0) html += `<span class="c">${esc(line.slice(c))}</span>`;
-        } else {
-          html = esc(line);
-        }
+        const html = highlight ? paintSpockLine(line) : esc(line);
         return i + 1 === marked ? `<span class="hit">${html || ' '}</span>` : html;
       })
       .join('\n') + '\n';

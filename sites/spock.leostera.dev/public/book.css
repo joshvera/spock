@@ -238,8 +238,15 @@ code {
   padding: 0;
 }
 
-.code-box.editor .c { color: var(--ink-3); font-style: italic; }
+.code-box.editor .c { color: var(--syn-comment); font-style: italic; }
 .code-box.editor .k { color: var(--accent); font-weight: 600; }
+.code-box.editor .b { color: var(--syn-builtin); font-weight: 500; }
+.code-box.editor .t { color: var(--syn-kw); }
+.code-box.editor .f { color: var(--syn-fn); }
+.code-box.editor .s { color: var(--syn-str); }
+.code-box.editor .n { color: var(--syn-num); }
+.code-box.editor .g { color: var(--syn-ghost); }
+.code-box.editor .o { color: var(--syn-op); }
 
 .code-box.terminal { border-left-color: var(--ink-3); }
 .code-box.terminal .e { color: #b53a2a; font-weight: 600; }
