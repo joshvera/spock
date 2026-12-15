@@ -8,6 +8,7 @@
 
 pub mod ast;
 pub mod euf;
+pub mod lia;
 pub mod parser;
 pub mod proof;
 pub mod rational;
