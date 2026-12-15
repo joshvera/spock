@@ -9,12 +9,13 @@ use crate::suite::{
     run::{Engine, ProofSettings},
 };
 
-/// Which external SMT solver to run.
+/// Which SMT solver to run.
 #[derive(Clone, Copy, Default, clap::ValueEnum)]
 pub enum SolverArg {
     #[default]
     Z3,
     Cvc5,
+    Native,
 }
 
 impl SolverArg {
@@ -22,6 +23,7 @@ impl SolverArg {
         match self {
             SolverArg::Z3 => "z3",
             SolverArg::Cvc5 => "cvc5",
+            SolverArg::Native => "native",
         }
     }
 }
@@ -31,6 +33,7 @@ impl From<SolverArg> for Solver {
         match arg {
             SolverArg::Z3 => Solver::Z3,
             SolverArg::Cvc5 => Solver::Cvc5,
+            SolverArg::Native => Solver::Native,
         }
     }
 }

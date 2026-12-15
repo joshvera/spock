@@ -435,7 +435,7 @@ impl CdclT {
                 if did_work { StepOutcome::Continue } else { StepOutcome::Consistent }
             }
             TheoryAction::AddLemmas(lemmas) => {
-                let mut did_work = false;
+                let mut did_progress = false;
                 for (clause, kind) in lemmas {
                     match self.inject_lemma(clause, kind, theory) {
                         LemmaEffect::Unsat => return StepOutcome::Done(self.finish_unsat()),
@@ -446,14 +446,19 @@ impl CdclT {
                             }
                             self.handle_conflict(cid, theory);
                             self.bump_after_conflict(conflicts, restart_limit, restart_idx, theory);
-                            return StepOutcome::Continue;
+                            did_progress = true;
                         }
-                        LemmaEffect::Propagated | LemmaEffect::Added => {
-                            did_work = true;
+                        LemmaEffect::Propagated => {
+                            did_progress = true;
                         }
+                        LemmaEffect::Added => {}
                     }
                 }
-                if did_work { StepOutcome::Continue } else { StepOutcome::Consistent }
+                if did_progress || self.pick_branch_var().is_some() {
+                    StepOutcome::Continue
+                } else {
+                    StepOutcome::Consistent
+                }
             }
         }
     }

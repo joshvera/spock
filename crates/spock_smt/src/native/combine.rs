@@ -33,8 +33,8 @@ struct ArithAtomKey {
 
 #[derive(Debug, Clone, Default)]
 struct VarHooks {
-    /// If this SAT var tracks a `Bool`-sorted EUF node, link its truth value to `true`/`false`.
-    euf_bool_node: Option<NodeId>,
+    /// `Bool`-sorted EUF nodes linked to this SAT var: `(node, is_negated)`.
+    euf_bool_nodes: Vec<(NodeId, bool)>,
     /// If this SAT var represents `lhs = rhs` in EUF.
     euf_eq: Option<(NodeId, NodeId)>,
     /// If this SAT var represents a linear arithmetic bound.
@@ -382,8 +382,9 @@ impl<'a> CombinedTheory<'a> {
     fn link_bool_node(&mut self, lit: Lit, node: NodeId) {
         let v = lit.var();
         self.ensure_hook_slot(v);
-        if self.var_hooks[v as usize].euf_bool_node.is_none() && !lit.is_neg() {
-            self.var_hooks[v as usize].euf_bool_node = Some(node);
+        let pair = (node, lit.is_neg());
+        if !self.var_hooks[v as usize].euf_bool_nodes.contains(&pair) {
+            self.var_hooks[v as usize].euf_bool_nodes.push(pair);
         }
     }
 
@@ -588,7 +589,7 @@ impl<'a> CombinedTheory<'a> {
                 self.ensure_hook_slot(out.var());
                 self.term_to_lit.insert(term, out);
                 let node = self.register_term(term, sink);
-                self.var_hooks[out.var() as usize].euf_bool_node = Some(node);
+                self.link_bool_node(out, node);
                 return out;
             }
         };
@@ -950,8 +951,9 @@ impl TheorySolver for CombinedTheory<'_> {
         let hooks = self.var_hooks[v].clone();
         let is_pos = !lit.is_neg();
 
-        if let Some(bnode) = hooks.euf_bool_node {
-            let target = if is_pos { self.true_node } else { self.false_node };
+        for &(bnode, is_neg) in &hooks.euf_bool_nodes {
+            let eff_true = is_pos ^ is_neg;
+            let target = if eff_true { self.true_node } else { self.false_node };
             self.euf.assert_eq(bnode, target, lit, level);
         }
         if let Some((a, b)) = hooks.euf_eq {

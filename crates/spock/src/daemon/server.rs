@@ -842,7 +842,10 @@ impl EngineState {
         let solver = match p.solver.as_deref().unwrap_or("z3") {
             "z3" => Solver::Z3,
             "cvc5" => Solver::Cvc5,
-            other => return Err(format!("unknown solver `{other}` (expected `z3` or `cvc5`)")),
+            "native" => Solver::Native,
+            other => {
+                return Err(format!("unknown solver `{other}` (expected `z3`, `cvc5`, or `native`)"));
+            }
         };
         let opts = ProveOptions {
             solver,
@@ -895,6 +898,7 @@ impl EngineState {
             solver: match solver {
                 Solver::Z3 => "z3".into(),
                 Solver::Cvc5 => "cvc5".into(),
+                Solver::Native => "native".into(),
             },
             elapsed_ms,
             summary,

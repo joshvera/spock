@@ -533,10 +533,33 @@ impl Model {
     /// Verifies that every quantifier-free assertion evaluates to `true` in this model.
     pub fn verify_assertions(&self, arena: &TermArena, assertions: &[TermId]) -> Result<(), String> {
         for (i, &a) in assertions.iter().enumerate() {
-            let v = self.eval(arena, a);
-            if v != ModelVal::Bool(true) {
-                return Err(format!("model check failed for assertion #{i} (term {}): got {v:?}", a.0));
+            if let Err(detail) = self.verify_conjunct(arena, a) {
+                return Err(format!("assertion #{i}: {detail}"));
             }
+        }
+        Ok(())
+    }
+
+    fn verify_conjunct(&self, arena: &TermArena, term: TermId) -> Result<(), String> {
+        if let Term::And(args) = arena.term(term) {
+            for &sub in args {
+                self.verify_conjunct(arena, sub)?;
+            }
+            return Ok(());
+        }
+        let v = self.eval(arena, term);
+        if v != ModelVal::Bool(true) {
+            let detail = match arena.term(term) {
+                Term::Eq(a, b) => format!(
+                    "Eq({:?}, {:?}) evaluated to lhs={:?}, rhs={:?}",
+                    arena.term(*a),
+                    arena.term(*b),
+                    self.eval(arena, *a),
+                    self.eval(arena, *b)
+                ),
+                other => format!("{other:?} evaluated to {v:?}"),
+            };
+            return Err(format!("term {}: {detail}", term.0));
         }
         Ok(())
     }
@@ -605,6 +628,9 @@ impl<'a> ModelBuilder<'a> {
         }
         let rep_term = self.euf.term_of(root);
         let sort = self.arena.term_sort(rep_term);
+        if matches!(self.arena.sort(sort), Sort::Array(_, _)) {
+            return self.resolve_array_root(root, sort, class_ctor, class_const_arr);
+        }
         if self.in_progress.get(&root).copied().unwrap_or(false) {
             return default_val_for_sort(self.arena, sort);
         }
@@ -728,43 +754,119 @@ impl<'a> ModelBuilder<'a> {
         class_ctor: &FxHashMap<NodeId, usize>,
         class_const_arr: &FxHashMap<NodeId, TermId>,
     ) -> ModelVal {
+        if let Some(v) = self.class_vals.get(&root) {
+            return v.clone();
+        }
+        if self.in_progress.get(&root).copied().unwrap_or(false) {
+            return default_val_for_sort(self.arena, sort);
+        }
+        self.in_progress.insert(root, true);
+
         let val_sort = match *self.arena.sort(sort) {
             Sort::Array(_, v) => v,
             _ => self.arena.int_sort,
         };
-        let default = if let Some(&val_term) = class_const_arr.get(&root) {
-            if let Some(vn) = self.euf.node_of(val_term) {
+
+        // 1. Determine base array value: prefer `ConstArray`, else `Store` chain, else `MapArray`,
+        //    else default constant array for `val_sort`.
+        let (default, mut entries) = if let Some(&val_term) = class_const_arr.get(&root) {
+            let def = if let Some(vn) = self.euf.node_of(val_term) {
                 self.resolve_node(vn, class_ctor, class_const_arr)
             } else {
                 default_val_for_sort(self.arena, val_sort)
+            };
+            (def, Vec::new())
+        } else if let Some(st) = self
+            .arrays
+            .stores
+            .iter()
+            .find(|st| self.euf.find(st.node) == root && self.euf.find(st.base_node) != root)
+            .cloned()
+        {
+            let base_root = self.euf.find(st.base_node);
+            let base_val = self.resolve_array_root(base_root, sort, class_ctor, class_const_arr);
+            let k = self.resolve_node(st.idx_node, class_ctor, class_const_arr);
+            let v = self.resolve_node(st.val_node, class_ctor, class_const_arr);
+            if let ModelVal::Array { default, mut entries, .. } = base_val {
+                entries.retain(|(ek, _)| !ek.sem_eq(&k));
+                if !v.sem_eq(&default) {
+                    entries.push((k, v));
+                }
+                (*default, entries)
+            } else {
+                (default_val_for_sort(self.arena, val_sort), vec![(k, v)])
             }
+        } else if let Some(ma) =
+            self.arrays.maps.iter().find(|ma| self.euf.find(ma.node) == root).cloned()
+        {
+            let mut arg_arrs = Vec::with_capacity(ma.args.len());
+            for &a in &ma.args {
+                let a_sort = self.arena.term_sort(a);
+                let av = if let Some(an) = self.euf.node_of(a) {
+                    self.resolve_array_root(self.euf.find(an), a_sort, class_ctor, class_const_arr)
+                } else {
+                    default_val_for_sort(self.arena, a_sort)
+                };
+                arg_arrs.push(av);
+            }
+            let defaults: Vec<ModelVal> = arg_arrs
+                .iter()
+                .map(|a| match a {
+                    ModelVal::Array { default, .. } => (**default).clone(),
+                    other => other.clone(),
+                })
+                .collect();
+            let def = eval_map_op(&ma.op, &defaults);
+            let mut keys: Vec<ModelVal> = Vec::new();
+            for a in &arg_arrs {
+                if let ModelVal::Array { entries, .. } = a {
+                    for (k, _) in entries {
+                        if !keys.iter().any(|ek| ek.sem_eq(k)) {
+                            keys.push(k.clone());
+                        }
+                    }
+                }
+            }
+            let mut ents = Vec::new();
+            for k in keys {
+                let vals: Vec<ModelVal> = arg_arrs.iter().map(|a| a.array_select(&k)).collect();
+                let out_v = eval_map_op(&ma.op, &vals);
+                if !out_v.sem_eq(&def) {
+                    ents.push((k, out_v));
+                }
+            }
+            (def, ents)
         } else {
-            default_val_for_sort(self.arena, val_sort)
+            (default_val_for_sort(self.arena, val_sort), Vec::new())
         };
 
-        let mut entries: Vec<(ModelVal, ModelVal)> = Vec::new();
-        // Collect all explicit reads on this array class.
+        // 2. Overlay all explicit `select` reads observed on this array class.
         for sel in &self.arrays.selects {
             if self.euf.find(sel.arr_node) == root {
                 let k = self.resolve_node(sel.idx_node, class_ctor, class_const_arr);
                 let v = self.resolve_node(sel.node, class_ctor, class_const_arr);
-                if !v.sem_eq(&default) && !entries.iter().any(|(ek, _)| ek.sem_eq(&k)) {
+                entries.retain(|(ek, _)| !ek.sem_eq(&k));
+                if !v.sem_eq(&default) {
                     entries.push((k, v));
                 }
             }
         }
-        // Also collect direct `store` values on this class even if not explicitly read.
+        // 3. Overlay any remaining `store` writes on this array class.
         for st in &self.arrays.stores {
             if self.euf.find(st.node) == root {
                 let k = self.resolve_node(st.idx_node, class_ctor, class_const_arr);
                 let v = self.resolve_node(st.val_node, class_ctor, class_const_arr);
-                if !entries.iter().any(|(ek, _)| ek.sem_eq(&k)) && !v.sem_eq(&default) {
+                entries.retain(|(ek, _)| !ek.sem_eq(&k));
+                if !v.sem_eq(&default) {
                     entries.push((k, v));
                 }
             }
         }
 
-        ModelVal::Array { sort, default: Box::new(default), entries }
+        let val = ModelVal::Array { sort, default: Box::new(default), entries };
+        self.in_progress.insert(root, false);
+        self.class_vals.insert(root, val.clone());
+        val
     }
 }
 

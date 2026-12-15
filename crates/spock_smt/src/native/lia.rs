@@ -301,9 +301,13 @@ impl LiaSolver {
             self.pending_conflict = Some((clause, false));
             return;
         }
-        self.ensure_level(level);
-        let prev = self.lower[v].replace(Bound { value: val.clone(), reason });
-        self.undo.push(UndoBound::Lower { var, prev });
+        if reason.is_some() || level > 0 {
+            self.ensure_level(level);
+            let prev = self.lower[v].replace(Bound { value: val.clone(), reason });
+            self.undo.push(UndoBound::Lower { var, prev });
+        } else {
+            self.lower[v] = Some(Bound { value: val.clone(), reason: None });
+        }
         if !self.is_basic[v] && self.vals[v] < val {
             self.update_non_basic(var, val);
         }
@@ -334,9 +338,13 @@ impl LiaSolver {
             self.pending_conflict = Some((clause, false));
             return;
         }
-        self.ensure_level(level);
-        let prev = self.upper[v].replace(Bound { value: val.clone(), reason });
-        self.undo.push(UndoBound::Upper { var, prev });
+        if reason.is_some() || level > 0 {
+            self.ensure_level(level);
+            let prev = self.upper[v].replace(Bound { value: val.clone(), reason });
+            self.undo.push(UndoBound::Upper { var, prev });
+        } else {
+            self.upper[v] = Some(Bound { value: val.clone(), reason: None });
+        }
         if !self.is_basic[v] && self.vals[v] > val {
             self.update_non_basic(var, val);
         }

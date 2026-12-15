@@ -41,6 +41,7 @@ fn assert_smt2_unsat(label: &str, script: &str) {
         let (bin, args): (&str, &[&str]) = match solver {
             Solver::Z3 => ("z3", &["-in"]),
             Solver::Cvc5 => ("cvc5", &["--lang", "smt2"]),
+            Solver::Native => unreachable!("raw external SMT helper only invokes Z3/Cvc5"),
         };
         let mut child = Command::new(bin)
             .args(args)
