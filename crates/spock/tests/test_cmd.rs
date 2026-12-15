@@ -863,3 +863,121 @@ export function run(ctx) {
         );
     }
 }
+
+#[test]
+fn drive_mode_retains_refusal_state_observation_and_rejects_contradiction_issue_72() {
+    if !Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let spec = r#"
+struct S { phase: Int, gate: Bool }
+impl S {
+    action init() -> S { any { S { phase: 0, gate: true }, S { phase: 0, gate: false } } }
+    action take(self, x: Int) -> S {
+        require self.phase < 2 || self.gate;
+        S { ..self, phase: if self.phase < 3 { self.phase + 1 } else { 3 } }
+    }
+    action next(self) -> S { any i in 0..=0 { self.take(i) } }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+
+test gate_history {
+    model = m;
+    mode = drive;
+    runtime = python;
+    entry = "driver.py";
+    seeds = 1;
+    steps = 4;
+    coverage = partial;
+}
+"#;
+    let driver = r#"import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["op"] == "quit":
+        break
+    if msg["op"] == "reset":
+        i = 0
+        reply = {"state": {"phase": 0}}
+    else:
+        i += 1
+        if i <= 2:
+            reply = {"outcome": "took", "state": {"phase": i}}
+        else:
+            reply = {"outcome": "refused", "state": {"phase": 2, "gate": i == 3}}
+    print(json.dumps(reply), flush=True)
+"#;
+    fs::write(dir.path().join("repro.spock"), spec).unwrap();
+    fs::write(dir.path().join("driver.py"), driver).unwrap();
+
+    let run = run_spock(dir.path(), &["test", "repro.spock", "--seed", "22", "--json"]);
+    assert_ne!(
+        run.code, 0,
+        "contradictory refusal observation must fail drive mode:\n{}\n{}",
+        run.stdout, run.stderr
+    );
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&run.stdout).expect("valid json");
+    assert_eq!(parsed[0]["passed"], false);
+    assert_eq!(parsed[0]["actual"], "refused_enabled");
+
+    // Also test direct contradiction when the next action is only partially enabled (diverges):
+    let spec2 = r#"
+struct S { phase: Int, gate: Bool }
+impl S {
+    action init() -> S { any { S { phase: 0, gate: true }, S { phase: 0, gate: false } } }
+    action take(self, x: Int) -> S {
+        require self.phase < 2;
+        S { ..self, phase: self.phase + 1 }
+    }
+    action probe(self) -> S {
+        require self.phase == 2 && self.gate;
+        S { ..self, phase: 3 }
+    }
+    action nop(self) -> S {
+        require self.phase == 2 && !self.gate;
+        S { ..self, phase: 3 }
+    }
+    action next(self) -> S { any { self.take(0), self.probe(), self.nop() } }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+
+test gate_contradiction {
+    model = m;
+    mode = drive;
+    runtime = python;
+    entry = "driver2.py";
+    seeds = 1;
+    steps = 4;
+    coverage = partial;
+}
+"#;
+    let driver2 = r#"import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["op"] == "quit":
+        break
+    if msg["op"] == "reset":
+        i = 0
+        reply = {"state": {"phase": 0}}
+    else:
+        i += 1
+        if i <= 2:
+            reply = {"outcome": "took", "state": {"phase": i}}
+        elif i == 3:
+            # Reveal gate=false (contradicts probe, consistent with nop).
+            reply = {"outcome": "refused", "state": {"phase": 2, "gate": False}}
+        else:
+            # Contradict the previously revealed gate=false!
+            reply = {"outcome": "refused", "state": {"phase": 2, "gate": True}}
+    print(json.dumps(reply), flush=True)
+"#;
+    fs::write(dir.path().join("repro2.spock"), spec2).unwrap();
+    fs::write(dir.path().join("driver2.py"), driver2).unwrap();
+    let run2 = run_spock(dir.path(), &["test", "repro2.spock", "--seed", "22", "--json"]);
+    assert_ne!(
+        run2.code, 0,
+        "second contradictory refusal must fail drive mode:\n{}\n{}",
+        run2.stdout, run2.stderr
+    );
+}

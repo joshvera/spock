@@ -5281,14 +5281,21 @@ impl<'a> Emitter<'a> {
                 }
             }
             // Disjoint concrete types in membership (`"missing" \notin Vals`, `Nil \notin WRITES`,
-            // `AtomA \notin Set<AtomB>`): statically disjoint -> `false` for `\in`, `true` for `\notin`!
+            // `AtomA \notin Set<AtomB>`): only fold explicit literal / sentinel / constant
+            // membership — never silently fold arbitrary variable/field expressions whose inferred
+            // types disagree (e.g. a string sentinel in a record field vs `Set<Users>`), so the
+            // Spock typechecker surfaces the mismatch instead of rewriting guards to `false`/`true`.
             if let (Some(lt), Some(Ty::Set(rt))) = (&lty, &rty) {
                 let disjoint = matches!(
                     (lt, rt.as_ref()),
-                    (Ty::Atom(a), Ty::Atom(b)) if a != b
+                    (Ty::Atom(a), Ty::Atom(b)) if a != b && matches!(&lhs.kind, ExprKind::Ident(_))
                 ) || matches!(
                     (lt, rt.as_ref()),
-                    (Ty::Str, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str)
+                    (Ty::Str, Ty::Atom(_)) if matches!(&lhs.kind, ExprKind::Str(_))
+                ) || matches!(
+                    (lt, rt.as_ref()),
+                    (Ty::Atom(_), Ty::Str)
+                        if matches!(&rhs.kind, ExprKind::SetLit(xs) if !xs.is_empty() && xs.iter().all(|x| matches!(x.kind, ExprKind::Str(_))))
                 ) || matches!(
                     (lt, rt.as_ref()),
                     (Ty::Option(_), Ty::Atom(_)) if matches!(&lhs.kind, ExprKind::Ident(n) if self.env.sentinels.contains_key(n))

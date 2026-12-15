@@ -1140,28 +1140,52 @@ fn run_drive_mode(
                         continue;
                     }
                     if outcome == "refused" || probe_resp.get("error").is_some() {
-                        // Refusal accepted: if driver returned state, verify refusal changed nothing.
+                        // Refusal accepted: if driver returned state, verify refusal changed
+                        // nothing and retain the observation to constrain future steps.
                         if let Some(st) = probe_resp.get("state") {
                             let mark = session.mark();
                             let stutter_line = json!({ "state": st }).to_string();
-                            let ev = spock_types::trace_json_event(
+                            match spock_types::trace_json_event(
                                 program,
                                 "<drive>",
                                 &stutter_line,
-                                (step_idx + 2) as u32,
+                                (ndjson_lines.len() + 1) as u32,
                                 false,
-                            );
-                            if let Ok(ev) = ev
-                                && let Err(rep) = session.push(&ev)
-                            {
-                                session.rewind(mark);
-                                let mut fail_lines = ndjson_lines.clone();
-                                fail_lines.push(stutter_line);
-                                failed_outcome =
-                                    Some((taken_steps.clone(), fail_lines.join("\n"), rep));
-                                break;
+                            ) {
+                                Ok(ev) => match session.push(&ev) {
+                                    Ok(_) => {
+                                        ndjson_lines.push(stutter_line);
+                                        cur_state_hash = state_json_hash(&probe_resp);
+                                    }
+                                    Err(rep) => {
+                                        session.rewind(mark);
+                                        let mut fail_lines = ndjson_lines.clone();
+                                        fail_lines.push(stutter_line);
+                                        failed_outcome =
+                                            Some((taken_steps.clone(), fail_lines.join("\n"), rep));
+                                        break;
+                                    }
+                                },
+                                Err(diag) => {
+                                    session.rewind(mark);
+                                    driver.quit();
+                                    let rendered = spock_report::diagnostics(
+                                        &[diag],
+                                        "drive",
+                                        &stutter_line,
+                                        color,
+                                    );
+                                    return make_err(
+                                        spec_str,
+                                        test,
+                                        "error",
+                                        rendered,
+                                        Some(seed),
+                                        seeds_run,
+                                        started,
+                                    );
+                                }
                             }
-                            session.rewind(mark);
                         }
                         continue;
                     }
@@ -1315,21 +1339,43 @@ fn run_drive_mode(
                 if let Some(st) = driver_resp.get("state") {
                     let mark = session.mark();
                     let stutter_line = json!({ "state": st }).to_string();
-                    if let Ok(ev) = spock_types::trace_json_event(
+                    match spock_types::trace_json_event(
                         program,
                         "<drive>",
                         &stutter_line,
-                        (step_idx + 2) as u32,
+                        (ndjson_lines.len() + 1) as u32,
                         false,
-                    ) && let Err(rep) = session.push(&ev)
-                    {
-                        session.rewind(mark);
-                        let mut fail_lines = ndjson_lines.clone();
-                        fail_lines.push(stutter_line);
-                        failed_outcome = Some((taken_steps.clone(), fail_lines.join("\n"), rep));
-                        break;
+                    ) {
+                        Ok(ev) => match session.push(&ev) {
+                            Ok(_) => {
+                                ndjson_lines.push(stutter_line);
+                                cur_state_hash = state_json_hash(&driver_resp);
+                            }
+                            Err(rep) => {
+                                session.rewind(mark);
+                                let mut fail_lines = ndjson_lines.clone();
+                                fail_lines.push(stutter_line);
+                                failed_outcome =
+                                    Some((taken_steps.clone(), fail_lines.join("\n"), rep));
+                                break;
+                            }
+                        },
+                        Err(diag) => {
+                            session.rewind(mark);
+                            driver.quit();
+                            let rendered =
+                                spock_report::diagnostics(&[diag], "drive", &stutter_line, color);
+                            return make_err(
+                                spec_str,
+                                test,
+                                "error",
+                                rendered,
+                                Some(seed),
+                                seeds_run,
+                                started,
+                            );
+                        }
                     }
-                    session.rewind(mark);
                 }
                 continue;
             }

@@ -466,3 +466,80 @@ fn tlaplus_examples_corpus_exact_parity() {
         );
     }
 }
+
+#[test]
+fn sentinel_type_mismatch_does_not_fold_in_notin_guards_or_invariants_issue_76() {
+    let tla = r#"
+------------------------- MODULE SentinelRepro -------------------------
+EXTENDS FiniteSets
+CONSTANTS Users, Years, Jobs, EnforceFk
+VARIABLES jobs, rows, deleted
+vars == <<jobs, rows, deleted>>
+Keys == Users \X Years
+
+TypeOK ==
+  /\ \A r \in rows : r.job \in Jobs /\ r.key \in Keys
+  /\ deleted \subseteq Users
+
+Init ==
+  /\ jobs = [j \in Jobs |-> [phase |-> "idle", key |-> <<"none", "none">>]]
+  /\ rows = {}
+  /\ deleted = {}
+
+Start(j, u, y) ==
+  /\ jobs[j].phase = "idle"
+  /\ u \notin deleted
+  /\ jobs' = [jobs EXCEPT ![j] = [phase |-> "running", key |-> <<u, y>>]]
+  /\ UNCHANGED <<rows, deleted>>
+
+Commit(j) ==
+  /\ jobs[j].phase = "running"
+  /\ IF EnforceFk /\ jobs[j].key[1] \in deleted
+     THEN /\ jobs' = [jobs EXCEPT ![j].phase = "failed"]
+          /\ UNCHANGED rows
+     ELSE /\ jobs' = [jobs EXCEPT ![j].phase = "done"]
+          /\ rows' = rows \cup {[job |-> j, key |-> jobs[j].key]}
+  /\ UNCHANGED deleted
+
+Delete(u) ==
+  /\ u \notin deleted
+  /\ deleted' = deleted \cup {u}
+  /\ rows' = {r \in rows : r.key[1] # u}
+  /\ UNCHANGED jobs
+
+Next ==
+  \/ \E j \in Jobs, u \in Users, y \in Years : Start(j, u, y)
+  \/ \E j \in Jobs : Commit(j)
+  \/ \E u \in Users : Delete(u)
+
+NoDeletedRows == \A r \in rows : r.key[1] \notin deleted
+=============================================================================
+"#;
+    let cfg = r#"
+CONSTANTS
+  Users = {u1, u2}
+  Years = {y1}
+  Jobs = {j1}
+  EnforceFk = TRUE
+INIT Init
+NEXT Next
+INVARIANT TypeOK
+INVARIANT NoDeletedRows
+"#;
+    let res = migrate_str(tla, Some(cfg), &MigrateOptions::default()).expect("migrates");
+    assert!(
+        !res.code.contains("ENFORCE_FK && false"),
+        "Commit guard must not be silently constant-folded to false:\n{}",
+        res.code
+    );
+    assert!(
+        res.code.contains("in self.deleted"),
+        "membership check against self.deleted must be preserved:\n{}",
+        res.code
+    );
+    assert!(
+        !res.code.contains("all r in self.rows {\n        true\n    }"),
+        "NoDeletedRows invariant must not be folded to vacuous true:\n{}",
+        res.code
+    );
+}
