@@ -441,4 +441,23 @@ describe('spock.leostera.dev worker', () => {
     expect(script).toContain('x86_64-unknown-linux-musl');
     expect(script).toContain('aarch64-apple-darwin');
   });
+
+  test('all code samples across features, compare, changelog, and book are syntax-highlighted', async () => {
+    const cases: readonly [string, readonly string[]][] = [
+      ['/features', ['<span class="k">action</span>', '<span class="b">weakly_fair</span>', '<span class="t">u8</span>', '<span class="g">--gpu</span>']],
+      ['/compare/tla', ['<span class="k">VARIABLES</span>', '<span class="b">\\in</span>', '<span class="k">action</span>', '<span class="t">RMState</span>']],
+      ['/compare/quint', ['<span class="k">action</span>', '<span class="t">Set</span>', '<span class="f">tmCommit</span>']],
+      ['/compare/lemmascript', ['<span class="b">//@</span>', '<span class="k">requires</span>', '<span class="k">function</span>', '<span class="k">invariant</span>']],
+      ['/changelog/v0.17', ['<span class="k">struct</span>', '<span class="g">#', '<span class="t">Rational</span>']],
+      ['/book/2-forks-in-the-road', ['<span class="k">action</span>', '<span class="k">require</span>', '<span class="t">DeskLamp</span>', '<span class="n">0</span>']],
+    ];
+    for (const [path, needles] of cases) {
+      const res = handle(new Request(`https://spock.leostera.dev${path}`));
+      expect(res?.status).toBe(200);
+      const html = await res!.text();
+      for (const needle of needles) {
+        expect(html).toContain(needle);
+      }
+    }
+  });
 });

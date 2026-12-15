@@ -4,6 +4,7 @@
  * `self.not_committed()` missing, then fixed, then against two recorded runs.
  */
 import { esc } from './html.ts';
+import { highlight } from './highlight.ts';
 
 export interface Step {
   id: string;
@@ -131,9 +132,6 @@ export const GPU_RUN = `$ spock check --gpu --model two_rms specs/paxos_commit.s
 spock: checked on Metal GPU (6 words, 6b ints, jit 6.1 ms, bfs 48.7 ms)
 two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 0.13 s) 🖖`;
 
-/** Rust and TypeScript keywords, for the trace hooks. */
-const KEYWORDS = /\b(fn|let|const|use|struct|impl|async|await|import|from|new|true|false)\b/g;
-
 /** Highlights a terminal transcript line by line. */
 export function paintTerminal(text: string): string {
   return text
@@ -157,30 +155,20 @@ export function paintTerminal(text: string): string {
     .join('\n');
 }
 
-/** Highlights source code: comments dim, keywords tinted. */
+/** Highlights Rust/TypeScript source code. */
 export function paintCode(text: string): string {
-  return text
-    .split('\n')
-    .map((line) => {
-      if (line.trimStart().startsWith('//')) return `<span class="c">${esc(line)}</span>`;
-      return esc(line).replace(KEYWORDS, '<span class="k">$1</span>');
-    })
-    .join('\n');
+  return highlight(text, 'rust');
 }
-
-const BOOK_KEYWORDS =
-  /\b(type|struct|impl|action|fn|model|let|require|any|all|exists|choose|as|in|if|else|match|for|self|Self|true|false)\b/g;
 
 /** The book's highlighter (`src/book/render.ts`); its classes are styled by `public/book.css`. */
 export function paint(text: string, look: 'terminal' | 'editor'): string {
+  if (look === 'editor') {
+    return highlight(text, 'spock');
+  }
   return text
     .split('\n')
     .map((line) => {
       const escaped = esc(line);
-      if (look === 'editor') {
-        if (line.trimStart().startsWith('//')) return `<span class="c">${escaped}</span>`;
-        return escaped.replace(BOOK_KEYWORDS, '<span class="k">$1</span>');
-      }
       if (line.startsWith('$ ')) return `<span class="p">$</span> ${esc(line.slice(2))}`;
       if (line.startsWith('error:')) return `<span class="e">error:</span><b>${esc(line.slice(6))}</b>`;
       if (line.startsWith('warning:')) return `<span class="w">warning:</span>${esc(line.slice(8))}`;

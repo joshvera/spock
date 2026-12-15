@@ -130,6 +130,13 @@ body.play {
 .paint { overflow: hidden; color: var(--ink); pointer-events: none; }
 .paint .c { color: var(--editor-comment); font-style: italic; }
 .paint .k { color: var(--editor-kw); font-weight: 600; }
+.paint .b { color: var(--syn-builtin); font-weight: 500; }
+.paint .t { color: var(--syn-type); }
+.paint .f { color: var(--syn-fn); }
+.paint .s { color: var(--syn-str); }
+.paint .n { color: var(--syn-num); }
+.paint .g { color: var(--syn-ghost); }
+.paint .o { color: var(--syn-op); }
 .paint .hit { background: color-mix(in srgb, #e5533b 16%, transparent); border-radius: 3px; }
 #source {
   resize: none;

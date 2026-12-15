@@ -3,9 +3,9 @@
  * and qualitative-probabilistic operators, reductions, inductive proofs, GPU/CPU engines,
  * and production trace conformance.
  */
+import { highlight } from './highlight.ts';
 import { esc } from './html.ts';
 import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource } from './preview.ts';
-import { paintCode } from './sessions.ts';
 import { pageHero, pageShell, sectionBand } from './ui.ts';
 
 interface FeatureSection {
@@ -377,7 +377,7 @@ function renderSection(sec: FeatureSection): string {
       <span class="pane-file">${esc(sec.file)}</span>
       <button type="button" class="pane-copy" data-copy="${esc(sec.code)}" data-toast="Copied ${esc(sec.file)}">Copy</button>
     </div>
-    <pre class="code-body"><code>${paintCode(sec.code)}</code></pre>
+    <pre class="code-body"><code>${highlight(sec.code, sec.file.endsWith('.sh') ? 'sh' : 'spock')}</code></pre>
   </div>
 </section>`;
 }

@@ -3,6 +3,7 @@
  * Deep, honest architectural and modeling comparisons between Spock and
  * TLA+ (TLC, warpspec, everystate, manyan), Quint, and LemmaScript.
  */
+import { highlight } from './highlight.ts';
 import { esc } from './html.ts';
 import { pageHero, pageShell } from './ui.ts';
 
@@ -187,11 +188,11 @@ export function compareTlaPage(): string {
       <div class="cmp-split">
         <figure class="code-card">
           <figcaption>TwoPhase.tla (TLA+)</figcaption>
-          <pre><code>${esc(TLA_2PC)}</code></pre>
+          <pre><code>${highlight(TLA_2PC, 'tla')}</code></pre>
         </figure>
         <figure class="code-card">
           <figcaption>two_phase.spock (Spock)</figcaption>
-          <pre><code>${esc(SPOCK_2PC)}</code></pre>
+          <pre><code>${highlight(SPOCK_2PC, 'spock')}</code></pre>
         </figure>
       </div>
     </div>
@@ -318,11 +319,11 @@ export function compareQuintPage(): string {
       <div class="cmp-split">
         <figure class="code-card">
           <figcaption>two_phase.qnt (Quint)</figcaption>
-          <pre><code>${esc(QUINT_2PC)}</code></pre>
+          <pre><code>${highlight(QUINT_2PC, 'quint')}</code></pre>
         </figure>
         <figure class="code-card">
           <figcaption>two_phase.spock (Spock)</figcaption>
-          <pre><code>${esc(SPOCK_2PC)}</code></pre>
+          <pre><code>${highlight(SPOCK_2PC, 'spock')}</code></pre>
         </figure>
       </div>
     </div>
@@ -445,11 +446,11 @@ export function compareLemmaScriptPage(): string {
       <div class="cmp-split">
         <figure class="code-card">
           <figcaption>LemmaScript — verifying a TypeScript function</figcaption>
-          <pre><code>${esc(LEMMASCRIPT_CODE)}</code></pre>
+          <pre><code>${highlight(LEMMASCRIPT_CODE, 'lemmascript')}</code></pre>
         </figure>
         <figure class="code-card">
           <figcaption>Spock — verifying a distributed protocol + live traces</figcaption>
-          <pre><code>${esc(SPOCK_TRACE_CODE)}</code></pre>
+          <pre><code>${highlight(SPOCK_TRACE_CODE, 'spock')}</code></pre>
         </figure>
       </div>
     </div>
