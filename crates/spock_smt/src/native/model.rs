@@ -296,40 +296,89 @@ impl Model {
             }
         }
 
-        // First assign concrete values to all non-array EUF equivalence classes.
-        let mut model = Model::default();
-        for tid_raw in 0..arena.num_terms() {
-            let tid = TermId(tid_raw as u32);
-            if let Some(node) = euf.node_of(tid)
-                && !matches!(arena.sort(arena.term_sort(tid)), Sort::Array(_, _))
-            {
-                let v = builder.resolve_node(node, &class_ctor, &class_const_arr);
-                model.term_vals.insert(tid, v);
+        // Collect all EUF roots and resolve them bottom-up by sort nesting depth across
+        // `Array`, `Seq`, and `Datatype` so containers like `Seq<Set<Int>>`, `Tag::Many(Set<Int>)`,
+        // and `Map<Node, Opt<Set<Int>>>` always see their inner arrays already resolved.
+        fn sort_nesting_depth(
+            arena: &TermArena,
+            s: SortId,
+            visiting: &mut rustc_hash::FxHashSet<SortId>,
+        ) -> usize {
+            if !visiting.insert(s) {
+                return 0;
             }
+            let d = match arena.sort(s).clone() {
+                Sort::Array(k, v) => {
+                    1 + sort_nesting_depth(arena, k, visiting)
+                        .max(sort_nesting_depth(arena, v, visiting))
+                }
+                Sort::Seq(e) => 1 + sort_nesting_depth(arena, e, visiting),
+                Sort::Datatype(ref dt_name) => {
+                    let max_f = arena
+                        .datatypes
+                        .get(dt_name)
+                        .map(|dt| {
+                            dt.ctors
+                                .iter()
+                                .flat_map(|c| c.fields.iter().map(|(_, fs)| *fs))
+                                .map(|fs| sort_nesting_depth(arena, fs, visiting))
+                                .max()
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(0);
+                    let has_fields = arena
+                        .datatypes
+                        .get(dt_name)
+                        .is_some_and(|dt| dt.ctors.iter().any(|c| !c.fields.is_empty()));
+                    if has_fields { 1 + max_f } else { 0 }
+                }
+                _ => 0,
+            };
+            visiting.remove(&s);
+            d
         }
 
-        // Next build Array values for every array EUF class using all selects and stores.
-        // Group selects and stores by EUF root.
-        let mut array_roots: Vec<(NodeId, SortId)> = Vec::new();
-        let mut seen_arr_roots = rustc_hash::FxHashSet::default();
+        let mut all_roots: Vec<(NodeId, SortId, usize)> = Vec::new();
+        let mut seen_roots = rustc_hash::FxHashSet::default();
+        let mut visiting = rustc_hash::FxHashSet::default();
         for tid_raw in 0..arena.num_terms() {
             let tid = TermId(tid_raw as u32);
-            let sort = arena.term_sort(tid);
-            if matches!(arena.sort(sort), Sort::Array(_, _))
-                && let Some(node) = euf.node_of(tid)
-            {
+            if let Some(node) = euf.node_of(tid) {
                 let root = euf.find(node);
-                if seen_arr_roots.insert(root) {
-                    array_roots.push((root, sort));
+                if seen_roots.insert(root) {
+                    let sort = arena.term_sort(tid);
+                    let depth = sort_nesting_depth(arena, sort, &mut visiting);
+                    all_roots.push((root, sort, depth));
                 }
             }
         }
+        all_roots.sort_by_key(|&(_, _, d)| d);
 
-        // Assign array values (multi-pass for nested arrays if needed).
-        for &(root, sort) in &array_roots {
-            let val = builder.resolve_array_root(root, sort, &class_ctor, &class_const_arr);
-            builder.class_vals.insert(root, val);
+        let max_depth = all_roots.last().map_or(0, |&(_, _, d)| d);
+        let passes = if max_depth > 1 { 2 } else { 1 };
+        for pass in 0..passes {
+            if pass > 0 {
+                // Re-resolve nested containers (`depth >= 2`) after inner array classes stabilize.
+                for &(root, _, depth) in &all_roots {
+                    if depth >= 2 {
+                        builder.class_vals.remove(&root);
+                    }
+                }
+            }
+            for &(root, sort, depth) in &all_roots {
+                if pass > 0 && depth < 2 {
+                    continue;
+                }
+                let val = if matches!(arena.sort(sort), Sort::Array(_, _)) {
+                    builder.resolve_array_root(root, sort, &class_ctor, &class_const_arr)
+                } else {
+                    builder.resolve_node(root, &class_ctor, &class_const_arr)
+                };
+                builder.class_vals.insert(root, val);
+            }
         }
+
+        let mut model = Model::default();
 
         // Populate `model.term_vals`, `model.var_vals`, and `model.func_tables`.
         for tid_raw in 0..arena.num_terms() {
@@ -486,48 +535,177 @@ impl Model {
                 }
             }
         }
-        for tid_raw in 0..arena.num_terms() {
-            let tid = TermId(tid_raw as u32);
-            if let Sort::Datatype(dt_name) = arena.sort(arena.term_sort(tid)).clone()
-                && let Some(def) = arena.datatypes.get(&dt_name)
-                && def.ctors.len() == 1
-                && let Some(ModelVal::Datatype { ctor, args }) = self.term_vals.get(&tid).cloned()
-            {
-                let mut new_args = args;
-                let mut updated = false;
-                for (fi, (sel_name, _)) in def.ctors[0].fields.iter().enumerate() {
-                    if let Some(sel_tid) = (0..arena.num_terms()).find_map(|r| {
-                        let t = TermId(r as u32);
-                        match arena.term(t) {
-                            Term::App { func, args, .. }
-                                if func == sel_name
-                                    && args.len() == 1
-                                    && euf.node_of(args[0]).is_some()
-                                    && euf.node_of(tid).is_some()
-                                    && euf.are_equal(
-                                        euf.node_of(args[0]).unwrap(),
-                                        euf.node_of(tid).unwrap(),
-                                    ) =>
-                            {
-                                Some(t)
-                            }
-                            _ => None,
-                        }
-                    }) && let Some(sn) = euf.node_of(sel_tid)
-                        && let Some(lam) = root_lambdas.get(&euf.find(sn))
-                        && fi < new_args.len()
-                    {
-                        new_args[fi] = lam.clone();
-                        updated = true;
-                    }
-                }
-                if updated {
-                    let new_dt = ModelVal::Datatype { ctor, args: new_args };
-                    self.term_vals.insert(tid, new_dt.clone());
+        // Propagate updated lambda values bottom-up through enclosing Datatypes (e.g. `OptSome`,
+        // `Many`, `State`), Sequences (`seq.unit`, `seq.++`), and Arrays (`store`) until fixpoint.
+        let mut updated_roots: FxHashMap<NodeId, ModelVal> = root_lambdas;
+        let apply_root_val = |model: &mut Model, root: NodeId, val: &ModelVal| {
+            for tid_raw in 0..arena.num_terms() {
+                let tid = TermId(tid_raw as u32);
+                if let Some(n) = euf.node_of(tid)
+                    && euf.find(n) == root
+                {
+                    model.term_vals.insert(tid, val.clone());
                     if let Term::Var { name, .. } = arena.term(tid) {
-                        self.var_vals.insert(name.clone(), new_dt);
+                        model.var_vals.insert(name.clone(), val.clone());
                     }
                 }
+            }
+        };
+
+        for _pass in 0..4 {
+            let mut progress = false;
+            // (a) Datatype constructor applications (`OptSome_2(lam)`, `Many(lam)`, `mk_T_2(...)`).
+            for tid_raw in 0..arena.num_terms() {
+                let tid = TermId(tid_raw as u32);
+                if let Term::App { func, args, .. } = arena.term(tid)
+                    && arena.ctor_lookup.contains_key(func.as_str())
+                    && let Some(node) = euf.node_of(tid)
+                {
+                    let root = euf.find(node);
+                    let mut new_args = Vec::with_capacity(args.len());
+                    let mut touched = false;
+                    for &a in args {
+                        if let Some(an) = euf.node_of(a)
+                            && let Some(uv) = updated_roots.get(&euf.find(an))
+                        {
+                            new_args.push(uv.clone());
+                            touched = true;
+                        } else {
+                            new_args.push(self.eval(arena, a));
+                        }
+                    }
+                    if touched {
+                        let new_dt = ModelVal::Datatype { ctor: func.clone(), args: new_args };
+                        if updated_roots.get(&root) != Some(&new_dt) {
+                            apply_root_val(self, root, &new_dt);
+                            updated_roots.insert(root, new_dt);
+                            progress = true;
+                        }
+                    }
+                }
+            }
+            // (b) Sequences containing updated elements (`seq.unit(lam)`, `seq.++`).
+            for tid_raw in 0..arena.num_terms() {
+                let tid = TermId(tid_raw as u32);
+                if let Some(node) = euf.node_of(tid) {
+                    let root = euf.find(node);
+                    let new_seq = match arena.term(tid) {
+                        Term::SeqUnit(elem, ssort) => {
+                            if let Some(en) = euf.node_of(*elem)
+                                && let Some(uv) = updated_roots.get(&euf.find(en))
+                                && let Sort::Seq(es) = *arena.sort(*ssort)
+                            {
+                                Some(ModelVal::Seq(es, vec![uv.clone()]))
+                            } else {
+                                None
+                            }
+                        }
+                        Term::SeqConcat(a, b) => {
+                            let a_upd = euf
+                                .node_of(*a)
+                                .is_some_and(|n| updated_roots.contains_key(&euf.find(n)));
+                            let b_upd = euf
+                                .node_of(*b)
+                                .is_some_and(|n| updated_roots.contains_key(&euf.find(n)));
+                            if a_upd || b_upd {
+                                match (self.eval(arena, *a), self.eval(arena, *b)) {
+                                    (ModelVal::Seq(es, mut ea), ModelVal::Seq(_, eb)) => {
+                                        ea.extend(eb);
+                                        Some(ModelVal::Seq(es, ea))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(val) = new_seq
+                        && updated_roots.get(&root) != Some(&val)
+                    {
+                        apply_root_val(self, root, &val);
+                        updated_roots.insert(root, val);
+                        progress = true;
+                    }
+                }
+            }
+            // (c) Arrays (`store(base, k, v)`) whose base or stored value was updated.
+            for st in &arrays.stores {
+                let st_root = euf.find(st.node);
+                let base_upd = updated_roots.contains_key(&euf.find(st.base_node));
+                let val_upd = updated_roots.contains_key(&euf.find(st.val_node));
+                if !base_upd && !val_upd {
+                    continue;
+                }
+                let base_val = updated_roots
+                    .get(&euf.find(st.base_node))
+                    .cloned()
+                    .unwrap_or_else(|| self.eval(arena, st.base_term));
+                if let ModelVal::Array { sort, default, mut entries } = base_val {
+                    let kv = self.eval(arena, st.idx_term);
+                    let vv = updated_roots
+                        .get(&euf.find(st.val_node))
+                        .cloned()
+                        .unwrap_or_else(|| self.eval(arena, st.val_term));
+                    entries.push((kv, vv));
+                    let new_arr = ModelVal::Array { sort, default, entries };
+                    if updated_roots.get(&st_root) != Some(&new_arr) {
+                        apply_root_val(self, st_root, &new_arr);
+                        updated_roots.insert(st_root, new_arr);
+                        progress = true;
+                    }
+                }
+            }
+            // (d) 1-constructor structs whose selector terms point to updated roots.
+            for tid_raw in 0..arena.num_terms() {
+                let tid = TermId(tid_raw as u32);
+                if let Sort::Datatype(dt_name) = arena.sort(arena.term_sort(tid)).clone()
+                    && let Some(def) = arena.datatypes.get(&dt_name)
+                    && def.ctors.len() == 1
+                    && let Some(node) = euf.node_of(tid)
+                    && let Some(ModelVal::Datatype { ctor, args }) =
+                        self.term_vals.get(&tid).cloned()
+                {
+                    let root = euf.find(node);
+                    let mut new_args = args;
+                    let mut updated = false;
+                    for (fi, (sel_name, _)) in def.ctors[0].fields.iter().enumerate() {
+                        if let Some(sel_tid) = (0..arena.num_terms()).find_map(|r| {
+                            let t = TermId(r as u32);
+                            match arena.term(t) {
+                                Term::App { func, args, .. }
+                                    if func == sel_name
+                                        && args.len() == 1
+                                        && euf.node_of(args[0]).is_some()
+                                        && euf.are_equal(
+                                            euf.node_of(args[0]).unwrap(),
+                                            node,
+                                        ) =>
+                                {
+                                    Some(t)
+                                }
+                                _ => None,
+                            }
+                        }) && let Some(sn) = euf.node_of(sel_tid)
+                            && let Some(uv) = updated_roots.get(&euf.find(sn))
+                            && fi < new_args.len()
+                            && new_args[fi] != *uv
+                        {
+                            new_args[fi] = uv.clone();
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        let new_dt = ModelVal::Datatype { ctor, args: new_args };
+                        apply_root_val(self, root, &new_dt);
+                        updated_roots.insert(root, new_dt);
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
             }
         }
     }
@@ -1170,9 +1348,10 @@ impl Model {
                         .cloned()
                         .or_else(|| {
                             self.term_vals.iter().find_map(|(&tid, val)| {
-                                if let Term::RealDiv(ta, tb) = *arena.term(tid)
-                                    && self.eval_rat_env(arena, ta, env) == va
-                                    && self.eval_rat_env(arena, tb, env).is_zero()
+                                if tid != term
+                                    && let Term::RealDiv(ta, tb) = *arena.term(tid)
+                                    && self.lookup_cached_rat(arena, ta).is_some_and(|r| r == va)
+                                    && self.lookup_cached_rat(arena, tb).is_some_and(|r| r.is_zero())
                                 {
                                     Some(val.clone())
                                 } else {
@@ -1194,9 +1373,10 @@ impl Model {
                         .cloned()
                         .or_else(|| {
                             self.term_vals.iter().find_map(|(&tid, val)| {
-                                if let Term::IntDiv(ta, tb) = *arena.term(tid)
-                                    && self.eval_int_env(arena, ta, env) == va
-                                    && self.eval_int_env(arena, tb, env).is_zero()
+                                if tid != term
+                                    && let Term::IntDiv(ta, tb) = *arena.term(tid)
+                                    && self.lookup_cached_int(arena, ta).is_some_and(|n| n == va)
+                                    && self.lookup_cached_int(arena, tb).is_some_and(|n| n.is_zero())
                                 {
                                     Some(val.clone())
                                 } else {
@@ -1218,9 +1398,10 @@ impl Model {
                         .cloned()
                         .or_else(|| {
                             self.term_vals.iter().find_map(|(&tid, val)| {
-                                if let Term::IntMod(ta, tb) = *arena.term(tid)
-                                    && self.eval_int_env(arena, ta, env) == va
-                                    && self.eval_int_env(arena, tb, env).is_zero()
+                                if tid != term
+                                    && let Term::IntMod(ta, tb) = *arena.term(tid)
+                                    && self.lookup_cached_int(arena, ta).is_some_and(|n| n == va)
+                                    && self.lookup_cached_int(arena, tb).is_some_and(|n| n.is_zero())
                                 {
                                     Some(val.clone())
                                 } else {
@@ -1496,6 +1677,29 @@ impl Model {
         env: &FxHashMap<String, ModelVal>,
     ) -> bool {
         matches!(self.eval_with_env(arena, t, env), ModelVal::Bool(true))
+    }
+
+    fn lookup_cached_int(&self, arena: &TermArena, term: TermId) -> Option<BigInt> {
+        if let Term::IntConst(n) = arena.term(term) {
+            return Some(n.clone());
+        }
+        match self.term_vals.get(&term)? {
+            ModelVal::Int(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    fn lookup_cached_rat(&self, arena: &TermArena, term: TermId) -> Option<BigRat> {
+        match arena.term(term) {
+            Term::IntConst(n) => return Some(BigRat::from_bigint(n.clone())),
+            Term::RealConst(r) => return Some(r.clone()),
+            _ => {}
+        }
+        match self.term_vals.get(&term)? {
+            ModelVal::Real(r) => Some(r.clone()),
+            ModelVal::Int(n) => Some(BigRat::from_bigint(n.clone())),
+            _ => None,
+        }
     }
 
     fn eval_int_env(

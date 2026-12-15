@@ -1283,6 +1283,25 @@ impl CombinedTheory {
             }
             norm[0].0
         } else {
+            // For pure integer linear forms `c_1 x_1 + ... + c_k x_k <= b`, divide through by
+            // `g = gcd(|c_1|, ..., |c_k|)` so `2x - 2y <= 9` tightens directly to `x - y <= 4`
+            // and `2x - 2y = 9` becomes an immediate level-0 contradiction `lit /\ !lit`!
+            if norm.iter().all(|(v, c)| self.lia.is_int_var(*v) && c.is_integer()) {
+                let mut g = BigInt::ZERO;
+                for (_, c) in &norm {
+                    g = g.gcd(c.num());
+                    if g.is_one() {
+                        break;
+                    }
+                }
+                if !g.is_zero() && !g.is_one() {
+                    let gr = BigRat::from_bigint(g);
+                    for (_, c) in &mut norm {
+                        *c = c.div_ref(&gr);
+                    }
+                    bound = bound.div_ref(&gr);
+                }
+            }
             self.lia.ensure_linear_expr(norm)
         };
 
@@ -3186,9 +3205,13 @@ fn term_has_seq_or_str(arena: &TermArena, t: TermId) -> bool {
 
 impl IncrementalEngine {
     pub(crate) fn new() -> Self {
+        Self::with_arena(TermArena::new())
+    }
+
+    pub(crate) fn with_arena(arena: TermArena) -> Self {
         let mut sat = CdclT::new();
         sat.set_materialize_proof(false);
-        let theory = CombinedTheory::new(TermArena::new(), &mut sat, ResourceBudget::default());
+        let theory = CombinedTheory::new(arena, &mut sat, ResourceBudget::default());
         Self {
             sat,
             theory,

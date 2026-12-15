@@ -1948,6 +1948,22 @@ pub(crate) fn simplify_quantifier_der_with_supports(
                     finite_elim = Some((vname, elems));
                     break;
                 }
+                for (vname, _) in &rem_vars {
+                    if let Some(guarded) =
+                        extract_guarded_finite_member_domain(arena, c_eff, vname)
+                        && guarded.len() <= 32
+                    {
+                        // Guarded membership `OR_i (g_i /\ x = e_i)` implies `x in {e_1..e_k}`;
+                        // instantiating `cur_body` at each `e_i` retains the exact guards `g_i`
+                        // inside `cur_body` and is sound for both `exists` and `forall`.
+                        let elems: Vec<TermId> = guarded.into_iter().map(|(_, e)| e).collect();
+                        finite_elim = Some((vname.clone(), elems));
+                        break;
+                    }
+                }
+                if finite_elim.is_some() {
+                    break;
+                }
             }
             if let Some((vname, elems)) = finite_elim {
                 let mut insts = Vec::with_capacity(elems.len());

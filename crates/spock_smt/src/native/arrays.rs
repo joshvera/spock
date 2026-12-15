@@ -235,6 +235,30 @@ impl ArrayTheory {
             }
         }
 
+        // Compute store EUF roots that can reach an equated/selected array upward along store chains.
+        // This ensures nested store chains like `storeinv` propagate upward ROW2 to the equated
+        // top-level stores while dead unread branches stay excluded.
+        let mut active_store_roots: FxHashSet<NodeId> = FxHashSet::default();
+        for st in &self.stores {
+            let sr = euf.find(st.node);
+            if euf.class_size(sr) > 1 || selects_by_root.contains_key(&sr) {
+                active_store_roots.insert(sr);
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for st in &self.stores {
+                let sr = euf.find(st.node);
+                if active_store_roots.contains(&sr) {
+                    let br = euf.find(st.base_node);
+                    if active_store_roots.insert(br) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         // 1. ROW1 (unconditional): `select(store(a, i, v), i) = v` so congruence automatically
         //    propagates to every `select(A, j)` where `A = store(a, i, v)` and `j = i` across
         //    all backtracks and branches!
@@ -291,10 +315,10 @@ impl ArrayTheory {
             }
 
             // Upward ROW2: only when `st.base_term` is NOT a `ConstArray`, `st_root != base_root`,
-            // AND `st` is actually equated to another array (`class_size > 1`), so dead branches'
-            // unread stores never soak up indices from active branches!
+            // AND `st` reaches an equated or selected array upward along store chains (`active_store_roots`),
+            // so complete `QF_AX` chains (like `storeinv`) propagate while dead unread branches stay quiet.
             if st_root != base_root
-                && euf.class_size(st_root) > 1
+                && active_store_roots.contains(&st_root)
                 && !matches!(arena.term(st.base_term), Term::ConstArray { .. })
                 && let Some(s_indices) = selects_by_root.get(&base_root)
             {

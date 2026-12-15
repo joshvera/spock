@@ -453,6 +453,10 @@ impl LiaSolver {
         }
 
         // Phase 3: Check exact concrete rational model for integrality of all `Int` variables.
+        // First apply Z3-style `patch_int_vars`: move free/slack-compatible non-basic integer
+        // variables to repair fractional basic integers or normalize fractional coefficients of
+        // unbounded variables so Gomory cuts fire immediately instead of drifting to infinity.
+        self.patch_int_vars();
         let model = self.compute_concrete_model();
         // Phase 3a: Try Gomory mixed-integer cuts on fractional basic integer variables first!
         // This cuts off fractional solutions in O(1) steps and eliminates infinite branch-and-bound
@@ -487,6 +491,124 @@ impl LiaSolver {
         }
 
         Ok(ArithCheck::Consistent)
+    }
+
+    /// Attempts local integer patching and basis normalization for fractional basic `Int` rows:
+    /// 1. If a non-basic variable `col` can be shifted by an integer step `d` (within its own
+    ///    bounds and all affected basic rows' bounds) to make a fractional basic `Int` integer,
+    ///    apply the shift directly.
+    /// 2. If a fractional basic `Int` row contains an unbounded non-basic `Int` variable with a
+    ///    non-integer coefficient (e.g. `q = (1/4)*x - (1/4)*r` blocking Gomory cuts), pivot `x`
+    ///    into the basis so `q` becomes non-basic with integer coefficient `4` and Gomory cuts
+    ///    fire immediately.
+    fn patch_int_vars(&mut self) {
+        let mut norm_pivots = 0u32;
+        for _round in 0..8 {
+            let mut progress = false;
+            let nrows = self.rows.len();
+            for ridx in 0..nrows {
+                let b = self.rows[ridx].basic;
+                if !self.is_int[b as usize] || !self.vals[b as usize].delta.is_zero() {
+                    continue;
+                }
+                let vb = self.vals[b as usize].real.clone();
+                if vb.is_integer() {
+                    continue;
+                }
+
+                // (1) Try a feasible integer shift of any non-basic `col` in this row to round `b`.
+                let mut patched = false;
+                let row_terms = self.rows[ridx].terms.clone();
+                let targets = [BigRat::from_bigint(vb.floor()), BigRat::from_bigint(vb.ceil())];
+                'try_col: for &(col, ref a_j) in &row_terms {
+                    if a_j.is_zero() {
+                        continue;
+                    }
+                    let ci = col as usize;
+                    if !self.vals[ci].delta.is_zero() {
+                        continue;
+                    }
+                    for target in &targets {
+                        let d_col = target.sub_ref(&vb).div_ref(a_j);
+                        if d_col.is_zero() || (self.is_int[ci] && !d_col.is_integer()) {
+                            continue;
+                        }
+                        let new_col_val = DeltaRat::from_rat(self.vals[ci].real.add_ref(&d_col));
+                        if self.lower[ci].as_ref().is_some_and(|lo| new_col_val < lo.value)
+                            || self.upper[ci].as_ref().is_some_and(|up| new_col_val > up.value)
+                        {
+                            continue;
+                        }
+                        // Check all basic rows containing `col` stay within bounds and don't break
+                        // already-integer basic variables (only accept if net fractional count drops).
+                        let mut ok = true;
+                        let mut frac_delta = 0i32;
+                        for &other_r in &self.col_rows[ci] {
+                            let ob = self.rows[other_r].basic as usize;
+                            let Some((_, coeff)) =
+                                self.rows[other_r].terms.iter().find(|&&(c, _)| c == col)
+                            else {
+                                continue;
+                            };
+                            let shift = DeltaRat::from_rat(coeff.mul_ref(&d_col));
+                            let new_ob = self.vals[ob].add_ref(&shift);
+                            if self.lower[ob].as_ref().is_some_and(|lo| new_ob < lo.value)
+                                || self.upper[ob].as_ref().is_some_and(|up| new_ob > up.value)
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if self.is_int[ob] && self.vals[ob].delta.is_zero() {
+                                let was_int = self.vals[ob].real.is_integer();
+                                let now_int = new_ob.real.is_integer();
+                                if was_int && !now_int {
+                                    frac_delta += 1;
+                                } else if !was_int && now_int {
+                                    frac_delta -= 1;
+                                }
+                            }
+                        }
+                        if ok && frac_delta < 0 {
+                            self.update_non_basic(col, new_col_val);
+                            patched = true;
+                            progress = true;
+                            break 'try_col;
+                        }
+                    }
+                }
+                if patched {
+                    continue;
+                }
+
+                // (2) If an unbounded non-basic `Int` variable has a fractional coefficient
+                //     (blocking Gomory cuts), pivot it into the basis.
+                if norm_pivots < 8 {
+                    let candidate = row_terms.iter().find_map(|&(col, ref a_j)| {
+                        let ci = col as usize;
+                        if self.is_int[ci]
+                            && !a_j.is_integer()
+                            && self.lower[ci].is_none()
+                            && self.upper[ci].is_none()
+                            && self.vals[ci].delta.is_zero()
+                        {
+                            Some(col)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(col) = candidate {
+                        let cur_b = self.vals[b as usize].clone();
+                        self.pivot_and_update(ridx, col, cur_b);
+                        norm_pivots += 1;
+                        progress = true;
+                        break;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
     }
 
     /// Attempts to derive a sound Gomory mixed-integer cut from any basic integer row whose

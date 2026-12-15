@@ -19,11 +19,13 @@ pub enum Command {
     DefineFun { name: String, def: DefinedFun },
     Assert(TermId),
     CheckSat,
+    CheckSatAssuming(Vec<TermId>),
     GetValue(Vec<TermId>),
     GetInfo(String),
     Push(u32),
     Pop(u32),
     Reset,
+    ResetAssertions,
     Exit,
 }
 
@@ -226,12 +228,61 @@ pub fn parse_command(arena: &mut TermArena, sexp: &RawSexp) -> Result<Command, S
             arena.declare_sort(name.clone());
             Ok(Command::DeclareSort { name, arity })
         }
+        "define-sort" => {
+            if items.len() != 4 {
+                return Err("define-sort expects 3 arguments".to_owned());
+            }
+            let name = items[1].as_atom().ok_or("define-sort name must be atom")?.to_owned();
+            let params = items[2].as_list().ok_or("define-sort params must be a list")?;
+            if !params.is_empty() {
+                return Err(format!("parametric define-sort `{name}` unsupported"));
+            }
+            let target = parse_sort(arena, &items[3])?;
+            arena.named_sorts.insert(name.clone(), target);
+            Ok(Command::DeclareSort { name, arity: 0 })
+        }
+        "declare-datatype" => {
+            if items.len() != 3 {
+                return Err("declare-datatype expects 2 arguments".to_owned());
+            }
+            let name = items[1].as_atom().ok_or("declare-datatype name must be atom")?.to_owned();
+            let sort_id = arena.intern_sort(Sort::Datatype(name.clone()));
+            arena.named_sorts.insert(name.clone(), sort_id);
+            let ctor_list = items[2].as_list().ok_or("datatype constructors must be a list")?;
+            let ctors = parse_dt_ctors(arena, ctor_list)?;
+            let def = DatatypeDef { name, sort: sort_id, ctors };
+            arena.declare_datatype(def.clone());
+            Ok(Command::DeclareDatatypes(vec![def]))
+        }
         "declare-datatypes" => {
             if items.len() != 3 {
                 return Err("declare-datatypes expects 2 arguments".to_owned());
             }
             let sort_decls = items[1].as_list().ok_or("declare-datatypes sort decls must be list")?;
             let dt_bodies = items[2].as_list().ok_or("declare-datatypes bodies must be list")?;
+            if sort_decls.is_empty() && !dt_bodies.is_empty() {
+                // SMT-LIB 2.0 form: `(declare-datatypes () ((Name Ctor1 (Ctor2 (f T))) ...))`
+                let mut names = Vec::with_capacity(dt_bodies.len());
+                for body in dt_bodies {
+                    let b_items = body.as_list().ok_or("SMT-LIB 2.0 datatype body must be list")?;
+                    let name = b_items
+                        .first()
+                        .and_then(RawSexp::as_atom)
+                        .ok_or("SMT-LIB 2.0 datatype missing name")?
+                        .to_owned();
+                    let sort_id = arena.intern_sort(Sort::Datatype(name.clone()));
+                    arena.named_sorts.insert(name.clone(), sort_id);
+                    names.push((name, sort_id, &b_items[1..]));
+                }
+                let mut defs = Vec::with_capacity(names.len());
+                for (name, sort_id, ctor_slice) in names {
+                    let ctors = parse_dt_ctors(arena, ctor_slice)?;
+                    let def = DatatypeDef { name, sort: sort_id, ctors };
+                    arena.declare_datatype(def.clone());
+                    defs.push(def);
+                }
+                return Ok(Command::DeclareDatatypes(defs));
+            }
             if sort_decls.len() != dt_bodies.len() {
                 return Err("declare-datatypes count mismatch".to_owned());
             }
@@ -251,29 +302,7 @@ pub fn parse_command(arena: &mut TermArena, sexp: &RawSexp) -> Result<Command, S
             let mut defs = Vec::with_capacity(names.len());
             for ((name, sort_id), body) in names.into_iter().zip(dt_bodies.iter()) {
                 let ctor_list = body.as_list().ok_or("datatype constructors must be a list")?;
-                let mut ctors = Vec::with_capacity(ctor_list.len());
-                for c_sexp in ctor_list {
-                    let c_items = c_sexp.as_list().ok_or("constructor decl must be a list")?;
-                    let ctor_name = c_items
-                        .first()
-                        .and_then(RawSexp::as_atom)
-                        .ok_or("constructor missing name")?
-                        .to_owned();
-                    let mut fields = Vec::with_capacity(c_items.len().saturating_sub(1));
-                    for f_sexp in &c_items[1..] {
-                        let f_items = f_sexp.as_list().ok_or("selector decl must be (name sort)")?;
-                        if f_items.len() != 2 {
-                            return Err(format!("selector decl must have 2 elements: {f_sexp:?}"));
-                        }
-                        let sel_name = f_items[0]
-                            .as_atom()
-                            .ok_or("selector name must be atom")?
-                            .to_owned();
-                        let sel_sort = parse_sort(arena, &f_items[1])?;
-                        fields.push((sel_name, sel_sort));
-                    }
-                    ctors.push(CtorDef { name: ctor_name, fields });
-                }
+                let ctors = parse_dt_ctors(arena, ctor_list)?;
                 let def = DatatypeDef { name, sort: sort_id, ctors };
                 arena.declare_datatype(def.clone());
                 defs.push(def);
@@ -332,7 +361,19 @@ pub fn parse_command(arena: &mut TermArena, sexp: &RawSexp) -> Result<Command, S
             let term = parse_term(arena, &items[1], &env)?;
             Ok(Command::Assert(term))
         }
-        "check-sat" => Ok(Command::CheckSat),
+        "check-sat" => {
+            if items.len() == 1 {
+                Ok(Command::CheckSat)
+            } else {
+                // Z3 legacy extension: `(check-sat a1 a2 ...)` == `(check-sat-assuming (a1 a2 ...))`.
+                let env = FxHashMap::default();
+                let mut assumps = Vec::with_capacity(items.len() - 1);
+                for a in &items[1..] {
+                    assumps.push(parse_term(arena, a, &env)?);
+                }
+                Ok(Command::CheckSatAssuming(assumps))
+            }
+        }
         "get-value" => {
             if items.len() != 2 {
                 return Err("get-value expects 1 arg".to_owned());
@@ -370,9 +411,40 @@ pub fn parse_command(arena: &mut TermArena, sexp: &RawSexp) -> Result<Command, S
             Ok(Command::Pop(n))
         }
         "reset" => Ok(Command::Reset),
+        "reset-assertions" => Ok(Command::ResetAssertions),
         "exit" => Ok(Command::Exit),
         other => Err(format!("unsupported SMT-LIB2 command `{other}`")),
     }
+}
+
+fn parse_dt_ctors(arena: &mut TermArena, ctor_list: &[RawSexp]) -> Result<Vec<CtorDef>, String> {
+    let mut ctors = Vec::with_capacity(ctor_list.len());
+    for c_sexp in ctor_list {
+        if let Some(ctor_name) = c_sexp.as_atom() {
+            // SMT-LIB 2.0 bare nullary constructor (e.g. `zero`, `nil`)
+            ctors.push(CtorDef { name: ctor_name.to_owned(), fields: Vec::new() });
+            continue;
+        }
+        let c_items = c_sexp.as_list().ok_or("constructor decl must be a list")?;
+        let ctor_name = c_items
+            .first()
+            .and_then(RawSexp::as_atom)
+            .ok_or("constructor missing name")?
+            .to_owned();
+        let mut fields = Vec::with_capacity(c_items.len().saturating_sub(1));
+        for f_sexp in &c_items[1..] {
+            let f_items = f_sexp.as_list().ok_or("selector decl must be (name sort)")?;
+            if f_items.len() != 2 {
+                return Err(format!("selector decl must have 2 elements: {f_sexp:?}"));
+            }
+            let sel_name =
+                f_items[0].as_atom().ok_or("selector name must be atom")?.to_owned();
+            let sel_sort = parse_sort(arena, &f_items[1])?;
+            fields.push((sel_name, sel_sort));
+        }
+        ctors.push(CtorDef { name: ctor_name, fields });
+    }
+    Ok(ctors)
 }
 
 /// Parses an SMT-LIB2 sort expression.
@@ -680,7 +752,7 @@ fn parse_list(
             }
             Ok(acc)
         }
-        "=>" => {
+        "=>" | "implies" => {
             if rest.len() < 2 {
                 return Err("=> requires at least 2 args".to_owned());
             }
@@ -700,7 +772,7 @@ fn parse_list(
             let (t, f) = coerce_numeric_pair(arena, t, f);
             Ok(arena.mk_ite(c, t, f))
         }
-        "=" => {
+        "=" | "iff" => {
             if rest.len() < 2 {
                 return Err("= requires at least 2 args".to_owned());
             }
@@ -783,25 +855,35 @@ fn parse_list(
             Ok(arena.intern_term(Term::Mul(args), sort))
         }
         "/" => {
-            check_arity("/", rest, 2)?;
-            let a = parse_term(arena, &rest[0], env)?;
-            let b = parse_term(arena, &rest[1], env)?;
-            let a = coerce_to_real(arena, a);
-            let b = coerce_to_real(arena, b);
-            // Constant-fold exact rational literals `(/ 3 2)`.
-            if let (Term::RealConst(ra), Term::RealConst(rb)) =
-                (arena.term(a).clone(), arena.term(b).clone())
-                && !rb.is_zero()
-            {
-                return Ok(arena.mk_real(ra.div_ref(&rb)));
+            if rest.len() < 2 {
+                return Err("/ requires at least 2 args".to_owned());
             }
-            Ok(arena.intern_term(Term::RealDiv(a, b), arena.real_sort))
+            let first = parse_term(arena, &rest[0], env)?;
+            let mut acc = coerce_to_real(arena, first);
+            for r in &rest[1..] {
+                let next = parse_term(arena, r, env)?;
+                let b = coerce_to_real(arena, next);
+                if let (Term::RealConst(ra), Term::RealConst(rb)) =
+                    (arena.term(acc).clone(), arena.term(b).clone())
+                    && !rb.is_zero()
+                {
+                    acc = arena.mk_real(ra.div_ref(&rb));
+                } else {
+                    acc = arena.intern_term(Term::RealDiv(acc, b), arena.real_sort);
+                }
+            }
+            Ok(acc)
         }
         "div" => {
-            check_arity("div", rest, 2)?;
-            let a = parse_term(arena, &rest[0], env)?;
-            let b = parse_term(arena, &rest[1], env)?;
-            Ok(arena.intern_term(Term::IntDiv(a, b), arena.int_sort))
+            if rest.len() < 2 {
+                return Err("div requires at least 2 args".to_owned());
+            }
+            let mut acc = parse_term(arena, &rest[0], env)?;
+            for r in &rest[1..] {
+                let b = parse_term(arena, r, env)?;
+                acc = arena.intern_term(Term::IntDiv(acc, b), arena.int_sort);
+            }
+            Ok(acc)
         }
         "mod" => {
             check_arity("mod", rest, 2)?;
@@ -1028,6 +1110,17 @@ fn parse_list(
                     sig.ret,
                 ));
             }
+            // SMT-LIB 2.0 old-style datatype tester `(is-Ctor x)`
+            if rest.len() == 1
+                && let Some(ctor) = head.strip_prefix("is-")
+                && arena.ctor_lookup.contains_key(ctor)
+            {
+                let arg = parse_term(arena, &rest[0], env)?;
+                return Ok(arena.intern_term(
+                    Term::Tester { ctor: ctor.to_owned(), arg },
+                    arena.bool_sort,
+                ));
+            }
             Err(format!("undeclared function `{head}`"))
         }
     }
@@ -1174,7 +1267,13 @@ fn extract_patterns(sexp: &RawSexp) -> (&RawSexp, Vec<Vec<&RawSexp>>) {
             if items[i].as_atom() == Some(":pattern")
                 && let Some(pat_list) = items[i + 1].as_list()
             {
-                patterns.push(pat_list.iter().collect());
+                // Standard SMT-LIB2 is `:pattern (t1 ...)` (list of pattern terms).
+                // Legacy Z3 scripts also write `:pattern (f x)` where the list IS one term.
+                if pat_list.first().and_then(RawSexp::as_atom).is_some() {
+                    patterns.push(vec![&items[i + 1]]);
+                } else {
+                    patterns.push(pat_list.iter().collect());
+                }
             }
             i += 2;
         }

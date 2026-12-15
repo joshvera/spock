@@ -114,7 +114,18 @@ impl NativeSession {
                 Command::Reset => {
                     self.reset();
                 }
-                Command::CheckSat | Command::GetValue(_) | Command::GetInfo(_) => {}
+                Command::ResetAssertions => {
+                    self.last_model = None;
+                    let saved_arena = std::mem::take(self.engine.arena_mut());
+                    self.engine = IncrementalEngine::with_arena(saved_arena);
+                    self.assertions.clear();
+                    self.assertion_scopes.clear();
+                    self.scope_marks.clear();
+                }
+                Command::CheckSat
+                | Command::CheckSatAssuming(_)
+                | Command::GetValue(_)
+                | Command::GetInfo(_) => {}
             }
         }
         Ok(())

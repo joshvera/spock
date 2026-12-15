@@ -625,7 +625,7 @@ fn corpus_native_vs_z3_prove_symbolic_and_triage_parity() {
             );
             let z3_tri = triage_failure_ctis(
                 &program,
-                &z3,
+                &nat,
                 &TriageOptions { solver: Solver::Z3, max_depth: 6, ..TriageOptions::default() },
             );
             assert_eq!(
