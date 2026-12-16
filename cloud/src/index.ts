@@ -1558,8 +1558,19 @@ app.post("/webhooks/github", async (c) => {
 
 const PORTAL_SESSION_COOKIE = "spock_gh_session";
 const PORTAL_STATE_COOKIE = "spock_gh_oauth_state";
+const PORTAL_NEXT_COOKIE = "spock_gh_next";
 const PORTAL_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const VALID_REPO_TRIGGERS = new Set<RepoTriggerMode>(["on_push", "on_release", "nightly", "manual"]);
+
+function sanitizePortalNext(raw: string | undefined | null, fallback: string): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return fallback;
+  if (trimmed.startsWith("/portal/api/") || trimmed.startsWith("/api/") || trimmed.startsWith("/v1/")) {
+    return fallback;
+  }
+  return trimmed.slice(0, 512);
+}
 
 function readCookie(cookieHeader: string | undefined, name: string): string | null {
   if (!cookieHeader) return null;
@@ -1618,9 +1629,11 @@ app.get("/portal/api/config", (c) => {
 app.get("/portal/api/auth/login", (c) => {
   const clientId = c.env.GITHUB_APP_CLIENT_ID?.trim();
   const url = new URL(c.req.url);
+  const home = portalHomePath(c.env);
   if (!clientId) {
-    return c.redirect(`${portalHomePath(c.env)}?auth_error=github_oauth_not_configured`, 302);
+    return c.redirect(`${home}?auth_error=github_oauth_not_configured`, 302);
   }
+  const nextPath = sanitizePortalNext(c.req.query("next"), home);
   const state = crypto.randomUUID().replace(/-/g, "");
   const redirectUri = `${url.origin}/portal/api/auth/callback`;
   const authUrl = new URL("https://github.com/login/oauth/authorize");
@@ -1629,10 +1642,9 @@ app.get("/portal/api/auth/login", (c) => {
   authUrl.searchParams.set("state", state);
 
   const res = c.redirect(authUrl.toString(), 302);
-  res.headers.append(
-    "Set-Cookie",
-    makePortalCookie(PORTAL_STATE_COOKIE, state, 600, url.protocol === "https:"),
-  );
+  const isHttps = url.protocol === "https:";
+  res.headers.append("Set-Cookie", makePortalCookie(PORTAL_STATE_COOKIE, state, 600, isHttps));
+  res.headers.append("Set-Cookie", makePortalCookie(PORTAL_NEXT_COOKIE, nextPath, 600, isHttps));
   return res;
 });
 
@@ -1642,6 +1654,7 @@ app.get("/portal/api/auth/callback", async (c) => {
   const code = c.req.query("code") ?? "";
   const state = c.req.query("state") ?? "";
   const expectedState = readCookie(c.req.header("cookie"), PORTAL_STATE_COOKIE);
+  const nextPath = sanitizePortalNext(readCookie(c.req.header("cookie"), PORTAL_NEXT_COOKIE), home);
   if (!code || !state || !expectedState || state !== expectedState) {
     return c.redirect(`${home}?auth_error=invalid_oauth_state`, 302);
   }
@@ -1672,7 +1685,7 @@ app.get("/portal/api/auth/callback", async (c) => {
       expiresAt: now + PORTAL_SESSION_TTL_MS,
     });
 
-    const res = c.redirect(home, 302);
+    const res = c.redirect(nextPath, 302);
     const isHttps = url.protocol === "https:";
     res.headers.append(
       "Set-Cookie",
@@ -1684,6 +1697,7 @@ app.get("/portal/api/auth/callback", async (c) => {
       ),
     );
     res.headers.append("Set-Cookie", makePortalCookie(PORTAL_STATE_COOKIE, "", 0, isHttps));
+    res.headers.append("Set-Cookie", makePortalCookie(PORTAL_NEXT_COOKIE, "", 0, isHttps));
     return res;
   } catch (err) {
     console.error("[spock-portal] OAuth callback failed:", err);
@@ -1770,12 +1784,32 @@ app.get("/portal/api/me", async (c) => {
     };
   });
 
-  const activeRuns = allCampaigns
-    .filter(
-      (camp) =>
-        allowedSet.has(camp.repo.toLowerCase()) &&
-        (camp.status === "active" || camp.status === "running" || camp.status === "paused"),
-    )
+  const findingsByCampaign = new Map<string, number>();
+  for (const f of scopedFindings) {
+    if (f.campaignId) {
+      findingsByCampaign.set(f.campaignId, (findingsByCampaign.get(f.campaignId) ?? 0) + 1);
+    }
+  }
+
+  const scopedCampaigns = allCampaigns
+    .filter((camp) => allowedSet.has(camp.repo.toLowerCase()))
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((camp) => ({
+      id: camp.id,
+      repo: camp.repo,
+      baseSha: camp.baseSha,
+      ecosystem: camp.ecosystem ?? "unknown",
+      status: camp.status,
+      createdAt: camp.createdAt,
+      updatedAt: camp.updatedAt,
+      durationMs: camp.durationMs,
+      findingsCount: findingsByCampaign.get(camp.id) ?? 0,
+      startedBy: camp.startedBy ?? camp.user,
+      notes: camp.notes,
+    }));
+
+  const activeRuns = scopedCampaigns
+    .filter((camp) => camp.status === "active" || camp.status === "running" || camp.status === "paused")
     .map((camp) => ({
       campaignId: camp.id,
       repo: camp.repo,
@@ -1796,6 +1830,7 @@ app.get("/portal/api/me", async (c) => {
     repos,
     advisories,
     pullRequests,
+    campaigns: scopedCampaigns,
     activeRuns,
   });
 });
@@ -1995,6 +2030,82 @@ app.post("/portal/api/repos/scan/stop", async (c) => {
       .catch(() => undefined);
   }
   const updated = await storage.updateCampaign(campaignId, { status: "cancelled" });
+  return c.json({ ok: true, campaign: updated ?? campaign });
+});
+
+app.get("/portal/api/campaigns/:id", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+
+  const id = c.req.param("id") ?? "";
+  const campaign = await storage.getCampaign(id);
+  if (!campaign) return c.json({ error: "campaign not found" }, 404);
+  const allowed = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
+  if (!allowed.has(campaign.repo.toLowerCase())) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+
+  const allFindings = await storage.listFindings({ campaignId: id, limit: 100 });
+  const findings = allFindings.filter(
+    (f) =>
+      f.status !== "rejected" &&
+      f.status !== "dismissed" &&
+      f.status !== "pending_verify" &&
+      f.status !== "verifying",
+  );
+
+  let agentState: Record<string, unknown> | null = null;
+  let logs: Array<Record<string, unknown>> = [];
+  if (c.env.CAMPAIGN_AGENT) {
+    const stub = c.env.CAMPAIGN_AGENT.getByName(id);
+    const [statusResp, logsResp] = await Promise.all([
+      stub.fetch("http://campaign/status").catch(() => null),
+      stub.fetch("http://campaign/logs?limit=150").catch(() => null),
+    ]);
+    if (statusResp?.ok) {
+      const s = (await statusResp.json().catch(() => null)) as {
+        state?: Record<string, unknown>;
+      } | null;
+      agentState = s?.state ?? null;
+    }
+    if (logsResp?.ok) {
+      const l = (await logsResp.json().catch(() => null)) as {
+        logs?: Array<Record<string, unknown>>;
+      } | null;
+      logs = Array.isArray(l?.logs) ? l.logs : [];
+    }
+  }
+
+  return c.json({ campaign, findings, agent: agentState, logs });
+});
+
+app.post("/portal/api/campaigns/:id/:action", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+
+  const id = c.req.param("id") ?? "";
+  const action = c.req.param("action") ?? "";
+  if (action !== "pause" && action !== "resume" && action !== "stop") {
+    return c.json({ error: "unsupported action" }, 400);
+  }
+  const campaign = await storage.getCampaign(id);
+  if (!campaign) return c.json({ error: "campaign not found" }, 404);
+  const allowed = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
+  if (!allowed.has(campaign.repo.toLowerCase())) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+
+  if (c.env.CAMPAIGN_AGENT) {
+    await c.env.CAMPAIGN_AGENT
+      .getByName(id)
+      .fetch(`http://campaign/${action}`, { method: "POST" })
+      .catch(() => undefined);
+  }
+  const nextStatus: CampaignStatus =
+    action === "pause" ? "paused" : action === "resume" ? "active" : "cancelled";
+  const updated = await storage.updateCampaign(id, { status: nextStatus });
   return c.json({ ok: true, campaign: updated ?? campaign });
 });
 
