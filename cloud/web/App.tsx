@@ -38,6 +38,7 @@ import {
 import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import { CliLoginView } from "./CliLoginView.tsx";
+import { type DashboardTelemetry, DashboardView } from "./DashboardView.tsx";
 import { DataTable } from "./DataTable.tsx";
 import { DiffViewer } from "./DiffViewer.tsx";
 import { LangIcon } from "./LangIcon.tsx";
@@ -172,6 +173,7 @@ interface PortalMeResponse {
   readonly pullRequests: FindingRecord[];
   readonly campaigns: PortalCampaignSummary[];
   readonly activeRuns: PortalActiveRun[];
+  readonly telemetry?: DashboardTelemetry;
 }
 
 interface PortalRoute {
@@ -432,6 +434,7 @@ export function App() {
   const [repoStatusFilter, setRepoStatusFilter] = useState<"all" | "connected" | "disconnected">(
     "all",
   );
+  const [selectedRepoKeys, setSelectedRepoKeys] = useState<Set<string>>(() => new Set());
   const [toast, setToast] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -748,13 +751,20 @@ export function App() {
   ) => {
     setSavingRepos(true);
     try {
-      const res = await fetch(`${apiBase}/repos`, {
-        method: "PUT",
-        credentials: "same-origin",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ updates }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const BATCH_SIZE = 25;
+      for (let i = 0; i < updates.length; i += BATCH_SIZE) {
+        const batch = updates.slice(i, i + BATCH_SIZE);
+        const res = await fetch(`${apiBase}/repos`, {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ updates: batch }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      }
+      if (updates.length > 1) {
+        showToast(`Updated ${updates.length.toLocaleString()} repositories.`);
+      }
       await loadMe(false);
     } catch (err) {
       showToast(
@@ -1369,211 +1379,24 @@ export function App() {
         {/* DASHBOARD: /                                                      */}
         {/* ================================================================= */}
         {route.nav === "dashboard" && (
-          <main className="flex-1 overflow-y-auto p-6">
-            <div className="max-w-5xl mx-auto space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[var(--spock-hair)]">
-                <div>
-                  <h1 className="font-display text-lg font-bold tracking-tight">Dashboard</h1>
-                  <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
-                    Verified findings, private security advisories, and background DST campaigns
-                    across your repositories.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button variant="secondary" size="sm" onClick={() => navigate("connect")}>
-                    <PlusIcon size={13} />
-                    <span>Connect repositories</span>
-                  </Button>
-                  <a
-                    href={installUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-medium text-[var(--spock-ink)] hover:bg-[var(--spock-paper)] no-underline"
-                  >
-                    <GithubLogoIcon size={14} weight="fill" />
-                    <span>Install App</span>
-                  </a>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <a
-                  href={buildPortalUrl(route.basePrefix, "findings")}
-                  onClick={(e) => handleLinkClick(e, "findings")}
-                  className="text-left p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] space-y-1 no-underline text-[var(--spock-ink)]"
-                >
-                  <div className="text-[11px] font-mono text-[var(--spock-ink-3)] flex items-center gap-1.5">
-                    <BugIcon size={13} className="text-[var(--spock-teal)]" />
-                    <span>Verified Findings</span>
-                  </div>
-                  <div className="font-display text-2xl font-bold">{allFindings.length}</div>
-                </a>
-                <a
-                  href={buildPortalUrl(route.basePrefix, "advisories")}
-                  onClick={(e) => handleLinkClick(e, "advisories")}
-                  className={`text-left p-3.5 rounded-lg border transition-colors space-y-1 no-underline text-[var(--spock-ink)] ${
-                    me.advisories.length > 0
-                      ? "border-rose-200 dark:border-rose-800/60 bg-rose-50/40 dark:bg-rose-950/20"
-                      : "border-[var(--spock-hair)] bg-[var(--spock-paper)]"
-                  }`}
-                >
-                  <div className="text-[11px] font-mono text-[var(--spock-ink-3)] flex items-center gap-1.5">
-                    <ShieldWarningIcon size={13} />
-                    <span>Private Advisories</span>
-                  </div>
-                  <div className="font-display text-2xl font-bold">{me.advisories.length}</div>
-                </a>
-                <a
-                  href={buildPortalUrl(route.basePrefix, "repos")}
-                  onClick={(e) => handleLinkClick(e, "repos")}
-                  className="text-left p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] space-y-1 no-underline text-[var(--spock-ink)]"
-                >
-                  <div className="text-[11px] font-mono text-[var(--spock-ink-3)] flex items-center gap-1.5">
-                    <GitBranchIcon size={13} className="text-[var(--spock-teal)]" />
-                    <span>Connected Repos</span>
-                  </div>
-                  <div className="font-display text-2xl font-bold">{connectedRepos.length}</div>
-                </a>
-                <a
-                  href={buildPortalUrl(route.basePrefix, "campaigns")}
-                  onClick={(e) => handleLinkClick(e, "campaigns")}
-                  className="text-left p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] space-y-1 no-underline text-[var(--spock-ink)]"
-                >
-                  <div className="text-[11px] font-mono text-[var(--spock-ink-3)] flex items-center gap-1.5">
-                    <LightningIcon size={13} className="text-[var(--spock-teal)]" />
-                    <span>Active Campaigns</span>
-                  </div>
-                  <div className="font-display text-2xl font-bold">{me.activeRuns.length}</div>
-                </a>
-              </div>
-
-              {me.activeRuns.length > 0 && (
-                <div className="rounded-lg border border-[var(--spock-teal)]/40 bg-[var(--spock-teal)]/5 overflow-hidden">
-                  <div className="px-4 py-2.5 border-b border-[var(--spock-teal)]/20 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-[var(--spock-teal)] flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-[var(--spock-teal)] animate-pulse" />
-                      <span>Active DST Campaigns ({me.activeRuns.length})</span>
-                    </span>
-                    <span className="text-[11px] text-[var(--spock-ink-2)]">
-                      Runs asynchronously (minutes to hours). Safe to close this tab.
-                    </span>
-                  </div>
-                  <div className="divide-y divide-[var(--spock-teal)]/15">
-                    {me.activeRuns.map((run) => (
-                      <div
-                        key={run.campaignId}
-                        className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs font-mono"
-                      >
-                        <a
-                          href={buildPortalUrl(route.basePrefix, "campaigns", {
-                            itemId: run.campaignId,
-                          })}
-                          onClick={(e) =>
-                            handleLinkClick(e, "campaigns", { itemId: run.campaignId })
-                          }
-                          className="flex items-center gap-2 min-w-0 text-[var(--spock-ink)] hover:text-[var(--spock-teal)] no-underline"
-                        >
-                          <LangIcon value={run.ecosystem} size={14} />
-                          <span className="font-semibold">{run.repo}</span>
-                        </a>
-                        <div className="flex items-center gap-3">
-                          <span className="text-[var(--spock-ink-2)]">
-                            {formatDurationClock(nowMs - run.startedAt)} elapsed · cap{" "}
-                            {Math.round(run.durationMs / 60_000)}m
-                          </span>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => navigate("campaigns", { itemId: run.campaignId })}
-                          >
-                            <span>Inspect</span>
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={campaignActionBusy}
-                            onClick={() => void runCampaignAction(run.campaignId, "stop", run.repo)}
-                          >
-                            <StopIcon size={12} />
-                            <span>Stop</span>
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {connectedRepos.length === 0 &&
-              allFindings.length === 0 &&
-              me.campaigns.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[var(--spock-hair-strong)] bg-[var(--spock-paper)]/60 p-10 text-center space-y-4">
-                  <div className="flex justify-center">
-                    <SpockMark mode={mode} size={36} />
-                  </div>
-                  <div className="max-w-md mx-auto space-y-1.5">
-                    <h2 className="font-display text-base font-bold tracking-tight">
-                      No repositories connected yet
-                    </h2>
-                    <p className="text-xs text-[var(--spock-ink-2)] leading-relaxed">
-                      Connect a repository to run background deterministic simulation testing.
-                      Verified bugs appear here as they are discovered, and security findings always
-                      stay private.
-                    </p>
-                  </div>
-                  <div className="flex justify-center pt-1">
-                    <Button variant="primary" size="sm" onClick={() => navigate("connect")}>
-                      <PlusIcon size={13} />
-                      <span>Connect your first repository</span>
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {me.advisories.length > 0 && (
-                    <div className="rounded-lg border border-rose-200 dark:border-rose-800/60 overflow-hidden">
-                      <div className="px-4 py-2.5 border-b border-rose-200/70 dark:border-rose-800/50 bg-rose-50/50 dark:bg-rose-950/30 text-xs font-semibold text-rose-900 dark:text-rose-200">
-                        Private Security Advisories ({me.advisories.length})
-                      </div>
-                      <div className="divide-y divide-[var(--spock-hair)]">
-                        {me.advisories.map((f) => (
-                          <div
-                            key={f.id}
-                            className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
-                          >
-                            <div className="space-y-0.5 min-w-0">
-                              <div className="flex items-center gap-2 font-mono">
-                                <span
-                                  className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${severityBadgeClass(f.severity)}`}
-                                >
-                                  {severityCode(f.severity)}
-                                </span>
-                                <LangIcon value={f.ecosystem} size={14} />
-                                <span className="font-semibold">{f.repo}</span>
-                                {f.ghsaId && (
-                                  <span className="text-rose-600 dark:text-rose-400">
-                                    {f.ghsaId}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="font-medium">{f.title}</div>
-                            </div>
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              onClick={() => navigate("advisories", { itemId: f.id })}
-                            >
-                              <span>Inspect</span>
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </main>
+          <DashboardView
+            telemetry={me.telemetry}
+            connectedRepoCount={connectedRepos.length}
+            advisoryCount={me.advisories.length}
+            prCount={me.pullRequests.length}
+            activeRuns={me.activeRuns}
+            recentFindings={allFindings}
+            onlineNodes={onlineNodes}
+            nowMs={nowMs}
+            onNewCampaign={() => navigate("campaigns", { itemId: "new" })}
+            onOpenRepo={(repo) => navigate("repos", { itemId: repo })}
+            onOpenCampaign={(campaignId) => navigate("campaigns", { itemId: campaignId })}
+            onOpenFinding={(findingId, isAdvisory) =>
+              navigate(isAdvisory ? "advisories" : "findings", { itemId: findingId })
+            }
+            onOpenNodes={() => navigate("nodes")}
+            onOpenRepos={() => navigate("repos")}
+          />
         )}
 
         {/* ================================================================= */}
@@ -2710,7 +2533,7 @@ export function App() {
                 </div>
 
                 <DataTable
-                  rows={displayedRepos.filter((r) =>
+                  rows={filteredRepos.filter((r) =>
                     repoStatusFilter === "connected"
                       ? r.connected
                       : repoStatusFilter === "disconnected"
@@ -2727,6 +2550,90 @@ export function App() {
                   }
                   searchPlaceholder={`Search ${me.repos.length.toLocaleString()} repositories…`}
                   itemLabel="repositories"
+                  selectedKeys={selectedRepoKeys}
+                  onSelectionChange={setSelectedRepoKeys}
+                  bulkActions={(selectedRows, clearSel) => (
+                    <>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={savingRepos}
+                        onClick={async () => {
+                          await saveRepoUpdates(
+                            selectedRows.map((r) => ({ repo: r.repo, connected: true })),
+                          );
+                          clearSel();
+                        }}
+                      >
+                        <span>Connect ({selectedRows.length})</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={savingRepos}
+                        onClick={async () => {
+                          await saveRepoUpdates(
+                            selectedRows.map((r) => ({ repo: r.repo, connected: false })),
+                          );
+                          clearSel();
+                        }}
+                      >
+                        <span>Disconnect</span>
+                      </Button>
+                      <SpockSelect
+                        value="__pick__"
+                        disabled={savingRepos}
+                        aria-label="Bulk set compute target"
+                        size="sm"
+                        className="w-40"
+                        onChange={async (val) => {
+                          if (val === "__pick__") return;
+                          await saveRepoUpdates(
+                            selectedRows.map((r) => ({
+                              repo: r.repo,
+                              connected: true,
+                              preferredNodeId: val === "cloud" ? null : val,
+                            })),
+                          );
+                          clearSel();
+                        }}
+                        options={[
+                          { value: "__pick__", label: "Set compute…" },
+                          { value: "cloud", label: "Spock Cloud" },
+                          { value: "auto", label: "Any local node" },
+                          ...onlineNodes.map((n) => ({
+                            value: n.nodeId,
+                            label: `${n.name} (${n.slots}s)`,
+                          })),
+                        ]}
+                      />
+                      <SpockSelect
+                        value="__pick__"
+                        disabled={savingRepos}
+                        aria-label="Bulk set DST schedule"
+                        size="sm"
+                        className="w-36"
+                        onChange={async (val) => {
+                          if (val === "__pick__") return;
+                          await saveRepoUpdates(
+                            selectedRows.map((r) => ({
+                              repo: r.repo,
+                              connected: true,
+                              trigger: val as TriggerMode,
+                            })),
+                          );
+                          clearSel();
+                        }}
+                        options={[
+                          { value: "__pick__", label: "Set schedule…" },
+                          { value: "on_push", label: "On push" },
+                          { value: "nightly", label: "Nightly" },
+                          { value: "on_release", label: "On release" },
+                          { value: "manual", label: "Manual" },
+                        ]}
+                      />
+                    </>
+                  )}
                   filters={
                     <>
                       <SpockSelect

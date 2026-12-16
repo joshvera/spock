@@ -22,6 +22,9 @@ export function DataTable<T>({
   pageSize = 25,
   emptyState,
   itemLabel = "items",
+  selectedKeys,
+  onSelectionChange,
+  bulkActions,
 }: {
   rows: readonly T[];
   rowKey: (row: T) => string;
@@ -34,6 +37,9 @@ export function DataTable<T>({
   pageSize?: number;
   emptyState?: ReactNode;
   itemLabel?: string;
+  selectedKeys?: ReadonlySet<string>;
+  onSelectionChange?: (next: Set<string>) => void;
+  bulkActions?: (selectedRows: readonly T[], clearSelection: () => void) => ReactNode;
 }) {
   const [page, setPage] = useState(1);
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -48,6 +54,49 @@ export function DataTable<T>({
     () => rows.slice(startIdx, startIdx + pageSize),
     [rows, startIdx, pageSize],
   );
+
+  const selectable = Boolean(selectedKeys && onSelectionChange);
+  const pageKeys = useMemo(() => pageRows.map(rowKey), [pageRows, rowKey]);
+  const allPageSelected =
+    selectable && pageKeys.length > 0 && pageKeys.every((k) => selectedKeys!.has(k));
+  const somePageSelected =
+    selectable && !allPageSelected && pageKeys.some((k) => selectedKeys!.has(k));
+
+  const selectedRows = useMemo(() => {
+    if (!selectable || !selectedKeys || selectedKeys.size === 0) return [];
+    return rows.filter((r) => selectedKeys.has(rowKey(r)));
+  }, [selectable, selectedKeys, rows, rowKey]);
+
+  const allMatchingSelected =
+    selectable && rows.length > 0 && selectedRows.length === rows.length;
+
+  const togglePage = () => {
+    if (!selectedKeys || !onSelectionChange) return;
+    const next = new Set(selectedKeys);
+    if (allPageSelected) {
+      for (const k of pageKeys) next.delete(k);
+    } else {
+      for (const k of pageKeys) next.add(k);
+    }
+    onSelectionChange(next);
+  };
+
+  const toggleRow = (key: string) => {
+    if (!selectedKeys || !onSelectionChange) return;
+    const next = new Set(selectedKeys);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    onSelectionChange(next);
+  };
+
+  const selectAllMatching = () => {
+    if (!onSelectionChange) return;
+    onSelectionChange(new Set(rows.map(rowKey)));
+  };
+
+  const clearSelection = () => {
+    onSelectionChange?.(new Set());
+  };
 
   return (
     <div className="space-y-3">
@@ -74,6 +123,35 @@ export function DataTable<T>({
         </div>
       )}
 
+      {selectable && selectedRows.length > 0 && bulkActions && (
+        <div className="px-3.5 py-2.5 rounded-lg border border-[var(--spock-teal)]/40 bg-[var(--spock-teal)]/8 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono font-semibold text-[var(--spock-teal)]">
+              {selectedRows.length.toLocaleString()} selected
+            </span>
+            {!allMatchingSelected && rows.length > selectedRows.length && (
+              <button
+                type="button"
+                onClick={selectAllMatching}
+                className="text-[11px] font-mono text-[var(--spock-teal)] underline hover:opacity-80 cursor-pointer"
+              >
+                Select all {rows.length.toLocaleString()} matching {itemLabel}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="text-[11px] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)] cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {bulkActions(selectedRows, clearSelection)}
+          </div>
+        </div>
+      )}
+
       {rows.length === 0 ? (
         emptyState ?? (
           <div className="rounded-lg border border-dashed border-[var(--spock-hair-strong)] bg-[var(--spock-surface)] p-10 text-center text-xs text-[var(--spock-ink-2)]">
@@ -86,6 +164,20 @@ export function DataTable<T>({
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[11px] font-medium text-[var(--spock-ink-3)]">
+                  {selectable && (
+                    <th className="w-10 px-3 py-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        checked={allPageSelected}
+                        ref={(el) => {
+                          if (el) el.indeterminate = somePageSelected;
+                        }}
+                        onChange={togglePage}
+                        aria-label={`Select all visible ${itemLabel}`}
+                        className="accent-[var(--spock-teal)] cursor-pointer"
+                      />
+                    </th>
+                  )}
                   {columns.map((col) => (
                     <th
                       key={col.key}
@@ -99,28 +191,48 @@ export function DataTable<T>({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--spock-hair)]">
-                {pageRows.map((row) => (
-                  <tr
-                    key={rowKey(row)}
-                    onClick={onRowClick ? () => onRowClick(row) : undefined}
-                    className={
-                      onRowClick
-                        ? "hover:bg-[var(--spock-paper)]/70 cursor-pointer transition-colors"
-                        : "hover:bg-[var(--spock-paper)]/40 transition-colors"
-                    }
-                  >
-                    {columns.map((col) => (
-                      <td
-                        key={col.key}
-                        className={`px-4 py-3 align-middle ${
-                          col.align === "right" ? "text-right" : "text-left"
-                        } ${col.widthClass ?? ""}`}
-                      >
-                        {col.render(row)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
+                {pageRows.map((row) => {
+                  const key = rowKey(row);
+                  const checked = Boolean(selectable && selectedKeys!.has(key));
+                  return (
+                    <tr
+                      key={key}
+                      onClick={onRowClick ? () => onRowClick(row) : undefined}
+                      className={
+                        checked
+                          ? "bg-[var(--spock-teal)]/6 hover:bg-[var(--spock-teal)]/10 cursor-pointer transition-colors"
+                          : onRowClick
+                            ? "hover:bg-[var(--spock-paper)]/70 cursor-pointer transition-colors"
+                            : "hover:bg-[var(--spock-paper)]/40 transition-colors"
+                      }
+                    >
+                      {selectable && (
+                        <td
+                          className="w-10 px-3 py-3 text-center"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleRow(key)}
+                            aria-label={`Select ${key}`}
+                            className="accent-[var(--spock-teal)] cursor-pointer"
+                          />
+                        </td>
+                      )}
+                      {columns.map((col) => (
+                        <td
+                          key={col.key}
+                          className={`px-4 py-3 align-middle ${
+                            col.align === "right" ? "text-right" : "text-left"
+                          } ${col.widthClass ?? ""}`}
+                        >
+                          {col.render(row)}
+                        </td>
+                      ))}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

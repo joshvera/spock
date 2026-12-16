@@ -14,6 +14,25 @@
 
 import type { CampaignStatus, FindingSeverity, ReasoningEffort } from "./storage.ts";
 
+/** Extract distinct states / seeds checked from Spock or DST stdout/summary text. */
+export function extractStatesChecked(text: string): number {
+  if (!text) return 0;
+  let total = 0;
+  const distinctRe = /([\d,]+)\s+distinct\s+states/gi;
+  let m: RegExpExecArray | null;
+  while ((m = distinctRe.exec(text)) !== null) {
+    const n = Number(m[1].replace(/,/g, ""));
+    if (Number.isFinite(n) && n > 0) total += n;
+  }
+  if (total > 0) return total;
+  const fallbackRe = /([\d,]+)\s+(?:states\s+(?:checked|explored|visited|generated)|seeds?\s+(?:run|checked|tested|executed))/gi;
+  while ((m = fallbackRe.exec(text)) !== null) {
+    const n = Number(m[1].replace(/,/g, ""));
+    if (Number.isFinite(n) && n > 0) total += n;
+  }
+  return total;
+}
+
 export interface AiModelSearchItem {
   readonly id?: string;
   readonly name: string;
@@ -98,6 +117,8 @@ export interface CampaignAgentState {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly containerMs: number;
+  readonly modelsRun?: number;
+  readonly statesChecked?: number;
   readonly findingsSubmitted: number;
   readonly findingsVerified: number;
   readonly lastError?: string;
@@ -1261,16 +1282,17 @@ export class CampaignAgentCore {
           });
         } else if (tc.name === "run_sandbox_cmd") {
           const cmdStr = String(args.cmd ?? "");
+          const isProbe = isDstProbeCommand(cmdStr);
           if (cmdStr.trim()) {
             commandsRun.push(cmdStr.trim().slice(0, 90));
-            if (isDstProbeCommand(cmdStr)) probesRun += 1;
+            if (isProbe) probesRun += 1;
           }
           await this.appendLog(
             state.campaignId,
             "tool",
             `run_sandbox_cmd: ${cmdStr.slice(0, 140)}`,
           );
-          toolResult = await this.tools.explore({
+          const exploreOut = await this.tools.explore({
             repo: state.repo,
             baseSha: state.baseSha,
             repoArtifactHash: state.repoArtifactHash,
@@ -1281,6 +1303,15 @@ export class CampaignAgentCore {
             cmd: cmdStr,
             timeout_sec: typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
           });
+          toolResult = exploreOut;
+          if (isProbe) {
+            const parsedStates = extractStatesChecked(String(exploreOut.stdout ?? ""));
+            state = {
+              ...state,
+              modelsRun: (state.modelsRun ?? 0) + 1,
+              statesChecked: (state.statesChecked ?? 0) + parsedStates,
+            };
+          }
         } else if (tc.name === "run_spock_check") {
           probesRun += 1;
           await this.appendLog(
@@ -1288,12 +1319,19 @@ export class CampaignAgentCore {
             "tool",
             `run_spock_check(model=${String(args.model ?? "default")})`,
           );
-          toolResult = await this.tools.runSpockCheck({
+          const checkOut = await this.tools.runSpockCheck({
             specSource: String(args.spec_source ?? ""),
             model: typeof args.model === "string" ? args.model : undefined,
             nodeOwnerKey: state.nodeOwnerKey,
             nodeId: state.nodeId,
           });
+          toolResult = checkOut;
+          const parsedStates = extractStatesChecked(checkOut.stdout);
+          state = {
+            ...state,
+            modelsRun: (state.modelsRun ?? 0) + 1,
+            statesChecked: (state.statesChecked ?? 0) + parsedStates,
+          };
         } else if (tc.name === "submit_finding") {
           const slug = String(args.bug_slug ?? "");
           await this.appendLog(

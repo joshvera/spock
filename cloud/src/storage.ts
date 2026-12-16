@@ -211,6 +211,9 @@ export interface CampaignRecord {
   readonly user: string;
   readonly startedBy?: string;
   readonly attributedTo?: string;
+  readonly modelsRun?: number;
+  readonly statesChecked?: number;
+  readonly elapsedMs?: number;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -1532,7 +1535,17 @@ export class SpockStorage {
   async updateCampaign(
     id: string,
     patch: Partial<
-      Pick<CampaignRecord, "status" | "spentUsd" | "notes" | "startedBy" | "attributedTo">
+      Pick<
+        CampaignRecord,
+        | "status"
+        | "spentUsd"
+        | "notes"
+        | "startedBy"
+        | "attributedTo"
+        | "modelsRun"
+        | "statesChecked"
+        | "elapsedMs"
+      >
     >,
   ): Promise<CampaignRecord | null> {
     const res = await this.campaigns.get(["campaign_by_id", id]);
@@ -1546,6 +1559,9 @@ export class SpockStorage {
       ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
       ...(patch.startedBy !== undefined ? { startedBy: patch.startedBy } : {}),
       ...(patch.attributedTo !== undefined ? { attributedTo: patch.attributedTo } : {}),
+      ...(patch.modelsRun !== undefined ? { modelsRun: patch.modelsRun } : {}),
+      ...(patch.statesChecked !== undefined ? { statesChecked: patch.statesChecked } : {}),
+      ...(patch.elapsedMs !== undefined ? { elapsedMs: patch.elapsedMs } : {}),
       updatedAt: Date.now(),
     };
     const json = sanitizeKeystoneJson(next);

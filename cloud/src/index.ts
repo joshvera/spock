@@ -67,6 +67,7 @@ import {
   CampaignAgentCore,
   type CampaignAgentState,
   type CampaignLogEntry,
+  extractStatesChecked,
   type CampaignStartInput,
   listAvailableModels,
 } from "./campaign_agent.ts";
@@ -95,6 +96,7 @@ import {
   type FindingRecord,
   type FindingSeverity,
   type FindingStatus,
+  type JobRecord,
   type InstanceTypeName,
   type KeystoneTableLike,
   type PortalGithubSession,
@@ -851,9 +853,16 @@ export class CampaignAgent extends DurableObject<Env> {
           };
         },
         syncCampaignRecord: async (state) => {
+          const elapsedMs = Math.max(
+            state.containerMs,
+            (state.finishedAt ?? Date.now()) - state.startedAt,
+          );
           const updated = await storage.updateCampaign(state.campaignId, {
             status: state.status,
             spentUsd: state.spentUsd,
+            modelsRun: state.modelsRun ?? 0,
+            statesChecked: state.statesChecked ?? 0,
+            elapsedMs,
             ...(state.summary ? { notes: state.summary.slice(0, 1000) } : {}),
           });
           if (updated) publish({ type: "campaign:updated", campaign: updated });
@@ -1877,6 +1886,25 @@ portalApi.get("/me", async (c) => {
       ecosystem: camp.ecosystem,
     }));
 
+  const telemetry = buildDashboardTelemetry(
+    scopedCampaigns.map((c) => {
+      const orig = allCampaigns.find((oc) => oc.id === c.id);
+      return {
+        repo: c.repo,
+        ecosystem: c.ecosystem,
+        status: c.status,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+        durationMs: c.durationMs,
+        modelsRun: orig?.modelsRun,
+        statesChecked: orig?.statesChecked,
+        elapsedMs: orig?.elapsedMs,
+      };
+    }),
+    scopedFindings,
+    [],
+  );
+
   return c.json({
     authenticated: true,
     user: {
@@ -1892,8 +1920,196 @@ portalApi.get("/me", async (c) => {
     pullRequests,
     campaigns: scopedCampaigns,
     activeRuns,
+    telemetry,
   });
 });
+
+function buildDashboardTelemetry(
+  campaigns: ReadonlyArray<{
+    readonly repo: string;
+    readonly ecosystem?: string;
+    readonly status: string;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+    readonly durationMs?: number;
+    readonly modelsRun?: number;
+    readonly statesChecked?: number;
+    readonly elapsedMs?: number;
+  }>,
+  findings: ReadonlyArray<FindingRecord>,
+  jobs: ReadonlyArray<JobRecord>,
+) {
+  const now = Date.now();
+  const DAY_MS = 86_400_000;
+  const DAYS = 30;
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const dayKey = (ts: number) => new Date(ts).toISOString().slice(0, 10);
+  const dayLabel = (iso: string) => {
+    const [, m, d] = iso.split("-");
+    return `${MONTHS[Math.max(0, Number(m) - 1)] ?? m} ${Number(d)}`;
+  };
+
+  const buckets = new Map<
+    string,
+    {
+      day: string;
+      label: string;
+      campaigns: number;
+      modelsRun: number;
+      statesChecked: number;
+      runtimeMs: number;
+      findings: number;
+    }
+  >();
+  for (let i = DAYS - 1; i >= 0; i--) {
+    const iso = dayKey(now - i * DAY_MS);
+    buckets.set(iso, {
+      day: iso,
+      label: dayLabel(iso),
+      campaigns: 0,
+      modelsRun: 0,
+      statesChecked: 0,
+      runtimeMs: 0,
+      findings: 0,
+    });
+  }
+
+  const byRepoMap = new Map<
+    string,
+    {
+      repo: string;
+      ecosystem: string;
+      campaigns: number;
+      modelsRun: number;
+      statesChecked: number;
+      runtimeMs: number;
+      findings: number;
+      advisories: number;
+    }
+  >();
+  const ensureRepo = (repo: string, ecosystem?: string) => {
+    const k = repo.toLowerCase();
+    let cur = byRepoMap.get(k);
+    if (!cur) {
+      cur = {
+        repo,
+        ecosystem: ecosystem ?? "unknown",
+        campaigns: 0,
+        modelsRun: 0,
+        statesChecked: 0,
+        runtimeMs: 0,
+        findings: 0,
+        advisories: 0,
+      };
+      byRepoMap.set(k, cur);
+    }
+    return cur;
+  };
+
+  let totalModelsRun = 0;
+  let totalStatesChecked = 0;
+  let totalRuntimeMs = 0;
+  let activeRuns = 0;
+
+  for (const camp of campaigns) {
+    const isLive = camp.status === "running" || camp.status === "active";
+    if (isLive || camp.status === "paused") activeRuns += 1;
+    const rawElapsed =
+      typeof camp.elapsedMs === "number" && camp.elapsedMs >= 0
+        ? camp.elapsedMs
+        : Math.max(0, (isLive ? now : camp.updatedAt) - camp.createdAt);
+    const capMs =
+      typeof camp.durationMs === "number" && camp.durationMs > 0 ? camp.durationMs : 4 * 3600_000;
+    const runtimeMs = Math.min(rawElapsed, capMs);
+    const models = typeof camp.modelsRun === "number" && camp.modelsRun > 0 ? camp.modelsRun : 1;
+    const states =
+      typeof camp.statesChecked === "number" && camp.statesChecked > 0 ? camp.statesChecked : 0;
+
+    totalModelsRun += models;
+    totalStatesChecked += states;
+    totalRuntimeMs += runtimeMs;
+
+    const rr = ensureRepo(camp.repo, camp.ecosystem);
+    rr.campaigns += 1;
+    rr.modelsRun += models;
+    rr.statesChecked += states;
+    rr.runtimeMs += runtimeMs;
+
+    const b = buckets.get(dayKey(camp.createdAt));
+    if (b) {
+      b.campaigns += 1;
+      b.modelsRun += models;
+      b.statesChecked += states;
+      b.runtimeMs += runtimeMs;
+    }
+  }
+
+  for (const job of jobs) {
+    const runtimeMs = Math.max(
+      0,
+      typeof job.wallMs === "number"
+        ? job.wallMs
+        : (job.finishedAt ?? job.updatedAt) - job.startedAt,
+    );
+    const models =
+      job.kind === "test" ? Math.max(1, job.shardsCompleted || job.shardsRequested || 1) : 1;
+    let states = 0;
+    if (job.output && typeof job.output === "object" && !Array.isArray(job.output)) {
+      const o = job.output as Record<string, unknown>;
+      if (typeof o.distinct_states === "number") states += o.distinct_states;
+      else if (typeof o.states === "number") states += o.states;
+      else if (typeof o.seeds_run === "number") states += o.seeds_run;
+      if (states === 0 && typeof o.stdout === "string") states += extractStatesChecked(o.stdout);
+    }
+    if (states === 0 && job.summary) states += extractStatesChecked(job.summary);
+
+    totalModelsRun += models;
+    totalStatesChecked += states;
+    totalRuntimeMs += runtimeMs;
+
+    const b = buckets.get(dayKey(job.startedAt));
+    if (b) {
+      b.modelsRun += models;
+      b.statesChecked += states;
+      b.runtimeMs += runtimeMs;
+    }
+  }
+
+  for (const f of findings) {
+    const isAdv = !f.securityTriage || f.securityTriage.disclosurePath !== "public_pr";
+    const rr = ensureRepo(f.repo, f.ecosystem);
+    rr.findings += 1;
+    if (isAdv) rr.advisories += 1;
+    const b = buckets.get(dayKey(f.createdAt));
+    if (b) b.findings += 1;
+  }
+
+  return {
+    totals: {
+      modelsRun: totalModelsRun,
+      statesChecked: totalStatesChecked,
+      runtimeMs: totalRuntimeMs,
+      campaignsRun: campaigns.length,
+      verifiedFindings: findings.length,
+      activeRuns,
+    },
+    daily: Array.from(buckets.values()).map((b) => ({
+      day: b.day,
+      label: b.label,
+      campaigns: b.campaigns,
+      modelsRun: b.modelsRun,
+      statesChecked: b.statesChecked,
+      runtimeMin: Math.round((b.runtimeMs / 60_000) * 10) / 10,
+      findings: b.findings,
+    })),
+    byRepo: Array.from(byRepoMap.values()).sort(
+      (a, b) =>
+        b.statesChecked - a.statesChecked ||
+        b.campaigns - a.campaigns ||
+        b.findings - a.findings,
+    ),
+  };
+}
 
 portalApi.put("/settings", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
@@ -3168,6 +3384,8 @@ app.get("/api/me", async (c) => {
       durationMs: camp.durationMs,
       findingsCount: camp.findingsCount,
     }));
+  const recentJobs = await storage.listRecentJobs(200).catch(() => [] as JobRecord[]);
+  const telemetry = buildDashboardTelemetry(allCampaigns, allFindings, recentJobs);
   return c.json({
     authenticated: true,
     operator: true,
@@ -3183,6 +3401,7 @@ app.get("/api/me", async (c) => {
     pullRequests,
     campaigns,
     activeRuns,
+    telemetry,
   });
 });
 
