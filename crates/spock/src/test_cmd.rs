@@ -752,8 +752,17 @@ fn run_one(
 
     if use_in_process_bunkerd {
         let project_dir = project_root_for(&item.spec);
+        let base_dir = item
+            .spec
+            .parent()
+            .filter(|dir| {
+                let entry_path = std::path::Path::new(&item.test.entry);
+                !entry_path.is_absolute() && dir.join(entry_path).is_file()
+            })
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(project_dir);
         let runner = match spock_cli::dst_bunkerd::BunkerdSeedRunner::new(
-            &project_dir,
+            &base_dir,
             &item.test.entry,
             item.test.driver.as_deref(),
         ) {

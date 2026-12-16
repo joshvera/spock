@@ -403,4 +403,26 @@ test bunkerd_do_crash_catches_bug {
         par_rows[0]["seconds"].as_f64().unwrap_or(0.0),
         par_rows[0]["seeds_per_sec"].as_f64().unwrap_or(0.0),
     );
+
+    // 8. Nested subdirectory spec (`dst/sub/nested.spock`) resolves `entry = "bunkerd.json"`
+    //    relative to the `.spock` file's parent directory even when invoked from repo root.
+    let nested_dir = root.join("dst").join("sub");
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::write(nested_dir.join("worker.js"), worker_js).unwrap();
+    fs::write(nested_dir.join("driver.js"), driver_js).unwrap();
+    fs::write(nested_dir.join("bunkerd.json"), manifest).unwrap();
+    let nested_spec = nested_dir.join("nested.spock");
+    fs::write(&nested_spec, spock_spec).unwrap();
+    let nested_out = Command::new(spock_bin())
+        .args(["test", "--local", "--json", "--seeds", "2"])
+        .arg(&nested_spec)
+        .current_dir(root)
+        .output()
+        .expect("run nested spock test");
+    assert!(
+        nested_out.status.success(),
+        "nested spec relative entry resolution failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&nested_out.stdout),
+        String::from_utf8_lossy(&nested_out.stderr),
+    );
 }
