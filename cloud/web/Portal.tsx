@@ -1363,10 +1363,12 @@ export function Portal() {
                       stay private.
                     </p>
                   </div>
-                  <Button variant="primary" size="sm" onClick={() => navigate("connect")}>
-                    <PlusIcon size={13} />
-                    <span>Connect your first repository</span>
-                  </Button>
+                  <div className="flex justify-center pt-1">
+                    <Button variant="primary" size="sm" onClick={() => navigate("connect")}>
+                      <PlusIcon size={13} />
+                      <span>Connect your first repository</span>
+                    </Button>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -1438,10 +1440,12 @@ export function Portal() {
                     ? "Verified security findings for repositories you maintain will appear privately here."
                     : "Verified correctness fixes and private security advisories from your DST campaigns will appear here."}
                 </p>
-                <Button variant="primary" size="sm" onClick={() => navigate("repos")}>
-                  <GitBranchIcon size={13} />
-                  <span>Go to Repositories</span>
-                </Button>
+                <div className="flex justify-center pt-1">
+                  <Button variant="primary" size="sm" onClick={() => navigate("repos")}>
+                    <GitBranchIcon size={13} />
+                    <span>Go to Repositories</span>
+                  </Button>
+                </div>
               </div>
             </main>
           ) : (
@@ -1778,10 +1782,12 @@ export function Portal() {
                   Connect a repository and click <strong>Run DST now</strong> to start an autonomous
                   deterministic simulation campaign.
                 </p>
-                <Button variant="primary" size="sm" onClick={() => navigate("repos")}>
-                  <GitBranchIcon size={13} />
-                  <span>Go to Repositories</span>
-                </Button>
+                <div className="flex justify-center pt-1">
+                  <Button variant="primary" size="sm" onClick={() => navigate("repos")}>
+                    <GitBranchIcon size={13} />
+                    <span>Go to Repositories</span>
+                  </Button>
+                </div>
               </div>
             </main>
           ) : (

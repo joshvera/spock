@@ -12,59 +12,99 @@ import {
 const PRESETS: ReadonlyArray<{ label: string; filename: string; source: string }> = [
   {
     label: "Counter",
-    filename: "counter.spock",
-    source: `spec Counter {
-  var count: Int = 0
-
-  action inc {
-    when count < 5
-    count' = count + 1
-  }
-
-  action reset {
-    when count == 5
-    count' = 0
-  }
-
-  invariant bounded {
-    count >= 0 && count <= 5
-  }
+    filename: "spec/counter.spock",
+    source: `struct State {
+    n: 0..=4,
 }
 
-model Default for Counter {}
+impl State {
+    action init() -> State {
+        State { n: 0 }
+    }
+
+    action inc(self) -> State {
+        require self.n < 4;
+        State { n: self.n + 1 }
+    }
+
+    action reset(self) -> State {
+        require self.n == 4;
+        State { n: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.reset(),
+        }
+    }
+
+    fn bounded(self) -> Bool {
+        self.n >= 0 && self.n <= 4
+    }
+}
+
+model bounded_counter {
+    init = State::init;
+    next = State::next;
+    invariants = [State::bounded];
+}
 `,
   },
   {
-    label: "Mutex",
-    filename: "mutex.spock",
-    source: `spec Mutex {
-  var lock: Bool = false
-  var owner: Int = 0
+    label: "2PC (bug)",
+    filename: "spec/tcommit.spock",
+    source: `type RM;
 
-  action acquire_1 {
-    when !lock
-    lock' = true
-    owner' = 1
-  }
+type RMState = | Working | Prepared | Committed | Aborted
 
-  action acquire_2 {
-    when !lock
-    lock' = true
-    owner' = 2
-  }
-
-  action release {
-    when lock
-    lock' = false
-    owner' = 0
-  }
-
-  invariant valid_owner {
-    (!lock && owner == 0) || (lock && (owner == 1 || owner == 2))
-  }
+struct State {
+    rm_state: Map<RM, RMState>,
 }
 
-model Default for Mutex {}
+impl State {
+    action init() -> State {
+        State { rm_state: { rm -> Working for rm: RM } }
+    }
+
+    fn can_commit(self) -> Bool {
+        all rm: RM { self.rm_state[rm] == Prepared || self.rm_state[rm] == Committed }
+    }
+
+    action prepare(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        Self { ..self, rm_state: self.rm_state.update(rm, Prepared) }
+    }
+
+    action decide(self, rm: RM) -> State {
+        any {
+            {
+                require self.rm_state[rm] == Prepared && self.can_commit();
+                Self { ..self, rm_state: self.rm_state.update(rm, Committed) }
+            },
+            {
+                require self.rm_state[rm] in {Working, Prepared};
+                Self { ..self, rm_state: self.rm_state.update(rm, Aborted) }
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any rm: RM { any { self.prepare(rm), self.decide(rm) } }
+    }
+
+    fn consistent(self) -> Bool {
+        all rm1: RM, rm2: RM { !(self.rm_state[rm1] == Aborted && self.rm_state[rm2] == Committed) }
+    }
+}
+
+model three_rms {
+    type RM = {r1, r2, r3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}
 `,
   },
 ];

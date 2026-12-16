@@ -65,7 +65,7 @@ function isVeryDarkHex(hex: string): boolean {
   const b = parseInt(clean.slice(4, 6), 16) / 255;
   // Relative sRGB luminance proxy; very dark brand fills invert to currentColor for dark-mode legibility.
   const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return lum < 0.14;
+  return lum < 0.22;
 }
 
 export function detectLanguage(raw?: string | null): LangMeta | null {
