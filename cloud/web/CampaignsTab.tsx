@@ -13,6 +13,7 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
 import { LangIcon } from "./LangIcon.tsx";
+import { type SelectOptionGroup, SpockSelect } from "./SpockSelect.tsx";
 import type {
   AiModelOption,
   CampaignAgentState,
@@ -65,28 +66,41 @@ export function ModelSelect({
   const gatewayModels = useMemo(() => models.filter((m) => m.source === "ai-gateway"), [models]);
   const hasCurrent = useMemo(() => models.some((m) => m.id === value), [models, value]);
 
+  const groups = useMemo<SelectOptionGroup[]>(() => {
+    const out: SelectOptionGroup[] = [];
+    if (!hasCurrent && value) {
+      out.push({ label: "Current", options: [{ value, label: value }] });
+    }
+    if (workersModels.length > 0) {
+      out.push({
+        label: "Workers AI (binding)",
+        options: workersModels.map((m) => ({
+          value: m.id,
+          label: `${m.label}${m.supportsReasoning ? " · thinking" : ""}`,
+        })),
+      });
+    }
+    if (gatewayModels.length > 0) {
+      out.push({
+        label: "AI Gateway (Unified Billing / BYOK)",
+        options: gatewayModels.map((m) => ({
+          value: m.id,
+          label: `${m.provider} · ${m.label}${m.supportsReasoning ? " · thinking" : ""}`,
+        })),
+      });
+    }
+    return out;
+  }, [hasCurrent, value, workersModels, gatewayModels]);
+
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value)} className={className}>
-      {!hasCurrent && value && <option value={value}>{value}</option>}
-      {workersModels.length > 0 && (
-        <optgroup label="Workers AI (binding)">
-          {workersModels.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label} {m.supportsReasoning ? "· thinking" : ""}
-            </option>
-          ))}
-        </optgroup>
-      )}
-      {gatewayModels.length > 0 && (
-        <optgroup label="AI Gateway (Unified Billing / BYOK)">
-          {gatewayModels.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.provider} · {m.label} {m.supportsReasoning ? "· thinking" : ""}
-            </option>
-          ))}
-        </optgroup>
-      )}
-    </select>
+    <SpockSelect
+      value={value}
+      onChange={onChange}
+      groups={groups}
+      size="sm"
+      aria-label="AI Model"
+      className={className}
+    />
   );
 }
 
@@ -348,19 +362,21 @@ export function CampaignsTab({
                 required
                 className="col-span-2 h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
               />
-              <select
+              <SpockSelect
                 value={ecosystem}
-                onChange={(e) => setEcosystem(e.target.value)}
+                onChange={setEcosystem}
                 aria-label="Language"
-                className="h-7 px-1.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-              >
-                <option value="python">python</option>
-                <option value="rust">rust</option>
-                <option value="go">go</option>
-                <option value="ruby">ruby</option>
-                <option value="js">js</option>
-                <option value="c">c</option>
-              </select>
+                size="sm"
+                className="w-full"
+                options={[
+                  { value: "python", label: "Python" },
+                  { value: "rust", label: "Rust" },
+                  { value: "go", label: "Go" },
+                  { value: "ruby", label: "Ruby" },
+                  { value: "js", label: "JavaScript" },
+                  { value: "c", label: "C" },
+                ]}
+              />
             </div>
 
             <div>
@@ -380,21 +396,19 @@ export function CampaignsTab({
                 <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
                   Thinking
                 </label>
-                <select
+                <SpockSelect
                   value={reasoningEffort}
-                  onChange={(e) => setReasoningEffort(e.target.value as ReasoningEffort)}
-                  title={
-                    selectedModelMeta && !selectedModelMeta.supportsReasoning
-                      ? "Selected model ignores reasoning_effort"
-                      : "Reasoning / thinking effort"
-                  }
-                  className="w-full h-7 px-1.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-                >
-                  <option value="off">off</option>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                </select>
+                  onChange={(val) => setReasoningEffort(val as ReasoningEffort)}
+                  aria-label="Thinking effort"
+                  size="sm"
+                  className="w-full"
+                  options={[
+                    { value: "off", label: "Off" },
+                    { value: "low", label: "Low" },
+                    { value: "medium", label: "Medium" },
+                    { value: "high", label: "High" },
+                  ]}
+                />
               </div>
               <div>
                 <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
@@ -444,15 +458,18 @@ export function CampaignsTab({
                 <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
                   Usage cap
                 </label>
-                <select
+                <SpockSelect
                   value={limitMode}
-                  onChange={(e) => setLimitMode(e.target.value as "tokens" | "spend" | "both")}
-                  className="w-full h-7 px-1.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-                >
-                  <option value="both">Spend + Tokens</option>
-                  <option value="tokens">Token limit</option>
-                  <option value="spend">Spend limit ($)</option>
-                </select>
+                  onChange={(val) => setLimitMode(val as "tokens" | "spend" | "both")}
+                  aria-label="Usage cap mode"
+                  size="sm"
+                  className="w-full"
+                  options={[
+                    { value: "both", label: "Spend + Tokens" },
+                    { value: "tokens", label: "Token limit" },
+                    { value: "spend", label: "Spend limit ($)" },
+                  ]}
+                />
               </div>
             </div>
 

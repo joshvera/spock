@@ -36,6 +36,7 @@ import { FindingsTab } from "./FindingsTab.tsx";
 import { JobDetail } from "./JobDetail.tsx";
 import { SpockEditor } from "./SpockEditor.tsx";
 import { SpockMark } from "./SpockMark.tsx";
+import { SpockSelect } from "./SpockSelect.tsx";
 import type {
   AiModelOption,
   CampaignDefaults,
@@ -1372,18 +1373,17 @@ export function App() {
                   className="ml-1 h-6 w-40 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-2 text-[11px] text-[var(--spock-ink)] focus:outline-none focus:ring-1 focus:ring-[var(--spock-teal)]"
                 />
                 {validation && validation.models.length > 0 && (
-                  <select
+                  <SpockSelect
                     value={playModel}
-                    onChange={(e) => setPlayModel(e.target.value)}
-                    className="h-6 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-1.5 text-[11px] text-[var(--spock-ink)]"
-                  >
-                    <option value="">all models</option>
-                    {validation.models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setPlayModel}
+                    aria-label="Select Spock model"
+                    size="sm"
+                    className="w-36"
+                    options={[
+                      { value: "", label: "All models" },
+                      ...validation.models.map((m) => ({ value: m, label: m })),
+                    ]}
+                  />
                 )}
               </div>
 
@@ -1572,16 +1572,19 @@ export function App() {
                       <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
                         Thinking / reasoning
                       </label>
-                      <select
+                      <SpockSelect
                         value={defThinking}
-                        onChange={(e) => setDefThinking(e.target.value as ReasoningEffort)}
-                        className="w-full h-9 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-2.5 font-mono text-xs text-[var(--spock-ink)] focus:outline-none focus:ring-1 focus:ring-[var(--spock-teal)]"
-                      >
-                        <option value="off">off</option>
-                        <option value="low">low</option>
-                        <option value="medium">medium</option>
-                        <option value="high">high</option>
-                      </select>
+                        onChange={(val) => setDefThinking(val as ReasoningEffort)}
+                        aria-label="Thinking / reasoning"
+                        size="base"
+                        className="w-full text-xs"
+                        options={[
+                          { value: "off", label: "Off" },
+                          { value: "low", label: "Low" },
+                          { value: "medium", label: "Medium" },
+                          { value: "high", label: "High" },
+                        ]}
+                      />
                     </div>
                     <Input
                       label="AI Gateway ID"
@@ -1710,19 +1713,16 @@ export function App() {
                       <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
                         Instance type
                       </label>
-                      <select
+                      <SpockSelect
                         value={cfgInstanceType}
-                        onChange={(e) =>
-                          setCfgInstanceType(e.target.value as RunnerConfig["defaultInstanceType"])
+                        onChange={(val) =>
+                          setCfgInstanceType(val as RunnerConfig["defaultInstanceType"])
                         }
-                        className="w-full h-9 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-2.5 font-mono text-xs text-[var(--spock-ink)] focus:outline-none focus:ring-1 focus:ring-[var(--spock-teal)]"
-                      >
-                        {INSTANCE_TYPES.map((t) => (
-                          <option key={t} value={t}>
-                            {t}
-                          </option>
-                        ))}
-                      </select>
+                        aria-label="Instance type"
+                        size="base"
+                        className="w-full text-xs"
+                        options={INSTANCE_TYPES.map((t) => ({ value: t, label: t }))}
+                      />
                     </div>
                   </div>
 

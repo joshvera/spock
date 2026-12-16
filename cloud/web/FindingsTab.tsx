@@ -21,6 +21,7 @@ import { useEffect, useMemo, useState } from "react";
 import { DiffViewer, diffStats } from "./DiffViewer.tsx";
 import { LangIcon } from "./LangIcon.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { SpockSelect } from "./SpockSelect.tsx";
 import type { FindingDetailResponse, FindingRecord, FindingStatus } from "./types.ts";
 
 type DetailTab = "report" | "diff" | "log";
@@ -637,21 +638,17 @@ export function FindingsTab({
             placeholder="Filter findings…"
             className="flex-1 min-w-0 h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs text-[var(--spock-ink)] placeholder:text-[var(--spock-ink-3)] focus:outline-none focus:border-[var(--spock-teal)]"
           />
-          <select
+          <SpockSelect
             aria-label="Status filter"
             value={filterStatus}
-            onChange={(e) => setFilterStatus(e.target.value)}
-            className="h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono text-[var(--spock-ink)] focus:outline-none focus:border-[var(--spock-teal)] shrink-0"
-          >
-            {STATUS_OPTIONS.map((opt) => {
-              const n = counts[opt.value] ?? 0;
-              return (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label} ({n})
-                </option>
-              );
-            })}
-          </select>
+            onChange={setFilterStatus}
+            size="sm"
+            className="w-36 shrink-0"
+            options={STATUS_OPTIONS.map((opt) => ({
+              value: opt.value,
+              label: `${opt.label} (${counts[opt.value] ?? 0})`,
+            }))}
+          />
         </div>
 
         {(pendingCount > 0 || allTriageableFindings.length > 0) && (

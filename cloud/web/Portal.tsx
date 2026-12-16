@@ -37,6 +37,7 @@ import { LangIcon } from "./LangIcon.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { PlaygroundView } from "./PlaygroundView.tsx";
 import { SpockMark } from "./SpockMark.tsx";
+import { SpockSelect } from "./SpockSelect.tsx";
 import type { FindingDetailResponse, FindingRecord } from "./types.ts";
 
 type PortalNav =
@@ -876,22 +877,23 @@ export function Portal() {
 
             <div className="px-6 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] space-y-2.5">
               <div className="flex flex-col sm:flex-row gap-2">
-                <select
+                <SpockSelect
                   value={route.org}
-                  onChange={(e) => {
-                    navigate("connect", { org: e.target.value, q: route.q, replace: true });
+                  onChange={(val) => {
+                    navigate("connect", { org: val, q: route.q, replace: true });
                     setVisibleLimit(40);
                   }}
                   aria-label="Filter by GitHub organization"
-                  className="h-9 px-2.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono shrink-0 sm:w-48"
-                >
-                  <option value="all">All orgs ({orgCounts.length})</option>
-                  {orgCounts.map(([org, count]) => (
-                    <option key={org} value={org}>
-                      {org} ({count})
-                    </option>
-                  ))}
-                </select>
+                  size="base"
+                  className="shrink-0 sm:w-48 text-xs"
+                  options={[
+                    { value: "all", label: `All orgs (${orgCounts.length})` },
+                    ...orgCounts.map(([org, count]) => ({
+                      value: org,
+                      label: `${org} (${count})`,
+                    })),
+                  ]}
+                />
                 <div className="relative flex-1">
                   <MagnifyingGlassIcon
                     size={14}
@@ -2087,21 +2089,23 @@ export function Portal() {
               </Banner>
 
               <div className="flex flex-col sm:flex-row gap-2">
-                <select
+                <SpockSelect
                   value={route.org}
-                  onChange={(e) => {
-                    navigate("repos", { org: e.target.value, q: route.q });
+                  onChange={(val) => {
+                    navigate("repos", { org: val, q: route.q });
                     setVisibleLimit(40);
                   }}
-                  className="h-9 px-2.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono sm:w-48"
-                >
-                  <option value="all">All orgs ({orgCounts.length})</option>
-                  {orgCounts.map(([org, count]) => (
-                    <option key={org} value={org}>
-                      {org} ({count})
-                    </option>
-                  ))}
-                </select>
+                  aria-label="Filter by GitHub organization"
+                  size="base"
+                  className="shrink-0 sm:w-48 text-xs"
+                  options={[
+                    { value: "all", label: `All orgs (${orgCounts.length})` },
+                    ...orgCounts.map(([org, count]) => ({
+                      value: org,
+                      label: `${org} (${count})`,
+                    })),
+                  ]}
+                />
                 <div className="relative flex-1">
                   <MagnifyingGlassIcon
                     size={14}
@@ -2195,44 +2199,50 @@ export function Portal() {
                         <div className="p-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                           <div className="p-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)]/40 space-y-2.5">
                             <div className="space-y-1">
-                              <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                              <div className="text-[11px] font-medium text-[var(--spock-ink-2)]">
                                 DST Schedule
                               </div>
-                              <select
+                              <SpockSelect
                                 value={r.trigger}
                                 disabled={savingRepos}
-                                onChange={(e) =>
+                                aria-label={`DST schedule for ${r.repo}`}
+                                size="sm"
+                                className="w-full"
+                                onChange={(val) =>
                                   void saveRepoUpdates([
-                                    { repo: r.repo, trigger: e.target.value as TriggerMode },
+                                    { repo: r.repo, trigger: val as TriggerMode },
                                   ])
                                 }
-                                className="w-full h-8 px-2 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-                              >
-                                <option value="on_push">On push to {r.defaultBranch}</option>
-                                <option value="on_release">On release tag</option>
-                                <option value="nightly">Nightly (02:00 UTC)</option>
-                                <option value="manual">Manual only</option>
-                              </select>
+                                options={[
+                                  { value: "on_push", label: `On push to ${r.defaultBranch}` },
+                                  { value: "on_release", label: "On release tag" },
+                                  { value: "nightly", label: "Nightly (02:00 UTC)" },
+                                  { value: "manual", label: "Manual only" },
+                                ]}
+                              />
                             </div>
                             <div className="space-y-1">
-                              <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                              <div className="text-[11px] font-medium text-[var(--spock-ink-2)]">
                                 Time Budget per Run
                               </div>
-                              <select
-                                value={r.durationMinutes ?? 60}
+                              <SpockSelect
+                                value={String(r.durationMinutes ?? 60)}
                                 disabled={savingRepos}
-                                onChange={(e) =>
+                                aria-label={`Time budget for ${r.repo}`}
+                                size="sm"
+                                className="w-full"
+                                onChange={(val) =>
                                   void saveRepoUpdates([
-                                    { repo: r.repo, durationMinutes: Number(e.target.value) },
+                                    { repo: r.repo, durationMinutes: Number(val) },
                                   ])
                                 }
-                                className="w-full h-8 px-2 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-                              >
-                                <option value={30}>30 minutes</option>
-                                <option value={60}>1 hour</option>
-                                <option value={120}>2 hours</option>
-                                <option value={240}>4 hours</option>
-                              </select>
+                                options={[
+                                  { value: "30", label: "30 minutes" },
+                                  { value: "60", label: "1 hour" },
+                                  { value: "120", label: "2 hours" },
+                                  { value: "240", label: "4 hours" },
+                                ]}
+                              />
                             </div>
                           </div>
 
@@ -2269,23 +2279,22 @@ export function Portal() {
                                   />
                                   <span className="text-[var(--spock-ink-2)]">Open as Draft</span>
                                 </label>
-                                <select
-                                  value={r.maxOpenPrs}
+                                <SpockSelect
+                                  value={String(r.maxOpenPrs)}
                                   disabled={savingRepos}
                                   aria-label="Max concurrent open PRs"
-                                  onChange={(e) =>
+                                  size="sm"
+                                  className="w-28"
+                                  onChange={(val) =>
                                     void saveRepoUpdates([
-                                      { repo: r.repo, maxOpenPrs: Number(e.target.value) },
+                                      { repo: r.repo, maxOpenPrs: Number(val) },
                                     ])
                                   }
-                                  className="h-7 px-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[11px] font-mono"
-                                >
-                                  {[1, 2, 3, 5].map((n) => (
-                                    <option key={n} value={n}>
-                                      max {n} PR{n === 1 ? "" : "s"}
-                                    </option>
-                                  ))}
-                                </select>
+                                  options={[1, 2, 3, 5].map((n) => ({
+                                    value: String(n),
+                                    label: `max ${n} PR${n === 1 ? "" : "s"}`,
+                                  }))}
+                                />
                               </div>
                             )}
                           </div>
@@ -2338,45 +2347,51 @@ export function Portal() {
                 <div className="p-4 space-y-4 text-xs">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
-                      <label className="text-[11px] font-mono text-[var(--spock-ink-3)] block">
+                      <label className="text-xs font-medium text-[var(--spock-ink-2)] block">
                         Default DST Schedule
                       </label>
-                      <select
+                      <SpockSelect
                         value={userSettings.defaultTrigger}
                         disabled={savingSettings}
-                        onChange={(e) =>
+                        aria-label="Default DST Schedule"
+                        size="base"
+                        className="w-full text-xs"
+                        onChange={(val) =>
                           void saveUserSettings({
-                            defaultTrigger: e.target.value as TriggerMode,
+                            defaultTrigger: val as TriggerMode,
                           })
                         }
-                        className="w-full h-9 px-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-mono"
-                      >
-                        <option value="on_push">On push to default branch</option>
-                        <option value="on_release">On release tag</option>
-                        <option value="nightly">Nightly (02:00 UTC)</option>
-                        <option value="manual">Manual only</option>
-                      </select>
+                        options={[
+                          { value: "on_push", label: "On push to default branch" },
+                          { value: "on_release", label: "On release tag" },
+                          { value: "nightly", label: "Nightly (02:00 UTC)" },
+                          { value: "manual", label: "Manual only" },
+                        ]}
+                      />
                     </div>
 
                     <div className="space-y-1.5">
-                      <label className="text-[11px] font-mono text-[var(--spock-ink-3)] block">
+                      <label className="text-xs font-medium text-[var(--spock-ink-2)] block">
                         Default Time Budget per Run
                       </label>
-                      <select
-                        value={userSettings.defaultDurationMinutes}
+                      <SpockSelect
+                        value={String(userSettings.defaultDurationMinutes)}
                         disabled={savingSettings}
-                        onChange={(e) =>
+                        aria-label="Default Time Budget per Run"
+                        size="base"
+                        className="w-full text-xs"
+                        onChange={(val) =>
                           void saveUserSettings({
-                            defaultDurationMinutes: Number(e.target.value),
+                            defaultDurationMinutes: Number(val),
                           })
                         }
-                        className="w-full h-9 px-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-mono"
-                      >
-                        <option value={30}>30 minutes</option>
-                        <option value={60}>1 hour</option>
-                        <option value={120}>2 hours</option>
-                        <option value={240}>4 hours</option>
-                      </select>
+                        options={[
+                          { value: "30", label: "30 minutes" },
+                          { value: "60", label: "1 hour" },
+                          { value: "120", label: "2 hours" },
+                          { value: "240", label: "4 hours" },
+                        ]}
+                      />
                     </div>
                   </div>
 
@@ -2422,20 +2437,20 @@ export function Portal() {
                         Limits how many automated fix PRs Spock keeps open at once on a repo.
                       </div>
                     </div>
-                    <select
-                      value={userSettings.defaultMaxOpenPrs}
+                    <SpockSelect
+                      value={String(userSettings.defaultMaxOpenPrs)}
                       disabled={savingSettings}
-                      onChange={(e) =>
-                        void saveUserSettings({ defaultMaxOpenPrs: Number(e.target.value) })
+                      aria-label="Max concurrent open PRs per repository"
+                      size="sm"
+                      className="w-28"
+                      onChange={(val) =>
+                        void saveUserSettings({ defaultMaxOpenPrs: Number(val) })
                       }
-                      className="h-8 px-2 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-mono"
-                    >
-                      {[1, 2, 3, 5].map((n) => (
-                        <option key={n} value={n}>
-                          {n} PR{n === 1 ? "" : "s"}
-                        </option>
-                      ))}
-                    </select>
+                      options={[1, 2, 3, 5].map((n) => ({
+                        value: String(n),
+                        label: `${n} PR${n === 1 ? "" : "s"}`,
+                      }))}
+                    />
                   </div>
                 </div>
               </div>

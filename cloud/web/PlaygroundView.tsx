@@ -2,6 +2,7 @@ import { Badge, Banner, Button } from "@cloudflare/kumo";
 import { CheckCircleIcon, PlayIcon, SparkleIcon, WrenchIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { SpockEditor } from "./SpockEditor.tsx";
+import { SpockSelect } from "./SpockSelect.tsx";
 import {
   type WasmCheckReport,
   type WasmLintReport,
@@ -226,18 +227,17 @@ export function PlaygroundView() {
             className="ml-1 h-7 w-40 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-2 text-[11px] font-mono text-[var(--spock-ink)] focus:outline-none focus:border-[var(--spock-teal)]"
           />
           {validation && validation.models.length > 0 && (
-            <select
+            <SpockSelect
               value={model}
-              onChange={(e) => setModel(e.target.value)}
-              className="h-7 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-1.5 text-[11px] font-mono text-[var(--spock-ink)]"
-            >
-              <option value="">all models</option>
-              {validation.models.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+              onChange={setModel}
+              aria-label="Select Spock model"
+              size="sm"
+              className="w-40"
+              options={[
+                { value: "", label: "All models" },
+                ...validation.models.map((m) => ({ value: m, label: m })),
+              ]}
+            />
           )}
         </div>
 
