@@ -2,14 +2,18 @@ import { Banner, Button, Input, Loader } from "@cloudflare/kumo";
 import {
   CheckIcon,
   CopyIcon,
+  GlobeIcon,
   KeyIcon,
+  OpenAiLogoIcon,
   PlusIcon,
   RobotIcon,
   ShieldCheckIcon,
+  SparkleIcon,
   TerminalWindowIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from "react";
+import { siClaudecode, siCursor } from "simple-icons";
 
 interface McpTokenSummary {
   readonly id: string;
@@ -19,7 +23,74 @@ interface McpTokenSummary {
   readonly createdAt: number;
 }
 
-type ClientTab = "claude" | "cursor" | "http" | "prompt";
+type ClientTab = "claude" | "codex" | "cursor" | "pi" | "http" | "prompt";
+
+function BrandSvg({ path, color, title }: { path: string; color: string; title: string }) {
+  return (
+    <svg
+      width={15}
+      height={15}
+      viewBox="0 0 24 24"
+      fill={color}
+      role="img"
+      aria-label={title}
+      className="shrink-0"
+    >
+      <path d={path} />
+    </svg>
+  );
+}
+
+const CLIENT_ITEMS: ReadonlyArray<{
+  id: ClientTab;
+  label: string;
+  sublabel: string;
+  icon: ReactNode;
+}> = [
+  {
+    id: "claude",
+    label: "Claude Code",
+    sublabel: "CLI command",
+    icon: <BrandSvg path={siClaudecode.path} color={`#${siClaudecode.hex}`} title="Claude Code" />,
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    sublabel: "config.toml",
+    icon: <OpenAiLogoIcon size={15} className="shrink-0 text-[var(--spock-ink)]" />,
+  },
+  {
+    id: "cursor",
+    label: "Cursor",
+    sublabel: "mcp.json",
+    icon: <BrandSvg path={siCursor.path} color="currentColor" title="Cursor" />,
+  },
+  {
+    id: "pi",
+    label: "Pi",
+    sublabel: "mcp.json",
+    icon: (
+      <span
+        aria-hidden="true"
+        className="w-[15px] h-[15px] inline-flex items-center justify-center font-serif font-bold text-[15px] leading-none text-[var(--spock-ink)] shrink-0"
+      >
+        π
+      </span>
+    ),
+  },
+  {
+    id: "http",
+    label: "HTTP / cURL",
+    sublabel: "Streamable HTTP",
+    icon: <GlobeIcon size={15} className="shrink-0 text-[var(--spock-ink-2)]" />,
+  },
+  {
+    id: "prompt",
+    label: "Agent Prompt",
+    sublabel: "AGENTS.md",
+    icon: <SparkleIcon size={15} className="shrink-0 text-[var(--spock-teal)]" />,
+  },
+];
 
 const USER_TOOL_GROUPS: ReadonlyArray<{
   title: string;
@@ -46,7 +117,10 @@ const USER_TOOL_GROUPS: ReadonlyArray<{
     title: "Findings & Private Security Advisories",
     tools: [
       { name: "spock_cloud_finding_list", desc: "List verified correctness bugs & security advisories" },
-      { name: "spock_cloud_finding_get", desc: "Fetch full report, 01-repro.patch, 02-fix.patch & verifier log" },
+      {
+        name: "spock_cloud_finding_get",
+        desc: "Fetch full report, 01-repro.patch, 02-fix.patch & verifier log",
+      },
       { name: "spock_finding_repro_prompt", desc: "Mint a signed clone URL & local reproduction prompt" },
       { name: "spock_finding_acknowledge", desc: "Acknowledge a private security advisory" },
     ],
@@ -99,7 +173,8 @@ export function OnboardAgentView({
   const [clientTab, setClientTab] = useState<ClientTab>("claude");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const origin = typeof window !== "undefined" ? window.location.origin : "https://spock-cloud.leostera.dev";
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : "https://spock-cloud.leostera.dev";
   const mcpUrl = `${origin}/mcp`;
   const tokenPlaceholder = freshToken ?? "<YOUR_SPOCK_MCP_TOKEN>";
 
@@ -164,38 +239,50 @@ export function OnboardAgentView({
     window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
   };
 
+  const mcpJson = JSON.stringify(
+    {
+      mcpServers: {
+        spock: {
+          url: mcpUrl,
+          headers: {
+            Authorization: `Bearer ${tokenPlaceholder}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+
   const snippets: Record<ClientTab, { title: string; subtitle: string; code: string }> = {
     claude: {
       title: "Claude Code CLI",
       subtitle: "Run once in your terminal to register Spock Cloud as a Streamable HTTP MCP server.",
       code: `claude mcp add --transport http spock ${mcpUrl} \\\n  --header "Authorization: Bearer ${tokenPlaceholder}"`,
     },
+    codex: {
+      title: "OpenAI Codex (~/.codex/config.toml)",
+      subtitle: "Add the Streamable HTTP server block to ~/.codex/config.toml and export your token.",
+      code: `# ~/.codex/config.toml\n[mcp_servers.spock]\nurl = "${mcpUrl}"\nbearer_token_env_var = "SPOCK_MCP_TOKEN"\n\n# In your shell profile:\nexport SPOCK_MCP_TOKEN="${tokenPlaceholder}"`,
+    },
     cursor: {
-      title: "Cursor / Codex / Windsurf (MCP JSON)",
-      subtitle: "Add to ~/.cursor/mcp.json or your editor's MCP configuration file.",
-      code: JSON.stringify(
-        {
-          mcpServers: {
-            spock: {
-              url: mcpUrl,
-              headers: {
-                Authorization: `Bearer ${tokenPlaceholder}`,
-              },
-            },
-          },
-        },
-        null,
-        2,
-      ),
+      title: "Cursor (~/.cursor/mcp.json)",
+      subtitle: "Add Spock Cloud under mcpServers in your global or project Cursor MCP config.",
+      code: mcpJson,
+    },
+    pi: {
+      title: "Pi Coding Agent (~/.pi/agent/mcp.json)",
+      subtitle: "Add Spock Cloud to Pi's MCP server configuration (also works with mcpfs).",
+      code: mcpJson,
     },
     http: {
-      title: "Streamable HTTP (Pi / Generic MCP Client)",
-      subtitle: "Direct MCP 2025-03-26 JSON-RPC over HTTP with Bearer authentication.",
+      title: "Streamable HTTP (MCP 2025-03-26)",
+      subtitle: "Direct JSON-RPC over HTTP with Bearer token authentication.",
       code: `URL: ${mcpUrl}\nMethod: POST\nHeaders:\n  Authorization: Bearer ${tokenPlaceholder}\n  Content-Type: application/json\n\n# Quick smoke test:\ncurl -sS -X POST ${mcpUrl} \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
     },
     prompt: {
       title: "Agent System Prompt / Workflow",
-      subtitle: "Paste into CLAUDE.md, AGENTS.md, or a chat turn so your agent knows how to drive Spock.",
+      subtitle: "Paste into AGENTS.md or CLAUDE.md so your agent knows how to use Spock Cloud.",
       code: `You have access to Spock Cloud via the \`spock\` MCP server (${mcpUrl}).\n- Call \`spock_repos_list\` to inspect connected repositories.\n- Call \`spock_repo_scan\` to launch an autonomous deterministic simulation testing (DST) campaign.\n- Call \`spock_cloud_finding_list\` and \`spock_cloud_finding_get\` to inspect verified bugs and private advisories.\n- Call \`spock_finding_repro_prompt\` to get a signed git clone URL and exact reproduction commands.\n- Call \`spock_cloud_check\` or \`spock_cloud_prove\` to formally verify inline .spock specs.`,
     },
   };
@@ -212,7 +299,7 @@ export function OnboardAgentView({
               <h1 className="font-display text-lg font-bold tracking-tight">Onboard your agent</h1>
             </div>
             <p className="text-xs text-[var(--spock-ink-2)] mt-1">
-              Connect Claude Code, Cursor, Codex, or Pi to Spock Cloud over authenticated MCP (
+              Connect Claude Code, Codex, Cursor, or Pi to Spock Cloud over authenticated MCP (
               <span className="font-mono">{mcpUrl}</span>). Every call is scoped to{" "}
               <span className="font-mono">@{userLogin}</span>.
             </p>
@@ -315,60 +402,68 @@ export function OnboardAgentView({
           </div>
         </section>
 
-        {/* Step 2: Copy-Paste Setup */}
+        {/* Step 2: Copy-Paste Setup (vertical client rail + snippet pane) */}
         <section className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
-          <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold">
-              <TerminalWindowIcon size={14} className="text-[var(--spock-teal)]" />
-              <span>2. Connect Your Agent</span>
-            </div>
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  ["claude", "Claude Code"],
-                  ["cursor", "Cursor / JSON"],
-                  ["http", "HTTP / cURL"],
-                  ["prompt", "Agent Prompt"],
-                ] as const
-              ).map(([id, text]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setClientTab(id)}
-                  className={`px-2.5 py-1 rounded text-xs transition-colors ${
-                    clientTab === id
-                      ? "bg-[var(--spock-surface)] text-[var(--spock-ink)] font-semibold border border-[var(--spock-hair)]"
-                      : "text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)] border border-transparent"
-                  }`}
-                >
-                  {text}
-                </button>
-              ))}
-            </div>
+          <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 flex items-center gap-2 text-xs font-semibold">
+            <TerminalWindowIcon size={14} className="text-[var(--spock-teal)]" />
+            <span>2. Connect Your Agent</span>
           </div>
 
-          <div className="p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <div className="text-xs font-semibold">{activeSnippet.title}</div>
-                <div className="text-[11px] text-[var(--spock-ink-2)]">{activeSnippet.subtitle}</div>
+          <div className="flex flex-col sm:flex-row min-h-[240px]">
+            <nav
+              aria-label="Select coding agent"
+              className="sm:w-[200px] shrink-0 border-b sm:border-b-0 sm:border-r border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 p-2 space-y-0.5"
+            >
+              {CLIENT_ITEMS.map((item) => {
+                const active = clientTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setClientTab(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-left transition-colors ${
+                      active
+                        ? "bg-[var(--spock-sidebar-active)] text-[var(--spock-ink)] font-semibold"
+                        : "text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
+                    }`}
+                  >
+                    {item.icon}
+                    <div className="min-w-0 leading-tight">
+                      <div className="text-xs truncate">{item.label}</div>
+                      <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate">
+                        {item.sublabel}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="flex-1 min-w-0 p-4 space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold">{activeSnippet.title}</div>
+                  <div className="text-[11px] text-[var(--spock-ink-2)] mt-0.5">
+                    {activeSnippet.subtitle}
+                  </div>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => copy(`snippet-${clientTab}`, activeSnippet.code)}
+                >
+                  {copiedKey === `snippet-${clientTab}` ? (
+                    <CheckIcon size={12} />
+                  ) : (
+                    <CopyIcon size={12} />
+                  )}
+                  <span>{copiedKey === `snippet-${clientTab}` ? "Copied" : "Copy"}</span>
+                </Button>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => copy(`snippet-${clientTab}`, activeSnippet.code)}
-              >
-                {copiedKey === `snippet-${clientTab}` ? (
-                  <CheckIcon size={12} />
-                ) : (
-                  <CopyIcon size={12} />
-                )}
-                <span>{copiedKey === `snippet-${clientTab}` ? "Copied" : "Copy"}</span>
-              </Button>
+              <pre className="p-3 rounded-md border border-[var(--spock-term-border)] bg-[var(--spock-term-bg)] text-[var(--spock-term-ink)] font-mono text-[11px] leading-relaxed overflow-x-auto">
+                {activeSnippet.code}
+              </pre>
             </div>
-            <pre className="p-3 rounded-md border border-[var(--spock-term-border)] bg-[var(--spock-term-bg)] text-[var(--spock-term-ink)] font-mono text-[11px] leading-relaxed overflow-x-auto">
-              {activeSnippet.code}
-            </pre>
           </div>
         </section>
 
