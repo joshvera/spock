@@ -50,7 +50,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time", "process", "signal"] }
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 toml = { workspace = true }
 ureq = { workspace = true }
 wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "component-model", "async"] }

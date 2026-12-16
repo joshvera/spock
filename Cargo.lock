@@ -3636,11 +3636,11 @@ dependencies = [
  "futures-util",
  "log",
  "rustls 0.23.49",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls 0.26.6",
  "tungstenite",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
