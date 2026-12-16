@@ -416,7 +416,7 @@ export function CampaignsTab({
                 </label>
                 <input
                   type="number"
-                  step="0.1"
+                  step="any"
                   min="0"
                   max="2"
                   value={temperature}
@@ -431,8 +431,8 @@ export function CampaignsTab({
                 </label>
                 <input
                   type="number"
-                  step="512"
-                  min="256"
+                  step="any"
+                  min="1"
                   value={maxTokens}
                   onChange={(e) => setMaxTokens(e.target.value)}
                   className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
@@ -447,7 +447,8 @@ export function CampaignsTab({
                 </label>
                 <input
                   type="number"
-                  min="1"
+                  step="any"
+                  min="0"
                   required
                   value={durationMin}
                   onChange={(e) => setDurationMin(e.target.value)}
@@ -481,8 +482,8 @@ export function CampaignsTab({
                   </label>
                   <input
                     type="number"
-                    step="0.25"
-                    min="0.05"
+                    step="any"
+                    min="0"
                     required
                     value={budgetUsd}
                     onChange={(e) => setBudgetUsd(e.target.value)}
@@ -497,8 +498,8 @@ export function CampaignsTab({
                   </label>
                   <input
                     type="number"
-                    step="100000"
-                    min="1000"
+                    step="any"
+                    min="0"
                     required
                     value={maxTokensTotal}
                     onChange={(e) => setMaxTokensTotal(e.target.value)}

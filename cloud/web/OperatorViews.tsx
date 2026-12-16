@@ -627,7 +627,7 @@ export function OperatorSettingsSection({
             <Input
               label="Temperature (blank = auto)"
               type="number"
-              step="0.1"
+              step="any"
               min={0}
               max={2}
               value={defTemp}
@@ -636,8 +636,8 @@ export function OperatorSettingsSection({
             <Input
               label="Top-P (blank = auto)"
               type="number"
-              step="0.05"
-              min={0.05}
+              step="any"
+              min={0}
               max={1}
               value={defTopP}
               onChange={(e) => setDefTopP(e.target.value)}
@@ -645,46 +645,48 @@ export function OperatorSettingsSection({
             <Input
               label="Max output tokens / turn"
               type="number"
-              min={256}
+              step="any"
+              min={1}
               value={defMaxTokens}
               onChange={(e) => setDefMaxTokens(e.target.value)}
             />
             <Input
               label="Time limit (min)"
               type="number"
-              min={1}
+              step="any"
+              min={0}
               value={defDurationMin}
               onChange={(e) => setDefDurationMin(e.target.value)}
             />
             <Input
               label="Spend limit ($ · optional)"
               type="number"
-              step="0.25"
-              min={0.05}
+              step="any"
+              min={0}
               value={defBudgetUsd}
               onChange={(e) => setDefBudgetUsd(e.target.value)}
             />
             <Input
               label="Total token budget (optional)"
               type="number"
-              step="100000"
-              min={1000}
+              step="any"
+              min={0}
               value={defMaxTokensTotal}
               onChange={(e) => setDefMaxTokensTotal(e.target.value)}
             />
             <Input
               label="Max iterations"
               type="number"
+              step="any"
               min={1}
-              max={50000}
               value={defMaxIter}
               onChange={(e) => setDefMaxIter(e.target.value)}
             />
             <Input
               label="Max concurrent campaigns"
               type="number"
+              step="any"
               min={1}
-              max={20}
               value={defMaxConcurrent}
               onChange={(e) => setDefMaxConcurrent(e.target.value)}
             />
@@ -727,6 +729,7 @@ export function OperatorSettingsSection({
               <Input
                 label="Max instances"
                 type="number"
+                step="any"
                 min={1}
                 value={cfgMaxInstances}
                 onChange={(e) => setCfgMaxInstances(e.target.value)}
@@ -735,6 +738,7 @@ export function OperatorSettingsSection({
             <Input
               label="Default shards"
               type="number"
+              step="any"
               min={1}
               value={cfgDefaultShards}
               onChange={(e) => setCfgDefaultShards(e.target.value)}
@@ -742,7 +746,8 @@ export function OperatorSettingsSection({
             <Input
               label="Idle timeout (s)"
               type="number"
-              min={5}
+              step="any"
+              min={1}
               value={cfgTimeoutSec}
               onChange={(e) => setCfgTimeoutSec(e.target.value)}
             />
