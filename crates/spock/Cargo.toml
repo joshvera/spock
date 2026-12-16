@@ -24,6 +24,7 @@ blake3 = { workspace = true }
 bytes = "1"
 clap = { workspace = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+futures-util = "0.3"
 http-body-util = "0.1"
 hyper = "1"
 indicatif = { workspace = true }
@@ -48,7 +49,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time", "process", "signal"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 toml = { workspace = true }
 ureq = { workspace = true }
 wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "component-model", "async"] }

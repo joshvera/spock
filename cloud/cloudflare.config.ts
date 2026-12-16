@@ -65,6 +65,7 @@ export default defineConfig(({ mode }) => {
           "/health",
           "/auth/*",
           "/ws",
+          "/ws/*",
           "/v1/*",
           "/api/*",
           "/admin/api/*",
@@ -116,6 +117,10 @@ export default defineConfig(({ mode }) => {
           worker: WORKER_NAME,
           exportName: "PrShepherd",
         }),
+        NODE_HUB: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "NodeHub",
+        }),
         KEYSTONE_SHARD: bindings.durableObject({
           worker: WORKER_NAME,
           exportName: "KeystoneShardDO",
@@ -154,6 +159,7 @@ export default defineConfig(({ mode }) => {
             }
           : {}),
         PrShepherd: exports.durableObject({ storage: "sqlite" }),
+        NodeHub: exports.durableObject({ storage: "sqlite" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneRouterDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneOutboxDrainerDO: exports.durableObject({ storage: "sqlite" }),

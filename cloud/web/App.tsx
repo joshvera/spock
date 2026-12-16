@@ -14,6 +14,7 @@ import {
   GitDiffIcon,
   GitPullRequestIcon,
   GithubLogoIcon,
+  HardDrivesIcon,
   HouseIcon,
   LightningIcon,
   LinkSimpleIcon,
@@ -35,9 +36,11 @@ import {
 } from "@phosphor-icons/react";
 import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useSearch } from "wouter";
+import { CliLoginView } from "./CliLoginView.tsx";
 import { DiffViewer } from "./DiffViewer.tsx";
 import { LangIcon } from "./LangIcon.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { NodesView, type OnlineNodeInfo } from "./NodesView.tsx";
 import { OnboardAgentView } from "./OnboardAgentView.tsx";
 import {
   OperatorCampaignsView,
@@ -56,9 +59,11 @@ type PortalNav =
   | "advisories"
   | "campaigns"
   | "repos"
+  | "nodes"
   | "jobs"
   | "playground"
   | "onboard"
+  | "cli-login"
   | "settings"
   | "connect";
 type ThemePreference = "system" | "light" | "dark";
@@ -81,6 +86,7 @@ interface PortalRepo {
   readonly allowAutoPr: boolean;
   readonly prAsDraft: boolean;
   readonly maxOpenPrs: number;
+  readonly preferredNodeId?: string | null;
   readonly defaultBranch: string;
   readonly updatedAt?: string;
   readonly hasAdvisory: boolean;
@@ -206,12 +212,24 @@ function parsePortalLocation(pathname: string, search: string): PortalRoute {
     return { basePrefix, nav: "campaigns", itemId: second, tab, scope, org, q };
   }
   if (head === "repos") return { basePrefix, nav: "repos", itemId: null, tab, scope, org, q };
+  if (head === "nodes") return { basePrefix, nav: "nodes", itemId: null, tab, scope, org, q };
   if (head === "jobs") return { basePrefix, nav: "jobs", itemId: second, tab, scope, org, q };
   if (head === "playground") {
     return { basePrefix, nav: "playground", itemId: null, tab, scope, org, q };
   }
   if (head === "onboard") {
     return { basePrefix, nav: "onboard", itemId: null, tab, scope, org, q };
+  }
+  if (head === "cli" && second === "login") {
+    return {
+      basePrefix,
+      nav: "cli-login",
+      itemId: params.get("code") || null,
+      tab,
+      scope,
+      org,
+      q,
+    };
   }
   if (head === "settings") return { basePrefix, nav: "settings", itemId: second, tab, scope, org, q };
   return { basePrefix, nav: "dashboard", itemId: null, tab, scope, org, q };
@@ -392,6 +410,7 @@ export function App() {
   const [scanningRepo, setScanningRepo] = useState<string | null>(null);
   const [campaignActionBusy, setCampaignActionBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [onlineNodes, setOnlineNodes] = useState<OnlineNodeInfo[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -487,6 +506,20 @@ export function App() {
   useEffect(() => {
     void loadMe(true);
   }, [loadMe]);
+
+  useEffect(() => {
+    if (!me) return;
+    let cancelled = false;
+    fetch("/api/nodes", { credentials: "same-origin" })
+      .then((r) => (r.ok ? (r.json() as Promise<{ nodes?: OnlineNodeInfo[] }>) : null))
+      .then((d) => {
+        if (!cancelled && Array.isArray(d?.nodes)) setOnlineNodes(d.nodes);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [me?.user.login]);
 
   // Live elapsed clock + 12s poll when any background DST run is active.
   useEffect(() => {
@@ -652,6 +685,7 @@ export function App() {
       allowAutoPr?: boolean;
       prAsDraft?: boolean;
       maxOpenPrs?: number;
+      preferredNodeId?: string | null;
     }>,
   ) => {
     setSavingRepos(true);
@@ -1080,6 +1114,20 @@ export function App() {
   }
 
   /* ========================================================================= */
+  /* VERTICALLY CENTERED CLI DEVICE APPROVAL: /cli/login?code=XXXX-XXXX        */
+  /* ========================================================================= */
+  if (route.nav === "cli-login") {
+    return (
+      <CliLoginView
+        mode={mode}
+        userLogin={me.user.login}
+        initialCode={route.itemId ?? ""}
+        onDone={() => navigate("dashboard", { replace: true })}
+      />
+    );
+  }
+
+  /* ========================================================================= */
   /* SIGNED-IN UNIFIED SPOCK CLOUD SHELL (COLLAPSIBLE SIDEBAR + URL ROUTING)   */
   /* ========================================================================= */
   const isOperator = Boolean(me.operator);
@@ -1090,6 +1138,7 @@ export function App() {
     ["advisories", "Security Advisories", ShieldWarningIcon, true],
     ["campaigns", "Campaigns", LightningIcon, false],
     ["repos", "Repositories", GitBranchIcon, false],
+    ["nodes", "Nodes", HardDrivesIcon, false],
     ...(isOperator ? ([["jobs", "Jobs", TerminalWindowIcon, false]] as const) : []),
     ["playground", "Playground", CodeIcon, false],
     ["settings", "Settings", GearSixIcon, false],
@@ -2311,6 +2360,34 @@ export function App() {
                                 ]}
                               />
                             </div>
+                            <div className="space-y-1">
+                              <div className="text-[11px] font-medium text-[var(--spock-ink-2)]">
+                                Compute Target
+                              </div>
+                              <SpockSelect
+                                value={r.preferredNodeId || "cloud"}
+                                disabled={savingRepos}
+                                aria-label={`Compute target for ${r.repo}`}
+                                size="sm"
+                                className="w-full"
+                                onChange={(val) =>
+                                  void saveRepoUpdates([
+                                    {
+                                      repo: r.repo,
+                                      preferredNodeId: val === "cloud" ? null : val,
+                                    },
+                                  ])
+                                }
+                                options={[
+                                  { value: "cloud", label: "Spock Cloud (Containers)" },
+                                  { value: "auto", label: "Any online local node" },
+                                  ...onlineNodes.map((n) => ({
+                                    value: n.nodeId,
+                                    label: `${n.name} (${n.slots} slots)`,
+                                  })),
+                                ]}
+                              />
+                            </div>
                           </div>
 
                           <div className="p-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)]/40 space-y-2.5">
@@ -2387,6 +2464,11 @@ export function App() {
             </div>
           </main>
         )}
+
+        {/* ================================================================= */}
+        {/* COMPUTE NODES: /nodes (local machines joined via spock cloud join)*/}
+        {/* ================================================================= */}
+        {route.nav === "nodes" && <NodesView onNodesLoaded={setOnlineNodes} />}
 
         {/* ================================================================= */}
         {/* JOBS (Operator mode): /jobs & /jobs/:jobId                        */}

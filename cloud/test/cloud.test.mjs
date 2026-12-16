@@ -3414,4 +3414,133 @@ new file mode 100644
     assert.equal(merged[1].repo, "hyper-org/h3");
     assert.equal(merged[1].ecosystem, "ts");
   });
+
+  it("Slice 5: maintains event-driven public analytics counters and CLI device-code auth", async () => {
+    const storage = makeMemoryStorage();
+
+    // 1. Seed public + private campaigns and verify event-driven increments.
+    await storage.createCampaign({
+      id: "camp_pub_1",
+      repo: "tokio-rs/tokio",
+      ecosystem: "rust",
+      visibility: "public",
+      status: "running",
+      user: "leo",
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await storage.createCampaign({
+      id: "camp_priv_1",
+      repo: "secret-corp/internal",
+      ecosystem: "rust",
+      visibility: "private",
+      status: "running",
+      user: "leo",
+      createdAt: 1100,
+      updatedAt: 1100,
+    });
+
+    // 2. Findings: public verified, public pending -> verified, private verified (must NEVER leak by name).
+    await storage.createFinding({
+      id: "f_pub_1",
+      campaignId: "camp_pub_1",
+      repo: "tokio-rs/tokio",
+      visibility: "public",
+      baseSha: "abc",
+      bugSlug: "race-1",
+      dedupKey: "dk_pub_1",
+      title: "Race in scheduler",
+      severity: "high",
+      category: "concurrency",
+      reproCmd: "cargo test",
+      status: "verified",
+      user: "leo",
+      createdAt: 1200,
+      updatedAt: 1200,
+    });
+    await storage.createFinding({
+      id: "f_pub_2",
+      campaignId: "camp_pub_1",
+      repo: "tokio-rs/tokio",
+      visibility: "public",
+      baseSha: "abc",
+      bugSlug: "race-2",
+      dedupKey: "dk_pub_2",
+      title: "Pending race",
+      severity: "medium",
+      category: "concurrency",
+      reproCmd: "cargo test",
+      status: "pending_verify",
+      user: "leo",
+      createdAt: 1250,
+      updatedAt: 1250,
+    });
+    await storage.createFinding({
+      id: "f_priv_1",
+      campaignId: "camp_priv_1",
+      repo: "secret-corp/internal",
+      visibility: "private",
+      baseSha: "def",
+      bugSlug: "priv-1",
+      dedupKey: "dk_priv_1",
+      title: "Private bug",
+      severity: "critical",
+      category: "security",
+      reproCmd: "cargo test",
+      status: "verified",
+      user: "leo",
+      createdAt: 1300,
+      updatedAt: 1300,
+    });
+
+    let snap = await storage.getPublicAnalytics();
+    assert.equal(snap.totals.campaigns_run, 2, "grand total campaigns counts public + private");
+    assert.equal(snap.totals.findings_verified, 2, "grand total verified findings counts public + private");
+    assert.equal(snap.totals.findings_total, 3, "grand total findings counts public + private");
+    assert.equal(snap.totals.public_repos_scanned, 1);
+    assert.equal(snap.repos.length, 1, "private repos MUST NOT appear in repos");
+    assert.equal(snap.repos[0].repo, "tokio-rs/tokio");
+    assert.equal(snap.repos[0].findings_verified, 1);
+    assert.equal(snap.repos[0].findings_total, 2);
+    assert.equal(snap.repos[0].campaigns_run, 1);
+
+    // 3. Promoting f_pub_2 from pending_verify -> verified immediately bumps ready counters.
+    await storage.updateFinding("f_pub_2", { status: "verified" });
+    snap = await storage.getPublicAnalytics();
+    assert.equal(snap.totals.findings_verified, 3);
+    assert.equal(snap.repos[0].findings_verified, 2);
+
+    // 4. Rejecting f_pub_2 immediately decrements ready counters.
+    await storage.updateFinding("f_pub_2", { status: "rejected" });
+    snap = await storage.getPublicAnalytics();
+    assert.equal(snap.totals.findings_verified, 2);
+    assert.equal(snap.repos[0].findings_verified, 1);
+
+    // 5. Full rebuild matches incremental counters identically.
+    const rebuilt = await storage.rebuildPublicAnalytics();
+    assert.equal(rebuilt.totals.campaigns_run, snap.totals.campaigns_run);
+    assert.equal(rebuilt.totals.findings_total, snap.totals.findings_total);
+    assert.equal(rebuilt.totals.findings_verified, snap.totals.findings_verified);
+    assert.equal(rebuilt.repos.length, snap.repos.length);
+    assert.equal(rebuilt.repos[0].repo, snap.repos[0].repo);
+    assert.equal(rebuilt.repos[0].findings_verified, snap.repos[0].findings_verified);
+
+    // 6. CLI device-code auth roundtrip.
+    await storage.putCliDeviceAuth({
+      deviceCode: "dev_secret_1",
+      userCode: "SPCK-7K4M",
+      deviceName: "mac-studio",
+      status: "pending",
+      createdAt: 2000,
+      expiresAt: 9_999_999_999_999,
+    });
+    const byCode = await storage.getCliDeviceAuthByUserCode("spck-7k4m");
+    assert.equal(byCode?.deviceCode, "dev_secret_1");
+    await storage.putCliDeviceAuth({ ...byCode, status: "approved", token: "spock_abc", user: "leostera" });
+    const polled = await storage.getCliDeviceAuth("dev_secret_1");
+    assert.equal(polled?.status, "approved");
+    assert.equal(polled?.token, "spock_abc");
+    await storage.consumeCliDeviceAuth("dev_secret_1", "SPCK-7K4M");
+    assert.equal(await storage.getCliDeviceAuth("dev_secret_1"), null);
+  });
 });

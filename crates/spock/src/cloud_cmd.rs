@@ -34,6 +34,50 @@ pub struct CloudArgs {
 
 #[derive(clap::Subcommand)]
 enum CloudCommand {
+    /// Sign in to Spock Cloud in your browser (device-code flow) and save a scoped CLI token.
+    Login {
+        /// Spock Cloud base URL (defaults to `https://spock-cloud.leostera.dev` or saved endpoint).
+        #[arg(default_value = "https://spock-cloud.leostera.dev")]
+        url: String,
+        /// Custom device label shown in Settings -> Personal Tokens.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Print the verification URL instead of auto-opening your browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Make Spock Cloud the default execution target for `spock test` / `check` / `prove`.
+        #[arg(long)]
+        default: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign out and remove saved Spock Cloud credentials.
+    Logout {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join this machine as a private Spock Cloud compute node over outbound WSS (zero open ports).
+    Join {
+        /// Spock Cloud base URL (defaults to saved `spock cloud login` endpoint).
+        url: Option<String>,
+        /// Override Bearer token (defaults to saved `spock cloud login` token or `$SPOCK_CLOUD_TOKEN`).
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// Display name shown in Spock Cloud -> Nodes (defaults to machine hostname).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Concurrent campaign/verification slots advertised by this machine.
+        #[arg(long, value_name = "N")]
+        slots: Option<u32>,
+        /// Run target repo commands inside `docker run --network=none`.
+        #[arg(long)]
+        docker: bool,
+        /// Extra capability tags (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+    },
     /// Connect to a `spock cloud` Worker or join a P2P `spock daemon` mesh peer.
     Connect {
         /// Base URL of a `spock cloud` Worker (e.g. `https://spock.example.com`) or a P2P `spock daemon` peer (e.g. `http://192.168.0.98:7420`).
@@ -463,6 +507,13 @@ pub(crate) fn resolve_target(args: CloudTargetArgs) -> Result<Target, String> {
 
 pub fn run(args: CloudArgs) -> ExitCode {
     match args.command {
+        CloudCommand::Login { url, name, no_browser, default, json } => {
+            run_login(url, name, no_browser, default, json)
+        }
+        CloudCommand::Logout { json } => run_disconnect(json),
+        CloudCommand::Join { url, token, name, slots, docker, tags } => {
+            run_join(url, token, name, slots, docker, tags)
+        }
         CloudCommand::Connect {
             url,
             token,
@@ -716,6 +767,235 @@ fn run_connect(
         term.kv("config", &format!("{} (0600)", path.display()));
     }
     ExitCode::SUCCESS
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", url]).spawn();
+}
+
+fn default_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "spock-node".to_owned())
+}
+
+fn run_login(
+    url: String,
+    name: Option<String>,
+    no_browser: bool,
+    make_default: bool,
+    as_json: bool,
+) -> ExitCode {
+    let endpoint = match normalize_endpoint(&url) {
+        Ok(e) => e,
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let device_name = name.unwrap_or_else(default_hostname);
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build(),
+    );
+
+    let start_url = format!("{endpoint}/api/cli/device/start");
+    let start_res = match agent
+        .post(&start_url)
+        .send_json(serde_json::json!({ "device_name": device_name }))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            emit_error(as_json, &format!("failed to start device login at {start_url}: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+    let status = start_res.status().as_u16();
+    let body_str = start_res.into_body().read_to_string().unwrap_or_default();
+    if status >= 400 {
+        emit_error(as_json, &format!("device login start failed (HTTP {status}): {body_str}"));
+        return ExitCode::from(1);
+    }
+    let start: serde_json::Value = match serde_json::from_str(&body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(as_json, &format!("invalid response from {start_url}: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+    let device_code = start.get("device_code").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let user_code = start.get("user_code").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let verification_url = start
+        .get("verification_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let interval = start.get("interval").and_then(|v| v.as_u64()).unwrap_or(2).max(1);
+    if device_code.is_empty() || user_code.is_empty() || verification_url.is_empty() {
+        emit_error(as_json, &format!("incomplete device login payload: {body_str}"));
+        return ExitCode::from(1);
+    }
+
+    if !as_json {
+        let term = crate::ui::Term::stdout();
+        term.kv("code", &term.bold(&user_code));
+        term.kv("approve", &term.cyan(&verification_url));
+        if !no_browser {
+            open_in_browser(&verification_url);
+            eprintln!("Opened browser. Waiting for approval…");
+        } else {
+            eprintln!("Open the URL above to approve this CLI. Waiting…");
+        }
+    }
+
+    let poll_url = format!("{endpoint}/api/cli/device/poll");
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            emit_error(as_json, "device login timed out waiting for browser approval");
+            return ExitCode::from(1);
+        }
+        std::thread::sleep(Duration::from_secs(interval));
+        let Ok(resp) = agent
+            .post(&poll_url)
+            .send_json(serde_json::json!({ "device_code": device_code }))
+        else {
+            continue;
+        };
+        let code = resp.status().as_u16();
+        let text = resp.into_body().read_to_string().unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let state = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if code == 202 || state == "pending" {
+            continue;
+        }
+        if state == "denied" || code == 403 {
+            emit_error(as_json, "CLI login was denied in browser");
+            return ExitCode::from(1);
+        }
+        if state == "expired" || code == 410 {
+            emit_error(as_json, "device login code expired; run `spock cloud login` again");
+            return ExitCode::from(1);
+        }
+        if state == "approved" {
+            let token = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let user = parsed.get("user").and_then(|v| v.as_str()).map(str::to_owned);
+            if token.is_empty() {
+                emit_error(as_json, "approved response did not include a token");
+                return ExitCode::from(1);
+            }
+            let cfg = CloudConfig {
+                endpoint: endpoint.clone(),
+                auth_mode: AuthMode::Bearer,
+                token: Some(token),
+                user: user.clone(),
+                default: make_default,
+            };
+            let path = match save_config(&cfg) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_error(as_json, &e);
+                    return ExitCode::from(1);
+                }
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "authenticated": true,
+                        "endpoint": endpoint,
+                        "user": user,
+                        "config_path": path.display().to_string(),
+                    }))
+                    .expect("serialize login json")
+                );
+            } else {
+                let term = crate::ui::Term::stdout();
+                term.check_line(&format!(
+                    "Signed in to {} as {}",
+                    term.bold(&endpoint),
+                    term.cyan(user.as_deref().unwrap_or("spock"))
+                ));
+                term.kv("config", &format!("{} (0600)", path.display()));
+                term.kv("next", "spock cloud join");
+            }
+            return ExitCode::SUCCESS;
+        }
+    }
+}
+
+fn run_join(
+    url: Option<String>,
+    token: Option<String>,
+    name: Option<String>,
+    slots: Option<u32>,
+    docker: bool,
+    tags: Vec<String>,
+) -> ExitCode {
+    let saved = load_config().ok().flatten();
+    let endpoint = match url {
+        Some(u) => match normalize_endpoint(&u) {
+            Ok(e) => e,
+            Err(e) => {
+                emit_error(false, &e);
+                return ExitCode::from(1);
+            }
+        },
+        None => saved
+            .as_ref()
+            .map(|c| c.endpoint.clone())
+            .unwrap_or_else(|| "https://spock-cloud.leostera.dev".to_owned()),
+    };
+    let bearer = token
+        .or_else(|| std::env::var("SPOCK_CLOUD_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| saved.and_then(|c| c.token));
+    let Some(bearer) = bearer else {
+        emit_error(
+            false,
+            "not signed in — run `spock cloud login` first or pass `--token <spock_...>`",
+        );
+        return ExitCode::from(1);
+    };
+    let host = name.unwrap_or_else(default_hostname);
+    let node_id: String = host
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let default_slots = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4);
+    let opts = crate::cloud_node::JoinNodeOptions {
+        endpoint,
+        token: bearer,
+        node_id,
+        name: host,
+        slots: slots.unwrap_or(default_slots).max(1),
+        docker_sandbox: docker,
+        tags,
+    };
+    match crate::cloud_node::run_node_connector(opts) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            emit_error(false, &e);
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn run_status(as_json: bool) -> ExitCode {

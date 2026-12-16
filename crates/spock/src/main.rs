@@ -5,6 +5,7 @@
 //! conformance by model expectations.
 
 mod cloud_cmd;
+mod cloud_node;
 mod config;
 mod daemon_cmd;
 mod dst_wasm;

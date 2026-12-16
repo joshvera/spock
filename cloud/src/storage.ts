@@ -255,6 +255,37 @@ export interface FindingSecurityTriage {
 
 export type RepoTriggerMode = "on_push" | "on_release" | "nightly" | "manual";
 
+export interface CliDeviceAuthRecord {
+  readonly deviceCode: string;
+  readonly userCode: string;
+  readonly deviceName: string;
+  readonly status: "pending" | "approved" | "denied";
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly token?: string;
+  readonly user?: string;
+  readonly email?: string;
+}
+
+export interface PublicRepoAnalytics {
+  readonly repo: string;
+  readonly findings_total: number;
+  readonly findings_verified: number;
+  readonly campaigns_run: number;
+  readonly last_activity_at: number;
+}
+
+export interface PublicAnalyticsSnapshot {
+  readonly totals: {
+    readonly campaigns_run: number;
+    readonly findings_total: number;
+    readonly findings_verified: number;
+    readonly public_repos_scanned: number;
+  };
+  readonly repos: PublicRepoAnalytics[];
+  readonly updated_at: number;
+}
+
 export interface ConnectedRepoRecord {
   readonly repo: string;
   readonly org: string;
@@ -270,6 +301,7 @@ export interface ConnectedRepoRecord {
   readonly allowAutoPr: boolean;
   readonly prAsDraft: boolean;
   readonly maxOpenPrs: number;
+  readonly preferredNodeId?: string | null;
   readonly updatedLabel?: string;
   readonly connectedBy: string;
   readonly updatedAt: number;
@@ -888,6 +920,37 @@ export class SpockStorage {
   }
 
   // -------------------------------------------------------------------------
+  // CLI Device-Code Login Flow (`spock cloud login`)
+  // -------------------------------------------------------------------------
+
+  async putCliDeviceAuth(rec: CliDeviceAuthRecord): Promise<void> {
+    const clean = sanitizeKeystoneJson(rec) as unknown as JsonValue;
+    await Promise.all([
+      this.tokens.put(["cli_device", rec.deviceCode], clean),
+      this.tokens.put(["cli_user_code", rec.userCode.toUpperCase()], rec.deviceCode),
+    ]);
+  }
+
+  async getCliDeviceAuth(deviceCode: string): Promise<CliDeviceAuthRecord | null> {
+    const res = await this.tokens.get(["cli_device", deviceCode]);
+    if (!res.found || !res.value) return null;
+    return res.value as unknown as CliDeviceAuthRecord;
+  }
+
+  async getCliDeviceAuthByUserCode(userCode: string): Promise<CliDeviceAuthRecord | null> {
+    const idx = await this.tokens.get(["cli_user_code", userCode.trim().toUpperCase()]);
+    if (!idx.found || typeof idx.value !== "string") return null;
+    return this.getCliDeviceAuth(idx.value);
+  }
+
+  async consumeCliDeviceAuth(deviceCode: string, userCode: string): Promise<void> {
+    await Promise.all([
+      this.tokens.rm(["cli_device", deviceCode]).catch(() => undefined),
+      this.tokens.rm(["cli_user_code", userCode.trim().toUpperCase()]).catch(() => undefined),
+    ]);
+  }
+
+  // -------------------------------------------------------------------------
   // Maintainer Portal: GitHub OAuth Sessions & Connected Repositories
   // -------------------------------------------------------------------------
 
@@ -1445,6 +1508,12 @@ export class SpockStorage {
       this.campaigns.put(["campaign", inv, record.id], json),
       this.campaigns.put(["campaign_by_id", record.id], { inv, record: json }),
     ]);
+    await this.bumpAnalytics({
+      repo: record.repo,
+      visibility: record.visibility,
+      campaignsDelta: 1,
+      ts: record.createdAt,
+    }).catch(() => undefined);
     return record;
   }
 
@@ -1515,6 +1584,18 @@ export class SpockStorage {
       this.findings.put(["finding_by_id", clean.id], { inv, record: json }),
       this.findings.put(["dedup", clean.dedupKey], clean.id),
     ]);
+    const isVerified =
+      clean.status === "verified" ||
+      clean.status === "review" ||
+      clean.status === "pr_opened" ||
+      clean.status === "merged";
+    await this.bumpAnalytics({
+      repo: clean.repo,
+      visibility: clean.visibility,
+      findingsTotalDelta: 1,
+      findingsVerifiedDelta: isVerified ? 1 : 0,
+      ts: clean.createdAt,
+    }).catch(() => undefined);
     return { finding: clean, deduplicated: false };
   }
 
@@ -1593,7 +1674,178 @@ export class SpockStorage {
       this.findings.put(["finding", wrap.inv, id], json),
       this.findings.put(["finding_by_id", id], { inv: wrap.inv, record: json }),
     ]);
+    const verifiedStatuses = new Set<FindingStatus>(["verified", "review", "pr_opened", "merged"]);
+    const wasVerified = verifiedStatuses.has(prev.status);
+    const nowVerified = verifiedStatuses.has(next.status);
+    if (wasVerified !== nowVerified) {
+      await this.bumpAnalytics({
+        repo: next.repo,
+        visibility: next.visibility,
+        findingsVerifiedDelta: nowVerified ? 1 : -1,
+        ts: next.updatedAt,
+      }).catch(() => undefined);
+    }
     return next;
+  }
+
+  // -------------------------------------------------------------------------
+  // Ready Public Analytics (`GET /api/stats`) — event-driven KeystoneDB counters
+  // Private repos contribute to grand campaign/finding totals ONLY, never named.
+  // -------------------------------------------------------------------------
+
+  private async bumpAnalytics(delta: {
+    repo: string;
+    visibility: RepoVisibility;
+    campaignsDelta?: number;
+    findingsTotalDelta?: number;
+    findingsVerifiedDelta?: number;
+    ts?: number;
+  }): Promise<void> {
+    const now = delta.ts ?? Date.now();
+    const gRes = await this.config.get(["analytics", "global"]);
+    const prevGlobal = (asRecord(gRes.value) ?? {}) as {
+      campaigns_run?: number;
+      findings_total?: number;
+      findings_verified?: number;
+      initialized?: boolean;
+    };
+    if (!prevGlobal.initialized) {
+      // Backfill once from existing KeystoneDB records so counts are exact from day 0.
+      await this.rebuildPublicAnalytics();
+      return;
+    }
+    const nextGlobal = {
+      initialized: true,
+      campaigns_run: Math.max(0, Number(prevGlobal.campaigns_run ?? 0) + (delta.campaignsDelta ?? 0)),
+      findings_total: Math.max(
+        0,
+        Number(prevGlobal.findings_total ?? 0) + (delta.findingsTotalDelta ?? 0),
+      ),
+      findings_verified: Math.max(
+        0,
+        Number(prevGlobal.findings_verified ?? 0) + (delta.findingsVerifiedDelta ?? 0),
+      ),
+      updated_at: now,
+    };
+    const ops: Promise<unknown>[] = [
+      this.config.put(["analytics", "global"], nextGlobal as unknown as JsonValue),
+    ];
+
+    if (delta.visibility === "public" && delta.repo.trim()) {
+      const repoKey = delta.repo.trim().toLowerCase();
+      const rRes = await this.config.get(["analytics_repo", repoKey]);
+      const prevRepo = (asRecord(rRes.value) ?? {}) as Partial<PublicRepoAnalytics>;
+      const nextRepo: PublicRepoAnalytics = {
+        repo: prevRepo.repo ?? delta.repo.trim(),
+        campaigns_run: Math.max(0, Number(prevRepo.campaigns_run ?? 0) + (delta.campaignsDelta ?? 0)),
+        findings_total: Math.max(
+          0,
+          Number(prevRepo.findings_total ?? 0) + (delta.findingsTotalDelta ?? 0),
+        ),
+        findings_verified: Math.max(
+          0,
+          Number(prevRepo.findings_verified ?? 0) + (delta.findingsVerifiedDelta ?? 0),
+        ),
+        last_activity_at: Math.max(Number(prevRepo.last_activity_at ?? 0), now),
+      };
+      ops.push(this.config.put(["analytics_repo", repoKey], nextRepo as unknown as JsonValue));
+    }
+    await Promise.all(ops);
+  }
+
+  async rebuildPublicAnalytics(): Promise<PublicAnalyticsSnapshot> {
+    const [campaignsRes, findingsRes] = await Promise.all([
+      this.campaigns.scan(["campaign"], { limit: 1000, direction: "asc" }),
+      this.findings.scan(["finding"], { limit: 1000, direction: "asc" }),
+    ]);
+    const campaigns = campaignsRes.entries.map((e) => e.value as unknown as CampaignRecord);
+    const findings = findingsRes.entries.map((e) => e.value as unknown as FindingRecord);
+    const verifiedStatuses = new Set<FindingStatus>(["verified", "review", "pr_opened", "merged"]);
+
+    const repoMap = new Map<string, PublicRepoAnalytics>();
+    let findingsVerified = 0;
+
+    for (const c of campaigns) {
+      if (c.visibility !== "public" || !c.repo?.trim()) continue;
+      const k = c.repo.trim().toLowerCase();
+      const prev = repoMap.get(k);
+      repoMap.set(k, {
+        repo: prev?.repo ?? c.repo.trim(),
+        campaigns_run: (prev?.campaigns_run ?? 0) + 1,
+        findings_total: prev?.findings_total ?? 0,
+        findings_verified: prev?.findings_verified ?? 0,
+        last_activity_at: Math.max(prev?.last_activity_at ?? 0, c.updatedAt || c.createdAt || 0),
+      });
+    }
+    for (const f of findings) {
+      const isV = verifiedStatuses.has(f.status);
+      if (isV) findingsVerified++;
+      if (f.visibility !== "public" || !f.repo?.trim()) continue;
+      const k = f.repo.trim().toLowerCase();
+      const prev = repoMap.get(k);
+      repoMap.set(k, {
+        repo: prev?.repo ?? f.repo.trim(),
+        campaigns_run: prev?.campaigns_run ?? 0,
+        findings_total: (prev?.findings_total ?? 0) + 1,
+        findings_verified: (prev?.findings_verified ?? 0) + (isV ? 1 : 0),
+        last_activity_at: Math.max(prev?.last_activity_at ?? 0, f.updatedAt || f.createdAt || 0),
+      });
+    }
+
+    const now = Date.now();
+    const globalRow = {
+      initialized: true,
+      campaigns_run: campaigns.length,
+      findings_total: findings.length,
+      findings_verified: findingsVerified,
+      updated_at: now,
+    };
+    const ops: Promise<unknown>[] = [
+      this.config.put(["analytics", "global"], globalRow as unknown as JsonValue),
+    ];
+    for (const [k, row] of repoMap.entries()) {
+      ops.push(this.config.put(["analytics_repo", k], row as unknown as JsonValue));
+    }
+    await Promise.all(ops);
+
+    const repos = [...repoMap.values()].sort(
+      (a, b) => b.findings_verified - a.findings_verified || b.campaigns_run - a.campaigns_run,
+    );
+    return {
+      totals: {
+        campaigns_run: globalRow.campaigns_run,
+        findings_total: globalRow.findings_total,
+        findings_verified: globalRow.findings_verified,
+        public_repos_scanned: repos.length,
+      },
+      repos,
+      updated_at: now,
+    };
+  }
+
+  async getPublicAnalytics(): Promise<PublicAnalyticsSnapshot> {
+    const gRes = await this.config.get(["analytics", "global"]);
+    const g = asRecord(gRes.value);
+    if (!gRes.found || !g || !g.initialized) {
+      return this.rebuildPublicAnalytics();
+    }
+    const rRes = await this.config.scan(["analytics_repo"], { limit: 1000, direction: "asc" });
+    const repos = rRes.entries
+      .map((e) => e.value as unknown as PublicRepoAnalytics)
+      .filter((r) => r && typeof r.repo === "string")
+      .sort(
+        (a, b) => b.findings_verified - a.findings_verified || b.campaigns_run - a.campaigns_run,
+      );
+    return {
+      totals: {
+        campaigns_run: Number(g.campaigns_run ?? 0),
+        findings_total: Number(g.findings_total ?? 0),
+        findings_verified: Number(g.findings_verified ?? 0),
+        public_repos_scanned: repos.length,
+      },
+      repos,
+      updated_at: Number(g.updated_at ?? Date.now()),
+    };
   }
 
   /** Transition any finding stalled in `verifying` past `staleMs` to `rejected`. */

@@ -72,6 +72,7 @@ import {
 } from "./campaign_agent.ts";
 import { type CloudEvent, EventHub } from "./events.ts";
 import { handleMcpRequest, type McpFindingSubmitInput } from "./mcp.ts";
+import { NodeHub } from "./node_hub.ts";
 import {
   type ArtifactRef,
   type CloudCheckRequest,
@@ -109,7 +110,7 @@ import {
   validateTwoCommitPatches,
 } from "./verifier.ts";
 
-export { EventHub, Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, KeystoneShardDO };
+export { EventHub, Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, KeystoneShardDO, NodeHub };
 
 const CONTAINER_PORT = 8080;
 const DEFAULT_RUNTIMES = ["wasm", "check", "prove", "js", "python"];
@@ -132,6 +133,7 @@ export interface Env extends KeystoneServiceEnv, AuthEnv {
   JOB_COORDINATOR: DurableObjectNamespace<SpockJobCoordinator>;
   CAMPAIGN_AGENT?: DurableObjectNamespace<CampaignAgent>;
   PR_SHEPHERD?: DurableObjectNamespace<PrShepherd>;
+  NODE_HUB?: DurableObjectNamespace<NodeHub>;
   EVENT_HUB: DurableObjectNamespace<EventHub>;
   KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<KeystoneOutboxDrainerDO>;
   SPOCK_CLOUD_VERSION?: string;
@@ -679,6 +681,39 @@ export class CampaignAgent extends DurableObject<Env> {
       aiBinding,
       {
         explore: async (input) => {
+          // If this campaign targets an owner-joined local node (`spock cloud join`), forward over NodeHub WSS.
+          if (input.nodeOwnerKey && env.NODE_HUB) {
+            const hub = env.NODE_HUB.getByName(input.nodeOwnerKey);
+            const res = await hub.fetch("http://nodehub/rpc", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                node_id: input.nodeId ?? "auto",
+                method: "explore",
+                params: {
+                  repo: input.repo,
+                  base_sha: input.baseSha,
+                  action: input.action,
+                  subdir: input.subdir,
+                  max_entries: input.max_entries,
+                  path: input.path,
+                  start_line: input.start_line,
+                  end_line: input.end_line,
+                  query: input.query,
+                  path_prefix: input.path_prefix,
+                  max_matches: input.max_matches,
+                  cmd: input.cmd,
+                  timeout_sec: input.timeout_sec,
+                },
+                timeout_ms: Math.min(300_000, ((input.timeout_sec ?? 60) + 15) * 1000),
+              }),
+            });
+            const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+            if (!res.ok) return { ok: false, error: json.error ?? `node RPC HTTP ${res.status}` };
+            return (json.data && typeof json.data === "object"
+              ? (json.data as Record<string, unknown>)
+              : json);
+          }
           if (!env.VERIFIER_SANDBOX) {
             throw new Error("VERIFIER_SANDBOX binding not configured");
           }
@@ -714,6 +749,33 @@ export class CampaignAgent extends DurableObject<Env> {
         },
         runSpockCheck: async (input) => {
           const started = Date.now();
+          if (input.nodeOwnerKey && env.NODE_HUB) {
+            const hub = env.NODE_HUB.getByName(input.nodeOwnerKey);
+            const res = await hub.fetch("http://nodehub/rpc", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                node_id: input.nodeId ?? "auto",
+                method: "spock_check",
+                params: { source: input.specSource, model: input.model },
+                timeout_ms: 90_000,
+              }),
+            });
+            const json = (await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              exit_code?: number;
+              stdout?: string;
+              stderr?: string;
+              error?: string;
+            };
+            return {
+              ok: Boolean(json.ok) && (json.exit_code ?? 0) === 0,
+              exit_code: json.exit_code ?? (res.ok ? 0 : 1),
+              stdout: (json.stdout ?? "").slice(0, 12_000),
+              stderr: (json.stderr ?? json.error ?? "").slice(0, 6_000),
+              duration_ms: Date.now() - started,
+            };
+          }
           const bytes = new TextEncoder().encode(input.specSource);
           const stored = await storeArtifactBytes(env, storage, {
             kind: "spec",
@@ -1773,6 +1835,7 @@ portalApi.get("/me", async (c) => {
       allowAutoPr: cfg?.allowAutoPr ?? userSettings.defaultAllowAutoPr,
       prAsDraft: cfg?.prAsDraft ?? userSettings.defaultPrAsDraft,
       maxOpenPrs: cfg?.maxOpenPrs ?? userSettings.defaultMaxOpenPrs,
+      preferredNodeId: cfg?.preferredNodeId ?? null,
       defaultBranch: m.defaultBranch,
       updatedAt: m.updatedAt,
       hasAdvisory: advisoryRepos.has(m.repo.toLowerCase()),
@@ -1932,12 +1995,231 @@ portalApi.put("/repos", async (c) => {
         typeof u.maxOpenPrs === "number" && Number.isInteger(u.maxOpenPrs)
           ? Math.max(1, Math.min(5, u.maxOpenPrs))
           : (prev?.maxOpenPrs ?? userSettings.defaultMaxOpenPrs),
+      preferredNodeId:
+        "preferredNodeId" in u
+          ? (typeof (u as { preferredNodeId?: unknown }).preferredNodeId === "string" &&
+            (u as { preferredNodeId: string }).preferredNodeId.trim() &&
+            (u as { preferredNodeId: string }).preferredNodeId !== "cloud"
+              ? (u as { preferredNodeId: string }).preferredNodeId.trim()
+              : null)
+          : (prev?.preferredNodeId ?? null),
       connectedBy: session.login,
       updatedAt: Date.now(),
     });
     saved.push(rec);
   }
   return c.json({ saved });
+});
+
+// ---------------------------------------------------------------------------
+// Public Analytics (`GET /api/stats`), CLI Device Login, and NodeHub WSS
+// ---------------------------------------------------------------------------
+
+function generateCliUserCode(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let s = "";
+  for (let i = 0; i < 8; i++) s += alphabet[bytes[i] % alphabet.length];
+  return `${s.slice(0, 4)}-${s.slice(4)}`;
+}
+
+async function handlePublicStats(c: AppContext) {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const stats = await storage.getPublicAnalytics();
+  return c.json(
+    { ok: true, ...stats },
+    200,
+    { "cache-control": "public, max-age=30" },
+  );
+}
+
+async function handleCliDeviceStart(c: AppContext) {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  let body: { device_name?: string } = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    // optional body
+  }
+  const deviceCode = generateDeviceToken();
+  const userCode = generateCliUserCode();
+  const now = Date.now();
+  const expiresInSec = 600;
+  const deviceName =
+    typeof body.device_name === "string" && body.device_name.trim()
+      ? body.device_name.trim().slice(0, 64)
+      : "spock CLI";
+  await storage.putCliDeviceAuth({
+    deviceCode,
+    userCode,
+    deviceName,
+    status: "pending",
+    createdAt: now,
+    expiresAt: now + expiresInSec * 1000,
+  });
+  const origin = new URL(c.req.url).origin;
+  return c.json({
+    device_code: deviceCode,
+    user_code: userCode,
+    verification_url: `${origin}/cli/login?code=${encodeURIComponent(userCode)}`,
+    expires_in: expiresInSec,
+    interval: 2,
+  });
+}
+
+async function handleCliDevicePoll(c: AppContext) {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  let body: { device_code?: string } = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const deviceCode = typeof body.device_code === "string" ? body.device_code.trim() : "";
+  if (!deviceCode) return c.json({ error: "device_code is required" }, 400);
+  const rec = await storage.getCliDeviceAuth(deviceCode);
+  if (!rec || Date.now() > rec.expiresAt) {
+    if (rec) await storage.consumeCliDeviceAuth(rec.deviceCode, rec.userCode);
+    return c.json({ status: "expired" }, 410);
+  }
+  if (rec.status === "denied") {
+    await storage.consumeCliDeviceAuth(rec.deviceCode, rec.userCode);
+    return c.json({ status: "denied" }, 403);
+  }
+  if (rec.status === "approved" && rec.token) {
+    const out = {
+      status: "approved",
+      token: rec.token,
+      user: rec.user ?? "spock",
+      ...(rec.email ? { email: rec.email } : {}),
+    };
+    await storage.consumeCliDeviceAuth(rec.deviceCode, rec.userCode);
+    return c.json(out, 200);
+  }
+  return c.json({ status: "pending" }, 202);
+}
+
+async function handleNodeWebSocket(c: AppContext): Promise<Response> {
+  if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
+    return c.json({ error: "expected WebSocket upgrade" }, 426);
+  }
+  if (!c.env.NODE_HUB) {
+    return c.json({ error: "NODE_HUB binding is not configured" }, 503);
+  }
+  const authHeader = c.req.header("authorization") ?? "";
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  const rawToken = match?.[1]?.trim() ?? "";
+  if (!rawToken) {
+    return c.json({ error: "missing Authorization: Bearer <token>" }, 401);
+  }
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const tokenHash = await sha256Hex(new TextEncoder().encode(rawToken));
+  const rec = await storage.lookupDeviceTokenFull(tokenHash);
+  if (!rec || rec.revoked) {
+    return c.json({ error: "invalid or revoked node token" }, 401);
+  }
+  const ownerKey =
+    typeof rec.githubUserId === "number" ? `gh:${rec.githubUserId}` : `op:${rec.user}`;
+  return c.env.NODE_HUB.getByName(ownerKey).fetch(c.req.raw);
+}
+
+async function listOwnerNodes(env: Env, ownerKey: string) {
+  if (!env.NODE_HUB) return [];
+  try {
+    const res = await env.NODE_HUB.getByName(ownerKey).fetch("http://nodehub/nodes");
+    if (!res.ok) return [];
+    const data = (await res.json()) as { nodes?: unknown[] };
+    return Array.isArray(data.nodes) ? data.nodes : [];
+  } catch {
+    return [];
+  }
+}
+
+async function pingOwnerNode(env: Env, ownerKey: string, nodeId: string) {
+  if (!env.NODE_HUB) return { ok: false, error: "NODE_HUB is not configured" };
+  const res = await env.NODE_HUB.getByName(ownerKey).fetch("http://nodehub/rpc", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ node_id: nodeId, method: "ping", params: {}, timeout_ms: 10_000 }),
+  });
+  return (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as Record<
+    string,
+    unknown
+  >;
+}
+
+// Public & user-scoped routes on `portalApi` (`/api/*` in public mode):
+portalApi.get("/stats", handlePublicStats);
+portalApi.post("/cli/device/start", handleCliDeviceStart);
+portalApi.post("/cli/device/poll", handleCliDevicePoll);
+
+portalApi.get("/cli/device/info", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const code = c.req.query("code") ?? "";
+  if (!code.trim()) return c.json({ error: "code is required" }, 400);
+  const rec = await storage.getCliDeviceAuthByUserCode(code);
+  if (!rec || Date.now() > rec.expiresAt) return c.json({ error: "code expired or not found" }, 404);
+  return c.json({
+    user_code: rec.userCode,
+    device_name: rec.deviceName,
+    status: rec.status,
+    expires_at: rec.expiresAt,
+  });
+});
+
+portalApi.post("/cli/device/approve", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  let body: { code?: string; approve?: boolean } = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const rec = await storage.getCliDeviceAuthByUserCode(body.code ?? "");
+  if (!rec || Date.now() > rec.expiresAt) return c.json({ error: "code expired or not found" }, 404);
+  if (rec.status !== "pending") return c.json({ error: `already ${rec.status}` }, 409);
+  if (body.approve === false) {
+    await storage.putCliDeviceAuth({ ...rec, status: "denied" });
+    return c.json({ ok: true, status: "denied" });
+  }
+  const minted = await mintPersonalToken(storage, {
+    user: resolved.session.login,
+    email: resolved.session.email,
+    label: rec.deviceName || "spock CLI",
+    scope: "user",
+    githubUserId: resolved.session.githubUserId,
+    allowedRepos: resolved.session.maintainedRepos.map((r) => r.repo),
+  });
+  await storage.putCliDeviceAuth({
+    ...rec,
+    status: "approved",
+    token: minted.token,
+    user: resolved.session.login,
+    ...(resolved.session.email ? { email: resolved.session.email } : {}),
+  });
+  return c.json({ ok: true, status: "approved", user: resolved.session.login });
+});
+
+portalApi.get("/nodes", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const nodes = await listOwnerNodes(c.env, `gh:${resolved.session.githubUserId}`);
+  return c.json({ nodes });
+});
+
+portalApi.post("/nodes/:id/ping", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const nodeId = c.req.param("id") ?? "";
+  const out = await pingOwnerNode(c.env, `gh:${resolved.session.githubUserId}`, nodeId);
+  return c.json(out, out.ok ? 200 : 503);
 });
 
 async function triggerRepoScanService(
@@ -1952,6 +2234,8 @@ async function triggerRepoScanService(
     attributedTo: string;
     durationMinutes: number;
     notePrefix?: string;
+    nodeOwnerKey?: string;
+    nodeId?: string | null;
   },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const repoLower = opts.repo.trim().toLowerCase();
@@ -2027,6 +2311,7 @@ async function triggerRepoScanService(
       budgetUsd: defaults.budgetUsd,
       maxTokensTotal: defaults.maxTokensTotal,
       durationMs,
+      ...(opts.nodeOwnerKey && opts.nodeId ? { nodeOwnerKey: opts.nodeOwnerKey, nodeId: opts.nodeId } : {}),
     });
     return { status: 201, body: started as unknown as Record<string, unknown> };
   } catch (err) {
@@ -2349,6 +2634,12 @@ portalApi.post("/repos/scan", async (c) => {
     attributedTo: `@${resolved.session.login}`,
     durationMinutes: requestedMins,
     notePrefix: "DST scan",
+    ...(existingRecord.preferredNodeId
+      ? {
+          nodeOwnerKey: `gh:${resolved.session.githubUserId}`,
+          nodeId: existingRecord.preferredNodeId,
+        }
+      : {}),
   });
   return c.json(out.body, out.status as 200 | 201 | 400 | 502);
 });
@@ -2615,12 +2906,78 @@ const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   }
 };
 
+// Public unauthenticated endpoints on operator `app` (registered BEFORE requireAuth).
+app.get("/api/stats", handlePublicStats);
+app.post("/api/cli/device/start", handleCliDeviceStart);
+app.post("/api/cli/device/poll", handleCliDevicePoll);
+app.get("/ws/node", handleNodeWebSocket);
+
 app.use("/ws", requireAuth);
 app.use("/v1/*", requireAuth);
 app.use("/api/*", requireAuth);
 app.use("/admin/api/*", requireAuth);
 app.use("/mcp", requireAuth);
 app.use("/mcp/*", requireAuth);
+
+// Authenticated CLI device approval + NodeHub management on operator `app`.
+app.get("/api/cli/device/info", async (c) => {
+  const storage = c.get("storage");
+  const code = c.req.query("code") ?? "";
+  if (!code.trim()) return c.json({ error: "code is required" }, 400);
+  const rec = await storage.getCliDeviceAuthByUserCode(code);
+  if (!rec || Date.now() > rec.expiresAt) return c.json({ error: "code expired or not found" }, 404);
+  return c.json({
+    user_code: rec.userCode,
+    device_name: rec.deviceName,
+    status: rec.status,
+    expires_at: rec.expiresAt,
+  });
+});
+
+app.post("/api/cli/device/approve", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  let body: { code?: string; approve?: boolean } = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const rec = await storage.getCliDeviceAuthByUserCode(body.code ?? "");
+  if (!rec || Date.now() > rec.expiresAt) return c.json({ error: "code expired or not found" }, 404);
+  if (rec.status !== "pending") return c.json({ error: `already ${rec.status}` }, 409);
+  if (body.approve === false) {
+    await storage.putCliDeviceAuth({ ...rec, status: "denied" });
+    return c.json({ ok: true, status: "denied" });
+  }
+  const minted = await mintPersonalToken(storage, {
+    user: identity.user,
+    email: identity.email,
+    label: rec.deviceName || "spock CLI",
+    scope: "operator",
+  });
+  await storage.putCliDeviceAuth({
+    ...rec,
+    status: "approved",
+    token: minted.token,
+    user: identity.user,
+    ...(identity.email ? { email: identity.email } : {}),
+  });
+  return c.json({ ok: true, status: "approved", user: identity.user });
+});
+
+app.get("/api/nodes", async (c) => {
+  const identity = c.get("identity");
+  const nodes = await listOwnerNodes(c.env, `op:${identity.user}`);
+  return c.json({ nodes });
+});
+
+app.post("/api/nodes/:id/ping", async (c) => {
+  const identity = c.get("identity");
+  const nodeId = c.req.param("id") ?? "";
+  const out = await pingOwnerNode(c.env, `op:${identity.user}`, nodeId);
+  return c.json(out, out.ok ? 200 : 503);
+});
 
 // Real-time WebSocket stream (Hibernatable Durable Object `EventHub`).
 app.get("/ws", async (c) => {
@@ -2705,6 +3062,7 @@ app.get("/api/me", async (c) => {
       trigger: RepoTriggerMode;
       durationMinutes: number;
       maxOpenPrs: number;
+      preferredNodeId?: string | null;
       hasAdvisory: boolean;
     }
   >();
@@ -2729,6 +3087,7 @@ app.get("/api/me", async (c) => {
       trigger: cr.trigger,
       durationMinutes: cr.durationMinutes ?? userSettings.defaultDurationMinutes,
       maxOpenPrs: cr.maxOpenPrs,
+      preferredNodeId: cr.preferredNodeId ?? null,
       hasAdvisory: false,
     });
   }
@@ -2912,6 +3271,14 @@ app.put("/api/repos", async (c) => {
       trigger,
       durationMinutes,
       maxOpenPrs,
+      preferredNodeId:
+        "preferredNodeId" in item
+          ? (typeof (item as { preferredNodeId?: unknown }).preferredNodeId === "string" &&
+            (item as { preferredNodeId: string }).preferredNodeId.trim() &&
+            (item as { preferredNodeId: string }).preferredNodeId !== "cloud"
+              ? (item as { preferredNodeId: string }).preferredNodeId.trim()
+              : null)
+          : (existing?.preferredNodeId ?? null),
       connectedBy: identity.user,
       updatedAt: Date.now(),
     });
@@ -2959,6 +3326,9 @@ app.post("/api/repos/scan", async (c) => {
     attributedTo: identity.user,
     durationMinutes,
     notePrefix: "DST scan",
+    ...(existing?.preferredNodeId
+      ? { nodeOwnerKey: `op:${identity.user}`, nodeId: existing.preferredNodeId }
+      : {}),
   });
   return c.json(out.body, out.status as 200 | 201 | 400 | 502);
 });
@@ -3946,6 +4316,8 @@ async function startCampaignService(
     repoArtifactHash?: string;
     vendorArtifactHash?: string;
     maxIterations?: number;
+    nodeOwnerKey?: string;
+    nodeId?: string;
   } = {},
 ): Promise<{ campaign: Record<string, unknown>; state: CampaignAgentState }> {
   if (!env.CAMPAIGN_AGENT) {
@@ -4023,6 +4395,8 @@ async function startCampaignService(
       ...(campaign.notes ? { notes: campaign.notes } : {}),
       startedBy: campaign.startedBy ?? campaign.user,
       attributedTo: campaign.attributedTo ?? campaign.startedBy ?? campaign.user,
+      ...(opts.nodeOwnerKey ? { nodeOwnerKey: opts.nodeOwnerKey } : {}),
+      ...(opts.nodeId ? { nodeId: opts.nodeId } : {}),
     } satisfies CampaignStartInput),
   });
   const json = (await res.json()) as { state?: CampaignAgentState; error?: string };
@@ -5398,6 +5772,7 @@ publicApp.get("/health", (c) =>
 publicApp.route("/auth", authRouter);
 publicApp.get("/portal/api/auth/callback", handleGithubCallback); // transition alias for existing GitHub App setting
 publicApp.route("/api", portalApi);
+publicApp.get("/ws/node", handleNodeWebSocket);
 publicApp.all("/mcp", handlePublicMcpRequest);
 publicApp.post("/webhooks/github", handleGithubWebhook);
 publicApp.all("/api/*", (c) => c.json({ error: "not found" }, 404));

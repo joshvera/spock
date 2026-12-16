@@ -83,6 +83,8 @@ export interface CampaignAgentState {
   readonly notes?: string;
   readonly startedBy?: string;
   readonly attributedTo?: string;
+  readonly nodeOwnerKey?: string;
+  readonly nodeId?: string;
   readonly status: CampaignStatus;
   readonly startedAt: number;
   readonly updatedAt: number;
@@ -124,12 +126,18 @@ export interface CampaignStartInput {
   readonly notes?: string;
   readonly startedBy?: string;
   readonly attributedTo?: string;
+  readonly nodeOwnerKey?: string;
+  readonly nodeId?: string;
 }
 
 export interface CampaignToolExecutor {
   explore(input: {
+    repo?: string;
+    baseSha?: string;
     repoArtifactHash: string;
     vendorArtifactHash?: string;
+    nodeOwnerKey?: string;
+    nodeId?: string;
     action: "list_files" | "read_file" | "grep" | "run_cmd";
     subdir?: string;
     max_entries?: number;
@@ -145,6 +153,8 @@ export interface CampaignToolExecutor {
   runSpockCheck(input: {
     specSource: string;
     model?: string;
+    nodeOwnerKey?: string;
+    nodeId?: string;
   }): Promise<{ ok: boolean; exit_code: number; stdout: string; stderr: string; duration_ms: number }>;
   submitAndVerifyFinding(input: {
     campaignId: string;
@@ -818,6 +828,8 @@ export class CampaignAgentCore {
       ...(input.notes ? { notes: input.notes } : {}),
       ...(input.startedBy ? { startedBy: input.startedBy } : {}),
       ...(input.attributedTo ? { attributedTo: input.attributedTo } : {}),
+      ...(input.nodeOwnerKey ? { nodeOwnerKey: input.nodeOwnerKey } : {}),
+      ...(input.nodeId ? { nodeId: input.nodeId } : {}),
       status: "running",
       startedAt: now,
       updatedAt: now,
@@ -1197,8 +1209,12 @@ export class CampaignAgentCore {
             `list_files(${args.subdir ? String(args.subdir) : "."})`,
           );
           toolResult = await this.tools.explore({
+            repo: state.repo,
+            baseSha: state.baseSha,
             repoArtifactHash: state.repoArtifactHash,
             vendorArtifactHash: state.vendorArtifactHash,
+            nodeOwnerKey: state.nodeOwnerKey,
+            nodeId: state.nodeId,
             action: "list_files",
             subdir: typeof args.subdir === "string" ? args.subdir : undefined,
             max_entries: typeof args.max_entries === "number" ? args.max_entries : undefined,
@@ -1214,8 +1230,12 @@ export class CampaignAgentCore {
             `read_file(${readPath}:${args.start_line ?? 1}-${args.end_line ?? ""})`,
           );
           toolResult = await this.tools.explore({
+            repo: state.repo,
+            baseSha: state.baseSha,
             repoArtifactHash: state.repoArtifactHash,
             vendorArtifactHash: state.vendorArtifactHash,
+            nodeOwnerKey: state.nodeOwnerKey,
+            nodeId: state.nodeId,
             action: "read_file",
             path: readPath,
             start_line: typeof args.start_line === "number" ? args.start_line : undefined,
@@ -1228,8 +1248,12 @@ export class CampaignAgentCore {
             `grep_repo("${String(args.query ?? "").slice(0, 60)}")`,
           );
           toolResult = await this.tools.explore({
+            repo: state.repo,
+            baseSha: state.baseSha,
             repoArtifactHash: state.repoArtifactHash,
             vendorArtifactHash: state.vendorArtifactHash,
+            nodeOwnerKey: state.nodeOwnerKey,
+            nodeId: state.nodeId,
             action: "grep",
             query: String(args.query ?? ""),
             path_prefix: typeof args.path_prefix === "string" ? args.path_prefix : undefined,
@@ -1247,8 +1271,12 @@ export class CampaignAgentCore {
             `run_sandbox_cmd: ${cmdStr.slice(0, 140)}`,
           );
           toolResult = await this.tools.explore({
+            repo: state.repo,
+            baseSha: state.baseSha,
             repoArtifactHash: state.repoArtifactHash,
             vendorArtifactHash: state.vendorArtifactHash,
+            nodeOwnerKey: state.nodeOwnerKey,
+            nodeId: state.nodeId,
             action: "run_cmd",
             cmd: cmdStr,
             timeout_sec: typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
@@ -1263,6 +1291,8 @@ export class CampaignAgentCore {
           toolResult = await this.tools.runSpockCheck({
             specSource: String(args.spec_source ?? ""),
             model: typeof args.model === "string" ? args.model : undefined,
+            nodeOwnerKey: state.nodeOwnerKey,
+            nodeId: state.nodeId,
           });
         } else if (tc.name === "submit_finding") {
           const slug = String(args.bug_slug ?? "");
