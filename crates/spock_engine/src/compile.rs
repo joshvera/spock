@@ -379,7 +379,19 @@ pub(crate) fn compile(
     heap: &mut Heap,
     backend: Backend,
 ) -> R<Compiled> {
-    compile_with_options(program, initial, live, heap, backend, false, false, false)
+    compile_with_options_extra(program, initial, live, &[], heap, backend, false, false, false)
+}
+
+/// Like [`compile`], also compiling `extra` zero-arg state functions (`fn(self) -> T`) into
+/// [`Compiled::extra`] for witness reachability goals and projections (issues #37, #39).
+pub(crate) fn compile_with_extra(
+    program: &Program,
+    initial: &[FnId],
+    extra: &[FnId],
+    heap: &mut Heap,
+    backend: Backend,
+) -> R<Compiled> {
+    compile_with_options_extra(program, initial, &[], extra, heap, backend, false, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +399,21 @@ pub(crate) fn compile_with_options(
     program: &Program,
     initial: &[FnId],
     live: &[(FnId, usize, usize)],
+    heap: &mut Heap,
+    backend: Backend,
+    por: bool,
+    arms: bool,
+    tiered: bool,
+) -> R<Compiled> {
+    compile_with_options_extra(program, initial, live, &[], heap, backend, por, arms, tiered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_with_options_extra(
+    program: &Program,
+    initial: &[FnId],
+    live: &[(FnId, usize, usize)],
+    extra_fns: &[FnId],
     heap: &mut Heap,
     backend: Backend,
     por: bool,
@@ -466,6 +493,7 @@ pub(crate) fn compile_with_options(
     let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
     let constraints = checks(&model.constraints, &[Src::Cur])?;
     let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
+    let extra = checks(extra_fns, &[Src::Cur])?;
     let terminal = model
         .terminal
         .map(|f| {
@@ -488,8 +516,15 @@ pub(crate) fn compile_with_options(
     c.functions()?;
     c.code.resolve();
     // Every entry the search, the checks and the liveness check run.
-    let predicates =
-        [&assumptions, &invariants, &initial, &step_properties, &constraints, &step_constraints];
+    let predicates = [
+        &assumptions,
+        &invariants,
+        &initial,
+        &step_properties,
+        &constraints,
+        &step_constraints,
+        &extra,
+    ];
     let entries = [init, next]
         .into_iter()
         .chain(
@@ -531,6 +566,7 @@ pub(crate) fn compile_with_options(
         deadlock: model.deadlock,
         terminal,
         por_candidates,
+        extra,
     })
 }
 

@@ -1022,6 +1022,17 @@ pub fn trace_event_json(
     serde_json::Value::Object(obj)
 }
 
+/// Encode a single input-only trace step (`{"action": ..., "args": [...]}`) with no `"state"`
+/// field, keeping predicted model state out of real system replay/observation paths (issues #37, #39).
+pub fn trace_input_json(program: &Program, action_name: &str, args: &[Value]) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("action".into(), serde_json::Value::String(action_name.to_owned()));
+    let encoded_args: Vec<serde_json::Value> =
+        args.iter().map(|v| value_json(program, v)).collect();
+    obj.insert("args".into(), serde_json::Value::Array(encoded_args));
+    serde_json::Value::Object(obj)
+}
+
 struct JsonValue<'a> {
     program: &'a Program,
     value: &'a Value,

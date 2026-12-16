@@ -1219,3 +1219,130 @@ model builder { init = State::init; next = State::next; terminal = State::done; 
     assert_eq!(v["traces"][1]["outcome"]["kind"], "diverges");
     assert_eq!(v["traces"][1]["outcome"]["line"], 2);
 }
+
+#[test]
+fn trace_gen_goal_witnesses_and_projection_corpus_issues_37_39() {
+    let d = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        d.path().join("deliver.spock"),
+        r#"
+struct State {
+    delivered: Set<Int>,
+    last: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { delivered: {}, last: 0 }
+    }
+
+    action deliver(self, item: Int) -> State {
+        require !(item in self.delivered);
+        State { delivered: self.delivered | {item}, last: item }
+    }
+
+    action next(self) -> State {
+        any item in 0..3 {
+            self.deliver(item)
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.delivered.len() == 3
+    }
+
+    fn final_item(self) -> Int {
+        self.last
+    }
+}
+
+model deliver {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#,
+    )
+    .expect("write spec");
+
+    // Issue #37: enumerate all 3! = 6 distinct delivery orders reaching `done`, inputs-only.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "gen",
+            "deliver.spock",
+            "--goal",
+            "done",
+            "--max-depth",
+            "3",
+            "--limit",
+            "10",
+            "--inputs-only",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["mode"], "goal");
+    assert_eq!(v["status"], "exhausted");
+    assert_eq!(v["truncated_by"], serde_json::Value::Null);
+    assert_eq!(v["inputs_only"], serde_json::json!(true));
+    assert_eq!(v["count"], serde_json::json!(6));
+    let witnesses = v["witnesses"].as_array().unwrap();
+    assert_eq!(witnesses.len(), 6);
+    for w in witnesses {
+        assert!(w.get("events").is_none(), "inputs_only must omit predicted state events: {w}");
+        let ndjson = w["ndjson"].as_str().unwrap();
+        assert!(
+            !ndjson.contains("\"state\""),
+            "ndjson must omit state in inputs_only mode: {ndjson}"
+        );
+        assert_eq!(w["inputs"].as_array().unwrap().len(), 3);
+    }
+
+    // Issue #39: collect one shortest replayable behavior per reachable value of `final_item`
+    // at `done` (values 0, 1, 2 -> 3 witnesses), and verify one replays cleanly in `spock trace`.
+    let out_dir = d.path().join("corpus");
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "gen",
+            "deliver.spock",
+            "--goal",
+            "done",
+            "--project",
+            "final_item",
+            "--max-depth",
+            "3",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["mode"], "goal_project");
+    assert_eq!(v["status"], "exhausted");
+    assert_eq!(v["count"], serde_json::json!(3));
+    let mut projs: Vec<i64> = v["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["projection"].as_i64().unwrap())
+        .collect();
+    projs.sort();
+    assert_eq!(projs, vec![0, 1, 2]);
+
+    // Every written witness trace file must validate cleanly against the model.
+    let (code, check) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "deliver.spock",
+            out_dir.join("witness-001.ndjson").to_str().unwrap(),
+            out_dir.join("witness-002.ndjson").to_str().unwrap(),
+            out_dir.join("witness-003.ndjson").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{check}");
+    assert_eq!(check["ok"], serde_json::json!(true));
+}

@@ -20,7 +20,8 @@ use spock_cli::daemon::{
     protocol::{TraceCheckParams, TraceCheckResult, TraceGenParams, TraceGenResult},
 };
 use spock_engine::trace::{
-    GenerateOptions, GenerateStrategy, Options, Outcome, Session, TerminalStatus,
+    GenerateOptions, GenerateStrategy, Options, Outcome, Session, TerminalStatus, WitnessOptions,
+    collect_witnesses,
 };
 use spock_report::{Sources, TraceFile, json as report_json, json::TraceCoverage};
 
@@ -168,9 +169,28 @@ pub struct TraceGenArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// Maximum explored states budget for `bfs`.
+    /// Maximum explored states budget for `bfs` and witness/projection search.
     #[arg(long, default_value_t = 100_000)]
     max_states: usize,
+    /// Named `fn(self) -> bool` reachability goal predicate (issue #37). Without `--project`,
+    /// enumerates all distinct bounded `(action, args)` input programs reaching `goal`; with
+    /// `--project`, restricts projection collection to states where `goal` holds.
+    #[arg(long, value_name = "FN")]
+    goal: Option<String>,
+    /// Named `fn(self) -> T` finite projection function (issue #39). Collects one shortest
+    /// replayable behavior per distinct reachable value of `project`.
+    #[arg(long, value_name = "FN")]
+    project: Option<String>,
+    /// Maximum action depth for `--goal` / `--project` witness search (defaults to `--steps`).
+    #[arg(long, value_name = "N")]
+    max_depth: Option<usize>,
+    /// Maximum number of distinct witnesses to collect for `--goal` / `--project`.
+    #[arg(long, default_value_t = 1024, value_name = "N")]
+    limit: usize,
+    /// Emit only `{"action": ..., "args": [...]}` steps (no predicted `"state"` fields) so
+    /// replay inputs stay separate from real-system observations.
+    #[arg(long)]
+    inputs_only: bool,
     /// Include `#field` ghost state fields in generated trace events.
     #[arg(long)]
     include_ghost: bool,
@@ -664,10 +684,13 @@ fn run_check_many(args: TraceCheckArgs) -> ExitCode {
 // ---------------------------------------------------------------------------
 
 fn run_gen(args: TraceGenArgs) -> ExitCode {
+    if args.goal.is_some() || args.project.is_some() {
+        return run_witness_gen(args);
+    }
     let color = !args.json && in_color(&std::io::stderr());
 
-    // Try `spock daemon` if running or `--daemon`.
-    let daemon_res: Option<TraceGenResult> = if !args.no_daemon {
+    // Try `spock daemon` if running or `--daemon` (bypass for local-only `--inputs-only`).
+    let daemon_res: Option<TraceGenResult> = if !args.no_daemon && !args.inputs_only {
         let socket = args.socket.clone().unwrap_or_else(default_socket_path);
         let client_opt = if args.daemon {
             match Client::connect_or_start(Some(&socket)) {
@@ -746,11 +769,25 @@ fn run_gen(args: TraceGenArgs) -> ExitCode {
             };
             let mut traces = Vec::with_capacity(generated.traces.len());
             for t in &generated.traces {
-                let events: Vec<Value> = t
-                    .states
-                    .iter()
-                    .map(|st| report_json::trace_event_json(&program, st, args.include_ghost))
-                    .collect();
+                let events: Vec<Value> = if args.inputs_only {
+                    t.states
+                        .iter()
+                        .filter_map(|st| {
+                            let aid = st.action?;
+                            let name = program
+                                .actions
+                                .get(aid.index())
+                                .map(|a| a.name.as_str())
+                                .unwrap_or("action");
+                            Some(report_json::trace_input_json(&program, name, &st.args))
+                        })
+                        .collect()
+                } else {
+                    t.states
+                        .iter()
+                        .map(|st| report_json::trace_event_json(&program, st, args.include_ghost))
+                        .collect()
+                };
                 let ndjson = events
                     .iter()
                     .map(|ev| serde_json::to_string(ev).expect("event JSON"))
@@ -825,6 +862,159 @@ fn run_gen(args: TraceGenArgs) -> ExitCode {
             for (i, t) in result.traces.iter().enumerate() {
                 println!("--- trace {} ({} events) ---", i + 1, t.events.len());
                 println!("{}", t.ndjson);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_witness_gen(args: TraceGenArgs) -> ExitCode {
+    let color = !args.json && in_color(&std::io::stderr());
+    let (_source, program) =
+        match load_with_root(&args.spec, args.model.as_deref(), args.root.as_deref(), color) {
+            Ok(loaded) => loaded,
+            Err(not) => {
+                eprint!("{}", not.text);
+                return ExitCode::from(SPEC_ERROR);
+            }
+        };
+    let max_depth = args.max_depth.unwrap_or(args.steps as usize);
+    let opts = WitnessOptions {
+        goal: args.goal.clone(),
+        project: args.project.clone(),
+        max_depth,
+        limit: args.limit,
+        max_states: args.max_states,
+    };
+    let report = match collect_witnesses(&program, &opts) {
+        Ok(r) => r,
+        Err(Outcome::Error { message, .. }) => {
+            eprintln!("spock trace gen: {message}");
+            return ExitCode::from(SPEC_ERROR);
+        }
+        Err(other) => {
+            eprintln!("spock trace gen: {other:?}");
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+
+    let mode = match (args.goal.is_some(), args.project.is_some()) {
+        (true, true) => "goal_project",
+        (true, false) => "goal",
+        (false, true) => "project",
+        (false, false) => unreachable!(),
+    };
+
+    let mut witnesses_json = Vec::with_capacity(report.witnesses.len());
+    let mut ndjsons = Vec::with_capacity(report.witnesses.len());
+    for w in &report.witnesses {
+        let inputs: Vec<Value> = w
+            .inputs
+            .iter()
+            .map(|inp| report_json::trace_input_json(&program, &inp.action_name, &inp.args))
+            .collect();
+        let events: Vec<Value> = if args.inputs_only {
+            inputs.clone()
+        } else {
+            w.states
+                .iter()
+                .map(|st| report_json::trace_event_json(&program, st, args.include_ghost))
+                .collect()
+        };
+        let ndjson = events
+            .iter()
+            .map(|ev| serde_json::to_string(ev).expect("event JSON"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let projection = w.projection.as_ref().map(|v| report_json::value_json(&program, v));
+        let mut obj = serde_json::Map::new();
+        if let Some(proj) = projection {
+            obj.insert("projection".into(), proj);
+        }
+        obj.insert("depth".into(), Value::from(w.depth));
+        obj.insert("inputs".into(), Value::Array(inputs));
+        if !args.inputs_only {
+            obj.insert("events".into(), Value::Array(events));
+        }
+        obj.insert("ndjson".into(), Value::String(ndjson.clone()));
+        witnesses_json.push(Value::Object(obj));
+        ndjsons.push(ndjson);
+    }
+
+    if let Some(out) = &args.out {
+        if ndjsons.len() == 1 && !out.is_dir() {
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Err(err) = fs::write(out, format!("{}\n", ndjsons[0])) {
+                eprintln!("spock trace gen: failed to write {}: {err}", out.display());
+                return ExitCode::from(SPEC_ERROR);
+            }
+        } else {
+            if let Err(err) = fs::create_dir_all(out) {
+                eprintln!("spock trace gen: failed to create {}: {err}", out.display());
+                return ExitCode::from(SPEC_ERROR);
+            }
+            for (i, body) in ndjsons.iter().enumerate() {
+                let file = out.join(format!("witness-{:03}.ndjson", i + 1));
+                if let Err(err) = fs::write(&file, format!("{body}\n")) {
+                    eprintln!("spock trace gen: failed to write {}: {err}", file.display());
+                    return ExitCode::from(SPEC_ERROR);
+                }
+            }
+        }
+    }
+
+    if args.json {
+        let payload = serde_json::json!({
+            "spec": args.spec,
+            "model": program.model.name,
+            "mode": mode,
+            "goal": report.goal,
+            "project": report.project,
+            "status": report.status,
+            "truncated_by": report.truncated_by,
+            "inputs_only": args.inputs_only,
+            "max_depth": max_depth,
+            "limit": opts.limit,
+            "max_states": opts.max_states,
+            "explored_states": report.explored_states,
+            "explored_paths": report.explored_paths,
+            "count": report.witnesses.len(),
+            "elapsed_ms": report.elapsed.as_secs_f64() * 1000.0,
+            "witnesses": witnesses_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).expect("witness JSON"));
+    } else {
+        let trunc = match report.truncated_by {
+            Some(why) => format!(", truncated_by={why:?}"),
+            None => String::new(),
+        };
+        println!(
+            "collected {} witness(es) for {} [{}] (mode={}, status={:?}{}, states={}, paths={}, {:.1}ms)",
+            report.witnesses.len(),
+            args.spec,
+            program.model.name,
+            mode,
+            report.status,
+            trunc,
+            report.explored_states,
+            report.explored_paths,
+            report.elapsed.as_secs_f64() * 1000.0,
+        );
+        if let Some(out) = &args.out {
+            println!("  wrote to {}", out.display());
+        } else {
+            for (i, w) in report.witnesses.iter().enumerate() {
+                let proj_label = w
+                    .projection
+                    .as_ref()
+                    .map(|v| format!(" projection={}", report_json::value_json(&program, v)))
+                    .unwrap_or_default();
+                println!("--- witness {} (depth={}{}) ---", i + 1, w.depth, proj_label);
+                println!("{}", ndjsons[i]);
             }
         }
     }

@@ -685,6 +685,8 @@ pub(crate) struct Compiled {
     pub terminal: Option<Predicate>,
     /// Static ample-set candidates for safety + deadlock BFS POR (`Options::por`).
     pub por_candidates: Vec<PorCandidate>,
+    /// Extra state predicates/projections compiled on demand (e.g. witness `--goal` / `--project`).
+    pub extra: Vec<Predicate>,
 }
 
 impl Compiled {

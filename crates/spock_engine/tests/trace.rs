@@ -1863,3 +1863,270 @@ fn max_hidden_matches_brute_force_oracle_and_session_rollback() {
     assert_eq!(session.push(&trace.events[3]), Ok(1));
     assert_eq!(session.matched(), 4);
 }
+
+#[test]
+fn witnesses_enumerate_all_24_delivery_orders_and_budgets_issue_37() {
+    use spock_engine::trace::{TruncatedBy, WitnessOptions, WitnessStatus, collect_witnesses_on};
+
+    const DELIVERIES: &str = r#"
+struct State {
+    delivered: Set<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { delivered: {} }
+    }
+
+    action deliver(self, item: Int) -> State {
+        require !(item in self.delivered);
+        Self { delivered: self.delivered | {item} }
+    }
+
+    action next(self) -> State {
+        any item in 0..4 {
+            self.deliver(item)
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.delivered.len() == 4
+    }
+
+    fn impossible(self) -> Bool {
+        self.delivered.len() > 4
+    }
+}
+
+model deliveries {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+    let program = load(DELIVERIES, "deliveries");
+
+    for backend in [spock_engine::Backend::MachineCode, spock_engine::Backend::Vm] {
+        // All 4! = 24 delivery orders share the exact same terminal state `{0,1,2,3}` yet must
+        // all be returned as distinct `(action, args)` witnesses and marked `Exhausted`.
+        let rep = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("done".into()),
+                project: None,
+                max_depth: 4,
+                limit: 24,
+                max_states: 1000,
+            },
+            backend,
+        )
+        .expect("witnesses collect");
+        assert_eq!(rep.status, WitnessStatus::Exhausted, "backend={backend:?}");
+        assert_eq!(rep.truncated_by, None);
+        assert_eq!(rep.witnesses.len(), 24);
+        let mut orders = std::collections::BTreeSet::new();
+        for w in &rep.witnesses {
+            assert_eq!(w.depth, 4);
+            assert_eq!(w.inputs.len(), 4);
+            let order: Vec<i64> = w
+                .inputs
+                .iter()
+                .map(|inp| match inp.args.as_slice() {
+                    [spock_engine::Value::Int(n)] => *n,
+                    other => panic!("unexpected args: {other:?}"),
+                })
+                .collect();
+            assert!(orders.insert(order), "duplicate input order returned");
+        }
+        assert_eq!(orders.len(), 24);
+
+        // Capped by `limit`: returns 10 witnesses and explicitly reports `Truncated(Limit)`.
+        let capped = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("done".into()),
+                project: None,
+                max_depth: 4,
+                limit: 10,
+                max_states: 1000,
+            },
+            backend,
+        )
+        .expect("capped witnesses collect");
+        assert_eq!(capped.status, WitnessStatus::Truncated);
+        assert_eq!(capped.truncated_by, Some(TruncatedBy::Limit));
+        assert_eq!(capped.witnesses.len(), 10);
+
+        // Capped by `max_depth = 3`: depth-3 non-goal nodes still have successors -> Truncated(MaxDepth).
+        let shallow = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("done".into()),
+                project: None,
+                max_depth: 3,
+                limit: 100,
+                max_states: 1000,
+            },
+            backend,
+        )
+        .expect("shallow witnesses collect");
+        assert_eq!(shallow.status, WitnessStatus::Truncated);
+        assert_eq!(shallow.truncated_by, Some(TruncatedBy::MaxDepth));
+        assert!(shallow.witnesses.is_empty());
+
+        // Impossible goal with full depth 4: all depth-4 paths terminate -> Unreachable.
+        let unreach = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("impossible".into()),
+                project: None,
+                max_depth: 4,
+                limit: 100,
+                max_states: 1000,
+            },
+            backend,
+        )
+        .expect("unreachable goal collects");
+        assert_eq!(unreach.status, WitnessStatus::Unreachable);
+        assert_eq!(unreach.truncated_by, None);
+        assert!(unreach.witnesses.is_empty());
+    }
+}
+
+#[test]
+fn witnesses_collect_one_shortest_behavior_per_projection_value_issue_39() {
+    use spock_engine::trace::{TruncatedBy, WitnessOptions, WitnessStatus, collect_witnesses_on};
+
+    const WINDOW: &str = r#"
+struct State {
+    step: Int,
+    val: Int,
+    saw_drop: Bool,
+    saw_repeat: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { step: 0, val: 0, saw_drop: false, saw_repeat: false }
+    }
+
+    action set(self, next_val: Int) -> State {
+        require self.step < 3;
+        State {
+            step: self.step + 1,
+            val: next_val,
+            saw_drop: self.saw_drop || next_val < self.val,
+            saw_repeat: self.saw_repeat || next_val == self.val,
+        }
+    }
+
+    action next(self) -> State {
+        any v in 0..3 {
+            self.set(v)
+        }
+    }
+
+    fn finished(self) -> Bool {
+        self.step == 3
+    }
+
+    fn bucket(self) -> Int {
+        self.val * 4 + (if self.saw_drop { 2 } else { 0 }) + (if self.saw_repeat { 1 } else { 0 })
+    }
+
+    fn never(self) -> Bool {
+        self.step > 3
+    }
+}
+
+model window {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+    let program = load(WINDOW, "window");
+
+    for backend in [spock_engine::Backend::MachineCode, spock_engine::Backend::Vm] {
+        // Exhaustive projection over finished states: every reachable bucket gets exactly one
+        // shortest replayable behavior and status is `Exhausted`.
+        let rep = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("finished".into()),
+                project: Some("bucket".into()),
+                max_depth: 3,
+                limit: 32,
+                max_states: 5000,
+            },
+            backend,
+        )
+        .expect("projection witnesses collect");
+        assert_eq!(rep.status, WitnessStatus::Exhausted, "backend={backend:?}");
+        assert_eq!(rep.truncated_by, None);
+        assert!(
+            rep.witnesses.len() >= 8,
+            "expected multiple reachable buckets, got {}",
+            rep.witnesses.len()
+        );
+
+        let mut buckets = std::collections::BTreeSet::new();
+        for w in &rep.witnesses {
+            let Some(spock_engine::Value::Int(b)) = w.projection else {
+                panic!("expected int projection, got {:?}", w.projection);
+            };
+            assert!(buckets.insert(b), "duplicate projection value {b}");
+            assert_eq!(w.depth, 3);
+            assert_eq!(w.inputs.len(), 3);
+        }
+
+        // Budget truncation by `limit`:
+        let lim = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("finished".into()),
+                project: Some("bucket".into()),
+                max_depth: 3,
+                limit: 2,
+                max_states: 5000,
+            },
+            backend,
+        )
+        .expect("limit projection");
+        assert_eq!(lim.status, WitnessStatus::Truncated);
+        assert_eq!(lim.truncated_by, Some(TruncatedBy::Limit));
+        assert_eq!(lim.witnesses.len(), 2);
+
+        // Budget truncation by `max_states`:
+        let ms = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: None,
+                project: Some("bucket".into()),
+                max_depth: 3,
+                limit: 32,
+                max_states: 2,
+            },
+            backend,
+        )
+        .expect("max_states projection");
+        assert_eq!(ms.status, WitnessStatus::Truncated);
+        assert_eq!(ms.truncated_by, Some(TruncatedBy::MaxStates));
+
+        // Unreachable goal with projection:
+        let unreach = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("never".into()),
+                project: Some("bucket".into()),
+                max_depth: 3,
+                limit: 32,
+                max_states: 5000,
+            },
+            backend,
+        )
+        .expect("unreachable projection");
+        assert_eq!(unreach.status, WitnessStatus::Unreachable);
+        assert!(unreach.witnesses.is_empty());
+    }
+}

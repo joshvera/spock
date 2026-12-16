@@ -486,7 +486,7 @@ post-state; never use model predictions as observations.
 | `spock test [PATHS]` | discovers and runs `test name { .. }` blocks (`mode = dst` WASI/native DST or `mode = drive` + `ddmin`) |
 | `spock test --list --json` | lists discovered `test` blocks without running them |
 | `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) emitted by your test suite against a model |
-| `spock trace gen FILE` | generates concrete valid NDJSON traces (`--strategy coverage\|random\|bfs`) |
+| `spock trace gen FILE` | generates concrete valid NDJSON traces (`--strategy coverage\|random\|bfs`), or enumerates bounded reachability/projection witnesses (`--goal FN`, `--project FN`, `--max-depth N`, `--limit N`, `--inputs-only`) |
 | `spock lint [PATHS...]` | finds modeling bugs and state-space bloat, with concrete fixes and verification hints |
 | `spock migrate FILE.tla [FILE.cfg]` | migrates a TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`) spec into typed `.spock` |
 | `spock fmt [PATHS...]` | formats files/directories recursively; defaults to `./spec`, including helper libraries |

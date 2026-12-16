@@ -20,13 +20,15 @@ use std::{
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use spock_ir::{Action, ActionId, Event, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind};
+use spock_ir::{
+    Action, ActionId, Event, FnId, Local, Program, Seen, Span, Trace, Ty, Type, TypeDefKind,
+};
 
 use crate::{
     Backend,
     clock::Instant,
     code::{Arg, Compiled, Fields, Site},
-    compile::compile,
+    compile::{compile, compile_with_extra},
     layout::Domain,
     order::cmp,
     properties,
@@ -114,6 +116,89 @@ pub struct GenerateReport {
     pub covered_actions: Vec<String>,
     pub total_leaf_actions: usize,
     pub distinct_states: usize,
+    pub elapsed: Duration,
+}
+
+/// Termination status of [`collect_witnesses`] (issues #37, #39).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WitnessStatus {
+    /// Bounded search explored every reachable path/state without hitting any budget, and found
+    /// at least one witness.
+    Exhausted,
+    /// Search stopped early because a budget (`limit`, `max_states`, or `max_depth`) was hit.
+    Truncated,
+    /// Search explored the entire reachable space without hitting any budget and found no state
+    /// satisfying the goal.
+    Unreachable,
+}
+
+/// Which budget caused [`WitnessStatus::Truncated`] (issues #37, #39).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncatedBy {
+    Limit,
+    MaxStates,
+    MaxDepth,
+}
+
+/// Options for bounded reachability witness enumeration (`#37`) and finite goal projection
+/// collection (`#39`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessOptions {
+    /// Optional boolean `fn(self) -> bool` reachability predicate.
+    /// - Without `project`: enumerates every distinct `(action, args)` input sequence reaching
+    ///   a state where `goal` holds (not collapsing distinct histories with the same state).
+    /// - With `project`: restricts projection collection to states where `goal` holds.
+    pub goal: Option<String>,
+    /// Optional `fn(self) -> T` projection function. Collects one shortest replayable behavior
+    /// per distinct reachable value of `project`.
+    pub project: Option<String>,
+    /// Maximum action depth from an initial state.
+    pub max_depth: usize,
+    /// Maximum number of witnesses to collect.
+    pub limit: usize,
+    /// Maximum explored nodes (paths in goal-only mode, distinct states in projection mode).
+    pub max_states: usize,
+}
+
+impl Default for WitnessOptions {
+    fn default() -> Self {
+        Self { goal: None, project: None, max_depth: 25, limit: 1024, max_states: 100_000 }
+    }
+}
+
+/// One replayable `(action, args)` step in a collected witness, without predicted model state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessInput {
+    pub action: ActionId,
+    pub action_name: String,
+    pub args: Vec<Value>,
+}
+
+/// A single collected witness behavior (issues #37, #39).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessCase {
+    /// Decoded value of `project(final_state)` when `project` was requested.
+    pub projection: Option<Value>,
+    /// Number of action steps in this behavior (`states.len() - 1`).
+    pub depth: usize,
+    /// Full replayable state sequence (`[init, step_1, ..., final]`).
+    pub states: Vec<State>,
+    /// Ordered visible `(action, args)` input program, free of model state.
+    pub inputs: Vec<WitnessInput>,
+}
+
+/// Result of [`collect_witnesses`] (issues #37, #39).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessReport {
+    pub status: WitnessStatus,
+    pub truncated_by: Option<TruncatedBy>,
+    pub goal: Option<String>,
+    pub project: Option<String>,
+    pub witnesses: Vec<WitnessCase>,
+    pub explored_states: usize,
+    pub explored_paths: usize,
     pub elapsed: Duration,
 }
 
@@ -468,8 +553,7 @@ fn run(
         Ok(opened) => opened,
         Err(outcome) => return failure(started, outcome),
     };
-    // One heap and one pair of machines for the whole trace, where a session's `push` makes
-    // them for each event.
+    // One heap and one pair of machines for the whole trace.
     let mut machines = Machines::new(model);
     // Every event is read before any is matched: an event the check can't read is reported
     // whatever comes before it.
@@ -498,6 +582,440 @@ fn run(
     };
     let outcome = Outcome::Matches { behavior: progress.behavior(model) };
     progress.report(started, outcome, terminal)
+}
+
+/// Enumerates bounded reachability witnesses (`--goal`, issue #37) or collects one shortest
+/// replayable behavior per reachable value of a finite projection (`--project`, issue #39).
+pub fn collect_witnesses(
+    program: &Program,
+    opts: &WitnessOptions,
+) -> Result<WitnessReport, Outcome> {
+    collect_witnesses_on(program, opts, Backend::default())
+}
+
+/// Like [`collect_witnesses`], running on the given [`Backend`].
+pub fn collect_witnesses_on(
+    program: &Program,
+    opts: &WitnessOptions,
+    backend: Backend,
+) -> Result<WitnessReport, Outcome> {
+    let started = Instant::now();
+    threads::on_session_stack(|| collect_witnesses_here(program, opts, started, backend))
+        .unwrap_or_else(|no| Err(no_stack(no, None)))
+}
+
+fn resolve_state_fn(
+    program: &Program,
+    query: &str,
+    flag: &str,
+    require_bool: bool,
+) -> Result<(FnId, Ty), Outcome> {
+    let error = |message: String, span: Option<Span>| Outcome::Error {
+        message,
+        span,
+        at: None,
+        behavior: Vec::new(),
+    };
+    let state_name = &program.types[program.state.index()].name;
+    let qualified = format!("{state_name}::{query}");
+    let found =
+        program.fns.iter().enumerate().find(|(_, f)| f.name == query || f.name == qualified);
+    let Some((idx, f)) = found else {
+        let candidates: Vec<&str> = program
+            .fns
+            .iter()
+            .filter(|f| {
+                f.params == 1
+                    && f.locals
+                        .first()
+                        .is_some_and(|l| *program.ty(l.ty) == Type::Def(program.state))
+                    && (!require_bool || *program.ty(f.ret) == Type::Bool)
+            })
+            .map(|f| f.name.strip_prefix(&format!("{state_name}::")).unwrap_or(f.name.as_str()))
+            .take(8)
+            .collect();
+        let hint = if candidates.is_empty() {
+            String::new()
+        } else {
+            format!(" (available: {})", candidates.join(", "))
+        };
+        return Err(error(format!("{flag} `{query}` not found in model{hint}"), None));
+    };
+    if f.params != 1
+        || !f.locals.first().is_some_and(|l| *program.ty(l.ty) == Type::Def(program.state))
+    {
+        return Err(error(
+            format!(
+                "{flag} `{query}` must take only `self: {state_name}` (got {} parameters)",
+                f.params
+            ),
+            Some(f.span),
+        ));
+    }
+    if require_bool && *program.ty(f.ret) != Type::Bool {
+        return Err(error(format!("{flag} `{query}` must return `bool`"), Some(f.span)));
+    }
+    Ok((FnId(idx as u32), f.ret))
+}
+
+fn collect_witnesses_here(
+    program: &Program,
+    opts: &WitnessOptions,
+    started: Instant,
+    backend: Backend,
+) -> Result<WitnessReport, Outcome> {
+    let error = |message: String, span: Option<Span>| Outcome::Error {
+        message,
+        span,
+        at: None,
+        behavior: Vec::new(),
+    };
+    if opts.goal.is_none() && opts.project.is_none() {
+        return Err(error("witness collection requires --goal and/or --project".into(), None));
+    }
+    if program.probability_model().map_err(|message| error(message, Some(program.model.span)))? {
+        return Err(error(
+            "witness collection does not support random models; run `spock check` instead".into(),
+            Some(program.model.span),
+        ));
+    }
+    let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
+    let (program, initial) = (lowered.program.into_owned(), lowered.initial);
+
+    let goal_spec = opts
+        .goal
+        .as_deref()
+        .map(|name| resolve_state_fn(&program, name, "--goal", true))
+        .transpose()?;
+    let proj_spec = opts
+        .project
+        .as_deref()
+        .map(|name| resolve_state_fn(&program, name, "--project", false))
+        .transpose()?;
+
+    let mut extra_fns = Vec::new();
+    let goal_extra_idx = goal_spec.map(|(fid, _)| {
+        let i = extra_fns.len();
+        extra_fns.push(fid);
+        i
+    });
+    let proj_extra_idx = proj_spec.map(|(fid, _)| {
+        let i = extra_fns.len();
+        extra_fns.push(fid);
+        i
+    });
+
+    let store = Store::try_new_with_chunk(SESSION_LOG2, 1, SESSION_FIRST_CHUNK)
+        .map_err(|no| error(no.to_string(), None))?;
+    let mut heap = Heap::new(store.writer(0));
+    let compiled = match compile_with_extra(&program, &initial, &extra_fns, &mut heap, backend) {
+        Ok(compiled) => compiled,
+        Err(err) => return Err(error(err.message, err.span)),
+    };
+    let mut steps = vec![false; program.actions.len()];
+    for site in &compiled.code.sites {
+        steps[site.action as usize] = true;
+    }
+    let mut hidden = vec![false; program.actions.len()];
+    for action in &program.model.hidden {
+        if !steps[action.index()] {
+            let name = &program.actions[action.index()].name;
+            let message = format!("hidden lists {name}, which {NAMES_NO_STEP}");
+            return Err(error(message, Some(program.model.span)));
+        }
+        hidden[action.index()] = true;
+    }
+    let mut vm = Vm::new(&compiled.code, compiled.vars);
+    for assumption in &compiled.assumptions {
+        match vm.holds(&mut heap, &assumption.entry, &[], None) {
+            Ok(true) => {}
+            Ok(false) => {
+                let message = format!("the assumption {} doesn't hold", assumption.name);
+                return Err(error(message, None));
+            }
+            Err(err) => {
+                let message = format!("evaluating {}: {}", assumption.name, err.message);
+                return Err(error(message, err.span));
+            }
+        }
+    }
+    drop(vm);
+    drop(heap);
+
+    let any_hidden = hidden.iter().any(|&h| h);
+    let model = Model {
+        program,
+        store,
+        compiled,
+        steps,
+        hidden,
+        any_hidden,
+        max_states: opts.max_states.max(1),
+        max_hidden: None,
+    };
+    let mut machines = Machines::new(&model);
+
+    struct Node {
+        slots: Vec<Word>,
+        parent: Option<usize>,
+        /// `(site, action, args)` that led from `parent` to this node.
+        step: Option<(u32, u32, Vec<Word>)>,
+        depth: usize,
+    }
+
+    let build_witness =
+        |arena: &[Node], leaf_idx: usize, projection: Option<Value>| -> WitnessCase {
+            let mut chain = Vec::new();
+            let mut cur = Some(leaf_idx);
+            while let Some(id) = cur {
+                chain.push(id);
+                cur = arena[id].parent;
+            }
+            chain.reverse();
+            let mut states = Vec::with_capacity(chain.len());
+            let mut inputs = Vec::with_capacity(chain.len().saturating_sub(1));
+            for &id in &chain {
+                let node = &arena[id];
+                let via = node.step.as_ref().map(|(site, _, args)| {
+                    (*site, args.as_slice(), arena[node.parent.unwrap()].slots.as_slice())
+                });
+                let st = model.decode_state(&node.slots, via);
+                if let Some((_, action_raw, _)) = &node.step
+                    && !model.hidden[*action_raw as usize]
+                {
+                    let action_name = model
+                        .program
+                        .actions
+                        .get(*action_raw as usize)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| format!("action_{action_raw}"));
+                    inputs.push(WitnessInput {
+                        action: ActionId(*action_raw),
+                        action_name,
+                        args: st.args.clone(),
+                    });
+                }
+                states.push(st);
+            }
+            let depth = states.len().saturating_sub(1);
+            WitnessCase { projection, depth, states, inputs }
+        };
+
+    let build_input_key = |arena: &[Node], leaf_idx: usize| -> Vec<(u32, Vec<Word>)> {
+        let mut key = Vec::new();
+        let mut cur = Some(leaf_idx);
+        while let Some(id) = cur {
+            if let Some((_, action_raw, ref args)) = arena[id].step
+                && !model.hidden[action_raw as usize]
+            {
+                key.push((action_raw, args.clone()));
+            }
+            cur = arena[id].parent;
+        }
+        key.reverse();
+        key
+    };
+
+    let eval_goal = |machines: &mut Machines<'_>, slots: &[Word]| -> Result<bool, Outcome> {
+        let Some(idx) = goal_extra_idx else {
+            return Ok(true);
+        };
+        let pred = &model.compiled.extra[idx];
+        machines
+            .checks
+            .holds(&mut machines.heap, &pred.entry, slots, None)
+            .map_err(|e| error(format!("evaluating {}: {}", pred.name, e.message), e.span))
+    };
+
+    let eval_project = |machines: &mut Machines<'_>, slots: &[Word]| -> Result<Word, Outcome> {
+        let idx = proj_extra_idx.expect("project index");
+        let pred = &model.compiled.extra[idx];
+        machines
+            .checks
+            .eval(&mut machines.heap, &pred.entry, slots)
+            .map_err(|e| error(format!("evaluating {}: {}", pred.name, e.message), e.span))
+    };
+
+    let limit = opts.limit.max(1);
+    let max_states = opts.max_states.max(1);
+    let inits = model.initial_slots(&mut machines, max_states.saturating_add(1))?;
+
+    let mut arena: Vec<Node> = Vec::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut witnesses: Vec<WitnessCase> = Vec::new();
+    let mut truncated_by: Option<TruncatedBy> = None;
+    let mut hit_max_depth = false;
+    let mut distinct_states: FxHashSet<Box<[Word]>> = FxHashSet::default();
+
+    if let Some((_, proj_ret_ty)) = proj_spec {
+        // Projection mode (#39): state-deduplicated shortest-path BFS collecting one shortest
+        // replayable behavior per distinct reachable value of `project(state)` (filtered by
+        // `goal(state)` when `--goal` is also given).
+        let mut seen_projections: FxHashSet<Word> = FxHashSet::default();
+
+        for init in inits {
+            if !distinct_states.insert(Box::from(init.as_slice())) {
+                continue;
+            }
+            if arena.len() >= max_states {
+                truncated_by = Some(TruncatedBy::MaxStates);
+                break;
+            }
+            let id = arena.len();
+            arena.push(Node { slots: init, parent: None, step: None, depth: 0 });
+            if eval_goal(&mut machines, &arena[id].slots)? {
+                let pval = eval_project(&mut machines, &arena[id].slots)?;
+                if !seen_projections.contains(&pval) {
+                    if witnesses.len() >= limit {
+                        truncated_by = Some(TruncatedBy::Limit);
+                        break;
+                    }
+                    seen_projections.insert(pval);
+                    let decoded = decode(&model.program, &model.store, pval, proj_ret_ty);
+                    witnesses.push(build_witness(&arena, id, Some(decoded)));
+                }
+            }
+            queue.push_back(id);
+        }
+
+        'bfs_proj: while truncated_by.is_none()
+            && let Some(id) = queue.pop_front()
+        {
+            let depth = arena[id].depth;
+            let cur = arena[id].slots.clone();
+            let succs = model.next_succs(&mut machines, &cur, usize::MAX, true)?;
+            for s in succs {
+                if distinct_states.contains(s.slots.as_slice()) {
+                    continue;
+                }
+                if depth >= opts.max_depth {
+                    hit_max_depth = true;
+                    continue;
+                }
+                if arena.len() >= max_states {
+                    truncated_by = Some(TruncatedBy::MaxStates);
+                    break 'bfs_proj;
+                }
+                distinct_states.insert(Box::from(s.slots.as_slice()));
+                let child_id = arena.len();
+                arena.push(Node {
+                    slots: s.slots,
+                    parent: Some(id),
+                    step: Some((s.site, s.action, s.args)),
+                    depth: depth + 1,
+                });
+                if eval_goal(&mut machines, &arena[child_id].slots)? {
+                    let pval = eval_project(&mut machines, &arena[child_id].slots)?;
+                    if !seen_projections.contains(&pval) {
+                        if witnesses.len() >= limit {
+                            truncated_by = Some(TruncatedBy::Limit);
+                            break 'bfs_proj;
+                        }
+                        seen_projections.insert(pval);
+                        let decoded = decode(&model.program, &model.store, pval, proj_ret_ty);
+                        witnesses.push(build_witness(&arena, child_id, Some(decoded)));
+                    }
+                }
+                queue.push_back(child_id);
+            }
+        }
+    } else {
+        // Goal witness enumeration mode (#37): path-sensitive BFS enumerating all distinct
+        // ordered `(action, args)` input sequences reaching `goal(state)` within `max_depth`.
+        let mut seen_programs: FxHashSet<Vec<(u32, Vec<Word>)>> = FxHashSet::default();
+
+        for init in inits {
+            distinct_states.insert(Box::from(init.as_slice()));
+            if arena.len() >= max_states {
+                truncated_by = Some(TruncatedBy::MaxStates);
+                break;
+            }
+            let id = arena.len();
+            arena.push(Node { slots: init, parent: None, step: None, depth: 0 });
+            if eval_goal(&mut machines, &arena[id].slots)? {
+                let key = build_input_key(&arena, id);
+                if !seen_programs.contains(&key) {
+                    if witnesses.len() >= limit {
+                        truncated_by = Some(TruncatedBy::Limit);
+                        break;
+                    }
+                    seen_programs.insert(key);
+                    witnesses.push(build_witness(&arena, id, None));
+                }
+                // Stop expanding a path once it hits the goal (minimal prefix).
+            } else {
+                queue.push_back(id);
+            }
+        }
+
+        'bfs_goal: while truncated_by.is_none()
+            && let Some(id) = queue.pop_front()
+        {
+            let depth = arena[id].depth;
+            let cur = arena[id].slots.clone();
+            if depth >= opts.max_depth {
+                // Probe whether any step exists beyond `max_depth` so Exhausted vs Truncated(MaxDepth) is exact.
+                let probe = model.next_succs(&mut machines, &cur, 1, true)?;
+                if !probe.is_empty() {
+                    hit_max_depth = true;
+                }
+                continue;
+            }
+            let succs = model.next_succs(&mut machines, &cur, usize::MAX, true)?;
+            let mut local_dedup: FxHashSet<(u32, Vec<Word>, Vec<Word>)> = FxHashSet::default();
+            for s in succs {
+                if !local_dedup.insert((s.action, s.args.clone(), s.slots.clone())) {
+                    continue;
+                }
+                distinct_states.insert(Box::from(s.slots.as_slice()));
+                if arena.len() >= max_states {
+                    truncated_by = Some(TruncatedBy::MaxStates);
+                    break 'bfs_goal;
+                }
+                let child_id = arena.len();
+                arena.push(Node {
+                    slots: s.slots,
+                    parent: Some(id),
+                    step: Some((s.site, s.action, s.args)),
+                    depth: depth + 1,
+                });
+                if eval_goal(&mut machines, &arena[child_id].slots)? {
+                    let key = build_input_key(&arena, child_id);
+                    if !seen_programs.contains(&key) {
+                        if witnesses.len() >= limit {
+                            truncated_by = Some(TruncatedBy::Limit);
+                            break 'bfs_goal;
+                        }
+                        seen_programs.insert(key);
+                        witnesses.push(build_witness(&arena, child_id, None));
+                    }
+                } else {
+                    queue.push_back(child_id);
+                }
+            }
+        }
+    }
+
+    let (status, truncated_by) = if let Some(why) = truncated_by {
+        (WitnessStatus::Truncated, Some(why))
+    } else if hit_max_depth {
+        (WitnessStatus::Truncated, Some(TruncatedBy::MaxDepth))
+    } else if witnesses.is_empty() {
+        (WitnessStatus::Unreachable, None)
+    } else {
+        (WitnessStatus::Exhausted, None)
+    };
+
+    Ok(WitnessReport {
+        status,
+        truncated_by,
+        goal: opts.goal.clone(),
+        project: opts.project.clone(),
+        witnesses,
+        explored_states: distinct_states.len(),
+        explored_paths: arena.len(),
+        elapsed: started.elapsed(),
+    })
 }
 
 /// A trace checked as it grows (RFD0011). A system pushes each event as it happens, its first
