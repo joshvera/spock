@@ -523,14 +523,31 @@ impl<'a> Lowerer<'a> {
         let mut bound_id: Option<TypeId> = None;
         let mut bound_key: Option<String> = None;
 
+        // A short selector can match several monomorphizations of one struct.
+        // Choosing the first would silently check the same implementation twice.
+        let named_impl = |name: &str, at: Span| -> R<Option<TraitImpl<'a>>> {
+            let mut candidates =
+                matched.iter().filter(|(imp, short, _)| imp.ty_key == name || short == name);
+            let found = candidates.next();
+            if candidates.next().is_some() {
+                return err(
+                    at,
+                    format!(
+                        "ambiguous implementation {name} for {inst_key}; specify its type arguments"
+                    ),
+                );
+            }
+            Ok(found.map(|(imp, _, _)| imp.clone()))
+        };
+
         if let Some((target, pin_span)) = pinned_target {
             // Accept either full `Bag<Node, Token>` or short `Bag` (when `Bag` is generic).
             let found = if let TypeExprKind::Path(p, pargs) = &target.kind
                 && pargs.is_empty()
                 && let short = self.in_unit(0, |this| Ok(this.qualify(p)))?
-                && let Some((imp, _, _)) = matched.iter().find(|(_, sk, _)| *sk == short)
+                && let Some(imp) = named_impl(&short, pin_span)?
             {
-                Some(imp.clone())
+                Some(imp)
             } else {
                 let target_ty = self.in_unit(0, |this| this.ty(target))?;
                 let Type::Def(tid) = *self.program.ty(target_ty) else {
@@ -550,10 +567,7 @@ impl<'a> Lowerer<'a> {
             bound_id = Some(found.ty_id);
             bound_key = Some(found.ty_key);
         } else if let Some(impl_name) = name_binding {
-            let found = matched
-                .iter()
-                .find(|(imp, sk, _)| imp.ty_key == impl_name || *sk == impl_name)
-                .map(|(i, _, _)| i.clone());
+            let found = named_impl(&impl_name, span)?;
             let Some(found) = found else {
                 let avail: Vec<&str> = matched.iter().map(|(i, _, _)| i.ty_key.as_str()).collect();
                 return err(

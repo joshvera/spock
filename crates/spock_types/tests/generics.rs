@@ -595,3 +595,38 @@ model m { init = S::init; next = S::next; }
     assert_eq!(names, ["m[Slot<Seq<(Int, Bool)>>=Any]"]);
     ok_model(&different, &names[0]);
 }
+
+#[test]
+fn a_short_impl_name_must_not_select_the_first_specialization_twice() {
+    let src = r#"
+trait Store<M> { action init() -> Self; fn ok(self) -> Bool; }
+struct Mem<T> { item: T }
+impl Store<Int> for Mem<Bool> {
+    action init() -> Self { Mem { item: true } }
+    fn ok(self) -> Bool { true }
+}
+impl Store<Int> for Mem<Int> {
+    action init() -> Self { Mem { item: 0 } }
+    fn ok(self) -> Bool { false }
+}
+struct S { db: any Store<Int> }
+impl S {
+    action init() -> S { let db: any Store<Int> = Store::init(); S { db } }
+    action next(self) -> S { self }
+    fn ok(self) -> Bool { self.db.ok() }
+}
+model m { init = S::init; next = S::next; invariants = [S::ok]; }
+"#;
+    let file = parse(src).unwrap();
+    let names = models(&file);
+    assert_eq!(names, ["m[Store<Int>=Mem<Bool>]", "m[Store<Int>=Mem<Int>]"]);
+    for (name, expected) in names.iter().zip(["Mem<Bool>", "Mem<Int>"]) {
+        let p = ok_model(src, name);
+        assert_eq!(p.show(p.state_fields()[0].ty), expected);
+    }
+    let err = lower(&file, "test.spock", Some("m[Store<Int>=Mem]")).unwrap_err();
+    assert!(err.iter().any(|d| d.message.contains("ambiguous implementation Mem")));
+    let pinned = src.replace("model m {", "model m { type Store<Int> = Mem;");
+    assert!(fail(&pinned).contains("ambiguous implementation Mem"));
+    ok(&pinned.replace("= Mem;", "= Mem<Int>;"));
+}

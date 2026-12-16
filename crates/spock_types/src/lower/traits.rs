@@ -224,6 +224,49 @@ struct TypeLabels {
 }
 
 impl TypeLabels {
+    fn display(&self, base: &str, args: &[LabelId]) -> String {
+        if args.is_empty() {
+            return base.to_owned();
+        }
+        let labels: Vec<_> = args.iter().map(|&id| self.render(id)).collect();
+        format!("{base}<{}>", labels.join(", "))
+    }
+
+    // Keep the short name when it uniquely identifies a specialization.
+    fn implementation_name(
+        &mut self,
+        units: &[Unit<'_>],
+        unit: usize,
+        imp: &ast::ImplItem,
+        subst: &HashMap<String, LabelId>,
+    ) -> String {
+        let key = format!("{}{}", units[unit].prefix, imp.ty.text);
+        let args: Vec<_> = imp
+            .ty_args
+            .iter()
+            .map(|arg| {
+                let written = self.intern(units, unit, arg, subst);
+                self.resolve(units, written)
+            })
+            .collect();
+        self.display(&key, &args)
+    }
+
+    fn render(&self, id: LabelId) -> String {
+        let list = |args: &[LabelId]| {
+            args.iter().map(|&arg| self.render(arg)).collect::<Vec<_>>().join(", ")
+        };
+        crate::grow_stack(|| match &self.nodes[id.0] {
+            Label::Named(name, args) if args.is_empty() => name.clone(),
+            Label::Named(name, args) => format!("{name}<{}>", list(args)),
+            Label::BitVec(written, _) => written.clone(),
+            Label::Tuple(items) => format!("({})", list(items)),
+            Label::Function(params, ret) => {
+                format!("fn({}) -> {}", list(params), self.render(*ret))
+            }
+        })
+    }
+
     fn intern(
         &mut self,
         units: &[Unit<'_>],
@@ -426,18 +469,28 @@ fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
                         names.resolve(units, written)
                     })
                     .collect();
-                let matching: Vec<String> = impls_by_trait
-                    .get(&base)
-                    .map(|list| {
-                        list.iter()
-                            .filter(|(iu, imp, _)| {
-                                impl_substitution(units, &mut names, *iu, imp, &arg_labels)
-                                    .is_some()
-                            })
-                            .map(|(_, _, ty_key)| ty_key.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                // A short name is sufficient only among the implementations of
+                // this particular instance. Keep the impl substitution for collisions.
+                let mut matches = Vec::new();
+                let mut counts = HashMap::new();
+                for (iu, imp, key) in impls_by_trait.get(&base).into_iter().flatten() {
+                    if let Some(subst) = impl_substitution(units, &mut names, *iu, imp, &arg_labels)
+                    {
+                        *counts.entry(key).or_insert(0usize) += 1;
+                        matches.push((*iu, *imp, key, subst));
+                    }
+                }
+                let mut matching = Vec::new();
+                for (unit, imp, key, subst) in matches {
+                    let choice = if counts.get(key) == Some(&1) {
+                        key.clone()
+                    } else {
+                        names.implementation_name(units, unit, imp, &subst)
+                    };
+                    if !matching.contains(&choice) {
+                        matching.push(choice);
+                    }
+                }
                 (disp, matching)
             })
             .collect();
