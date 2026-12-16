@@ -69,11 +69,12 @@ fn permutation_sizes(program: &Program) -> Vec<Option<usize>> {
         let TypeDefKind::Atoms(atoms) = &program.def(*id).kind else {
             unreachable!("spock_ir validates that symmetry lists atom types");
         };
-        // A singleton has only the identity. Exclude it before classifying slots
-        // so the comparison prefix never walks values just for its sake.
-        if atoms.len() != 1 {
-            sizes[id.index()] = Some(atoms.len());
+        // Skip exactly the singleton identity before classifying comparison slots.
+        // Keep the existing treatment of empty domains.
+        if atoms.len() == 1 {
+            continue;
         }
+        sizes[id.index()] = Some(atoms.len());
     }
     sizes
 }
@@ -220,6 +221,7 @@ impl Mentions {
     fn new(program: &Program, sizes: &[Option<usize>]) -> Mentions {
         let mut m = Mentions { defs: sizes.iter().map(Option::is_some).collect() };
         // Types refer to each other and to themselves, so this grows until nothing changes.
+        // For conservative evaluator checks, of_model must keep singleton sizes here.
         loop {
             let mut changed = false;
             for (i, def) in program.types.iter().enumerate() {
@@ -776,7 +778,11 @@ mod tests {
         let source = std::fs::read_to_string(path).unwrap();
         let load = |text: &str| spock_types::load(path, text, Some("small")).unwrap();
         let full = load(&source);
-        let reduced = load(&source.replace("[Replica, Write, Read]", "[Replica]"));
+        let reduced_src =
+            source.replace("symmetry = [Replica, Write, Read];", "symmetry = [Replica];");
+        assert_ne!(reduced_src, source);
+        let reduced = load(&reduced_src);
+        assert_ne!(full.model.symmetry, reduced.model.symmetry);
         let sizes = permutation_sizes(&full);
         assert_eq!(sizes, permutation_sizes(&reduced));
         assert_eq!(group(&sizes).count(), 6);
@@ -788,7 +794,9 @@ mod tests {
         }
 
         // A second read adds a real swap, including inside compound values.
-        let pair = load(&source.replace("type Read = {r1};", "type Read = {r1, r2};"));
+        let pair_src = source.replace("type Read = {r1};", "type Read = {r1, r2};");
+        assert_ne!(pair_src, source);
+        let pair = load(&pair_src);
         let sizes = permutation_sizes(&pair);
         assert_eq!(group(&sizes).count(), 12);
         let pending = pair.state_fields().iter().find(|f| f.name == "pending").unwrap();
