@@ -57,7 +57,12 @@ impl BuildId {
 
     #[cfg(unix)]
     fn resolve_binary_path(dladdr_path: Option<&std::path::Path>) -> Option<PathBuf> {
-        std::path::absolute(dladdr_path?).ok()
+        match dladdr_path {
+            Some(path) => std::path::absolute(path).ok(),
+            // Statically linked Unix executables (such as Linux musl release binaries) stub
+            // `dladdr` to return 0; with no dynamic loader, the code is in `current_exe()`.
+            None => std::path::absolute(std::env::current_exe().ok()?).ok(),
+        }
     }
 
     /// The file this code was loaded from: a napi `.node` library, or the executable.
