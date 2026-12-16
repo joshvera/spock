@@ -622,7 +622,7 @@ export function Portal() {
 
             <div className="px-6 py-3.5 border-t border-[var(--spock-hair)] bg-[var(--spock-paper)] flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] text-[var(--spock-ink-3)] flex items-center gap-1.5">
-                <LockKeyIcon size={12} className="text-rose-600 shrink-0" />
+                <LockKeyIcon size={12} className="text-rose-600 dark:text-rose-400 shrink-0" />
                 <span>Security bugs always go to Private Advisories.</span>
               </span>
               <div className="flex items-center gap-2">
@@ -872,7 +872,7 @@ export function Portal() {
                 <div className="space-y-4">
                   {me.advisories.length > 0 && (
                     <div className="rounded-lg border border-rose-200 dark:border-rose-800/60 overflow-hidden">
-                      <div className="px-4 py-2.5 border-b border-rose-200/70 bg-rose-50/50 dark:bg-rose-950/20 text-xs font-semibold text-rose-900 dark:text-rose-200">
+                      <div className="px-4 py-2.5 border-b border-rose-200/70 dark:border-rose-800/50 bg-rose-50/50 dark:bg-rose-950/30 text-xs font-semibold text-rose-900 dark:text-rose-200">
                         Private Security Advisories ({me.advisories.length})
                       </div>
                       <div className="divide-y divide-[var(--spock-hair)]">
@@ -888,7 +888,7 @@ export function Portal() {
                                 </span>
                                 <LangIcon value={f.ecosystem} size={14} />
                                 <span className="font-semibold">{f.repo}</span>
-                                {f.ghsaId && <span className="text-rose-600">{f.ghsaId}</span>}
+                                {f.ghsaId && <span className="text-rose-600 dark:text-rose-400">{f.ghsaId}</span>}
                               </div>
                               <div className="font-medium">{f.title}</div>
                             </div>
@@ -1152,7 +1152,11 @@ export function Portal() {
                           <LangIcon value={f.ecosystem} size={13} />
                           <span className="truncate font-semibold">{f.repo}</span>
                         </span>
-                        {f.ghsaId && <span className="text-[10px] text-rose-600">{f.ghsaId}</span>}
+                        {f.ghsaId && (
+                          <span className="text-[10px] text-rose-600 dark:text-rose-400">
+                            {f.ghsaId}
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs font-medium line-clamp-2">{f.title}</div>
                     </button>
@@ -1168,7 +1172,7 @@ export function Portal() {
                         <LangIcon value={selectedFinding.ecosystem} size={15} />
                         <span className="font-semibold">{selectedFinding.repo}</span>
                         {selectedFinding.ghsaId && (
-                          <span className="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[11px]">
+                          <span className="px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px]">
                             {selectedFinding.ghsaId}
                           </span>
                         )}
@@ -1177,7 +1181,7 @@ export function Portal() {
                             href={selectedFinding.prUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className="px-1.5 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] hover:underline"
+                            className="px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] hover:underline"
                           >
                             PR #{selectedFinding.githubPrNumber ?? ""}
                           </a>

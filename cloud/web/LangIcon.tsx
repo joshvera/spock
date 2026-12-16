@@ -3,26 +3,40 @@ import {
   siAstro,
   siC,
   siClojure,
+  siCmake,
+  siCoffeescript,
   siCplusplus,
+  siCrystal,
   siCss,
   siDart,
   siDocker,
   siElixir,
+  siElm,
   siErlang,
+  siFsharp,
   siGleam,
   siGnubash,
   siGo,
+  siGraphql,
   siHaskell,
   siHtml5,
   siJavascript,
+  siJson,
+  siJulia,
   siKotlin,
   siLua,
+  siMarkdown,
+  siNim,
   siNixos,
   siOcaml,
   siPerl,
   siPhp,
+  siPurescript,
   siPython,
+  siR,
   siReact,
+  siReason,
+  siRescript,
   siRuby,
   siRust,
   siScala,
@@ -33,6 +47,7 @@ import {
   siTypescript,
   siVuedotjs,
   siWebassembly,
+  siYaml,
   siZig,
 } from "simple-icons";
 
@@ -40,6 +55,17 @@ interface LangMeta {
   id: string;
   label: string;
   icon?: SimpleIcon;
+}
+
+function isVeryDarkHex(hex: string): boolean {
+  const clean = hex.replace(/^#/, "");
+  if (clean.length !== 6) return false;
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  // Relative sRGB luminance proxy; very dark brand fills invert to currentColor for dark-mode legibility.
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum < 0.14;
 }
 
 export function detectLanguage(raw?: string | null): LangMeta | null {
@@ -74,6 +100,9 @@ export function detectLanguage(raw?: string | null): LangMeta | null {
   if (v === "ts" || v === "typescript" || v.endsWith(".ts") || v.endsWith(".tsx")) {
     return { id: "ts", label: "TypeScript", icon: siTypescript };
   }
+  if (v === "coffeescript" || v === "coffee" || v.endsWith(".coffee")) {
+    return { id: "coffeescript", label: "CoffeeScript", icon: siCoffeescript };
+  }
   if (v === "erlang" || v === "erl" || v === "beam" || v === "atomvm" || v.endsWith(".erl")) {
     return { id: "erlang", label: "Erlang", icon: siErlang };
   }
@@ -83,8 +112,20 @@ export function detectLanguage(raw?: string | null): LangMeta | null {
   if (v === "ocaml" || v === "ml" || v.endsWith(".ml") || v.endsWith(".mli")) {
     return { id: "ocaml", label: "OCaml", icon: siOcaml };
   }
+  if (v === "reason" || v === "reasonml" || v.endsWith(".re")) {
+    return { id: "reason", label: "Reason", icon: siReason };
+  }
+  if (v === "rescript" || v.endsWith(".res")) {
+    return { id: "rescript", label: "ReScript", icon: siRescript };
+  }
+  if (v === "purescript" || v.endsWith(".purs")) {
+    return { id: "purescript", label: "PureScript", icon: siPurescript };
+  }
   if (v === "gleam" || v.endsWith(".gleam")) {
     return { id: "gleam", label: "Gleam", icon: siGleam };
+  }
+  if (v === "elm" || v.endsWith(".elm")) {
+    return { id: "elm", label: "Elm", icon: siElm };
   }
   if (v === "wasm" || v === "wasi" || v === "webassembly" || v.endsWith(".wasm") || v.endsWith(".wat")) {
     return { id: "wasm", label: "WebAssembly", icon: siWebassembly };
@@ -106,6 +147,9 @@ export function detectLanguage(raw?: string | null): LangMeta | null {
   }
   if (v === "haskell" || v.endsWith(".hs")) {
     return { id: "haskell", label: "Haskell", icon: siHaskell };
+  }
+  if (v === "f#" || v === "fsharp" || v.endsWith(".fs")) {
+    return { id: "fsharp", label: "F#", icon: siFsharp };
   }
   if (v === "lua" || v.endsWith(".lua")) {
     return { id: "lua", label: "Lua", icon: siLua };
@@ -131,6 +175,18 @@ export function detectLanguage(raw?: string | null): LangMeta | null {
   if (v === "perl" || v.endsWith(".pl")) {
     return { id: "perl", label: "Perl", icon: siPerl };
   }
+  if (v === "r" || v.endsWith(".r")) {
+    return { id: "r", label: "R", icon: siR };
+  }
+  if (v === "julia" || v.endsWith(".jl")) {
+    return { id: "julia", label: "Julia", icon: siJulia };
+  }
+  if (v === "crystal" || v.endsWith(".cr")) {
+    return { id: "crystal", label: "Crystal", icon: siCrystal };
+  }
+  if (v === "nim" || v.endsWith(".nim")) {
+    return { id: "nim", label: "Nim", icon: siNim };
+  }
   if (v === "html" || v === "html5" || v.endsWith(".html")) {
     return { id: "html", label: "HTML", icon: siHtml5 };
   }
@@ -152,11 +208,26 @@ export function detectLanguage(raw?: string | null): LangMeta | null {
   if (v === "dockerfile" || v === "docker") {
     return { id: "docker", label: "Docker", icon: siDocker };
   }
+  if (v === "cmake") {
+    return { id: "cmake", label: "CMake", icon: siCmake };
+  }
   if (v === "hcl" || v === "terraform" || v.endsWith(".tf")) {
     return { id: "terraform", label: "Terraform", icon: siTerraform };
   }
   if (v === "solidity" || v.endsWith(".sol")) {
     return { id: "solidity", label: "Solidity", icon: siSolidity };
+  }
+  if (v === "graphql" || v.endsWith(".graphql") || v.endsWith(".gql")) {
+    return { id: "graphql", label: "GraphQL", icon: siGraphql };
+  }
+  if (v === "markdown" || v === "md" || v.endsWith(".md")) {
+    return { id: "markdown", label: "Markdown", icon: siMarkdown };
+  }
+  if (v === "yaml" || v === "yml" || v.endsWith(".yml") || v.endsWith(".yaml")) {
+    return { id: "yaml", label: "YAML", icon: siYaml };
+  }
+  if (v === "json" || v.endsWith(".json")) {
+    return { id: "json", label: "JSON", icon: siJson };
   }
   return null;
 }
@@ -197,7 +268,7 @@ export function LangIcon({
   }
 
   if (!meta.icon) return null;
-  const fill = meta.icon.hex === "000000" ? "currentColor" : `#${meta.icon.hex}`;
+  const fill = isVeryDarkHex(meta.icon.hex) ? "currentColor" : `#${meta.icon.hex}`;
   return (
     <span className={wrapClass} title={meta.label} aria-label={meta.label}>
       <svg width={size} height={size} viewBox="0 0 24 24" fill={fill} aria-hidden="true">
