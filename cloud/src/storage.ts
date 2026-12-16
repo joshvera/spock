@@ -95,6 +95,11 @@ export interface DeviceTokenRecord {
   readonly deviceName: string;
   readonly createdAt: number;
   readonly revoked: boolean;
+  readonly prefix?: string;
+  readonly scope?: "user" | "operator";
+  readonly githubUserId?: number;
+  readonly allowedRepos?: string[];
+  readonly tokenHash?: string;
 }
 
 export type SnapshotKind = "wasi-state" | "cwasm";
@@ -827,21 +832,59 @@ export class SpockStorage {
   // -------------------------------------------------------------------------
 
   async saveDeviceToken(tokenHash: string, rec: DeviceTokenRecord): Promise<void> {
-    await this.tokens.put(["token", tokenHash], rec as unknown as JsonValue);
+    const full = sanitizeKeystoneJson({ ...rec, tokenHash }) as unknown as JsonValue;
+    const ownerKey =
+      typeof rec.githubUserId === "number" ? `gh:${rec.githubUserId}` : `op:${rec.user}`;
+    await Promise.all([
+      this.tokens.put(["token", tokenHash], full),
+      this.tokens.put(["token_by_user", ownerKey, rec.id], full),
+    ]);
   }
 
   async lookupDeviceToken(
     tokenHash: string,
   ): Promise<{ user: string; email?: string; revoked?: boolean } | null> {
-    const res = await this.tokens.get(["token", tokenHash]);
-    if (!res.found) return null;
-    const rec = asRecord(res.value);
-    if (!rec || typeof rec.user !== "string") return null;
+    const rec = await this.lookupDeviceTokenFull(tokenHash);
+    if (!rec) return null;
     return {
       user: rec.user,
       ...(typeof rec.email === "string" ? { email: rec.email } : {}),
       revoked: Boolean(rec.revoked),
     };
+  }
+
+  async lookupDeviceTokenFull(tokenHash: string): Promise<DeviceTokenRecord | null> {
+    const res = await this.tokens.get(["token", tokenHash]);
+    if (!res.found) return null;
+    const rec = asRecord(res.value);
+    if (!rec || typeof rec.user !== "string") return null;
+    return rec as unknown as DeviceTokenRecord;
+  }
+
+  async listUserTokens(ownerKey: string): Promise<DeviceTokenRecord[]> {
+    const res = await this.tokens.scan(["token_by_user", ownerKey], {
+      limit: 50,
+      direction: "asc",
+    });
+    return res.entries
+      .map((e) => e.value as unknown as DeviceTokenRecord)
+      .filter((t) => t && !t.revoked)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  async revokeUserToken(ownerKey: string, tokenId: string): Promise<boolean> {
+    const res = await this.tokens.get(["token_by_user", ownerKey, tokenId]);
+    if (!res.found || !res.value) return false;
+    const rec = res.value as unknown as DeviceTokenRecord;
+    const updated = sanitizeKeystoneJson({ ...rec, revoked: true }) as unknown as JsonValue;
+    const ops: Promise<unknown>[] = [
+      this.tokens.put(["token_by_user", ownerKey, tokenId], updated),
+    ];
+    if (rec.tokenHash) {
+      ops.push(this.tokens.put(["token", rec.tokenHash], updated));
+    }
+    await Promise.all(ops);
+    return true;
   }
 
   // -------------------------------------------------------------------------

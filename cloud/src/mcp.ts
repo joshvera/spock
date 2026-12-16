@@ -38,6 +38,22 @@ export interface McpHandlerDeps {
   readonly version: string;
   readonly runtimes: readonly string[];
   readonly user: string;
+  readonly scope?: "user" | "operator";
+  readonly allowedRepos?: ReadonlySet<string>;
+  readonly listRepos?: () => Promise<Array<Record<string, unknown>>>;
+  readonly updateRepo?: (input: {
+    repo: string;
+    connected?: boolean;
+    trigger?: "on_push" | "on_release" | "nightly" | "manual";
+    duration_minutes?: number;
+    allow_auto_pr?: boolean;
+    pr_as_draft?: boolean;
+    max_open_prs?: number;
+  }) => Promise<Record<string, unknown>>;
+  readonly scanRepo?: (repo: string) => Promise<Record<string, unknown>>;
+  readonly getFindingReproPrompt?: (id: string) => Promise<Record<string, unknown> | null>;
+  readonly acknowledgeFinding?: (id: string) => Promise<Record<string, unknown> | null>;
+  readonly publishFinding?: (id: string, opts?: { draft?: boolean }) => Promise<Record<string, unknown>>;
   readonly runInlineCommand: (
     kind: "check" | "prove",
     input: {
@@ -429,6 +445,91 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: "spock_repos_list",
+    description:
+      "List repositories accessible to the authenticated user along with connection status, DST schedule, time budget, and auto-PR policy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        connected_only: { type: "boolean", default: false },
+        query: { type: "string", description: "Optional substring filter on owner/repo" },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_repo_connect",
+    description:
+      "Connect or disconnect a repository in Spock Cloud, or update its DST schedule, time budget, and automatic fix PR settings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository full name (owner/repo)" },
+        connected: { type: "boolean", default: true },
+        trigger: { type: "string", enum: ["on_push", "on_release", "nightly", "manual"] },
+        duration_minutes: { type: "integer", minimum: 15, maximum: 240 },
+        allow_auto_pr: { type: "boolean" },
+        pr_as_draft: { type: "boolean" },
+        max_open_prs: { type: "integer", minimum: 1, maximum: 5 },
+      },
+      required: ["repo"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_repo_scan",
+    description:
+      "Start an autonomous background deterministic simulation testing (DST) campaign on a connected repository right now.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository full name (owner/repo)" },
+      },
+      required: ["repo"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_finding_repro_prompt",
+    description:
+      "Mint a short-lived signed git clone URL (if available) and a ready-to-run local reproduction prompt for a verified finding or private security advisory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        finding_id: { type: "string" },
+      },
+      required: ["finding_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_finding_acknowledge",
+    description: "Acknowledge a private security advisory for a repository you maintain.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        finding_id: { type: "string" },
+      },
+      required: ["finding_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_finding_publish",
+    description:
+      "Fail-closed GitHub publisher: routes security findings strictly to Private GHSA Drafts and verified correctness bugs to 2-commit Draft PRs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        finding_id: { type: "string" },
+        draft: { type: "boolean", default: true },
+      },
+      required: ["finding_id"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "spock_cloud_finding_security_triage",
     description:
       "Run Cloudflare Workers AI Clef-2 (@cf/cloudflare/clef-2, zero data retention) on a finding to assess security/private-advisory disclosure need and assign bug category tags (correctness, safety, security, concurrency, reliability, performance, protocol, api).",
@@ -464,14 +565,63 @@ function toolText(value: unknown, isError = false) {
   };
 }
 
+export const USER_SAFE_MCP_TOOL_NAMES = new Set<string>([
+  "spock_cloud_status",
+  "spock_repos_list",
+  "spock_repo_connect",
+  "spock_repo_scan",
+  "spock_cloud_finding_list",
+  "spock_cloud_finding_get",
+  "spock_finding_repro_prompt",
+  "spock_finding_acknowledge",
+  "spock_cloud_campaign_list",
+  "spock_cloud_campaign_status",
+  "spock_cloud_campaign_logs",
+  "spock_cloud_campaign_stop",
+  "spock_cloud_check",
+  "spock_cloud_prove",
+]);
+
+function visibleMcpTools(scope: "user" | "operator") {
+  if (scope === "operator") return MCP_TOOLS;
+  return MCP_TOOLS.filter((t) => USER_SAFE_MCP_TOOL_NAMES.has(t.name));
+}
+
+function repoAllowed(repo: string, allowedRepos?: ReadonlySet<string>): boolean {
+  if (!allowedRepos) return true;
+  return allowedRepos.has(repo.trim().toLowerCase());
+}
+
+function sanitizeCampaignForUser(c: Record<string, unknown>): Record<string, unknown> {
+  const {
+    model: _m,
+    gatewayId: _g,
+    budgetUsd: _b,
+    spentUsd: _s,
+    maxTokens: _mt,
+    maxTokensTotal: _mtt,
+    tokensIn: _ti,
+    tokensOut: _to,
+    reasoningEffort: _re,
+    temperature: _t,
+    topP: _tp,
+    ...rest
+  } = c;
+  return rest;
+}
+
 export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): Promise<Response> {
+  const scope: "user" | "operator" = deps.scope ?? "operator";
+  const tools = visibleMcpTools(scope);
+
   if (request.method === "GET") {
     return new Response(
       JSON.stringify({
         name: "spock-cloud",
         version: deps.version,
         protocol: "mcp-streamable-http",
-        tools: MCP_TOOLS.map((t) => t.name),
+        scope,
+        tools: tools.map((t) => t.name),
       }),
       { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
     );
@@ -511,7 +661,7 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
   }
 
   if (method === "tools/list") {
-    return rpcOk(id, { tools: MCP_TOOLS });
+    return rpcOk(id, { tools });
   }
 
   if (method === "tools/call") {
@@ -521,8 +671,24 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
       typeof params.arguments === "object" && params.arguments !== null ? params.arguments : {}
     ) as Record<string, unknown>;
 
+    if (scope === "user" && !USER_SAFE_MCP_TOOL_NAMES.has(toolName)) {
+      return rpcErr(id, -32601, `tool not available: ${toolName}`);
+    }
+
     try {
       if (toolName === "spock_cloud_status") {
+        if (scope === "user") {
+          return rpcOk(
+            id,
+            toolText({
+              ok: true,
+              version: deps.version,
+              user: deps.user,
+              scope: "user",
+              runtimes: deps.runtimes,
+            }),
+          );
+        }
         const [active, storage, runnerCfg] = await Promise.all([
           deps.storage.listActiveJobs(50),
           deps.storage.storageStats(),
@@ -546,6 +712,97 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
             storage,
           }),
         );
+      }
+
+      if (toolName === "spock_repos_list") {
+        if (!deps.listRepos) {
+          return rpcOk(id, toolText({ error: "repository listing is not configured" }, true));
+        }
+        let repos = await deps.listRepos();
+        if (args.connected_only === true) {
+          repos = repos.filter((r) => r.connected === true);
+        }
+        if (typeof args.query === "string" && args.query.trim()) {
+          const q = args.query.trim().toLowerCase();
+          repos = repos.filter((r) => String(r.repo ?? "").toLowerCase().includes(q));
+        }
+        const limit = Math.min(200, Math.max(1, Number(args.limit ?? 50) || 50));
+        return rpcOk(id, toolText({ count: repos.length, repos: repos.slice(0, limit) }));
+      }
+
+      if (toolName === "spock_repo_connect") {
+        if (!deps.updateRepo) {
+          return rpcOk(id, toolText({ error: "repository configuration is not configured" }, true));
+        }
+        const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+        if (!repo) return rpcOk(id, toolText({ error: "repo is required" }, true));
+        if (!repoAllowed(repo, deps.allowedRepos)) {
+          return rpcOk(id, toolText({ error: `repository not accessible: ${repo}` }, true));
+        }
+        const out = await deps.updateRepo({
+          repo,
+          connected: typeof args.connected === "boolean" ? args.connected : true,
+          trigger:
+            args.trigger === "on_push" ||
+            args.trigger === "on_release" ||
+            args.trigger === "nightly" ||
+            args.trigger === "manual"
+              ? args.trigger
+              : undefined,
+          duration_minutes:
+            typeof args.duration_minutes === "number" ? args.duration_minutes : undefined,
+          allow_auto_pr: typeof args.allow_auto_pr === "boolean" ? args.allow_auto_pr : undefined,
+          pr_as_draft: typeof args.pr_as_draft === "boolean" ? args.pr_as_draft : undefined,
+          max_open_prs: typeof args.max_open_prs === "number" ? args.max_open_prs : undefined,
+        });
+        return rpcOk(id, toolText(out));
+      }
+
+      if (toolName === "spock_repo_scan") {
+        if (!deps.scanRepo) {
+          return rpcOk(id, toolText({ error: "repository DST scanning is not configured" }, true));
+        }
+        const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+        if (!repo) return rpcOk(id, toolText({ error: "repo is required" }, true));
+        if (!repoAllowed(repo, deps.allowedRepos)) {
+          return rpcOk(id, toolText({ error: `repository not accessible: ${repo}` }, true));
+        }
+        const out = await deps.scanRepo(repo);
+        return rpcOk(id, toolText(out));
+      }
+
+      if (toolName === "spock_finding_repro_prompt") {
+        const fid = typeof args.finding_id === "string" ? args.finding_id.trim() : "";
+        if (!fid) return rpcOk(id, toolText({ error: "finding_id is required" }, true));
+        if (!deps.getFindingReproPrompt) {
+          return rpcOk(id, toolText({ error: "repro prompt generation is not configured" }, true));
+        }
+        const out = await deps.getFindingReproPrompt(fid);
+        if (!out) return rpcOk(id, toolText({ error: `finding not found: ${fid}` }, true));
+        return rpcOk(id, toolText(out));
+      }
+
+      if (toolName === "spock_finding_acknowledge") {
+        const fid = typeof args.finding_id === "string" ? args.finding_id.trim() : "";
+        if (!fid) return rpcOk(id, toolText({ error: "finding_id is required" }, true));
+        if (!deps.acknowledgeFinding) {
+          return rpcOk(id, toolText({ error: "advisory acknowledge is not configured" }, true));
+        }
+        const out = await deps.acknowledgeFinding(fid);
+        if (!out) return rpcOk(id, toolText({ error: `finding not found: ${fid}` }, true));
+        return rpcOk(id, toolText(out));
+      }
+
+      if (toolName === "spock_finding_publish") {
+        const fid = typeof args.finding_id === "string" ? args.finding_id.trim() : "";
+        if (!fid) return rpcOk(id, toolText({ error: "finding_id is required" }, true));
+        if (!deps.publishFinding) {
+          return rpcOk(id, toolText({ error: "GitHub publishing is not configured" }, true));
+        }
+        const out = await deps.publishFinding(fid, {
+          draft: typeof args.draft === "boolean" ? args.draft : true,
+        });
+        return rpcOk(id, toolText(out));
       }
 
       if (toolName === "spock_cloud_config_get") {
@@ -650,8 +907,17 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
 
       if (toolName === "spock_cloud_campaign_list") {
         const limit = Math.min(100, Math.max(1, Number(args.limit ?? 25) || 25));
-        const campaigns = await deps.storage.listCampaigns(limit);
-        return rpcOk(id, toolText({ count: campaigns.length, campaigns }));
+        let campaigns = await deps.storage.listCampaigns(deps.allowedRepos ? 150 : limit);
+        if (deps.allowedRepos) {
+          campaigns = campaigns
+            .filter((c) => repoAllowed(c.repo, deps.allowedRepos))
+            .slice(0, limit);
+        }
+        const safe =
+          scope === "user"
+            ? campaigns.map((c) => sanitizeCampaignForUser(c as unknown as Record<string, unknown>))
+            : campaigns;
+        return rpcOk(id, toolText({ count: safe.length, campaigns: safe }));
       }
 
       if (toolName === "spock_cloud_campaign_start") {
@@ -693,6 +959,12 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         }
         const campaignId = typeof args.campaign_id === "string" ? args.campaign_id.trim() : "";
         if (!campaignId) return rpcOk(id, toolText({ error: "campaign_id is required" }, true));
+        if (deps.allowedRepos) {
+          const camp = await deps.storage.getCampaign(campaignId);
+          if (!camp || !repoAllowed(camp.repo, deps.allowedRepos)) {
+            return rpcOk(id, toolText({ error: `campaign '${campaignId}' not found` }, true));
+          }
+        }
         const action =
           args.action === "pause" || args.action === "resume" ? args.action : "stop";
         const out = await deps.controlCampaign(
@@ -709,8 +981,23 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         }
         const campaignId = typeof args.campaign_id === "string" ? args.campaign_id.trim() : "";
         if (!campaignId) return rpcOk(id, toolText({ error: "campaign_id is required" }, true));
+        if (deps.allowedRepos) {
+          const camp = await deps.storage.getCampaign(campaignId);
+          if (!camp || !repoAllowed(camp.repo, deps.allowedRepos)) {
+            return rpcOk(id, toolText({ error: `campaign '${campaignId}' not found` }, true));
+          }
+        }
         const out = await deps.getCampaignStatus(campaignId);
         if (!out) return rpcOk(id, toolText({ error: `campaign '${campaignId}' not found` }, true));
+        if (scope === "user") {
+          const camp = out.campaign && typeof out.campaign === "object"
+            ? sanitizeCampaignForUser(out.campaign as Record<string, unknown>)
+            : out.campaign;
+          const agent = out.agent && typeof out.agent === "object"
+            ? sanitizeCampaignForUser(out.agent as Record<string, unknown>)
+            : out.agent;
+          return rpcOk(id, toolText({ ...out, campaign: camp, agent }));
+        }
         return rpcOk(id, toolText(out));
       }
 
@@ -720,6 +1007,12 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         }
         const campaignId = typeof args.campaign_id === "string" ? args.campaign_id.trim() : "";
         if (!campaignId) return rpcOk(id, toolText({ error: "campaign_id is required" }, true));
+        if (deps.allowedRepos) {
+          const camp = await deps.storage.getCampaign(campaignId);
+          if (!camp || !repoAllowed(camp.repo, deps.allowedRepos)) {
+            return rpcOk(id, toolText({ error: `campaign '${campaignId}' not found` }, true));
+          }
+        }
         const limit = Math.min(400, Math.max(1, Number(args.limit ?? 100) || 100));
         const afterSeq = Math.max(0, Number(args.after_seq ?? 0) || 0);
         const out = await deps.getCampaignLogs(campaignId, limit, afterSeq);
@@ -781,18 +1074,37 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
       if (toolName === "spock_cloud_finding_list") {
         await deps.storage.reapStaleVerifyingFindings().catch(() => undefined);
         const limit = Math.min(100, Math.max(1, Number(args.limit ?? 25) || 25));
-        const findings = await deps.storage.listFindings({
+        let findings = await deps.storage.listFindings({
           status: typeof args.status === "string" ? (args.status as FindingStatus) : undefined,
           repo: typeof args.repo === "string" ? args.repo : undefined,
           campaignId: typeof args.campaign_id === "string" ? args.campaign_id : undefined,
-          limit,
+          limit: deps.allowedRepos ? 200 : limit,
         });
+        if (deps.allowedRepos) {
+          findings = findings
+            .filter(
+              (f) =>
+                repoAllowed(f.repo, deps.allowedRepos) &&
+                (scope === "operator" ||
+                  (f.status !== "rejected" &&
+                    f.status !== "dismissed" &&
+                    f.status !== "pending_verify" &&
+                    f.status !== "verifying")),
+            )
+            .slice(0, limit);
+        }
         return rpcOk(id, toolText({ count: findings.length, findings }));
       }
 
       if (toolName === "spock_cloud_finding_get") {
         const fid = typeof args.finding_id === "string" ? args.finding_id : "";
         if (!fid) return rpcOk(id, toolText({ error: "finding_id is required" }, true));
+        if (deps.allowedRepos) {
+          const f = await deps.storage.getFinding(fid);
+          if (!f || !repoAllowed(f.repo, deps.allowedRepos)) {
+            return rpcOk(id, toolText({ error: `finding not found: ${fid}` }, true));
+          }
+        }
         const detail = deps.getFindingDetail
           ? await deps.getFindingDetail(fid)
           : await deps.storage.getFinding(fid);

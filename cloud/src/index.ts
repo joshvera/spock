@@ -90,6 +90,7 @@ import {
   type CampaignDefaults,
   type CampaignStatus,
   type ConnectedRepoRecord,
+  type DeviceTokenRecord,
   type FindingRecord,
   type FindingSeverity,
   type FindingStatus,
@@ -1458,35 +1459,7 @@ function isPublicPortalOnly(env: Env): boolean {
   return env.SPOCK_PUBLIC_PORTAL === "1" || env.SPOCK_PUBLIC_PORTAL === "true";
 }
 
-// Fail-closed route isolation when deployed in public GitHub Auth mode (`SPOCK_PUBLIC_PORTAL=1`).
-// Serves clean `/auth/*` + user-scoped `/api/*`, blocks internal operator endpoints
-// (`/ws`, `/mcp`, `/admin/api/*`, and any non-user `/api/*`), and keeps `/health` minimal.
-app.use("*", async (c, next) => {
-  if (!isPublicPortalOnly(c.env)) return next();
-  const url = new URL(c.req.url);
-  const path = url.pathname;
-  if (path === "/health") {
-    return c.json({ ok: true, mode: "github", version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0" });
-  }
-  if (path.startsWith("/auth/")) {
-    const forwarded = new Request(url.toString(), c.req.raw);
-    return portalApi.fetch(forwarded, c.env, c.executionCtx);
-  }
-  if (path.startsWith("/api/") || path === "/portal/api/auth/callback") {
-    const stripped =
-      path === "/portal/api/auth/callback" ? "/auth/github/callback" : path.slice("/api".length);
-    const rewrittenUrl = new URL(stripped + url.search, url.origin);
-    const forwarded = new Request(rewrittenUrl.toString(), c.req.raw);
-    return portalApi.fetch(forwarded, c.env, c.executionCtx);
-  }
-  if (path === "/ws" || path === "/mcp" || path.startsWith("/admin/api/")) {
-    return c.json({ error: "not available on public deployment" }, 404);
-  }
-  return next();
-});
-
-// Ensure every unexpected error returns structured JSON instead of plain-text 500.
-app.onError((err, c) => {
+const handleAppError = (err: Error, c: AppContext) => {
   console.error("[spock-cloud] unhandled error:", err);
   const message = err instanceof Error ? err.message : String(err);
   const cause =
@@ -1502,10 +1475,13 @@ app.onError((err, c) => {
     },
     500,
   );
-});
+};
+
+// Ensure every unexpected error returns structured JSON instead of plain-text 500.
+app.onError(handleAppError);
 
 // GitHub App Webhook receiver (HMAC-SHA256 verified via X-Hub-Signature-256; bypasses Access).
-app.post("/webhooks/github", async (c) => {
+async function handleGithubWebhook(c: AppContext) {
   const secret = c.env.GITHUB_WEBHOOK_SECRET?.trim();
   if (!secret) {
     return c.json({ error: "GITHUB_WEBHOOK_SECRET is not configured" }, 503);
@@ -1556,7 +1532,8 @@ app.post("/webhooks/github", async (c) => {
     return c.json({ ok: true, event, repo, pr_number: prNumber, queued: true });
   }
   return c.json({ ok: true, event, ignored: true });
-});
+}
+app.post("/webhooks/github", handleGithubWebhook);
 
 // ---------------------------------------------------------------------------
 // Maintainer Portal API (`/portal/api/*`) — GitHub App OAuth + Repo-Scoped ACL
@@ -1728,18 +1705,14 @@ async function handleAuthLogout(c: AppContext) {
   return res;
 }
 
-// Canonical provider-namespaced auth endpoints (`/auth/github`, `/auth/github/callback`, `/auth/logout`)
-// plus legacy `/auth/login` and `/auth/callback` aliases for seamless OAuth transition.
-portalApi.get("/auth/github", handleGithubLogin);
-portalApi.get("/auth/github/login", handleGithubLogin);
-portalApi.get("/auth/github/callback", handleGithubCallback);
-portalApi.post("/auth/logout", handleAuthLogout);
-portalApi.get("/auth/login", handleGithubLogin);
-portalApi.get("/auth/callback", handleGithubCallback);
+// Provider-namespaced auth sub-router mounted via Hono `.route("/auth", authRouter)`.
+const authRouter = new Hono<AppEnv>();
+authRouter.get("/github", handleGithubLogin);
+authRouter.get("/github/login", handleGithubLogin);
+authRouter.get("/github/callback", handleGithubCallback);
+authRouter.post("/logout", handleAuthLogout);
 
-app.get("/auth/github", handleGithubLogin);
-app.get("/auth/github/callback", handleGithubCallback);
-app.post("/auth/logout", handleAuthLogout);
+app.route("/auth", authRouter);
 
 portalApi.get("/me", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
@@ -1967,6 +1940,378 @@ portalApi.put("/repos", async (c) => {
   return c.json({ saved });
 });
 
+async function triggerRepoScanService(
+  env: Env,
+  storage: SpockStorage,
+  publish: (ev: CloudEvent) => void,
+  opts: {
+    repo: string;
+    defaultBranch?: string;
+    ecosystem?: string;
+    actor: string;
+    attributedTo: string;
+    durationMinutes: number;
+    notePrefix?: string;
+  },
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const repoLower = opts.repo.trim().toLowerCase();
+  const allCampaigns = await storage.listCampaigns(50);
+  const running = allCampaigns.find(
+    (camp) =>
+      camp.repo.toLowerCase() === repoLower &&
+      (camp.status === "active" || camp.status === "running"),
+  );
+  if (running) {
+    return { status: 200, body: { campaign: running, already_running: true } };
+  }
+
+  let ghToken: string | undefined;
+  try {
+    const t = await resolveGithubTokenForRepo(env, opts.repo);
+    ghToken = t.token;
+  } catch {
+    // Public repo fallback without installation token.
+  }
+  const branch = opts.defaultBranch || "main";
+  const commitResp = await fetch(
+    `https://api.github.com/repos/${opts.repo}/commits/${encodeURIComponent(branch)}`,
+    {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": "spock-cloud/0.17",
+        ...(ghToken ? { authorization: `Bearer ${ghToken}` } : {}),
+      },
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+  if (!commitResp.ok) {
+    const hint =
+      commitResp.status === 404
+        ? " (if this is a private repository, install spock-for-github on it first)"
+        : "";
+    return {
+      status: 400,
+      body: {
+        error: `failed to resolve ${opts.repo}@${branch} (HTTP ${commitResp.status})${hint}`,
+      },
+    };
+  }
+  const commitJson = (await commitResp.json()) as { sha?: string };
+  const baseSha = commitJson.sha?.trim() ?? "";
+  if (!GITHUB_SHA_RE.test(baseSha)) {
+    return {
+      status: 502,
+      body: { error: `invalid HEAD sha returned for ${opts.repo}@${branch}` },
+    };
+  }
+
+  const defaults = await storage.getCampaignDefaults();
+  const durationMs = Math.max(15, Math.min(240, Math.round(opts.durationMinutes))) * 60_000;
+  const campaign = await storage.createCampaign({
+    id: crypto.randomUUID(),
+    repo: opts.repo,
+    baseSha,
+    visibility: "public",
+    ecosystem: opts.ecosystem ?? "unknown",
+    durationMs,
+    ...(defaults.budgetUsd !== null ? { budgetUsd: defaults.budgetUsd } : {}),
+    notes: `${opts.notePrefix ?? "DST scan"} triggered by ${opts.attributedTo}`,
+    user: opts.actor,
+    startedBy: opts.actor,
+    attributedTo: opts.attributedTo,
+  });
+  publish({ type: "campaign:created", campaign });
+
+  try {
+    const started = await startCampaignService(env, storage, publish, campaign.id, {
+      budgetUsd: defaults.budgetUsd,
+      maxTokensTotal: defaults.maxTokensTotal,
+      durationMs,
+    });
+    return { status: 201, body: started as unknown as Record<string, unknown> };
+  } catch (err) {
+    await storage.updateCampaign(campaign.id, { status: "cancelled" }).catch(() => undefined);
+    return {
+      status: 400,
+      body: { campaign, error: err instanceof Error ? err.message : String(err) },
+    };
+  }
+}
+
+async function mintPersonalToken(
+  storage: SpockStorage,
+  opts: {
+    user: string;
+    email?: string;
+    label: string;
+    scope: "user" | "operator";
+    githubUserId?: number;
+    allowedRepos?: string[];
+  },
+) {
+  const raw = generateDeviceToken();
+  const tokenHash = await sha256Hex(new TextEncoder().encode(raw));
+  const id = crypto.randomUUID();
+  const prefix = `${raw.slice(0, 12)}…`;
+  const rec: DeviceTokenRecord = {
+    id,
+    user: opts.user,
+    ...(opts.email ? { email: opts.email } : {}),
+    deviceName: opts.label || "MCP Agent",
+    createdAt: Date.now(),
+    revoked: false,
+    prefix,
+    scope: opts.scope,
+    ...(typeof opts.githubUserId === "number" ? { githubUserId: opts.githubUserId } : {}),
+    ...(opts.allowedRepos ? { allowedRepos: opts.allowedRepos } : {}),
+  };
+  await storage.saveDeviceToken(tokenHash, rec);
+  return {
+    token: raw,
+    record: {
+      id: rec.id,
+      label: rec.deviceName,
+      prefix,
+      scope: opts.scope,
+      createdAt: rec.createdAt,
+    },
+  };
+}
+
+async function handlePublicMcpRequest(c: AppContext): Promise<Response> {
+  const authHeader = c.req.header("authorization") ?? "";
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  const rawToken = match?.[1]?.trim() ?? "";
+  if (!rawToken) {
+    return c.json(
+      {
+        error: "missing Authorization: Bearer <token> header; generate an MCP token in Spock Cloud under Onboard your agent",
+      },
+      401,
+      { "WWW-Authenticate": 'Bearer realm="spock-cloud"' },
+    );
+  }
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const tokenHash = await sha256Hex(new TextEncoder().encode(rawToken));
+  const rec = await storage.lookupDeviceTokenFull(tokenHash);
+  if (!rec || rec.revoked) {
+    return c.json({ error: "invalid or revoked MCP bearer token" }, 401, {
+      "WWW-Authenticate": 'Bearer realm="spock-cloud", error="invalid_token"',
+    });
+  }
+  const allowedList = Array.isArray(rec.allowedRepos) ? rec.allowedRepos : [];
+  const allowedSet = new Set(allowedList.map((r) => r.toLowerCase()));
+  const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
+  const identity: AuthIdentity = {
+    user: rec.user,
+    ...(rec.email ? { email: rec.email } : {}),
+    authMode: "device-token",
+  };
+  const ghUserId = typeof rec.githubUserId === "number" ? rec.githubUserId : 0;
+
+  return handleMcpRequest(c.req.raw, {
+    storage,
+    version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0",
+    runtimes: DEFAULT_RUNTIMES,
+    user: rec.user,
+    scope: "user",
+    allowedRepos: allowedSet,
+    listRepos: async () => {
+      const [connected, settings] = await Promise.all([
+        storage.listConnectedRepos(allowedSet),
+        storage.getPortalUserSettings(ghUserId),
+      ]);
+      const byKey = new Map(connected.map((r) => [r.repo.toLowerCase(), r]));
+      return allowedList.map((repo) => {
+        const cfg = byKey.get(repo.toLowerCase());
+        return {
+          repo,
+          connected: cfg?.connected ?? false,
+          trigger: cfg?.trigger ?? settings.defaultTrigger,
+          duration_minutes: cfg?.durationMinutes ?? settings.defaultDurationMinutes,
+          allow_auto_pr: cfg?.allowAutoPr ?? settings.defaultAllowAutoPr,
+          pr_as_draft: cfg?.prAsDraft ?? settings.defaultPrAsDraft,
+          max_open_prs: cfg?.maxOpenPrs ?? settings.defaultMaxOpenPrs,
+        };
+      });
+    },
+    updateRepo: async (input) => {
+      const settings = await storage.getPortalUserSettings(ghUserId);
+      const prev = await storage.getConnectedRepo(input.repo);
+      const idx = input.repo.indexOf("/");
+      const org = idx > 0 ? input.repo.slice(0, idx) : input.repo;
+      const name = idx > 0 ? input.repo.slice(idx + 1) : input.repo;
+      const saved = await storage.upsertConnectedRepo({
+        repo: input.repo,
+        org: prev?.org ?? org,
+        name: prev?.name ?? name,
+        ecosystem: prev?.ecosystem ?? "unknown",
+        role: prev?.role ?? "admin",
+        connected: typeof input.connected === "boolean" ? input.connected : (prev?.connected ?? true),
+        pvrEnabled: prev?.pvrEnabled ?? false,
+        hasSecurityMd: prev?.hasSecurityMd ?? false,
+        trigger: input.trigger ?? prev?.trigger ?? settings.defaultTrigger,
+        durationMinutes:
+          typeof input.duration_minutes === "number"
+            ? Math.max(15, Math.min(240, Math.round(input.duration_minutes)))
+            : (prev?.durationMinutes ?? settings.defaultDurationMinutes),
+        allowAutoPr:
+          typeof input.allow_auto_pr === "boolean"
+            ? input.allow_auto_pr
+            : (prev?.allowAutoPr ?? settings.defaultAllowAutoPr),
+        prAsDraft:
+          typeof input.pr_as_draft === "boolean"
+            ? input.pr_as_draft
+            : (prev?.prAsDraft ?? settings.defaultPrAsDraft),
+        maxOpenPrs:
+          typeof input.max_open_prs === "number"
+            ? Math.max(1, Math.min(5, Math.round(input.max_open_prs)))
+            : (prev?.maxOpenPrs ?? settings.defaultMaxOpenPrs),
+        connectedBy: rec.user,
+        updatedAt: Date.now(),
+      });
+      return { repo: saved };
+    },
+    scanRepo: async (repo) => {
+      const [cfg, settings] = await Promise.all([
+        storage.getConnectedRepo(repo),
+        storage.getPortalUserSettings(ghUserId),
+      ]);
+      if (!cfg?.connected) {
+        throw new Error("connect this repository first (via spock_repo_connect) before starting a DST scan");
+      }
+      const res = await triggerRepoScanService(c.env, storage, publish, {
+        repo,
+        ecosystem: cfg.ecosystem,
+        actor: `mcp:${rec.user}`,
+        attributedTo: `@${rec.user}`,
+        durationMinutes: cfg.durationMinutes ?? settings.defaultDurationMinutes,
+        notePrefix: "MCP DST scan",
+      });
+      if (res.status >= 400) throw new Error(String(res.body.error ?? `HTTP ${res.status}`));
+      return res.body;
+    },
+    getFindingDetail: (id) => getFindingDetailService(c.env, storage, id),
+    getFindingReproPrompt: async (id) => {
+      const detail = await getFindingDetailService(c.env, storage, id);
+      if (!detail || !allowedSet.has(detail.finding.repo.toLowerCase())) return null;
+      let cloneUrl: string | null = null;
+      let expiresAt: string | null = null;
+      if (c.env.FINDING_REPOS && detail.finding.artifactRepo) {
+        try {
+          const minted = await mintFindingReadClone(
+            c.env.FINDING_REPOS,
+            detail.finding.artifactRepo,
+            900,
+          );
+          cloneUrl = minted.cloneUrl;
+          expiresAt = minted.expiresAt;
+        } catch {
+          // ignore
+        }
+      }
+      const prompt = buildAgentReproPrompt({
+        finding: detail.finding,
+        cloneUrl,
+        remote: detail.finding.artifactRemote ?? null,
+        expiresAt,
+      });
+      return { finding_id: id, clone_url: cloneUrl, expires_at: expiresAt, prompt };
+    },
+    acknowledgeFinding: async (id) => {
+      const existing = await storage.getFinding(id);
+      if (!existing || !allowedSet.has(existing.repo.toLowerCase())) return null;
+      const updated = await storage.updateFinding(id, {
+        status: "review",
+        disclosureState: "ghsa_draft",
+        lastReviewSummary: `Acknowledged via MCP by @${rec.user}`,
+      });
+      return { finding: updated ?? existing };
+    },
+    controlCampaign: (id, action, reason) =>
+      controlCampaignService(c.env, storage, publish, id, action, reason),
+    getCampaignStatus: (id) => getCampaignStatusService(c.env, storage, id),
+    getCampaignLogs: (id, limit, afterSeq) => getCampaignLogsService(c.env, id, limit, afterSeq),
+    runInlineCommand: async (kind, input) => {
+      const reqBody =
+        kind === "check"
+          ? ({
+              files: [{ path: input.filename, hash: input.hash }],
+              paths: [input.filename],
+              model: input.model,
+              symbolic: input.symbolic,
+              json: input.json,
+            } satisfies CloudCheckRequest)
+          : ({
+              files: [{ path: input.filename, hash: input.hash }],
+              paths: [input.filename],
+              model: input.model,
+              solver: input.solver,
+              timeout: input.timeout,
+              json: input.json,
+            } satisfies CloudProveRequest);
+      const out = await runCommandInContainer(kind, reqBody, c.env, storage, identity, publish);
+      if (out.status !== 200) {
+        throw new Error(String(out.body.error ?? `command failed (${out.status})`));
+      }
+      return { jobId: out.jobId ?? "", response: out.body as unknown as CommandRunResponse };
+    },
+  });
+}
+
+portalApi.get("/tokens", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const ownerKey = `gh:${resolved.session.githubUserId}`;
+  const tokens = await storage.listUserTokens(ownerKey);
+  return c.json({
+    tokens: tokens.map((t) => ({
+      id: t.id,
+      label: t.deviceName,
+      prefix: t.prefix ?? "spk_…",
+      scope: t.scope ?? "user",
+      createdAt: t.createdAt,
+    })),
+  });
+});
+
+portalApi.post("/tokens", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  let body: { label?: string } = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    // default label
+  }
+  const label =
+    typeof body.label === "string" && body.label.trim()
+      ? body.label.trim().slice(0, 64)
+      : "MCP Agent";
+  const minted = await mintPersonalToken(storage, {
+    user: resolved.session.login,
+    email: resolved.session.email,
+    label,
+    scope: "user",
+    githubUserId: resolved.session.githubUserId,
+    allowedRepos: resolved.session.maintainedRepos.map((r) => r.repo),
+  });
+  return c.json(minted, 201);
+});
+
+portalApi.delete("/tokens/:id", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const id = c.req.param("id") ?? "";
+  const ownerKey = `gh:${resolved.session.githubUserId}`;
+  const ok = await storage.revokeUserToken(ownerKey, id);
+  if (!ok) return c.json({ error: "token not found" }, 404);
+  return c.json({ ok: true });
+});
+
 portalApi.post("/repos/scan", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
@@ -1989,95 +2334,23 @@ portalApi.post("/repos/scan", async (c) => {
   if (!existingRecord?.connected) {
     return c.json({ error: "connect this repository before starting a DST scan" }, 400);
   }
-
-  // Avoid duplicate concurrent campaigns for the same repository.
-  const allCampaigns = await storage.listCampaigns(50);
-  const running = allCampaigns.find(
-    (camp) =>
-      camp.repo.toLowerCase() === repoLower &&
-      (camp.status === "active" || camp.status === "running"),
-  );
-  if (running) {
-    return c.json({ campaign: running, already_running: true }, 200);
-  }
-
-  // Resolve latest default-branch commit SHA via GitHub API (using App token if installed).
-  let ghToken: string | undefined;
-  try {
-    const t = await resolveGithubTokenForRepo(c.env, maintained.repo);
-    ghToken = t.token;
-  } catch {
-    // Public repo fallback without installation token.
-  }
-  const branch = maintained.defaultBranch || "main";
-  const commitResp = await fetch(
-    `https://api.github.com/repos/${maintained.repo}/commits/${encodeURIComponent(branch)}`,
-    {
-      headers: {
-        accept: "application/vnd.github+json",
-        "user-agent": "spock-cloud/0.17",
-        ...(ghToken ? { authorization: `Bearer ${ghToken}` } : {}),
-      },
-      signal: AbortSignal.timeout(15_000),
-    },
-  );
-  if (!commitResp.ok) {
-    const hint =
-      commitResp.status === 404
-        ? " (if this is a private repository, install spock-for-github on it first)"
-        : "";
-    return c.json(
-      { error: `failed to resolve ${maintained.repo}@${branch} (HTTP ${commitResp.status})${hint}` },
-      400,
-    );
-  }
-  const commitJson = (await commitResp.json()) as { sha?: string };
-  const baseSha = commitJson.sha?.trim() ?? "";
-  if (!GITHUB_SHA_RE.test(baseSha)) {
-    return c.json({ error: `invalid HEAD sha returned for ${maintained.repo}@${branch}` }, 502);
-  }
-
-  const [defaults, userSettings] = await Promise.all([
-    storage.getCampaignDefaults(),
-    storage.getPortalUserSettings(resolved.session.githubUserId),
-  ]);
+  const userSettings = await storage.getPortalUserSettings(resolved.session.githubUserId);
   const fallbackMins = existingRecord.durationMinutes ?? userSettings.defaultDurationMinutes ?? 60;
   const requestedMins =
     typeof body.duration_minutes === "number" && Number.isFinite(body.duration_minutes)
       ? Math.max(15, Math.min(240, Math.round(body.duration_minutes)))
       : fallbackMins;
-  const durationMs = requestedMins * 60_000;
   const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
-  const actor = `github:${resolved.session.login}`;
-  const campaign = await storage.createCampaign({
-    id: crypto.randomUUID(),
+  const out = await triggerRepoScanService(c.env, storage, publish, {
     repo: maintained.repo,
-    baseSha,
-    visibility: "public",
+    defaultBranch: maintained.defaultBranch || "main",
     ecosystem: maintained.ecosystem,
-    durationMs,
-    ...(defaults.budgetUsd !== null ? { budgetUsd: defaults.budgetUsd } : {}),
-    notes: `Maintainer Portal DST scan triggered by @${resolved.session.login}`,
-    user: actor,
-    startedBy: actor,
+    actor: `github:${resolved.session.login}`,
     attributedTo: `@${resolved.session.login}`,
+    durationMinutes: requestedMins,
+    notePrefix: "DST scan",
   });
-  publish({ type: "campaign:created", campaign });
-
-  try {
-    const started = await startCampaignService(c.env, storage, publish, campaign.id, {
-      budgetUsd: defaults.budgetUsd,
-      maxTokensTotal: defaults.maxTokensTotal,
-      durationMs,
-    });
-    return c.json(started, 201);
-  } catch (err) {
-    await storage.updateCampaign(campaign.id, { status: "cancelled" }).catch(() => undefined);
-    return c.json(
-      { campaign, error: err instanceof Error ? err.message : String(err) },
-      400,
-    );
-  }
+  return c.json(out.body, out.status as 200 | 201 | 400 | 502);
 });
 
 portalApi.post("/repos/scan/stop", async (c) => {
@@ -2659,6 +2932,81 @@ app.post("/api/findings/:id/acknowledge", async (c) => {
     lastReviewSummary: `Acknowledged by ${identity.user}`,
   });
   return c.json({ finding: updated ?? existing });
+});
+
+app.post("/api/repos/scan", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const publish = c.get("publish");
+  let body: { repo?: string; duration_minutes?: number };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const repo = typeof body.repo === "string" ? body.repo.trim() : "";
+  if (!repo) return c.json({ error: "repo is required" }, 400);
+  const existing = await storage.getConnectedRepo(repo);
+  const settings = await storage.getPortalUserSettings(0);
+  const durationMinutes =
+    typeof body.duration_minutes === "number" && Number.isFinite(body.duration_minutes)
+      ? Math.max(15, Math.min(240, Math.round(body.duration_minutes)))
+      : (existing?.durationMinutes ?? settings.defaultDurationMinutes ?? 60);
+  const out = await triggerRepoScanService(c.env, storage, publish, {
+    repo,
+    ecosystem: existing?.ecosystem ?? "unknown",
+    actor: identity.user,
+    attributedTo: identity.user,
+    durationMinutes,
+    notePrefix: "DST scan",
+  });
+  return c.json(out.body, out.status as 200 | 201 | 400 | 502);
+});
+
+app.get("/api/tokens", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const tokens = await storage.listUserTokens(`op:${identity.user}`);
+  return c.json({
+    tokens: tokens.map((t) => ({
+      id: t.id,
+      label: t.deviceName,
+      prefix: t.prefix ?? "spk_…",
+      scope: t.scope ?? "operator",
+      createdAt: t.createdAt,
+    })),
+  });
+});
+
+app.post("/api/tokens", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  let body: { label?: string } = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    // default label
+  }
+  const label =
+    typeof body.label === "string" && body.label.trim()
+      ? body.label.trim().slice(0, 64)
+      : "MCP Agent";
+  const minted = await mintPersonalToken(storage, {
+    user: identity.user,
+    email: identity.email,
+    label,
+    scope: "operator",
+  });
+  return c.json(minted, 201);
+});
+
+app.delete("/api/tokens/:id", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const id = c.req.param("id") ?? "";
+  const ok = await storage.revokeUserToken(`op:${identity.user}`, id);
+  if (!ok) return c.json({ error: "token not found" }, 404);
+  return c.json({ ok: true });
 });
 async function handlePutConfig(c: AppContext) {
   let body: {
@@ -4350,7 +4698,7 @@ app.get("/api/findings/:id/shepherd", handleGetFindingShepherd);
 app.post("/api/findings/:id/shepherd/poll", handlePollFindingShepherd);
 app.patch("/api/findings/:id", handlePatchFinding);
 
-// Remote Streamable HTTP MCP server.
+// Remote Streamable HTTP MCP server (operator scope under Access / operator device token).
 app.all("/mcp", async (c) => {
   const storage = c.get("storage");
   const identity = c.get("identity");
@@ -4360,6 +4708,132 @@ app.all("/mcp", async (c) => {
     version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0",
     runtimes: DEFAULT_RUNTIMES,
     user: identity.user,
+    scope: "operator",
+    listRepos: async () => {
+      const repos = await storage.listConnectedRepos();
+      return repos.map((r) => ({ ...r }));
+    },
+    updateRepo: async (input) => {
+      const settings = await storage.getPortalUserSettings(0);
+      const prev = await storage.getConnectedRepo(input.repo);
+      const idx = input.repo.indexOf("/");
+      const org = idx > 0 ? input.repo.slice(0, idx) : input.repo;
+      const name = idx > 0 ? input.repo.slice(idx + 1) : input.repo;
+      const saved = await storage.upsertConnectedRepo({
+        repo: input.repo,
+        org: prev?.org ?? org,
+        name: prev?.name ?? name,
+        ecosystem: prev?.ecosystem ?? "unknown",
+        role: prev?.role ?? "admin",
+        connected: typeof input.connected === "boolean" ? input.connected : (prev?.connected ?? true),
+        pvrEnabled: prev?.pvrEnabled ?? false,
+        hasSecurityMd: prev?.hasSecurityMd ?? false,
+        trigger: input.trigger ?? prev?.trigger ?? settings.defaultTrigger,
+        durationMinutes:
+          typeof input.duration_minutes === "number"
+            ? Math.max(15, Math.min(240, Math.round(input.duration_minutes)))
+            : (prev?.durationMinutes ?? settings.defaultDurationMinutes),
+        allowAutoPr:
+          typeof input.allow_auto_pr === "boolean"
+            ? input.allow_auto_pr
+            : (prev?.allowAutoPr ?? settings.defaultAllowAutoPr),
+        prAsDraft:
+          typeof input.pr_as_draft === "boolean"
+            ? input.pr_as_draft
+            : (prev?.prAsDraft ?? settings.defaultPrAsDraft),
+        maxOpenPrs:
+          typeof input.max_open_prs === "number"
+            ? Math.max(1, Math.min(5, Math.round(input.max_open_prs)))
+            : (prev?.maxOpenPrs ?? settings.defaultMaxOpenPrs),
+        connectedBy: identity.user,
+        updatedAt: Date.now(),
+      });
+      return { repo: saved };
+    },
+    scanRepo: async (repo) => {
+      const [cfg, settings] = await Promise.all([
+        storage.getConnectedRepo(repo),
+        storage.getPortalUserSettings(0),
+      ]);
+      const res = await triggerRepoScanService(c.env, storage, publish, {
+        repo,
+        ecosystem: cfg?.ecosystem ?? "unknown",
+        actor: identity.user,
+        attributedTo: identity.user,
+        durationMinutes: cfg?.durationMinutes ?? settings.defaultDurationMinutes,
+        notePrefix: "MCP DST scan",
+      });
+      if (res.status >= 400) throw new Error(String(res.body.error ?? `HTTP ${res.status}`));
+      return res.body;
+    },
+    getFindingReproPrompt: async (id) => {
+      const detail = await getFindingDetailService(c.env, storage, id);
+      if (!detail) return null;
+      let cloneUrl: string | null = null;
+      let expiresAt: string | null = null;
+      if (c.env.FINDING_REPOS && detail.finding.artifactRepo) {
+        try {
+          const minted = await mintFindingReadClone(
+            c.env.FINDING_REPOS,
+            detail.finding.artifactRepo,
+            900,
+          );
+          cloneUrl = minted.cloneUrl;
+          expiresAt = minted.expiresAt;
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        finding_id: id,
+        clone_url: cloneUrl,
+        expires_at: expiresAt,
+        prompt: buildAgentReproPrompt({
+          finding: detail.finding,
+          cloneUrl,
+          remote: detail.finding.artifactRemote ?? null,
+          expiresAt,
+          reproPatch: detail.repro_patch,
+          fixPatch: detail.fix_patch,
+        }),
+      };
+    },
+    acknowledgeFinding: async (id) => {
+      const existing = await storage.getFinding(id);
+      if (!existing) return null;
+      const updated = await storage.updateFinding(id, {
+        status: "review",
+        disclosureState: "ghsa_draft",
+        lastReviewSummary: `Acknowledged via MCP by ${identity.user}`,
+      });
+      return { finding: updated ?? existing };
+    },
+    publishFinding: async (id, opts) => {
+      const detail = await getFindingDetailService(c.env, storage, id);
+      if (!detail) throw new Error(`finding not found: ${id}`);
+      const { token, isAppInstalled } = await resolveGithubTokenForRepo(c.env, detail.finding.repo);
+      const result = await publishFindingToGithub({
+        token,
+        finding: detail.finding,
+        reproPatch: detail.repro_patch,
+        fixPatch: detail.fix_patch,
+        reportMd: detail.report_md,
+        baseBranch: "main",
+        mode: "auto",
+        openIssueFirst: isAppInstalled,
+        draftPr: opts?.draft !== false,
+      });
+      const updated = await storage.updateFinding(id, {
+        ...(result.prUrl ? { status: "pr_opened", prUrl: result.prUrl } : {}),
+        ...(result.issueUrl ? { githubIssueUrl: result.issueUrl } : {}),
+        ...(result.prNumber ? { githubPrNumber: result.prNumber } : {}),
+        ...(result.ghsaId ? { ghsaId: result.ghsaId } : {}),
+        ...(result.ghsaUrl ? { ghsaUrl: result.ghsaUrl } : {}),
+        disclosureState: result.route === "private_advisory" ? "ghsa_draft" : "pr_opened",
+      });
+      if (updated) publish({ type: "finding:updated", finding: updated });
+      return { finding: updated ?? detail.finding, result } as unknown as Record<string, unknown>;
+    },
     uploadArtifact: (input) =>
       storeArtifactBytes(c.env, storage, {
         kind: input.kind,
@@ -4896,8 +5370,7 @@ app.post("/v1/prove", async (c) => {
   return c.json(out.body, out.status as 200);
 });
 
-// Fallback: serve the React + @cloudflare/kumo SPA from Static Assets (with deep-link fallback).
-app.all("*", async (c) => {
+async function serveSpaFallback(c: AppContext) {
   if (c.env.ASSETS) {
     const res = await c.env.ASSETS.fetch(c.req.raw);
     if (res.status === 404 && c.req.method === "GET") {
@@ -4909,10 +5382,35 @@ app.all("*", async (c) => {
     return res;
   }
   return c.json({ error: "not found" }, 404);
-});
+}
+
+// Operator app SPA fallback.
+app.all("*", serveSpaFallback);
+
+// Public GitHub Auth Hono app (`SPOCK_PUBLIC_PORTAL=1`): pure Hono sub-router composition.
+// Only mounts `/health`, `/auth/*`, `/api/*` (user-scoped), `/mcp` (Bearer-token user-scoped),
+// `/webhooks/github`, and static SPA assets — operator routes do not exist on this router.
+const publicApp = new Hono<AppEnv>();
+publicApp.onError(handleAppError);
+publicApp.get("/health", (c) =>
+  c.json({ ok: true, mode: "github", version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0" }),
+);
+publicApp.route("/auth", authRouter);
+publicApp.get("/portal/api/auth/callback", handleGithubCallback); // transition alias for existing GitHub App setting
+publicApp.route("/api", portalApi);
+publicApp.all("/mcp", handlePublicMcpRequest);
+publicApp.post("/webhooks/github", handleGithubWebhook);
+publicApp.all("/api/*", (c) => c.json({ error: "not found" }, 404));
+publicApp.all("/ws", (c) => c.json({ error: "not available on public deployment" }, 404));
+publicApp.all("/admin/api/*", (c) => c.json({ error: "not available on public deployment" }, 404));
+publicApp.all("*", serveSpaFallback);
 
 export default {
-  fetch: app.fetch,
+  fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
+    return isPublicPortalOnly(env)
+      ? publicApp.fetch(request, env, ctx)
+      : app.fetch(request, env, ctx);
+  },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       openStorage(env).reapStaleVerifyingFindings().catch(() => undefined),

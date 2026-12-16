@@ -7,6 +7,7 @@ import {
   ClockIcon,
   CodeIcon,
   CopyIcon,
+  DesktopIcon,
   FileTextIcon,
   GearSixIcon,
   GitBranchIcon,
@@ -22,6 +23,7 @@ import {
   PauseIcon,
   PlayIcon,
   PlusIcon,
+  RobotIcon,
   ShieldCheckIcon,
   ShieldWarningIcon,
   SidebarSimpleIcon,
@@ -32,9 +34,11 @@ import {
   XIcon,
 } from "@phosphor-icons/react";
 import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { useLocation, useSearch } from "wouter";
 import { DiffViewer } from "./DiffViewer.tsx";
 import { LangIcon } from "./LangIcon.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { OnboardAgentView } from "./OnboardAgentView.tsx";
 import {
   OperatorCampaignsView,
   OperatorFindingsView,
@@ -54,8 +58,10 @@ type PortalNav =
   | "repos"
   | "jobs"
   | "playground"
+  | "onboard"
   | "settings"
   | "connect";
+type ThemePreference = "system" | "light" | "dark";
 type DetailTab = "report" | "diff" | "log" | "reproduce";
 type FindingsScope = "all" | "advisories" | "pulls";
 type TriggerMode = "on_push" | "on_release" | "nightly" | "manual";
@@ -204,6 +210,9 @@ function parsePortalLocation(pathname: string, search: string): PortalRoute {
   if (head === "playground") {
     return { basePrefix, nav: "playground", itemId: null, tab, scope, org, q };
   }
+  if (head === "onboard") {
+    return { basePrefix, nav: "onboard", itemId: null, tab, scope, org, q };
+  }
   if (head === "settings") return { basePrefix, nav: "settings", itemId: second, tab, scope, org, q };
   return { basePrefix, nav: "dashboard", itemId: null, tab, scope, org, q };
 }
@@ -317,31 +326,44 @@ const DEFAULT_SETTINGS: PortalUserSettings = {
 };
 
 export function App() {
-  const [mode, setMode] = useState<"light" | "dark">(() => {
-    if (typeof window === "undefined") return "light";
+  const [themePref, setThemePref] = useState<ThemePreference>(() => {
+    if (typeof window === "undefined") return "system";
     const saved = window.localStorage?.getItem("spock-mode");
-    if (saved === "dark" || saved === "light") return saved;
-    if (document.documentElement.dataset.mode === "dark") return "dark";
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    if (saved === "system" || saved === "dark" || saved === "light") return saved;
+    return "system";
   });
+
+  const [systemDark, setSystemDark] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    setSystemDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const mode: "light" | "dark" =
+    themePref === "system" ? (systemDark ? "dark" : "light") : themePref;
+
+  const cycleTheme = useCallback(() => {
+    setThemePref((cur) => (cur === "system" ? "light" : cur === "light" ? "dark" : "system"));
+  }, []);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     return window.localStorage?.getItem("spock-sidebar-collapsed") === "1";
   });
 
-  const [route, setRoute] = useState<PortalRoute>(() =>
-    typeof window !== "undefined"
-      ? parsePortalLocation(window.location.pathname, window.location.search)
-      : {
-          basePrefix: "",
-          nav: "dashboard",
-          itemId: null,
-          tab: "report",
-          scope: "all",
-          org: "all",
-          q: "",
-        },
+  const [locationPath, setLocation] = useLocation();
+  const searchStr = useSearch();
+  const route = useMemo(
+    () => parsePortalLocation(locationPath, searchStr ? `?${searchStr}` : ""),
+    [locationPath, searchStr],
   );
 
   const [loading, setLoading] = useState(true);
@@ -377,11 +399,11 @@ export function App() {
     document.documentElement.dataset.mode = mode;
     document.documentElement.style.colorScheme = mode;
     try {
-      window.localStorage?.setItem("spock-mode", mode);
+      window.localStorage?.setItem("spock-mode", themePref);
     } catch {
       // ignore storage errors
     }
-  }, [mode]);
+  }, [mode, themePref]);
 
   useEffect(() => {
     try {
@@ -404,26 +426,10 @@ export function App() {
       },
     ) => {
       const nextUrl = buildPortalUrl(route.basePrefix, nav, opts);
-      const currentUrl = `${window.location.pathname}${window.location.search}`;
-      if (nextUrl !== currentUrl) {
-        if (opts?.replace) {
-          window.history.replaceState(null, "", nextUrl);
-        } else {
-          window.history.pushState(null, "", nextUrl);
-        }
-      }
-      setRoute(parsePortalLocation(window.location.pathname, window.location.search));
+      setLocation(nextUrl, { replace: Boolean(opts?.replace) });
     },
-    [route.basePrefix],
+    [route.basePrefix, setLocation],
   );
-
-  useEffect(() => {
-    const onPop = () => {
-      setRoute(parsePortalLocation(window.location.pathname, window.location.search));
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -470,15 +476,13 @@ export function App() {
           !hasCampaigns &&
           data.repos.length > 0
         ) {
-          const nextUrl = buildPortalUrl(cur.basePrefix, "connect");
-          window.history.replaceState(null, "", nextUrl);
-          setRoute(parsePortalLocation(window.location.pathname, window.location.search));
+          setLocation(buildPortalUrl(cur.basePrefix, "connect"), { replace: true });
         }
       }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [setLocation]);
 
   useEffect(() => {
     void loadMe(true);
@@ -807,11 +811,17 @@ export function App() {
           </div>
           <button
             type="button"
-            onClick={() => setMode((m) => (m === "light" ? "dark" : "light"))}
+            onClick={cycleTheme}
             className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
-            title="Toggle theme"
+            title={`Theme: ${themePref} (click to cycle)`}
           >
-            {mode === "light" ? <MoonIcon size={13} /> : <SunIcon size={13} />}
+            {themePref === "system" ? (
+              <DesktopIcon size={13} />
+            ) : themePref === "light" ? (
+              <SunIcon size={13} />
+            ) : (
+              <MoonIcon size={13} />
+            )}
           </button>
         </div>
 
@@ -1111,11 +1121,17 @@ export function App() {
             {!sidebarCollapsed && (
               <button
                 type="button"
-                onClick={() => setMode((m) => (m === "light" ? "dark" : "light"))}
+                onClick={cycleTheme}
                 className="p-1 rounded hover:bg-[var(--spock-sidebar-hover)] text-[var(--spock-ink-2)]"
-                title="Toggle theme"
+                title={`Theme: ${themePref} (click to cycle)`}
               >
-                {mode === "light" ? <MoonIcon size={13} /> : <SunIcon size={13} />}
+                {themePref === "system" ? (
+                  <DesktopIcon size={13} />
+                ) : themePref === "light" ? (
+                  <SunIcon size={13} />
+                ) : (
+                  <MoonIcon size={13} />
+                )}
               </button>
             )}
             <button
@@ -1164,16 +1180,40 @@ export function App() {
           })}
         </nav>
 
+        <div className="px-2 pb-2">
+          <a
+            href="/onboard"
+            onClick={(e) => handleLinkClick(e, "onboard")}
+            title={sidebarCollapsed ? "Onboard your agent" : undefined}
+            className={`w-full flex items-center ${
+              sidebarCollapsed ? "justify-center px-0" : "justify-center gap-2 px-2.5"
+            } h-8 rounded-md border text-xs font-medium transition-colors no-underline ${
+              route.nav === "onboard"
+                ? "border-[var(--spock-teal)] bg-[var(--spock-teal)]/10 text-[var(--spock-teal)] font-semibold"
+                : "border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink)] hover:bg-[var(--spock-sidebar-hover)]"
+            }`}
+          >
+            <RobotIcon size={14} className="text-[var(--spock-teal)] shrink-0" />
+            {!sidebarCollapsed && <span className="truncate">Onboard your agent</span>}
+          </a>
+        </div>
+
         <div className="p-2.5 border-t border-[var(--spock-hair)] text-[11px]">
           {sidebarCollapsed ? (
             <div className="flex flex-col items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setMode((m) => (m === "light" ? "dark" : "light"))}
+                onClick={cycleTheme}
                 className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
-                title="Toggle theme"
+                title={`Theme: ${themePref} (click to cycle)`}
               >
-                {mode === "light" ? <MoonIcon size={12} /> : <SunIcon size={12} />}
+                {themePref === "system" ? (
+                  <DesktopIcon size={12} />
+                ) : themePref === "light" ? (
+                  <SunIcon size={12} />
+                ) : (
+                  <MoonIcon size={12} />
+                )}
               </button>
               <button
                 type="button"
@@ -2369,6 +2409,13 @@ export function App() {
         )}
 
         {/* ================================================================= */}
+        {/* ONBOARD YOUR AGENT: /onboard (MCP tokens + setup snippets)        */}
+        {/* ================================================================= */}
+        {route.nav === "onboard" && (
+          <OnboardAgentView operator={isOperator} userLogin={me.user.login} />
+        )}
+
+        {/* ================================================================= */}
         {/* SETTINGS: double-sidebar layout (sidebar | settings menu | view)  */}
         {/* ================================================================= */}
         {route.nav === "settings" && (() => {
@@ -2651,17 +2698,25 @@ export function App() {
                         </div>
                         <div className="flex items-center gap-1.5">
                           <Button
-                            variant={mode === "light" ? "primary" : "secondary"}
+                            variant={themePref === "system" ? "primary" : "secondary"}
                             size="sm"
-                            onClick={() => setMode("light")}
+                            onClick={() => setThemePref("system")}
+                          >
+                            <DesktopIcon size={12} />
+                            <span>System</span>
+                          </Button>
+                          <Button
+                            variant={themePref === "light" ? "primary" : "secondary"}
+                            size="sm"
+                            onClick={() => setThemePref("light")}
                           >
                             <SunIcon size={12} />
                             <span>Light</span>
                           </Button>
                           <Button
-                            variant={mode === "dark" ? "primary" : "secondary"}
+                            variant={themePref === "dark" ? "primary" : "secondary"}
                             size="sm"
-                            onClick={() => setMode("dark")}
+                            onClick={() => setThemePref("dark")}
                           >
                             <MoonIcon size={12} />
                             <span>Dark</span>

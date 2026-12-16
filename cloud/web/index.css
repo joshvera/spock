@@ -115,6 +115,10 @@
     margin: 0;
   }
 
+  html {
+    font-size: 17px;
+  }
+
   .spock-body {
     background: var(--spock-paper);
     color: var(--spock-ink);
