@@ -809,7 +809,6 @@ export class CampaignAgent extends DurableObject<Env> {
         },
         runSpockProve: async (input) => {
           const started = Date.now();
-          const solver = input.solver ?? "native";
           const timeoutSec = Math.max(1, Math.min(60, input.timeoutSec ?? 10));
           if (input.nodeOwnerKey && env.NODE_HUB) {
             const hub = env.NODE_HUB.getByName(input.nodeOwnerKey);
@@ -819,7 +818,12 @@ export class CampaignAgent extends DurableObject<Env> {
               body: JSON.stringify({
                 node_id: input.nodeId ?? "auto",
                 method: "spock_prove",
-                params: { source: input.specSource, model: input.model, solver, timeout: timeoutSec },
+                params: {
+                  source: input.specSource,
+                  model: input.model,
+                  ...(input.solver ? { solver: input.solver } : {}),
+                  timeout: timeoutSec,
+                },
                 timeout_ms: Math.min(120_000, (timeoutSec + 20) * 1000),
               }),
             });
@@ -846,7 +850,7 @@ export class CampaignAgent extends DurableObject<Env> {
               files: [{ path: "campaign_model.spock", hash }],
               paths: ["campaign_model.spock"],
               model: input.model,
-              solver,
+              ...(input.solver ? { solver: input.solver } : {}),
               timeout: timeoutSec,
               json: false,
             },
@@ -2545,7 +2549,10 @@ async function handleInlineProve(
   }
   const source = typeof body.source === "string" ? body.source : "";
   if (!source.trim()) return c.json({ error: "source is required" }, 400);
-  const solver = body.solver === "z3" || body.solver === "cvc5" ? body.solver : "native";
+  const solver =
+    body.solver === "z3" || body.solver === "cvc5" || body.solver === "native"
+      ? body.solver
+      : undefined;
   const timeout =
     typeof body.timeout === "number" && Number.isFinite(body.timeout)
       ? Math.max(1, Math.min(60, Math.round(body.timeout)))
@@ -2566,7 +2573,12 @@ async function handleInlineProve(
       body: JSON.stringify({
         node_id: "auto",
         method: "spock_prove",
-        params: { source, model: body.model || undefined, solver, timeout },
+        params: {
+          source,
+          model: body.model || undefined,
+          ...(solver ? { solver } : {}),
+          timeout,
+        },
         timeout_ms: Math.min(90_000, (timeout + 15) * 1000),
       }),
     });
@@ -2586,14 +2598,14 @@ async function handleInlineProve(
         stdout,
         stderr,
         wall_ms: rpc.wall_ms ?? Date.now() - started,
-        solver,
+        solver: solver ?? "native",
         target: rpc.node_id ? `node:${rpc.node_id}` : "local-node",
         obligations_proved: extractObligationsProved(`${stdout}\n${stderr}`),
       });
     }
   }
 
-  // Fallback: execute `spock prove --solver native` in SpockRunner container.
+  // Fallback: execute `spock prove` (defaults to native solver) in SpockRunner container.
   const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
   const bytes = new TextEncoder().encode(source);
   const hash = await sha256Hex(bytes);
@@ -2604,7 +2616,7 @@ async function handleInlineProve(
       files: [{ path: filename, hash }],
       paths: [filename],
       model: body.model || undefined,
-      solver,
+      ...(solver ? { solver } : {}),
       timeout,
       json: false,
     },
@@ -2623,7 +2635,7 @@ async function handleInlineProve(
       stdout,
       stderr,
       wall_ms: resp.elapsed_ms ?? Date.now() - started,
-      solver,
+      solver: solver ?? "native",
       target: "cloud-runner",
       obligations_proved: extractObligationsProved(`${stdout}\n${stderr}`),
     },

@@ -593,7 +593,7 @@ export const CAMPAIGN_TOOLS = [
     function: {
       name: "run_spock_prove",
       description:
-        "Run inductive SMT verification (`spock prove --solver native`) on a Spock specification to prove invariants over unbounded state spaces or surface Counterexamples-to-Induction (CTIs).",
+        "Run inductive SMT verification (`spock prove`) on a Spock specification to prove invariants over unbounded state spaces or surface Counterexamples-to-Induction (CTIs).",
       parameters: {
         type: "object",
         properties: {
@@ -1391,7 +1391,7 @@ export class CampaignAgentCore {
           await this.appendLog(
             state.campaignId,
             "tool",
-            `run_spock_prove(model=${String(args.model ?? "default")}, solver=native)`,
+            `run_spock_prove(model=${String(args.model ?? "default")})`,
           );
           if (!this.tools.runSpockProve) {
             toolResult = { ok: false, error: "spock prove executor is not configured" };
@@ -1399,7 +1399,6 @@ export class CampaignAgentCore {
             const proveOut = await this.tools.runSpockProve({
               specSource: String(args.spec_source ?? ""),
               model: typeof args.model === "string" ? args.model : undefined,
-              solver: "native",
               timeoutSec: typeof args.timeout_sec === "number" ? args.timeout_sec : 10,
               nodeOwnerKey: state.nodeOwnerKey,
               nodeId: state.nodeId,

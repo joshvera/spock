@@ -277,7 +277,6 @@ export function PlaygroundView({
         body: JSON.stringify({
           filename,
           source,
-          solver: "native",
           ...(model ? { model } : {}),
         }),
       });
@@ -461,7 +460,7 @@ export function PlaygroundView({
             <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-3 space-y-2">
               <div className="flex items-center justify-between text-[11px] font-mono">
                 <span className="font-semibold">
-                  Prove ({proveResult.solver}) · {proveResult.wall_ms.toFixed(0)}ms
+                  Prove · {proveResult.wall_ms.toFixed(0)}ms
                 </span>
                 <Badge variant={proveResult.ok ? "success" : "error"}>
                   {proveResult.ok ? "proved" : "counterexample / failed"}

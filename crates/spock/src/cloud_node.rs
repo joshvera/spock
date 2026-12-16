@@ -277,7 +277,7 @@ fn exec_spock_prove(params: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "missing `source`".to_owned())?;
     let model = params.get("model").and_then(Value::as_str);
-    let solver = params.get("solver").and_then(Value::as_str).unwrap_or("native");
+    let solver = params.get("solver").and_then(Value::as_str);
     let timeout = params.get("timeout").and_then(Value::as_u64).unwrap_or(10).clamp(1, 120);
     let as_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
     let tmp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
@@ -288,11 +288,14 @@ fn exec_spock_prove(params: &Value) -> Result<Value, String> {
     let mut cmd = Command::new(exe);
     cmd.arg("prove")
         .arg("--local")
-        .arg("--solver")
-        .arg(solver)
         .arg("--timeout")
         .arg(timeout.to_string())
         .arg(&spec_path);
+    if let Some(s) = solver
+        && !s.trim().is_empty()
+    {
+        cmd.arg("--solver").arg(s.trim());
+    }
     if as_json {
         cmd.arg("--json");
     }
