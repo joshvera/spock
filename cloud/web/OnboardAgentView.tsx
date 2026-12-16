@@ -26,10 +26,15 @@ const USER_TOOL_GROUPS: ReadonlyArray<{
   tools: ReadonlyArray<{ name: string; desc: string }>;
 }> = [
   {
-    title: "Repositories & DST Campaigns",
+    title: "Repositories",
     tools: [
       { name: "spock_repos_list", desc: "List accessible repositories & DST settings" },
       { name: "spock_repo_connect", desc: "Connect a repo or configure schedule & auto-PR rules" },
+    ],
+  },
+  {
+    title: "DST Campaigns",
+    tools: [
       { name: "spock_repo_scan", desc: "Start an autonomous background DST campaign" },
       { name: "spock_cloud_campaign_list", desc: "List active and recent DST campaigns" },
       { name: "spock_cloud_campaign_status", desc: "Inspect live campaign progress & findings count" },
