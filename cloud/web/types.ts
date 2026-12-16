@@ -116,6 +116,8 @@ export interface FindingRecord {
   reproExitCode?: number;
   fixExitCode?: number;
   suiteExitCode?: number;
+  lintExitCode?: number;
+  dstVerifyExitCode?: number;
   artifactRepo?: string;
   artifactRemote?: string;
   reproFiles: string[];
@@ -123,6 +125,22 @@ export interface FindingRecord {
   r2Prefix: string;
   hasBundle: boolean;
   prUrl?: string;
+  disclosureState?:
+    | "hold"
+    | "private_staging"
+    | "ghsa_draft"
+    | "issue_opened"
+    | "pr_opened"
+    | "review_followup"
+    | "pr_ready"
+    | "merged"
+    | "disclosed";
+  githubIssueUrl?: string;
+  githubPrNumber?: number;
+  ghsaId?: string;
+  ghsaUrl?: string;
+  reviewIterations?: number;
+  lastReviewSummary?: string;
   user: string;
   submittedBy?: string;
   attributedTo?: string;

@@ -53,7 +53,16 @@ export default defineConfig(({ mode }) => {
       triggers: [triggers.scheduled({ schedule: "0 */6 * * *" })],
       assets: {
         notFoundHandling: "single-page-application",
-        runWorkerFirst: ["/health", "/ws", "/v1/*", "/api/*", "/admin/api/*", "/mcp", "/webhooks/*"],
+        runWorkerFirst: [
+          "/health",
+          "/ws",
+          "/v1/*",
+          "/api/*",
+          "/admin/api/*",
+          "/portal/api/*",
+          "/mcp",
+          "/webhooks/*",
+        ],
       },
       observability: {
         enabled: true,

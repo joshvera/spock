@@ -5,6 +5,7 @@
 
 import { constantTimeEqual } from "./protocol.ts";
 import { SPOCK_CLOUD_COAUTHOR_TRAILER, SPOCK_GITHUB_APP_ID } from "./repo_vetting.ts";
+import type { PortalMaintainedRepo } from "./storage.ts";
 
 export interface GithubAppConfig {
   readonly appId: number | string;
@@ -753,4 +754,170 @@ export async function replyToPrFeedback(
     token,
     { method: "POST", fetchImpl, body: { body } },
   );
+}
+
+/** Exchange a GitHub OAuth / GitHub App user-authorization `code` for an access token. */
+export async function exchangeGithubOAuthCode(
+  clientId: string,
+  clientSecret: string,
+  code: string,
+  redirectUri: string,
+  fetchImpl?: typeof fetch,
+): Promise<{ accessToken: string }> {
+  const fn = fetchImpl ?? fetch;
+  const res = await fn("https://github.com/login/oauth/access_token", {
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      "content-type": "application/json",
+      "user-agent": "spock-for-github/0.18",
+    },
+    body: JSON.stringify({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code,
+      redirect_uri: redirectUri,
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const body = (await res.json()) as { access_token?: string; error?: string; error_description?: string };
+  if (!res.ok || !body.access_token) {
+    throw new Error(
+      `GitHub OAuth token exchange failed: ${body.error_description || body.error || res.status}`,
+    );
+  }
+  return { accessToken: body.access_token };
+}
+
+/** Fetch the authenticated GitHub user profile. */
+export async function fetchGithubOAuthUser(
+  userAccessToken: string,
+  fetchImpl?: typeof fetch,
+): Promise<{ id: number; login: string; avatarUrl?: string; email?: string }> {
+  const u = await ghFetch<{ id: number; login: string; avatar_url?: string; email?: string | null }>(
+    "https://api.github.com/user",
+    userAccessToken,
+    { fetchImpl },
+  );
+  return {
+    id: u.id,
+    login: u.login,
+    ...(u.avatar_url ? { avatarUrl: u.avatar_url } : {}),
+    ...(u.email ? { email: u.email } : {}),
+  };
+}
+
+function normalizeLanguage(lang?: string | null): string {
+  if (!lang) return "rust";
+  const l = lang.toLowerCase();
+  if (l === "typescript") return "ts";
+  if (l === "javascript") return "js";
+  if (l === "c++") return "cpp";
+  return l;
+}
+
+/**
+ * Fetch repositories the authenticated GitHub user maintains (`admin` or `maintain`) across all
+ * organizations — combining `spock-for-github` App installations and direct maintained repos
+ * (paginated up to 500 repos for multi-org users).
+ */
+export async function fetchGithubUserMaintainedRepos(
+  userAccessToken: string,
+  fetchImpl?: typeof fetch,
+): Promise<PortalMaintainedRepo[]> {
+  const byRepo = new Map<string, PortalMaintainedRepo>();
+
+  // 1. Repositories accessible through spock-for-github GitHub App installations.
+  try {
+    const instRes = await ghFetch<{
+      installations?: Array<{ id: number; account?: { login?: string } }>;
+    }>("https://api.github.com/user/installations?per_page=100", userAccessToken, { fetchImpl });
+    for (const inst of instRes.installations ?? []) {
+      for (let page = 1; page <= 3; page++) {
+        const rr = await ghFetch<{
+          repositories?: Array<{
+            full_name: string;
+            name: string;
+            owner?: { login?: string };
+            language?: string | null;
+            default_branch?: string;
+            pushed_at?: string;
+            permissions?: { admin?: boolean; maintain?: boolean; push?: boolean };
+            security_and_analysis?: {
+              private_vulnerability_reporting?: { status?: string };
+            };
+          }>;
+        }>(
+          `https://api.github.com/user/installations/${inst.id}/repositories?per_page=100&page=${page}`,
+          userAccessToken,
+          { fetchImpl },
+        ).catch(() => ({ repositories: [] }));
+        const list = rr.repositories ?? [];
+        for (const r of list) {
+          const isAdmin = Boolean(r.permissions?.admin);
+          const isMaintain = Boolean(r.permissions?.maintain || r.permissions?.push);
+          if (!isAdmin && !isMaintain) continue;
+          const org = r.owner?.login ?? r.full_name.split("/")[0] ?? "";
+          byRepo.set(r.full_name.toLowerCase(), {
+            repo: r.full_name,
+            org,
+            name: r.name,
+            ecosystem: normalizeLanguage(r.language),
+            role: isAdmin ? "admin" : "maintain",
+            installationId: inst.id,
+            pvrEnabled:
+              r.security_and_analysis?.private_vulnerability_reporting?.status === "enabled",
+            hasSecurityMd: false,
+            defaultBranch: r.default_branch ?? "main",
+            ...(r.pushed_at ? { updatedAt: r.pushed_at } : {}),
+          });
+        }
+        if (list.length < 100) break;
+      }
+    }
+  } catch {
+    // Non-fatal if user hasn't installed the GitHub App yet.
+  }
+
+  // 2. Directly maintained repos across all orgs (handles users claiming an outbound GHSA before App install).
+  for (let page = 1; page <= 5; page++) {
+    const list = await ghFetch<
+      Array<{
+        full_name: string;
+        name: string;
+        owner?: { login?: string };
+        language?: string | null;
+        default_branch?: string;
+        pushed_at?: string;
+        permissions?: { admin?: boolean; maintain?: boolean };
+        security_and_analysis?: {
+          private_vulnerability_reporting?: { status?: string };
+        };
+      }>
+    >(
+      `https://api.github.com/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=100&page=${page}`,
+      userAccessToken,
+      { fetchImpl },
+    ).catch(() => []);
+    for (const r of list) {
+      if (!r.permissions?.admin && !r.permissions?.maintain) continue;
+      const key = r.full_name.toLowerCase();
+      if (byRepo.has(key)) continue;
+      const org = r.owner?.login ?? r.full_name.split("/")[0] ?? "";
+      byRepo.set(key, {
+        repo: r.full_name,
+        org,
+        name: r.name,
+        ecosystem: normalizeLanguage(r.language),
+        role: r.permissions.admin ? "admin" : "maintain",
+        pvrEnabled: r.security_and_analysis?.private_vulnerability_reporting?.status === "enabled",
+        hasSecurityMd: false,
+        defaultBranch: r.default_branch ?? "main",
+        ...(r.pushed_at ? { updatedAt: r.pushed_at } : {}),
+      });
+    }
+    if (list.length < 100) break;
+  }
+
+  return Array.from(byRepo.values());
 }

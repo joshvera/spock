@@ -3277,4 +3277,141 @@ new file mode 100644
     assert.ok(MAX_SHEPHERD_ITERATIONS === 3);
     assert.equal(typeof createTwoCommitBranchAndPr, "function");
   });
+
+  it("Slice 4: Maintainer Portal KeystoneDB sessions, repo-ACL isolation & GitHub installation discovery", async () => {
+    const { SpockStorage, MemoryKeystoneTable } = await import("../src/storage.ts");
+    const { fetchGithubUserMaintainedRepos } = await import("../src/github_app.ts");
+
+    const storage = new SpockStorage({
+      artifacts: new MemoryKeystoneTable(),
+      jobs: new MemoryKeystoneTable(),
+      tokens: new MemoryKeystoneTable(),
+      snapshots: new MemoryKeystoneTable(),
+      config: new MemoryKeystoneTable(),
+      campaigns: new MemoryKeystoneTable(),
+      findings: new MemoryKeystoneTable(),
+    });
+
+    // Session persistence + expiry enforcement
+    await storage.putPortalSession("hash_active", {
+      githubUserId: 77,
+      login: "elena-oss",
+      maintainedRepos: [
+        {
+          repo: "acme/raft-kv",
+          org: "acme",
+          name: "raft-kv",
+          ecosystem: "rust",
+          role: "admin",
+          installationId: 193457207,
+          pvrEnabled: true,
+          hasSecurityMd: true,
+          defaultBranch: "main",
+        },
+      ],
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    });
+    const loaded = await storage.getPortalSession("hash_active");
+    assert.equal(loaded?.login, "elena-oss");
+
+    await storage.putPortalSession("hash_expired", {
+      githubUserId: 77,
+      login: "elena-oss",
+      maintainedRepos: [],
+      createdAt: Date.now() - 10_000,
+      expiresAt: Date.now() - 1,
+    });
+    assert.equal(await storage.getPortalSession("hash_expired"), null);
+
+    // Connected repo ACL scoping
+    await storage.upsertConnectedRepo({
+      repo: "acme/raft-kv",
+      org: "acme",
+      name: "raft-kv",
+      ecosystem: "rust",
+      role: "admin",
+      installationId: 193457207,
+      connected: true,
+      pvrEnabled: true,
+      hasSecurityMd: true,
+      trigger: "on_push",
+      allowAutoPr: true,
+      prAsDraft: true,
+      maxOpenPrs: 2,
+      connectedBy: "elena-oss",
+      updatedAt: Date.now(),
+    });
+    await storage.upsertConnectedRepo({
+      repo: "cloudflare/internal-edge",
+      org: "cloudflare",
+      name: "internal-edge",
+      ecosystem: "rust",
+      role: "admin",
+      connected: true,
+      pvrEnabled: true,
+      hasSecurityMd: true,
+      trigger: "manual",
+      allowAutoPr: false,
+      prAsDraft: true,
+      maxOpenPrs: 1,
+      connectedBy: "lostera",
+      updatedAt: Date.now(),
+    });
+    const scoped = await storage.listConnectedRepos(new Set(["acme/raft-kv"]));
+    assert.equal(scoped.length, 1);
+    assert.equal(scoped[0].repo, "acme/raft-kv");
+
+    // Multi-org installation + direct maintained repo merge
+    const merged = await fetchGithubUserMaintainedRepos("ghu_test", async (url) => {
+      const s = String(url);
+      if (s.includes("/user/installations?")) {
+        return new Response(JSON.stringify({ installations: [{ id: 193457207 }] }), { status: 200 });
+      }
+      if (s.includes("/user/installations/193457207/repositories")) {
+        return new Response(
+          JSON.stringify({
+            repositories: [
+              {
+                full_name: "acme/raft-kv",
+                name: "raft-kv",
+                owner: { login: "acme" },
+                language: "Rust",
+                default_branch: "main",
+                permissions: { admin: true },
+                security_and_analysis: { private_vulnerability_reporting: { status: "enabled" } },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (s.includes("/user/repos?")) {
+        return new Response(
+          JSON.stringify([
+            {
+              full_name: "hyper-org/h3",
+              name: "h3",
+              owner: { login: "hyper-org" },
+              language: "TypeScript",
+              default_branch: "main",
+              permissions: { maintain: true },
+            },
+            {
+              full_name: "random/read-only",
+              name: "read-only",
+              owner: { login: "random" },
+              permissions: { admin: false, maintain: false },
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response("[]", { status: 200 });
+    });
+    assert.equal(merged.length, 2, "must exclude read-only repos and merge installed + maintained repos");
+    assert.equal(merged[0].installationId, 193457207);
+    assert.equal(merged[1].repo, "hyper-org/h3");
+    assert.equal(merged[1].ecosystem, "ts");
+  });
 });

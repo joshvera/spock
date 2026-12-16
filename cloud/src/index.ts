@@ -48,6 +48,9 @@ import {
   pushFindingBundleToArtifacts,
 } from "./artifacts_git.ts";
 import {
+  exchangeGithubOAuthCode,
+  fetchGithubOAuthUser,
+  fetchGithubUserMaintainedRepos,
   fetchPrFeedbackSnapshot,
   findRepoInstallationId,
   getInstallationToken,
@@ -86,12 +89,15 @@ import {
 import {
   type CampaignDefaults,
   type CampaignStatus,
+  type ConnectedRepoRecord,
   type FindingRecord,
   type FindingSeverity,
   type FindingStatus,
   type InstanceTypeName,
   type KeystoneTableLike,
+  type PortalGithubSession,
   type ReasoningEffort,
+  type RepoTriggerMode,
   type RunnerConfig,
   SpockStorage,
   VALID_INSTANCE_TYPES,
@@ -130,6 +136,9 @@ export interface Env extends KeystoneServiceEnv, AuthEnv {
   SPOCK_CLOUD_VERSION?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
+  GITHUB_APP_CLIENT_ID?: string;
+  GITHUB_APP_CLIENT_SECRET?: string;
+  GITHUB_APP_SLUG?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   GITHUB_FALLBACK_TOKEN?: string;
 }
@@ -1514,6 +1523,361 @@ app.post("/webhooks/github", async (c) => {
     return c.json({ ok: true, event, repo, pr_number: prNumber, queued: true });
   }
   return c.json({ ok: true, event, ignored: true });
+});
+
+// ---------------------------------------------------------------------------
+// Maintainer Portal API (`/portal/api/*`) — GitHub App OAuth + Repo-Scoped ACL
+// Fails closed with ZERO data before GitHub login; strictly scopes every read/write
+// to repositories where GitHub verifies the caller's admin/maintain permission.
+// ---------------------------------------------------------------------------
+
+const PORTAL_SESSION_COOKIE = "spock_gh_session";
+const PORTAL_STATE_COOKIE = "spock_gh_oauth_state";
+const PORTAL_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const VALID_REPO_TRIGGERS = new Set<RepoTriggerMode>(["on_push", "on_release", "nightly", "manual"]);
+
+function readCookie(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    }
+  }
+  return null;
+}
+
+function makePortalCookie(name: string, value: string, maxAgeSec: number, isHttps: boolean): string {
+  return [
+    `${name}=${encodeURIComponent(value)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    ...(isHttps ? ["Secure"] : []),
+    `Max-Age=${maxAgeSec}`,
+  ].join("; ");
+}
+
+async function resolvePortalSession(
+  c: Context<AppEnv>,
+  storage: SpockStorage,
+): Promise<{ session: PortalGithubSession; tokenHash: string } | null> {
+  const raw = readCookie(c.req.header("cookie"), PORTAL_SESSION_COOKIE);
+  if (!raw || raw.length < 16) return null;
+  const tokenHash = await sha256Hex(new TextEncoder().encode(raw));
+  const session = await storage.getPortalSession(tokenHash);
+  if (!session) return null;
+  return { session, tokenHash };
+}
+
+function portalInstallUrl(env: Env): string {
+  const slug = env.GITHUB_APP_SLUG?.trim() || "spock-for-github";
+  return `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`;
+}
+
+app.get("/portal/api/auth/login", (c) => {
+  const clientId = c.env.GITHUB_APP_CLIENT_ID?.trim();
+  const url = new URL(c.req.url);
+  if (!clientId) {
+    return c.redirect("/portal?auth_error=github_oauth_not_configured", 302);
+  }
+  const state = crypto.randomUUID().replace(/-/g, "");
+  const redirectUri = `${url.origin}/portal/api/auth/callback`;
+  const authUrl = new URL("https://github.com/login/oauth/authorize");
+  authUrl.searchParams.set("client_id", clientId);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("state", state);
+
+  const res = c.redirect(authUrl.toString(), 302);
+  res.headers.append(
+    "Set-Cookie",
+    makePortalCookie(PORTAL_STATE_COOKIE, state, 600, url.protocol === "https:"),
+  );
+  return res;
+});
+
+app.get("/portal/api/auth/callback", async (c) => {
+  const url = new URL(c.req.url);
+  const code = c.req.query("code") ?? "";
+  const state = c.req.query("state") ?? "";
+  const expectedState = readCookie(c.req.header("cookie"), PORTAL_STATE_COOKIE);
+  if (!code || !state || !expectedState || state !== expectedState) {
+    return c.redirect("/portal?auth_error=invalid_oauth_state", 302);
+  }
+  const clientId = c.env.GITHUB_APP_CLIENT_ID?.trim();
+  const clientSecret = c.env.GITHUB_APP_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    return c.redirect("/portal?auth_error=github_oauth_not_configured", 302);
+  }
+  try {
+    const redirectUri = `${url.origin}/portal/api/auth/callback`;
+    const { accessToken } = await exchangeGithubOAuthCode(clientId, clientSecret, code, redirectUri);
+    const [ghUser, maintainedRepos] = await Promise.all([
+      fetchGithubOAuthUser(accessToken),
+      fetchGithubUserMaintainedRepos(accessToken),
+    ]);
+
+    const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+    const rawSessionToken = generateDeviceToken();
+    const tokenHash = await sha256Hex(new TextEncoder().encode(rawSessionToken));
+    const now = Date.now();
+    await storage.putPortalSession(tokenHash, {
+      githubUserId: ghUser.id,
+      login: ghUser.login,
+      ...(ghUser.avatarUrl ? { avatarUrl: ghUser.avatarUrl } : {}),
+      ...(ghUser.email ? { email: ghUser.email } : {}),
+      maintainedRepos,
+      createdAt: now,
+      expiresAt: now + PORTAL_SESSION_TTL_MS,
+    });
+
+    const res = c.redirect("/portal", 302);
+    const isHttps = url.protocol === "https:";
+    res.headers.append(
+      "Set-Cookie",
+      makePortalCookie(
+        PORTAL_SESSION_COOKIE,
+        rawSessionToken,
+        Math.floor(PORTAL_SESSION_TTL_MS / 1000),
+        isHttps,
+      ),
+    );
+    res.headers.append("Set-Cookie", makePortalCookie(PORTAL_STATE_COOKIE, "", 0, isHttps));
+    return res;
+  } catch (err) {
+    console.error("[spock-portal] OAuth callback failed:", err);
+    return c.redirect("/portal?auth_error=oauth_exchange_failed", 302);
+  }
+});
+
+app.post("/portal/api/auth/logout", async (c) => {
+  const url = new URL(c.req.url);
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (resolved) {
+    await storage.deletePortalSession(resolved.tokenHash).catch(() => undefined);
+  }
+  const res = c.json({ ok: true });
+  res.headers.append(
+    "Set-Cookie",
+    makePortalCookie(PORTAL_SESSION_COOKIE, "", 0, url.protocol === "https:"),
+  );
+  return res;
+});
+
+app.get("/portal/api/me", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) {
+    return c.json(
+      {
+        authenticated: false,
+        oauth_configured: Boolean(
+          c.env.GITHUB_APP_CLIENT_ID?.trim() && c.env.GITHUB_APP_CLIENT_SECRET?.trim(),
+        ),
+        install_url: portalInstallUrl(c.env),
+      },
+      401,
+    );
+  }
+  const { session } = resolved;
+  const allowedSet = new Set(session.maintainedRepos.map((r) => r.repo.toLowerCase()));
+  const saved = await storage.listConnectedRepos(allowedSet);
+  const savedByKey = new Map(saved.map((r) => [r.repo.toLowerCase(), r]));
+
+  const [allFindings, allCampaigns] = await Promise.all([
+    storage.listFindings({ limit: 200 }),
+    storage.listCampaigns(100),
+  ]);
+
+  // Strict repo-ACL isolation: ONLY verified findings for repos the GitHub user maintains.
+  const scopedFindings = allFindings.filter(
+    (f) =>
+      allowedSet.has(f.repo.toLowerCase()) &&
+      f.status !== "rejected" &&
+      f.status !== "dismissed" &&
+      f.status !== "pending_verify" &&
+      f.status !== "verifying",
+  );
+  const advisories = scopedFindings.filter(
+    (f) => !f.securityTriage || f.securityTriage.disclosurePath !== "public_pr",
+  );
+  const pullRequests = scopedFindings.filter(
+    (f) => f.securityTriage?.disclosurePath === "public_pr" && !f.securityTriage.error,
+  );
+  const advisoryRepos = new Set(advisories.map((f) => f.repo.toLowerCase()));
+
+  const repos = session.maintainedRepos.map((m) => {
+    const cfg = savedByKey.get(m.repo.toLowerCase());
+    return {
+      repo: m.repo,
+      org: m.org,
+      name: m.name,
+      ecosystem: m.ecosystem,
+      role: m.role,
+      installationId: cfg?.installationId ?? m.installationId,
+      connected: cfg?.connected ?? false,
+      pvrEnabled: m.pvrEnabled || Boolean(cfg?.pvrEnabled),
+      hasSecurityMd: m.hasSecurityMd || Boolean(cfg?.hasSecurityMd),
+      trigger: cfg?.trigger ?? "on_push",
+      allowAutoPr: cfg?.allowAutoPr ?? false,
+      prAsDraft: cfg?.prAsDraft ?? true,
+      maxOpenPrs: cfg?.maxOpenPrs ?? 2,
+      defaultBranch: m.defaultBranch,
+      updatedAt: m.updatedAt,
+      hasAdvisory: advisoryRepos.has(m.repo.toLowerCase()),
+    };
+  });
+
+  const activeRuns = allCampaigns
+    .filter(
+      (camp) =>
+        allowedSet.has(camp.repo.toLowerCase()) &&
+        (camp.status === "running" || camp.status === "paused"),
+    )
+    .map((camp) => ({
+      campaignId: camp.id,
+      repo: camp.repo,
+      status: camp.status,
+      startedAt: camp.createdAt,
+      durationMs: camp.durationMs,
+      ecosystem: camp.ecosystem,
+    }));
+
+  return c.json({
+    authenticated: true,
+    user: {
+      login: session.login,
+      avatarUrl: session.avatarUrl,
+      email: session.email,
+    },
+    install_url: portalInstallUrl(c.env),
+    repos,
+    advisories,
+    pullRequests,
+    activeRuns,
+  });
+});
+
+app.put("/portal/api/repos", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const { session } = resolved;
+  const allowedByKey = new Map(session.maintainedRepos.map((r) => [r.repo.toLowerCase(), r]));
+
+  let body: {
+    updates?: Array<{
+      repo: string;
+      connected?: boolean;
+      trigger?: RepoTriggerMode;
+      allowAutoPr?: boolean;
+      prAsDraft?: boolean;
+      maxOpenPrs?: number;
+    }>;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const updates = Array.isArray(body.updates) ? body.updates.slice(0, 100) : [];
+  const saved: ConnectedRepoRecord[] = [];
+  for (const u of updates) {
+    if (typeof u.repo !== "string") continue;
+    const key = u.repo.trim().toLowerCase();
+    const maintained = allowedByKey.get(key);
+    if (!maintained) continue;
+    const prev = await storage.getConnectedRepo(maintained.repo);
+    const trigger: RepoTriggerMode =
+      u.trigger && VALID_REPO_TRIGGERS.has(u.trigger)
+        ? u.trigger
+        : (prev?.trigger ?? "on_push");
+    const rec = await storage.upsertConnectedRepo({
+      repo: maintained.repo,
+      org: maintained.org,
+      name: maintained.name,
+      ecosystem: maintained.ecosystem,
+      role: maintained.role,
+      ...(maintained.installationId ? { installationId: maintained.installationId } : {}),
+      connected: typeof u.connected === "boolean" ? u.connected : (prev?.connected ?? true),
+      pvrEnabled: maintained.pvrEnabled,
+      hasSecurityMd: maintained.hasSecurityMd,
+      trigger,
+      allowAutoPr: typeof u.allowAutoPr === "boolean" ? u.allowAutoPr : (prev?.allowAutoPr ?? false),
+      prAsDraft: typeof u.prAsDraft === "boolean" ? u.prAsDraft : (prev?.prAsDraft ?? true),
+      maxOpenPrs:
+        typeof u.maxOpenPrs === "number" && Number.isInteger(u.maxOpenPrs)
+          ? Math.max(1, Math.min(10, u.maxOpenPrs))
+          : (prev?.maxOpenPrs ?? 2),
+      connectedBy: session.login,
+      updatedAt: Date.now(),
+    });
+    saved.push(rec);
+  }
+  return c.json({ saved });
+});
+
+app.get("/portal/api/findings/:id", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const allowedSet = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
+  const id = c.req.param("id") ?? "";
+  const detail = await getFindingDetailService(c.env, storage, id);
+  if (!detail || !allowedSet.has(detail.finding.repo.toLowerCase())) {
+    return c.json({ error: "finding not found" }, 404);
+  }
+  return c.json(detail);
+});
+
+app.post("/portal/api/findings/:id/repro-prompt", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const allowedSet = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
+  const id = c.req.param("id") ?? "";
+  const detail = await getFindingDetailService(c.env, storage, id);
+  if (!detail || !allowedSet.has(detail.finding.repo.toLowerCase())) {
+    return c.json({ error: "finding not found" }, 404);
+  }
+  let cloneUrl: string | null = null;
+  let expiresAt: string | null = null;
+  if (c.env.FINDING_REPOS && detail.finding.artifactRepo) {
+    try {
+      const minted = await mintFindingReadClone(c.env.FINDING_REPOS, detail.finding.artifactRepo, 900);
+      cloneUrl = minted.cloneUrl;
+      expiresAt = minted.expiresAt;
+    } catch {
+      // fall back cleanly
+    }
+  }
+  const prompt = buildAgentReproPrompt({
+    finding: detail.finding,
+    cloneUrl,
+    remote: detail.finding.artifactRemote ?? null,
+    expiresAt,
+  });
+  return c.json({ clone_url: cloneUrl, expires_at: expiresAt, prompt });
+});
+
+app.post("/portal/api/findings/:id/acknowledge", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const allowedSet = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
+  const id = c.req.param("id") ?? "";
+  const existing = await storage.getFinding(id);
+  if (!existing || !allowedSet.has(existing.repo.toLowerCase())) {
+    return c.json({ error: "finding not found" }, 404);
+  }
+  const updated = await storage.updateFinding(id, {
+    status: "review",
+    disclosureState: "ghsa_draft",
+    lastReviewSummary: `Acknowledged by maintainer @${resolved.session.login}`,
+  });
+  return c.json({ finding: updated ?? existing });
 });
 
 // Public health probe (validates credentials when present).

@@ -251,6 +251,7 @@ export function FindingsTab({
   const [detail, setDetail] = useState<FindingDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [publishBusy, setPublishBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [detailTab, setDetailTab] = useState<DetailTab>("report");
@@ -389,6 +390,42 @@ export function FindingsTab({
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function publishToGithub(finding: FindingRecord) {
+    setPublishBusy(true);
+    setActionError(null);
+    setPromptNotice(null);
+    try {
+      const mode =
+        finding.securityTriage?.disclosurePath === "public_pr" ? "pr" : "ghsa";
+      const res = await fetch(`/api/findings/${encodeURIComponent(finding.id)}/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode, draft: true }),
+      });
+      const json = (await res.json()) as {
+        finding?: FindingRecord;
+        published?: { route?: string; prUrl?: string; ghsaId?: string; ghsaUrl?: string };
+        error?: string;
+      };
+      if (!res.ok || !json.finding) throw new Error(json.error ?? `HTTP ${res.status}`);
+      onFindingUpdated(json.finding);
+      if (detail && detail.finding.id === finding.id) {
+        setDetail({ ...detail, finding: json.finding });
+      }
+      setPromptNotice(
+        json.published?.ghsaId
+          ? `Created Private GHSA Draft ${json.published.ghsaId}`
+          : json.published?.prUrl
+            ? `Opened Draft PR: ${json.published.prUrl}`
+            : "Published to GitHub.",
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPublishBusy(false);
     }
   }
 
@@ -867,6 +904,52 @@ export function FindingsTab({
                   >
                     {active.status === "verified" ? "Re-verify" : "Verify"}
                   </Button>
+                )}
+                {(active.status === "verified" || active.status === "review") &&
+                  active.visibility === "public" &&
+                  !active.prUrl &&
+                  !active.ghsaId && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={publishBusy || busy}
+                      icon={
+                        active.securityTriage?.disclosurePath === "public_pr" ? (
+                          <GitMergeIcon size={13} />
+                        ) : (
+                          <ShieldWarningIcon size={13} />
+                        )
+                      }
+                      onClick={() => void publishToGithub(active)}
+                    >
+                      {publishBusy
+                        ? "Publishing…"
+                        : active.securityTriage?.disclosurePath === "public_pr"
+                          ? "Open Draft PR"
+                          : "Create Private GHSA"}
+                    </Button>
+                  )}
+                {active.ghsaUrl && (
+                  <a
+                    href={active.ghsaUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 text-[11px] font-mono text-rose-700 dark:text-rose-300 hover:underline"
+                  >
+                    <ShieldWarningIcon size={12} />
+                    <span>{active.ghsaId ?? "GHSA"}</span>
+                  </a>
+                )}
+                {active.prUrl && (
+                  <a
+                    href={active.prUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-[11px] font-mono text-emerald-700 dark:text-emerald-300 hover:underline"
+                  >
+                    <GitMergeIcon size={12} />
+                    <span>PR #{active.githubPrNumber ?? ""}</span>
+                  </a>
                 )}
                 <Button
                   size="sm"

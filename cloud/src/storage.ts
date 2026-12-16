@@ -248,6 +248,50 @@ export interface FindingSecurityTriage {
   readonly error?: string;
 }
 
+export type RepoTriggerMode = "on_push" | "on_release" | "nightly" | "manual";
+
+export interface ConnectedRepoRecord {
+  readonly repo: string;
+  readonly org: string;
+  readonly name: string;
+  readonly ecosystem: string;
+  readonly role: "admin" | "maintain";
+  readonly installationId?: number;
+  readonly connected: boolean;
+  readonly pvrEnabled: boolean;
+  readonly hasSecurityMd: boolean;
+  readonly trigger: RepoTriggerMode;
+  readonly allowAutoPr: boolean;
+  readonly prAsDraft: boolean;
+  readonly maxOpenPrs: number;
+  readonly updatedLabel?: string;
+  readonly connectedBy: string;
+  readonly updatedAt: number;
+}
+
+export interface PortalMaintainedRepo {
+  readonly repo: string;
+  readonly org: string;
+  readonly name: string;
+  readonly ecosystem: string;
+  readonly role: "admin" | "maintain";
+  readonly installationId?: number;
+  readonly pvrEnabled: boolean;
+  readonly hasSecurityMd: boolean;
+  readonly defaultBranch: string;
+  readonly updatedAt?: string;
+}
+
+export interface PortalGithubSession {
+  readonly githubUserId: number;
+  readonly login: string;
+  readonly avatarUrl?: string;
+  readonly email?: string;
+  readonly maintainedRepos: readonly PortalMaintainedRepo[];
+  readonly createdAt: number;
+  readonly expiresAt: number;
+}
+
 export type FindingDisclosureState =
   | "hold"
   | "private_staging"
@@ -779,6 +823,54 @@ export class SpockStorage {
       ...(typeof rec.email === "string" ? { email: rec.email } : {}),
       revoked: Boolean(rec.revoked),
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Maintainer Portal: GitHub OAuth Sessions & Connected Repositories
+  // -------------------------------------------------------------------------
+
+  async putPortalSession(tokenHash: string, session: PortalGithubSession): Promise<void> {
+    await this.tokens.put(["gh_session", tokenHash], sanitizeKeystoneJson(session));
+  }
+
+  async getPortalSession(tokenHash: string): Promise<PortalGithubSession | null> {
+    const res = await this.tokens.get(["gh_session", tokenHash]);
+    if (!res.found || !res.value) return null;
+    const sess = res.value as unknown as PortalGithubSession;
+    if (typeof sess.expiresAt === "number" && Date.now() > sess.expiresAt) {
+      await this.tokens.rm(["gh_session", tokenHash]).catch(() => undefined);
+      return null;
+    }
+    return sess;
+  }
+
+  async deletePortalSession(tokenHash: string): Promise<void> {
+    await this.tokens.rm(["gh_session", tokenHash]);
+  }
+
+  async upsertConnectedRepo(record: ConnectedRepoRecord): Promise<ConnectedRepoRecord> {
+    const key = record.repo.trim().toLowerCase();
+    const clean = sanitizeKeystoneJson({
+      ...record,
+      updatedAt: Date.now(),
+    }) as unknown as ConnectedRepoRecord;
+    await this.config.put(["portal_repo", key], clean as unknown as JsonValue);
+    return clean;
+  }
+
+  async getConnectedRepo(repo: string): Promise<ConnectedRepoRecord | null> {
+    const res = await this.config.get(["portal_repo", repo.trim().toLowerCase()]);
+    if (!res.found || !res.value) return null;
+    return res.value as unknown as ConnectedRepoRecord;
+  }
+
+  async listConnectedRepos(allowedRepos?: ReadonlySet<string>): Promise<ConnectedRepoRecord[]> {
+    const res = await this.config.scan(["portal_repo"], { limit: 500, direction: "asc" });
+    let rows = res.entries.map((e) => e.value as unknown as ConnectedRepoRecord);
+    if (allowedRepos) {
+      rows = rows.filter((r) => allowedRepos.has(r.repo.toLowerCase()));
+    }
+    return rows;
   }
 
   // -------------------------------------------------------------------------
