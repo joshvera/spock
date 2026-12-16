@@ -2916,4 +2916,365 @@ new file mode 100644
     assert.equal(body.includes("spock.leostera.dev"), false);
     assert.ok(body.includes(SPOCK_CLOUD_COAUTHOR_TRAILER));
   });
+
+  it("Slices 2-3: GitHub App PKCS#1 JWT + HMAC webhook, fail-closed security gate, 2-commit PR publisher & PrShepherd bot loop", async () => {
+    const nodeCrypto = await import("node:crypto");
+    const {
+      signGithubAppJwt,
+      verifyGithubWebhookSignature,
+      applySingleFileUnifiedDiff,
+      createTwoCommitBranchAndPr,
+    } = await import("../src/github_app.ts");
+    const { evaluatePublishEligibility, publishFindingToGithub } = await import(
+      "../src/github_publisher.ts"
+    );
+    const { classifyPrFeedbackItems, PrShepherdCore, MAX_SHEPHERD_ITERATIONS } = await import(
+      "../src/pr_shepherd.ts"
+    );
+    const { SPOCK_CLOUD_COAUTHOR_TRAILER } = await import("../src/repo_vetting.ts");
+
+    // 1. PKCS#1 RSA private key -> PKCS#8 WebCrypto RS256 JWT (matches GitHub App .pem format)
+    const { privateKey, publicKey } = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pkcs1Pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const jwt = await signGithubAppJwt(6240955, pkcs1Pem, 1_700_000_000);
+    const parts = jwt.split(".");
+    assert.equal(parts.length, 3);
+    const verifier = nodeCrypto.createVerify("RSA-SHA256");
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    assert.equal(
+      verifier.verify(publicKey, Buffer.from(parts[2], "base64url")),
+      true,
+      "RS256 JWT signed from PKCS#1 PEM must verify against public key",
+    );
+
+    // 2. Webhook HMAC-SHA256 verification
+    const payload = new TextEncoder().encode('{"action":"submitted"}');
+    const secret = "whsec_test_spock";
+    const goodSig =
+      "sha256=" + nodeCrypto.createHmac("sha256", secret).update(payload).digest("hex");
+    assert.equal(await verifyGithubWebhookSignature(payload, goodSig, secret), true);
+    assert.equal(await verifyGithubWebhookSignature(payload, "sha256=" + "0".repeat(64), secret), false);
+
+    // 3. Unified diff applicator
+    const patched = applySingleFileUnifiedDiff(
+      "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n",
+      "@@ -1,4 +1,4 @@\n fn main() {\n-    let x = 1;\n+    let x = 2;\n     println!(\"{x}\");\n }\n",
+    );
+    assert.equal(patched, "fn main() {\n    let x = 2;\n    println!(\"{x}\");\n}\n");
+
+    // 4. Fail-closed security gate & publisher
+    const reproPatch = `diff --git a/tests/repro_test.rs b/tests/repro_test.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/repro_test.rs
+@@ -0,0 +1,2 @@
++#[test]
++fn repro() { assert_eq!(1, 2); }
+`;
+    const fixPatch = `diff --git a/src/chunked.rs b/src/chunked.rs
+--- a/src/chunked.rs
++++ b/src/chunked.rs
+@@ -1,3 +1,3 @@
+ pub fn step(p: usize) -> usize {
+-    p + 2
++    p + 1
+ }
+`;
+    const baseFinding = {
+      id: "fnd-pub-1",
+      repo: "acme/tiny-http",
+      baseSha: "1111111111111111111111111111111111111111",
+      bugSlug: "chunked-crlf-drop",
+      title: "Fix chunked CRLF boundary drop",
+      severity: "high",
+      ecosystem: "rust",
+      visibility: "public",
+      status: "verified",
+      dedupKey: "k1",
+      reproCmd: "cargo test repro",
+      reproFiles: ["tests/repro_test.rs"],
+      fixFiles: ["src/chunked.rs"],
+      r2Prefix: "findings/fnd-pub-1",
+      hasBundle: true,
+      user: "lostera@cloudflare.com",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    // Untriaged finding -> fail-closed private_advisory
+    const untriagedElig = evaluatePublishEligibility(baseFinding, reproPatch, fixPatch, "Bug report");
+    assert.equal(untriagedElig.allowPublicPr, false);
+    assert.equal(untriagedElig.recommendedRoute, "private_advisory");
+
+    // Security finding -> hard-blocks mode="pr", routes cleanly to Private GHSA Draft
+    const secFinding = {
+      ...baseFinding,
+      securityTriage: {
+        model: "@cf/cloudflare/clef-2",
+        isSecurityConcern: true,
+        disclosurePath: "private_advisory",
+        securityProbability: 0.98,
+        advisoryProbability: 0.97,
+        confidence: 0.98,
+        vulnerabilityClass: "auth_crypto_access",
+        severityScore: 4,
+        severityLabel: "critical",
+        tags: ["security"],
+        triagedAt: 1,
+      },
+    };
+    await assert.rejects(
+      () =>
+        publishFindingToGithub({
+          token: "ghs_test",
+          finding: secFinding,
+          reproPatch,
+          fixPatch,
+          reportMd: "Auth bypass report",
+          baseBranch: "main",
+          mode: "pr",
+        }),
+      /hard-blocked by security disclosure gate/i,
+    );
+
+    const ghsaCalls = [];
+    const ghsaRes = await publishFindingToGithub({
+      token: "ghs_test",
+      finding: secFinding,
+      reproPatch,
+      fixPatch,
+      reportMd: "Auth bypass report",
+      baseBranch: "main",
+      mode: "auto",
+      fetchImpl: async (url, init) => {
+        ghsaCalls.push({ url: String(url), method: init?.method ?? "GET" });
+        return new Response(
+          JSON.stringify({
+            ghsa_id: "GHSA-test-1234-5678",
+            html_url: "https://github.com/acme/tiny-http/security/advisories/GHSA-test-1234-5678",
+          }),
+          { status: 201 },
+        );
+      },
+    });
+    assert.equal(ghsaRes.route, "private_advisory");
+    assert.equal(ghsaRes.ghsaId, "GHSA-test-1234-5678");
+    assert.equal(ghsaCalls.length, 1);
+    assert.match(ghsaCalls[0].url, /\/security-advisories$/);
+
+    // Clean non-security finding -> opens Issue + exact 2-commit Draft PR with SpockCloud trailer
+    const cleanFinding = {
+      ...baseFinding,
+      securityTriage: {
+        model: "@cf/cloudflare/clef-2",
+        isSecurityConcern: false,
+        disclosurePath: "public_pr",
+        securityProbability: 0.01,
+        advisoryProbability: 0.01,
+        confidence: 0.99,
+        vulnerabilityClass: "none",
+        severityScore: 0,
+        severityLabel: "none",
+        tags: ["correctness"],
+        triagedAt: 1,
+      },
+    };
+    const commitMessages = [];
+    let commitSeq = 0;
+    const prRes = await publishFindingToGithub({
+      token: "ghs_test",
+      finding: cleanFinding,
+      reproPatch,
+      fixPatch,
+      reportMd: "Fixes chunked decoder boundary advance.",
+      baseBranch: "main",
+      mode: "pr",
+      openIssueFirst: true,
+      draftPr: true,
+      fetchImpl: async (url, init) => {
+        const s = String(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (s.endsWith("/issues")) {
+          return new Response(
+            JSON.stringify({ number: 91, html_url: "https://github.com/acme/tiny-http/issues/91" }),
+            { status: 201 },
+          );
+        }
+        if (s.includes("/git/commits/111111")) {
+          return new Response(
+            JSON.stringify({ sha: baseFinding.baseSha, tree: { sha: "tree_base" } }),
+            { status: 200 },
+          );
+        }
+        if (s.includes("/contents/src/chunked.rs")) {
+          return new Response("pub fn step(p: usize) -> usize {\n    p + 2\n}\n", { status: 200 });
+        }
+        if (s.endsWith("/git/blobs")) {
+          return new Response(JSON.stringify({ sha: `blob_${++commitSeq}` }), { status: 201 });
+        }
+        if (s.endsWith("/git/trees")) {
+          return new Response(JSON.stringify({ sha: `tree_${++commitSeq}` }), { status: 201 });
+        }
+        if (s.endsWith("/git/commits")) {
+          commitMessages.push(body.message);
+          return new Response(JSON.stringify({ sha: `commit_${commitMessages.length}` }), {
+            status: 201,
+          });
+        }
+        if (s.endsWith("/git/refs")) {
+          return new Response(JSON.stringify({ ref: body.ref }), { status: 201 });
+        }
+        if (s.endsWith("/pulls")) {
+          assert.equal(body.draft, true);
+          assert.ok(body.body.includes("Fixes #91"));
+          assert.ok(body.body.includes(SPOCK_CLOUD_COAUTHOR_TRAILER));
+          return new Response(
+            JSON.stringify({
+              number: 92,
+              html_url: "https://github.com/acme/tiny-http/pull/92",
+            }),
+            { status: 201 },
+          );
+        }
+        throw new Error(`unexpected fetch: ${s}`);
+      },
+    });
+    assert.equal(prRes.route, "public_pr");
+    assert.equal(prRes.issueNumber, 91);
+    assert.equal(prRes.prNumber, 92);
+    assert.equal(commitMessages.length, 2, "must create exact 2 commits off baseSha");
+    assert.ok(commitMessages[0].includes(SPOCK_CLOUD_COAUTHOR_TRAILER));
+    assert.ok(commitMessages[1].includes(SPOCK_CLOUD_COAUTHOR_TRAILER));
+
+    // 5. PrShepherd bot feedback classifier + automated loop
+    const snapshot = {
+      prState: "open",
+      merged: false,
+      headSha: "commit_2",
+      headRef: "fix/chunked-crlf-drop",
+      baseRef: "main",
+      reviews: [],
+      reviewComments: [
+        {
+          id: 101,
+          author: "coderabbitai[bot]",
+          path: "src/chunked.rs",
+          line: 2,
+          body: "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nWalkthrough...",
+          diffHunk: "",
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: 102,
+          author: "chatgpt-codex-connector[bot]",
+          path: "src/chunked.rs",
+          line: 2,
+          body: "Re-entrant call can underflow when p == 0.",
+          diffHunk: "@@ -1,3 +1,3 @@",
+          createdAt: "2026-01-01T00:01:00Z",
+        },
+      ],
+      issueComments: [
+        {
+          id: 201,
+          author: "changeset-bot[bot]",
+          body: "No changeset found for this PR.",
+          createdAt: "2026-01-01T00:01:30Z",
+        },
+      ],
+      checkRuns: [
+        {
+          id: 301,
+          name: "cargo-clippy",
+          status: "completed",
+          conclusion: "failure",
+          htmlUrl: "https://github.com/acme/tiny-http/runs/301",
+          outputTitle: "clippy warning",
+          outputSummary: "unused mut",
+        },
+      ],
+    };
+    const classified = classifyPrFeedbackItems(snapshot, new Set());
+    assert.equal(classified.actionable.length, 3, "must filter CodeRabbit walkthrough spam and keep Codex + changeset-bot + CI failure");
+    assert.deepEqual(
+      classified.actionable.map((i) => i.kind),
+      ["bot_code_review", "missing_changeset", "ci_failure"],
+    );
+
+    // Run full PrShepherdCore cycle: apply verified follow-up -> CI turns green -> pr_ready
+    const mem = new Map();
+    let alarmAt = null;
+    const pushedCommits = [];
+    const replies = [];
+    let pollRound = 0;
+    const shepherd = new PrShepherdCore({
+      storage: {
+        get: async (k) => mem.get(k),
+        put: async (k, v) => {
+          mem.set(k, v);
+        },
+        setAlarm: async (at) => {
+          alarmAt = at;
+        },
+        deleteAlarm: async () => {
+          alarmAt = null;
+        },
+      },
+      fetchFeedback: async () => {
+        pollRound += 1;
+        if (pollRound === 1) return snapshot;
+        return {
+          ...snapshot,
+          headSha: "commit_3",
+          checkRuns: [
+            {
+              id: 302,
+              name: "cargo-clippy",
+              status: "completed",
+              conclusion: "success",
+              htmlUrl: "https://github.com/acme/tiny-http/runs/302",
+              outputTitle: "ok",
+              outputSummary: "",
+            },
+          ],
+        };
+      },
+      proposeAndVerifyFollowup: async () => ({
+        action: "apply_patch",
+        patchText: fixPatch,
+        commitMessage: "fix: guard underflow caught by Codex + clippy",
+        replyBody: "Fixed the underflow edge case and resolved clippy.",
+        replyToCommentId: 102,
+      }),
+      pushCommit: async (_repo, _br, _sha, _patch, msg) => {
+        pushedCommits.push(msg);
+        return { commitSha: "commit_3_abcdef" };
+      },
+      reply: async (_repo, _pr, body, cid) => {
+        replies.push({ body, cid });
+      },
+    });
+
+    await shepherd.start({
+      findingId: "fnd-pub-1",
+      repo: "acme/tiny-http",
+      prNumber: 92,
+      branchName: "fix/chunked-crlf-drop",
+      headSha: "commit_2",
+    });
+    const afterFix = await shepherd.step("webhook:pull_request_review_comment");
+    assert.equal(afterFix?.iterations, 1);
+    assert.equal(pushedCommits.length, 1);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].cid, 102);
+    assert.ok(replies[0].body.includes("commit_3_abc"));
+
+    // Next check: CI green & no new comments -> transitions to pr_ready
+    await shepherd.step("alarm");
+    const ready = await shepherd.step("alarm");
+    assert.equal(ready?.status, "pr_ready");
+    assert.equal(alarmAt, null);
+    assert.ok(MAX_SHEPHERD_ITERATIONS === 3);
+    assert.equal(typeof createTwoCommitBranchAndPr, "function");
+  });
 });

@@ -53,7 +53,7 @@ export default defineConfig(({ mode }) => {
       triggers: [triggers.scheduled({ schedule: "0 */6 * * *" })],
       assets: {
         notFoundHandling: "single-page-application",
-        runWorkerFirst: ["/health", "/ws", "/v1/*", "/api/*", "/admin/api/*", "/mcp"],
+        runWorkerFirst: ["/health", "/ws", "/v1/*", "/api/*", "/admin/api/*", "/mcp", "/webhooks/*"],
       },
       observability: {
         enabled: true,
@@ -83,6 +83,10 @@ export default defineConfig(({ mode }) => {
           worker: WORKER_NAME,
           exportName: "CampaignAgent",
         }),
+        PR_SHEPHERD: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "PrShepherd",
+        }),
         EVENT_HUB: bindings.durableObject({
           worker: WORKER_NAME,
           exportName: "EventHub",
@@ -111,6 +115,7 @@ export default defineConfig(({ mode }) => {
         }),
         SpockJobCoordinator: exports.durableObject({ storage: "sqlite" }),
         CampaignAgent: exports.durableObject({ storage: "sqlite" }),
+        PrShepherd: exports.durableObject({ storage: "sqlite" }),
         EventHub: exports.durableObject({ storage: "sqlite" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneRouterDO: exports.durableObject({ storage: "sqlite" }),

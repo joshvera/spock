@@ -47,7 +47,17 @@ import {
   mintFindingReadClone,
   pushFindingBundleToArtifacts,
 } from "./artifacts_git.ts";
-import { vetPublicGithubRepo } from "./repo_vetting.ts";
+import {
+  fetchPrFeedbackSnapshot,
+  findRepoInstallationId,
+  getInstallationToken,
+  pushFollowupCommitToBranch,
+  replyToPrFeedback,
+  verifyGithubWebhookSignature,
+} from "./github_app.ts";
+import { evaluatePublishEligibility, publishFindingToGithub } from "./github_publisher.ts";
+import { PrShepherdCore, type PrShepherdState } from "./pr_shepherd.ts";
+import { SPOCK_GITHUB_APP_ID, vetPublicGithubRepo } from "./repo_vetting.ts";
 import { runClefSecurityTriage } from "./security_triage.ts";
 import {
   type AiBindingLike,
@@ -114,9 +124,14 @@ export interface Env extends KeystoneServiceEnv, AuthEnv {
   VERIFIER_SANDBOX?: DurableObjectNamespace<VerifierSandbox>;
   JOB_COORDINATOR: DurableObjectNamespace<SpockJobCoordinator>;
   CAMPAIGN_AGENT?: DurableObjectNamespace<CampaignAgent>;
+  PR_SHEPHERD?: DurableObjectNamespace<PrShepherd>;
   EVENT_HUB: DurableObjectNamespace<EventHub>;
   KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<KeystoneOutboxDrainerDO>;
   SPOCK_CLOUD_VERSION?: string;
+  GITHUB_APP_ID?: string;
+  GITHUB_APP_PRIVATE_KEY?: string;
+  GITHUB_WEBHOOK_SECRET?: string;
+  GITHUB_FALLBACK_TOKEN?: string;
 }
 
 type AppVariables = {
@@ -173,6 +188,108 @@ function makePublisher(
       .catch(() => undefined);
     if (waitUntil) waitUntil(p);
   };
+}
+
+async function resolveGithubTokenForRepo(env: Env, repo: string): Promise<{ token: string; isAppInstalled: boolean }> {
+  if (env.GITHUB_APP_PRIVATE_KEY?.trim()) {
+    const appId = env.GITHUB_APP_ID?.trim() || SPOCK_GITHUB_APP_ID;
+    const cfg = { appId, privateKeyPem: env.GITHUB_APP_PRIVATE_KEY };
+    const instId = await findRepoInstallationId(cfg, repo);
+    if (instId !== null) {
+      const token = await getInstallationToken(cfg, instId);
+      return { token, isAppInstalled: true };
+    }
+  }
+  if (env.GITHUB_FALLBACK_TOKEN?.trim()) {
+    return { token: env.GITHUB_FALLBACK_TOKEN.trim(), isAppInstalled: false };
+  }
+  throw new Error(
+    `No GitHub token available for ${repo}: install spock-for-github (App ${SPOCK_GITHUB_APP_ID}) and configure GITHUB_APP_PRIVATE_KEY`,
+  );
+}
+
+/**
+ * Stateful Durable Object watching an opened PR (keyed by `owner/repo#prNumber`)
+ * for automated bot feedback (Codex, CodeRabbit, changeset-bot, CI failures).
+ */
+export class PrShepherd extends DurableObject<Env> {
+  private makeCore(): PrShepherdCore {
+    const storage = openStorage(this.env, (p) => this.ctx.waitUntil(p));
+    const publish = makePublisher(this.env, (p) => this.ctx.waitUntil(p));
+    return new PrShepherdCore({
+      storage: {
+        get: (key) => this.ctx.storage.get(key),
+        put: (key, val) => this.ctx.storage.put(key, val),
+        setAlarm: (at) => this.ctx.storage.setAlarm(at),
+        deleteAlarm: () => this.ctx.storage.deleteAlarm(),
+      },
+      fetchFeedback: async (repo, prNumber) => {
+        const { token } = await resolveGithubTokenForRepo(this.env, repo);
+        return fetchPrFeedbackSnapshot(token, repo, prNumber);
+      },
+      proposeAndVerifyFollowup: async ({ items }) => {
+        // Default fail-safe: escalate actionable bot/CI items with exact context until
+        // automated follow-up verifier pass is attached for the target repository.
+        const summary = items.map((i) => `[${i.kind}] ${i.source}: ${i.summary.slice(0, 140)}`).join(" | ");
+        return { action: "escalate", reason: summary };
+      },
+      pushCommit: async (repo, branchName, headSha, patchText, commitMessage) => {
+        const { token } = await resolveGithubTokenForRepo(this.env, repo);
+        return pushFollowupCommitToBranch(token, repo, branchName, headSha, patchText, commitMessage);
+      },
+      reply: async (repo, prNumber, body, replyToCommentId) => {
+        const { token } = await resolveGithubTokenForRepo(this.env, repo);
+        return replyToPrFeedback(token, repo, prNumber, body, replyToCommentId);
+      },
+      onStateChange: async (state: PrShepherdState) => {
+        const disclosureMap: Record<PrShepherdState["status"], FindingRecord["disclosureState"]> = {
+          watching: "pr_opened",
+          fixing: "review_followup",
+          pr_ready: "pr_ready",
+          needs_human: "review_followup",
+          merged: "merged",
+          closed: "pr_opened",
+        };
+        const updated = await storage.updateFinding(state.findingId, {
+          ...(state.status === "merged" ? { status: "merged" } : {}),
+          disclosureState: disclosureMap[state.status],
+          reviewIterations: state.iterations,
+          ...(state.lastSummary ? { lastReviewSummary: state.lastSummary.slice(0, 400) } : {}),
+        });
+        if (updated) publish({ type: "finding:updated", finding: updated });
+      },
+    });
+  }
+
+  async alarm(): Promise<void> {
+    await this.makeCore().step("alarm");
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const core = this.makeCore();
+    if (request.method === "GET" && url.pathname === "/state") {
+      const state = await core.getState();
+      return Response.json({ state });
+    }
+    if (request.method === "POST" && url.pathname === "/start") {
+      const input = (await request.json()) as {
+        findingId: string;
+        repo: string;
+        prNumber: number;
+        branchName: string;
+        headSha: string;
+      };
+      const state = await core.start(input);
+      return Response.json({ state });
+    }
+    if (request.method === "POST" && url.pathname === "/step") {
+      const body = (await request.json().catch(() => ({}))) as { reason?: string };
+      const state = await core.step(body.reason ?? "webhook");
+      return Response.json({ state });
+    }
+    return Response.json({ error: "not found" }, { status: 404 });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1343,6 +1460,60 @@ app.onError((err, c) => {
     },
     500,
   );
+});
+
+// GitHub App Webhook receiver (HMAC-SHA256 verified via X-Hub-Signature-256; bypasses Access).
+app.post("/webhooks/github", async (c) => {
+  const secret = c.env.GITHUB_WEBHOOK_SECRET?.trim();
+  if (!secret) {
+    return c.json({ error: "GITHUB_WEBHOOK_SECRET is not configured" }, 503);
+  }
+  const rawBytes = new Uint8Array(await c.req.arrayBuffer());
+  const sig = c.req.header("x-hub-signature-256");
+  const valid = await verifyGithubWebhookSignature(rawBytes, sig, secret);
+  if (!valid) {
+    return c.json({ error: "invalid GitHub webhook signature" }, 401);
+  }
+  const event = c.req.header("x-github-event") ?? "";
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(rawBytes)) as Record<string, unknown>;
+  } catch {
+    return c.json({ error: "invalid JSON webhook payload" }, 400);
+  }
+
+  const repoObj = payload.repository as { full_name?: string } | undefined;
+  const repo = repoObj?.full_name;
+  const prNumber =
+    (payload.pull_request as { number?: number } | undefined)?.number ??
+    (payload.issue as { number?: number; pull_request?: unknown } | undefined)?.pull_request
+      ? (payload.issue as { number?: number }).number
+      : (payload.check_suite as { pull_requests?: Array<{ number?: number }> } | undefined)
+          ?.pull_requests?.[0]?.number;
+
+  if (
+    c.env.PR_SHEPHERD &&
+    repo &&
+    typeof prNumber === "number" &&
+    (event === "pull_request_review" ||
+      event === "pull_request_review_comment" ||
+      event === "issue_comment" ||
+      event === "check_suite" ||
+      event === "pull_request")
+  ) {
+    const stub = c.env.PR_SHEPHERD.getByName(`${repo}#${prNumber}`);
+    c.executionCtx.waitUntil(
+      stub
+        .fetch("http://shepherd/step", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: `webhook:${event}` }),
+        })
+        .catch(() => undefined),
+    );
+    return c.json({ ok: true, event, repo, pr_number: prNumber, queued: true });
+  }
+  return c.json({ ok: true, event, ignored: true });
 });
 
 // Public health probe (validates credentials when present).
@@ -2978,6 +3149,130 @@ async function handleVetRepo(c: AppContext) {
 app.post("/v1/repos/vet", handleVetRepo);
 app.post("/api/repos/vet", handleVetRepo);
 
+async function handlePublishFinding(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  let body: {
+    mode?: "auto" | "pr" | "ghsa";
+    open_issue_first?: boolean;
+    draft?: boolean;
+    base_branch?: string;
+    portal_claim_url?: string;
+    dry_run?: boolean;
+  } = {};
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    // optional body
+  }
+  const storage = c.get("storage");
+  const detail = await getFindingDetailService(c.env, storage, id);
+  if (!detail) return c.json({ error: "finding not found" }, 404);
+
+  const elig = evaluatePublishEligibility(
+    detail.finding,
+    detail.repro_patch,
+    detail.fix_patch,
+    detail.report_md,
+  );
+  if (body.dry_run) {
+    return c.json({ finding_id: id, eligibility: elig });
+  }
+
+  try {
+    const { token, isAppInstalled } = await resolveGithubTokenForRepo(c.env, detail.finding.repo);
+    const mode = body.mode === "pr" || body.mode === "ghsa" ? body.mode : "auto";
+    const result = await publishFindingToGithub({
+      token,
+      finding: detail.finding,
+      reproPatch: detail.repro_patch,
+      fixPatch: detail.fix_patch,
+      reportMd: detail.report_md,
+      baseBranch: body.base_branch?.trim() || "main",
+      mode,
+      openIssueFirst: body.open_issue_first ?? isAppInstalled,
+      draftPr: body.draft !== false,
+      portalClaimUrl: body.portal_claim_url,
+    });
+
+    const updated = await storage.updateFinding(id, {
+      ...(result.prUrl ? { status: "pr_opened", prUrl: result.prUrl } : {}),
+      ...(result.issueUrl ? { githubIssueUrl: result.issueUrl } : {}),
+      ...(result.prNumber ? { githubPrNumber: result.prNumber } : {}),
+      ...(result.ghsaId ? { ghsaId: result.ghsaId } : {}),
+      ...(result.ghsaUrl ? { ghsaUrl: result.ghsaUrl } : {}),
+      disclosureState: result.route === "private_advisory" ? "ghsa_draft" : "pr_opened",
+    });
+    if (updated) c.get("publish")({ type: "finding:updated", finding: updated });
+
+    // Start automated PR bot-feedback loop (PrShepherd DO) immediately after opening a PR.
+    if (
+      result.route === "public_pr" &&
+      result.prNumber &&
+      result.branchName &&
+      result.headSha &&
+      c.env.PR_SHEPHERD
+    ) {
+      const stub = c.env.PR_SHEPHERD.getByName(`${detail.finding.repo}#${result.prNumber}`);
+      c.executionCtx.waitUntil(
+        stub
+          .fetch("http://shepherd/start", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              findingId: id,
+              repo: detail.finding.repo,
+              prNumber: result.prNumber,
+              branchName: result.branchName,
+              headSha: result.headSha,
+            }),
+          })
+          .catch(() => undefined),
+      );
+    }
+
+    return c.json({ finding: updated ?? detail.finding, published: result, eligibility: elig });
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : String(err), eligibility: elig },
+      400,
+    );
+  }
+}
+
+async function handleGetFindingShepherd(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  const finding = await c.get("storage").getFinding(id);
+  if (!finding) return c.json({ error: "finding not found" }, 404);
+  if (!finding.githubPrNumber || !c.env.PR_SHEPHERD) {
+    return c.json({ state: null });
+  }
+  const stub = c.env.PR_SHEPHERD.getByName(`${finding.repo}#${finding.githubPrNumber}`);
+  const res = await stub.fetch("http://shepherd/state");
+  return new Response(await res.text(), {
+    status: res.status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+async function handlePollFindingShepherd(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  const finding = await c.get("storage").getFinding(id);
+  if (!finding) return c.json({ error: "finding not found" }, 404);
+  if (!finding.githubPrNumber || !c.env.PR_SHEPHERD) {
+    return c.json({ error: "finding has no tracked GitHub PR" }, 400);
+  }
+  const stub = c.env.PR_SHEPHERD.getByName(`${finding.repo}#${finding.githubPrNumber}`);
+  const res = await stub.fetch("http://shepherd/step", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ reason: "manual" }),
+  });
+  return new Response(await res.text(), {
+    status: res.status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
 app.get("/v1/findings", handleListFindings);
 app.post("/v1/findings", handleCreateFinding);
 app.post("/v1/findings/batch-process", handleBatchProcessFindings);
@@ -2985,6 +3280,9 @@ app.get("/v1/findings/:id", handleGetFinding);
 app.post("/v1/findings/:id/verify", handleVerifyFinding);
 app.post("/v1/findings/:id/triage", handleSecurityTriageFinding);
 app.post("/v1/findings/:id/repro-prompt", handleReproPromptFinding);
+app.post("/v1/findings/:id/publish", handlePublishFinding);
+app.get("/v1/findings/:id/shepherd", handleGetFindingShepherd);
+app.post("/v1/findings/:id/shepherd/poll", handlePollFindingShepherd);
 app.patch("/v1/findings/:id", handlePatchFinding);
 app.get("/api/findings", handleListFindings);
 app.post("/api/findings", handleCreateFinding);
@@ -2993,6 +3291,9 @@ app.get("/api/findings/:id", handleGetFinding);
 app.post("/api/findings/:id/verify", handleVerifyFinding);
 app.post("/api/findings/:id/triage", handleSecurityTriageFinding);
 app.post("/api/findings/:id/repro-prompt", handleReproPromptFinding);
+app.post("/api/findings/:id/publish", handlePublishFinding);
+app.get("/api/findings/:id/shepherd", handleGetFindingShepherd);
+app.post("/api/findings/:id/shepherd/poll", handlePollFindingShepherd);
 app.patch("/api/findings/:id", handlePatchFinding);
 
 // Remote Streamable HTTP MCP server.
