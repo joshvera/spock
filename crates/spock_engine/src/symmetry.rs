@@ -80,7 +80,14 @@ impl Symmetry {
             let TypeDefKind::Atoms(atoms) = &program.def(*id).kind else {
                 unreachable!("spock_ir validates that symmetry lists atom types");
             };
-            sizes[id.index()] = Some(atoms.len());
+            // An atom type with fewer than two atoms has only the identity permutation:
+            // keep it out of `sizes` so fields mentioning only it stay invariant.
+            if atoms.len() >= 2 {
+                sizes[id.index()] = Some(atoms.len());
+            }
+        }
+        if sizes.iter().all(Option::is_none) {
+            return Ok(None);
         }
         let count = sizes.iter().flatten().try_fold(1usize, |n, size| {
             (1..=*size).try_fold(n, |n, k| n.checked_mul(k).filter(|n| *n <= MAX_RENAMINGS))
@@ -801,5 +808,63 @@ mod tests {
                 vec![None, None, Some(vec![1, 0])],
             ]
         );
+    }
+
+    fn build_symmetry(source: &str, model: &str) -> Option<Symmetry> {
+        let program = spock_types::load("test.spock", source, Some(model))
+            .unwrap_or_else(|d| panic!("{}", d.render("test.spock", source)));
+        let store = crate::store::Store::new(10, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = crate::compile::compile(&program, &[], &[], &mut heap, crate::Backend::Vm)
+            .unwrap_or_else(|e| panic!("compile failed: {}", e.message));
+        Symmetry::new(&program, &compiled.code.layout, &mut heap, &compiled.consts)
+            .unwrap_or_else(|e| panic!("symmetry failed: {}", e.message))
+    }
+
+    #[test]
+    fn singleton_symmetry_types_match_omitting_them_on_multi_paxos_small() {
+        let spec_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/multi_paxos.spock");
+        let with_singletons = std::fs::read_to_string(&spec_path).expect("read multi_paxos.spock");
+        let replica_only = with_singletons.replacen(
+            "symmetry = [Replica, Write, Read];",
+            "symmetry = [Replica];",
+            1,
+        );
+        assert_ne!(with_singletons, replica_only, "multi_paxos small symmetry line changed");
+
+        let sym_all = build_symmetry(&with_singletons, "small").expect("small has symmetry");
+        let sym_rep = build_symmetry(&replica_only, "small").expect("replica-only has symmetry");
+
+        let atoms_of = |s: &Symmetry| -> Vec<Vec<Option<Vec<u32>>>> {
+            s.perms.iter().map(|p| p.atoms.clone()).collect()
+        };
+        assert_eq!(atoms_of(&sym_all), atoms_of(&sym_rep));
+        assert_eq!(sym_all.renamed, sym_rep.renamed);
+        assert_eq!(sym_all.sources, sym_rep.sources);
+        assert_eq!(sym_all.invariant_slots, sym_rep.invariant_slots);
+        assert_eq!(sym_all.varying_slots, sym_rep.varying_slots);
+        assert_eq!(sym_all.prefix_len, sym_rep.prefix_len);
+        assert_eq!(sym_all.varying_renamed, sym_rep.varying_renamed);
+        assert_eq!(sym_all.varying_sources, sym_rep.varying_sources);
+    }
+
+    #[test]
+    fn symmetry_with_only_singletons_is_none() {
+        let source = "
+            type Write;
+            struct State { pending: Seq<Write> }
+            impl State {
+                action init() -> State { State { pending: [] } }
+                action next(self) -> State { self }
+            }
+            model m {
+                type Write = {w1};
+                init = State::init;
+                next = State::next;
+                symmetry = [Write];
+            }
+        ";
+        assert!(build_symmetry(source, "m").is_none());
     }
 }

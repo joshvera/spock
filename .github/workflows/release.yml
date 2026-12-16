@@ -106,6 +106,13 @@ jobs:
           cargo gc build --release --locked -p spock-cli --target "$TARGET"
           bun .github/scripts/release-ci.ts binary-version --version "${GITHUB_REF_NAME#v}" --binary "./target/$TARGET/release/$BIN"
           "./target/$TARGET/release/$BIN" check specs/tcommit.spock --no-cache
+          if [[ "$TARGET" != *windows* ]]; then
+            cache_dir="$(mktemp -d)"
+            trap 'rm -rf "$cache_dir"' EXIT
+            SPOCK_CACHE_DIR="$cache_dir" "./target/$TARGET/release/$BIN" check specs/tcommit.spock
+            second_err="$(SPOCK_CACHE_DIR="$cache_dir" "./target/$TARGET/release/$BIN" check specs/tcommit.spock 2>&1 >/dev/null)"
+            [[ "$second_err" == *"answered from the cache"* ]]
+          fi
       - name: Stage vendor slice and archive without version overrides
         shell: bash
         env:
