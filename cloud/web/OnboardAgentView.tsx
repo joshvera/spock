@@ -70,12 +70,18 @@ const CLIENT_ITEMS: ReadonlyArray<{
     label: "Pi",
     sublabel: "mcp.json",
     icon: (
-      <span
-        aria-hidden="true"
-        className="w-[15px] h-[15px] inline-flex items-center justify-center font-serif font-bold text-[15px] leading-none text-[var(--spock-ink)] shrink-0"
+      <svg
+        width={16}
+        height={16}
+        viewBox="150 150 500 500"
+        role="img"
+        aria-label="Pi"
+        className="shrink-0"
       >
-        π
-      </span>
+        <path fill="#F09082" d="M165.29 165.29H517.36V400H400V282.65H165.29Z" />
+        <path fill="#4D9ABF" d="M165.29 282.65H282.65V400H400V517.36H282.65V634.72H165.29Z" />
+        <path fill="#F1BE58" d="M517.36 400H634.72V634.72H517.36Z" />
+      </svg>
     ),
   },
   {
