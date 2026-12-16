@@ -17,6 +17,13 @@ use spock_smt::{
 };
 
 /// Action, field, and stutter coverage observed on a conforming trace.
+/// Fields missing from a specific logged trace line under a per-state observation gate (#46).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LineUnobserved {
+    pub line: u32,
+    pub fields: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceCoverage {
     pub actions: Vec<String>,
@@ -33,6 +40,13 @@ pub struct TraceCoverage {
     /// Whether the trace ended with an explicit `{"end": true}` marker (issue #60).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<bool>,
+    /// Selected state fields when `--observe-fields` projected the trace before checking (#53).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_fields_projection: Option<Vec<String>>,
+    /// Per-line missing required fields under `--require-all-fields-every-state` /
+    /// `--require-fields-every-state` (#46).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unobserved_by_line: Vec<LineUnobserved>,
 }
 
 impl TraceCoverage {
@@ -75,6 +89,8 @@ impl TraceCoverage {
             stutters,
             terminal: None,
             ended: None,
+            observed_fields_projection: None,
+            unobserved_by_line: Vec::new(),
         }
     }
 
@@ -88,6 +104,54 @@ impl TraceCoverage {
     pub fn with_ended(mut self, ended: bool) -> Self {
         self.ended = Some(ended);
         self
+    }
+
+    /// Attaches the explicit `--observe-fields` projection list (issue #53).
+    pub fn with_projection(mut self, fields: Vec<String>) -> Self {
+        self.observed_fields_projection = Some(fields);
+        self
+    }
+
+    /// Attaches per-line missing required fields (issue #46).
+    pub fn with_unobserved_by_line(mut self, lines: Vec<LineUnobserved>) -> Self {
+        self.unobserved_by_line = lines;
+        self
+    }
+
+    /// Computes the union of action and field coverage across multiple independent traces of
+    /// `program` (issue #52).
+    pub fn union(
+        program: &Program,
+        coverages: &[TraceCoverage],
+        projection: Option<Vec<String>>,
+    ) -> TraceCoverage {
+        let leaf_actions = spock_engine::trace::step_actions(program);
+        let spec_fields = state_field_paths(program);
+        let mut actions = BTreeSet::new();
+        let mut observed_fields = BTreeSet::new();
+        let mut stutters = 0usize;
+        for cov in coverages {
+            actions.extend(cov.actions.iter().cloned());
+            observed_fields.extend(cov.observed_fields.iter().cloned());
+            stutters = stutters.saturating_add(cov.stutters);
+        }
+        let missing_actions =
+            leaf_actions.iter().filter(|a| !actions.contains(*a)).cloned().collect();
+        let missing_fields =
+            spec_fields.iter().filter(|f| !observed_fields.contains(*f)).cloned().collect();
+        TraceCoverage {
+            actions: actions.into_iter().collect(),
+            leaf_actions,
+            missing_actions,
+            observed_fields: observed_fields.into_iter().collect(),
+            spec_fields,
+            missing_fields,
+            stutters,
+            terminal: None,
+            ended: None,
+            observed_fields_projection: projection,
+            unobserved_by_line: Vec::new(),
+        }
     }
 
     /// Like [`TraceCoverage::of`], but restricts observed fields to the trace events actually
@@ -130,7 +194,115 @@ impl TraceCoverage {
             stutters,
             terminal: None,
             ended: None,
+            observed_fields_projection: None,
+            unobserved_by_line: Vec::new(),
         }
+    }
+}
+
+/// Resolves user-supplied field selectors (exact leaf names like `p.a` or struct prefixes like
+/// `p`) against `program`'s `State` fields. Returns canonical deduplicated leaf paths in spec
+/// order, or an error naming the first unknown field.
+pub fn resolve_state_fields(
+    program: &Program,
+    requested: &[String],
+) -> Result<Vec<String>, String> {
+    let spec_fields = state_field_paths(program);
+    let mut selected = BTreeSet::new();
+    for raw in requested {
+        let name = raw.trim();
+        if spec_fields.iter().any(|f| f == name) {
+            selected.insert(name.to_owned());
+            continue;
+        }
+        let prefix = format!("{name}.");
+        let mut matched_prefix = false;
+        for leaf in &spec_fields {
+            if leaf.starts_with(&prefix) {
+                selected.insert(leaf.clone());
+                matched_prefix = true;
+            }
+        }
+        if !matched_prefix {
+            let valid =
+                if spec_fields.is_empty() { "(none)".to_owned() } else { spec_fields.join(", ") };
+            return Err(format!("unknown State field `{name}` (available: {valid})"));
+        }
+    }
+    Ok(spec_fields.into_iter().filter(|f| selected.contains(f)).collect())
+}
+
+/// Checks every logged state in `trace` and returns lines missing any of `required_leaves`
+/// (issue #46).
+pub fn unobserved_fields_per_line(
+    program: &Program,
+    trace: &Trace,
+    required_leaves: &[String],
+) -> Vec<LineUnobserved> {
+    if required_leaves.is_empty() {
+        return Vec::new();
+    }
+    let Some(ty_idx) = program.tys.iter().position(|t| *t == Type::Def(program.state)) else {
+        return Vec::new();
+    };
+    let state_ty = Ty(ty_idx as u32);
+    let mut out = Vec::new();
+    for ev in &trace.events {
+        let mut line_observed = BTreeSet::new();
+        collect_observed_paths(program, state_ty, "", &ev.state, &mut line_observed);
+        let missing: Vec<String> =
+            required_leaves.iter().filter(|f| !line_observed.contains(*f)).cloned().collect();
+        if !missing.is_empty() {
+            out.push(LineUnobserved { line: ev.line, fields: missing });
+        }
+    }
+    out
+}
+
+/// Projects every event's observed `state` in `trace` down to `selected` fields (replacing all
+/// unselected fields with [`Seen::Unknown`]) without altering actions, arguments, or line
+/// numbers (issue #53). Returns the canonical kept leaf field paths.
+pub fn project_trace_fields(
+    program: &Program,
+    trace: &mut Trace,
+    selected: &[String],
+) -> Result<Vec<String>, String> {
+    let kept = resolve_state_fields(program, selected)?;
+    let kept_set: BTreeSet<&str> = kept.iter().map(String::as_str).collect();
+    let Some(ty_idx) = program.tys.iter().position(|t| *t == Type::Def(program.state)) else {
+        return Ok(kept);
+    };
+    let state_ty = Ty(ty_idx as u32);
+    for ev in &mut trace.events {
+        prune_seen(program, state_ty, "", &mut ev.state, &kept_set);
+    }
+    Ok(kept)
+}
+
+fn prune_seen(program: &Program, ty: Ty, prefix: &str, seen: &mut Seen, kept: &BTreeSet<&str>) {
+    if let Type::Def(id) = program.ty(ty)
+        && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+        && !fields.is_empty()
+    {
+        if let Seen::Is(spock_ir::Value::Struct(_, vals)) = seen {
+            let unpacked = vals.iter().cloned().map(Seen::Is).collect();
+            *seen = Seen::Fields(unpacked);
+        }
+        if let Seen::Fields(parts) = seen {
+            for (f, part) in fields.iter().zip(parts.iter_mut()) {
+                let path =
+                    if prefix.is_empty() { f.name.clone() } else { format!("{prefix}.{}", f.name) };
+                if f.is_ghost() {
+                    *part = Seen::Unknown;
+                } else {
+                    prune_seen(program, f.ty, &path, part, kept);
+                }
+            }
+        }
+        return;
+    }
+    if !prefix.is_empty() && !kept.contains(prefix) {
+        *seen = Seen::Unknown;
     }
 }
 

@@ -589,8 +589,14 @@ still pass the recorded lines to `spock trace`.
   (`spock trace jobs.spock - --model finishes --json`) to read a trace from stdin.
 - Enforce trace coverage with `--require-all-actions`, `--require-actions a,b`,
   `--require-all-fields` (expanding nested struct fields as `p.a`, `p.b`),
-  `--require-fields f,g`, and `--max-stutters N` (exit 16 on a coverage failure; `--json`
-  always includes `"coverage"`).
+  `--require-fields f,g`, `--require-all-fields-every-state`,
+  `--require-fields-every-state f,g`, `--max-stutters N`, `--max-hidden N`,
+  `--require-terminal` (established completion across all surviving final candidates), and
+  `--complete` (requiring a trailing `{"end": true}` marker line) — all exit 16 on a gate
+  failure; `--json` always includes `"coverage"`. Pass `--observe-fields f,g` to project a
+  captured trace to selected state fields without rewriting it (identified in text and JSON),
+  or pass multiple trace files (`spock trace spec.spock a.jsonl b.jsonl ...`) to check each
+  independently from `init` while gating union action/field coverage across the suite.
 - On a failed `spock prove`, spock automatically triages CTI pre-states up to
   `--triage-depth N` (default 6; 0 disables) to tell you whether a pre-state is reachable
   (with a concrete witness) or not found within N steps. The latter leaves reachability

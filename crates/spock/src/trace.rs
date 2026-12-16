@@ -58,9 +58,12 @@ pub struct TraceCheckArgs {
     /// The `.spock` file.
     #[arg(required = true)]
     spec: Option<String>,
-    /// The trace: JSON lines, a behavior as `spock check` prints one, or `-` for stdin.
-    #[arg(required = true)]
-    trace: Option<String>,
+    /// One or more traces: JSON lines, behaviors as `spock check` prints them, or `-` for stdin.
+    /// When multiple traces are given, each is validated independently from `init` and action /
+    /// field coverage gates (`--require-all-actions`, `--require-actions`, `--require-all-fields`,
+    /// `--require-fields`) aggregate the union across all matched traces.
+    #[arg(required = true, num_args = 1..)]
+    traces: Vec<String>,
     /// The model to check the trace against, which a file with one model needn't name.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
@@ -86,6 +89,16 @@ pub struct TraceCheckArgs {
     /// Require specific `State` field names (comma-separated or repeatable).
     #[arg(long, value_name = "FIELD", value_delimiter = ',')]
     require_fields: Vec<String>,
+    /// Fail unless every `State` field is observed on every logged state in the trace.
+    #[arg(long)]
+    require_all_fields_every_state: bool,
+    /// Require specific `State` field names to be observed on every logged state (comma-separated or repeatable).
+    #[arg(long, value_name = "FIELD", value_delimiter = ',')]
+    require_fields_every_state: Vec<String>,
+    /// Project trace observations down to only these `State` fields before checking (comma-separated or repeatable),
+    /// keeping original line numbers, actions, and arguments unchanged.
+    #[arg(long, value_name = "FIELD", value_delimiter = ',')]
+    observe_fields: Vec<String>,
     /// Fail if pure-stutter observations exceed N.
     #[arg(long, value_name = "N")]
     max_stutters: Option<usize>,
@@ -191,8 +204,11 @@ pub fn run(args: TraceArgs) -> ExitCode {
 // ---------------------------------------------------------------------------
 
 fn run_check(args: TraceCheckArgs) -> ExitCode {
+    if args.traces.len() > 1 {
+        return run_check_many(args);
+    }
     let spec_owned = args.spec.clone().expect("clap enforces required spec");
-    let trace_owned = args.trace.clone().expect("clap enforces required trace");
+    let trace_owned = args.traces[0].clone();
     let spec = spec_owned.as_str();
     let model = args.model.as_deref();
     let from_stdin = trace_owned == "-";
@@ -223,7 +239,13 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
 
     // Use `spock daemon` automatically if already running (or auto-start if `--daemon`), unless
     // `--no-daemon` or using local-only options not yet forwarded by the daemon RPC.
-    if !args.no_daemon && args.max_hidden.is_none() && !args.require_terminal && !args.complete {
+    let local_only = args.max_hidden.is_some()
+        || args.require_terminal
+        || args.complete
+        || args.require_all_fields_every_state
+        || !args.require_fields_every_state.is_empty()
+        || !args.observe_fields.is_empty();
+    if !args.no_daemon && !local_only {
         let socket = args.socket.clone().unwrap_or_else(default_socket_path);
         let client_opt = if args.daemon {
             match Client::connect_or_start(Some(&socket)) {
@@ -283,6 +305,10 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         Ok(loaded) => loaded,
         Err(not) => return cannot(&not.message, not.location, &not.text),
     };
+    let required_every = match resolve_every_state_fields(&program, &args) {
+        Ok(fields) => fields,
+        Err(msg) => return cannot(&msg, None, &format!("error: {msg}\n")),
+    };
     let parsed = match spock_types::trace_with_meta(&program, path, &text) {
         Ok(parsed) => parsed,
         Err(diagnostics) => {
@@ -291,7 +317,15 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
             return cannot(&first.message, Some(location(path, &text, first.span)), &out);
         }
     };
-    let trace = parsed.trace;
+    let mut trace = parsed.trace;
+    let projection = if !args.observe_fields.is_empty() {
+        match report_json::project_trace_fields(&program, &mut trace, &args.observe_fields) {
+            Ok(kept) => Some(kept),
+            Err(msg) => return cannot(&msg, None, &format!("error: {msg}\n")),
+        }
+    } else {
+        None
+    };
     let defaults = Options::default();
     let options = Options {
         max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
@@ -309,12 +343,22 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
     if parsed.ended || args.complete {
         cov = cov.with_ended(parsed.ended);
     }
+    if let Some(proj) = &projection {
+        cov = cov.with_projection(proj.clone());
+    }
+    let unobserved_lines =
+        report_json::unobserved_fields_per_line(&program, &trace, &required_every);
+    if !unobserved_lines.is_empty() {
+        cov = cov.with_unobserved_by_line(unobserved_lines.clone());
+    }
     let coverage = Some(cov);
     let last_line = trace.events.last().map(|e| e.line).unwrap_or(1);
     let coverage_errors = if matches!(report.outcome, Outcome::Matches { .. }) {
-        coverage.as_ref().map_or_else(Vec::new, |cov| {
+        let mut errs = coverage.as_ref().map_or_else(Vec::new, |cov| {
             check_coverage_gates(cov, &args, report.terminal, parsed.ended, last_line)
-        })
+        });
+        append_unobserved_line_errors(&unobserved_lines, &mut errs);
+        errs
     } else {
         Vec::new()
     };
@@ -346,6 +390,12 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         );
     } else {
         print!("{}", spock_report::trace(&sources, &file, &report));
+        if let Some(proj) = &projection {
+            println!(
+                "note: projected to observed fields: {} (other state fields ignored)",
+                proj.join(", ")
+            );
+        }
         if !coverage_errors.is_empty() {
             println!("error: trace coverage failed:");
             for err in &coverage_errors {
@@ -361,6 +411,252 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         Outcome::Diverges { .. } => DIVERGES,
         Outcome::Error { .. } => SPEC_ERROR,
     })
+}
+
+/// Validates multiple independent traces against one model, checking each from `init` and
+/// aggregating action / at-least-once field coverage across all matched traces (issue #52).
+fn run_check_many(args: TraceCheckArgs) -> ExitCode {
+    let spec_owned = args.spec.clone().expect("clap enforces required spec");
+    let spec = spec_owned.as_str();
+    let model = args.model.as_deref();
+    let err_color = !args.json && in_color(&std::io::stderr());
+    let cannot = |path: &str, message: &str, loc: Option<report_json::Location>, text: &str| {
+        if args.json {
+            println!("{}", report_json::trace_error(spec, model, path, message, loc));
+            eprintln!("{}", crate::json_stderr_diagnostic(spec, model, message, text));
+        } else {
+            eprint!("{text}");
+        }
+        ExitCode::from(SPEC_ERROR)
+    };
+
+    if args.traces.iter().filter(|t| t.as_str() == "-").count() > 1 {
+        let msg = "cannot read stdin (`-`) more than once";
+        return cannot("<stdin>", msg, None, &format!("error: {msg}\n"));
+    }
+
+    let (source, program) = match load_with_root(spec, model, args.root.as_deref(), err_color) {
+        Ok(loaded) => loaded,
+        Err(not) => return cannot(&args.traces[0], &not.message, not.location, &not.text),
+    };
+    let required_every = match resolve_every_state_fields(&program, &args) {
+        Ok(fields) => fields,
+        Err(msg) => return cannot(&args.traces[0], &msg, None, &format!("error: {msg}\n")),
+    };
+    let projection = if !args.observe_fields.is_empty() {
+        match report_json::resolve_state_fields(&program, &args.observe_fields) {
+            Ok(kept) => Some(kept),
+            Err(msg) => return cannot(&args.traces[0], &msg, None, &format!("error: {msg}\n")),
+        }
+    } else {
+        None
+    };
+
+    let defaults = Options::default();
+    let options = Options {
+        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
+        max_hidden: args.max_hidden,
+    };
+    let out_color = in_color(&std::io::stdout());
+    let sources = Sources {
+        spec,
+        source: &source,
+        program: &program,
+        files: &spock_report::Disk,
+        color: out_color,
+    };
+
+    let mut per_file_json: Vec<Value> = Vec::with_capacity(args.traces.len());
+    let mut matched_coverages: Vec<TraceCoverage> = Vec::new();
+    let mut per_file_gate_errors: Vec<String> = Vec::new();
+    let mut worst_non_cov_exit: Option<u8> = None;
+
+    let bump_exit = |worst: &mut Option<u8>, code: u8| {
+        let rank = |c: u8| match c {
+            SPEC_ERROR => 4,
+            12 => 3,
+            13 => 2,
+            DIVERGES => 1,
+            _ => 0,
+        };
+        if worst.is_none_or(|cur| rank(code) > rank(cur)) {
+            *worst = Some(code);
+        }
+    };
+
+    for raw_trace in &args.traces {
+        let from_stdin = raw_trace == "-";
+        let path = if from_stdin { "<stdin>" } else { raw_trace.as_str() };
+        let text = if from_stdin {
+            let mut buf = String::new();
+            match std::io::stdin().read_to_string(&mut buf) {
+                Ok(_) => buf,
+                Err(err) => {
+                    bump_exit(&mut worst_non_cov_exit, SPEC_ERROR);
+                    let msg = err.to_string();
+                    if args.json {
+                        let s = report_json::trace_error(spec, model, path, &msg, None);
+                        per_file_json.push(serde_json::from_str(&s).expect("error JSON"));
+                    } else {
+                        eprintln!("{path}: {msg}");
+                    }
+                    continue;
+                }
+            }
+        } else {
+            match fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(err) => {
+                    bump_exit(&mut worst_non_cov_exit, SPEC_ERROR);
+                    let msg = err.to_string();
+                    if args.json {
+                        let s = report_json::trace_error(spec, model, path, &msg, None);
+                        per_file_json.push(serde_json::from_str(&s).expect("error JSON"));
+                    } else {
+                        eprintln!("{path}: {msg}");
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let parsed = match spock_types::trace_with_meta(&program, path, &text) {
+            Ok(parsed) => parsed,
+            Err(diagnostics) => {
+                bump_exit(&mut worst_non_cov_exit, SPEC_ERROR);
+                let out = spock_report::diagnostics(&diagnostics, path, &text, err_color);
+                let first = &diagnostics[0];
+                if args.json {
+                    let loc = Some(location(path, &text, first.span));
+                    let s = report_json::trace_error(spec, model, path, &first.message, loc);
+                    per_file_json.push(serde_json::from_str(&s).expect("error JSON"));
+                } else {
+                    eprint!("{out}");
+                }
+                continue;
+            }
+        };
+        let mut trace = parsed.trace;
+        if !args.observe_fields.is_empty() {
+            let _ = report_json::project_trace_fields(&program, &mut trace, &args.observe_fields);
+        }
+        let report = spock_engine::validate(&program, &trace, &options);
+        let behavior = match &report.outcome {
+            Outcome::Matches { behavior }
+            | Outcome::InvariantViolated { behavior, .. }
+            | Outcome::PropertyViolated { behavior, .. }
+            | Outcome::Diverges { behavior, .. }
+            | Outcome::Error { behavior, .. } => behavior,
+        };
+        let mut cov = TraceCoverage::of(&program, &trace, behavior).with_terminal(report.terminal);
+        if parsed.ended || args.complete {
+            cov = cov.with_ended(parsed.ended);
+        }
+        if let Some(proj) = &projection {
+            cov = cov.with_projection(proj.clone());
+        }
+        let unobserved_lines =
+            report_json::unobserved_fields_per_line(&program, &trace, &required_every);
+        if !unobserved_lines.is_empty() {
+            cov = cov.with_unobserved_by_line(unobserved_lines.clone());
+        }
+
+        let last_line = trace.events.last().map(|e| e.line).unwrap_or(1);
+        let mut file_cov_errors = Vec::new();
+        match &report.outcome {
+            Outcome::Matches { .. } => {
+                check_per_file_gates(
+                    &cov,
+                    &args,
+                    report.terminal,
+                    parsed.ended,
+                    last_line,
+                    &mut file_cov_errors,
+                );
+                append_unobserved_line_errors(&unobserved_lines, &mut file_cov_errors);
+                for e in &file_cov_errors {
+                    per_file_gate_errors.push(format!("{path}: {e}"));
+                }
+                matched_coverages.push(cov.clone());
+            }
+            Outcome::InvariantViolated { .. } => bump_exit(&mut worst_non_cov_exit, 12),
+            Outcome::PropertyViolated { .. } => bump_exit(&mut worst_non_cov_exit, 13),
+            Outcome::Diverges { .. } => bump_exit(&mut worst_non_cov_exit, DIVERGES),
+            Outcome::Error { .. } => bump_exit(&mut worst_non_cov_exit, SPEC_ERROR),
+        }
+
+        let file = TraceFile { path, text: &text, trace: &trace };
+        if args.json {
+            let loc = match &report.outcome {
+                Outcome::Error { span: Some(span), .. } => crate::span_location(&sources, *span),
+                Outcome::Error { span: None, at: Some(at), .. } => {
+                    Some(location(path, &text, file.line_span(*at)))
+                }
+                _ => None,
+            };
+            let lines: Vec<u32> = trace.events.iter().map(|e| e.line).collect();
+            let s = report_json::trace_report(
+                spec,
+                path,
+                &program,
+                &lines,
+                &report,
+                loc,
+                Some(&cov),
+                &file_cov_errors,
+            );
+            per_file_json.push(serde_json::from_str(&s).expect("trace JSON"));
+        } else {
+            print!("{}", spock_report::trace(&sources, &file, &report));
+            if !file_cov_errors.is_empty() {
+                println!("error: trace coverage failed in {path}:");
+                for err in &file_cov_errors {
+                    println!("  {err}");
+                }
+            }
+        }
+    }
+
+    let agg_cov = TraceCoverage::union(&program, &matched_coverages, projection.clone());
+    let mut agg_errors = per_file_gate_errors;
+    if worst_non_cov_exit.is_none() {
+        check_aggregate_gates(&agg_cov, &args, &mut agg_errors);
+    }
+
+    let exit_code = if let Some(code) = worst_non_cov_exit {
+        code
+    } else if !agg_errors.is_empty() {
+        COVERAGE
+    } else {
+        0
+    };
+
+    if args.json {
+        let out = serde_json::json!({
+            "version": 1,
+            "spec": spec,
+            "model": program.model.name,
+            "ok": exit_code == 0,
+            "traces": per_file_json,
+            "coverage": agg_cov,
+            "coverage_errors": agg_errors,
+        });
+        println!("{}", serde_json::to_string(&out).expect("suite trace JSON"));
+    } else {
+        if let Some(proj) = &projection {
+            println!(
+                "note: projected to observed fields: {} (other state fields ignored)",
+                proj.join(", ")
+            );
+        }
+        if worst_non_cov_exit.is_none() && !agg_errors.is_empty() {
+            println!("error: aggregate trace coverage failed:");
+            for err in &agg_errors {
+                println!("  {err}");
+            }
+        }
+    }
+    ExitCode::from(exit_code)
 }
 
 // ---------------------------------------------------------------------------
@@ -572,14 +868,31 @@ fn action_matches(observed: &[String], req: &str) -> bool {
     observed.iter().any(|name| name.ends_with(&suffix))
 }
 
-fn check_coverage_gates(
-    cov: &TraceCoverage,
+fn resolve_every_state_fields(
+    program: &spock_ir::Program,
     args: &TraceCheckArgs,
-    terminal: Option<TerminalStatus>,
-    ended: bool,
-    last_line: u32,
-) -> Vec<String> {
-    let mut errors = Vec::new();
+) -> Result<Vec<String>, String> {
+    if args.require_all_fields_every_state {
+        return Ok(report_json::state_field_paths(program));
+    }
+    if args.require_fields_every_state.is_empty() {
+        return Ok(Vec::new());
+    }
+    report_json::resolve_state_fields(program, &args.require_fields_every_state)
+}
+
+fn append_unobserved_line_errors(
+    unobserved: &[report_json::LineUnobserved],
+    errors: &mut Vec<String>,
+) {
+    for entry in unobserved {
+        for field in &entry.fields {
+            errors.push(format!("line {}: {field} unobserved", entry.line));
+        }
+    }
+}
+
+fn check_aggregate_gates(cov: &TraceCoverage, args: &TraceCheckArgs, errors: &mut Vec<String>) {
     let mut missing_actions = Vec::new();
     if args.require_all_actions {
         for a in &cov.missing_actions {
@@ -623,7 +936,16 @@ fn check_coverage_gates(
             missing_fields.join(", ")
         ));
     }
+}
 
+fn check_per_file_gates(
+    cov: &TraceCoverage,
+    args: &TraceCheckArgs,
+    terminal: Option<TerminalStatus>,
+    ended: bool,
+    last_line: u32,
+    errors: &mut Vec<String>,
+) {
     if let Some(max) = args.max_stutters
         && cov.stutters > max
     {
@@ -653,5 +975,17 @@ fn check_coverage_gates(
             "line {last_line}: trace ended without an end marker (`{{\"end\": true}}`)"
         ));
     }
+}
+
+fn check_coverage_gates(
+    cov: &TraceCoverage,
+    args: &TraceCheckArgs,
+    terminal: Option<TerminalStatus>,
+    ended: bool,
+    last_line: u32,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    check_aggregate_gates(cov, args, &mut errors);
+    check_per_file_gates(cov, args, terminal, ended, last_line, &mut errors);
     errors
 }
