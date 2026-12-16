@@ -90,6 +90,10 @@ pub(crate) const CHUNK_BITS: u32 = if cfg!(target_family = "wasm") { 13 } else {
 /// The log2 of the slots a check's store and seen set start with. They grow as they fill,
 /// and in wasm they start small, since a table's memory is taken whole there too.
 pub(crate) const FIRST_LOG2: u32 = if cfg!(target_family = "wasm") { 14 } else { 20 };
+/// Smaller starting table and first chunk for trace sessions (issue #32): a session usually
+/// interns few values, and grows its table and doubles chunks on demand up to `CHUNK`.
+pub(crate) const SESSION_LOG2: u32 = 14;
+pub(crate) const SESSION_FIRST_CHUNK: usize = 1 << 12;
 const CHUNKS: usize = 1 << CHUNK_BITS;
 pub(crate) const WRITER_SHIFT: u32 = OFFSET_BITS + CHUNK_BITS;
 const ID_BITS: u32 = 48;
@@ -163,6 +167,9 @@ pub struct Store {
     growing: AtomicBool,
     /// `true` when at most one thread ever accesses this store (skips atomic barriers in `intern`).
     single_thread: AtomicBool,
+    /// Size in words of the first chunk each writer allocates (`CHUNK` for checks, smaller for
+    /// trace sessions so idle/small sessions do not reserve 8 MiB upfront; doubles up to `CHUNK`).
+    first_chunk: usize,
     grow_mu: Mutex<()>,
     grow_cv: Condvar,
 }
@@ -232,7 +239,18 @@ impl Store {
     /// [`Store::new`], or the table there was no memory for: a system that keeps many trace
     /// sessions may run out of it for a new one's store.
     pub fn try_new(log2: u32, writers: usize) -> Result<Store, NoMemory> {
+        Store::try_new_with_chunk(log2, writers, CHUNK)
+    }
+
+    /// Like [`Store::try_new`], starting each writer's first chunk at `first_chunk` words
+    /// (clamped to `1..=CHUNK`) and doubling subsequent chunks up to `CHUNK` (issue #32).
+    pub fn try_new_with_chunk(
+        log2: u32,
+        writers: usize,
+        first_chunk: usize,
+    ) -> Result<Store, NoMemory> {
         assert!(writers > 0 && writers <= 256, "1 to 256 writers");
+        let first_chunk = first_chunk.clamp(1, CHUNK);
         // SAFETY: zero is a valid AtomicU64, which has 8 bytes, and 2^log2 isn't 0.
         let slots = unsafe { zeroed(1 << log2, "slots") }?;
         let arena = || {
@@ -258,6 +276,7 @@ impl Store {
             tables,
             growing: AtomicBool::new(false),
             single_thread: AtomicBool::new(writers == 1),
+            first_chunk,
             grow_mu: Mutex::new(()),
             grow_cv: Condvar::new(),
         })
@@ -293,11 +312,13 @@ impl Store {
         let claimed = arena.claimed.swap(true, Ordering::AcqRel);
         assert!(!claimed, "store arena {writer} has a writer already");
         let (chunk, offset, next_chunk) = *arena.left.lock().expect("the arena's position");
+        let chunk_cap = chunk.map_or(0, |c| arena.sizes[c].load(Ordering::Relaxed));
         let single_thread = self.single_thread.load(Ordering::Acquire);
         StoreWriter {
             store: self,
             writer,
             chunk,
+            chunk_cap,
             offset,
             next_chunk,
             single_thread,
@@ -511,8 +532,10 @@ pub(crate) fn put_rehashed(slots: &[AtomicU64], mask: usize, hash: u64, raw: u64
 pub struct StoreWriter<'s> {
     store: &'s Store,
     writer: usize,
-    /// The chunk small entries go to, once there is one, and the next free word in it.
+    /// The chunk small entries go to, once there is one, its length in words, and the next
+    /// free word in it.
     chunk: Option<usize>,
+    chunk_cap: usize,
     offset: usize,
     next_chunk: usize,
     /// Cached copy of `store.single_thread` at writer creation.
@@ -812,10 +835,17 @@ impl<'s> StoreWriter<'s> {
             (self.alloc_chunk(need), 0)
         } else {
             let chunk = match self.chunk {
-                Some(chunk) if self.offset + need <= CHUNK => chunk,
+                Some(chunk) if self.offset + need <= self.chunk_cap => chunk,
                 _ => {
-                    let chunk = self.alloc_chunk(CHUNK);
+                    let cap = self
+                        .store
+                        .first_chunk
+                        .checked_shl(self.next_chunk.min(16) as u32)
+                        .unwrap_or(CHUNK)
+                        .clamp(need, CHUNK);
+                    let chunk = self.alloc_chunk(cap);
                     self.chunk = Some(chunk);
+                    self.chunk_cap = cap;
                     self.offset = 0;
                     chunk
                 }

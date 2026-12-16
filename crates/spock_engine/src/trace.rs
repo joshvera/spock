@@ -14,6 +14,7 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 
@@ -32,7 +33,7 @@ use crate::{
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
     search::{failing, panic_message},
-    store::{FIRST_LOG2, Store},
+    store::{SESSION_FIRST_CHUNK, SESSION_LOG2, Store},
     threads::{self, NoStack},
     vm::Vm,
     word::Word,
@@ -512,8 +513,15 @@ fn run(
 /// in the engine, is resumed on the caller, where [`validate`] reports it as an error, and
 /// leaves the session of no use.
 pub struct Session {
-    model: Model,
+    /// Kept alive across pushes so each event reuses its heap, `SmallL1` cache, and VMs instead
+    /// of reallocating per push (issue #34).
+    ///
+    /// **Drop order invariant**: `machines` MUST be declared before `model` so it is always
+    /// dropped while the heap-allocated `Model` is still alive. `Arc<Model>` is used rather than
+    /// `Box<Model>` so moving `Session` never retags the pointed-to `Model` as `Unique`.
+    machines: Machines<'static>,
     progress: Progress,
+    model: Arc<Model>,
 }
 
 /// What a session checks events against: the model, compiled.
@@ -606,7 +614,13 @@ impl Session {
     ) -> Result<Session, Outcome> {
         let opened = threads::on_session_stack(|| Session::open_here(program, options, backend));
         let (model, progress) = opened.unwrap_or_else(|no| Err(no_stack(no, None)))?;
-        Ok(Session { model, progress })
+        let model = Arc::new(model);
+        // SAFETY: `model` lives at a stable address behind `Arc<Model>` (no `Unique` retag on
+        // move), is never mutated through `&mut Model`, and `machines` is declared before `model`
+        // so Rust always drops `machines` before dropping the `Arc<Model>`.
+        let model_ref: &'static Model = unsafe { &*Arc::as_ptr(&model) };
+        let machines = Machines::new(model_ref);
+        Ok(Session { machines, progress, model })
     }
 
     /// [`Session::open_on`]'s model and progress, on the caller's stack.
@@ -631,8 +645,10 @@ impl Session {
             ));
         }
         // A system that keeps many sessions may have no memory left for a new one's store:
-        // that is an error, as no stack is.
-        let store = Store::try_new(FIRST_LOG2, 1).map_err(|no| error(no.to_string(), None))?;
+        // that is an error, as no stack is. Start small (2^14 slots, 32 KiB first chunk) and
+        // grow on demand (issue #32).
+        let store = Store::try_new_with_chunk(SESSION_LOG2, 1, SESSION_FIRST_CHUNK)
+            .map_err(|no| error(no.to_string(), None))?;
         let lowered = properties::lower(program).map_err(|err| error(err.message, err.span))?;
         if !lowered.branch.formulas.is_empty() {
             return Err(error(
@@ -703,15 +719,24 @@ impl Session {
         Ok((model, progress))
     }
 
+    /// Borrows the pinned model, warm machines, and progress for a single session operation.
+    /// The returned `&'static Model` is only used inside private `Session` methods and never
+    /// escapes `&mut self`.
+    fn parts(&mut self) -> (&'static Model, &mut Machines<'static>, &mut Progress) {
+        // SAFETY: `self.model` stays alive behind `Arc<Model>` for the entire lifetime of `self`,
+        // is never mutably borrowed, and the returned reference never escapes `&mut self`.
+        let model = unsafe { &*Arc::as_ptr(&self.model) };
+        (model, &mut self.machines, &mut self.progress)
+    }
+
     /// Takes `event`, the trace's next, if some behavior of the model matches the events so
     /// far and it: then the number of states the run could be in after it. Otherwise the
     /// report of why not, its `at` the event's index, and the session is as it was before.
     #[allow(clippy::result_large_err)]
     pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
-        let Session { model, progress } = self;
+        let (model, machines, progress) = self.parts();
         let started = Instant::now();
-        let pushed =
-            threads::on_session_stack(|| progress.push(model, &mut Machines::new(model), event));
+        let pushed = threads::on_session_stack(|| progress.push(model, machines, event));
         pushed.unwrap_or_else(|no| {
             let outcome = no_stack(no, Some(progress.events.len()));
             Err(progress.report(started, outcome, None))
@@ -756,7 +781,8 @@ impl Session {
     /// the last, hidden steps included. Empty before the first event. An error only where
     /// there was no stack to find it on.
     pub fn behavior(&mut self) -> Result<Vec<Matched>, Outcome> {
-        let Session { model, progress } = self;
+        let Session { progress, model, .. } = self;
+        let model: &Model = model;
         threads::on_session_stack(|| progress.behavior(model)).map_err(|no| no_stack(no, None))
     }
 
@@ -783,8 +809,8 @@ impl Session {
                 },
             );
         }
-        let Session { model, progress } = self;
-        match threads::on_session_stack(|| progress.validate_all(model, trace, started)) {
+        let (model, machines, progress) = self.parts();
+        match threads::on_session_stack(|| progress.validate_all(model, machines, trace, started)) {
             Ok(report) => report,
             Err(no) => failure(started, no_stack(no, None)),
         }
@@ -792,18 +818,18 @@ impl Session {
 
     /// Enumerates up to `limit` valid initial states of the compiled model.
     pub fn initial_states(&mut self, limit: usize) -> Result<Vec<State>, Outcome> {
-        let Session { model, .. } = self;
+        let (model, machines, _) = self.parts();
         let limit = limit.max(1);
-        threads::on_session_stack(|| model.initial_states_inner(limit))
+        threads::on_session_stack(|| model.initial_states_inner(machines, limit))
             .map_err(|no| no_stack(no, None))?
     }
 
     /// Enumerates up to `limit` distinct enabled non-hidden steps from the session's current
     /// candidate frontier (or from the initial states when no events have been pushed yet).
     pub fn enabled_steps(&mut self, limit: usize) -> Result<Vec<EnabledStep>, Outcome> {
-        let Session { model, progress } = self;
+        let (model, machines, progress) = self.parts();
         let limit = limit.max(1);
-        threads::on_session_stack(|| progress.enabled_steps(model, limit))
+        threads::on_session_stack(|| progress.enabled_steps(model, machines, limit))
             .map_err(|no| no_stack(no, None))?
     }
 
@@ -815,9 +841,9 @@ impl Session {
         &mut self,
         limit: usize,
     ) -> Result<Vec<ClassifiedStep>, Outcome> {
-        let Session { model, progress } = self;
+        let (model, machines, progress) = self.parts();
         let limit = limit.max(1);
-        threads::on_session_stack(|| progress.enabled_steps_classified(model, limit))
+        threads::on_session_stack(|| progress.enabled_steps_classified(model, machines, limit))
             .map_err(|no| no_stack(no, None))?
     }
 
@@ -825,16 +851,16 @@ impl Session {
     /// `(action, args)` inputs from the model's domain. Used by `mode = drive` (`disabled_every`)
     /// to pick genuine model-disabled (`Enablement::None`) refusal probes.
     pub fn input_catalog(&mut self, max_states: usize) -> Result<Vec<InputSpec>, Outcome> {
-        let Session { model, .. } = self;
+        let (model, machines, _) = self.parts();
         let max_states = max_states.clamp(1, 4096);
-        threads::on_session_stack(|| model.input_catalog_inner(max_states))
+        threads::on_session_stack(|| model.input_catalog_inner(machines, max_states))
             .map_err(|no| no_stack(no, None))?
     }
 
     /// Generates concrete, valid execution traces directly from this warm compiled model.
     pub fn generate_traces(&mut self, opts: &GenerateOptions) -> Result<GenerateReport, Outcome> {
-        let Session { model, .. } = self;
-        threads::on_session_stack(|| model.generate_traces_inner(opts))
+        let (model, machines, _) = self.parts();
+        threads::on_session_stack(|| model.generate_traces_inner(machines, opts))
             .map_err(|no| no_stack(no, None))?
     }
 }
@@ -1067,16 +1093,22 @@ impl Model {
         State { action, args, fields: m.fields(slots) }
     }
 
-    fn initial_states_inner(&self, limit: usize) -> Result<Vec<State>, Outcome> {
-        let mut machines = Machines::new(self);
-        let inits = self.initial_slots(&mut machines, limit)?;
+    fn initial_states_inner<'m>(
+        &'m self,
+        machines: &mut Machines<'m>,
+        limit: usize,
+    ) -> Result<Vec<State>, Outcome> {
+        let inits = self.initial_slots(machines, limit)?;
         Ok(inits.iter().map(|s| self.decode_state(s, None)).collect())
     }
 
-    fn generate_traces_inner(&self, opts: &GenerateOptions) -> Result<GenerateReport, Outcome> {
+    fn generate_traces_inner<'m>(
+        &'m self,
+        machines: &mut Machines<'m>,
+        opts: &GenerateOptions,
+    ) -> Result<GenerateReport, Outcome> {
         let started = Instant::now();
-        let mut machines = Machines::new(self);
-        let inits = self.initial_slots(&mut machines, opts.max_states.clamp(1, 1024))?;
+        let inits = self.initial_slots(machines, opts.max_states.clamp(1, 1024))?;
         let leaf_total = self
             .steps
             .iter()
@@ -1131,7 +1163,7 @@ impl Model {
                         continue;
                     }
                     let cur = arena[id].slots.clone();
-                    let succs = self.next_succs(&mut machines, &cur, 256, false)?;
+                    let succs = self.next_succs(machines, &cur, 256, false)?;
                     for s in succs {
                         let is_new_action = !action_witness.contains_key(&s.action);
                         let is_new_state = seen_states.insert(Box::from(s.slots.as_slice()));
@@ -1207,7 +1239,7 @@ impl Model {
                     seen_states.insert(Box::from(cur.as_slice()));
                     let mut states = vec![self.decode_state(&cur, None)];
                     for _ in 0..opts.steps {
-                        let succs = self.next_succs(&mut machines, &cur, 256, false)?;
+                        let succs = self.next_succs(machines, &cur, 256, false)?;
                         if succs.is_empty() {
                             break;
                         }
@@ -1271,9 +1303,12 @@ impl Model {
         })
     }
 
-    fn input_catalog_inner(&self, max_states: usize) -> Result<Vec<InputSpec>, Outcome> {
-        let mut machines = Machines::new(self);
-        let inits = self.initial_slots(&mut machines, 64)?;
+    fn input_catalog_inner<'m>(
+        &'m self,
+        machines: &mut Machines<'m>,
+        max_states: usize,
+    ) -> Result<Vec<InputSpec>, Outcome> {
+        let inits = self.initial_slots(machines, 64)?;
         let mut seen_states: FxHashSet<Box<[Word]>> = FxHashSet::default();
         let mut queue: VecDeque<Vec<Word>> = VecDeque::new();
         for init in inits {
@@ -1284,7 +1319,7 @@ impl Model {
         let mut seen_inputs: FxHashSet<(u32, Vec<Word>)> = FxHashSet::default();
         let mut out = Vec::new();
         while let Some(cur) = queue.pop_front() {
-            let succs = self.next_succs(&mut machines, &cur, 256, false)?;
+            let succs = self.next_succs(machines, &cur, 256, false)?;
             for s in succs {
                 if seen_inputs.insert((s.action, s.args.clone())) {
                     let decoded = self.decode_state(&s.slots, Some((s.site, &s.args, &cur)));
@@ -1330,8 +1365,13 @@ impl Progress {
         self.most = 0;
     }
 
-    fn validate_all(&mut self, model: &Model, trace: &Trace, started: Instant) -> Report {
-        let mut machines = Machines::new(model);
+    fn validate_all<'m>(
+        &mut self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        trace: &Trace,
+        started: Instant,
+    ) -> Report {
         for (i, event) in trace.events.iter().enumerate() {
             if let Err(message) = self.read(model, &mut machines.heap, event) {
                 return failure(
@@ -1341,11 +1381,11 @@ impl Progress {
             }
         }
         for _ in 0..trace.events.len() {
-            if let Err(outcome) = self.advance(model, &mut machines) {
+            if let Err(outcome) = self.advance(model, machines) {
                 return self.report(started, outcome, None);
             }
         }
-        let terminal = match self.terminal_status(model, &mut machines) {
+        let terminal = match self.terminal_status(model, machines) {
             Ok(status) => status,
             Err((error, at_node)) => {
                 let behavior = self.behavior_to(model, at_node);
@@ -1362,10 +1402,14 @@ impl Progress {
         self.report(started, outcome, terminal)
     }
 
-    fn enabled_steps(&self, model: &Model, limit: usize) -> Result<Vec<EnabledStep>, Outcome> {
-        let mut machines = Machines::new(model);
+    fn enabled_steps<'m>(
+        &self,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
+        limit: usize,
+    ) -> Result<Vec<EnabledStep>, Outcome> {
         let frontier: Vec<Vec<Word>> = if self.states.is_empty() {
-            model.initial_slots(&mut machines, limit.min(64))?
+            model.initial_slots(machines, limit.min(64))?
         } else {
             self.states.iter().take(64).map(|&id| self.nodes.slots(id).to_vec()).collect()
         };
@@ -1376,7 +1420,7 @@ impl Progress {
             if rem == 0 {
                 break;
             }
-            let succs = model.next_succs(&mut machines, cur, rem.max(64), false)?;
+            let succs = model.next_succs(machines, cur, rem.max(64), false)?;
             for s in succs {
                 if !dedup.insert((s.action, s.args.clone(), s.slots.clone())) {
                     continue;
@@ -1402,14 +1446,14 @@ impl Progress {
         Ok(out)
     }
 
-    fn enabled_steps_classified(
+    fn enabled_steps_classified<'m>(
         &self,
-        model: &Model,
+        model: &'m Model,
+        machines: &mut Machines<'m>,
         limit: usize,
     ) -> Result<Vec<ClassifiedStep>, Outcome> {
-        let mut machines = Machines::new(model);
         let frontier: Vec<Vec<Word>> = if self.states.is_empty() {
-            model.initial_slots(&mut machines, limit.min(64))?
+            model.initial_slots(machines, limit.min(64))?
         } else {
             self.states.iter().take(64).map(|&id| self.nodes.slots(id).to_vec()).collect()
         };
@@ -1426,7 +1470,7 @@ impl Progress {
         let mut order: Vec<InputKey> = Vec::new();
 
         for cur in &frontier {
-            let succs = model.next_succs(&mut machines, cur, limit.max(64), false)?;
+            let succs = model.next_succs(machines, cur, limit.max(64), false)?;
             let mut seen_in_cur: FxHashSet<(u32, Vec<Word>)> = FxHashSet::default();
             for s in succs {
                 let key = (s.action, s.args.clone());
@@ -2700,7 +2744,7 @@ fn outside(
 #[cfg(test)]
 mod tests {
     use super::{Options, Outcome, Session};
-    use crate::store::{FIRST_LOG2, tests::NO_MEMORY};
+    use crate::store::{SESSION_LOG2, tests::NO_MEMORY};
     use crate::threads::tests::{KEPT_STACK, MAPPED, NO_STACK};
     use spock_ir::{ActionId, Event, Program, Seen, Value};
     use std::sync::{PoisonError, atomic::Ordering::Relaxed};
@@ -2783,12 +2827,13 @@ model m { init = State::init; next = State::tick; deadlock = false; }
         NO_MEMORY.set(Some("slots"));
         let opened = Session::open(&program, &options);
         NO_MEMORY.set(None);
-        let slots = format!("out of memory for a table of {} slots", 1u64 << FIRST_LOG2);
+        let slots = format!("out of memory for a table of {} slots", 1u64 << SESSION_LOG2);
         let Some(Outcome::Error { message, at: None, .. }) = opened.err() else {
             panic!("the open isn't an error");
         };
         assert_eq!(message, slots);
         let mut session = Session::open(&program, &options).expect("a session");
+        assert_eq!(session.model.store.capacity(), 1usize << SESSION_LOG2);
         assert_eq!(session.push(&event(tick, 0)), Ok(1));
     }
 
@@ -2802,11 +2847,8 @@ model m { init = State::init; next = State::tick; deadlock = false; }
 
         // Fill the session's store past half capacity so the next push must grow its slot table.
         let need = session.model.store.capacity() / 2 + 1;
-        {
-            let mut w = session.model.store.writer(0);
-            for i in 0..need {
-                w.intern(crate::store::Kind::Seq, &[crate::word::Word::int(i as i32)]);
-            }
+        for i in 0..need {
+            session.machines.heap.seq(&[crate::word::Word::int(i as i32)]);
         }
         NO_MEMORY.set(Some("slots"));
         let pushed = session.push(&event(tick, 1));
@@ -2822,5 +2864,32 @@ model m { init = State::init; next = State::tick; deadlock = false; }
         // Once memory is available again, the same push succeeds.
         assert_eq!(session.push(&event(tick, 1)), Ok(1));
         assert_eq!(session.matched(), 2);
+        assert!(session.model.store.capacity() > (1usize << SESSION_LOG2));
+    }
+
+    #[test]
+    fn session_starts_with_small_store_and_chunks_and_grows_across_pushes_issues_32_34() {
+        let _kept = KEPT_STACK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (program, tick) = counter();
+        let mut session = Session::open(&program, &Options::default()).expect("a session");
+        assert_eq!(session.model.store.capacity(), 1usize << SESSION_LOG2);
+        // Intern enough distinct sequences to span several doubling chunks and trigger slot growth
+        // while keeping the same reused `Machines` alive across pushes.
+        for i in 0..(1usize << (SESSION_LOG2 - 1)) + 32 {
+            session
+                .machines
+                .heap
+                .seq(&[crate::word::Word::int(i as i32), crate::word::Word::int((i * 3) as i32)]);
+        }
+        assert_eq!(session.push(&event(tick, 0)), Ok(1));
+        assert!(
+            session.model.store.capacity() > (1usize << SESSION_LOG2),
+            "session store should grow past initial SESSION_LOG2 capacity"
+        );
+        for n in 1..20 {
+            assert_eq!(session.push(&event(tick, n)), Ok(1));
+        }
+        assert_eq!(session.matched(), 20);
+        assert_eq!(session.behavior().expect("behavior").len(), 20);
     }
 }

@@ -114,6 +114,10 @@ struct Iter<'s> {
     _words: std::marker::PhantomData<&'s [Word]>,
 }
 
+// SAFETY: `words` is either null or points to an immutable `&'s [Word]` slice (`Word: Sync`),
+// just like `&'s [Word]` itself.
+unsafe impl Send for Iter<'_> {}
+
 impl<'s> Iter<'s> {
     fn empty() -> Self {
         Iter::range(0, 0)
