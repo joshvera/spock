@@ -60,7 +60,7 @@ three_rms: 32 distinct states, depth 6 (87 generated in 0.00 s)
     heading: 'Prove invariants for any N and triage failures',
     summary: 'checks the invariant for any number of resource managers, and triages the failure as a real bug.',
     bodyHtml:
-      '<code>spock prove</code> discharges inductive proof obligations across unbounded participants with in-process EPR and Z3/cvc5 — and automatically triages counterexamples to induction so you know whether a bug is real or needs a stronger invariant.',
+      '<code>spock prove</code> discharges inductive proof obligations across unbounded participants with a built-in pure-Rust EPR + native SMT solver (optional <code>--solver z3|cvc5</code>) — and automatically triages counterexamples to induction so you know whether a bug is real or needs a stronger invariant.',
     chrome: 'specs/tcommit.spock — prove',
     link: { href: '/features#proofs', label: 'Explore unbounded proofs →' },
     text: `$ spock prove specs/tcommit.spock --triage-depth 6

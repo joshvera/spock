@@ -254,8 +254,8 @@ checks `TypeOK`. A state where `x: 0..=2` holds 3 violates the invariant `State.
 For wrapping rather than checked addition, write `n.wrapping_add(1u8)` on a `u8`;
 `n.saturating_add(1u8)` clamps at 255. Cast explicitly with `.to_u8()` or `.to_int()`.
 Fixed-width operations, bitwise operators and shifts preserve their type; enumerate
-an explicit set, not the full type. The CPU VM and machine-code paths are supported;
-SMT and packed GPU lowering are not. JSON uses `{"type":"u8","value":"255"}` rather
+an explicit set, not the full type. CPU (VM & machine code) and SMT (`spock prove` /
+`--symbolic`) paths are supported; packed GPU lowering is not. JSON uses `{"type":"u8","value":"255"}` rather
 than a number. Try `spock check specs/packet_sequence.spock`.
 
 ### Functions and actions
@@ -482,7 +482,7 @@ post-state; never use model predictions as observations.
 | `spock check FILE --gpu` | GPU-accelerated exact-state check (Apple Silicon Metal / Linux CUDA; automatic CPU fallback) |
 | `spock check FILE --exact` | disables automatic COI + POR reductions for exact unreduced BFS counts (1:1 with TLC) |
 | `spock check FILE --symbolic --depth N` | bounded symbolic model checking via SMT up to N steps |
-| `spock prove [PATHS...] [--model NAME]` | proves the selected models' applicable obligations (in-process EPR + Z3/cvc5), then grades their expectations |
+| `spock prove [PATHS...] [--model NAME]` | proves the selected models' applicable obligations (built-in pure-Rust EPR + native SMT; optional `--solver z3\|cvc5`), then grades their expectations |
 | `spock test [PATHS]` | discovers and runs `test name { .. }` blocks (`mode = dst` WASI/native DST or `mode = drive` + `ddmin`) |
 | `spock test --list --json` | lists discovered `test` blocks without running them |
 | `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) emitted by your test suite against a model |

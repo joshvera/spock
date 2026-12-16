@@ -23,8 +23,10 @@ verification modes:
    (zero lossy 64-bit fingerprints; parallel BFS; temporal liveness & weak/strong fairness;
    symmetry reduction; fail-closed fallback to CPU).
 2. \`spock prove\` — automatic unbounded inductive invariant proofs over all N using a built-in
-   pure-Rust EPR/CDCL/RUP prover + Z3/cvc5 SMT-LIB2 fallback, with well-definedness (wd-INV)
-   guards, automatic CTI reachability triage (\`--triage-depth 6\`), and per-VC BLAKE3 caching.
+   pure-Rust EPR + native SMT solver (CDCL(T) + RUP/Farkas proof verification; zero external
+   solver install required, optional \`--solver z3|cvc5\` cross-checking), with well-definedness
+   (wd-INV) guards, automatic CTI reachability triage (\`--triage-depth 6\`), and per-VC BLAKE3
+   caching.
 3. \`spock check --symbolic --depth k\` — bounded symbolic model checking via SMT.
 4. \`spock trace\` — runtime trace conformance linking real Rust (\`spock_trace\`) and TypeScript /
    Vitest / Cloudflare Workers (\`vitest-spock\`) executions back to the spec with action/field/
@@ -61,12 +63,9 @@ cargo install --locked --force spock-cli
 Then run \`spock --version\` again and check it prints the latest version; if not, \`command -v
 spock\` shows which copy runs.
 
-For \`spock prove\` and \`--symbolic\` beyond the built-in EPR fragment, install Z3 (or cvc5):
-
-\`\`\`sh
-brew install z3    # macOS
-# or: apt-get install z3
-\`\`\`
+\`spock prove\` and \`spock check --symbolic\` use Spock's built-in pure-Rust native SMT solver by
+default — no external \`z3\` or \`cvc5\` installation is required (optional \`--solver z3|cvc5\`
+remains available for differential cross-checking if installed).
 
 ## Set up for your project
 

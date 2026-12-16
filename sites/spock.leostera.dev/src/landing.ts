@@ -192,7 +192,7 @@ const COMPARE_ROWS: readonly CompareRow[] = [
   {
     feature: 'Unbounded proofs (any N)',
     href: '/features#proofs',
-    spock: { mark: 'yes', note: 'EPR + Z3/cvc5' },
+    spock: { mark: 'yes', note: 'Built-in EPR + native SMT' },
     tlaplus: { mark: 'yes', note: 'TLAPM' },
     quint: { mark: 'partial', note: 'bounded SMT' },
     warpspec: { mark: 'no' },

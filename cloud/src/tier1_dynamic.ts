@@ -209,7 +209,7 @@ export function classifyCheckTier1(
   body: CloudCheckRequest,
 ): Tier1Eligibility {
   if (body.symbolic) {
-    return { eligible: false, reason: "symbolic SMT requires Tier-2 container (z3/cvc5)" };
+    return { eligible: false, reason: "symbolic SMT runs in Tier-2 container for CPU/memory budget" };
   }
   if (body.files.length > 1 || (body.paths && body.paths.length > 1)) {
     return { eligible: false, reason: "multi-file check uses Tier-2 container" };

@@ -37,7 +37,7 @@ export type CheckCommandOptions = Readonly<{
   model?: string | undefined;
   symbolic?: boolean | undefined;
   depth?: number | undefined;
-  solver?: "z3" | "cvc5" | undefined;
+  solver?: "native" | "z3" | "cvc5" | undefined;
   noCache?: boolean | undefined;
   timeoutMs?: number | undefined;
   rootDir?: string | undefined;
@@ -46,7 +46,7 @@ export type CheckCommandOptions = Readonly<{
 
 export type ProveCommandOptions = Readonly<{
   model?: string | undefined;
-  solver?: "z3" | "cvc5" | undefined;
+  solver?: "native" | "z3" | "cvc5" | undefined;
   timeoutSeconds?: number | undefined;
   timeoutMs?: number | undefined;
   rootDir?: string | undefined;

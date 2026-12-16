@@ -266,7 +266,7 @@ export function compareTlaPage(): string {
         <li><strong>Step-bounded temporal (<code>within(k)</code>):</strong> bound recovery deadlines natively without adding clock variables that multiply the state space.</li>
         <li><strong>Branching time (<code>CTL ∖ X</code>):</strong> check recoverability (<code>AG EF healthy</code>) and inevitable recovery (<code>AF</code>), which LTL cannot express.</li>
         <li><strong>Qualitative MDP probability (<code>random x in S</code>):</strong> verify randomized protocols like consensus coin flips with <code>almost_surely</code> (probability 1 under adversarial schedulers) directly in the engine.</li>
-        <li><strong>Automatic unbounded proofs (<code>spock prove</code>):</strong> discharge inductive invariants for <em>any N</em> via decidable EPR / Z3 / cvc5 without writing manual TLAPS proof scripts — with content-addressed per-VC caching.</li>
+        <li><strong>Automatic unbounded proofs (<code>spock prove</code>):</strong> discharge inductive invariants for <em>any N</em> via a built-in pure-Rust EPR + native SMT solver (optional Z3/cvc5 cross-checking) without writing manual TLAPS proof scripts — with content-addressed per-VC caching.</li>
       </ul>
     </div>
   </section>
@@ -379,7 +379,7 @@ export function compareQuintPage(): string {
         </table>
       </div>
       <p>
-        Beyond finite bounds, Quint’s Apalache backend checks up to a bounded step depth (<code>--max-steps</code>) for fixed finite parameters. Spock additionally ships <code>spock prove</code>, which generates inductive verification conditions and discharges them via EPR / Z3 / cvc5 for <strong>any N</strong> — proving properties hold for 3 nodes, 100 nodes, or a million nodes in milliseconds.
+        Beyond finite bounds, Quint’s Apalache backend checks up to a bounded step depth (<code>--max-steps</code>) for fixed finite parameters. Spock additionally ships <code>spock prove</code>, which generates inductive verification conditions and discharges them via a built-in pure-Rust EPR + native SMT solver (with optional Z3/cvc5 cross-checking) for <strong>any N</strong> — proving properties hold for 3 nodes, 100 nodes, or a million nodes in milliseconds.
       </p>
     </div>
   </section>

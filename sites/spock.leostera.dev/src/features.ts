@@ -224,7 +224,7 @@ fn delivery_guaranteed() -> Temporal {
     leadHtml:
       'Model checking explores finite sizes like 3 nodes or 8 messages — fast and great for catching bugs, but what about 10,000? <code>spock prove</code> checks your invariants inductively for <em>every</em> <code>N</code> at once.',
     howHtml:
-      'Spock proves that your <code>inductive</code> invariants hold initially and stay true across every action, using a pure-Rust prover backed by Z3 and cvc5 with per-obligation caching. If a step fails, <code>--triage-depth</code> tells you whether you hit a real reachable bug or just need a stronger invariant. You can also check <code>refines</code> mappings or run bounded symbolic search (<code>--symbolic --depth k</code>).',
+      'Spock proves that your <code>inductive</code> invariants hold initially and stay true across every action, using a built-in pure-Rust native SMT prover (zero external solver install required; optional <code>--solver z3|cvc5</code> cross-checking) with per-obligation caching. If a step fails, <code>--triage-depth</code> tells you whether you hit a real reachable bug or just need a stronger invariant. You can also check <code>refines</code> mappings or run bounded symbolic search (<code>--symbolic --depth k</code>).',
     file: 'stock_ledger.spock',
     code: `const STOCK: Int;
 
@@ -268,7 +268,7 @@ spock check --gpu spec/protocol.spock`,
     file: 'cli.sh',
     code: `spock check spec/                              # Parallel Cranelift CPU JIT
 spock check --gpu spec/two_phase.spock         # Exact-state Metal / CUDA GPU
-spock prove spec/stock_ledger.spock            # Unbounded inductive proof (EPR + Z3/cvc5)
+spock prove spec/stock_ledger.spock            # Unbounded inductive proof (built-in native SMT)
 spock trace spec/stock_ledger.spock run.jsonl  # Validate implementation trace`,
   },
 ];
