@@ -67,6 +67,7 @@ import {
   CampaignAgentCore,
   type CampaignAgentState,
   type CampaignLogEntry,
+  extractObligationsProved,
   extractStatesChecked,
   type CampaignStartInput,
   listAvailableModels,
@@ -806,6 +807,63 @@ export class CampaignAgent extends DurableObject<Env> {
             duration_ms: Date.now() - started,
           };
         },
+        runSpockProve: async (input) => {
+          const started = Date.now();
+          const solver = input.solver ?? "native";
+          const timeoutSec = Math.max(1, Math.min(60, input.timeoutSec ?? 10));
+          if (input.nodeOwnerKey && env.NODE_HUB) {
+            const hub = env.NODE_HUB.getByName(input.nodeOwnerKey);
+            const res = await hub.fetch("http://nodehub/rpc", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                node_id: input.nodeId ?? "auto",
+                method: "spock_prove",
+                params: { source: input.specSource, model: input.model, solver, timeout: timeoutSec },
+                timeout_ms: Math.min(120_000, (timeoutSec + 20) * 1000),
+              }),
+            });
+            const json = (await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              data?: { ok?: boolean; exit_code?: number; stdout?: string; stderr?: string };
+              error?: string;
+            };
+            const inner = json.data ?? {};
+            return {
+              ok: Boolean(json.ok && inner.ok),
+              exit_code: inner.exit_code ?? (res.ok ? 0 : 1),
+              stdout: (inner.stdout ?? "").slice(0, 12_000),
+              stderr: (inner.stderr ?? json.error ?? "").slice(0, 6_000),
+              duration_ms: Date.now() - started,
+            };
+          }
+          const bytes = new TextEncoder().encode(input.specSource);
+          const hash = await sha256Hex(bytes);
+          await storage.putArtifact(hash, "spock", "campaign_model.spock", bytes);
+          const out = await runCommandInContainer(
+            "prove",
+            {
+              files: [{ path: "campaign_model.spock", hash }],
+              paths: ["campaign_model.spock"],
+              model: input.model,
+              solver,
+              timeout: timeoutSec,
+              json: false,
+            },
+            env,
+            storage,
+            { authMode: "local-dev", user: "campaign-agent" },
+            publish,
+          );
+          const resp = out.body as Partial<CommandRunResponse>;
+          return {
+            ok: resp.exit_code === 0,
+            exit_code: resp.exit_code ?? out.status,
+            stdout: (resp.stdout ?? "").slice(0, 12_000),
+            stderr: (resp.stderr ?? "").slice(0, 6_000),
+            duration_ms: Date.now() - started,
+          };
+        },
         submitAndVerifyFinding: async (input) => {
           const submitted = await submitFindingService(
             env,
@@ -862,6 +920,8 @@ export class CampaignAgent extends DurableObject<Env> {
             spentUsd: state.spentUsd,
             modelsRun: state.modelsRun ?? 0,
             statesChecked: state.statesChecked ?? 0,
+            proofsRun: state.proofsRun ?? 0,
+            obligationsProved: state.obligationsProved ?? 0,
             elapsedMs,
             ...(state.summary ? { notes: state.summary.slice(0, 1000) } : {}),
           });
@@ -1898,6 +1958,8 @@ portalApi.get("/me", async (c) => {
         durationMs: c.durationMs,
         modelsRun: orig?.modelsRun,
         statesChecked: orig?.statesChecked,
+        proofsRun: orig?.proofsRun,
+        obligationsProved: orig?.obligationsProved,
         elapsedMs: orig?.elapsedMs,
       };
     }),
@@ -1934,6 +1996,8 @@ function buildDashboardTelemetry(
     readonly durationMs?: number;
     readonly modelsRun?: number;
     readonly statesChecked?: number;
+    readonly proofsRun?: number;
+    readonly obligationsProved?: number;
     readonly elapsedMs?: number;
   }>,
   findings: ReadonlyArray<FindingRecord>,
@@ -1957,6 +2021,8 @@ function buildDashboardTelemetry(
       campaigns: number;
       modelsRun: number;
       statesChecked: number;
+      proofsRun: number;
+      obligationsProved: number;
       runtimeMs: number;
       findings: number;
     }
@@ -1969,6 +2035,8 @@ function buildDashboardTelemetry(
       campaigns: 0,
       modelsRun: 0,
       statesChecked: 0,
+      proofsRun: 0,
+      obligationsProved: 0,
       runtimeMs: 0,
       findings: 0,
     });
@@ -1982,6 +2050,8 @@ function buildDashboardTelemetry(
       campaigns: number;
       modelsRun: number;
       statesChecked: number;
+      proofsRun: number;
+      obligationsProved: number;
       runtimeMs: number;
       findings: number;
       advisories: number;
@@ -1997,6 +2067,8 @@ function buildDashboardTelemetry(
         campaigns: 0,
         modelsRun: 0,
         statesChecked: 0,
+        proofsRun: 0,
+        obligationsProved: 0,
         runtimeMs: 0,
         findings: 0,
         advisories: 0,
@@ -2008,6 +2080,8 @@ function buildDashboardTelemetry(
 
   let totalModelsRun = 0;
   let totalStatesChecked = 0;
+  let totalProofsRun = 0;
+  let totalObligationsProved = 0;
   let totalRuntimeMs = 0;
   let activeRuns = 0;
 
@@ -2024,15 +2098,24 @@ function buildDashboardTelemetry(
     const models = typeof camp.modelsRun === "number" && camp.modelsRun > 0 ? camp.modelsRun : 1;
     const states =
       typeof camp.statesChecked === "number" && camp.statesChecked > 0 ? camp.statesChecked : 0;
+    const proofs = typeof camp.proofsRun === "number" && camp.proofsRun > 0 ? camp.proofsRun : 0;
+    const obligations =
+      typeof camp.obligationsProved === "number" && camp.obligationsProved > 0
+        ? camp.obligationsProved
+        : 0;
 
     totalModelsRun += models;
     totalStatesChecked += states;
+    totalProofsRun += proofs;
+    totalObligationsProved += obligations;
     totalRuntimeMs += runtimeMs;
 
     const rr = ensureRepo(camp.repo, camp.ecosystem);
     rr.campaigns += 1;
     rr.modelsRun += models;
     rr.statesChecked += states;
+    rr.proofsRun += proofs;
+    rr.obligationsProved += obligations;
     rr.runtimeMs += runtimeMs;
 
     const b = buckets.get(dayKey(camp.createdAt));
@@ -2040,6 +2123,8 @@ function buildDashboardTelemetry(
       b.campaigns += 1;
       b.modelsRun += models;
       b.statesChecked += states;
+      b.proofsRun += proofs;
+      b.obligationsProved += obligations;
       b.runtimeMs += runtimeMs;
     }
   }
@@ -2054,23 +2139,37 @@ function buildDashboardTelemetry(
     const models =
       job.kind === "test" ? Math.max(1, job.shardsCompleted || job.shardsRequested || 1) : 1;
     let states = 0;
+    let obligations = 0;
+    const isProve = job.kind === "prove";
     if (job.output && typeof job.output === "object" && !Array.isArray(job.output)) {
       const o = job.output as Record<string, unknown>;
       if (typeof o.distinct_states === "number") states += o.distinct_states;
       else if (typeof o.states === "number") states += o.states;
       else if (typeof o.seeds_run === "number") states += o.seeds_run;
       if (states === 0 && typeof o.stdout === "string") states += extractStatesChecked(o.stdout);
+      if (isProve && typeof o.stdout === "string") obligations += extractObligationsProved(o.stdout);
     }
     if (states === 0 && job.summary) states += extractStatesChecked(job.summary);
+    if (isProve && obligations === 0 && job.summary) {
+      obligations += extractObligationsProved(job.summary);
+    }
 
     totalModelsRun += models;
     totalStatesChecked += states;
+    if (isProve) {
+      totalProofsRun += 1;
+      totalObligationsProved += obligations;
+    }
     totalRuntimeMs += runtimeMs;
 
     const b = buckets.get(dayKey(job.startedAt));
     if (b) {
       b.modelsRun += models;
       b.statesChecked += states;
+      if (isProve) {
+        b.proofsRun += 1;
+        b.obligationsProved += obligations;
+      }
       b.runtimeMs += runtimeMs;
     }
   }
@@ -2088,6 +2187,8 @@ function buildDashboardTelemetry(
     totals: {
       modelsRun: totalModelsRun,
       statesChecked: totalStatesChecked,
+      proofsRun: totalProofsRun,
+      obligationsProved: totalObligationsProved,
       runtimeMs: totalRuntimeMs,
       campaignsRun: campaigns.length,
       verifiedFindings: findings.length,
@@ -2099,12 +2200,15 @@ function buildDashboardTelemetry(
       campaigns: b.campaigns,
       modelsRun: b.modelsRun,
       statesChecked: b.statesChecked,
+      proofsRun: b.proofsRun,
+      obligationsProved: b.obligationsProved,
       runtimeMin: Math.round((b.runtimeMs / 60_000) * 10) / 10,
       findings: b.findings,
     })),
     byRepo: Array.from(byRepoMap.values()).sort(
       (a, b) =>
         b.statesChecked - a.statesChecked ||
+        b.obligationsProved - a.obligationsProved ||
         b.campaigns - a.campaigns ||
         b.findings - a.findings,
     ),
@@ -2419,6 +2523,124 @@ portalApi.post("/cli/device/approve", async (c) => {
     ...(resolved.session.email ? { email: resolved.session.email } : {}),
   });
   return c.json({ ok: true, status: "approved", user: resolved.session.login });
+});
+
+async function handleInlineProve(
+  c: AppContext,
+  storage: SpockStorage,
+  identity: AuthIdentity,
+  ownerKey: string,
+) {
+  let body: {
+    source?: string;
+    filename?: string;
+    model?: string;
+    solver?: "native" | "z3" | "cvc5";
+    timeout?: number;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const source = typeof body.source === "string" ? body.source : "";
+  if (!source.trim()) return c.json({ error: "source is required" }, 400);
+  const solver = body.solver === "z3" || body.solver === "cvc5" ? body.solver : "native";
+  const timeout =
+    typeof body.timeout === "number" && Number.isFinite(body.timeout)
+      ? Math.max(1, Math.min(60, Math.round(body.timeout)))
+      : 10;
+  const filename =
+    typeof body.filename === "string" && body.filename.trim()
+      ? body.filename.trim()
+      : "spec/playground.spock";
+  const started = Date.now();
+
+  // Prefer an online local node if the user has joined one (runs latest local `spock_smt`!).
+  const nodes = await listOwnerNodes(c.env, ownerKey);
+  if (nodes.length > 0 && c.env.NODE_HUB) {
+    const hub = c.env.NODE_HUB.getByName(ownerKey);
+    const res = await hub.fetch("http://nodehub/rpc", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        node_id: "auto",
+        method: "spock_prove",
+        params: { source, model: body.model || undefined, solver, timeout },
+        timeout_ms: Math.min(90_000, (timeout + 15) * 1000),
+      }),
+    });
+    const rpc = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      node_id?: string;
+      wall_ms?: number;
+      data?: { ok?: boolean; exit_code?: number; stdout?: string; stderr?: string };
+      error?: string;
+    };
+    if (res.ok && rpc.ok && rpc.data) {
+      const stdout = rpc.data.stdout ?? "";
+      const stderr = rpc.data.stderr ?? "";
+      return c.json({
+        ok: Boolean(rpc.data.ok),
+        exit_code: rpc.data.exit_code ?? 0,
+        stdout,
+        stderr,
+        wall_ms: rpc.wall_ms ?? Date.now() - started,
+        solver,
+        target: rpc.node_id ? `node:${rpc.node_id}` : "local-node",
+        obligations_proved: extractObligationsProved(`${stdout}\n${stderr}`),
+      });
+    }
+  }
+
+  // Fallback: execute `spock prove --solver native` in SpockRunner container.
+  const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
+  const bytes = new TextEncoder().encode(source);
+  const hash = await sha256Hex(bytes);
+  await storage.putArtifact(hash, "spock", filename, bytes);
+  const out = await runCommandInContainer(
+    "prove",
+    {
+      files: [{ path: filename, hash }],
+      paths: [filename],
+      model: body.model || undefined,
+      solver,
+      timeout,
+      json: false,
+    },
+    c.env,
+    storage,
+    identity,
+    publish,
+  );
+  const resp = out.body as Partial<CommandRunResponse> & { error?: string };
+  const stdout = resp.stdout ?? "";
+  const stderr = resp.stderr ?? resp.error ?? "";
+  return c.json(
+    {
+      ok: out.status < 400 && resp.exit_code === 0,
+      exit_code: resp.exit_code ?? out.status,
+      stdout,
+      stderr,
+      wall_ms: resp.elapsed_ms ?? Date.now() - started,
+      solver,
+      target: "cloud-runner",
+      obligations_proved: extractObligationsProved(`${stdout}\n${stderr}`),
+    },
+    out.status < 500 ? 200 : (out.status as 500),
+  );
+}
+
+portalApi.post("/prove", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  return handleInlineProve(
+    c,
+    storage,
+    { authMode: "bearer", user: resolved.session.login, email: resolved.session.email },
+    `gh:${resolved.session.githubUserId}`,
+  );
 });
 
 portalApi.get("/nodes", async (c) => {
@@ -3190,6 +3412,12 @@ app.post("/api/cli/device/approve", async (c) => {
     ...(identity.email ? { email: identity.email } : {}),
   });
   return c.json({ ok: true, status: "approved", user: identity.user });
+});
+
+app.post("/api/prove", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  return handleInlineProve(c, storage, identity, `op:${identity.user}`);
 });
 
 app.get("/api/nodes", async (c) => {

@@ -1,5 +1,12 @@
 import { Badge, Banner, Button } from "@cloudflare/kumo";
-import { CheckCircleIcon, CloudIcon, PlayIcon, SparkleIcon, WrenchIcon } from "@phosphor-icons/react";
+import {
+  CheckCircleIcon,
+  CloudIcon,
+  PlayIcon,
+  SealCheckIcon,
+  SparkleIcon,
+  WrenchIcon,
+} from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { SpockEditor } from "./SpockEditor.tsx";
 import { SpockSelect } from "./SpockSelect.tsx";
@@ -173,7 +180,18 @@ export function PlaygroundView({
   const [localCheck, setLocalCheck] = useState<{ report: WasmCheckReport; ms: number } | null>(null);
   const [lintReport, setLintReport] = useState<WasmLintReport | null>(null);
   const [busy, setBusy] = useState(false);
+  const [proving, setProving] = useState(false);
   const [cloudBusy, setCloudBusy] = useState(false);
+  const [proveResult, setProveResult] = useState<{
+    ok: boolean;
+    exit_code: number;
+    stdout: string;
+    stderr: string;
+    wall_ms: number;
+    solver: string;
+    target: string;
+    obligations_proved: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -247,6 +265,53 @@ export function PlaygroundView({
     }
   }
 
+  async function runProve() {
+    setProving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/prove", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          filename,
+          source,
+          solver: "native",
+          ...(model ? { model } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        exit_code?: number;
+        stdout?: string;
+        stderr?: string;
+        wall_ms?: number;
+        solver?: string;
+        target?: string;
+        obligations_proved?: number;
+        error?: string;
+      };
+      if (!res.ok && !data.stdout && !data.stderr) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      setProveResult({
+        ok: Boolean(data.ok),
+        exit_code: data.exit_code ?? (res.ok ? 0 : 1),
+        stdout: data.stdout ?? "",
+        stderr: data.stderr ?? data.error ?? "",
+        wall_ms: data.wall_ms ?? 0,
+        solver: data.solver ?? "native",
+        target: data.target ?? "cloud-runner",
+        obligations_proved: data.obligations_proved ?? 0,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProving(false);
+    }
+  }
+
   async function runInCloud() {
     setCloudBusy(true);
     setError(null);
@@ -289,6 +354,7 @@ export function PlaygroundView({
               setSource(preset.source);
               setModel("");
               setLocalCheck(null);
+              setProveResult(null);
               setLintReport(null);
               setError(null);
               setNotice(null);
@@ -330,6 +396,15 @@ export function PlaygroundView({
           </Button>
           <Button
             size="sm"
+            variant="secondary"
+            disabled={proving}
+            onClick={() => void runProve()}
+          >
+            <SealCheckIcon size={13} />
+            <span>{proving ? "Proving…" : "Prove (SMT)"}</span>
+          </Button>
+          <Button
+            size="sm"
             variant="primary"
             disabled={!isReady || busy}
             onClick={() => void runCheck()}
@@ -365,16 +440,45 @@ export function PlaygroundView({
         />
 
         <div className="w-full lg:w-[360px] xl:w-[400px] shrink-0 overflow-y-auto p-3.5 space-y-3 border-t lg:border-t-0 lg:border-l border-[var(--spock-hair)] bg-[var(--spock-paper)]">
-          {!localCheck && !lintReport && (!validation || validation.diagnostics.length === 0) && (
-            <div className="p-4 rounded-lg border border-dashed border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs text-[var(--spock-ink-2)] space-y-1.5">
-              <div className="font-semibold text-[var(--spock-ink)] flex items-center gap-1.5">
-                <CheckCircleIcon size={14} className="text-[var(--spock-teal)]" />
-                <span>In-browser Spock Model Checker</span>
+          {!localCheck &&
+            !proveResult &&
+            !lintReport &&
+            (!validation || validation.diagnostics.length === 0) && (
+              <div className="p-4 rounded-lg border border-dashed border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs text-[var(--spock-ink-2)] space-y-1.5">
+                <div className="font-semibold text-[var(--spock-ink)] flex items-center gap-1.5">
+                  <CheckCircleIcon size={14} className="text-[var(--spock-teal)]" />
+                  <span>Spock Model Checker &amp; Native SMT Prover</span>
+                </div>
+                <p className="leading-relaxed">
+                  Click <strong>Check in Browser</strong> for instant <code>spock.wasm</code>{" "}
+                  bounded exploration, or <strong>Prove (SMT)</strong> to prove invariants by
+                  induction via <code>spock_smt</code>.
+                </p>
               </div>
-              <p className="leading-relaxed">
-                Runs <code>spock.wasm</code> directly inside your browser. Click{" "}
-                <strong>Check in Browser</strong> to verify invariants and explore reachable states.
-              </p>
+            )}
+
+          {proveResult && (
+            <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-3 space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-mono">
+                <span className="font-semibold">
+                  Prove ({proveResult.solver}) · {proveResult.wall_ms.toFixed(0)}ms
+                </span>
+                <Badge variant={proveResult.ok ? "success" : "error"}>
+                  {proveResult.ok ? "proved" : "counterexample / failed"}
+                </Badge>
+              </div>
+              <div className="text-[11px] font-mono text-[var(--spock-ink-3)] flex items-center justify-between">
+                <span>
+                  {proveResult.obligations_proved} obligation
+                  {proveResult.obligations_proved === 1 ? "" : "s"} proved
+                </span>
+                <span>{proveResult.target}</span>
+              </div>
+              {(proveResult.stdout || proveResult.stderr) && (
+                <pre className="p-2.5 rounded bg-[var(--spock-paper)] border border-[var(--spock-hair)] text-[11px] font-mono overflow-x-auto max-h-72 text-[var(--spock-ink)] whitespace-pre-wrap leading-[1.45]">
+                  {[proveResult.stdout, proveResult.stderr].filter(Boolean).join("\n")}
+                </pre>
+              )}
             </div>
           )}
 

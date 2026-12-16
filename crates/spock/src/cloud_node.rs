@@ -238,6 +238,7 @@ fn dispatch_rpc(opts: &JoinNodeOptions, method: &str, params: &Value) -> Result<
             "version": env!("CARGO_PKG_VERSION"),
         })),
         "spock_check" => exec_spock_check(params),
+        "spock_prove" => exec_spock_prove(params),
         "explore" => exec_explore(opts, params),
         other => Err(format!("unsupported node RPC method: {other}")),
     }
@@ -262,6 +263,45 @@ fn exec_spock_check(params: &Value) -> Result<Value, String> {
         cmd.arg("--model").arg(m.trim());
     }
     let out = cmd.output().map_err(|e| format!("run spock check: {e}"))?;
+    Ok(json!({
+        "ok": out.status.success(),
+        "exit_code": out.status.code().unwrap_or(-1),
+        "stdout": String::from_utf8_lossy(&out.stdout),
+        "stderr": String::from_utf8_lossy(&out.stderr),
+    }))
+}
+
+fn exec_spock_prove(params: &Value) -> Result<Value, String> {
+    let source = params
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing `source`".to_owned())?;
+    let model = params.get("model").and_then(Value::as_str);
+    let solver = params.get("solver").and_then(Value::as_str).unwrap_or("native");
+    let timeout = params.get("timeout").and_then(Value::as_u64).unwrap_or(10).clamp(1, 120);
+    let as_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let tmp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let spec_path = tmp.path().join("campaign.spock");
+    fs::write(&spec_path, source).map_err(|e| format!("write spec: {e}"))?;
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("prove")
+        .arg("--local")
+        .arg("--solver")
+        .arg(solver)
+        .arg("--timeout")
+        .arg(timeout.to_string())
+        .arg(&spec_path);
+    if as_json {
+        cmd.arg("--json");
+    }
+    if let Some(m) = model
+        && !m.trim().is_empty()
+    {
+        cmd.arg("--model").arg(m.trim());
+    }
+    let out = cmd.output().map_err(|e| format!("run spock prove: {e}"))?;
     Ok(json!({
         "ok": out.status.success(),
         "exit_code": out.status.code().unwrap_or(-1),

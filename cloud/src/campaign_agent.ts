@@ -33,6 +33,30 @@ export function extractStatesChecked(text: string): number {
   return total;
 }
 
+/** Extract proved obligation count from `spock prove` text or JSON output. */
+export function extractObligationsProved(text: string): number {
+  if (!text) return 0;
+  let total = 0;
+  // Matches JSON lines `"proved":true` or `"status":"proved"`
+  const jsonMatches = text.match(/"(?:status"\s*:\s*"proved|proved"\s*:\s*true)/gi);
+  if (jsonMatches) total += jsonMatches.length;
+  if (total > 0) return total;
+  // Matches `proved 5/5 obligations` or `5/5 obligations proved`
+  const forwardRe = /proved\s+(\d+)\s*\/\s*\d+\s+obligations?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = forwardRe.exec(text)) !== null) {
+    total += Number(m[1]);
+  }
+  if (total > 0) return total;
+  const ratioRe = /(\d+)\s*\/\s*\d+\s+obligations?\s+proved/gi;
+  while ((m = ratioRe.exec(text)) !== null) {
+    total += Number(m[1]);
+  }
+  if (total > 0) return total;
+  const wordMatches = text.match(/\bPROVED\b/g);
+  return wordMatches ? wordMatches.length : 0;
+}
+
 export interface AiModelSearchItem {
   readonly id?: string;
   readonly name: string;
@@ -119,6 +143,8 @@ export interface CampaignAgentState {
   readonly containerMs: number;
   readonly modelsRun?: number;
   readonly statesChecked?: number;
+  readonly proofsRun?: number;
+  readonly obligationsProved?: number;
   readonly findingsSubmitted: number;
   readonly findingsVerified: number;
   readonly lastError?: string;
@@ -174,6 +200,14 @@ export interface CampaignToolExecutor {
   runSpockCheck(input: {
     specSource: string;
     model?: string;
+    nodeOwnerKey?: string;
+    nodeId?: string;
+  }): Promise<{ ok: boolean; exit_code: number; stdout: string; stderr: string; duration_ms: number }>;
+  runSpockProve?(input: {
+    specSource: string;
+    model?: string;
+    solver?: "native" | "z3" | "cvc5";
+    timeoutSec?: number;
     nodeOwnerKey?: string;
     nodeId?: string;
   }): Promise<{ ok: boolean; exit_code: number; stdout: string; stderr: string; duration_ms: number }>;
@@ -549,6 +583,26 @@ export const CAMPAIGN_TOOLS = [
         properties: {
           spec_source: { type: "string", description: "Complete .spock specification source" },
           model: { type: "string", description: "Optional model block name to check" },
+        },
+        required: ["spec_source"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_spock_prove",
+      description:
+        "Run inductive SMT verification (`spock prove --solver native`) on a Spock specification to prove invariants over unbounded state spaces or surface Counterexamples-to-Induction (CTIs).",
+      parameters: {
+        type: "object",
+        properties: {
+          spec_source: { type: "string", description: "Complete .spock specification source" },
+          model: { type: "string", description: "Optional model block name to prove" },
+          timeout_sec: {
+            type: "number",
+            description: "Per-obligation SMT timeout in seconds (default 10, max 60)",
+          },
         },
         required: ["spec_source"],
       },
@@ -1332,6 +1386,33 @@ export class CampaignAgentCore {
             modelsRun: (state.modelsRun ?? 0) + 1,
             statesChecked: (state.statesChecked ?? 0) + parsedStates,
           };
+        } else if (tc.name === "run_spock_prove") {
+          probesRun += 1;
+          await this.appendLog(
+            state.campaignId,
+            "tool",
+            `run_spock_prove(model=${String(args.model ?? "default")}, solver=native)`,
+          );
+          if (!this.tools.runSpockProve) {
+            toolResult = { ok: false, error: "spock prove executor is not configured" };
+          } else {
+            const proveOut = await this.tools.runSpockProve({
+              specSource: String(args.spec_source ?? ""),
+              model: typeof args.model === "string" ? args.model : undefined,
+              solver: "native",
+              timeoutSec: typeof args.timeout_sec === "number" ? args.timeout_sec : 10,
+              nodeOwnerKey: state.nodeOwnerKey,
+              nodeId: state.nodeId,
+            });
+            toolResult = proveOut;
+            const proved = extractObligationsProved(`${proveOut.stdout}\n${proveOut.stderr}`);
+            state = {
+              ...state,
+              modelsRun: (state.modelsRun ?? 0) + 1,
+              proofsRun: (state.proofsRun ?? 0) + 1,
+              obligationsProved: (state.obligationsProved ?? 0) + proved,
+            };
+          }
         } else if (tc.name === "submit_finding") {
           const slug = String(args.bug_slug ?? "");
           await this.appendLog(

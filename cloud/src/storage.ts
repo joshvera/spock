@@ -213,6 +213,8 @@ export interface CampaignRecord {
   readonly attributedTo?: string;
   readonly modelsRun?: number;
   readonly statesChecked?: number;
+  readonly proofsRun?: number;
+  readonly obligationsProved?: number;
   readonly elapsedMs?: number;
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -1544,6 +1546,8 @@ export class SpockStorage {
         | "attributedTo"
         | "modelsRun"
         | "statesChecked"
+        | "proofsRun"
+        | "obligationsProved"
         | "elapsedMs"
       >
     >,
@@ -1561,6 +1565,10 @@ export class SpockStorage {
       ...(patch.attributedTo !== undefined ? { attributedTo: patch.attributedTo } : {}),
       ...(patch.modelsRun !== undefined ? { modelsRun: patch.modelsRun } : {}),
       ...(patch.statesChecked !== undefined ? { statesChecked: patch.statesChecked } : {}),
+      ...(patch.proofsRun !== undefined ? { proofsRun: patch.proofsRun } : {}),
+      ...(patch.obligationsProved !== undefined
+        ? { obligationsProved: patch.obligationsProved }
+        : {}),
       ...(patch.elapsedMs !== undefined ? { elapsedMs: patch.elapsedMs } : {}),
       updatedAt: Date.now(),
     };

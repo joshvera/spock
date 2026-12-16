@@ -29,6 +29,8 @@ export interface DashboardTelemetry {
   readonly totals: {
     readonly modelsRun: number;
     readonly statesChecked: number;
+    readonly proofsRun?: number;
+    readonly obligationsProved?: number;
     readonly runtimeMs: number;
     readonly campaignsRun: number;
     readonly verifiedFindings: number;
@@ -40,6 +42,8 @@ export interface DashboardTelemetry {
     readonly campaigns: number;
     readonly modelsRun: number;
     readonly statesChecked: number;
+    readonly proofsRun?: number;
+    readonly obligationsProved?: number;
     readonly runtimeMin: number;
     readonly findings: number;
   }>;
@@ -49,6 +53,8 @@ export interface DashboardTelemetry {
     readonly campaigns: number;
     readonly modelsRun: number;
     readonly statesChecked: number;
+    readonly proofsRun?: number;
+    readonly obligationsProved?: number;
     readonly runtimeMs: number;
     readonly findings: number;
     readonly advisories: number;
@@ -135,11 +141,13 @@ export function DashboardView({
   onOpenRepos: () => void;
 }) {
   const [rangeDays, setRangeDays] = useState<7 | 14 | 30>(14);
-  const [metricChart, setMetricChart] = useState<"states" | "models">("states");
+  const [metricChart, setMetricChart] = useState<"states" | "models" | "proofs">("states");
 
   const totals = telemetry?.totals ?? {
     modelsRun: 0,
     statesChecked: 0,
+    proofsRun: 0,
+    obligationsProved: 0,
     runtimeMs: 0,
     campaignsRun: 0,
     verifiedFindings: 0,
@@ -216,8 +224,8 @@ export function DashboardView({
               {formatCompactCount(totals.modelsRun)}
             </div>
             <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
-              across {totals.campaignsRun.toLocaleString()} campaign
-              {totals.campaignsRun === 1 ? "" : "s"}
+              {totals.campaignsRun.toLocaleString()} campaigns ·{" "}
+              {(totals.obligationsProved ?? 0).toLocaleString()} SMT proved
             </div>
           </div>
 
@@ -276,10 +284,12 @@ export function DashboardView({
                 <h2 className="text-xs font-semibold">
                   {metricChart === "states"
                     ? "App States Explored Over Time"
-                    : "Models Checked Over Time"}
+                    : metricChart === "models"
+                      ? "Models Checked Over Time"
+                      : "SMT Obligations Proved Over Time"}
                 </h2>
                 <p className="text-[11px] text-[var(--spock-ink-3)]">
-                  Daily exploration throughput over the last {rangeDays} days
+                  Daily exploration &amp; proof throughput over the last {rangeDays} days
                 </p>
               </div>
               <div className="inline-flex rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] p-0.5 text-[10px] font-mono">
@@ -304,6 +314,17 @@ export function DashboardView({
                   }`}
                 >
                   Models
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMetricChart("proofs")}
+                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                    metricChart === "proofs"
+                      ? "bg-[var(--spock-surface)] text-[var(--spock-ink)] font-semibold shadow-2xs"
+                      : "text-[var(--spock-ink-3)]"
+                  }`}
+                >
+                  Proofs
                 </button>
               </div>
             </div>
@@ -342,8 +363,20 @@ export function DashboardView({
                   />
                   <Area
                     type="monotone"
-                    dataKey={metricChart === "states" ? "statesChecked" : "modelsRun"}
-                    name={metricChart === "states" ? "App states" : "Models checked"}
+                    dataKey={
+                      metricChart === "states"
+                        ? "statesChecked"
+                        : metricChart === "models"
+                          ? "modelsRun"
+                          : "obligationsProved"
+                    }
+                    name={
+                      metricChart === "states"
+                        ? "App states"
+                        : metricChart === "models"
+                          ? "Models checked"
+                          : "SMT obligations proved"
+                    }
                     stroke="#167282"
                     strokeWidth={2}
                     fill="url(#spockTealFill)"
@@ -438,6 +471,7 @@ export function DashboardView({
                       <th className="px-4 py-2 font-medium">Repository</th>
                       <th className="px-3 py-2 font-medium text-right">Models</th>
                       <th className="px-3 py-2 font-medium text-right">States</th>
+                      <th className="px-3 py-2 font-medium text-right">Proved</th>
                       <th className="px-3 py-2 font-medium text-right">Runtime</th>
                       <th className="px-4 py-2 font-medium text-right">Bugs</th>
                     </tr>
@@ -460,6 +494,9 @@ export function DashboardView({
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono text-[var(--spock-ink-2)]">
                           {formatCompactCount(r.statesChecked)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono text-[var(--spock-teal)]">
+                          {formatCompactCount(r.obligationsProved ?? 0)}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono text-[var(--spock-ink-2)]">
                           {formatRuntime(r.runtimeMs)}
