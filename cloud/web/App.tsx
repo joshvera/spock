@@ -38,6 +38,7 @@ import {
 import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import { CliLoginView } from "./CliLoginView.tsx";
+import { CommandPalette } from "./CommandPalette.tsx";
 import { type DashboardTelemetry, DashboardView } from "./DashboardView.tsx";
 import { DataTable } from "./DataTable.tsx";
 import { DiffViewer } from "./DiffViewer.tsx";
@@ -435,7 +436,19 @@ export function App() {
     "all",
   );
   const [selectedRepoKeys, setSelectedRepoKeys] = useState<Set<string>>(() => new Set());
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -1263,6 +1276,27 @@ export function App() {
           </div>
         </div>
 
+        <div className="px-2 pt-2">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            title="Search & jump (⌘K)"
+            className={`w-full flex items-center ${
+              sidebarCollapsed ? "justify-center px-0" : "justify-between px-2.5"
+            } h-8 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs text-[var(--spock-ink-3)] hover:text-[var(--spock-ink)] hover:border-[var(--spock-hair-strong)] transition-colors cursor-pointer`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <MagnifyingGlassIcon size={13} />
+              {!sidebarCollapsed && <span>Search…</span>}
+            </span>
+            {!sidebarCollapsed && (
+              <kbd className="px-1 py-0.2 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] font-mono text-[10px]">
+                ⌘K
+              </kbd>
+            )}
+          </button>
+        </div>
+
         <nav className="p-2 space-y-0.5 flex-1">
           {primaryNav.map(([id, label, Icon, isRose]) => {
             const href = buildPortalUrl(route.basePrefix, id);
@@ -1780,10 +1814,25 @@ export function App() {
             defaultDurationMinutes={userSettings.defaultDurationMinutes}
             onBack={() => navigate("campaigns")}
             onConnectRepos={() => navigate("connect")}
-            onLaunched={(campaignId, repo) => {
-              showToast(`Started DST campaign for ${repo}.`);
+            onLaunched={({ startedIds, alreadyRunning, failed, repos }) => {
+              const newCount = Math.max(0, startedIds.length - alreadyRunning);
+              const parts: string[] = [];
+              if (newCount > 0) {
+                parts.push(
+                  newCount === 1 && repos.length === 1
+                    ? `Started DST campaign for ${repos[0]}.`
+                    : `Started ${newCount} DST campaign${newCount === 1 ? "" : "s"}.`,
+                );
+              }
+              if (alreadyRunning > 0) parts.push(`${alreadyRunning} already running.`);
+              if (failed > 0) parts.push(`${failed} failed.`);
+              showToast(parts.join(" ") || "Campaign request submitted.");
               void loadMe(false);
-              navigate("campaigns", { itemId: campaignId || null });
+              if (repos.length === 1 && startedIds[0]) {
+                navigate("campaigns", { itemId: startedIds[0] });
+              } else {
+                navigate("campaigns");
+              }
             }}
           />
         )}
@@ -3146,6 +3195,17 @@ export function App() {
           );
         })()}
       </div>
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        isOperator={isOperator}
+        repos={me.repos}
+        findings={allFindings}
+        campaigns={me.campaigns}
+        nodes={onlineNodes}
+        onNavigate={(path) => setLocation(path)}
+        onCycleTheme={cycleTheme}
+      />
     </div>
   );
 }

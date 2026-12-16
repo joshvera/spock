@@ -3,6 +3,7 @@ import {
   ArrowLeftIcon,
   HardDrivesIcon,
   LightningIcon,
+  MagnifyingGlassIcon,
   PlayIcon,
   ShieldCheckIcon,
 } from "@phosphor-icons/react";
@@ -13,6 +14,7 @@ import { SpockSelect } from "./SpockSelect.tsx";
 
 export interface NewCampaignRepoOption {
   readonly repo: string;
+  readonly org: string;
   readonly ecosystem: string;
   readonly defaultBranch: string;
   readonly connected: boolean;
@@ -35,79 +37,155 @@ export function NewCampaignView({
   defaultDurationMinutes: number;
   onBack: () => void;
   onConnectRepos: () => void;
-  onLaunched: (campaignId: string, repo: string) => void;
+  onLaunched: (result: {
+    startedIds: string[];
+    alreadyRunning: number;
+    failed: number;
+    repos: string[];
+  }) => void;
 }) {
   const connectedRepos = useMemo(() => repos.filter((r) => r.connected), [repos]);
+  const orgs = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of connectedRepos) counts.set(r.org, (counts.get(r.org) ?? 0) + 1);
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [connectedRepos]);
+
+  const [orgFilter, setOrgFilter] = useState("all");
   const [repoFilter, setRepoFilter] = useState("");
   const filteredRepos = useMemo(() => {
     const q = repoFilter.trim().toLowerCase();
-    if (!q) return connectedRepos;
-    return connectedRepos.filter((r) => r.repo.toLowerCase().includes(q));
-  }, [connectedRepos, repoFilter]);
+    return connectedRepos.filter((r) => {
+      if (orgFilter !== "all" && r.org !== orgFilter) return false;
+      if (!q) return true;
+      return r.repo.toLowerCase().includes(q) || r.ecosystem.toLowerCase().includes(q);
+    });
+  }, [connectedRepos, orgFilter, repoFilter]);
 
   const initialMatch =
     (initialRepo && connectedRepos.find((r) => r.repo.toLowerCase() === initialRepo.toLowerCase())) ||
     connectedRepos[0] ||
     null;
 
-  const [selectedRepo, setSelectedRepo] = useState<string>(initialMatch?.repo ?? "");
-  const activeRepoObj =
-    connectedRepos.find((r) => r.repo === selectedRepo) ?? connectedRepos[0] ?? null;
-
+  const [selectedSet, setSelectedSet] = useState<Set<string>>(
+    () => new Set(initialMatch ? [initialMatch.repo] : []),
+  );
   const [durationMinutes, setDurationMinutes] = useState<number>(
-    activeRepoObj?.durationMinutes ?? defaultDurationMinutes ?? 60,
+    initialMatch?.durationMinutes ?? defaultDurationMinutes ?? 60,
   );
   const [computeTarget, setComputeTarget] = useState<string>(
-    activeRepoObj?.preferredNodeId || "cloud",
+    initialMatch?.preferredNodeId || "repo_default",
   );
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const handleRepoChange = (repoName: string) => {
-    setSelectedRepo(repoName);
-    const hit = connectedRepos.find((r) => r.repo === repoName);
-    if (hit) {
-      setDurationMinutes(hit.durationMinutes ?? defaultDurationMinutes ?? 60);
-      setComputeTarget(hit.preferredNodeId || "cloud");
-    }
+  const selectedRepos = useMemo(
+    () => connectedRepos.filter((r) => selectedSet.has(r.repo)),
+    [connectedRepos, selectedSet],
+  );
+
+  const toggleRepo = (repo: string) => {
+    setSelectedSet((prev) => {
+      const next = new Set(prev);
+      if (next.has(repo)) next.delete(repo);
+      else next.add(repo);
+      return next;
+    });
   };
+
+  const selectAllMatching = () => {
+    setSelectedSet((prev) => {
+      const next = new Set(prev);
+      for (const r of filteredRepos) next.add(r.repo);
+      return next;
+    });
+  };
+
+  const clearSelection = () => setSelectedSet(new Set());
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!activeRepoObj) return;
+    if (selectedRepos.length === 0) return;
     setSubmitting(true);
     setError(null);
+    setProgress({ done: 0, total: selectedRepos.length });
+    const startedIds: string[] = [];
+    let alreadyRunning = 0;
+    let failed = 0;
+    let done = 0;
+    let lastError = "";
+
     try {
-      const res = await fetch("/api/repos/scan", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          repo: activeRepoObj.repo,
-          duration_minutes: durationMinutes,
-          node_id: computeTarget === "cloud" ? null : computeTarget,
-          ...(notes.trim() ? { notes: notes.trim() } : {}),
-        }),
+      const CONCURRENCY = 4;
+      for (let i = 0; i < selectedRepos.length; i += CONCURRENCY) {
+        const chunk = selectedRepos.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          chunk.map(async (r) => {
+            try {
+              const nodeId =
+                computeTarget === "repo_default"
+                  ? (r.preferredNodeId ?? null)
+                  : computeTarget === "cloud"
+                    ? null
+                    : computeTarget;
+              const res = await fetch("/api/repos/scan", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  repo: r.repo,
+                  duration_minutes: durationMinutes,
+                  node_id: nodeId,
+                  ...(notes.trim() ? { notes: notes.trim() } : {}),
+                }),
+              });
+              const data = (await res.json().catch(() => ({}))) as {
+                campaign?: { id?: string };
+                already_running?: boolean;
+                error?: string;
+              };
+              if (!res.ok) {
+                failed += 1;
+                lastError = data.error ?? `HTTP ${res.status}`;
+              } else if (data.already_running) {
+                alreadyRunning += 1;
+                if (data.campaign?.id) startedIds.push(data.campaign.id);
+              } else if (data.campaign?.id) {
+                startedIds.push(data.campaign.id);
+              }
+            } catch (err) {
+              failed += 1;
+              lastError = err instanceof Error ? err.message : String(err);
+            } finally {
+              done += 1;
+              setProgress({ done, total: selectedRepos.length });
+            }
+          }),
+        );
+      }
+
+      if (startedIds.length === 0 && alreadyRunning === 0 && failed > 0) {
+        setError(lastError || "Failed to start campaigns.");
+        return;
+      }
+
+      onLaunched({
+        startedIds,
+        alreadyRunning,
+        failed,
+        repos: selectedRepos.map((r) => r.repo),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        campaign?: { id?: string };
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      onLaunched(data.campaign?.id ?? "", activeRepoObj.repo);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
+      setProgress(null);
     }
   };
 
-  const selectRepos = filteredRepos.length > 0 ? filteredRepos : connectedRepos;
-
   return (
     <main className="flex-1 overflow-y-auto p-6">
-      <div className="max-w-2xl mx-auto space-y-6">
+      <div className="max-w-3xl mx-auto space-y-6">
         <div className="space-y-3 pb-4 border-b border-[var(--spock-hair)]">
           <button
             type="button"
@@ -122,9 +200,8 @@ export function NewCampaignView({
             <h1 className="font-display text-lg font-bold tracking-tight">New DST Campaign</h1>
           </div>
           <p className="text-xs text-[var(--spock-ink-2)]">
-            Launch a bounded deterministic simulation testing run. Every verified bug is
-            mechanically reproduced in an isolated sandbox and routed cleanly to a Draft PR or
-            Private Security Advisory.
+            Select one repository or launch a bulk wave across dozens of repositories with shared
+            compute, time budget, and focus instructions.
           </p>
         </div>
 
@@ -132,9 +209,9 @@ export function NewCampaignView({
 
         {connectedRepos.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--spock-hair-strong)] bg-[var(--spock-surface)] p-10 text-center space-y-4">
-            <div className="font-display text-sm font-bold">Connect a repository first</div>
+            <div className="font-display text-sm font-bold">Connect repositories first</div>
             <p className="text-xs text-[var(--spock-ink-2)] max-w-sm mx-auto">
-              You need at least one connected repository before launching a DST campaign.
+              Connect at least one repository before launching a DST campaign.
             </p>
             <div className="flex justify-center">
               <Button variant="primary" size="base" onClick={onConnectRepos}>
@@ -144,40 +221,111 @@ export function NewCampaignView({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-5">
-            {/* Step 1: Repository */}
+            {/* Step 1: Multi-select Target Repositories */}
             <section className="rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-5 space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-xs font-semibold">1. Target Repository</h2>
+                  <h2 className="text-xs font-semibold">1. Target Repositories</h2>
                   <p className="text-[11px] text-[var(--spock-ink-2)] mt-0.5">
-                    Pick which connected repository to explore at its default branch HEAD.
+                    Choose one or select many to create campaigns in bulk.
                   </p>
                 </div>
-                {activeRepoObj && (
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[11px] font-mono">
-                    <LangIcon value={activeRepoObj.ecosystem} size={13} />
-                    <span>{activeRepoObj.defaultBranch}</span>
+                <div className="flex items-center gap-2 text-[11px] font-mono">
+                  <span className="px-2 py-0.5 rounded-full border border-[var(--spock-teal)]/30 bg-[var(--spock-teal)]/10 text-[var(--spock-teal)] font-semibold">
+                    {selectedRepos.length} selected
                   </span>
+                  <button
+                    type="button"
+                    onClick={selectAllMatching}
+                    className="text-[var(--spock-teal)] hover:underline cursor-pointer"
+                  >
+                    Select all {filteredRepos.length}
+                  </button>
+                  {selectedRepos.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearSelection}
+                      className="text-[var(--spock-ink-3)] hover:text-[var(--spock-ink)] cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {orgs.length > 1 && (
+                  <SpockSelect
+                    value={orgFilter}
+                    aria-label="Filter connected repos by org"
+                    className="w-40"
+                    onChange={setOrgFilter}
+                    options={[
+                      { value: "all", label: `All orgs (${orgs.length})` },
+                      ...orgs.map(([org, count]) => ({ value: org, label: `${org} (${count})` })),
+                    ]}
+                  />
+                )}
+                <div className="relative flex-1 min-w-[200px]">
+                  <MagnifyingGlassIcon
+                    size={14}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--spock-ink-3)] pointer-events-none z-10"
+                  />
+                  <Input
+                    value={repoFilter}
+                    onChange={(e) => setRepoFilter(e.target.value)}
+                    placeholder={`Search ${connectedRepos.length} connected repositories…`}
+                    className="pl-8 w-full"
+                  />
+                </div>
+              </div>
+
+              <div className="max-h-60 overflow-y-auto rounded-lg border border-[var(--spock-hair)] divide-y divide-[var(--spock-hair)]">
+                {filteredRepos.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-[var(--spock-ink-3)]">
+                    No connected repositories match your filter.
+                  </div>
+                ) : (
+                  filteredRepos.slice(0, 150).map((r) => {
+                    const checked = selectedSet.has(r.repo);
+                    return (
+                      <label
+                        key={r.repo}
+                        className={`px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs cursor-pointer transition-colors ${
+                          checked
+                            ? "bg-[var(--spock-teal)]/8"
+                            : "hover:bg-[var(--spock-paper)]/70"
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleRepo(r.repo)}
+                            className="accent-[var(--spock-teal)] cursor-pointer shrink-0"
+                          />
+                          <LangIcon value={r.ecosystem} size={14} />
+                          <span className="font-mono font-semibold truncate">{r.repo}</span>
+                        </div>
+                        <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--spock-ink-3)] shrink-0">
+                          <span>{r.defaultBranch}</span>
+                          {r.preferredNodeId && (
+                            <span className="px-1.5 py-0.2 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
+                              {r.preferredNodeId}
+                            </span>
+                          )}
+                        </div>
+                      </label>
+                    );
+                  })
                 )}
               </div>
-              {connectedRepos.length > 8 && (
-                <Input
-                  value={repoFilter}
-                  onChange={(e) => setRepoFilter(e.target.value)}
-                  placeholder={`Filter ${connectedRepos.length} connected repositories…`}
-                  className="w-full"
-                />
+              {filteredRepos.length > 150 && (
+                <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                  Showing first 150 of {filteredRepos.length.toLocaleString()} matching repos — use
+                  search or “Select all {filteredRepos.length.toLocaleString()}”.
+                </div>
               )}
-              <SpockSelect
-                value={activeRepoObj?.repo ?? ""}
-                aria-label="Target repository"
-                className="w-full"
-                onChange={handleRepoChange}
-                options={selectRepos.map((r) => ({
-                  value: r.repo,
-                  label: `${r.repo} (${r.defaultBranch})`,
-                }))}
-              />
             </section>
 
             {/* Step 2: Compute Target & Time Budget */}
@@ -185,8 +333,7 @@ export function NewCampaignView({
               <div>
                 <h2 className="text-xs font-semibold">2. Compute &amp; Time Budget</h2>
                 <p className="text-[11px] text-[var(--spock-ink-2)] mt-0.5">
-                  Run in Spock Cloud containers or dispatch directly to one of your joined local
-                  compute nodes.
+                  Use each repository’s default target or override all selected campaigns at once.
                 </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -201,6 +348,7 @@ export function NewCampaignView({
                     className="w-full"
                     onChange={setComputeTarget}
                     options={[
+                      { value: "repo_default", label: "Each repository’s configured target" },
                       { value: "cloud", label: "Spock Cloud (Containers)" },
                       { value: "auto", label: "Any online local node" },
                       ...onlineNodes.map((n) => ({
@@ -212,7 +360,7 @@ export function NewCampaignView({
                 </div>
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium text-[var(--spock-ink-2)]">
-                    Time Budget
+                    Time Budget per Campaign
                   </div>
                   <SpockSelect
                     value={String(durationMinutes)}
@@ -235,8 +383,8 @@ export function NewCampaignView({
               <div>
                 <h2 className="text-xs font-semibold">3. Focus Instructions (optional)</h2>
                 <p className="text-[11px] text-[var(--spock-ink-2)] mt-0.5">
-                  Guide exploration toward specific invariants, state machines, or recently changed
-                  modules.
+                  Shared guidance applied to all selected campaigns (invariants, concurrency,
+                  recently changed subsystems).
                 </p>
               </div>
               <textarea
@@ -258,9 +406,20 @@ export function NewCampaignView({
                 <Button variant="secondary" size="base" type="button" onClick={onBack}>
                   Cancel
                 </Button>
-                <Button variant="primary" size="base" type="submit" disabled={submitting}>
+                <Button
+                  variant="primary"
+                  size="base"
+                  type="submit"
+                  disabled={submitting || selectedRepos.length === 0}
+                >
                   <PlayIcon size={13} weight="fill" />
-                  <span>{submitting ? "Starting…" : "Start Campaign"}</span>
+                  <span>
+                    {submitting && progress
+                      ? `Starting ${progress.done}/${progress.total}…`
+                      : selectedRepos.length <= 1
+                        ? "Start Campaign"
+                        : `Start ${selectedRepos.length} Campaigns`}
+                  </span>
                 </Button>
               </div>
             </div>
