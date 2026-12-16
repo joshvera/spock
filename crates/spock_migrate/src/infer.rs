@@ -483,7 +483,30 @@ impl Solver {
                 }
                 return a;
             }
-            // More specific types beat generic Int/Str!
+            // More specific types beat generic Int/Str, while two distinct integer ranges widen
+            // to their convex hull (or Int if non-literal) so subset tests never narrow a domain!
+            (
+                Ty::Range { lo: lo1, hi: hi1, inclusive: inc1 },
+                Ty::Range { lo: lo2, hi: hi2, inclusive: inc2 },
+            ) => {
+                let eff_hi = |hi: &str, inc: bool| -> Option<i64> {
+                    let n = hi.parse::<i64>().ok()?;
+                    Some(if inc { n } else { n - 1 })
+                };
+                match (
+                    lo1.parse::<i64>().ok(),
+                    eff_hi(hi1, *inc1),
+                    lo2.parse::<i64>().ok(),
+                    eff_hi(hi2, *inc2),
+                ) {
+                    (Some(l1), Some(h1), Some(l2), Some(h2)) => Ty::Range {
+                        lo: l1.min(l2).to_string(),
+                        hi: h1.max(h2).to_string(),
+                        inclusive: true,
+                    },
+                    _ => Ty::Int,
+                }
+            }
             (Ty::Int, Ty::Range { .. } | Ty::Alias(_) | Ty::Nat) => b.clone(),
             (Ty::Range { .. } | Ty::Alias(_) | Ty::Nat, Ty::Int) => a.clone(),
             (Ty::Str, Ty::Enum(_)) => b.clone(),
@@ -2992,13 +3015,18 @@ fn infer_expr(
                     Ty::Set(Box::new(Ty::Int))
                 }
                 InfixOp::In | InfixOp::NotIn => {
-                    // If lhs is a state var and rhs is a rich set expression (like `0..3` or `[Node -> Color]`),
-                    // prefer `type_from_set_expr`!
-                    if let ExprKind::Ident(v) = &lhs.kind
+                    // If lhs is an unshadowed state var (NOT a local parameter!) and rhs is a
+                    // structural set expression (like `[Node -> Color]` or a record/enum set),
+                    // propagate that structure. Never narrow a state variable to a sub-range from
+                    // a general membership guard like `IF i \in {0, 1, 2, 3}` or `\notin`:
+                    // integer range bounds come from `TypeOK` / `Init`, not arbitrary guards!
+                    if matches!(op, InfixOp::In)
+                        && let ExprKind::Ident(v) = &lhs.kind
                         && var_set.contains(v)
+                        && !locals.contains_key(v)
                     {
                         let rich = type_from_set_expr(rhs, v, defs, env, solver);
-                        if !matches!(rich, Ty::Var(_)) {
+                        if !matches!(rich, Ty::Var(_) | Ty::Range { .. }) {
                             let u = solver.unify(&lt, &rich);
                             env.vars.insert(v.clone(), u);
                             return Ty::Bool;

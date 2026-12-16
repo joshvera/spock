@@ -543,3 +543,103 @@ INVARIANT NoDeletedRows
         res.code
     );
 }
+
+#[test]
+fn migrate_int_set_membership_does_not_fold_to_false_or_narrow_range() {
+    // Regression for X report (Sha256KBit31.tla): `i \in {0, 1, 2, 3}` with `i \in 0..7`
+    // previously triggered heterogeneous SetLit matching (discriminant(Range) != discriminant(Int)),
+    // turning membership into `false`, invariants into `false ==>`, `IF` into `if false`,
+    // `TypeOK` into `&& false`, and narrowing `i` from `0..=7` to `0..=3`.
+    let tla = r#"
+---- MODULE Sha256KBit31 ----
+EXTENDS Integers
+
+VARIABLES i, b
+
+KBit31(i) == IF i \in {0, 1, 2, 3} THEN 0 ELSE 1
+
+TypeOK ==
+    /\ i \in 0..7
+    /\ b \in {0, 1}
+
+Init ==
+    /\ i = 0
+    /\ b = KBit31(0)
+
+Next ==
+    /\ i < 7
+    /\ i' = i + 1
+    /\ b' = KBit31(i + 1)
+
+LowFourBit31Clear == (i \in {0, 1, 2, 3}) => (b = 0)
+HighFourBit31Set  == (i \in {4, 5, 6, 7}) => (b = 1)
+====
+"#;
+    let cfg = r#"
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+INVARIANT TypeOK
+INVARIANT LowFourBit31Clear
+INVARIANT HighFourBit31Set
+"#;
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..MigrateOptions::default() };
+        let res = migrate_str(tla, Some(cfg), &opts).expect("migrates");
+        assert!(
+            !res.code.contains("if false"),
+            "optimize={optimize}: KBit31 condition must not fold to `if false`:\n{}",
+            res.code
+        );
+        assert!(
+            !res.code.contains("false ==>"),
+            "optimize={optimize}: invariant must not become vacuous `false ==>`:\n{}",
+            res.code
+        );
+        assert!(
+            !res.code.contains("&& false"),
+            "optimize={optimize}: TypeOK must not fold `b \\in {{0, 1}}` to `&& false`:\n{}",
+            res.code
+        );
+        assert!(
+            !res.code.contains("i: 0..=3"),
+            "optimize={optimize}: `i` must not be narrowed to `0..=3`:\n{}",
+            res.code
+        );
+        assert!(
+            res.code.contains("0..=7"),
+            "optimize={optimize}: `i` must preserve `0..=7` domain:\n{}",
+            res.code
+        );
+
+        // The migrated spec must parse, type-check, and pass model checking with all 8 states (i = 0..=7).
+        let prog = spock_types::load_all("sha256.spock", &res.code, None).unwrap_or_else(|diags| {
+            panic!("optimize={optimize}: migrated spec failed to load: {diags:?}\n{}", res.code)
+        });
+        let report = spock_engine::check(&prog, &spock_engine::Options::default());
+        assert_eq!(
+            report.outcome,
+            spock_engine::Outcome::Ok,
+            "optimize={optimize}: expected ok, got {:?}\n{}",
+            report.outcome,
+            res.code
+        );
+        assert_eq!(report.distinct, 8, "optimize={optimize}: expected 8 distinct states (i=0..=7)");
+    }
+
+    // Flip KBit31 to return 1 for 0..=3: LowFourBit31Clear MUST fail (proving non-vacuity!).
+    let broken_tla = tla.replace("THEN 0 ELSE 1", "THEN 1 ELSE 0");
+    let broken_res =
+        migrate_str(&broken_tla, Some(cfg), &MigrateOptions::default()).expect("migrates");
+    let broken_prog = spock_types::load_all("sha256_bad.spock", &broken_res.code, None)
+        .unwrap_or_else(|diags| {
+            panic!("broken spec failed to load: {diags:?}\n{}", broken_res.code)
+        });
+    let broken_rep = spock_engine::check(&broken_prog, &spock_engine::Options::default());
+    assert!(
+        matches!(broken_rep.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "LowFourBit31Clear must catch the bug, got {:?}\n{}",
+        broken_rep.outcome,
+        broken_res.code
+    );
+}

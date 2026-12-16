@@ -1133,6 +1133,7 @@ fn check_program_differentially(
         workers: 1,
         progress: false,
         max_distinct: Some(args.max_distinct),
+        max_generated: None,
         max_memory_bytes: None,
         coi: false,
         por: false,

@@ -264,6 +264,7 @@ fn run_case(
                 workers: workers.get(),
                 progress: config.engine_progress,
                 max_distinct: *max_distinct,
+                max_generated: None,
                 max_memory_bytes: *max_memory_bytes,
                 coi: *coi,
                 por: *por,

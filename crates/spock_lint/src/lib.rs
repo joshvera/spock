@@ -25,6 +25,7 @@ pub mod symmetry;
 
 mod arms;
 mod guard;
+mod vacuous;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -105,6 +106,7 @@ pub fn lint(spec: &str, source: &str, program: &Program, options: &LintOptions) 
     for one in &inert {
         lints.push(inert_symmetry(program, one, &inert));
     }
+    lints.extend(vacuous::lints(spec, source, program));
     if !options.no_search {
         lints.extend(coverage_lints(spec, source, program, options.max_distinct, root));
         lints.extend(arms::lints(spec, source, program, options.max_distinct, root));

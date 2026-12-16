@@ -5983,23 +5983,27 @@ impl<'a> Emitter<'a> {
             }
 
             // Heterogeneous `SetLit` membership (e.g. `{A, B} \in {{A, B}, C, {D, E}}` in SimpleMath):
-            // if items in `rhs` have mixed types, expand to disjunction over type-compatible items!
+            // only trigger when the set literal's own items mix incompatible value families (NEVER
+            // for homogeneous integer/range/enum sets like `i \in {0, 1, 2, 3}` where `i: 0..=7`),
+            // and filter compatible items by value family rather than raw enum discriminant.
             if let ExprKind::SetLit(items) = &rhs.kind
                 && items.len() >= 2
                 && let Some(lt) = self.guess_expr_ty(lhs, scope)
             {
                 let item_tys: Vec<Option<Ty>> =
                     items.iter().map(|it| self.guess_expr_ty(it, scope)).collect();
-                let is_heterogeneous = item_tys
-                    .iter()
-                    .flatten()
-                    .any(|t| std::mem::discriminant(t) != std::mem::discriminant(&lt));
-                if is_heterogeneous {
+                let known_items: Vec<&Ty> = item_tys.iter().flatten().collect();
+                let items_mixed = known_items.len() >= 2
+                    && known_items
+                        .iter()
+                        .skip(1)
+                        .any(|t| !self.same_value_family(known_items[0], t));
+                if items_mixed {
                     let l_str = self.emit_expr(lhs, scope, None);
                     let mut disj = Vec::new();
                     for (it, it_ty) in items.iter().zip(&item_tys) {
                         if let Some(t) = it_ty
-                            && std::mem::discriminant(t) != std::mem::discriminant(&lt)
+                            && !self.same_value_family(t, &lt)
                         {
                             continue;
                         }
@@ -8008,6 +8012,45 @@ impl<'a> Emitter<'a> {
             }
             _ if ty.is_finite_type(self.env) => format!("choose _d: {} {{ false }}", ty.render()),
             _ => "0".into(),
+        }
+    }
+
+    /// Returns true if `a` and `b` belong to the same Spock value family for set-membership
+    /// compatibility (e.g. `Int`, `Nat`, and `Range { .. }` are all integers; `Enum` and `Str`
+    /// are compatible; `Alias` resolves through `env.aliases`).
+    fn same_value_family(&self, a: &Ty, b: &Ty) -> bool {
+        fn peel<'a>(env: &'a TypeEnv, mut ty: &'a Ty) -> &'a Ty {
+            for _ in 0..8 {
+                if let Ty::Alias(name) = ty
+                    && let Some(target) = env.aliases.get(name)
+                {
+                    ty = target;
+                    continue;
+                }
+                break;
+            }
+            ty
+        }
+        let a = peel(self.env, a);
+        let b = peel(self.env, b);
+        if matches!(a, Ty::Var(_) | Ty::Unknown(_)) || matches!(b, Ty::Var(_) | Ty::Unknown(_)) {
+            return true;
+        }
+        match (a, b) {
+            (Ty::Int | Ty::Nat | Ty::Range { .. }, Ty::Int | Ty::Nat | Ty::Range { .. }) => true,
+            (Ty::Enum(_) | Ty::Str, Ty::Enum(_) | Ty::Str) => true,
+            (Ty::Option(x), Ty::Option(y)) => self.same_value_family(x, y),
+            (Ty::Option(x), other) | (other, Ty::Option(x)) => self.same_value_family(x, other),
+            (Ty::Set(x), Ty::Set(y)) => self.same_value_family(x, y),
+            (Ty::Seq(x), Ty::Seq(y)) => self.same_value_family(x, y),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                self.same_value_family(k1, k2) && self.same_value_family(v1, v2)
+            }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same_value_family(x, y))
+            }
+            (Ty::Sum(_), _) | (_, Ty::Sum(_)) => true,
+            _ => std::mem::discriminant(a) == std::mem::discriminant(b),
         }
     }
 
