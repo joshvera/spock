@@ -1459,9 +1459,8 @@ function isPublicPortalOnly(env: Env): boolean {
 }
 
 // Fail-closed route isolation when deployed in public GitHub Auth mode (`SPOCK_PUBLIC_PORTAL=1`).
-// Serves the unified `/api/*` surface scoped strictly to the authenticated GitHub user's repos,
-// blocks internal operator APIs (`/ws`, `/mcp`, `/admin/api/*`, and any non-user `/api/*`),
-// and keeps `/health` minimal.
+// Serves clean `/auth/*` + user-scoped `/api/*`, blocks internal operator endpoints
+// (`/ws`, `/mcp`, `/admin/api/*`, and any non-user `/api/*`), and keeps `/health` minimal.
 app.use("*", async (c, next) => {
   if (!isPublicPortalOnly(c.env)) return next();
   const url = new URL(c.req.url);
@@ -1469,9 +1468,13 @@ app.use("*", async (c, next) => {
   if (path === "/health") {
     return c.json({ ok: true, mode: "github", version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0" });
   }
+  if (path.startsWith("/auth/")) {
+    const forwarded = new Request(url.toString(), c.req.raw);
+    return portalApi.fetch(forwarded, c.env, c.executionCtx);
+  }
   if (path.startsWith("/api/") || path === "/portal/api/auth/callback") {
     const stripped =
-      path === "/portal/api/auth/callback" ? "/auth/callback" : path.slice("/api".length);
+      path === "/portal/api/auth/callback" ? "/auth/github/callback" : path.slice("/api".length);
     const rewrittenUrl = new URL(stripped + url.search, url.origin);
     const forwarded = new Request(rewrittenUrl.toString(), c.req.raw);
     return portalApi.fetch(forwarded, c.env, c.executionCtx);
@@ -1634,7 +1637,7 @@ portalApi.get("/config", (c) => {
   });
 });
 
-portalApi.get("/auth/login", (c) => {
+function handleGithubLogin(c: AppContext) {
   const clientId = c.env.GITHUB_APP_CLIENT_ID?.trim();
   const url = new URL(c.req.url);
   const home = portalHomePath();
@@ -1652,9 +1655,9 @@ portalApi.get("/auth/login", (c) => {
   res.headers.append("Set-Cookie", makePortalCookie(PORTAL_STATE_COOKIE, state, 600, isHttps));
   res.headers.append("Set-Cookie", makePortalCookie(PORTAL_NEXT_COOKIE, nextPath, 600, isHttps));
   return res;
-});
+}
 
-portalApi.get("/auth/callback", async (c) => {
+async function handleGithubCallback(c: AppContext) {
   const url = new URL(c.req.url);
   const home = portalHomePath();
   const code = c.req.query("code") ?? "";
@@ -1708,9 +1711,9 @@ portalApi.get("/auth/callback", async (c) => {
     console.error("[spock-portal] OAuth callback failed:", err);
     return c.redirect(`${home}?auth_error=oauth_exchange_failed`, 302);
   }
-});
+}
 
-portalApi.post("/auth/logout", async (c) => {
+async function handleAuthLogout(c: AppContext) {
   const url = new URL(c.req.url);
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
@@ -1723,7 +1726,20 @@ portalApi.post("/auth/logout", async (c) => {
     makePortalCookie(PORTAL_SESSION_COOKIE, "", 0, url.protocol === "https:"),
   );
   return res;
-});
+}
+
+// Canonical provider-namespaced auth endpoints (`/auth/github`, `/auth/github/callback`, `/auth/logout`)
+// plus legacy `/auth/login` and `/auth/callback` aliases for seamless OAuth transition.
+portalApi.get("/auth/github", handleGithubLogin);
+portalApi.get("/auth/github/login", handleGithubLogin);
+portalApi.get("/auth/github/callback", handleGithubCallback);
+portalApi.post("/auth/logout", handleAuthLogout);
+portalApi.get("/auth/login", handleGithubLogin);
+portalApi.get("/auth/callback", handleGithubCallback);
+
+app.get("/auth/github", handleGithubLogin);
+app.get("/auth/github/callback", handleGithubCallback);
+app.post("/auth/logout", handleAuthLogout);
 
 portalApi.get("/me", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));

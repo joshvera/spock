@@ -204,7 +204,7 @@ function parsePortalLocation(pathname: string, search: string): PortalRoute {
   if (head === "playground") {
     return { basePrefix, nav: "playground", itemId: null, tab, scope, org, q };
   }
-  if (head === "settings") return { basePrefix, nav: "settings", itemId: null, tab, scope, org, q };
+  if (head === "settings") return { basePrefix, nav: "settings", itemId: second, tab, scope, org, q };
   return { basePrefix, nav: "dashboard", itemId: null, tab, scope, org, q };
 }
 
@@ -747,7 +747,7 @@ export function App() {
   };
 
   const handleSignOut = async () => {
-    await fetch(`${apiBase}/auth/logout`, { method: "POST", credentials: "same-origin" });
+    await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
     setMe(null);
     navigate("dashboard", { replace: true });
   };
@@ -843,7 +843,7 @@ export function App() {
               disabled={!oauthConfigured}
               onClick={() => {
                 setAuthError(null);
-                window.location.href = `${apiBase}/auth/login?next=${encodeURIComponent(nextReturn)}`;
+                window.location.href = `/auth/github?next=${encodeURIComponent(nextReturn)}`;
               }}
             >
               <GithubLogoIcon size={16} weight="fill" />
@@ -2369,192 +2369,337 @@ export function App() {
         )}
 
         {/* ================================================================= */}
-        {/* SETTINGS: /settings (unified user + operator controls when auth'd)*/}
+        {/* SETTINGS: double-sidebar layout (sidebar | settings menu | view)  */}
         {/* ================================================================= */}
-        {route.nav === "settings" && (
-          <main className="flex-1 overflow-y-auto p-6">
-            <div className={`${isOperator ? "max-w-5xl" : "max-w-3xl"} mx-auto space-y-5`}>
-              <div className="pb-4 border-b border-[var(--spock-hair)]">
-                <h1 className="font-display text-lg font-bold tracking-tight">Settings</h1>
-                <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
-                  {isOperator
-                    ? `Runner pool, campaign defaults, and workspace preferences for ${me.user.login}.`
-                    : `Default DST schedule, fix PR preferences, and GitHub App settings for @${me.user.login}.`}
-                </p>
+        {route.nav === "settings" && (() => {
+          type SettingsSectionId =
+            | "defaults"
+            | "github"
+            | "appearance"
+            | "campaigns"
+            | "runners"
+            | "cli";
+          const validSections = new Set<SettingsSectionId>([
+            "defaults",
+            "github",
+            "appearance",
+            ...(isOperator ? (["campaigns", "runners", "cli"] as const) : []),
+          ]);
+          const activeSection: SettingsSectionId =
+            route.itemId && validSections.has(route.itemId as SettingsSectionId)
+              ? (route.itemId as SettingsSectionId)
+              : isOperator
+                ? "campaigns"
+                : "defaults";
+
+          const generalMenu: ReadonlyArray<{
+            id: SettingsSectionId;
+            label: string;
+            Icon: typeof GitBranchIcon;
+          }> = [
+            { id: "defaults", label: "Repository Defaults", Icon: GitBranchIcon },
+            { id: "github", label: "GitHub App", Icon: GithubLogoIcon },
+            { id: "appearance", label: "Appearance", Icon: mode === "dark" ? MoonIcon : SunIcon },
+          ];
+          const operatorMenu: ReadonlyArray<{
+            id: SettingsSectionId;
+            label: string;
+            Icon: typeof LightningIcon;
+          }> = [
+            { id: "campaigns", label: "Campaign Defaults", Icon: LightningIcon },
+            { id: "runners", label: "Runners", Icon: GearSixIcon },
+            { id: "cli", label: "CLI & MCP", Icon: TerminalWindowIcon },
+          ];
+
+          const renderMenuGroup = (
+            title: string,
+            items: ReadonlyArray<{ id: SettingsSectionId; label: string; Icon: typeof GitBranchIcon }>,
+          ) => (
+            <div className="space-y-0.5">
+              <div className="px-2.5 pt-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-[var(--spock-ink-3)]">
+                {title}
               </div>
-
-              {isOperator && <OperatorSettingsSection />}
-
-              <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
-                <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 text-xs font-semibold">
-                  Default Repository Preferences
-                </div>
-                <div className="p-4 space-y-4 text-xs">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-medium text-[var(--spock-ink-2)] block">
-                        Default DST Schedule
-                      </label>
-                      <SpockSelect
-                        value={userSettings.defaultTrigger}
-                        disabled={savingSettings}
-                        aria-label="Default DST Schedule"
-                        size="base"
-                        className="w-full text-xs"
-                        onChange={(val) =>
-                          void saveUserSettings({
-                            defaultTrigger: val as TriggerMode,
-                          })
-                        }
-                        options={[
-                          { value: "on_push", label: "On push to default branch" },
-                          { value: "on_release", label: "On release tag" },
-                          { value: "nightly", label: "Nightly (02:00 UTC)" },
-                          { value: "manual", label: "Manual only" },
-                        ]}
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-medium text-[var(--spock-ink-2)] block">
-                        Default Time Budget per Run
-                      </label>
-                      <SpockSelect
-                        value={String(userSettings.defaultDurationMinutes)}
-                        disabled={savingSettings}
-                        aria-label="Default Time Budget per Run"
-                        size="base"
-                        className="w-full text-xs"
-                        onChange={(val) =>
-                          void saveUserSettings({
-                            defaultDurationMinutes: Number(val),
-                          })
-                        }
-                        options={[
-                          { value: "30", label: "30 minutes" },
-                          { value: "60", label: "1 hour" },
-                          { value: "120", label: "2 hours" },
-                          { value: "240", label: "4 hours" },
-                        ]}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-4">
-                    <div>
-                      <div className="font-medium">Auto-open Fix PRs by default</div>
-                      <div className="text-[11px] text-[var(--spock-ink-2)]">
-                        Applies to newly connected repositories for verified correctness bugs.
-                        Security bugs always stay private.
-                      </div>
-                    </div>
-                    <Switch
-                      checked={userSettings.defaultAllowAutoPr}
-                      disabled={savingSettings}
-                      onCheckedChange={(checked) =>
-                        void saveUserSettings({ defaultAllowAutoPr: checked })
-                      }
-                      aria-label="Auto-open Fix PRs by default"
+              {items.map(({ id, label, Icon }) => {
+                const active = activeSection === id;
+                const href = buildPortalUrl(route.basePrefix, "settings", { itemId: id });
+                return (
+                  <a
+                    key={id}
+                    href={href}
+                    onClick={(e) => handleLinkClick(e, "settings", { itemId: id })}
+                    className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors no-underline ${
+                      active
+                        ? "bg-[var(--spock-sidebar-active)] font-semibold text-[var(--spock-ink)]"
+                        : "text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
+                    }`}
+                  >
+                    <Icon
+                      size={14}
+                      className={active ? "text-[var(--spock-teal)] shrink-0" : "shrink-0"}
                     />
-                  </div>
-
-                  <div className="pt-3 border-t border-[var(--spock-hair)] flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <div className="font-medium">Open Fix PRs as Draft</div>
-                      <div className="text-[11px] text-[var(--spock-ink-2)]">
-                        Keep automated PRs in draft mode until CI and maintainer review complete.
-                      </div>
-                    </div>
-                    <Switch
-                      checked={userSettings.defaultPrAsDraft}
-                      disabled={savingSettings}
-                      onCheckedChange={(checked) =>
-                        void saveUserSettings({ defaultPrAsDraft: checked })
-                      }
-                      aria-label="Open Fix PRs as Draft"
-                    />
-                  </div>
-
-                  <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-4">
-                    <div>
-                      <div className="font-medium">Max concurrent open PRs per repository</div>
-                      <div className="text-[11px] text-[var(--spock-ink-2)]">
-                        Limits how many automated fix PRs Spock keeps open at once on a repo.
-                      </div>
-                    </div>
-                    <SpockSelect
-                      value={String(userSettings.defaultMaxOpenPrs)}
-                      disabled={savingSettings}
-                      aria-label="Max concurrent open PRs per repository"
-                      size="sm"
-                      className="w-28"
-                      onChange={(val) =>
-                        void saveUserSettings({ defaultMaxOpenPrs: Number(val) })
-                      }
-                      options={[1, 2, 3, 5].map((n) => ({
-                        value: String(n),
-                        label: `${n} PR${n === 1 ? "" : "s"}`,
-                      }))}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
-                <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 text-xs font-semibold">
-                  GitHub App & Appearance
-                </div>
-                <div className="p-4 space-y-4 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="font-medium">GitHub App Installation</div>
-                      <div className="text-[11px] text-[var(--spock-ink-2)]">
-                        Grant repository access for private repo scans, Private GHSA drafts, and
-                        draft Fix PRs.
-                      </div>
-                    </div>
-                    <a
-                      href={installUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-medium text-[var(--spock-ink)] hover:bg-[var(--spock-sidebar-hover)] no-underline"
-                    >
-                      <GithubLogoIcon size={14} weight="fill" />
-                      <span>Configure on GitHub</span>
-                    </a>
-                  </div>
-
-                  <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-3">
-                    <div>
-                      <div className="font-medium">Appearance</div>
-                      <div className="text-[11px] text-[var(--spock-ink-2)]">
-                        Switch between light and dark themes.
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        variant={mode === "light" ? "primary" : "secondary"}
-                        size="sm"
-                        onClick={() => setMode("light")}
-                      >
-                        <SunIcon size={12} />
-                        <span>Light</span>
-                      </Button>
-                      <Button
-                        variant={mode === "dark" ? "primary" : "secondary"}
-                        size="sm"
-                        onClick={() => setMode("dark")}
-                      >
-                        <MoonIcon size={12} />
-                        <span>Dark</span>
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              </div>
+                    <span className="truncate">{label}</span>
+                  </a>
+                );
+              })}
             </div>
-          </main>
-        )}
+          );
+
+          return (
+            <div className="flex-1 flex min-h-0 overflow-hidden">
+              <aside className="w-[220px] shrink-0 border-r border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 flex flex-col">
+                <div className="h-12 px-4 border-b border-[var(--spock-hair)] flex items-center">
+                  <span className="font-display text-sm font-bold tracking-tight">Settings</span>
+                </div>
+                <nav className="p-2.5 space-y-3 overflow-y-auto flex-1">
+                  {isOperator && renderMenuGroup("Operator", operatorMenu)}
+                  {renderMenuGroup("General", generalMenu)}
+                </nav>
+              </aside>
+
+              <main className="flex-1 overflow-y-auto p-6">
+                <div className="max-w-2xl space-y-5">
+                  {activeSection === "defaults" && (
+                    <>
+                      <div className="pb-3 border-b border-[var(--spock-hair)]">
+                        <h1 className="font-display text-base font-bold tracking-tight">
+                          Repository Defaults
+                        </h1>
+                        <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
+                          Applied automatically to newly connected repositories for @{me.user.login}.
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+                        <div className="p-4 space-y-4 text-xs">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div className="space-y-1.5">
+                              <label className="text-xs font-medium text-[var(--spock-ink-2)] block">
+                                Default DST Schedule
+                              </label>
+                              <SpockSelect
+                                value={userSettings.defaultTrigger}
+                                disabled={savingSettings}
+                                aria-label="Default DST Schedule"
+                                size="base"
+                                className="w-full text-xs"
+                                onChange={(val) =>
+                                  void saveUserSettings({
+                                    defaultTrigger: val as TriggerMode,
+                                  })
+                                }
+                                options={[
+                                  { value: "on_push", label: "On push to default branch" },
+                                  { value: "on_release", label: "On release tag" },
+                                  { value: "nightly", label: "Nightly (02:00 UTC)" },
+                                  { value: "manual", label: "Manual only" },
+                                ]}
+                              />
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <label className="text-xs font-medium text-[var(--spock-ink-2)] block">
+                                Default Time Budget per Run
+                              </label>
+                              <SpockSelect
+                                value={String(userSettings.defaultDurationMinutes)}
+                                disabled={savingSettings}
+                                aria-label="Default Time Budget per Run"
+                                size="base"
+                                className="w-full text-xs"
+                                onChange={(val) =>
+                                  void saveUserSettings({
+                                    defaultDurationMinutes: Number(val),
+                                  })
+                                }
+                                options={[
+                                  { value: "30", label: "30 minutes" },
+                                  { value: "60", label: "1 hour" },
+                                  { value: "120", label: "2 hours" },
+                                  { value: "240", label: "4 hours" },
+                                ]}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-4">
+                            <div>
+                              <div className="font-medium">Auto-open Fix PRs by default</div>
+                              <div className="text-[11px] text-[var(--spock-ink-2)]">
+                                Applies to newly connected repositories for verified correctness bugs.
+                                Security bugs always stay private.
+                              </div>
+                            </div>
+                            <Switch
+                              checked={userSettings.defaultAllowAutoPr}
+                              disabled={savingSettings}
+                              onCheckedChange={(checked) =>
+                                void saveUserSettings({ defaultAllowAutoPr: checked })
+                              }
+                              aria-label="Auto-open Fix PRs by default"
+                            />
+                          </div>
+
+                          <div className="pt-3 border-t border-[var(--spock-hair)] flex flex-wrap items-center justify-between gap-4">
+                            <div>
+                              <div className="font-medium">Open Fix PRs as Draft</div>
+                              <div className="text-[11px] text-[var(--spock-ink-2)]">
+                                Keep automated PRs in draft mode until CI and maintainer review complete.
+                              </div>
+                            </div>
+                            <Switch
+                              checked={userSettings.defaultPrAsDraft}
+                              disabled={savingSettings}
+                              onCheckedChange={(checked) =>
+                                void saveUserSettings({ defaultPrAsDraft: checked })
+                              }
+                              aria-label="Open Fix PRs as Draft"
+                            />
+                          </div>
+
+                          <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-4">
+                            <div>
+                              <div className="font-medium">Max concurrent open PRs per repository</div>
+                              <div className="text-[11px] text-[var(--spock-ink-2)]">
+                                Limits how many automated fix PRs Spock keeps open at once on a repo.
+                              </div>
+                            </div>
+                            <SpockSelect
+                              value={String(userSettings.defaultMaxOpenPrs)}
+                              disabled={savingSettings}
+                              aria-label="Max concurrent open PRs per repository"
+                              size="sm"
+                              className="w-28"
+                              onChange={(val) =>
+                                void saveUserSettings({ defaultMaxOpenPrs: Number(val) })
+                              }
+                              options={[1, 2, 3, 5].map((n) => ({
+                                value: String(n),
+                                label: `${n} PR${n === 1 ? "" : "s"}`,
+                              }))}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {activeSection === "github" && (
+                    <>
+                      <div className="pb-3 border-b border-[var(--spock-hair)]">
+                        <h1 className="font-display text-base font-bold tracking-tight">
+                          GitHub App
+                        </h1>
+                        <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
+                          Manage repository installation access and private disclosure routing.
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 space-y-4 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <div className="font-medium">GitHub App Installation</div>
+                            <div className="text-[11px] text-[var(--spock-ink-2)]">
+                              Grant repository access for private repo scans, Private GHSA drafts, and
+                              draft Fix PRs.
+                            </div>
+                          </div>
+                          <a
+                            href={installUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-medium text-[var(--spock-ink)] hover:bg-[var(--spock-sidebar-hover)] no-underline"
+                          >
+                            <GithubLogoIcon size={14} weight="fill" />
+                            <span>Configure on GitHub</span>
+                          </a>
+                        </div>
+
+                        <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-3">
+                          <div>
+                            <div className="font-medium">Signed-in identity</div>
+                            <div className="text-[11px] text-[var(--spock-ink-2)] font-mono">
+                              @{me.user.login}
+                              {me.user.email ? ` · ${me.user.email}` : ""}
+                            </div>
+                          </div>
+                          <Button variant="secondary" size="sm" onClick={() => void handleSignOut()}>
+                            <SignOutIcon size={13} />
+                            <span>Sign out</span>
+                          </Button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {activeSection === "appearance" && (
+                    <>
+                      <div className="pb-3 border-b border-[var(--spock-hair)]">
+                        <h1 className="font-display text-base font-bold tracking-tight">
+                          Appearance
+                        </h1>
+                        <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
+                          Choose how Spock looks on this device.
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 flex items-center justify-between gap-3 text-xs">
+                        <div>
+                          <div className="font-medium">Theme</div>
+                          <div className="text-[11px] text-[var(--spock-ink-2)]">
+                            Switch between light and dark mode.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            variant={mode === "light" ? "primary" : "secondary"}
+                            size="sm"
+                            onClick={() => setMode("light")}
+                          >
+                            <SunIcon size={12} />
+                            <span>Light</span>
+                          </Button>
+                          <Button
+                            variant={mode === "dark" ? "primary" : "secondary"}
+                            size="sm"
+                            onClick={() => setMode("dark")}
+                          >
+                            <MoonIcon size={12} />
+                            <span>Dark</span>
+                          </Button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {isOperator &&
+                    (activeSection === "campaigns" ||
+                      activeSection === "runners" ||
+                      activeSection === "cli") && (
+                      <>
+                        <div className="pb-3 border-b border-[var(--spock-hair)]">
+                          <h1 className="font-display text-base font-bold tracking-tight">
+                            {activeSection === "campaigns"
+                              ? "Campaign Defaults"
+                              : activeSection === "runners"
+                                ? "Runners"
+                                : "CLI & MCP"}
+                          </h1>
+                          <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
+                            {activeSection === "campaigns"
+                              ? "Default model, reasoning effort, and safety caps for autonomous campaigns."
+                              : activeSection === "runners"
+                                ? "Container pool scaling, default sharding, and instance sizing."
+                                : "Connect the local spock CLI or MCP clients to this deployment."}
+                          </p>
+                        </div>
+                        <OperatorSettingsSection section={activeSection} />
+                      </>
+                    )}
+                </div>
+              </main>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

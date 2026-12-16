@@ -389,7 +389,11 @@ export function OperatorCampaignsView({
   );
 }
 
-export function OperatorSettingsSection() {
+export function OperatorSettingsSection({
+  section,
+}: {
+  section: "campaigns" | "runners" | "cli";
+}) {
   const [aiModels, setAiModels] = useState<AiModelOption[]>([]);
   const [defModel, setDefModel] = useState("@cf/deepseek-ai/deepseek-v4.1-flash-1017");
   const [defThinking, setDefThinking] = useState<ReasoningEffort>("medium");
@@ -512,11 +516,13 @@ export function OperatorSettingsSection() {
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
 
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 space-y-3">
-        <h2 className="font-display font-bold text-sm">Campaign Defaults</h2>
-        <form onSubmit={(e) => void saveCampaignDefaults(e)} className="space-y-3">
+  if (section === "campaigns") {
+    return (
+      <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 text-xs font-semibold">
+          Campaign Defaults
+        </div>
+        <form onSubmit={(e) => void saveCampaignDefaults(e)} className="p-4 space-y-3.5">
           <div>
             <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
               Default model
@@ -524,7 +530,7 @@ export function OperatorSettingsSection() {
             <ModelSelect value={defModel} onChange={setDefModel} models={aiModels} className="w-full" />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
                 Thinking / reasoning
@@ -631,87 +637,95 @@ export function OperatorSettingsSection() {
           </div>
         </form>
       </div>
+    );
+  }
 
-      <div className="space-y-4">
-        <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 space-y-3">
-          <h2 className="font-display font-bold text-sm">Runners</h2>
-          <form onSubmit={(e) => void saveConfig(e)} className="space-y-3">
-            <Switch
-              label="Unlimited instances"
-              checked={cfgUnlimited}
-              onCheckedChange={setCfgUnlimited}
-            />
+  if (section === "runners") {
+    return (
+      <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 text-xs font-semibold">
+          Runner Pool
+        </div>
+        <form onSubmit={(e) => void saveConfig(e)} className="p-4 space-y-3.5">
+          <Switch
+            label="Unlimited instances"
+            checked={cfgUnlimited}
+            onCheckedChange={setCfgUnlimited}
+          />
 
-            <div className="grid grid-cols-2 gap-3">
-              {!cfgUnlimited && (
-                <Input
-                  label="Max instances"
-                  type="number"
-                  min={1}
-                  value={cfgMaxInstances}
-                  onChange={(e) => setCfgMaxInstances(e.target.value)}
-                />
-              )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {!cfgUnlimited && (
               <Input
-                label="Default shards"
+                label="Max instances"
                 type="number"
                 min={1}
-                value={cfgDefaultShards}
-                onChange={(e) => setCfgDefaultShards(e.target.value)}
+                value={cfgMaxInstances}
+                onChange={(e) => setCfgMaxInstances(e.target.value)}
               />
-              <Input
-                label="Idle timeout (s)"
-                type="number"
-                min={5}
-                value={cfgTimeoutSec}
-                onChange={(e) => setCfgTimeoutSec(e.target.value)}
+            )}
+            <Input
+              label="Default shards"
+              type="number"
+              min={1}
+              value={cfgDefaultShards}
+              onChange={(e) => setCfgDefaultShards(e.target.value)}
+            />
+            <Input
+              label="Idle timeout (s)"
+              type="number"
+              min={5}
+              value={cfgTimeoutSec}
+              onChange={(e) => setCfgTimeoutSec(e.target.value)}
+            />
+            <div>
+              <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
+                Instance type
+              </label>
+              <SpockSelect
+                value={cfgInstanceType}
+                onChange={(val) =>
+                  setCfgInstanceType(val as RunnerConfig["defaultInstanceType"])
+                }
+                aria-label="Instance type"
+                size="base"
+                className="w-full text-xs"
+                options={INSTANCE_TYPES.map((t) => ({ value: t, label: t }))}
               />
-              <div>
-                <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
-                  Instance type
-                </label>
-                <SpockSelect
-                  value={cfgInstanceType}
-                  onChange={(val) =>
-                    setCfgInstanceType(val as RunnerConfig["defaultInstanceType"])
-                  }
-                  aria-label="Instance type"
-                  size="base"
-                  className="w-full text-xs"
-                  options={INSTANCE_TYPES.map((t) => ({ value: t, label: t }))}
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3 pt-1">
-              <Button
-                type="submit"
-                size="sm"
-                variant="primary"
-                disabled={cfgSaving}
-                icon={<FloppyDiskIcon size={14} />}
-              >
-                {cfgSaving ? "Saving…" : "Save"}
-              </Button>
-              {cfgNotice && (
-                <span className="text-xs font-mono text-[var(--spock-teal)]">{cfgNotice}</span>
-              )}
-            </div>
-          </form>
-        </div>
-
-        <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 space-y-3">
-          <h2 className="font-display font-bold text-sm">CLI &amp; MCP</h2>
-          <div className="space-y-2.5 text-xs">
-            <div>
-              <div className="text-[11px] text-[var(--spock-ink-2)] mb-1">Connect CLI</div>
-              <ClipboardText text={`spock cloud connect ${origin} --default`} />
-            </div>
-            <div>
-              <div className="text-[11px] text-[var(--spock-ink-2)] mb-1">Remote MCP Endpoint</div>
-              <ClipboardText text={`${origin}/mcp`} />
             </div>
           </div>
+
+          <div className="flex items-center gap-3 pt-1">
+            <Button
+              type="submit"
+              size="sm"
+              variant="primary"
+              disabled={cfgSaving}
+              icon={<FloppyDiskIcon size={14} />}
+            >
+              {cfgSaving ? "Saving…" : "Save"}
+            </Button>
+            {cfgNotice && (
+              <span className="text-xs font-mono text-[var(--spock-teal)]">{cfgNotice}</span>
+            )}
+          </div>
+        </form>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+      <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 text-xs font-semibold">
+        CLI &amp; Remote MCP
+      </div>
+      <div className="p-4 space-y-3 text-xs">
+        <div>
+          <div className="text-[11px] text-[var(--spock-ink-2)] mb-1">Connect CLI</div>
+          <ClipboardText text={`spock cloud connect ${origin} --default`} />
+        </div>
+        <div>
+          <div className="text-[11px] text-[var(--spock-ink-2)] mb-1">Remote MCP Endpoint</div>
+          <ClipboardText text={`${origin}/mcp`} />
         </div>
       </div>
     </div>
