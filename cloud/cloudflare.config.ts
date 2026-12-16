@@ -63,6 +63,7 @@ export default defineConfig(({ mode }) => {
         notFoundHandling: "single-page-application",
         runWorkerFirst: [
           "/health",
+          "/auth/*",
           "/ws",
           "/v1/*",
           "/api/*",
