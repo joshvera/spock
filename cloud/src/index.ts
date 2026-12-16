@@ -2234,6 +2234,7 @@ async function triggerRepoScanService(
     attributedTo: string;
     durationMinutes: number;
     notePrefix?: string;
+    notes?: string;
     nodeOwnerKey?: string;
     nodeId?: string | null;
   },
@@ -2299,7 +2300,9 @@ async function triggerRepoScanService(
     ecosystem: opts.ecosystem ?? "unknown",
     durationMs,
     ...(defaults.budgetUsd !== null ? { budgetUsd: defaults.budgetUsd } : {}),
-    notes: `${opts.notePrefix ?? "DST scan"} triggered by ${opts.attributedTo}`,
+    notes: opts.notes?.trim()
+      ? `${opts.notePrefix ?? "DST scan"} (${opts.attributedTo}): ${opts.notes.trim().slice(0, 600)}`
+      : `${opts.notePrefix ?? "DST scan"} triggered by ${opts.attributedTo}`,
     user: opts.actor,
     startedBy: opts.actor,
     attributedTo: opts.attributedTo,
@@ -2602,7 +2605,7 @@ portalApi.post("/repos/scan", async (c) => {
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
 
-  let body: { repo?: string; duration_minutes?: number };
+  let body: { repo?: string; duration_minutes?: number; node_id?: string | null; notes?: string };
   try {
     body = await c.req.json();
   } catch {
@@ -2625,6 +2628,12 @@ portalApi.post("/repos/scan", async (c) => {
     typeof body.duration_minutes === "number" && Number.isFinite(body.duration_minutes)
       ? Math.max(15, Math.min(240, Math.round(body.duration_minutes)))
       : fallbackMins;
+  const effectiveNodeId =
+    "node_id" in body
+      ? (typeof body.node_id === "string" && body.node_id.trim() && body.node_id !== "cloud"
+          ? body.node_id.trim()
+          : null)
+      : (existingRecord.preferredNodeId ?? null);
   const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
   const out = await triggerRepoScanService(c.env, storage, publish, {
     repo: maintained.repo,
@@ -2634,10 +2643,11 @@ portalApi.post("/repos/scan", async (c) => {
     attributedTo: `@${resolved.session.login}`,
     durationMinutes: requestedMins,
     notePrefix: "DST scan",
-    ...(existingRecord.preferredNodeId
+    ...(typeof body.notes === "string" && body.notes.trim() ? { notes: body.notes } : {}),
+    ...(effectiveNodeId
       ? {
           nodeOwnerKey: `gh:${resolved.session.githubUserId}`,
-          nodeId: existingRecord.preferredNodeId,
+          nodeId: effectiveNodeId,
         }
       : {}),
   });
@@ -3305,7 +3315,7 @@ app.post("/api/repos/scan", async (c) => {
   const storage = c.get("storage");
   const identity = c.get("identity");
   const publish = c.get("publish");
-  let body: { repo?: string; duration_minutes?: number };
+  let body: { repo?: string; duration_minutes?: number; node_id?: string | null; notes?: string };
   try {
     body = await c.req.json();
   } catch {
@@ -3319,6 +3329,12 @@ app.post("/api/repos/scan", async (c) => {
     typeof body.duration_minutes === "number" && Number.isFinite(body.duration_minutes)
       ? Math.max(15, Math.min(240, Math.round(body.duration_minutes)))
       : (existing?.durationMinutes ?? settings.defaultDurationMinutes ?? 60);
+  const effectiveNodeId =
+    "node_id" in body
+      ? (typeof body.node_id === "string" && body.node_id.trim() && body.node_id !== "cloud"
+          ? body.node_id.trim()
+          : null)
+      : (existing?.preferredNodeId ?? null);
   const out = await triggerRepoScanService(c.env, storage, publish, {
     repo,
     ecosystem: existing?.ecosystem ?? "unknown",
@@ -3326,9 +3342,8 @@ app.post("/api/repos/scan", async (c) => {
     attributedTo: identity.user,
     durationMinutes,
     notePrefix: "DST scan",
-    ...(existing?.preferredNodeId
-      ? { nodeOwnerKey: `op:${identity.user}`, nodeId: existing.preferredNodeId }
-      : {}),
+    ...(typeof body.notes === "string" && body.notes.trim() ? { notes: body.notes } : {}),
+    ...(effectiveNodeId ? { nodeOwnerKey: `op:${identity.user}`, nodeId: effectiveNodeId } : {}),
   });
   return c.json(out.body, out.status as 200 | 201 | 400 | 502);
 });
