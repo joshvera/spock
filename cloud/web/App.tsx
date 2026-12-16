@@ -1464,10 +1464,21 @@ export function App() {
                     : "Verified correctness fixes and private security advisories from your DST campaigns will appear here."}
                 </p>
                 <div className="flex justify-center pt-1">
-                  <Button variant="primary" size="sm" onClick={() => navigate("repos")}>
-                    <GitBranchIcon size={13} />
-                    <span>Go to Repositories</span>
-                  </Button>
+                  {connectedRepos.length > 0 ? (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => navigate("campaigns", { itemId: "new" })}
+                    >
+                      <LightningIcon size={13} />
+                      <span>Run a campaign</span>
+                    </Button>
+                  ) : (
+                    <Button variant="primary" size="sm" onClick={() => navigate("repos")}>
+                      <GitBranchIcon size={13} />
+                      <span>Connect repositories</span>
+                    </Button>
+                  )}
                 </div>
               </div>
             </main>
