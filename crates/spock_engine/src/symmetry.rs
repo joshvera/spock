@@ -62,6 +62,22 @@ pub(crate) struct Symmetry {
     varying_sources: Vec<Vec<u32>>,
 }
 
+/// Domain sizes used to construct the permutations and classify state slots.
+fn permutation_sizes(program: &Program) -> Vec<Option<usize>> {
+    let mut sizes = vec![None; program.types.len()];
+    for id in &program.model.symmetry {
+        let TypeDefKind::Atoms(atoms) = &program.def(*id).kind else {
+            unreachable!("spock_ir validates that symmetry lists atom types");
+        };
+        // A singleton has only the identity. Exclude it before classifying slots
+        // so the comparison prefix never walks values just for its sake.
+        if atoms.len() != 1 {
+            sizes[id.index()] = Some(atoms.len());
+        }
+    }
+    sizes
+}
+
 impl Symmetry {
     /// The symmetry of `program`'s model, whose state is laid out by `layout`, if it has
     /// one. `consts` are the constants' values: each must be the same under every renaming.
@@ -75,13 +91,7 @@ impl Symmetry {
         if model.symmetry.is_empty() {
             return Ok(None);
         }
-        let mut sizes = vec![None; program.types.len()];
-        for id in &model.symmetry {
-            let TypeDefKind::Atoms(atoms) = &program.def(*id).kind else {
-                unreachable!("spock_ir validates that symmetry lists atom types");
-            };
-            sizes[id.index()] = Some(atoms.len());
-        }
+        let sizes = permutation_sizes(program);
         let count = sizes.iter().flatten().try_fold(1usize, |n, size| {
             (1..=*size).try_fold(n, |n, k| n.checked_mul(k).filter(|n| *n <= MAX_RENAMINGS))
         });
@@ -759,6 +769,31 @@ impl Renamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn singleton_symmetries_leave_command_sequences_invariant() {
+        let path = "../../specs/multi_paxos.spock";
+        let source = std::fs::read_to_string(path).unwrap();
+        let load = |text: &str| spock_types::load(path, text, Some("small")).unwrap();
+        let full = load(&source);
+        let reduced = load(&source.replace("[Replica, Write, Read]", "[Replica]"));
+        let sizes = permutation_sizes(&full);
+        assert_eq!(sizes, permutation_sizes(&reduced));
+        assert_eq!(group(&sizes).count(), 6);
+
+        let mentions = Mentions::new(&full, &sizes);
+        for name in ["pending", "observed"] {
+            let field = full.state_fields().iter().find(|f| f.name == name).unwrap();
+            assert!(!mentions.ty(&full, field.ty), "{name} cannot change under renaming");
+        }
+
+        // A second read adds a real swap, including inside compound values.
+        let pair = load(&source.replace("type Read = {r1};", "type Read = {r1, r2};"));
+        let sizes = permutation_sizes(&pair);
+        assert_eq!(group(&sizes).count(), 12);
+        let pending = pair.state_fields().iter().find(|f| f.name == "pending").unwrap();
+        assert!(Mentions::new(&pair, &sizes).ty(&pair, pending.ty));
+    }
 
     #[test]
     fn permutations_are_all_there_once_identity_first() {

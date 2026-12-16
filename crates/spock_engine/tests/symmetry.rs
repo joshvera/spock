@@ -136,6 +136,13 @@ fn two_types_are_permuted_together() {
     assert_eq!(counts(&check_both(&spec(body, &one))), (10, 4));
     let both = format!("{model} symmetry = [Proc, Val];");
     assert_eq!(counts(&check_both(&spec(body, &both))), (6, 4));
+
+    // With just one value, listing Val must leave the entire search unchanged.
+    let processes = check_both(&spec(body, &one.replace("{x, y}", "{x}")));
+    let listed = check_both(&spec(body, &both.replace("{x, y}", "{x}")));
+    assert_eq!(counts(&processes), (4, 4));
+    assert_eq!(counts(&listed), counts(&processes));
+    assert_eq!(listed.generated, processes.generated);
 }
 
 #[test]
