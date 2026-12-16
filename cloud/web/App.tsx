@@ -33,6 +33,7 @@ import {
   StopIcon,
   SunIcon,
   TerminalWindowIcon,
+  UsersThreeIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
@@ -161,7 +162,16 @@ interface PortalCampaignDetail {
 interface PortalMeResponse {
   readonly authenticated: true;
   readonly operator?: boolean;
+  readonly tier?: "foss" | "pro" | "admin";
+  readonly tier_limits?: {
+    readonly label: string;
+    readonly cloudPrivateRepos: boolean;
+    readonly localNodesUnlimited: boolean;
+    readonly maxConcurrentCampaigns: number;
+    readonly maxDurationMinutes: number;
+  };
   readonly user: {
+    readonly id?: number;
     readonly login: string;
     readonly avatarUrl?: string;
     readonly email?: string;
@@ -1378,7 +1388,20 @@ export function App() {
           ) : (
             <div className="flex items-center justify-between gap-2 px-0.5">
               <div className="min-w-0">
-                <div className="font-semibold truncate">@{me.user.login}</div>
+                <div className="font-semibold truncate flex items-center gap-1.5">
+                  <span className="truncate">@{me.user.login}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono uppercase tracking-wider shrink-0 border ${
+                      me.tier === "admin" || isOperator
+                        ? "border-[var(--spock-teal)]/40 bg-[var(--spock-teal)]/10 text-[var(--spock-teal)]"
+                        : me.tier === "pro"
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                          : "border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[var(--spock-ink-3)]"
+                    }`}
+                  >
+                    {me.tier_limits?.label ?? (isOperator ? "Admin" : "FOSS")}
+                  </span>
+                </div>
                 <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate">
                   {connectedRepos.length} connected
                 </div>
@@ -2875,12 +2898,13 @@ export function App() {
             | "appearance"
             | "campaigns"
             | "runners"
+            | "users"
             | "cli";
           const validSections = new Set<SettingsSectionId>([
             "defaults",
             "github",
             "appearance",
-            ...(isOperator ? (["campaigns", "runners", "cli"] as const) : []),
+            ...(isOperator ? (["campaigns", "runners", "users", "cli"] as const) : []),
           ]);
           const activeSection: SettingsSectionId =
             route.itemId && validSections.has(route.itemId as SettingsSectionId)
@@ -2905,6 +2929,7 @@ export function App() {
           }> = [
             { id: "campaigns", label: "Campaign Defaults", Icon: LightningIcon },
             { id: "runners", label: "Runners", Icon: GearSixIcon },
+            { id: "users", label: "Users & Tiers", Icon: UsersThreeIcon },
             { id: "cli", label: "CLI & MCP", Icon: TerminalWindowIcon },
           ];
 
@@ -2948,7 +2973,7 @@ export function App() {
                   <span className="font-display text-sm font-bold tracking-tight">Settings</span>
                 </div>
                 <nav className="p-2.5 space-y-3 overflow-y-auto flex-1">
-                  {isOperator && renderMenuGroup("Operator", operatorMenu)}
+                  {isOperator && renderMenuGroup("Admin", operatorMenu)}
                   {renderMenuGroup("General", generalMenu)}
                 </nav>
               </aside>
@@ -3179,6 +3204,7 @@ export function App() {
                   {isOperator &&
                     (activeSection === "campaigns" ||
                       activeSection === "runners" ||
+                      activeSection === "users" ||
                       activeSection === "cli") && (
                       <>
                         <div className="pb-3 border-b border-[var(--spock-hair)]">
@@ -3187,14 +3213,18 @@ export function App() {
                               ? "Campaign Defaults"
                               : activeSection === "runners"
                                 ? "Runners"
-                                : "CLI & MCP"}
+                                : activeSection === "users"
+                                  ? "Users & Tiers"
+                                  : "CLI & MCP"}
                           </h1>
                           <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
                             {activeSection === "campaigns"
                               ? "Default model, reasoning effort, and safety caps for autonomous campaigns."
                               : activeSection === "runners"
                                 ? "Container pool scaling, default sharding, and instance sizing."
-                                : "Connect the local spock CLI or MCP clients to this deployment."}
+                                : activeSection === "users"
+                                  ? "Manage account tiers (FOSS free tier, Pro private cloud, and Admin access)."
+                                  : "Connect the local spock CLI or MCP clients to this deployment."}
                           </p>
                         </div>
                         <OperatorSettingsSection section={activeSection} />

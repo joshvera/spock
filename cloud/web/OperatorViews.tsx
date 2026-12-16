@@ -1,5 +1,6 @@
-import { Button, ClipboardText, Empty, Input, Loader, Switch } from "@cloudflare/kumo";
+import { Badge, Banner, Button, ClipboardText, Empty, Input, Loader, Switch } from "@cloudflare/kumo";
 import {
+  ArrowsClockwiseIcon,
   CheckCircleIcon,
   FloppyDiskIcon,
   TerminalWindowIcon,
@@ -389,10 +390,24 @@ export function OperatorCampaignsView({
   );
 }
 
+interface AdminUserRow {
+  readonly githubUserId: number;
+  readonly login: string;
+  readonly avatarUrl?: string;
+  readonly email?: string;
+  readonly tier: "foss" | "pro" | "admin";
+  readonly effectiveTier: "foss" | "pro" | "admin";
+  readonly bootstrapAdmin: boolean;
+  readonly createdAt: number;
+  readonly lastSeenAt: number;
+  readonly updatedAt: number;
+  readonly updatedBy?: string;
+}
+
 export function OperatorSettingsSection({
   section,
 }: {
-  section: "campaigns" | "runners" | "cli";
+  section: "campaigns" | "runners" | "cli" | "users";
 }) {
   const [aiModels, setAiModels] = useState<AiModelOption[]>([]);
   const [defModel, setDefModel] = useState("@cf/deepseek-ai/deepseek-v4.1-flash-1017");
@@ -417,6 +432,60 @@ export function OperatorSettingsSection({
     useState<RunnerConfig["defaultInstanceType"]>("standard-1");
   const [cfgSaving, setCfgSaving] = useState(false);
   const [cfgNotice, setCfgNotice] = useState<string | null>(null);
+
+  const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [usersErr, setUsersErr] = useState<string | null>(null);
+  const [savingUserId, setSavingUserId] = useState<number | null>(null);
+
+  const loadUsers = useCallback(async () => {
+    setUsersLoading(true);
+    setUsersErr(null);
+    try {
+      const res = await fetch("/api/admin/users", { credentials: "same-origin" });
+      const data = (await res.json().catch(() => ({}))) as {
+        users?: AdminUserRow[];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      setUsers(data.users ?? []);
+    } catch (err) {
+      setUsersErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUsersLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section === "users") void loadUsers();
+  }, [section, loadUsers]);
+
+  async function updateUserTier(user: AdminUserRow, nextTier: "foss" | "pro" | "admin") {
+    setSavingUserId(user.githubUserId);
+    setUsersErr(null);
+    try {
+      const res = await fetch(`/api/admin/users/${encodeURIComponent(String(user.githubUserId))}/tier`, {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tier: nextTier, login: user.login }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        user?: AdminUserRow;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      if (data.user) {
+        setUsers((prev) =>
+          prev.map((u) => (u.githubUserId === user.githubUserId ? data.user! : u)),
+        );
+      }
+    } catch (err) {
+      setUsersErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingUserId(null);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -709,6 +778,113 @@ export function OperatorSettingsSection({
             )}
           </div>
         </form>
+      </div>
+    );
+  }
+
+  if (section === "users") {
+    return (
+      <div className="space-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-3.5 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">FOSS</span>
+              <Badge variant="outline">Free</Badge>
+            </div>
+            <p className="text-[11px] text-[var(--spock-ink-2)] leading-relaxed">
+              Public repositories on Spock Cloud + unlimited private &amp; public repos on your own
+              joined local nodes.
+            </p>
+          </div>
+          <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-3.5 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">Pro</span>
+              <Badge variant="secondary">Private Cloud</Badge>
+            </div>
+            <p className="text-[11px] text-[var(--spock-ink-2)] leading-relaxed">
+              Private repositories on Spock Cloud containers, 4h campaigns, and higher concurrency.
+            </p>
+          </div>
+          <div className="rounded-lg border border-[var(--spock-teal)]/35 bg-[var(--spock-teal)]/5 p-3.5 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">Admin</span>
+              <Badge variant="primary">Full Control</Badge>
+            </div>
+            <p className="text-[11px] text-[var(--spock-ink-2)] leading-relaxed">
+              All platform settings, Runner pool, Campaign defaults, Jobs, GitHub publisher, and
+              user tier management.
+            </p>
+          </div>
+        </div>
+
+        {usersErr && <Banner variant="error">{usersErr}</Banner>}
+
+        <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 flex items-center justify-between">
+            <span className="text-xs font-semibold">Signed-in Accounts ({users.length})</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={usersLoading}
+              onClick={() => void loadUsers()}
+            >
+              <ArrowsClockwiseIcon size={12} />
+              <span>{usersLoading ? "Refreshing…" : "Refresh"}</span>
+            </Button>
+          </div>
+          {users.length === 0 ? (
+            <div className="p-6 text-center text-xs text-[var(--spock-ink-3)]">
+              {usersLoading ? "Loading accounts…" : "No GitHub accounts have signed in yet."}
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--spock-hair)]">
+              {users.map((u) => (
+                <div
+                  key={u.githubUserId}
+                  className="px-4 py-3 flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 flex items-center gap-2.5">
+                    {u.avatarUrl ? (
+                      <img
+                        src={u.avatarUrl}
+                        alt={u.login}
+                        className="w-7 h-7 rounded-full border border-[var(--spock-hair)] shrink-0"
+                      />
+                    ) : (
+                      <div className="w-7 h-7 rounded-full bg-[var(--spock-paper)] border border-[var(--spock-hair)] shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate flex items-center gap-1.5">
+                        <span>@{u.login}</span>
+                        {u.bootstrapAdmin && <Badge variant="primary">Owner</Badge>}
+                      </div>
+                      <div className="text-[11px] font-mono text-[var(--spock-ink-3)] truncate">
+                        id:{u.githubUserId}
+                        {u.email ? ` · ${u.email}` : ""} · last seen{" "}
+                        {new Date(u.lastSeenAt).toLocaleDateString()}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="w-36 shrink-0">
+                    <SpockSelect
+                      value={u.effectiveTier}
+                      disabled={u.bootstrapAdmin || savingUserId === u.githubUserId}
+                      aria-label={`Tier for ${u.login}`}
+                      onChange={(val) =>
+                        void updateUserTier(u, val as "foss" | "pro" | "admin")
+                      }
+                      options={[
+                        { value: "foss", label: "FOSS (Free)" },
+                        { value: "pro", label: "Pro" },
+                        { value: "admin", label: "Admin" },
+                      ]}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     );
   }

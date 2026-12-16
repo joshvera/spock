@@ -105,6 +105,7 @@ import {
   type RepoTriggerMode,
   type RunnerConfig,
   SpockStorage,
+  type UserTier,
   VALID_INSTANCE_TYPES,
 } from "./storage.ts";
 import {
@@ -147,6 +148,10 @@ export interface Env extends KeystoneServiceEnv, AuthEnv {
   GITHUB_APP_SLUG?: string;
   /** When "1", exposes only the public GitHub-authenticated Maintainer Portal + webhooks. */
   SPOCK_PUBLIC_PORTAL?: string;
+  /** Comma-separated GitHub logins automatically granted the `admin` tier. */
+  SPOCK_ADMIN_GITHUB_LOGINS?: string;
+  /** Comma-separated numeric GitHub user IDs automatically granted the `admin` tier. */
+  SPOCK_ADMIN_GITHUB_IDS?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   GITHUB_FALLBACK_TOKEN?: string;
 }
@@ -1750,9 +1755,137 @@ function portalHomePath(): string {
   return "/";
 }
 
+function isBootstrapAdmin(env: Env, login?: string, githubUserId?: number): boolean {
+  const logins = (env.SPOCK_ADMIN_GITHUB_LOGINS ?? "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (login && logins.includes(login.trim().toLowerCase())) return true;
+  const ids = (env.SPOCK_ADMIN_GITHUB_IDS ?? "")
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (typeof githubUserId === "number" && ids.includes(githubUserId)) return true;
+  return false;
+}
+
+async function resolvePortalUserTier(
+  env: Env,
+  storage: SpockStorage,
+  session: { githubUserId: number; login: string },
+): Promise<UserTier> {
+  if (isBootstrapAdmin(env, session.login, session.githubUserId)) return "admin";
+  const account = await storage.getUserAccount(session.githubUserId);
+  return account?.tier ?? "foss";
+}
+
+function tierLimitsFor(tier: UserTier) {
+  if (tier === "admin") {
+    return {
+      label: "Admin",
+      cloudPrivateRepos: true,
+      localNodesUnlimited: true,
+      maxConcurrentCampaigns: 50,
+      maxDurationMinutes: 240,
+    };
+  }
+  if (tier === "pro") {
+    return {
+      label: "Pro",
+      cloudPrivateRepos: true,
+      localNodesUnlimited: true,
+      maxConcurrentCampaigns: 5,
+      maxDurationMinutes: 240,
+    };
+  }
+  return {
+    label: "FOSS",
+    cloudPrivateRepos: false,
+    localNodesUnlimited: true,
+    maxConcurrentCampaigns: 1,
+    maxDurationMinutes: 60,
+  };
+}
+
+async function resolvePortalAdminContext(c: AppContext): Promise<boolean> {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return false;
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
+  if (tier !== "admin") return false;
+  c.set("storage", storage);
+  c.set("identity", {
+    authMode: "bearer",
+    user: resolved.session.login,
+    email: resolved.session.email,
+  });
+  c.set("publish", makePublisher(c.env, (p) => c.executionCtx.waitUntil(p)));
+  return true;
+}
+
+function withPortalAdmin(handler: (c: AppContext) => Response | Promise<Response>) {
+  return async (c: AppContext) => {
+    const ok = await resolvePortalAdminContext(c);
+    if (!ok) return c.json({ error: "admin tier required" }, 403);
+    return handler(c);
+  };
+}
+
+async function handleListAdminUsers(c: AppContext) {
+  const storage = c.get("storage");
+  const accounts = await storage.listUserAccounts(200);
+  return c.json({
+    users: accounts.map((u) => {
+      const bootstrap = isBootstrapAdmin(c.env, u.login, u.githubUserId);
+      return {
+        ...u,
+        effectiveTier: bootstrap ? ("admin" as UserTier) : u.tier,
+        bootstrapAdmin: bootstrap,
+      };
+    }),
+  });
+}
+
+async function handleUpdateUserTier(c: AppContext) {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const rawId = Number(c.req.param("id"));
+  if (!Number.isFinite(rawId) || rawId <= 0) {
+    return c.json({ error: "valid numeric github user id required" }, 400);
+  }
+  let body: { tier?: string; login?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const tier = body.tier;
+  if (tier !== "foss" && tier !== "pro" && tier !== "admin") {
+    return c.json({ error: "tier must be 'foss', 'pro', or 'admin'" }, 400);
+  }
+  const existing = await storage.getUserAccount(rawId);
+  if (isBootstrapAdmin(c.env, existing?.login ?? body.login, rawId) && tier !== "admin") {
+    return c.json(
+      { error: "bootstrap admin is configured via SPOCK_ADMIN_GITHUB_LOGINS and cannot be demoted here" },
+      400,
+    );
+  }
+  const updated = await storage.setUserTier(rawId, tier, identity.user, body.login);
+  return c.json({
+    user: {
+      ...updated,
+      effectiveTier: updated.tier,
+      bootstrapAdmin: isBootstrapAdmin(c.env, updated.login, updated.githubUserId),
+    },
+  });
+}
+
 const portalApi = new Hono<AppEnv>();
 
-portalApi.get("/config", (c) => {
+portalApi.get("/config", async (c) => {
+  if (await resolvePortalAdminContext(c)) {
+    return handleGetConfig(c);
+  }
   return c.json({
     auth_mode: "github",
     operator: false,
@@ -1819,6 +1952,15 @@ async function handleGithubCallback(c: AppContext) {
       createdAt: now,
       expiresAt: now + PORTAL_SESSION_TTL_MS,
     });
+    await storage
+      .recordSeenUser({
+        githubUserId: ghUser.id,
+        login: ghUser.login,
+        avatarUrl: ghUser.avatarUrl,
+        email: ghUser.email,
+        defaultTier: isBootstrapAdmin(c.env, ghUser.login, ghUser.id) ? "admin" : "foss",
+      })
+      .catch(() => undefined);
 
     const res = c.redirect(nextPath, 302);
     const isHttps = url.protocol === "https:";
@@ -1880,12 +2022,26 @@ portalApi.get("/me", async (c) => {
     );
   }
   const { session } = resolved;
+  const tier = await resolvePortalUserTier(c.env, storage, session);
+  const isAdmin = tier === "admin";
+  c.executionCtx.waitUntil(
+    storage
+      .recordSeenUser({
+        githubUserId: session.githubUserId,
+        login: session.login,
+        avatarUrl: session.avatarUrl,
+        email: session.email,
+        defaultTier: isAdmin ? "admin" : "foss",
+      })
+      .catch(() => undefined),
+  );
   const allowedSet = new Set(session.maintainedRepos.map((r) => r.repo.toLowerCase()));
-  const [saved, allFindings, allCampaigns, userSettings] = await Promise.all([
+  const [saved, allFindings, allCampaigns, userSettings, recentJobs] = await Promise.all([
     storage.listConnectedRepos(allowedSet),
     storage.listFindings({ limit: 200 }),
     storage.listCampaigns(100),
     storage.getPortalUserSettings(session.githubUserId),
+    isAdmin ? storage.listRecentJobs(120).catch(() => []) : Promise.resolve([]),
   ]);
   const savedByKey = new Map(saved.map((r) => [r.repo.toLowerCase(), r]));
 
@@ -1924,6 +2080,7 @@ portalApi.get("/me", async (c) => {
       prAsDraft: cfg?.prAsDraft ?? userSettings.defaultPrAsDraft,
       maxOpenPrs: cfg?.maxOpenPrs ?? userSettings.defaultMaxOpenPrs,
       preferredNodeId: cfg?.preferredNodeId ?? null,
+      private: Boolean(m.private),
       defaultBranch: m.defaultBranch,
       updatedAt: m.updatedAt,
       hasAdvisory: advisoryRepos.has(m.repo.toLowerCase()),
@@ -1983,12 +2140,16 @@ portalApi.get("/me", async (c) => {
       };
     }),
     scopedFindings,
-    [],
+    recentJobs,
   );
 
   return c.json({
     authenticated: true,
+    operator: isAdmin,
+    tier,
+    tier_limits: tierLimitsFor(tier),
     user: {
+      id: session.githubUserId,
       login: session.login,
       avatarUrl: session.avatarUrl,
       email: session.email,
@@ -3191,6 +3352,18 @@ portalApi.post("/repos/scan", async (c) => {
           ? body.node_id.trim()
           : null)
       : (existingRecord.preferredNodeId ?? null);
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
+  const limits = tierLimitsFor(tier);
+  const cappedMins = Math.min(requestedMins, limits.maxDurationMinutes);
+  if (maintained.private && !effectiveNodeId && !limits.cloudPrivateRepos) {
+    return c.json(
+      {
+        error:
+          "FOSS tier covers public repos on Spock Cloud and unlimited private repos on your own local nodes. Run `spock cloud join` and pick a Local Node target, or upgrade your tier.",
+      },
+      402,
+    );
+  }
   const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
   const out = await triggerRepoScanService(c.env, storage, publish, {
     repo: maintained.repo,
@@ -3198,7 +3371,7 @@ portalApi.post("/repos/scan", async (c) => {
     ecosystem: maintained.ecosystem,
     actor: `github:${resolved.session.login}`,
     attributedTo: `@${resolved.session.login}`,
-    durationMinutes: requestedMins,
+    durationMinutes: cappedMins,
     notePrefix: "DST scan",
     ...(maintained.installationId ? { installationId: maintained.installationId } : {}),
     ...(resolved.session.userAccessToken ? { userAccessToken: resolved.session.userAccessToken } : {}),
@@ -3739,6 +3912,8 @@ app.get("/api/me", async (c) => {
   return c.json({
     authenticated: true,
     operator: true,
+    tier: "admin" as UserTier,
+    tier_limits: tierLimitsFor("admin"),
     user: {
       login: identity.user,
       ...(identity.email ? { email: identity.email } : {}),
@@ -6370,12 +6545,91 @@ async function serveSpaFallback(c: AppContext) {
   return c.json({ error: "not found" }, 404);
 }
 
+app.get("/api/admin/users", handleListAdminUsers);
+app.put("/api/admin/users/:id/tier", handleUpdateUserTier);
+
 // Operator app SPA fallback.
 app.all("*", serveSpaFallback);
 
+// Admin-tier routes on the GitHub-authenticated portal (`portalApi`): strictly gated to `tier === "admin"` (403 otherwise).
+portalApi.put("/config", withPortalAdmin(handlePutConfig));
+portalApi.get("/models", withPortalAdmin(handleGetModels));
+portalApi.get("/campaign-defaults", withPortalAdmin(handleGetCampaignDefaults));
+portalApi.put("/campaign-defaults", withPortalAdmin(handlePutCampaignDefaults));
+portalApi.get("/overview", withPortalAdmin(handleOverview));
+portalApi.get("/jobs", withPortalAdmin(handleListJobs));
+portalApi.get("/jobs/:id", withPortalAdmin(handleGetJob));
+portalApi.get("/jobs/:id/logs", withPortalAdmin(handleGetJobLogs));
+portalApi.post("/jobs/:id/cancel", withPortalAdmin(handleCancelJob));
+portalApi.get(
+  "/snapshots",
+  withPortalAdmin(async (c) => {
+    const storage = c.get("storage");
+    const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? "50") || 50));
+    const snapshots = await storage.listSnapshots({ limit });
+    return c.json({ snapshots });
+  }),
+);
+portalApi.post(
+  "/run",
+  withPortalAdmin(async (c) => {
+    const storage = c.get("storage");
+    const identity = c.get("identity");
+    const publish = c.get("publish");
+    let body: { kind?: "check" | "prove"; filename?: string; source?: string; model?: string; json?: boolean };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    const kind = body.kind === "prove" ? "prove" : "check";
+    const filename =
+      typeof body.filename === "string" && body.filename.trim() ? body.filename.trim() : "spec/main.spock";
+    const source = typeof body.source === "string" ? body.source : "";
+    if (!source.trim()) return c.json({ error: "source is required" }, 400);
+    const bytes = new TextEncoder().encode(source);
+    const hash = await sha256Hex(bytes);
+    await storage.putArtifact(hash, "spock", filename, bytes);
+    const reqBody: CloudCheckRequest | CloudProveRequest =
+      kind === "check"
+        ? {
+            files: [{ path: filename, hash }],
+            paths: [filename],
+            model: body.model || undefined,
+            json: Boolean(body.json),
+          }
+        : {
+            files: [{ path: filename, hash }],
+            paths: [filename],
+            model: body.model || undefined,
+            json: Boolean(body.json),
+          };
+    const out = await runCommandInContainer(kind, reqBody, c.env, storage, identity, publish);
+    return c.json(out.body, out.status as 200 | 400 | 500 | 502);
+  }),
+);
+portalApi.get("/campaigns", withPortalAdmin(handleListCampaigns));
+portalApi.post("/campaigns", withPortalAdmin(handleCreateCampaign));
+portalApi.patch("/campaigns/:id", withPortalAdmin(handlePatchCampaign));
+portalApi.post("/campaigns/:id/start", withPortalAdmin(handleStartCampaign));
+portalApi.get("/campaigns/:id/status", withPortalAdmin(handleGetCampaignStatus));
+portalApi.get("/campaigns/:id/logs", withPortalAdmin(handleGetCampaignLogs));
+portalApi.post("/repos/vet", withPortalAdmin(handleVetRepo));
+portalApi.get("/findings", withPortalAdmin(handleListFindings));
+portalApi.post("/findings", withPortalAdmin(handleCreateFinding));
+portalApi.post("/findings/batch-process", withPortalAdmin(handleBatchProcessFindings));
+portalApi.post("/findings/:id/verify", withPortalAdmin(handleVerifyFinding));
+portalApi.post("/findings/:id/triage", withPortalAdmin(handleSecurityTriageFinding));
+portalApi.post("/findings/:id/publish", withPortalAdmin(handlePublishFinding));
+portalApi.get("/findings/:id/shepherd", withPortalAdmin(handleGetFindingShepherd));
+portalApi.post("/findings/:id/shepherd/poll", withPortalAdmin(handlePollFindingShepherd));
+portalApi.patch("/findings/:id", withPortalAdmin(handlePatchFinding));
+portalApi.get("/admin/users", withPortalAdmin(handleListAdminUsers));
+portalApi.put("/admin/users/:id/tier", withPortalAdmin(handleUpdateUserTier));
+
 // Public GitHub Auth Hono app (`SPOCK_PUBLIC_PORTAL=1`): pure Hono sub-router composition.
-// Only mounts `/health`, `/auth/*`, `/api/*` (user-scoped), `/mcp` (Bearer-token user-scoped),
-// `/webhooks/github`, and static SPA assets — operator routes do not exist on this router.
+// Mounts `/health`, `/auth/*`, `/api/*` (user-scoped + admin-tier routes gated by 403), `/mcp`,
+// `/webhooks/github`, and static SPA assets.
 const publicApp = new Hono<AppEnv>();
 publicApp.onError(handleAppError);
 publicApp.get("/health", (c) =>
@@ -6385,10 +6639,16 @@ publicApp.route("/auth", authRouter);
 publicApp.get("/portal/api/auth/callback", handleGithubCallback); // transition alias for existing GitHub App setting
 publicApp.route("/api", portalApi);
 publicApp.get("/ws/node", handleNodeWebSocket);
+publicApp.get("/ws", async (c) => {
+  if (!(await resolvePortalAdminContext(c))) {
+    return c.json({ error: "admin tier required" }, 403);
+  }
+  if (!c.env.EVENT_HUB) return c.json({ error: "EventHub not configured" }, 503);
+  return c.env.EVENT_HUB.getByName("global").fetch(c.req.raw);
+});
 publicApp.all("/mcp", handlePublicMcpRequest);
 publicApp.post("/webhooks/github", handleGithubWebhook);
 publicApp.all("/api/*", (c) => c.json({ error: "not found" }, 404));
-publicApp.all("/ws", (c) => c.json({ error: "not available on public deployment" }, 404));
 publicApp.all("/admin/api/*", (c) => c.json({ error: "not available on public deployment" }, 404));
 publicApp.all("*", serveSpaFallback);
 

@@ -344,6 +344,20 @@ export interface PortalMaintainedRepo {
   readonly updatedAt?: string;
 }
 
+export type UserTier = "foss" | "pro" | "admin";
+
+export interface UserAccountRecord {
+  readonly githubUserId: number;
+  readonly login: string;
+  readonly avatarUrl?: string;
+  readonly email?: string;
+  readonly tier: UserTier;
+  readonly createdAt: number;
+  readonly lastSeenAt: number;
+  readonly updatedAt: number;
+  readonly updatedBy?: string;
+}
+
 export interface PortalGithubSession {
   readonly githubUserId: number;
   readonly login: string;
@@ -1890,6 +1904,80 @@ export class SpockStorage {
       }
     }
     return reaped;
+  }
+
+  async getUserAccount(githubUserId: number): Promise<UserAccountRecord | null> {
+    const res = await this.config.get(["user_account", String(githubUserId)]);
+    if (!res.found || !res.value) return null;
+    return res.value as unknown as UserAccountRecord;
+  }
+
+  async recordSeenUser(input: {
+    githubUserId: number;
+    login: string;
+    avatarUrl?: string;
+    email?: string;
+    defaultTier?: UserTier;
+  }): Promise<UserAccountRecord> {
+    const existing = await this.getUserAccount(input.githubUserId);
+    const now = Date.now();
+    const record: UserAccountRecord = {
+      githubUserId: input.githubUserId,
+      login: input.login,
+      ...(input.avatarUrl
+        ? { avatarUrl: input.avatarUrl }
+        : existing?.avatarUrl
+          ? { avatarUrl: existing.avatarUrl }
+          : {}),
+      ...(input.email
+        ? { email: input.email }
+        : existing?.email
+          ? { email: existing.email }
+          : {}),
+      tier: existing?.tier ?? input.defaultTier ?? "foss",
+      createdAt: existing?.createdAt ?? now,
+      lastSeenAt: now,
+      updatedAt: existing?.updatedAt ?? now,
+      ...(existing?.updatedBy ? { updatedBy: existing.updatedBy } : {}),
+    };
+    await this.config.put(
+      ["user_account", String(input.githubUserId)],
+      sanitizeKeystoneJson(record),
+    );
+    return record;
+  }
+
+  async setUserTier(
+    githubUserId: number,
+    tier: UserTier,
+    updatedBy: string,
+    loginHint?: string,
+  ): Promise<UserAccountRecord> {
+    const existing = await this.getUserAccount(githubUserId);
+    const now = Date.now();
+    const record: UserAccountRecord = {
+      githubUserId,
+      login: existing?.login ?? loginHint ?? `user-${githubUserId}`,
+      ...(existing?.avatarUrl ? { avatarUrl: existing.avatarUrl } : {}),
+      ...(existing?.email ? { email: existing.email } : {}),
+      tier,
+      createdAt: existing?.createdAt ?? now,
+      lastSeenAt: existing?.lastSeenAt ?? now,
+      updatedAt: now,
+      updatedBy,
+    };
+    await this.config.put(
+      ["user_account", String(githubUserId)],
+      sanitizeKeystoneJson(record),
+    );
+    return record;
+  }
+
+  async listUserAccounts(limit = 200): Promise<UserAccountRecord[]> {
+    const res = await this.config.scan(["user_account"], { limit, direction: "asc" });
+    return res.entries
+      .map((e) => e.value as unknown as UserAccountRecord)
+      .sort((a, b) => b.lastSeenAt - a.lastSeenAt);
   }
 
   async storageStats(): Promise<{
