@@ -80,7 +80,14 @@ impl Symmetry {
             let TypeDefKind::Atoms(atoms) = &program.def(*id).kind else {
                 unreachable!("spock_ir validates that symmetry lists atom types");
             };
-            sizes[id.index()] = Some(atoms.len());
+            // An atom type with fewer than two atoms has only the identity permutation:
+            // keep it out of `sizes` so fields mentioning only it stay invariant.
+            if atoms.len() >= 2 {
+                sizes[id.index()] = Some(atoms.len());
+            }
+        }
+        if sizes.iter().all(Option::is_none) {
+            return Ok(None);
         }
         let count = sizes.iter().flatten().try_fold(1usize, |n, size| {
             (1..=*size).try_fold(n, |n, k| n.checked_mul(k).filter(|n| *n <= MAX_RENAMINGS))

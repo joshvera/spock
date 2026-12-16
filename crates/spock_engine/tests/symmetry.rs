@@ -418,3 +418,49 @@ fn a_renaming_of_a_seen_state_that_the_constraints_exclude_is_checked() {
     };
     assert_eq!((name.as_str(), trace.len()), ("State::held_by_first", 2));
 }
+
+#[test]
+fn singleton_symmetry_types_give_exact_same_counts_as_omitting_them() {
+    let body = "type Replica;
+        type Write;
+        type Read;
+        type Command = | Put(Write) | Get(Read);
+        struct State {
+            holder: Option<Replica>,
+            pending: Seq<Command>,
+        }
+        impl State {
+            action init() -> State {
+                State {
+                    holder: None,
+                    pending: [Put(choose w: Write { true }), Get(choose r: Read { true })],
+                }
+            }
+            action claim(self, r: Replica) -> State {
+                require self.holder == None && self.pending.len() > 0;
+                State { holder: Some(r), pending: self.pending.tail() }
+            }
+            action release(self) -> State {
+                require self.holder != None;
+                Self { ..self, holder: None }
+            }
+            action next(self) -> State {
+                any { any r: Replica { self.claim(r) }, self.release() }
+            }
+        }";
+    let base = "type Replica = {s1, s2, s3}; type Write = {w1}; type Read = {r1};
+        init = State::init; next = State::next; deadlock = false;";
+    let with_singletons = format!("{base} symmetry = [Replica, Write, Read];");
+    let replica_only = format!("{base} symmetry = [Replica];");
+    let only_singletons = format!("{base} symmetry = [Write, Read];");
+
+    let r_all = check_both(&spec(body, &with_singletons));
+    let r_rep = check_both(&spec(body, &replica_only));
+    assert_eq!(counts(&r_all), counts(&r_rep));
+    assert_eq!(r_all.generated, r_rep.generated);
+
+    let r_plain = check_both(&spec(body, base));
+    let r_single = check_both(&spec(body, &only_singletons));
+    assert_eq!(counts(&r_single), counts(&r_plain));
+    assert_eq!(r_single.generated, r_plain.generated);
+}
