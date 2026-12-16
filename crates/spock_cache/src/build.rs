@@ -37,20 +37,34 @@ impl BuildId {
         Self(digest)
     }
 
+    #[cfg(unix)]
+    fn dladdr_path() -> Option<PathBuf> {
+        // SAFETY: `Dl_info` is plain C data (pointers and integers), valid when zeroed.
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let addr = (Self::dladdr_path as *const ()).cast::<libc::c_void>();
+        // SAFETY: `dladdr` only reads the address and fills `info`, whose strings it owns.
+        if unsafe { libc::dladdr(addr, &raw mut info) } == 0 || info.dli_fname.is_null() {
+            return None;
+        }
+        // SAFETY: `dli_fname` is a NUL-terminated string valid while the library is loaded.
+        let name = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+        let path = name.to_str().ok()?;
+        if path.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(path))
+    }
+
+    #[cfg(unix)]
+    fn resolve_binary_path(dladdr_path: Option<&std::path::Path>) -> Option<PathBuf> {
+        std::path::absolute(dladdr_path?).ok()
+    }
+
     /// The file this code was loaded from: a napi `.node` library, or the executable.
     fn binary_path() -> Option<PathBuf> {
         #[cfg(unix)]
         {
-            // SAFETY: `Dl_info` is plain C data (pointers and integers), valid when zeroed.
-            let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-            let addr = (Self::binary_path as *const ()).cast::<libc::c_void>();
-            // SAFETY: `dladdr` only reads the address and fills `info`, whose strings it owns.
-            if unsafe { libc::dladdr(addr, &raw mut info) } == 0 || info.dli_fname.is_null() {
-                return None;
-            }
-            // SAFETY: `dli_fname` is a NUL-terminated string valid while the library is loaded.
-            let name = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
-            std::path::absolute(std::path::Path::new(name.to_str().ok()?)).ok()
+            Self::resolve_binary_path(Self::dladdr_path().as_deref())
         }
         // Not found elsewhere yet: the executable may be another program that loaded this code.
         #[cfg(not(unix))]
@@ -61,7 +75,10 @@ impl BuildId {
     /// should be cached: a result can't be tied to the code that produced it). Binaries' digests
     /// are remembered in `file` of `dir`.
     pub fn current(dir: &CacheDir, file: &str) -> Option<Self> {
-        let path = Self::binary_path()?;
+        Self::current_at(dir, file, Self::binary_path()?)
+    }
+
+    fn current_at(dir: &CacheDir, file: &str, path: PathBuf) -> Option<Self> {
         let stat = Stat::of(&fs::metadata(&path).ok()?);
         let mut known: Vec<Binary> = dir.read(file).unwrap_or_default();
         let digest = if let Some(binary) =
@@ -91,5 +108,31 @@ mod tests {
         let first = BuildId::current(&dir, "builds").expect("the test binary is found");
         assert!(dir.read::<Vec<Binary>>("builds").is_some_and(|known| known.len() == 1));
         assert_eq!(BuildId::current(&dir, "builds"), Some(first), "the same binary, the same id");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn falls_back_to_current_exe_when_dladdr_fails() {
+        // Statically linked Linux musl executables implement `dladdr()` as a stub that always
+        // returns 0, so `dladdr_path()` yields `None`. Caching must still resolve the running
+        // binary via `std::env::current_exe()`.
+        let expected = std::path::absolute(std::env::current_exe().unwrap()).unwrap();
+        let resolved = BuildId::resolve_binary_path(None);
+        assert_eq!(resolved.as_deref(), Some(expected.as_path()));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CacheDir::open(tmp.path()).unwrap();
+        let via_fallback = BuildId::current_at(&dir, "builds", resolved.unwrap())
+            .expect("the fallback executable is hashed and cached");
+        assert_eq!(BuildId::current(&dir, "builds"), Some(via_fallback));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefers_dladdr_path_for_dynamically_loaded_libraries() {
+        // Dynamically loaded libraries (e.g. a napi `.node` module) must identify themselves via
+        // `dladdr()` rather than the host executable returned by `current_exe()`.
+        let lib = std::path::Path::new("/tmp/spock-addon.node");
+        assert_eq!(BuildId::resolve_binary_path(Some(lib)), Some(lib.to_path_buf()));
     }
 }
