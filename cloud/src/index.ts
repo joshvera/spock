@@ -139,6 +139,8 @@ export interface Env extends KeystoneServiceEnv, AuthEnv {
   GITHUB_APP_CLIENT_ID?: string;
   GITHUB_APP_CLIENT_SECRET?: string;
   GITHUB_APP_SLUG?: string;
+  /** When "1", exposes only the public GitHub-authenticated Maintainer Portal + webhooks. */
+  SPOCK_PUBLIC_PORTAL?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   GITHUB_FALLBACK_TOKEN?: string;
 }
@@ -1452,6 +1454,29 @@ function buildHealthPayload(
 
 const app = new Hono<AppEnv>();
 
+function isPublicPortalOnly(env: Env): boolean {
+  return env.SPOCK_PUBLIC_PORTAL === "1" || env.SPOCK_PUBLIC_PORTAL === "true";
+}
+
+// Fail-closed route isolation when deployed as the public Maintainer Portal.
+// Blocks internal operator APIs (/api/*, /admin/api/*, /ws, /mcp) and keeps /health minimal.
+app.use("*", async (c, next) => {
+  if (!isPublicPortalOnly(c.env)) return next();
+  const path = new URL(c.req.url).pathname;
+  if (path === "/health") {
+    return c.json({ ok: true, mode: "portal", version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0" });
+  }
+  if (
+    path === "/ws" ||
+    path === "/mcp" ||
+    path.startsWith("/api/") ||
+    path.startsWith("/admin/api/")
+  ) {
+    return c.json({ error: "not available on public maintainer portal" }, 404);
+  }
+  return next();
+});
+
 // Ensure every unexpected error returns structured JSON instead of plain-text 500.
 app.onError((err, c) => {
   console.error("[spock-cloud] unhandled error:", err);
@@ -1576,11 +1601,25 @@ function portalInstallUrl(env: Env): string {
   return `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`;
 }
 
+function portalHomePath(env: Env): string {
+  return isPublicPortalOnly(env) ? "/" : "/portal";
+}
+
+app.get("/portal/api/config", (c) => {
+  return c.json({
+    portal_only: isPublicPortalOnly(c.env),
+    oauth_configured: Boolean(
+      c.env.GITHUB_APP_CLIENT_ID?.trim() && c.env.GITHUB_APP_CLIENT_SECRET?.trim(),
+    ),
+    install_url: portalInstallUrl(c.env),
+  });
+});
+
 app.get("/portal/api/auth/login", (c) => {
   const clientId = c.env.GITHUB_APP_CLIENT_ID?.trim();
   const url = new URL(c.req.url);
   if (!clientId) {
-    return c.redirect("/portal?auth_error=github_oauth_not_configured", 302);
+    return c.redirect(`${portalHomePath(c.env)}?auth_error=github_oauth_not_configured`, 302);
   }
   const state = crypto.randomUUID().replace(/-/g, "");
   const redirectUri = `${url.origin}/portal/api/auth/callback`;
@@ -1599,16 +1638,17 @@ app.get("/portal/api/auth/login", (c) => {
 
 app.get("/portal/api/auth/callback", async (c) => {
   const url = new URL(c.req.url);
+  const home = portalHomePath(c.env);
   const code = c.req.query("code") ?? "";
   const state = c.req.query("state") ?? "";
   const expectedState = readCookie(c.req.header("cookie"), PORTAL_STATE_COOKIE);
   if (!code || !state || !expectedState || state !== expectedState) {
-    return c.redirect("/portal?auth_error=invalid_oauth_state", 302);
+    return c.redirect(`${home}?auth_error=invalid_oauth_state`, 302);
   }
   const clientId = c.env.GITHUB_APP_CLIENT_ID?.trim();
   const clientSecret = c.env.GITHUB_APP_CLIENT_SECRET?.trim();
   if (!clientId || !clientSecret) {
-    return c.redirect("/portal?auth_error=github_oauth_not_configured", 302);
+    return c.redirect(`${home}?auth_error=github_oauth_not_configured`, 302);
   }
   try {
     const redirectUri = `${url.origin}/portal/api/auth/callback`;
@@ -1632,7 +1672,7 @@ app.get("/portal/api/auth/callback", async (c) => {
       expiresAt: now + PORTAL_SESSION_TTL_MS,
     });
 
-    const res = c.redirect("/portal", 302);
+    const res = c.redirect(home, 302);
     const isHttps = url.protocol === "https:";
     res.headers.append(
       "Set-Cookie",
@@ -1647,7 +1687,7 @@ app.get("/portal/api/auth/callback", async (c) => {
     return res;
   } catch (err) {
     console.error("[spock-portal] OAuth callback failed:", err);
-    return c.redirect("/portal?auth_error=oauth_exchange_failed", 302);
+    return c.redirect(`${home}?auth_error=oauth_exchange_failed`, 302);
   }
 });
 

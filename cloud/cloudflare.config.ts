@@ -9,32 +9,40 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 declare const process: { readonly env: Record<string, string | undefined> };
 
-const WORKER_NAME = "spock-cloud";
+const WORKER_NAME = process.env.SPOCK_WORKER_NAME?.trim() || "spock-cloud";
+const PORTAL_ONLY = process.env.SPOCK_PORTAL_ONLY === "1" || process.env.SPOCK_PORTAL_ONLY === "true";
+const NO_CONTAINERS = process.env.SPOCK_NO_CONTAINERS === "1" || process.env.SPOCK_NO_CONTAINERS === "true";
+const R2_BUCKET_NAME = process.env.SPOCK_R2_BUCKET?.trim() || "spock-cloud-snapshots";
+const ARTIFACTS_NAMESPACE = process.env.SPOCK_ARTIFACTS_NAMESPACE?.trim() ?? "spock-findings";
 
 const runnerImageRef = process.env.SPOCK_RUNNER_IMAGE?.trim();
 const verifierImageRef = process.env.SPOCK_VERIFIER_IMAGE?.trim();
 
-const spockRunnerContainer = defineContainer({
-  name: "spock-runner",
-  schedulingPolicy: "durable-object",
-  observability: { enabled: true },
-  images: {
-    runner: runnerImageRef
-      ? { reference: runnerImageRef }
-      : { dockerfile: "./Dockerfile", buildContext: ".." },
-  },
-});
+const spockRunnerContainer = NO_CONTAINERS
+  ? null
+  : defineContainer({
+      name: "spock-runner",
+      schedulingPolicy: "durable-object",
+      observability: { enabled: true },
+      images: {
+        runner: runnerImageRef
+          ? { reference: runnerImageRef }
+          : { dockerfile: "./Dockerfile", buildContext: ".." },
+      },
+    });
 
-const spockVerifierContainer = defineContainer({
-  name: "spock-verifier",
-  schedulingPolicy: "durable-object",
-  observability: { enabled: true },
-  images: {
-    verifier: verifierImageRef
-      ? { reference: verifierImageRef }
-      : { dockerfile: "./Dockerfile.verifier", buildContext: "." },
-  },
-});
+const spockVerifierContainer = NO_CONTAINERS
+  ? null
+  : defineContainer({
+      name: "spock-verifier",
+      schedulingPolicy: "durable-object",
+      observability: { enabled: true },
+      images: {
+        verifier: verifierImageRef
+          ? { reference: verifierImageRef }
+          : { dockerfile: "./Dockerfile.verifier", buildContext: "." },
+      },
+    });
 
 export default defineConfig(({ mode }) => {
   const local = mode === "development";
@@ -72,33 +80,40 @@ export default defineConfig(({ mode }) => {
       env: {
         ASSETS: bindings.assets(),
         SPOCK_CLOUD_VERSION: bindings.text("0.17.0"),
+        ...(PORTAL_ONLY ? { SPOCK_PUBLIC_PORTAL: bindings.text("1") } : {}),
         AI: bindings.ai(),
-        LOADER: bindings.workerLoader(),
-        SNAPSHOTS: bindings.r2({ name: "spock-cloud-snapshots" }),
-        FINDING_REPOS: bindings.artifacts({ namespace: "spock-findings" }),
-        SPOCK_RUNNER: bindings.durableObject({
-          worker: WORKER_NAME,
-          exportName: "SpockRunner",
-        }),
-        VERIFIER_SANDBOX: bindings.durableObject({
-          worker: WORKER_NAME,
-          exportName: "VerifierSandbox",
-        }),
-        JOB_COORDINATOR: bindings.durableObject({
-          worker: WORKER_NAME,
-          exportName: "SpockJobCoordinator",
-        }),
-        CAMPAIGN_AGENT: bindings.durableObject({
-          worker: WORKER_NAME,
-          exportName: "CampaignAgent",
-        }),
+        ...(!NO_CONTAINERS ? { LOADER: bindings.workerLoader() } : {}),
+        SNAPSHOTS: bindings.r2({ name: R2_BUCKET_NAME }),
+        ...(ARTIFACTS_NAMESPACE && ARTIFACTS_NAMESPACE !== "none"
+          ? { FINDING_REPOS: bindings.artifacts({ namespace: ARTIFACTS_NAMESPACE }) }
+          : {}),
+        ...(!NO_CONTAINERS
+          ? {
+              SPOCK_RUNNER: bindings.durableObject({
+                worker: WORKER_NAME,
+                exportName: "SpockRunner",
+              }),
+              VERIFIER_SANDBOX: bindings.durableObject({
+                worker: WORKER_NAME,
+                exportName: "VerifierSandbox",
+              }),
+              JOB_COORDINATOR: bindings.durableObject({
+                worker: WORKER_NAME,
+                exportName: "SpockJobCoordinator",
+              }),
+              CAMPAIGN_AGENT: bindings.durableObject({
+                worker: WORKER_NAME,
+                exportName: "CampaignAgent",
+              }),
+              EVENT_HUB: bindings.durableObject({
+                worker: WORKER_NAME,
+                exportName: "EventHub",
+              }),
+            }
+          : {}),
         PR_SHEPHERD: bindings.durableObject({
           worker: WORKER_NAME,
           exportName: "PrShepherd",
-        }),
-        EVENT_HUB: bindings.durableObject({
-          worker: WORKER_NAME,
-          exportName: "EventHub",
         }),
         KEYSTONE_SHARD: bindings.durableObject({
           worker: WORKER_NAME,
@@ -114,24 +129,38 @@ export default defineConfig(({ mode }) => {
         }),
       },
       exports: {
-        SpockRunner: exports.durableObject({
-          storage: "sqlite",
-          container: spockRunnerContainer,
-        }),
-        VerifierSandbox: exports.durableObject({
-          storage: "sqlite",
-          container: spockVerifierContainer,
-        }),
-        SpockJobCoordinator: exports.durableObject({ storage: "sqlite" }),
-        CampaignAgent: exports.durableObject({ storage: "sqlite" }),
+        ...(spockRunnerContainer
+          ? {
+              SpockRunner: exports.durableObject({
+                storage: "sqlite",
+                container: spockRunnerContainer,
+              }),
+            }
+          : {}),
+        ...(spockVerifierContainer
+          ? {
+              VerifierSandbox: exports.durableObject({
+                storage: "sqlite",
+                container: spockVerifierContainer,
+              }),
+            }
+          : {}),
+        ...(!NO_CONTAINERS
+          ? {
+              SpockJobCoordinator: exports.durableObject({ storage: "sqlite" }),
+              CampaignAgent: exports.durableObject({ storage: "sqlite" }),
+              EventHub: exports.durableObject({ storage: "sqlite" }),
+            }
+          : {}),
         PrShepherd: exports.durableObject({ storage: "sqlite" }),
-        EventHub: exports.durableObject({ storage: "sqlite" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneRouterDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneOutboxDrainerDO: exports.durableObject({ storage: "sqlite" }),
         Keystone: exports.worker(),
       },
     },
-    containers: [spockRunnerContainer, spockVerifierContainer],
+    ...(spockRunnerContainer && spockVerifierContainer
+      ? { containers: [spockRunnerContainer, spockVerifierContainer] }
+      : {}),
   };
 });
