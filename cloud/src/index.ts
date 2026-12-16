@@ -47,6 +47,7 @@ import {
   mintFindingReadClone,
   pushFindingBundleToArtifacts,
 } from "./artifacts_git.ts";
+import { vetPublicGithubRepo } from "./repo_vetting.ts";
 import { runClefSecurityTriage } from "./security_triage.ts";
 import {
   type AiBindingLike,
@@ -634,6 +635,8 @@ export class CampaignAgent extends DurableObject<Env> {
               spock_replay_cmd: input.spockReplayCmd,
               repro_cmd: input.reproCmd,
               suite_cmd: input.suiteCmd,
+              lint_cmd: input.lintCmd,
+              dst_verify_cmd: input.dstVerifyCmd,
               repo_artifact_hash: input.repoArtifactHash,
               vendor_artifact_hash: input.vendorArtifactHash,
               repro_patch: input.reproPatch,
@@ -1739,6 +1742,8 @@ async function submitFindingService(
     input.fix_patch,
     input.repro_cmd,
     input.suite_cmd,
+    input.lint_cmd,
+    input.dst_verify_cmd,
   );
   if (!policy.ok) {
     throw new Error(policy.reason);
@@ -1825,6 +1830,12 @@ async function submitFindingService(
     reproCmd: input.repro_cmd.trim(),
     ...(typeof input.suite_cmd === "string" && input.suite_cmd.trim()
       ? { suiteCmd: input.suite_cmd.trim() }
+      : {}),
+    ...(typeof input.lint_cmd === "string" && input.lint_cmd.trim()
+      ? { lintCmd: input.lint_cmd.trim() }
+      : {}),
+    ...(typeof input.dst_verify_cmd === "string" && input.dst_verify_cmd.trim()
+      ? { dstVerifyCmd: input.dst_verify_cmd.trim() }
       : {}),
     ...(input.repo_artifact_hash ? { repoArtifactHash: input.repo_artifact_hash } : {}),
     ...(input.vendor_artifact_hash ? { vendorArtifactHash: input.vendor_artifact_hash } : {}),
@@ -1976,6 +1987,15 @@ async function stagePublicGithubRepo(
   if (!GITHUB_SHA_RE.test(baseSha)) {
     throw new Error(`cannot auto-stage base_sha '${baseSha}': expected 7..40 hex commit SHA`);
   }
+  // Pre-clone supply-chain vetting via GitHub API BEFORE downloading or extracting any untrusted tarball.
+  const vetting = await vetPublicGithubRepo(repo, baseSha).catch(() => null);
+  if (vetting && !vetting.safe) {
+    const summary = vetting.flags
+      .filter((f) => f.severity === "high")
+      .map((f) => `${f.file}: ${f.reason}`)
+      .join("; ");
+    throw new Error(`supply-chain vetting blocked ${repo}@${baseSha.slice(0, 12)}: ${summary}`);
+  }
   const url = `https://codeload.github.com/${repo}/tar.gz/${baseSha}`;
   const resp = await fetch(url, {
     redirect: "follow",
@@ -2034,7 +2054,14 @@ async function verifyFindingService(
   const reproPatch = r1 ? await r1.text() : "";
   const fixPatch = r2 ? await r2.text() : "";
 
-  const policy = validateTwoCommitPatches(reproPatch, fixPatch, existing.reproCmd, existing.suiteCmd);
+  const policy = validateTwoCommitPatches(
+    reproPatch,
+    fixPatch,
+    existing.reproCmd,
+    existing.suiteCmd,
+    existing.lintCmd,
+    existing.dstVerifyCmd,
+  );
   if (!policy.ok) {
     const rejected = await storage.updateFinding(id, {
       status: "rejected",
@@ -2079,6 +2106,8 @@ async function verifyFindingService(
         fix_patch: fixPatch,
         repro_cmd: existing.reproCmd,
         suite_cmd: existing.suiteCmd ?? null,
+        lint_cmd: existing.lintCmd ?? null,
+        dst_verify_cmd: existing.dstVerifyCmd ?? null,
         instance_type: effectiveInstanceType,
       }),
     });
@@ -2107,6 +2136,8 @@ async function verifyFindingService(
     repro_exit_code?: number;
     fix_exit_code?: number;
     suite_exit_code?: number;
+    lint_exit_code?: number;
+    dst_verify_exit_code?: number;
     duration_ms?: number;
     verifier_log?: string;
     bundle_base64?: string;
@@ -2144,6 +2175,8 @@ async function verifyFindingService(
     ...(out.repro_exit_code !== undefined ? { reproExitCode: out.repro_exit_code } : {}),
     ...(out.fix_exit_code !== undefined ? { fixExitCode: out.fix_exit_code } : {}),
     ...(out.suite_exit_code !== undefined ? { suiteExitCode: out.suite_exit_code } : {}),
+    ...(out.lint_exit_code !== undefined ? { lintExitCode: out.lint_exit_code } : {}),
+    ...(out.dst_verify_exit_code !== undefined ? { dstVerifyExitCode: out.dst_verify_exit_code } : {}),
     ...(artifactRepo ? { artifactRepo } : {}),
     ...(artifactRemote ? { artifactRemote } : {}),
     hasBundle,
@@ -2918,6 +2951,32 @@ async function handleBatchProcessFindings(c: AppContext) {
   const remaining = Math.max(0, toVerify.length + toTriage.length - processed);
   return c.json({ processed, verified, rejected, triaged, remaining, errors });
 }
+
+async function handleVetRepo(c: AppContext) {
+  let body: { repo?: string; base_sha?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const repo = typeof body.repo === "string" ? body.repo.trim() : "";
+  const baseSha = typeof body.base_sha === "string" ? body.base_sha.trim() : "";
+  if (!GITHUB_REPO_RE.test(repo)) {
+    return c.json({ error: "invalid repo; expected GitHub 'owner/repo'" }, 400);
+  }
+  if (baseSha && !GITHUB_SHA_RE.test(baseSha)) {
+    return c.json({ error: "invalid base_sha; expected 7..40 hex commit SHA" }, 400);
+  }
+  try {
+    const report = await vetPublicGithubRepo(repo, baseSha);
+    return c.json(report);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
+  }
+}
+
+app.post("/v1/repos/vet", handleVetRepo);
+app.post("/api/repos/vet", handleVetRepo);
 
 app.get("/v1/findings", handleListFindings);
 app.post("/v1/findings", handleCreateFinding);

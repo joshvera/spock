@@ -139,17 +139,21 @@ export type PatchPolicyResult =
   | { readonly ok: true; readonly reproFiles: string[]; readonly fixFiles: string[] }
   | { readonly ok: false; readonly reason: string };
 
+const WORKFLOW_FILE_RE = /^\.github\/workflows\//i;
+
 /**
  * Mechanical static policy gate for 2-commit findings:
  * 1. `01-repro.patch` must be a valid non-empty unified diff touching ONLY test files with ZERO Spock references.
- * 2. `02-fix.patch` must be a valid non-empty unified diff touching ZERO files modified by `01-repro.patch`.
- * 3. Neither patch may contain path traversal, `.git` edits, symlinks, or binary payloads.
+ * 2. `02-fix.patch` must be a valid non-empty unified diff touching ZERO files modified by `01-repro.patch` and ZERO Spock references.
+ * 3. Neither patch may contain path traversal, `.git` edits, `.github/workflows/` edits, symlinks, or binary payloads.
  */
 export function validateTwoCommitPatches(
   reproPatch: string,
   fixPatch: string,
   reproCmd: string,
   suiteCmd?: string,
+  lintCmd?: string,
+  dstVerifyCmd?: string,
 ): PatchPolicyResult {
   if (typeof reproPatch !== "string" || !reproPatch.trim()) {
     return { ok: false, reason: "01-repro.patch must be non-empty" };
@@ -169,6 +173,12 @@ export function validateTwoCommitPatches(
   if (suiteCmd !== undefined && suiteCmd.length > MAX_CMD_LENGTH) {
     return { ok: false, reason: `suite_cmd exceeds ${MAX_CMD_LENGTH} characters` };
   }
+  if (lintCmd !== undefined && lintCmd.length > MAX_CMD_LENGTH) {
+    return { ok: false, reason: `lint_cmd exceeds ${MAX_CMD_LENGTH} characters` };
+  }
+  if (dstVerifyCmd !== undefined && dstVerifyCmd.length > MAX_CMD_LENGTH) {
+    return { ok: false, reason: `dst_verify_cmd exceeds ${MAX_CMD_LENGTH} characters` };
+  }
 
   const repro = parseUnifiedDiff(reproPatch);
   if (repro.invalidPath) {
@@ -182,6 +192,13 @@ export function validateTwoCommitPatches(
   }
   if (repro.files.length === 0) {
     return { ok: false, reason: "01-repro.patch did not touch any files (invalid unified diff)" };
+  }
+  const wfRepro = repro.files.filter((f) => WORKFLOW_FILE_RE.test(f));
+  if (wfRepro.length > 0) {
+    return {
+      ok: false,
+      reason: `01-repro.patch may not modify GitHub workflows: ${wfRepro.join(", ")}`,
+    };
   }
   const nonTestRepro = repro.files.filter((f) => !isTestFilePath(f));
   if (nonTestRepro.length > 0) {
@@ -210,6 +227,20 @@ export function validateTwoCommitPatches(
   }
   if (fix.files.length === 0) {
     return { ok: false, reason: "02-fix.patch did not touch any files (invalid unified diff)" };
+  }
+  const wfFix = fix.files.filter((f) => WORKFLOW_FILE_RE.test(f));
+  if (wfFix.length > 0) {
+    return {
+      ok: false,
+      reason: `02-fix.patch may not modify GitHub workflows: ${wfFix.join(", ")}`,
+    };
+  }
+  const fixSpockHit = findSpockReferenceInAddedLines(fix.addedLines);
+  if (fixSpockHit) {
+    return {
+      ok: false,
+      reason: `02-fix.patch must have zero Spock references; found reference in: ${fixSpockHit}`,
+    };
   }
 
   const reproSet = new Set(repro.files);

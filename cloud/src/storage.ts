@@ -248,6 +248,17 @@ export interface FindingSecurityTriage {
   readonly error?: string;
 }
 
+export type FindingDisclosureState =
+  | "hold"
+  | "private_staging"
+  | "ghsa_draft"
+  | "issue_opened"
+  | "pr_opened"
+  | "review_followup"
+  | "pr_ready"
+  | "merged"
+  | "disclosed";
+
 export interface FindingRecord {
   readonly id: string;
   readonly campaignId?: string;
@@ -264,6 +275,8 @@ export interface FindingRecord {
   readonly spockReplayCmd?: string;
   readonly reproCmd: string;
   readonly suiteCmd?: string;
+  readonly lintCmd?: string;
+  readonly dstVerifyCmd?: string;
   readonly repoArtifactHash?: string;
   readonly vendorArtifactHash?: string;
   readonly summary?: string;
@@ -272,6 +285,8 @@ export interface FindingRecord {
   readonly reproExitCode?: number;
   readonly fixExitCode?: number;
   readonly suiteExitCode?: number;
+  readonly lintExitCode?: number;
+  readonly dstVerifyExitCode?: number;
   readonly artifactRepo?: string;
   readonly artifactRemote?: string;
   readonly reproFiles: readonly string[];
@@ -279,6 +294,14 @@ export interface FindingRecord {
   readonly r2Prefix: string;
   readonly hasBundle: boolean;
   readonly prUrl?: string;
+  readonly disclosureState?: FindingDisclosureState;
+  readonly githubIssueUrl?: string;
+  readonly githubPrNumber?: number;
+  readonly ghsaId?: string;
+  readonly ghsaUrl?: string;
+  readonly privateStagingRepo?: string;
+  readonly reviewIterations?: number;
+  readonly lastReviewSummary?: string;
   readonly user: string;
   readonly submittedBy?: string;
   readonly attributedTo?: string;
@@ -1321,8 +1344,18 @@ export class SpockStorage {
         | "reproExitCode"
         | "fixExitCode"
         | "suiteExitCode"
+        | "lintExitCode"
+        | "dstVerifyExitCode"
         | "hasBundle"
         | "prUrl"
+        | "disclosureState"
+        | "githubIssueUrl"
+        | "githubPrNumber"
+        | "ghsaId"
+        | "ghsaUrl"
+        | "privateStagingRepo"
+        | "reviewIterations"
+        | "lastReviewSummary"
         | "verifiedAt"
         | "repoArtifactHash"
         | "vendorArtifactHash"

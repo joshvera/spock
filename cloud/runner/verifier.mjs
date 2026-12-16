@@ -37,6 +37,9 @@ mkdirSync(WORK_DIR, { recursive: true });
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
 const SAFE_BUG_SLUG = /^[a-z0-9][a-z0-9._-]{0,79}$/;
+const SPOCK_CLOUD_COAUTHOR_TRAILER =
+  "Co-Authored-By: Spock Cloud <369865939+SpockCloud@users.noreply.github.com>";
+const WORKFLOW_FILE_RE = /^\.github\/workflows\//i;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -351,6 +354,8 @@ function makeSanitizedEnv(jobDir, vendorDir, phase = "base") {
     TMPDIR: tmpDir,
     LANG: "C.UTF-8",
     CI: "1",
+    GITHUB_ACTIONS: "true",
+    NPM_CONFIG_IGNORE_SCRIPTS: "true",
     CARGO_BUILD_JOBS: "2",
     CARGO_INCREMENTAL: "0",
     PYTHONDONTWRITEBYTECODE: "1",
@@ -449,6 +454,10 @@ function checkPatchesDefenseInDepth(reproPatch, fixPatch) {
   const r = parse(reproPatch);
   const f = parse(fixPatch);
   if (r.files.length === 0) throw new HttpError(400, "01-repro.patch touched no files");
+  const wfRepro = r.files.filter((p) => WORKFLOW_FILE_RE.test(p));
+  if (wfRepro.length > 0) {
+    throw new HttpError(400, `01-repro.patch may not modify GitHub workflows: ${wfRepro.join(", ")}`);
+  }
   const badRepro = r.files.filter((p) => !isTestPath(p));
   if (badRepro.length > 0) {
     throw new HttpError(400, `01-repro.patch must be test-only; disallowed: ${badRepro.join(", ")}`);
@@ -459,6 +468,15 @@ function checkPatchesDefenseInDepth(reproPatch, fixPatch) {
     }
   }
   if (f.files.length === 0) throw new HttpError(400, "02-fix.patch touched no files");
+  const wfFix = f.files.filter((p) => WORKFLOW_FILE_RE.test(p));
+  if (wfFix.length > 0) {
+    throw new HttpError(400, `02-fix.patch may not modify GitHub workflows: ${wfFix.join(", ")}`);
+  }
+  for (const l of f.added) {
+    if (SPOCK_RE.test(l)) {
+      throw new HttpError(400, `02-fix.patch must have zero Spock references: ${l.trim().slice(0, 80)}`);
+    }
+  }
   const rSet = new Set(r.files);
   const overlap = f.files.filter((p) => rSet.has(p));
   if (overlap.length > 0) {
@@ -480,6 +498,8 @@ async function handleVerify(req, signal) {
     fix_patch,
     repro_cmd,
     suite_cmd = null,
+    lint_cmd = null,
+    dst_verify_cmd = null,
     timeout_ms = DEFAULT_VERIFY_TIMEOUT_MS,
   } = body;
 
@@ -602,7 +622,11 @@ async function handleVerify(req, signal) {
         fix_files: fixFiles,
       };
     }
-    const commit1 = await git(["commit", "-m", `test: reproduce ${bug_slug}`]);
+    const commit1 = await git([
+      "commit",
+      "-m",
+      `test: reproduce ${bug_slug}\n\n${SPOCK_CLOUD_COAUTHOR_TRAILER}`,
+    ]);
     if (commit1.exit_code !== 0) {
       return {
         verified: false,
@@ -666,7 +690,11 @@ async function handleVerify(req, signal) {
       };
     }
     const cleanTitle = String(title).replace(/[\r\n]+/g, " ").trim().slice(0, 120) || bug_slug;
-    const commit2 = await git(["commit", "-m", `fix: ${cleanTitle}`]);
+    const commit2 = await git([
+      "commit",
+      "-m",
+      `fix: ${cleanTitle}\n\n${SPOCK_CLOUD_COAUTHOR_TRAILER}`,
+    ]);
     if (commit2.exit_code !== 0) {
       return {
         verified: false,
@@ -717,6 +745,54 @@ async function handleVerify(req, signal) {
       }
     }
 
+    // 6b. GATE 4 (optional): Run repo lint / format check (fmt, clippy, eslint, biome) -> MUST PASS
+    let lintExit = null;
+    if (typeof lint_cmd === "string" && lint_cmd.trim()) {
+      const runLint = await shWith(lint_cmd, gate2Env);
+      lintExit = runLint.exit_code;
+      log(`=== GATE 4: lint_cmd (exit ${runLint.exit_code}, ${runLint.elapsed_ms}ms) ===\n${runLint.stdout}${runLint.stderr}`.trim());
+      if (runLint.exit_code !== 0) {
+        return {
+          verified: false,
+          rejection_reason: `Gate 4 failed: lint_cmd FAILED (exit ${runLint.exit_code}) after applying 02-fix.patch`,
+          repro_exit_code: runRepro.exit_code,
+          fix_exit_code: runFix.exit_code,
+          ...(suiteExit !== null ? { suite_exit_code: suiteExit } : {}),
+          lint_exit_code: runLint.exit_code,
+          duration_ms: Date.now() - started,
+          verifier_log: logs.join("\n\n"),
+          repro_files: reproFiles,
+          fix_files: fixFiles,
+        };
+      }
+    }
+
+    // 6c. GATE 5 (optional): Re-run Spock DST verification against Commit 2 -> MUST PASS
+    let dstVerifyExit = null;
+    if (typeof dst_verify_cmd === "string" && dst_verify_cmd.trim()) {
+      const gate5Env = makeSanitizedEnv(jobDir, vendorDir, "gate5");
+      const runDst = await shWith(dst_verify_cmd, gate5Env);
+      dstVerifyExit = runDst.exit_code;
+      log(`=== GATE 5: dst_verify_cmd (exit ${runDst.exit_code}, ${runDst.elapsed_ms}ms) ===\n${runDst.stdout}${runDst.stderr}`.trim());
+      rmSync(gate5Env.HOME, { recursive: true, force: true });
+      rmSync(gate5Env.TMPDIR, { recursive: true, force: true });
+      if (runDst.exit_code !== 0) {
+        return {
+          verified: false,
+          rejection_reason: `Gate 5 failed: dst_verify_cmd FAILED (exit ${runDst.exit_code}) after applying 02-fix.patch`,
+          repro_exit_code: runRepro.exit_code,
+          fix_exit_code: runFix.exit_code,
+          ...(suiteExit !== null ? { suite_exit_code: suiteExit } : {}),
+          ...(lintExit !== null ? { lint_exit_code: lintExit } : {}),
+          dst_verify_exit_code: runDst.exit_code,
+          duration_ms: Date.now() - started,
+          verifier_log: logs.join("\n\n"),
+          repro_files: reproFiles,
+          fix_files: fixFiles,
+        };
+      }
+    }
+
     // 7. Create self-contained 3-commit git bundle (base -> 01-repro -> 02-fix)
     //    so the Worker can push directly into an empty Cloudflare Artifacts repo
     //    (`spock-findings`) without needing external network access in this sandbox.
@@ -740,6 +816,8 @@ async function handleVerify(req, signal) {
       repro_exit_code: runRepro.exit_code,
       fix_exit_code: runFix.exit_code,
       ...(suiteExit !== null ? { suite_exit_code: suiteExit } : {}),
+      ...(lintExit !== null ? { lint_exit_code: lintExit } : {}),
+      ...(dstVerifyExit !== null ? { dst_verify_exit_code: dstVerifyExit } : {}),
       duration_ms: Date.now() - started,
       verifier_log: logs.join("\n\n"),
       bundle_base64: bundleBytes.toString("base64"),

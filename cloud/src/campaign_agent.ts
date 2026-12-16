@@ -159,6 +159,8 @@ export interface CampaignToolExecutor {
     severity: FindingSeverity;
     reproCmd: string;
     suiteCmd?: string;
+    lintCmd?: string;
+    dstVerifyCmd?: string;
     reproPatch: string;
     fixPatch: string;
     reportMd: string;
@@ -526,7 +528,7 @@ export const CAMPAIGN_TOOLS = [
     function: {
       name: "submit_finding",
       description:
-        "Submit a candidate 2-commit bug finding for mechanical 3-gate verification in VerifierSandbox. Commit 1 (`repro_patch`) MUST add only native tests (ZERO Spock dependency) that FAIL on base. Commit 2 (`fix_patch`) MUST minimally fix the bug in non-test files so repro_cmd PASSES and upstream tests PASS.",
+        "Submit a candidate 2-commit bug finding for mechanical 5-gate verification in VerifierSandbox. Commit 1 (`repro_patch`) MUST add only native tests (ZERO Spock dependency) that FAIL on base. Commit 2 (`fix_patch`) MUST minimally fix the bug in non-test files (ZERO Spock references, ZERO .github/workflows edits) so repro_cmd PASSES, upstream tests PASS, lint_cmd PASSES, and optional dst_verify_cmd PASSES.",
       parameters: {
         type: "object",
         properties: {
@@ -535,9 +537,11 @@ export const CAMPAIGN_TOOLS = [
           severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
           repro_cmd: { type: "string", description: "Exact native command running the new repro test" },
           suite_cmd: { type: "string", description: "Optional upstream test suite command for Gate 3" },
+          lint_cmd: { type: "string", description: "Optional repo formatter/linter command for Gate 4 (e.g. cargo fmt --check && cargo clippy --all-targets -- -D warnings)" },
+          dst_verify_cmd: { type: "string", description: "Optional Spock DST verification command on Commit 2 for Gate 5" },
           repro_patch: { type: "string", description: "Unified git diff for Commit 1 (test-only, must FAIL before fix)" },
           fix_patch: { type: "string", description: "Unified git diff for Commit 2 (minimal surgical fix)" },
-          report_md: { type: "string", description: "Clear Markdown bug report with root cause & impact" },
+          report_md: { type: "string", description: "Clear Markdown bug report with root cause, exact interleaving, minimal fix rationale, and native repro command (link Spock to https://github.com/leostera/spock)" },
           spock_seed: { type: "integer", description: "Optional Spock seed if found via DST" },
           spock_replay_cmd: { type: "string", description: "Optional Spock replay command" },
         },
@@ -581,19 +585,21 @@ export function buildCampaignSystemPrompt(state: CampaignAgentState): string {
     `- For Rust/Go/Ruby, run \`cargo test --offline\`, \`go test ./...\`, or \`ruby -Ilib ...\`.`,
     ``,
     `PHASE BUDGET & METHODOLOGY (strict — do NOT loop reading files):`,
-    `- **Phase 1 — Orient (iters 1–4 max):**`,
-    `  1. Call \`list_files\` once, read ONLY the core stateful source modules (parsers, state machines, caches, codecs, queues, concurrency/recovery). NEVER read \`CHANGELOG*\`, \`LICENSE*\`, \`README*\`, or \`docs/*\`.`,
+    `- **Phase 1 — Orient & Conventions (iters 1–4 max):**`,
+    `  1. Call \`list_files\` once. Check for \`AGENTS.md\`, \`CONTRIBUTING.md\`, \`.changeset/\`, and CI lint/format workflows (\`cargo fmt\`, \`clippy\`, \`eslint\`, \`biome\`, \`prettier\`), then read ONLY the core stateful source modules (parsers, state machines, caches, codecs, queues, concurrency/recovery). NEVER read \`CHANGELOG*\`, \`LICENSE*\`, or \`docs/*\`.`,
     `  2. Run the existing test suite once via \`run_sandbox_cmd\` to confirm the exact test command.`,
     `- **Phase 2 — Active DST & Differential Fuzzing (MUST start by iter 5):**`,
-    `  3. Write and run randomized multi-seed deterministic simulation / differential oracle / boundary-input probes via \`run_sandbox_cmd\` (e.g. \`PYTHONPATH=src:. python3 -c "..."\` comparing stateful behavior against a reference model across 200+ random seeds: virtual clock jumps, boundary capacities/sizes, eviction/TTL invariants, invalid sequences, error recovery, re-entrant callbacks/mutations, serialization roundtrips) AND/OR model state transitions with \`run_spock_check\`.`,
+    `  3. Write and run randomized multi-seed deterministic simulation / differential oracle / boundary-input probes via \`run_sandbox_cmd\` (e.g. \`PYTHONPATH=src:. python3 -c "..."\` comparing stateful behavior against a reference model across 200+ random seeds: virtual clock jumps, crash/restart/torn-state recovery, concurrency/reentrancy races, network reordering/drops, cache/persistence divergence, eviction/TTL invariants, invalid sequences, serialization roundtrips) AND/OR model state transitions with \`run_spock_check\`.`,
     `  4. Do NOT re-read files you already read. Spend >=60% of iterations actively executing probes and testing hypotheses!`,
-    `- **Phase 3 — Minimize & Submit (immediately on any real divergence):**`,
-    `  5. When a probe reveals a GENUINE bug (crash, spec/RFC violation, state corruption, security/smuggling vector, silent wrong answer — NOT a test artifact or private API misuse):`,
-    `     - Minimize to a crisp standalone failing test.`,
-    `     - Craft Commit 1 (\`repro_patch\`): ONLY test files, ZERO Spock imports/mentions, FAILS on base.`,
-    `     - Craft Commit 2 (\`fix_patch\`): minimal surgical fix touching ONLY non-test files, disjoint from Commit 1.`,
-    `     - Call \`submit_finding\` with both patches, \`repro_cmd\` (include \`PYTHONPATH=src:.\` if needed), and upstream \`suite_cmd\`. VerifierSandbox mechanically verifies Gate 1 (FAIL) -> Gate 2 (PASS) -> Gate 3 (suite PASS) and publishes the 3-commit repo to Cloudflare Artifacts.`,
-    `  6. Never fabricate bugs, and NEVER call \`finish_campaign\` before running concrete multi-seed DST/property probes.`,
+    `- **Phase 3 — Quality Bar, Minimize & Submit (immediately on any real divergence):**`,
+    `  5. **DEEP BUGS ONLY**: Submit ONLY genuine deep bugs (multi-step state-machine interleavings, crash/restart/torn-state recovery, concurrency/reentrancy races, clock skew, protocol/smuggling/security flaws, cache/persistence divergence, silent data corruption). REJECT superficial 1-liners, lint/doc nitpicks, and trivial input-validation complaints.`,
+    `  6. When a probe reveals a GENUINE deep bug:`,
+    `     - Minimize to a crisp standalone failing native test.`,
+    `     - Craft Commit 1 (\`repro_patch\`): ONLY test files, ZERO Spock imports/mentions, ZERO \`.github/workflows/\` edits, FAILS on base.`,
+    `     - Craft Commit 2 (\`fix_patch\`): minimal, surgical, idiomatic fix touching ONLY non-test files, disjoint from Commit 1, ZERO Spock mentions, matching repo formatting/lint conventions.`,
+    `     - Write a succinct \`report_md\` (bottom-line summary, exact interleaving/counterexample, why the fix is minimal, exact native reproduction command). If linking Spock, ALWAYS link \`https://github.com/leostera/spock\`.`,
+    `     - Call \`submit_finding\` with both patches, \`repro_cmd\` (include \`PYTHONPATH=src:.\` if needed), upstream \`suite_cmd\`, and \`lint_cmd\` if available. VerifierSandbox mechanically verifies Gate 1 (FAIL) -> Gate 2 (PASS) -> Gate 3 (suite PASS) -> Gate 4 (lint PASS) -> Gate 5 (optional DST PASS) and publishes the 3-commit repo to Cloudflare Artifacts.`,
+    `  7. Never fabricate bugs, and NEVER call \`finish_campaign\` before running concrete multi-seed DST/property probes.`,
     ...(state.notes ? [``, `CAMPAIGN FOCUS NOTES: ${state.notes}`] : []),
   ].join("\n");
 }
@@ -1280,6 +1286,9 @@ export class CampaignAgentCore {
               : "medium") as FindingSeverity,
             reproCmd: String(args.repro_cmd ?? ""),
             suiteCmd: typeof args.suite_cmd === "string" ? args.suite_cmd : undefined,
+            lintCmd: typeof args.lint_cmd === "string" ? args.lint_cmd : undefined,
+            dstVerifyCmd:
+              typeof args.dst_verify_cmd === "string" ? args.dst_verify_cmd : undefined,
             reproPatch: String(args.repro_patch ?? ""),
             fixPatch: String(args.fix_patch ?? ""),
             reportMd: String(args.report_md ?? ""),

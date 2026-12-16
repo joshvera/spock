@@ -18,6 +18,8 @@ export interface McpFindingSubmitInput {
   spock_replay_cmd?: string;
   repro_cmd: string;
   suite_cmd?: string;
+  lint_cmd?: string;
+  dst_verify_cmd?: string;
   repo_artifact_hash?: string;
   vendor_artifact_hash?: string;
   repro_patch: string;
