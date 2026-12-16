@@ -1063,6 +1063,9 @@ struct Progress {
     /// `matched` are matched.
     events: Vec<u32>,
     lines: Vec<Line>,
+    /// Number of events already matched before this session was reopened from a saved frontier
+    /// (0 for a fresh session, >0 after [`Session::open_from_frontier`], issue #28).
+    base_matched: usize,
     matched: usize,
     nodes: Nodes,
     /// The states the run could be in after the events matched.
@@ -1226,6 +1229,7 @@ impl Session {
         let progress = Progress {
             events: Vec::new(),
             lines: Vec::new(),
+            base_matched: 0,
             matched: 0,
             nodes,
             states: Vec::new(),
@@ -1261,9 +1265,101 @@ impl Session {
         })
     }
 
-    /// How many events a behavior matches: every one pushed.
+    /// How many events a behavior matches: every one pushed (including events matched before
+    /// [`Session::open_from_frontier`]).
     pub fn matched(&self) -> usize {
-        self.progress.matched
+        self.progress.base_matched + self.progress.matched
+    }
+
+    /// Returns the concrete candidate states currently in the session's frontier, so a Durable
+    /// Object or stateless worker can persist the frontier across eviction and resume via
+    /// [`Session::open_from_frontier`] (issue #28).
+    pub fn frontier(&self) -> Vec<State> {
+        self.progress
+            .states
+            .iter()
+            .map(|&id| self.model.decode_state(self.progress.nodes.slots(id), None))
+            .collect()
+    }
+
+    /// Reopens a compiled session directly from a previously saved `frontier` (obtained from
+    /// [`Session::frontier`]) and `matched` event count, resuming incremental [`Session::push`]
+    /// validation in O(|frontier|) time without replaying the prior history (issue #28).
+    pub fn open_from_frontier(
+        program: &Program,
+        options: &Options,
+        frontier: &[State],
+        matched: usize,
+    ) -> Result<Session, Outcome> {
+        Self::open_from_frontier_on(program, options, frontier, matched, Backend::default())
+    }
+
+    /// Like [`Session::open_from_frontier`], running on the given [`Backend`].
+    pub fn open_from_frontier_on(
+        program: &Program,
+        options: &Options,
+        frontier: &[State],
+        matched: usize,
+        backend: Backend,
+    ) -> Result<Session, Outcome> {
+        let mut session = Self::open_on(program, options, backend)?;
+        if frontier.is_empty() {
+            return Ok(session);
+        }
+        let err_outcome = |message: String| Outcome::Error {
+            message,
+            span: None,
+            at: None,
+            behavior: Vec::new(),
+        };
+        let (model, machines, progress) = session.parts();
+        let fields = model.program.state_fields();
+        let layout = &model.compiled.code.layout;
+        let vars = model.compiled.vars;
+        let mut reader = Reader {
+            program: &model.program,
+            compiled: &model.compiled,
+            heap: &mut machines.heap,
+            steps: &model.steps,
+        };
+        let mut slots = vec![Word::ABSENT; vars];
+        for (idx, state) in frontier.iter().enumerate() {
+            if state.fields.len() != fields.len() {
+                return Err(err_outcome(format!(
+                    "frontier state {idx} has {} fields, expected {}",
+                    state.fields.len(),
+                    fields.len()
+                )));
+            }
+            slots.fill(Word::ABSENT);
+            for (i, (val, field)) in state.fields.iter().zip(fields).enumerate() {
+                let word = reader.word(val, field.ty).map_err(|m| {
+                    err_outcome(format!("frontier state {idx}.{}: {m}", field.name))
+                })?;
+                let at = layout.fields[i];
+                match at.keys {
+                    None => slots[at.slot as usize] = word,
+                    Some(d) => {
+                        let domain = &layout.domains[d as usize];
+                        let SlotPat::Whole(want) =
+                            slot_pat(domain, reader.heap.store, &Pat::Is(word))
+                        else {
+                            return Err(err_outcome(format!(
+                                "frontier state {idx}.{} is not a valid map for its domain",
+                                field.name
+                            )));
+                        };
+                        slots[at.slot as usize..at.slot as usize + want.len()]
+                            .copy_from_slice(&want);
+                    }
+                }
+            }
+            let node_id = progress.nodes.push(&slots, ROOT, Step::Frontier, &[]);
+            progress.states.push(node_id);
+        }
+        progress.base_matched = matched.max(1);
+        progress.most = progress.states.len();
+        Ok(session)
     }
 
     /// Whether the model declares any `hidden` actions.
@@ -1876,6 +1972,7 @@ impl Progress {
     fn reset(&mut self) {
         self.events.clear();
         self.lines.clear();
+        self.base_matched = 0;
         self.matched = 0;
         self.nodes.truncate(0);
         self.states.clear();
@@ -2063,7 +2160,7 @@ impl Progress {
     fn read(&mut self, model: &Model, heap: &mut Heap<'_>, event: &Event) -> Result<(), String> {
         // The values the events saw are interned, and may be many.
         grow(&model.store).map_err(|err| err.message)?;
-        let first = self.events.is_empty();
+        let first = self.events.is_empty() && self.base_matched == 0;
         let (program, compiled, steps) = (&model.program, &model.compiled, &model.steps[..]);
         let mut reader = Reader { program, compiled, heap, steps };
         let line = reader
@@ -2086,7 +2183,7 @@ impl Progress {
         let states = std::mem::take(&mut self.states);
         let (events, lines) = (&self.events[..], &self.lines[..]);
         let mut check = model.check(events, lines, &mut self.nodes, self.generated, self.most);
-        let stepped = if i == 0 {
+        let stepped = if i == 0 && self.base_matched == 0 {
             match check.initial(heap, vm, checks) {
                 Ok(states) if states.is_empty() => Err(check.diverges_initially(heap, vm)),
                 Ok(states) => Ok(states),
@@ -2735,6 +2832,8 @@ fn word_matches(store: &Store, w: Word, pat: &Pat) -> bool {
 enum Step {
     /// It is initial, and matches the first event.
     Init,
+    /// Restored directly from a persisted session frontier (issue #28).
+    Frontier,
     /// By a step taken at `site`, matching the event.
     Event { event: u32, site: u32 },
     /// By a step of an action the system doesn't log.
@@ -3225,6 +3324,7 @@ impl<'s> Check<'_, 's> {
         let slots = self.nodes.slots(id);
         let (event, site) = match node.step {
             Step::Init => (Some(0), None),
+            Step::Frontier => (None, None),
             Step::Stutter { event } => (Some(event as usize), None),
             Step::Event { event, site } => (Some(event as usize), Some(site)),
             Step::Hidden { site } => (None, Some(site)),

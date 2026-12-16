@@ -23,6 +23,8 @@ pub struct Options {
     pub progress: bool,
     /// Stop with an error once this many distinct states are found.
     pub max_distinct: Option<u64>,
+    /// Stop with an error once this many states are generated (issue #29).
+    pub max_generated: Option<u64>,
     /// Stop cleanly with `"Out of available memory"` if this process's physical footprint
     /// exceeds this many bytes (in addition to the automatic host available-RAM safety floor).
     pub max_memory_bytes: Option<u64>,
@@ -41,6 +43,7 @@ impl Default for Options {
             workers,
             progress: false,
             max_distinct: None,
+            max_generated: None,
             max_memory_bytes: None,
             coi: true,
             por: true,

@@ -209,6 +209,10 @@ struct Shared<'a> {
     max_distinct: Option<u64>,
     /// Running count of distinct states inserted so far (used only when `max_distinct` is set).
     distinct_count: AtomicU64,
+    /// Optional generated-states cap for early cutoffs during initial and level expansion (issue #29).
+    max_generated: Option<u64>,
+    /// Running count of generated states so far (used only when `max_generated` is set).
+    generated_count: AtomicU64,
 }
 
 impl<'s> Shared<'s> {
@@ -1187,6 +1191,8 @@ fn seed_here<R: Send>(
         key_at,
         max_distinct: options.max_distinct,
         distinct_count: AtomicU64::new(0),
+        max_generated: options.max_generated,
+        generated_count: AtomicU64::new(0),
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -1306,7 +1312,11 @@ fn run(
         &fns,
         &mut heap,
         backend,
-        options.por && !cover && arms.is_none() && options.max_distinct.is_none(),
+        options.por
+            && !cover
+            && arms.is_none()
+            && options.max_distinct.is_none()
+            && options.max_generated.is_none(),
         arms.is_some(),
         tiered,
     ) {
@@ -1399,6 +1409,8 @@ fn run(
         key_at,
         max_distinct: options.max_distinct,
         distinct_count: AtomicU64::new(0),
+        max_generated: options.max_generated,
+        generated_count: AtomicU64::new(0),
     };
     let por_active = !compiled.por_candidates.is_empty();
     let result = std::thread::scope(|s| {
@@ -1585,6 +1597,14 @@ impl Search<'_, '_> {
         {
             self.budget_spent = true;
             let message = format!("stopped after {} distinct states (limit {max})", self.distinct);
+            return Some((Outcome::Error { message, span: None, trace: Vec::new() }, 1));
+        }
+        if let Some(max) = self.options.max_generated
+            && self.generated > max
+        {
+            self.budget_spent = true;
+            let message =
+                format!("stopped after {} generated states (limit {max})", self.generated);
             return Some((Outcome::Error { message, span: None, trace: Vec::new() }, 1));
         }
         if self.distinct > 0 {
@@ -1774,6 +1794,14 @@ impl Search<'_, '_> {
                 self.budget_spent = true;
                 let message =
                     format!("stopped after {} distinct states (limit {max})", self.distinct);
+                return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
+            }
+            if let Some(max) = self.options.max_generated
+                && self.generated > max
+            {
+                self.budget_spent = true;
+                let message =
+                    format!("stopped after {} generated states (limit {max})", self.generated);
                 return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
             }
             if !self.frontiers.last().is_some_and(|f| f.is_empty()) {
@@ -2615,6 +2643,19 @@ fn find_initial<'c, 's>(
                 }
             }
         }
+        if let Some(max) = shared.max_generated
+            && shared.generated_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+        {
+            cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if shared.budget.max_bytes.is_some()
+            && (found.new.len() & 0xff) == 0
+            && !shared.check_memory(0)
+        {
+            cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+            return Ok(false);
+        }
         Ok(true)
     });
     let split = walk.split.take().expect("the splitter");
@@ -2886,6 +2927,16 @@ impl<'s> Look<'_, '_, '_, 's> {
             return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
         }
         if exceeded_max_distinct {
+            level.cut.fetch_min(p, Ordering::Relaxed);
+            return Ok(Flow::Stop);
+        }
+        if let Some(max) = shared.max_generated
+            && shared.generated_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+        {
+            level.cut.fetch_min(p, Ordering::Relaxed);
+            return Ok(Flow::Stop);
+        }
+        if shared.budget.max_bytes.is_some() && (at & 0xff) == 0 && !shared.check_memory(0) {
             level.cut.fetch_min(p, Ordering::Relaxed);
             return Ok(Flow::Stop);
         }

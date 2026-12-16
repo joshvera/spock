@@ -17,13 +17,20 @@ const report = check(source, { model: "small", maxDistinct: 200_000 });
 
 - **`check(source, options)`:** checks a model of `source`, a `.spock` file's text.
   `options`: `path`, the spec's path in the report (`spec.spock` unless given), `model`,
-  which a spec with one model needn't name, `maxDistinct`, and `text`.
+  which a spec with one model needn't name, `files` (`{ [path]: text }` for `use`d modules),
+  `maxDistinct`, `maxGenerated`, `maxMemoryBytes` (e.g. `96 * 1024 * 1024` in a 128 MB
+  Worker), and `text`.
 - **`format(source)`:** returns the same comment-preserving source as `spock fmt`,
   without loading imports, selecting a model or exploring states. Invalid syntax throws
   a `SpockError`, so an editor can leave an incomplete buffer untouched.
 - **`trace(source, trace, options)`:** checks `trace`, JSON lines as `spock trace` reads
   them, against a model of `source` (RFD0008). `options`: `path`, `tracePath`
-  (`trace.jsonl` unless given), `model`, `maxStates` and `text`.
+  (`trace.jsonl` unless given), `model`, `files`, `maxStates`, `maxHidden` and `text`.
+- **`TraceSession`:** incremental trace checker for Cloudflare Durable Objects and
+  long-lived workers: `TraceSession.open(source, options)` (default `maxStates = 10_000`),
+  `session.push(event)`, `session.behavior()`, `session.matched()`, `session.reset()`, and
+  `session.frontier()` / `TraceSession.reopen(source, snapshot, options)` to persist the
+  candidate frontier across isolate eviction without replaying the entire trace.
 
 With `text: true`, the report also has a `text`: what `spock check` or `spock trace` prints
 for it, without color, as errors with their source and behaviors with each step's changes.
@@ -60,9 +67,10 @@ The module's memory stops at 2 GiB, less than a browser's tab can hold: a check 
 more throws an error that says so, a `RangeError` from `spock.js`, and the next call gets a
 new instance.
 
-A spec that uses another can't be checked yet: there is no file system to read it from.
-`redteam/wasm/parity.py` compares the module's reports with the native build's on every
-model in `specs/`.
+Specs that `use` other files run in wasm when those modules are supplied via `options.files`
+(`{ [path]: text }`). `redteam/wasm/parity.py` and `workerd/test/reports.test.mjs` pass each
+spec's `use`d files and compare the module's reports with the native build's on every model
+in `specs/`.
 
 ## Building
 

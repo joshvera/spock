@@ -86,3 +86,86 @@ fn unknown_options_are_refused() {
     let err = options_of::<CheckOptions>(r#"{"modle": "m"}"#).expect_err("a typo");
     assert!(err.contains("unknown field `modle`"), "{err}");
 }
+
+#[test]
+fn files_option_resolves_used_modules_and_locates_errors_issue_27() {
+    let main_spec = r#"
+use helper::Helper;
+
+struct State {
+    n: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { n: Helper::start() }
+    }
+
+    action next(self) -> State {
+        require self.n < 2;
+        State { n: self.n + 1 }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+    let helper_ok = r#"
+struct Helper {}
+impl Helper {
+    fn start() -> Int { 0 }
+}
+"#;
+    let opts = serde_json::json!({
+        "path": "main.spock",
+        "files": { "helper.spock": helper_ok },
+    });
+    let report = check(main_spec, &opts.to_string());
+    assert_eq!(report["outcome"]["kind"], "ok", "{report}");
+    assert_eq!(report["distinct"], 3);
+
+    // Without `files`, the missing-files error preserves the historical NO_FILES message.
+    let no_files = check(main_spec, r#"{"path": "main.spock"}"#);
+    assert_eq!(no_files["outcome"]["kind"], "error");
+    assert!(
+        no_files["outcome"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the wasm build checks only the file it is given"),
+        "{no_files}"
+    );
+
+    // An error inside the used module locates the exact file and line.
+    let helper_bad = "struct Helper {}
+impl Helper {
+    fn start() -> Int { nope }
+}
+";
+    let bad_opts = serde_json::json!({
+        "path": "main.spock",
+        "text": true,
+        "files": { "helper.spock": helper_bad },
+    });
+    let bad = check(main_spec, &bad_opts.to_string());
+    assert_eq!(bad["outcome"]["kind"], "error", "{bad}");
+    assert_eq!(bad["outcome"]["location"]["file"], "helper.spock");
+    assert_eq!(bad["outcome"]["location"]["line"], 3);
+    assert!(bad["text"].as_str().unwrap().contains("helper.spock:3:"), "{bad}");
+}
+
+#[test]
+fn worker_budgets_cap_generated_states_and_memory_issue_29() {
+    let gen_capped = check(&spec("tcommit.spock"), r#"{"model": "three_rms", "maxGenerated": 10}"#);
+    assert_eq!(gen_capped["outcome"]["kind"], "error", "{gen_capped}");
+    let msg = gen_capped["outcome"]["message"].as_str().expect("message");
+    assert!(msg.contains("generated states (limit 10)"), "{msg}");
+
+    let mem_capped =
+        check(&spec("tcommit.spock"), r#"{"model": "three_rms", "maxMemoryBytes": 1}"#);
+    assert_eq!(mem_capped["outcome"]["kind"], "error", "{mem_capped}");
+    let msg = mem_capped["outcome"]["message"].as_str().expect("message");
+    assert!(msg.contains("Out of available memory"), "{msg}");
+}

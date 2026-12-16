@@ -323,7 +323,24 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_arch = "wasm32")]
+mod platform {
+    use super::Snapshot;
+
+    /// On wasm32, linear memory size in bytes is directly readable via the single-cycle
+    /// `memory.size` instruction (64 KiB pages). `total_bytes` is 0 so host-reserve heuristics
+    /// stay disabled while explicit `max_memory_bytes` ceilings (issue #29) are enforced exactly.
+    pub fn snapshot() -> Option<Snapshot> {
+        let pages = core::arch::wasm32::memory_size(0) as u64;
+        Some(Snapshot {
+            total_bytes: 0,
+            available_bytes: 0,
+            process_bytes: pages.saturating_mul(65_536),
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_arch = "wasm32")))]
 mod platform {
     use super::Snapshot;
 
