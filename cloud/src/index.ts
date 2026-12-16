@@ -207,11 +207,23 @@ function makePublisher(
   };
 }
 
-async function resolveGithubTokenForRepo(env: Env, repo: string): Promise<{ token: string; isAppInstalled: boolean }> {
+async function resolveGithubTokenForRepo(
+  env: Env,
+  repo: string,
+  preferredInstallationId?: number,
+): Promise<{ token: string; isAppInstalled: boolean }> {
   if (env.GITHUB_APP_PRIVATE_KEY?.trim()) {
     const appId = env.GITHUB_APP_ID?.trim() || SPOCK_GITHUB_APP_ID;
     const cfg = { appId, privateKeyPem: env.GITHUB_APP_PRIVATE_KEY };
-    const instId = await findRepoInstallationId(cfg, repo);
+    let instId: number | null = null;
+    try {
+      instId = await findRepoInstallationId(cfg, repo);
+    } catch (err) {
+      if (!preferredInstallationId) throw err;
+    }
+    if (instId === null && preferredInstallationId) {
+      instId = preferredInstallationId;
+    }
     if (instId !== null) {
       const token = await getInstallationToken(cfg, instId);
       return { token, isAppInstalled: true };
@@ -766,16 +778,18 @@ export class CampaignAgent extends DurableObject<Env> {
             });
             const json = (await res.json().catch(() => ({}))) as {
               ok?: boolean;
+              data?: { ok?: boolean; exit_code?: number; stdout?: string; stderr?: string };
               exit_code?: number;
               stdout?: string;
               stderr?: string;
               error?: string;
             };
+            const inner = json.data ?? json;
             return {
-              ok: Boolean(json.ok) && (json.exit_code ?? 0) === 0,
-              exit_code: json.exit_code ?? (res.ok ? 0 : 1),
-              stdout: (json.stdout ?? "").slice(0, 12_000),
-              stderr: (json.stderr ?? json.error ?? "").slice(0, 6_000),
+              ok: Boolean(json.ok && (inner.ok ?? (inner.exit_code ?? 0) === 0)),
+              exit_code: inner.exit_code ?? (res.ok ? 0 : 1),
+              stdout: (inner.stdout ?? "").slice(0, 12_000),
+              stderr: (inner.stderr ?? json.error ?? "").slice(0, 6_000),
               duration_ms: Date.now() - started,
             };
           }
@@ -1800,6 +1814,7 @@ async function handleGithubCallback(c: AppContext) {
       login: ghUser.login,
       ...(ghUser.avatarUrl ? { avatarUrl: ghUser.avatarUrl } : {}),
       ...(ghUser.email ? { email: ghUser.email } : {}),
+      userAccessToken: accessToken,
       maintainedRepos,
       createdAt: now,
       expiresAt: now + PORTAL_SESSION_TTL_MS,
@@ -2687,6 +2702,9 @@ async function triggerRepoScanService(
     notes?: string;
     nodeOwnerKey?: string;
     nodeId?: string | null;
+    installationId?: number;
+    userAccessToken?: string;
+    isPrivate?: boolean;
   },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const repoLower = opts.repo.trim().toLowerCase();
@@ -2700,44 +2718,131 @@ async function triggerRepoScanService(
     return { status: 200, body: { campaign: running, already_running: true } };
   }
 
-  let ghToken: string | undefined;
-  try {
-    const t = await resolveGithubTokenForRepo(env, opts.repo);
-    ghToken = t.token;
-  } catch {
-    // Public repo fallback without installation token.
-  }
   const branch = opts.defaultBranch || "main";
-  const commitResp = await fetch(
-    `https://api.github.com/repos/${opts.repo}/commits/${encodeURIComponent(branch)}`,
-    {
+  const fetchHeadCommit = async (token?: string) =>
+    fetch(`https://api.github.com/repos/${opts.repo}/commits/${encodeURIComponent(branch)}`, {
       headers: {
         accept: "application/vnd.github+json",
-        "user-agent": "spock-cloud/0.17",
-        ...(ghToken ? { authorization: `Bearer ${ghToken}` } : {}),
+        "user-agent": "spock-for-github/0.18",
+        "x-github-api-version": "2022-11-28",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
       signal: AbortSignal.timeout(15_000),
-    },
-  );
-  if (!commitResp.ok) {
+    });
+
+  // Try GitHub App installation token first, then user's OAuth token, then unauthenticated public fallback.
+  const tokenCandidates: Array<{ label: string; token?: string }> = [];
+  let appTokenErr: string | null = null;
+  try {
+    const t = await resolveGithubTokenForRepo(env, opts.repo, opts.installationId);
+    tokenCandidates.push({ label: "app", token: t.token });
+  } catch (err) {
+    appTokenErr = err instanceof Error ? err.message : String(err);
+  }
+  if (opts.userAccessToken?.trim()) {
+    tokenCandidates.push({ label: "oauth", token: opts.userAccessToken.trim() });
+  }
+  if (tokenCandidates.length === 0) {
+    tokenCandidates.push({ label: "anon" });
+  }
+
+  let commitResp: Response | null = null;
+  let workingToken: string | undefined;
+  let lastGitHubMsg = "";
+  for (const cand of tokenCandidates) {
+    const resp = await fetchHeadCommit(cand.token);
+    commitResp = resp;
+    if (resp.ok) {
+      workingToken = cand.token;
+      break;
+    }
+    const rawBody = await resp.text().catch(() => "");
+    try {
+      const parsed = JSON.parse(rawBody) as { message?: string };
+      lastGitHubMsg = parsed.message?.trim() || rawBody.slice(0, 180);
+    } catch {
+      lastGitHubMsg = rawBody.slice(0, 180);
+    }
+  }
+
+  let baseSha = "";
+  if (commitResp && commitResp.ok) {
+    const commitJson = (await commitResp.json()) as { sha?: string };
+    baseSha = commitJson.sha?.trim() ?? "";
+  } else if (opts.nodeOwnerKey && opts.nodeId && env.NODE_HUB) {
+    // Local node fallback: resolve HEAD directly from the user's joined machine (uses local git/gh auth).
+    try {
+      const hub = env.NODE_HUB.getByName(opts.nodeOwnerKey);
+      const rpcRes = await hub.fetch("http://nodehub/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          node_id: opts.nodeId,
+          method: "explore",
+          params: {
+            repo: opts.repo,
+            action: "run_cmd",
+            cmd: "git rev-parse HEAD",
+            timeout_sec: 30,
+          },
+          timeout_ms: 40_000,
+        }),
+      });
+      const rpcJson = (await rpcRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        data?: { ok?: boolean; stdout?: string };
+      };
+      const candidate = rpcJson.data?.stdout?.trim().split(/\s+/)[0] ?? "";
+      if (rpcRes.ok && rpcJson.ok && GITHUB_SHA_RE.test(candidate)) {
+        baseSha = candidate;
+      }
+    } catch {
+      // Fall through to GitHub error below.
+    }
+  }
+
+  if (!baseSha) {
+    const status = commitResp?.status ?? 502;
+    const detailParts = [lastGitHubMsg, appTokenErr].filter(Boolean);
+    const detail = detailParts.length > 0 ? `: ${detailParts.join(" · ")}` : "";
     const hint =
-      commitResp.status === 404
-        ? " (if this is a private repository, install spock-for-github on it first)"
+      status === 403 || status === 404
+        ? " — verify spock-for-github is installed on this repo with Contents: Read access (or sign out and back in)"
         : "";
     return {
       status: 400,
       body: {
-        error: `failed to resolve ${opts.repo}@${branch} (HTTP ${commitResp.status})${hint}`,
+        error: `failed to resolve ${opts.repo}@${branch} (HTTP ${status})${detail}${hint}`,
       },
     };
   }
-  const commitJson = (await commitResp.json()) as { sha?: string };
-  const baseSha = commitJson.sha?.trim() ?? "";
   if (!GITHUB_SHA_RE.test(baseSha)) {
     return {
       status: 502,
       body: { error: `invalid HEAD sha returned for ${opts.repo}@${branch}` },
     };
+  }
+
+  // Determine true visibility so private repos are never recorded or vetted as public.
+  let isPrivate = opts.isPrivate;
+  if (isPrivate === undefined && workingToken) {
+    try {
+      const metaRes = await fetch(`https://api.github.com/repos/${opts.repo}`, {
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Bearer ${workingToken}`,
+          "user-agent": "spock-for-github/0.18",
+          "x-github-api-version": "2022-11-28",
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (metaRes.ok) {
+        const meta = (await metaRes.json()) as { private?: boolean };
+        isPrivate = Boolean(meta.private);
+      }
+    } catch {
+      // keep undefined
+    }
   }
 
   const defaults = await storage.getCampaignDefaults();
@@ -2746,7 +2851,7 @@ async function triggerRepoScanService(
     id: crypto.randomUUID(),
     repo: opts.repo,
     baseSha,
-    visibility: "public",
+    visibility: isPrivate ? "private" : "public",
     ecosystem: opts.ecosystem ?? "unknown",
     durationMs,
     ...(defaults.budgetUsd !== null ? { budgetUsd: defaults.budgetUsd } : {}),
@@ -2764,6 +2869,8 @@ async function triggerRepoScanService(
       budgetUsd: defaults.budgetUsd,
       maxTokensTotal: defaults.maxTokensTotal,
       durationMs,
+      ...(workingToken ? { githubToken: workingToken } : {}),
+      ...(opts.installationId ? { installationId: opts.installationId } : {}),
       ...(opts.nodeOwnerKey && opts.nodeId ? { nodeOwnerKey: opts.nodeOwnerKey, nodeId: opts.nodeId } : {}),
     });
     return { status: 201, body: started as unknown as Record<string, unknown> };
@@ -3093,6 +3200,9 @@ portalApi.post("/repos/scan", async (c) => {
     attributedTo: `@${resolved.session.login}`,
     durationMinutes: requestedMins,
     notePrefix: "DST scan",
+    ...(maintained.installationId ? { installationId: maintained.installationId } : {}),
+    ...(resolved.session.userAccessToken ? { userAccessToken: resolved.session.userAccessToken } : {}),
+    ...(maintained.private !== undefined ? { isPrivate: maintained.private } : {}),
     ...(typeof body.notes === "string" && body.notes.trim() ? { notes: body.notes } : {}),
     ...(effectiveNodeId
       ? {
@@ -4380,6 +4490,7 @@ async function stagePublicGithubRepo(
   storage: SpockStorage,
   repo: string,
   baseSha: string,
+  opts?: { githubToken?: string; installationId?: number; isPrivate?: boolean },
 ): Promise<string> {
   if (!GITHUB_REPO_RE.test(repo)) {
     throw new Error(`cannot auto-stage repo '${repo}': expected GitHub 'owner/repo'`);
@@ -4388,39 +4499,51 @@ async function stagePublicGithubRepo(
     throw new Error(`cannot auto-stage base_sha '${baseSha}': expected 7..40 hex commit SHA`);
   }
   // Pre-clone supply-chain vetting via GitHub API BEFORE downloading or extracting any untrusted tarball.
-  const vetting = await vetPublicGithubRepo(repo, baseSha).catch(() => null);
-  if (vetting && !vetting.safe) {
-    const summary = vetting.flags
-      .filter((f) => f.severity === "high")
-      .map((f) => `${f.file}: ${f.reason}`)
-      .join("; ");
-    throw new Error(`supply-chain vetting blocked ${repo}@${baseSha.slice(0, 12)}: ${summary}`);
-  }
-  const url = `https://codeload.github.com/${repo}/tar.gz/${baseSha}`;
-  let resp = await fetch(url, {
-    redirect: "follow",
-    headers: { "user-agent": "spock-cloud-verifier/0.17" },
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (resp.status === 404) {
-    // Fallback for private repositories where spock-for-github App is installed.
-    try {
-      const { token } = await resolveGithubTokenForRepo(env, repo);
-      resp = await fetch(`https://api.github.com/repos/${repo}/tarball/${baseSha}`, {
-        redirect: "follow",
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${token}`,
-          "user-agent": "spock-cloud-verifier/0.17",
-        },
-        signal: AbortSignal.timeout(30_000),
-      });
-    } catch {
-      // Keep original 404 response.
+  if (!opts?.isPrivate) {
+    const vetting = await vetPublicGithubRepo(repo, baseSha).catch(() => null);
+    if (vetting && !vetting.safe) {
+      const summary = vetting.flags
+        .filter((f) => f.severity === "high")
+        .map((f) => `${f.file}: ${f.reason}`)
+        .join("; ");
+      throw new Error(`supply-chain vetting blocked ${repo}@${baseSha.slice(0, 12)}: ${summary}`);
     }
   }
-  if (!resp.ok) {
-    throw new Error(`failed to auto-stage GitHub tarball ${repo}@${baseSha.slice(0, 12)} (HTTP ${resp.status})`);
+
+  let authToken = opts?.githubToken?.trim() || "";
+  if (!authToken) {
+    try {
+      const resolved = await resolveGithubTokenForRepo(env, repo, opts?.installationId);
+      authToken = resolved.token;
+    } catch {
+      // Public fallback below if not private.
+    }
+  }
+
+  let resp: Response | null = null;
+  if (authToken) {
+    resp = await fetch(`https://api.github.com/repos/${repo}/tarball/${baseSha}`, {
+      redirect: "follow",
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${authToken}`,
+        "user-agent": "spock-cloud-verifier/0.18",
+        "x-github-api-version": "2022-11-28",
+      },
+      signal: AbortSignal.timeout(30_000),
+    });
+  }
+  if ((!resp || !resp.ok) && !opts?.isPrivate) {
+    const url = `https://codeload.github.com/${repo}/tar.gz/${baseSha}`;
+    resp = await fetch(url, {
+      redirect: "follow",
+      headers: { "user-agent": "spock-cloud-verifier/0.18" },
+      signal: AbortSignal.timeout(30_000),
+    });
+  }
+  if (!resp || !resp.ok) {
+    const status = resp?.status ?? 401;
+    throw new Error(`failed to auto-stage GitHub tarball ${repo}@${baseSha.slice(0, 12)} (HTTP ${status})`);
   }
   const cl = Number(resp.headers.get("content-length") ?? "0");
   if (cl > MAX_ARTIFACT_BYTES) {
@@ -4792,6 +4915,8 @@ async function startCampaignService(
     maxIterations?: number;
     nodeOwnerKey?: string;
     nodeId?: string;
+    githubToken?: string;
+    installationId?: number;
   } = {},
 ): Promise<{ campaign: Record<string, unknown>; state: CampaignAgentState }> {
   if (!env.CAMPAIGN_AGENT) {
@@ -4834,12 +4959,25 @@ async function startCampaignService(
 
   let repoHash = opts.repoArtifactHash?.trim() || "";
   if (!repoHash) {
-    if (campaign.visibility === "public") {
-      repoHash = await stagePublicGithubRepo(env, storage, campaign.repo, campaign.baseSha);
+    if (opts.nodeOwnerKey && opts.nodeId) {
+      // Campaign executes directly on the user's joined local node; no cloud tarball staging needed.
+      repoHash = "local-node";
+    } else if (campaign.visibility === "public" || opts.githubToken || opts.installationId) {
+      repoHash = await stagePublicGithubRepo(env, storage, campaign.repo, campaign.baseSha, {
+        githubToken: opts.githubToken,
+        installationId: opts.installationId,
+        isPrivate: campaign.visibility === "private",
+      });
     } else {
-      throw new Error(
-        "private campaigns require repo_artifact_hash (upload source tarball via spock_cloud_artifact_upload first)",
-      );
+      try {
+        repoHash = await stagePublicGithubRepo(env, storage, campaign.repo, campaign.baseSha, {
+          isPrivate: true,
+        });
+      } catch {
+        throw new Error(
+          "private campaigns require an installed spock-for-github token or repo_artifact_hash (upload source tarball via spock_cloud_artifact_upload first)",
+        );
+      }
     }
   }
 

@@ -337,6 +337,7 @@ export interface PortalMaintainedRepo {
   readonly ecosystem: string;
   readonly role: "admin" | "maintain";
   readonly installationId?: number;
+  readonly private?: boolean;
   readonly pvrEnabled: boolean;
   readonly hasSecurityMd: boolean;
   readonly defaultBranch: string;
@@ -348,6 +349,8 @@ export interface PortalGithubSession {
   readonly login: string;
   readonly avatarUrl?: string;
   readonly email?: string;
+  /** Server-side GitHub OAuth user token (NEVER returned to the browser). */
+  readonly userAccessToken?: string;
   readonly maintainedRepos: readonly PortalMaintainedRepo[];
   readonly createdAt: number;
   readonly expiresAt: number;

@@ -94,7 +94,7 @@ function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
  * into PKCS#8 DER bytes suitable for WebCrypto `crypto.subtle.importKey("pkcs8", ...)`.
  */
 export function pemToPkcs8Der(pem: string): Uint8Array {
-  const trimmed = pem.trim();
+  const trimmed = pem.replace(/\\n/g, "\n").trim();
   const isPkcs1 = trimmed.includes("BEGIN RSA PRIVATE KEY");
   const isPkcs8 = trimmed.includes("BEGIN PRIVATE KEY");
   if (!isPkcs1 && !isPkcs8) {
@@ -838,6 +838,7 @@ export async function fetchGithubUserMaintainedRepos(
           repositories?: Array<{
             full_name: string;
             name: string;
+            private?: boolean;
             owner?: { login?: string };
             language?: string | null;
             default_branch?: string;
@@ -865,6 +866,7 @@ export async function fetchGithubUserMaintainedRepos(
             ecosystem: normalizeLanguage(r.language),
             role: isAdmin ? "admin" : "maintain",
             installationId: inst.id,
+            private: Boolean(r.private),
             pvrEnabled:
               r.security_and_analysis?.private_vulnerability_reporting?.status === "enabled",
             hasSecurityMd: false,
@@ -885,6 +887,7 @@ export async function fetchGithubUserMaintainedRepos(
       Array<{
         full_name: string;
         name: string;
+        private?: boolean;
         owner?: { login?: string };
         language?: string | null;
         default_branch?: string;
@@ -910,6 +913,7 @@ export async function fetchGithubUserMaintainedRepos(
         name: r.name,
         ecosystem: normalizeLanguage(r.language),
         role: r.permissions.admin ? "admin" : "maintain",
+        private: Boolean(r.private),
         pvrEnabled: r.security_and_analysis?.private_vulnerability_reporting?.status === "enabled",
         hasSecurityMd: false,
         defaultBranch: r.default_branch ?? "main",
