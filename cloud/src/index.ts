@@ -1774,7 +1774,7 @@ app.get("/portal/api/me", async (c) => {
     .filter(
       (camp) =>
         allowedSet.has(camp.repo.toLowerCase()) &&
-        (camp.status === "running" || camp.status === "paused"),
+        (camp.status === "active" || camp.status === "running" || camp.status === "paused"),
     )
     .map((camp) => ({
       campaignId: camp.id,
@@ -1857,6 +1857,145 @@ app.put("/portal/api/repos", async (c) => {
     saved.push(rec);
   }
   return c.json({ saved });
+});
+
+app.post("/portal/api/repos/scan", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+
+  let body: { repo?: string; duration_minutes?: number };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const repoLower = typeof body.repo === "string" ? body.repo.trim().toLowerCase() : "";
+  const maintained = resolved.session.maintainedRepos.find(
+    (r) => r.repo.toLowerCase() === repoLower,
+  );
+  if (!maintained) {
+    return c.json({ error: "repository not found or insufficient permissions" }, 403);
+  }
+  const existingRecord = await storage.getConnectedRepo(maintained.repo);
+  if (!existingRecord?.connected) {
+    return c.json({ error: "connect this repository before starting a DST scan" }, 400);
+  }
+
+  // Avoid duplicate concurrent campaigns for the same repository.
+  const allCampaigns = await storage.listCampaigns(50);
+  const running = allCampaigns.find(
+    (camp) =>
+      camp.repo.toLowerCase() === repoLower &&
+      (camp.status === "active" || camp.status === "running"),
+  );
+  if (running) {
+    return c.json({ campaign: running, already_running: true }, 200);
+  }
+
+  // Resolve latest default-branch commit SHA via GitHub API (using App token if installed).
+  let ghToken: string | undefined;
+  try {
+    const t = await resolveGithubTokenForRepo(c.env, maintained.repo);
+    ghToken = t.token;
+  } catch {
+    // Public repo fallback without installation token.
+  }
+  const branch = maintained.defaultBranch || "main";
+  const commitResp = await fetch(
+    `https://api.github.com/repos/${maintained.repo}/commits/${encodeURIComponent(branch)}`,
+    {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": "spock-cloud/0.17",
+        ...(ghToken ? { authorization: `Bearer ${ghToken}` } : {}),
+      },
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+  if (!commitResp.ok) {
+    const hint =
+      commitResp.status === 404
+        ? " (if this is a private repository, install spock-for-github on it first)"
+        : "";
+    return c.json(
+      { error: `failed to resolve ${maintained.repo}@${branch} (HTTP ${commitResp.status})${hint}` },
+      400,
+    );
+  }
+  const commitJson = (await commitResp.json()) as { sha?: string };
+  const baseSha = commitJson.sha?.trim() ?? "";
+  if (!GITHUB_SHA_RE.test(baseSha)) {
+    return c.json({ error: `invalid HEAD sha returned for ${maintained.repo}@${branch}` }, 502);
+  }
+
+  const defaults = await storage.getCampaignDefaults();
+  const requestedMins =
+    typeof body.duration_minutes === "number" && Number.isFinite(body.duration_minutes)
+      ? Math.max(10, Math.min(240, Math.round(body.duration_minutes)))
+      : 60;
+  const durationMs = requestedMins * 60_000;
+  const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
+  const actor = `github:${resolved.session.login}`;
+  const campaign = await storage.createCampaign({
+    id: crypto.randomUUID(),
+    repo: maintained.repo,
+    baseSha,
+    visibility: "public",
+    ecosystem: maintained.ecosystem,
+    durationMs,
+    ...(defaults.budgetUsd !== null ? { budgetUsd: defaults.budgetUsd } : {}),
+    notes: `Maintainer Portal DST scan triggered by @${resolved.session.login}`,
+    user: actor,
+    startedBy: actor,
+    attributedTo: `@${resolved.session.login}`,
+  });
+  publish({ type: "campaign:created", campaign });
+
+  try {
+    const started = await startCampaignService(c.env, storage, publish, campaign.id, {
+      budgetUsd: defaults.budgetUsd,
+      maxTokensTotal: defaults.maxTokensTotal,
+      durationMs,
+    });
+    return c.json(started, 201);
+  } catch (err) {
+    await storage.updateCampaign(campaign.id, { status: "cancelled" }).catch(() => undefined);
+    return c.json(
+      { campaign, error: err instanceof Error ? err.message : String(err) },
+      400,
+    );
+  }
+});
+
+app.post("/portal/api/repos/scan/stop", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+
+  let body: { campaign_id?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const campaignId = typeof body.campaign_id === "string" ? body.campaign_id.trim() : "";
+  if (!campaignId) return c.json({ error: "campaign_id is required" }, 400);
+
+  const campaign = await storage.getCampaign(campaignId);
+  if (!campaign) return c.json({ error: "campaign not found" }, 404);
+  const allowed = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
+  if (!allowed.has(campaign.repo.toLowerCase())) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  if (c.env.CAMPAIGN_AGENT) {
+    await c.env.CAMPAIGN_AGENT
+      .getByName(campaignId)
+      .fetch("http://campaign/stop", { method: "POST" })
+      .catch(() => undefined);
+  }
+  const updated = await storage.updateCampaign(campaignId, { status: "cancelled" });
+  return c.json({ ok: true, campaign: updated ?? campaign });
 });
 
 app.get("/portal/api/findings/:id", async (c) => {
@@ -2572,13 +2711,30 @@ async function stagePublicGithubRepo(
     throw new Error(`supply-chain vetting blocked ${repo}@${baseSha.slice(0, 12)}: ${summary}`);
   }
   const url = `https://codeload.github.com/${repo}/tar.gz/${baseSha}`;
-  const resp = await fetch(url, {
+  let resp = await fetch(url, {
     redirect: "follow",
     headers: { "user-agent": "spock-cloud-verifier/0.17" },
     signal: AbortSignal.timeout(30_000),
   });
+  if (resp.status === 404) {
+    // Fallback for private repositories where spock-for-github App is installed.
+    try {
+      const { token } = await resolveGithubTokenForRepo(env, repo);
+      resp = await fetch(`https://api.github.com/repos/${repo}/tarball/${baseSha}`, {
+        redirect: "follow",
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Bearer ${token}`,
+          "user-agent": "spock-cloud-verifier/0.17",
+        },
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      // Keep original 404 response.
+    }
+  }
   if (!resp.ok) {
-    throw new Error(`failed to auto-stage public GitHub tarball ${repo}@${baseSha.slice(0, 12)} (HTTP ${resp.status})`);
+    throw new Error(`failed to auto-stage GitHub tarball ${repo}@${baseSha.slice(0, 12)} (HTTP ${resp.status})`);
   }
   const cl = Number(resp.headers.get("content-length") ?? "0");
   if (cl > MAX_ARTIFACT_BYTES) {

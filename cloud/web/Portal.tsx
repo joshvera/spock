@@ -16,10 +16,12 @@ import {
   LockKeyIcon,
   MagnifyingGlassIcon,
   MoonIcon,
+  PlayIcon,
   PlusIcon,
   ShieldCheckIcon,
   ShieldWarningIcon,
   SignOutIcon,
+  StopIcon,
   SunIcon,
   TerminalWindowIcon,
   XIcon,
@@ -130,6 +132,7 @@ export function Portal() {
   const [repoScopeTab, setRepoScopeTab] = useState<"all" | "selected" | "advisory">("all");
   const [visibleLimit, setVisibleLimit] = useState(40);
   const [savingRepos, setSavingRepos] = useState(false);
+  const [scanningRepo, setScanningRepo] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [toast, setToast] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -177,12 +180,16 @@ export function Portal() {
     void loadMe(true);
   }, [loadMe]);
 
-  // Live elapsed clock when any background DST run is active.
+  // Live elapsed clock + 15s poll when any background DST run is active.
   useEffect(() => {
     if (!me || me.activeRuns.length === 0) return;
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [me?.activeRuns.length]);
+    const p = window.setInterval(() => void loadMe(false), 15_000);
+    return () => {
+      window.clearInterval(t);
+      window.clearInterval(p);
+    };
+  }, [me?.activeRuns.length, loadMe]);
 
   const activeList = useMemo(() => {
     if (!me) return [];
@@ -269,6 +276,49 @@ export function Portal() {
       showToast(`Failed saving repository settings: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSavingRepos(false);
+    }
+  };
+
+  const triggerManualScan = async (repo: string) => {
+    setScanningRepo(repo);
+    try {
+      const res = await fetch("/portal/api/repos/scan", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        already_running?: boolean;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      showToast(
+        data.already_running
+          ? `DST scan is already running for ${repo}.`
+          : `Started background DST scan for ${repo}. Safe to leave this page.`,
+      );
+      await loadMe(false);
+    } catch (err) {
+      showToast(`Scan failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setScanningRepo(null);
+    }
+  };
+
+  const stopScan = async (campaignId: string, repo: string) => {
+    try {
+      const res = await fetch("/portal/api/repos/scan/stop", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ campaign_id: campaignId }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      showToast(`Stopped DST scan for ${repo}.`);
+      await loadMe(false);
+    } catch (err) {
+      showToast(`Failed stopping scan: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -420,7 +470,7 @@ export function Portal() {
                   aria-label="Filter by GitHub organization"
                   className="h-9 px-2.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono shrink-0 sm:w-48"
                 >
-                  <option value="all">All orgs ({me.repos.length.toLocaleString()})</option>
+                  <option value="all">All orgs ({orgCounts.length})</option>
                   {orgCounts.map(([org, count]) => (
                     <option key={org} value={org}>
                       {org} ({count})
@@ -772,11 +822,24 @@ export function Portal() {
                         key={run.campaignId}
                         className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs font-mono"
                       >
-                        <span className="font-semibold">{run.repo}</span>
-                        <span className="text-[var(--spock-ink-2)]">
-                          {formatDurationClock(nowMs - run.startedAt)} elapsed · cap{" "}
-                          {Math.round(run.durationMs / 60_000)}m
-                        </span>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <LangIcon value={run.ecosystem} size={14} />
+                          <span className="font-semibold">{run.repo}</span>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="text-[var(--spock-ink-2)]">
+                            {formatDurationClock(nowMs - run.startedAt)} elapsed · cap{" "}
+                            {Math.round(run.durationMs / 60_000)}m
+                          </span>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void stopScan(run.campaignId, run.repo)}
+                          >
+                            <StopIcon size={12} />
+                            <span>Stop</span>
+                          </Button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -891,7 +954,7 @@ export function Portal() {
                   }}
                   className="h-9 px-2.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono sm:w-48"
                 >
-                  <option value="all">All orgs ({me.repos.length.toLocaleString()})</option>
+                  <option value="all">All orgs ({orgCounts.length})</option>
                   {orgCounts.map(([org, count]) => (
                     <option key={org} value={org}>
                       {org} ({count})
@@ -917,7 +980,11 @@ export function Portal() {
               </div>
 
               <div className="space-y-3">
-                {displayedRepos.slice(0, 30).map((r) => (
+                {displayedRepos.slice(0, 30).map((r) => {
+                  const activeRun = me.activeRuns.find(
+                    (run) => run.repo.toLowerCase() === r.repo.toLowerCase(),
+                  );
+                  return (
                   <div
                     key={r.repo}
                     className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden"
@@ -929,17 +996,46 @@ export function Portal() {
                         <span className="px-1.5 py-0.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[10px] font-mono text-[var(--spock-ink-3)]">
                           {r.role}
                         </span>
+                        {activeRun && (
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-[var(--spock-teal)]/40 bg-[var(--spock-teal)]/10 text-[10px] font-mono text-[var(--spock-teal)]">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--spock-teal)] animate-pulse" />
+                            <span>Running · {formatDurationClock(nowMs - activeRun.startedAt)}</span>
+                          </span>
+                        )}
                       </div>
-                      <Button
-                        variant={r.connected ? "secondary" : "primary"}
-                        size="sm"
-                        disabled={savingRepos}
-                        onClick={() =>
-                          void saveRepoUpdates([{ repo: r.repo, connected: !r.connected }])
-                        }
-                      >
-                        <span>{r.connected ? "Disconnect" : "Connect"}</span>
-                      </Button>
+                      <div className="flex items-center gap-2">
+                        {r.connected &&
+                          (activeRun ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => void stopScan(activeRun.campaignId, r.repo)}
+                            >
+                              <StopIcon size={12} />
+                              <span>Stop scan</span>
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              disabled={scanningRepo === r.repo}
+                              onClick={() => void triggerManualScan(r.repo)}
+                            >
+                              <PlayIcon size={12} weight="fill" />
+                              <span>{scanningRepo === r.repo ? "Starting…" : "Run DST now"}</span>
+                            </Button>
+                          ))}
+                        <Button
+                          variant={r.connected ? "secondary" : "primary"}
+                          size="sm"
+                          disabled={savingRepos}
+                          onClick={() =>
+                            void saveRepoUpdates([{ repo: r.repo, connected: !r.connected }])
+                          }
+                        >
+                          <span>{r.connected ? "Disconnect" : "Connect"}</span>
+                        </Button>
+                      </div>
                     </div>
 
                     {r.connected && (
@@ -996,7 +1092,8 @@ export function Portal() {
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </main>
