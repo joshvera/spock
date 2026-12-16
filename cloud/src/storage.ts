@@ -261,6 +261,7 @@ export interface ConnectedRepoRecord {
   readonly pvrEnabled: boolean;
   readonly hasSecurityMd: boolean;
   readonly trigger: RepoTriggerMode;
+  readonly durationMinutes?: number;
   readonly allowAutoPr: boolean;
   readonly prAsDraft: boolean;
   readonly maxOpenPrs: number;
@@ -268,6 +269,24 @@ export interface ConnectedRepoRecord {
   readonly connectedBy: string;
   readonly updatedAt: number;
 }
+
+export interface PortalUserSettings {
+  readonly defaultTrigger: RepoTriggerMode;
+  readonly defaultDurationMinutes: number;
+  readonly defaultAllowAutoPr: boolean;
+  readonly defaultPrAsDraft: boolean;
+  readonly defaultMaxOpenPrs: number;
+  readonly updatedAt: number;
+}
+
+export const DEFAULT_PORTAL_USER_SETTINGS: PortalUserSettings = {
+  defaultTrigger: "on_push",
+  defaultDurationMinutes: 60,
+  defaultAllowAutoPr: false,
+  defaultPrAsDraft: true,
+  defaultMaxOpenPrs: 2,
+  updatedAt: 0,
+};
 
 export interface PortalMaintainedRepo {
   readonly repo: string;
@@ -871,6 +890,63 @@ export class SpockStorage {
       rows = rows.filter((r) => allowedRepos.has(r.repo.toLowerCase()));
     }
     return rows;
+  }
+
+  async getPortalUserSettings(githubUserId: number): Promise<PortalUserSettings> {
+    const hit = await this.config.get(["portal_prefs", String(githubUserId)]);
+    if (!hit.found || !hit.value || typeof hit.value !== "object") {
+      return { ...DEFAULT_PORTAL_USER_SETTINGS };
+    }
+    const raw = hit.value as unknown as Partial<PortalUserSettings>;
+    return {
+      defaultTrigger: raw.defaultTrigger ?? DEFAULT_PORTAL_USER_SETTINGS.defaultTrigger,
+      defaultDurationMinutes:
+        typeof raw.defaultDurationMinutes === "number"
+          ? raw.defaultDurationMinutes
+          : DEFAULT_PORTAL_USER_SETTINGS.defaultDurationMinutes,
+      defaultAllowAutoPr:
+        typeof raw.defaultAllowAutoPr === "boolean"
+          ? raw.defaultAllowAutoPr
+          : DEFAULT_PORTAL_USER_SETTINGS.defaultAllowAutoPr,
+      defaultPrAsDraft:
+        typeof raw.defaultPrAsDraft === "boolean"
+          ? raw.defaultPrAsDraft
+          : DEFAULT_PORTAL_USER_SETTINGS.defaultPrAsDraft,
+      defaultMaxOpenPrs:
+        typeof raw.defaultMaxOpenPrs === "number"
+          ? raw.defaultMaxOpenPrs
+          : DEFAULT_PORTAL_USER_SETTINGS.defaultMaxOpenPrs,
+      updatedAt: raw.updatedAt ?? 0,
+    };
+  }
+
+  async putPortalUserSettings(
+    githubUserId: number,
+    patch: Partial<Omit<PortalUserSettings, "updatedAt">>,
+  ): Promise<PortalUserSettings> {
+    const cur = await this.getPortalUserSettings(githubUserId);
+    const next: PortalUserSettings = {
+      defaultTrigger: patch.defaultTrigger ?? cur.defaultTrigger,
+      defaultDurationMinutes:
+        typeof patch.defaultDurationMinutes === "number"
+          ? Math.max(15, Math.min(240, Math.round(patch.defaultDurationMinutes)))
+          : cur.defaultDurationMinutes,
+      defaultAllowAutoPr:
+        typeof patch.defaultAllowAutoPr === "boolean"
+          ? patch.defaultAllowAutoPr
+          : cur.defaultAllowAutoPr,
+      defaultPrAsDraft:
+        typeof patch.defaultPrAsDraft === "boolean"
+          ? patch.defaultPrAsDraft
+          : cur.defaultPrAsDraft,
+      defaultMaxOpenPrs:
+        typeof patch.defaultMaxOpenPrs === "number"
+          ? Math.max(1, Math.min(5, Math.round(patch.defaultMaxOpenPrs)))
+          : cur.defaultMaxOpenPrs,
+      updatedAt: Date.now(),
+    };
+    await this.config.put(["portal_prefs", String(githubUserId)], next as unknown as JsonValue);
+    return next;
   }
 
   // -------------------------------------------------------------------------

@@ -5,8 +5,10 @@ import {
   CheckCircleIcon,
   CheckIcon,
   ClockIcon,
+  CodeIcon,
   CopyIcon,
   FileTextIcon,
+  GearSixIcon,
   GitBranchIcon,
   GitDiffIcon,
   GitPullRequestIcon,
@@ -22,6 +24,7 @@ import {
   PlusIcon,
   ShieldCheckIcon,
   ShieldWarningIcon,
+  SidebarSimpleIcon,
   SignOutIcon,
   StopIcon,
   SunIcon,
@@ -32,11 +35,21 @@ import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "reac
 import { DiffViewer } from "./DiffViewer.tsx";
 import { LangIcon } from "./LangIcon.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { PlaygroundView } from "./PlaygroundView.tsx";
 import { SpockMark } from "./SpockMark.tsx";
 import type { FindingDetailResponse, FindingRecord } from "./types.ts";
 
-type PortalNav = "dashboard" | "campaigns" | "advisories" | "pulls" | "repos" | "connect";
-type DetailTab = "report" | "diff" | "reproduce";
+type PortalNav =
+  | "dashboard"
+  | "findings"
+  | "advisories"
+  | "campaigns"
+  | "repos"
+  | "playground"
+  | "settings"
+  | "connect";
+type DetailTab = "report" | "diff" | "log" | "reproduce";
+type FindingsScope = "all" | "advisories" | "pulls";
 type TriggerMode = "on_push" | "on_release" | "nightly" | "manual";
 
 interface PortalRepo {
@@ -50,6 +63,7 @@ interface PortalRepo {
   readonly pvrEnabled: boolean;
   readonly hasSecurityMd: boolean;
   readonly trigger: TriggerMode;
+  readonly durationMinutes: number;
   readonly allowAutoPr: boolean;
   readonly prAsDraft: boolean;
   readonly maxOpenPrs: number;
@@ -57,6 +71,16 @@ interface PortalRepo {
   readonly updatedAt?: string;
   readonly hasAdvisory: boolean;
 }
+
+interface PortalUserSettings {
+  readonly defaultTrigger: RepoTriggerMode;
+  readonly defaultDurationMinutes: number;
+  readonly defaultAllowAutoPr: boolean;
+  readonly defaultPrAsDraft: boolean;
+  readonly defaultMaxOpenPrs: number;
+  readonly updatedAt: number;
+}
+type RepoTriggerMode = TriggerMode;
 
 interface PortalCampaignSummary {
   readonly id: string;
@@ -85,16 +109,10 @@ interface PortalCampaignDetail {
   readonly campaign: PortalCampaignSummary;
   readonly findings: FindingRecord[];
   readonly agent: {
-    readonly model?: string;
     readonly status?: string;
     readonly iteration?: number;
     readonly maxIterations?: number;
-    readonly inputTokens?: number;
-    readonly outputTokens?: number;
-    readonly maxTokensTotal?: number | null;
     readonly containerMs?: number;
-    readonly spentUsd?: number;
-    readonly budgetUsd?: number | null;
     readonly startedAt?: number;
     readonly updatedAt?: number;
     readonly finishedAt?: number;
@@ -123,7 +141,9 @@ interface PortalMeResponse {
     readonly email?: string;
   };
   readonly install_url: string;
+  readonly settings?: PortalUserSettings;
   readonly repos: PortalRepo[];
+  readonly findings?: FindingRecord[];
   readonly advisories: FindingRecord[];
   readonly pullRequests: FindingRecord[];
   readonly campaigns: PortalCampaignSummary[];
@@ -135,6 +155,7 @@ interface PortalRoute {
   readonly nav: PortalNav;
   readonly itemId: string | null;
   readonly tab: DetailTab;
+  readonly scope: FindingsScope;
   readonly org: string;
   readonly q: string;
 }
@@ -147,26 +168,44 @@ function parsePortalLocation(pathname: string, search: string): PortalRoute {
   const params = new URLSearchParams(search);
   const rawTab = params.get("tab");
   const tab: DetailTab =
-    rawTab === "diff" || rawTab === "reproduce" ? rawTab : "report";
+    rawTab === "diff" || rawTab === "log" || rawTab === "reproduce" ? rawTab : "report";
+  const rawScope = params.get("scope");
+  const scope: FindingsScope =
+    rawScope === "advisories" || rawScope === "pulls" ? rawScope : "all";
   const org = params.get("org") || "all";
   const q = params.get("q") || "";
 
   const head = segs[0] ?? "";
   const second = segs[1] ? decodeURIComponent(segs[1]) : null;
-  if (head === "connect") return { basePrefix, nav: "connect", itemId: null, tab, org, q };
-  if (head === "campaigns") return { basePrefix, nav: "campaigns", itemId: second, tab, org, q };
-  if (head === "advisories") return { basePrefix, nav: "advisories", itemId: second, tab, org, q };
-  if (head === "pulls" || head === "findings") {
-    return { basePrefix, nav: "pulls", itemId: second, tab, org, q };
+  if (head === "connect") return { basePrefix, nav: "connect", itemId: null, tab, scope, org, q };
+  if (head === "findings") return { basePrefix, nav: "findings", itemId: second, tab, scope, org, q };
+  if (head === "pulls") {
+    return { basePrefix, nav: "findings", itemId: second, tab, scope: "pulls", org, q };
   }
-  if (head === "repos") return { basePrefix, nav: "repos", itemId: null, tab, org, q };
-  return { basePrefix, nav: "dashboard", itemId: null, tab, org, q };
+  if (head === "advisories") {
+    return { basePrefix, nav: "advisories", itemId: second, tab, scope: "advisories", org, q };
+  }
+  if (head === "campaigns") {
+    return { basePrefix, nav: "campaigns", itemId: second, tab, scope, org, q };
+  }
+  if (head === "repos") return { basePrefix, nav: "repos", itemId: null, tab, scope, org, q };
+  if (head === "playground") {
+    return { basePrefix, nav: "playground", itemId: null, tab, scope, org, q };
+  }
+  if (head === "settings") return { basePrefix, nav: "settings", itemId: null, tab, scope, org, q };
+  return { basePrefix, nav: "dashboard", itemId: null, tab, scope, org, q };
 }
 
 function buildPortalUrl(
   basePrefix: "" | "/portal",
   nav: PortalNav,
-  opts?: { itemId?: string | null; tab?: DetailTab; org?: string; q?: string },
+  opts?: {
+    itemId?: string | null;
+    tab?: DetailTab;
+    scope?: FindingsScope;
+    org?: string;
+    q?: string;
+  },
 ): string {
   const pathPart =
     nav === "dashboard"
@@ -181,8 +220,12 @@ function buildPortalUrl(
         : `/portal${pathPart}`
       : pathPart;
   const params = new URLSearchParams();
-  if ((nav === "advisories" || nav === "pulls") && opts?.itemId && opts.tab && opts.tab !== "report") {
+  if ((nav === "findings" || nav === "advisories") && opts?.itemId && opts.tab && opts.tab !== "report") {
     params.set("tab", opts.tab);
+  }
+  if (nav === "findings") {
+    if (opts?.scope && opts.scope !== "all") params.set("scope", opts.scope);
+    if (opts?.q?.trim()) params.set("q", opts.q.trim());
   }
   if (nav === "repos" || nav === "connect") {
     if (opts?.org && opts.org !== "all") params.set("org", opts.org);
@@ -200,6 +243,16 @@ function formatDurationClock(ms: number): string {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function formatCompactDuration(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (min < 60) return `${min}m ${rem}s`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${min % 60}m`;
+}
+
 function severityCode(sev: string): string {
   switch (sev) {
     case "critical":
@@ -210,6 +263,19 @@ function severityCode(sev: string): string {
       return "P2";
     default:
       return "P3";
+  }
+}
+
+function severityBadgeClass(sev: string): string {
+  switch (sev) {
+    case "critical":
+      return "bg-rose-600 text-white";
+    case "high":
+      return "bg-amber-600 text-white";
+    case "medium":
+      return "bg-sky-600 text-white";
+    default:
+      return "bg-zinc-600 text-white";
   }
 }
 
@@ -235,6 +301,15 @@ function isCampaignLive(status: string): boolean {
   return status === "active" || status === "running" || status === "paused";
 }
 
+const DEFAULT_SETTINGS: PortalUserSettings = {
+  defaultTrigger: "on_push",
+  defaultDurationMinutes: 60,
+  defaultAllowAutoPr: false,
+  defaultPrAsDraft: true,
+  defaultMaxOpenPrs: 2,
+  updatedAt: 0,
+};
+
 export function Portal() {
   const [mode, setMode] = useState<"light" | "dark">(() => {
     if (typeof window === "undefined") return "light";
@@ -244,10 +319,23 @@ export function Portal() {
     return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   });
 
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage?.getItem("spock-sidebar-collapsed") === "1";
+  });
+
   const [route, setRoute] = useState<PortalRoute>(() =>
     typeof window !== "undefined"
       ? parsePortalLocation(window.location.pathname, window.location.search)
-      : { basePrefix: "", nav: "dashboard", itemId: null, tab: "report", org: "all", q: "" },
+      : {
+          basePrefix: "",
+          nav: "dashboard",
+          itemId: null,
+          tab: "report",
+          scope: "all",
+          org: "all",
+          q: "",
+        },
   );
 
   const [loading, setLoading] = useState(true);
@@ -272,6 +360,7 @@ export function Portal() {
   const [repoScopeTab, setRepoScopeTab] = useState<"all" | "selected" | "advisory">("all");
   const [visibleLimit, setVisibleLimit] = useState(40);
   const [savingRepos, setSavingRepos] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
   const [scanningRepo, setScanningRepo] = useState<string | null>(null);
   const [campaignActionBusy, setCampaignActionBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -288,10 +377,25 @@ export function Portal() {
     }
   }, [mode]);
 
+  useEffect(() => {
+    try {
+      window.localStorage?.setItem("spock-sidebar-collapsed", sidebarCollapsed ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
+
   const navigate = useCallback(
     (
       nav: PortalNav,
-      opts?: { itemId?: string | null; tab?: DetailTab; org?: string; q?: string; replace?: boolean },
+      opts?: {
+        itemId?: string | null;
+        tab?: DetailTab;
+        scope?: FindingsScope;
+        org?: string;
+        q?: string;
+        replace?: boolean;
+      },
     ) => {
       const nextUrl = buildPortalUrl(route.basePrefix, nav, opts);
       const currentUrl = `${window.location.pathname}${window.location.search}`;
@@ -320,45 +424,53 @@ export function Portal() {
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4500);
   }, []);
 
-  const loadMe = useCallback(
-    async (isInitial = false) => {
-      try {
-        const res = await fetch("/portal/api/me", { credentials: "same-origin" });
-        if (res.status === 401) {
-          const body = (await res.json().catch(() => ({}))) as {
-            oauth_configured?: boolean;
-            install_url?: string;
-          };
-          setMe(null);
-          setOauthConfigured(body.oauth_configured !== false);
-          if (body.install_url) setInstallUrl(body.install_url);
-          return;
-        }
-        if (!res.ok) return;
-        const data = (await res.json()) as PortalMeResponse;
-        setMe({
-          ...data,
-          campaigns: Array.isArray(data.campaigns) ? data.campaigns : [],
-          activeRuns: Array.isArray(data.activeRuns) ? data.activeRuns : [],
-        });
-        if (data.install_url) setInstallUrl(data.install_url);
-        if (isInitial) {
-          const cur = parsePortalLocation(window.location.pathname, window.location.search);
-          const hasConnected = data.repos.some((r) => r.connected);
-          const hasFindings = data.advisories.length > 0 || data.pullRequests.length > 0;
-          const hasCampaigns = (data.campaigns?.length ?? 0) > 0;
-          if (cur.nav === "dashboard" && !hasConnected && !hasFindings && !hasCampaigns && data.repos.length > 0) {
-            const nextUrl = buildPortalUrl(cur.basePrefix, "connect");
-            window.history.replaceState(null, "", nextUrl);
-            setRoute(parsePortalLocation(window.location.pathname, window.location.search));
-          }
-        }
-      } finally {
-        setLoading(false);
+  const loadMe = useCallback(async (isInitial = false) => {
+    try {
+      const res = await fetch("/portal/api/me", { credentials: "same-origin" });
+      if (res.status === 401) {
+        const body = (await res.json().catch(() => ({}))) as {
+          oauth_configured?: boolean;
+          install_url?: string;
+        };
+        setMe(null);
+        setOauthConfigured(body.oauth_configured !== false);
+        if (body.install_url) setInstallUrl(body.install_url);
+        return;
       }
-    },
-    [],
-  );
+      if (!res.ok) return;
+      const data = (await res.json()) as PortalMeResponse;
+      const combinedFindings = Array.isArray(data.findings)
+        ? data.findings
+        : [...(data.advisories ?? []), ...(data.pullRequests ?? [])];
+      setMe({
+        ...data,
+        findings: combinedFindings,
+        settings: data.settings ?? DEFAULT_SETTINGS,
+        campaigns: Array.isArray(data.campaigns) ? data.campaigns : [],
+        activeRuns: Array.isArray(data.activeRuns) ? data.activeRuns : [],
+      });
+      if (data.install_url) setInstallUrl(data.install_url);
+      if (isInitial) {
+        const cur = parsePortalLocation(window.location.pathname, window.location.search);
+        const hasConnected = data.repos.some((r) => r.connected);
+        const hasFindings = combinedFindings.length > 0;
+        const hasCampaigns = (data.campaigns?.length ?? 0) > 0;
+        if (
+          cur.nav === "dashboard" &&
+          !hasConnected &&
+          !hasFindings &&
+          !hasCampaigns &&
+          data.repos.length > 0
+        ) {
+          const nextUrl = buildPortalUrl(cur.basePrefix, "connect");
+          window.history.replaceState(null, "", nextUrl);
+          setRoute(parsePortalLocation(window.location.pathname, window.location.search));
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadMe(true);
@@ -375,13 +487,31 @@ export function Portal() {
     };
   }, [me?.activeRuns.length, loadMe]);
 
+  const allFindings = useMemo(() => me?.findings ?? [], [me?.findings]);
+
   const activeFindingList = useMemo(() => {
     if (!me) return [];
-    return route.nav === "advisories" ? me.advisories : me.pullRequests;
-  }, [me, route.nav]);
+    let base: FindingRecord[];
+    if (route.nav === "advisories" || route.scope === "advisories") {
+      base = me.advisories;
+    } else if (route.scope === "pulls") {
+      base = me.pullRequests;
+    } else {
+      base = allFindings;
+    }
+    const q = route.nav === "findings" ? route.q.trim().toLowerCase() : "";
+    if (!q) return base;
+    return base.filter(
+      (f) =>
+        f.repo.toLowerCase().includes(q) ||
+        f.title.toLowerCase().includes(q) ||
+        (f.ecosystem ?? "").toLowerCase().includes(q) ||
+        (f.tags ?? []).some((t) => t.toLowerCase().includes(q)),
+    );
+  }, [me, allFindings, route.nav, route.scope, route.q]);
 
   const selectedFinding = useMemo(() => {
-    if (route.nav !== "advisories" && route.nav !== "pulls") return null;
+    if (route.nav !== "findings" && route.nav !== "advisories") return null;
     if (activeFindingList.length === 0) return null;
     return activeFindingList.find((f) => f.id === route.itemId) ?? activeFindingList[0];
   }, [route.nav, route.itemId, activeFindingList]);
@@ -391,7 +521,7 @@ export function Portal() {
     return me.campaigns.find((c) => c.id === route.itemId) ?? me.campaigns[0];
   }, [route.nav, route.itemId, me]);
 
-  // Load finding detail when viewing an advisory or PR.
+  // Load finding detail when viewing a finding or advisory.
   useEffect(() => {
     if (!selectedFinding) {
       setDetail(null);
@@ -506,8 +636,10 @@ export function Portal() {
       repo: string;
       connected?: boolean;
       trigger?: TriggerMode;
+      durationMinutes?: number;
       allowAutoPr?: boolean;
       prAsDraft?: boolean;
+      maxOpenPrs?: number;
     }>,
   ) => {
     setSavingRepos(true);
@@ -529,6 +661,25 @@ export function Portal() {
     }
   };
 
+  const saveUserSettings = async (patch: Partial<Omit<PortalUserSettings, "updatedAt">>) => {
+    setSavingSettings(true);
+    try {
+      const res = await fetch("/portal/api/settings", {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      showToast("Saved global defaults.");
+      await loadMe(false);
+    } catch (err) {
+      showToast(`Failed saving settings: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
   const triggerManualScan = async (repo: string) => {
     setScanningRepo(repo);
     try {
@@ -546,7 +697,7 @@ export function Portal() {
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
       showToast(
         data.already_running
-          ? `DST scan is already running for ${repo}.`
+          ? `DST campaign is already running for ${repo}.`
           : `Started background DST campaign for ${repo}. Safe to leave this page.`,
       );
       await loadMe(false);
@@ -613,7 +764,13 @@ export function Portal() {
   const handleLinkClick = (
     e: MouseEvent<HTMLAnchorElement>,
     nav: PortalNav,
-    opts?: { itemId?: string | null; tab?: DetailTab; org?: string; q?: string },
+    opts?: {
+      itemId?: string | null;
+      tab?: DetailTab;
+      scope?: FindingsScope;
+      org?: string;
+      q?: string;
+    },
   ) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
@@ -904,48 +1061,77 @@ export function Portal() {
   }
 
   /* ========================================================================= */
-  /* SIGNED-IN UNIFIED SPOCK CLOUD SHELL (URL-ROUTED)                          */
+  /* SIGNED-IN UNIFIED SPOCK CLOUD SHELL (COLLAPSIBLE SIDEBAR + URL ROUTING)   */
   /* ========================================================================= */
-  const navItems = [
+  const userSettings = me.settings ?? DEFAULT_SETTINGS;
+  const primaryNav = [
     ["dashboard", "Dashboard", HouseIcon, false],
-    ["campaigns", "Campaigns", LightningIcon, false],
+    ["findings", "Findings", BugIcon, false],
     ["advisories", "Security Advisories", ShieldWarningIcon, true],
-    ["pulls", "Pull Requests", BugIcon, false],
+    ["campaigns", "Campaigns", LightningIcon, false],
     ["repos", "Repositories", GitBranchIcon, false],
+    ["playground", "Playground", CodeIcon, false],
+    ["settings", "Settings", GearSixIcon, false],
   ] as const;
 
   return (
     <div className="h-screen w-screen flex bg-[var(--spock-surface)] text-[var(--spock-ink)] overflow-hidden">
-      <aside className="w-[220px] shrink-0 border-r border-[var(--spock-hair)] bg-[var(--spock-sidebar)] flex flex-col">
-        <div className="h-12 px-3 border-b border-[var(--spock-hair)] flex items-center justify-between gap-2">
-          <a
-            href={buildPortalUrl(route.basePrefix, "dashboard")}
-            onClick={(e) => handleLinkClick(e, "dashboard")}
-            className="flex items-center gap-2.5 min-w-0 text-[var(--spock-ink)] no-underline"
-          >
-            <SpockMark mode={mode} size={24} />
-            <div className="font-display text-sm font-bold leading-none truncate">Spock</div>
-          </a>
-          <button
-            type="button"
-            onClick={() => setMode((m) => (m === "light" ? "dark" : "light"))}
-            className="p-1 rounded hover:bg-[var(--spock-sidebar-hover)] text-[var(--spock-ink-2)]"
-            title="Toggle theme"
-          >
-            {mode === "light" ? <MoonIcon size={13} /> : <SunIcon size={13} />}
-          </button>
+      <aside
+        className={`${
+          sidebarCollapsed ? "w-[56px]" : "w-[220px]"
+        } shrink-0 border-r border-[var(--spock-hair)] bg-[var(--spock-sidebar)] flex flex-col transition-[width] duration-150`}
+      >
+        <div
+          className={`h-12 border-b border-[var(--spock-hair)] flex items-center ${
+            sidebarCollapsed ? "justify-center px-2" : "justify-between px-3 gap-2"
+          }`}
+        >
+          {!sidebarCollapsed && (
+            <a
+              href={buildPortalUrl(route.basePrefix, "dashboard")}
+              onClick={(e) => handleLinkClick(e, "dashboard")}
+              className="flex items-center gap-2.5 min-w-0 text-[var(--spock-ink)] no-underline"
+            >
+              <SpockMark mode={mode} size={24} />
+              <div className="font-display text-sm font-bold leading-none truncate">Spock</div>
+            </a>
+          )}
+          <div className="flex items-center gap-1">
+            {!sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setMode((m) => (m === "light" ? "dark" : "light"))}
+                className="p-1 rounded hover:bg-[var(--spock-sidebar-hover)] text-[var(--spock-ink-2)]"
+                title="Toggle theme"
+              >
+                {mode === "light" ? <MoonIcon size={13} /> : <SunIcon size={13} />}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed((c) => !c)}
+              className="p-1 rounded hover:bg-[var(--spock-sidebar-hover)] text-[var(--spock-ink-2)]"
+              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            >
+              <SidebarSimpleIcon size={14} />
+            </button>
+          </div>
         </div>
 
         <nav className="p-2 space-y-0.5 flex-1">
-          {navItems.map(([id, label, Icon, isRose]) => {
+          {primaryNav.map(([id, label, Icon, isRose]) => {
             const href = buildPortalUrl(route.basePrefix, id);
             const active = route.nav === id;
             return (
               <a
                 key={id}
                 href={href}
+                title={sidebarCollapsed ? label : undefined}
                 onClick={(e) => handleLinkClick(e, id)}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs font-medium transition-colors no-underline ${
+                className={`w-full flex items-center ${
+                  sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5"
+                } py-2 rounded-md text-xs font-medium transition-colors no-underline ${
                   active
                     ? "bg-[var(--spock-sidebar-active)] text-[var(--spock-ink)] font-semibold"
                     : "text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)]"
@@ -961,29 +1147,50 @@ export function Portal() {
                       : ""
                   }
                 />
-                <span>{label}</span>
+                {!sidebarCollapsed && <span className="truncate">{label}</span>}
               </a>
             );
           })}
         </nav>
 
-        <div className="p-3 border-t border-[var(--spock-hair)] space-y-2 text-[11px]">
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="font-semibold truncate">@{me.user.login}</div>
-              <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate">
-                {connectedRepos.length} connected
-              </div>
+        <div className="p-2.5 border-t border-[var(--spock-hair)] text-[11px]">
+          {sidebarCollapsed ? (
+            <div className="flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMode((m) => (m === "light" ? "dark" : "light"))}
+                className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
+                title="Toggle theme"
+              >
+                {mode === "light" ? <MoonIcon size={12} /> : <SunIcon size={12} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
+                title={`Sign out (@${me.user.login})`}
+              >
+                <SignOutIcon size={12} />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleSignOut()}
-              className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
-              title="Sign out"
-            >
-              <SignOutIcon size={12} />
-            </button>
-          </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <div className="min-w-0">
+                <div className="font-semibold truncate">@{me.user.login}</div>
+                <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate">
+                  {connectedRepos.length} connected
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
+                title="Sign out"
+              >
+                <SignOutIcon size={12} />
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -1033,6 +1240,17 @@ export function Portal() {
 
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                 <a
+                  href={buildPortalUrl(route.basePrefix, "findings")}
+                  onClick={(e) => handleLinkClick(e, "findings")}
+                  className="text-left p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] space-y-1 no-underline text-[var(--spock-ink)]"
+                >
+                  <div className="text-[11px] font-mono text-[var(--spock-ink-3)] flex items-center gap-1.5">
+                    <BugIcon size={13} className="text-[var(--spock-teal)]" />
+                    <span>Verified Findings</span>
+                  </div>
+                  <div className="font-display text-2xl font-bold">{allFindings.length}</div>
+                </a>
+                <a
                   href={buildPortalUrl(route.basePrefix, "advisories")}
                   onClick={(e) => handleLinkClick(e, "advisories")}
                   className={`text-left p-3.5 rounded-lg border transition-colors space-y-1 no-underline text-[var(--spock-ink)] ${
@@ -1046,17 +1264,6 @@ export function Portal() {
                     <span>Private Advisories</span>
                   </div>
                   <div className="font-display text-2xl font-bold">{me.advisories.length}</div>
-                </a>
-                <a
-                  href={buildPortalUrl(route.basePrefix, "pulls")}
-                  onClick={(e) => handleLinkClick(e, "pulls")}
-                  className="text-left p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] space-y-1 no-underline text-[var(--spock-ink)]"
-                >
-                  <div className="text-[11px] font-mono text-[var(--spock-ink-3)] flex items-center gap-1.5">
-                    <GitPullRequestIcon size={13} className="text-[var(--spock-teal)]" />
-                    <span>Fix Pull Requests</span>
-                  </div>
-                  <div className="font-display text-2xl font-bold">{me.pullRequests.length}</div>
                 </a>
                 <a
                   href={buildPortalUrl(route.basePrefix, "repos")}
@@ -1140,8 +1347,7 @@ export function Portal() {
               )}
 
               {connectedRepos.length === 0 &&
-              me.advisories.length === 0 &&
-              me.pullRequests.length === 0 &&
+              allFindings.length === 0 &&
               me.campaigns.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[var(--spock-hair-strong)] bg-[var(--spock-paper)]/60 p-10 text-center space-y-4">
                   <div className="flex justify-center">
@@ -1177,7 +1383,9 @@ export function Portal() {
                           >
                             <div className="space-y-0.5 min-w-0">
                               <div className="flex items-center gap-2 font-mono">
-                                <span className="px-1.5 py-0.2 rounded bg-rose-600 text-white text-[10px] font-bold">
+                                <span
+                                  className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${severityBadgeClass(f.severity)}`}
+                                >
                                   {severityCode(f.severity)}
                                 </span>
                                 <LangIcon value={f.ecosystem} size={14} />
@@ -1209,7 +1417,352 @@ export function Portal() {
         )}
 
         {/* ================================================================= */}
+        {/* FINDINGS & SECURITY ADVISORIES: /findings/:id, /advisories/:id    */}
+        {/* ================================================================= */}
+        {(route.nav === "findings" || route.nav === "advisories") &&
+          (activeFindingList.length === 0 && !route.q ? (
+            <main className="flex-1 flex items-center justify-center p-8">
+              <div className="max-w-sm text-center space-y-3">
+                <div className="flex justify-center text-[var(--spock-ink-3)]">
+                  {route.nav === "advisories" ? (
+                    <ShieldCheckIcon size={32} />
+                  ) : (
+                    <BugIcon size={32} />
+                  )}
+                </div>
+                <h2 className="font-display text-base font-bold tracking-tight">
+                  {route.nav === "advisories" ? "No security advisories" : "No findings yet"}
+                </h2>
+                <p className="text-xs text-[var(--spock-ink-2)] leading-relaxed">
+                  {route.nav === "advisories"
+                    ? "Verified security findings for repositories you maintain will appear privately here."
+                    : "Verified correctness fixes and private security advisories from your DST campaigns will appear here."}
+                </p>
+                <Button variant="primary" size="sm" onClick={() => navigate("repos")}>
+                  <GitBranchIcon size={13} />
+                  <span>Go to Repositories</span>
+                </Button>
+              </div>
+            </main>
+          ) : (
+            <div className="flex-1 flex min-h-0">
+              <div className="w-[340px] shrink-0 border-r border-[var(--spock-hair)] flex flex-col">
+                <div className="p-3 border-b border-[var(--spock-hair)] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold">
+                      {route.nav === "advisories" ? "Security Advisories" : "Findings"}
+                    </span>
+                    <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                      {activeFindingList.length}
+                    </span>
+                  </div>
+                  {route.nav === "findings" && (
+                    <>
+                      <div className="relative">
+                        <MagnifyingGlassIcon
+                          size={13}
+                          className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--spock-ink-3)] pointer-events-none"
+                        />
+                        <input
+                          type="text"
+                          value={route.q}
+                          onChange={(e) =>
+                            navigate("findings", {
+                              itemId: route.itemId,
+                              scope: route.scope,
+                              q: e.target.value,
+                              replace: true,
+                            })
+                          }
+                          placeholder="Filter by repo, title, or tag…"
+                          className="w-full h-8 pl-7 pr-7 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs placeholder:text-[var(--spock-ink-3)] focus:outline-none focus:border-[var(--spock-teal)]"
+                        />
+                        {route.q && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate("findings", {
+                                itemId: route.itemId,
+                                scope: route.scope,
+                                q: "",
+                                replace: true,
+                              })
+                            }
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--spock-ink-3)] hover:text-[var(--spock-ink)]"
+                            aria-label="Clear filter"
+                          >
+                            <XIcon size={12} />
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 text-[11px] font-mono">
+                        {(
+                          [
+                            ["all", `All (${allFindings.length})`],
+                            ["advisories", `Advisories (${me.advisories.length})`],
+                            ["pulls", `PRs (${me.pullRequests.length})`],
+                          ] as const
+                        ).map(([sc, label]) => (
+                          <button
+                            key={sc}
+                            type="button"
+                            onClick={() =>
+                              navigate("findings", { scope: sc, q: route.q, itemId: null })
+                            }
+                            className={`px-2 py-0.5 rounded border transition-colors ${
+                              route.scope === sc
+                                ? "border-[var(--spock-teal)] bg-[var(--spock-teal)]/10 text-[var(--spock-teal)] font-semibold"
+                                : "border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)]"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex-1 overflow-y-auto divide-y divide-[var(--spock-hair)]">
+                  {activeFindingList.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-[var(--spock-ink-3)]">
+                      No findings match your filter.
+                    </div>
+                  ) : (
+                    activeFindingList.map((f) => {
+                      const isAdvisory =
+                        !f.securityTriage || f.securityTriage.disclosurePath !== "public_pr";
+                      return (
+                        <a
+                          key={f.id}
+                          href={buildPortalUrl(route.basePrefix, route.nav, {
+                            itemId: f.id,
+                            scope: route.scope,
+                            q: route.q,
+                          })}
+                          onClick={(e) =>
+                            handleLinkClick(e, route.nav, {
+                              itemId: f.id,
+                              scope: route.scope,
+                              q: route.q,
+                            })
+                          }
+                          className={`block p-3 space-y-1.5 no-underline text-[var(--spock-ink)] ${
+                            selectedFinding?.id === f.id
+                              ? "bg-[var(--spock-sidebar-active)]"
+                              : "hover:bg-[var(--spock-sidebar-hover)]"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${severityBadgeClass(f.severity)}`}
+                              >
+                                {severityCode(f.severity)}
+                              </span>
+                              <LangIcon value={f.ecosystem} size={13} />
+                              <span className="truncate font-semibold">{f.repo}</span>
+                            </span>
+                            {isAdvisory ? (
+                              <span className="text-[10px] text-rose-600 dark:text-rose-400 shrink-0">
+                                {f.ghsaId ?? "Advisory"}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-[var(--spock-teal)] shrink-0">
+                                {f.githubPrNumber ? `PR #${f.githubPrNumber}` : "Fix PR"}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs font-medium line-clamp-2">{f.title}</div>
+                          {f.tags && f.tags.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {f.tags.slice(0, 4).map((t) => (
+                                <span
+                                  key={t}
+                                  className="px-1.5 py-0.2 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[10px] font-mono text-[var(--spock-ink-2)]"
+                                >
+                                  {t}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </a>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {selectedFinding && (
+                <div className="flex-1 flex flex-col min-w-0">
+                  <div className="px-5 py-3.5 border-b border-[var(--spock-hair)] space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                        <span
+                          className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${severityBadgeClass(selectedFinding.severity)}`}
+                        >
+                          {severityCode(selectedFinding.severity)}
+                        </span>
+                        <LangIcon value={selectedFinding.ecosystem} size={15} />
+                        <span className="font-semibold">{selectedFinding.repo}</span>
+                        {selectedFinding.ghsaId && (
+                          <span className="px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px]">
+                            {selectedFinding.ghsaId}
+                          </span>
+                        )}
+                        {selectedFinding.prUrl && (
+                          <a
+                            href={selectedFinding.prUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] hover:underline"
+                          >
+                            PR #{selectedFinding.githubPrNumber ?? ""}
+                          </a>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => copyText("finding-url", window.location.href)}
+                        >
+                          {copiedKey === "finding-url" ? (
+                            <CheckIcon size={12} />
+                          ) : (
+                            <LinkSimpleIcon size={12} />
+                          )}
+                          <span>{copiedKey === "finding-url" ? "Copied link" : "Share"}</span>
+                        </Button>
+                        {(!selectedFinding.securityTriage ||
+                          selectedFinding.securityTriage.disclosurePath !== "public_pr") && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => void acknowledgeAdvisory(selectedFinding.id)}
+                          >
+                            <CheckIcon size={13} />
+                            <span>Acknowledge</span>
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    <h2 className="font-display text-base font-bold">{selectedFinding.title}</h2>
+                  </div>
+
+                  <div className="h-9 px-5 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 flex items-center gap-4 text-xs">
+                    {(
+                      [
+                        ["report", "Report", FileTextIcon],
+                        ["diff", "Patch Diff", GitDiffIcon],
+                        ["log", "Verifier Log", TerminalWindowIcon],
+                        ["reproduce", "Reproduce & Clone", GitPullRequestIcon],
+                      ] as const
+                    ).map(([id, label, Icon]) => (
+                      <a
+                        key={id}
+                        href={buildPortalUrl(route.basePrefix, route.nav, {
+                          itemId: selectedFinding.id,
+                          tab: id,
+                          scope: route.scope,
+                          q: route.q,
+                        })}
+                        onClick={(e) =>
+                          handleLinkClick(e, route.nav, {
+                            itemId: selectedFinding.id,
+                            tab: id,
+                            scope: route.scope,
+                            q: route.q,
+                          })
+                        }
+                        className={`h-full inline-flex items-center gap-1.5 border-b-2 no-underline ${
+                          route.tab === id
+                            ? "border-[var(--spock-teal)] text-[var(--spock-ink)] font-semibold"
+                            : "border-transparent text-[var(--spock-ink-2)]"
+                        }`}
+                      >
+                        <Icon size={13} />
+                        <span>{label}</span>
+                      </a>
+                    ))}
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-5">
+                    {route.tab === "report" && (
+                      <MarkdownView
+                        content={detail?.report_md || selectedFinding.summary || ""}
+                        defaultCodeLang={selectedFinding.ecosystem}
+                      />
+                    )}
+                    {route.tab === "diff" && (
+                      <DiffViewer
+                        patch={`${detail?.repro_patch ?? ""}\n${detail?.fix_patch ?? ""}`}
+                        fallbackLang={selectedFinding.ecosystem}
+                      />
+                    )}
+                    {route.tab === "log" && (
+                      <pre className="p-4 rounded-lg border border-[var(--spock-term-border)] bg-[var(--spock-term-bg)] text-[var(--spock-term-ink)] font-mono text-[11px] overflow-x-auto whitespace-pre-wrap leading-relaxed">
+                        {detail?.verifier_log || "No verifier log recorded for this finding."}
+                      </pre>
+                    )}
+                    {route.tab === "reproduce" && (
+                      <div className="max-w-3xl space-y-4 text-xs">
+                        {reproInfo?.cloneUrl && (
+                          <div className="p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="font-semibold flex items-center gap-1.5">
+                                <ClockIcon size={13} />
+                                <span>Read-Only Verified Repository (15m token)</span>
+                              </span>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => copyText("clone", `git clone ${reproInfo.cloneUrl}`)}
+                              >
+                                {copiedKey === "clone" ? (
+                                  <CheckIcon size={12} />
+                                ) : (
+                                  <CopyIcon size={12} />
+                                )}
+                                <span>{copiedKey === "clone" ? "Copied" : "Copy clone"}</span>
+                              </Button>
+                            </div>
+                            <pre className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] font-mono text-[11px] overflow-x-auto">
+                              git clone {reproInfo.cloneUrl}
+                            </pre>
+                          </div>
+                        )}
+                        <div className="p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold">Native Reproducer Command</span>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => copyText("cmd", selectedFinding.reproCmd)}
+                            >
+                              {copiedKey === "cmd" ? (
+                                <CheckIcon size={12} />
+                              ) : (
+                                <CopyIcon size={12} />
+                              )}
+                              <span>{copiedKey === "cmd" ? "Copied" : "Copy"}</span>
+                            </Button>
+                          </div>
+                          <pre className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] font-mono text-[11px] overflow-x-auto">
+                            {selectedFinding.reproCmd}
+                          </pre>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+
+        {/* ================================================================= */}
         {/* CAMPAIGNS: /campaigns & /campaigns/:campaignId                    */}
+        {/* (ZERO control-plane leakage: no model names, no token counts)     */}
         {/* ================================================================= */}
         {route.nav === "campaigns" &&
           (me.campaigns.length === 0 ? (
@@ -1377,26 +1930,25 @@ export function Portal() {
                         </div>
                       </div>
                       <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
-                        <div className="text-[10px] text-[var(--spock-ink-3)]">Iterations</div>
+                        <div className="text-[10px] text-[var(--spock-ink-3)]">
+                          Exploration Steps
+                        </div>
                         <div className="font-semibold mt-0.5">
-                          {campaignDetail?.agent?.iteration ?? 0} /{" "}
-                          {campaignDetail?.agent?.maxIterations ?? "—"}
+                          {campaignDetail?.agent?.iteration ?? 0}
                         </div>
                       </div>
                       <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
-                        <div className="text-[10px] text-[var(--spock-ink-3)]">Findings</div>
+                        <div className="text-[10px] text-[var(--spock-ink-3)]">
+                          Verified Findings
+                        </div>
                         <div className="font-semibold mt-0.5">
-                          {campaignDetail?.findings.length ?? selectedCampaign.findingsCount}{" "}
-                          verified
+                          {campaignDetail?.findings.length ?? selectedCampaign.findingsCount}
                         </div>
                       </div>
                       <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
-                        <div className="text-[10px] text-[var(--spock-ink-3)]">Tokens</div>
+                        <div className="text-[10px] text-[var(--spock-ink-3)]">Sandbox Compute</div>
                         <div className="font-semibold mt-0.5">
-                          {(
-                            (campaignDetail?.agent?.inputTokens ?? 0) +
-                            (campaignDetail?.agent?.outputTokens ?? 0)
-                          ).toLocaleString()}
+                          {formatCompactDuration(campaignDetail?.agent?.containerMs ?? 0)}
                         </div>
                       </div>
                     </div>
@@ -1405,11 +1957,10 @@ export function Portal() {
                   <div className="flex-1 overflow-y-auto p-5 space-y-5">
                     {campaignDetail?.agent?.lastError && (
                       <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 font-mono">
-                        Last notice: {campaignDetail.agent.lastError}
+                        Status note: {campaignDetail.agent.lastError}
                       </div>
                     )}
 
-                    {/* Campaign Findings */}
                     <div className="space-y-2">
                       <div className="text-xs font-semibold flex items-center justify-between">
                         <span>Findings from this campaign</span>
@@ -1426,10 +1977,9 @@ export function Portal() {
                       ) : (
                         <div className="rounded-lg border border-[var(--spock-hair)] divide-y divide-[var(--spock-hair)] overflow-hidden">
                           {campaignDetail.findings.map((f) => {
-                            const targetNav: PortalNav =
-                              f.securityTriage?.disclosurePath === "public_pr"
-                                ? "pulls"
-                                : "advisories";
+                            const isAdvisory =
+                              !f.securityTriage || f.securityTriage.disclosurePath !== "public_pr";
+                            const targetNav: PortalNav = isAdvisory ? "advisories" : "findings";
                             return (
                               <a
                                 key={f.id}
@@ -1439,13 +1989,13 @@ export function Portal() {
                               >
                                 <div className="min-w-0 space-y-0.5">
                                   <div className="flex items-center gap-2 font-mono">
-                                    <span className="px-1.5 py-0.2 rounded bg-rose-600 text-white text-[10px] font-bold">
+                                    <span
+                                      className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${severityBadgeClass(f.severity)}`}
+                                    >
                                       {severityCode(f.severity)}
                                     </span>
                                     <span className="text-[10px] text-[var(--spock-ink-3)]">
-                                      {targetNav === "advisories"
-                                        ? "Private Advisory"
-                                        : "Fix Pull Request"}
+                                      {isAdvisory ? "Private Advisory" : "Fix Pull Request"}
                                     </span>
                                     {f.ghsaId && (
                                       <span className="text-rose-600 dark:text-rose-400">
@@ -1455,7 +2005,10 @@ export function Portal() {
                                   </div>
                                   <div className="font-medium truncate">{f.title}</div>
                                 </div>
-                                <ArrowRightIcon size={14} className="text-[var(--spock-ink-3)] shrink-0" />
+                                <ArrowRightIcon
+                                  size={14}
+                                  className="text-[var(--spock-ink-3)] shrink-0"
+                                />
                               </a>
                             );
                           })}
@@ -1463,20 +2016,12 @@ export function Portal() {
                       )}
                     </div>
 
-                    {/* Live Agent Activity Log */}
                     <div className="space-y-2">
-                      <div className="text-xs font-semibold flex items-center justify-between">
-                        <span>Campaign Activity Log</span>
-                        {campaignDetail?.agent?.model && (
-                          <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
-                            {campaignDetail.agent.model}
-                          </span>
-                        )}
-                      </div>
+                      <div className="text-xs font-semibold">Activity Log</div>
                       <div className="rounded-lg border border-[var(--spock-term-border)] bg-[var(--spock-term-bg)] text-[var(--spock-term-ink)] font-mono text-[11px] max-h-[380px] overflow-y-auto divide-y divide-[var(--spock-term-border)]/60">
                         {!campaignDetail || campaignDetail.logs.length === 0 ? (
                           <div className="p-4 text-[var(--spock-term-dim)]">
-                            Waiting for campaign events…
+                            Waiting for simulation events…
                           </div>
                         ) : (
                           campaignDetail.logs.map((entry, idx) => (
@@ -1502,7 +2047,7 @@ export function Portal() {
           ))}
 
         {/* ================================================================= */}
-        {/* REPOSITORIES: /repos?org=...&q=...                                */}
+        {/* REPOSITORIES & PER-REPO SETTINGS: /repos?org=...&q=...            */}
         {/* ================================================================= */}
         {route.nav === "repos" && (
           <main className="flex-1 overflow-y-auto p-6">
@@ -1511,8 +2056,7 @@ export function Portal() {
                 <div>
                   <h1 className="font-display text-lg font-bold tracking-tight">Repositories</h1>
                   <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
-                    Configure background DST schedules, trigger scans, and opt into automatic fix
-                    PRs per repository.
+                    Configure per-repository DST schedules, time caps, and automatic fix PR rules.
                   </p>
                 </div>
                 <a
@@ -1643,28 +2187,50 @@ export function Portal() {
 
                       {r.connected && (
                         <div className="p-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                          <div className="p-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)]/40 space-y-1.5">
-                            <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
-                              DST Schedule
+                          <div className="p-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)]/40 space-y-2.5">
+                            <div className="space-y-1">
+                              <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                                DST Schedule
+                              </div>
+                              <select
+                                value={r.trigger}
+                                disabled={savingRepos}
+                                onChange={(e) =>
+                                  void saveRepoUpdates([
+                                    { repo: r.repo, trigger: e.target.value as TriggerMode },
+                                  ])
+                                }
+                                className="w-full h-8 px-2 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                              >
+                                <option value="on_push">On push to {r.defaultBranch}</option>
+                                <option value="on_release">On release tag</option>
+                                <option value="nightly">Nightly (02:00 UTC)</option>
+                                <option value="manual">Manual only</option>
+                              </select>
                             </div>
-                            <select
-                              value={r.trigger}
-                              disabled={savingRepos}
-                              onChange={(e) =>
-                                void saveRepoUpdates([
-                                  { repo: r.repo, trigger: e.target.value as TriggerMode },
-                                ])
-                              }
-                              className="w-full h-8 px-2 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-                            >
-                              <option value="on_push">On push to {r.defaultBranch}</option>
-                              <option value="on_release">On release tag</option>
-                              <option value="nightly">Nightly (02:00 UTC)</option>
-                              <option value="manual">Manual only</option>
-                            </select>
+                            <div className="space-y-1">
+                              <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                                Time Budget per Run
+                              </div>
+                              <select
+                                value={r.durationMinutes ?? 60}
+                                disabled={savingRepos}
+                                onChange={(e) =>
+                                  void saveRepoUpdates([
+                                    { repo: r.repo, durationMinutes: Number(e.target.value) },
+                                  ])
+                                }
+                                className="w-full h-8 px-2 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                              >
+                                <option value={30}>30 minutes</option>
+                                <option value={60}>1 hour</option>
+                                <option value={120}>2 hours</option>
+                                <option value={240}>4 hours</option>
+                              </select>
+                            </div>
                           </div>
 
-                          <div className="p-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)]/40 space-y-2">
+                          <div className="p-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)]/40 space-y-2.5">
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
                                 Correctness Bugs
@@ -1679,8 +2245,43 @@ export function Portal() {
                               />
                             </div>
                             <div className="text-xs font-medium">
-                              {r.allowAutoPr ? "Auto-open Draft Fix PRs" : "Report in Portal only"}
+                              {r.allowAutoPr ? "Auto-open Fix PRs" : "Report in Portal only"}
                             </div>
+                            {r.allowAutoPr && (
+                              <div className="pt-1 border-t border-[var(--spock-hair)] flex items-center justify-between gap-2 text-[11px]">
+                                <label className="flex items-center gap-1.5 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={r.prAsDraft}
+                                    disabled={savingRepos}
+                                    onChange={(e) =>
+                                      void saveRepoUpdates([
+                                        { repo: r.repo, prAsDraft: e.target.checked },
+                                      ])
+                                    }
+                                    className="accent-[var(--spock-teal)]"
+                                  />
+                                  <span className="text-[var(--spock-ink-2)]">Open as Draft</span>
+                                </label>
+                                <select
+                                  value={r.maxOpenPrs}
+                                  disabled={savingRepos}
+                                  aria-label="Max concurrent open PRs"
+                                  onChange={(e) =>
+                                    void saveRepoUpdates([
+                                      { repo: r.repo, maxOpenPrs: Number(e.target.value) },
+                                    ])
+                                  }
+                                  className="h-7 px-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[11px] font-mono"
+                                >
+                                  {[1, 2, 3, 5].map((n) => (
+                                    <option key={n} value={n}>
+                                      max {n} PR{n === 1 ? "" : "s"}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
                           </div>
 
                           <div className="p-3 rounded-md border border-rose-200 dark:border-rose-800/60 bg-rose-50/40 dark:bg-rose-950/20 space-y-1.5">
@@ -1691,6 +2292,9 @@ export function Portal() {
                               <LockKeyIcon size={13} className="text-rose-600 dark:text-rose-400" />
                             </div>
                             <div className="text-xs font-semibold">Private GHSA Draft + Portal</div>
+                            <p className="text-[11px] text-[var(--spock-ink-2)] leading-relaxed">
+                              Always fail-closed. Never opened as a public issue or PR.
+                            </p>
                           </div>
                         </div>
                       )}
@@ -1703,222 +2307,188 @@ export function Portal() {
         )}
 
         {/* ================================================================= */}
-        {/* ADVISORIES & PULL REQUESTS: /advisories/:id, /pulls/:id           */}
+        {/* PLAYGROUND: /playground (in-browser spock.wasm)                   */}
         {/* ================================================================= */}
-        {(route.nav === "advisories" || route.nav === "pulls") &&
-          (activeFindingList.length === 0 ? (
-            <main className="flex-1 flex items-center justify-center p-8">
-              <div className="max-w-sm text-center space-y-3">
-                <div className="flex justify-center text-[var(--spock-ink-3)]">
-                  {route.nav === "advisories" ? (
-                    <ShieldCheckIcon size={32} />
-                  ) : (
-                    <GitPullRequestIcon size={32} />
-                  )}
-                </div>
-                <h2 className="font-display text-base font-bold tracking-tight">
-                  {route.nav === "advisories" ? "No security advisories" : "No pull requests yet"}
-                </h2>
-                <p className="text-xs text-[var(--spock-ink-2)] leading-relaxed">
-                  {route.nav === "advisories"
-                    ? "Verified security findings for repositories you maintain will appear privately here."
-                    : "Verified correctness fixes for your connected repositories will appear here as background DST campaigns progress."}
+        {route.nav === "playground" && <PlaygroundView />}
+
+        {/* ================================================================= */}
+        {/* GLOBAL SETTINGS: /settings (user preferences only, zero internal) */}
+        {/* ================================================================= */}
+        {route.nav === "settings" && (
+          <main className="flex-1 overflow-y-auto p-6">
+            <div className="max-w-3xl mx-auto space-y-5">
+              <div className="pb-4 border-b border-[var(--spock-hair)]">
+                <h1 className="font-display text-lg font-bold tracking-tight">Settings</h1>
+                <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
+                  Default DST schedule, fix PR preferences, and GitHub App settings for @
+                  {me.user.login}.
                 </p>
               </div>
-            </main>
-          ) : (
-            <div className="flex-1 flex min-h-0">
-              <div className="w-[320px] shrink-0 border-r border-[var(--spock-hair)] flex flex-col">
-                <div className="h-11 px-3 border-b border-[var(--spock-hair)] flex items-center justify-between">
-                  <span className="text-xs font-semibold">
-                    {route.nav === "advisories" ? "Security Advisories" : "Pull Requests"}
-                  </span>
-                  <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
-                    {activeFindingList.length}
-                  </span>
+
+              <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+                <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 text-xs font-semibold">
+                  Default Repository Preferences
                 </div>
-                <div className="flex-1 overflow-y-auto divide-y divide-[var(--spock-hair)]">
-                  {activeFindingList.map((f) => (
-                    <a
-                      key={f.id}
-                      href={buildPortalUrl(route.basePrefix, route.nav, { itemId: f.id })}
-                      onClick={(e) => handleLinkClick(e, route.nav, { itemId: f.id })}
-                      className={`block p-3 space-y-1 no-underline text-[var(--spock-ink)] ${
-                        selectedFinding?.id === f.id
-                          ? "bg-[var(--spock-sidebar-active)]"
-                          : "hover:bg-[var(--spock-sidebar-hover)]"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                        <span className="inline-flex items-center gap-1.5 min-w-0">
-                          <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-rose-600 text-white">
-                            {severityCode(f.severity)}
-                          </span>
-                          <LangIcon value={f.ecosystem} size={13} />
-                          <span className="truncate font-semibold">{f.repo}</span>
-                        </span>
-                        {f.ghsaId && (
-                          <span className="text-[10px] text-rose-600 dark:text-rose-400">
-                            {f.ghsaId}
-                          </span>
-                        )}
+                <div className="p-4 space-y-4 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-mono text-[var(--spock-ink-3)] block">
+                        Default DST Schedule
+                      </label>
+                      <select
+                        value={userSettings.defaultTrigger}
+                        disabled={savingSettings}
+                        onChange={(e) =>
+                          void saveUserSettings({
+                            defaultTrigger: e.target.value as TriggerMode,
+                          })
+                        }
+                        className="w-full h-9 px-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-mono"
+                      >
+                        <option value="on_push">On push to default branch</option>
+                        <option value="on_release">On release tag</option>
+                        <option value="nightly">Nightly (02:00 UTC)</option>
+                        <option value="manual">Manual only</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-mono text-[var(--spock-ink-3)] block">
+                        Default Time Budget per Run
+                      </label>
+                      <select
+                        value={userSettings.defaultDurationMinutes}
+                        disabled={savingSettings}
+                        onChange={(e) =>
+                          void saveUserSettings({
+                            defaultDurationMinutes: Number(e.target.value),
+                          })
+                        }
+                        className="w-full h-9 px-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-mono"
+                      >
+                        <option value={30}>30 minutes</option>
+                        <option value={60}>1 hour</option>
+                        <option value={120}>2 hours</option>
+                        <option value={240}>4 hours</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-4">
+                    <div>
+                      <div className="font-medium">Auto-open Fix PRs by default</div>
+                      <div className="text-[11px] text-[var(--spock-ink-2)]">
+                        Applies to newly connected repositories for verified correctness bugs.
+                        Security bugs always stay private.
                       </div>
-                      <div className="text-xs font-medium line-clamp-2">{f.title}</div>
-                    </a>
-                  ))}
+                    </div>
+                    <Switch
+                      checked={userSettings.defaultAllowAutoPr}
+                      disabled={savingSettings}
+                      onCheckedChange={(checked) =>
+                        void saveUserSettings({ defaultAllowAutoPr: checked })
+                      }
+                      aria-label="Auto-open Fix PRs by default"
+                    />
+                  </div>
+
+                  <div className="pt-3 border-t border-[var(--spock-hair)] flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <div className="font-medium">Open Fix PRs as Draft</div>
+                      <div className="text-[11px] text-[var(--spock-ink-2)]">
+                        Keep automated PRs in draft mode until CI and maintainer review complete.
+                      </div>
+                    </div>
+                    <Switch
+                      checked={userSettings.defaultPrAsDraft}
+                      disabled={savingSettings}
+                      onCheckedChange={(checked) =>
+                        void saveUserSettings({ defaultPrAsDraft: checked })
+                      }
+                      aria-label="Open Fix PRs as Draft"
+                    />
+                  </div>
+
+                  <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-4">
+                    <div>
+                      <div className="font-medium">Max concurrent open PRs per repository</div>
+                      <div className="text-[11px] text-[var(--spock-ink-2)]">
+                        Limits how many automated fix PRs Spock keeps open at once on a repo.
+                      </div>
+                    </div>
+                    <select
+                      value={userSettings.defaultMaxOpenPrs}
+                      disabled={savingSettings}
+                      onChange={(e) =>
+                        void saveUserSettings({ defaultMaxOpenPrs: Number(e.target.value) })
+                      }
+                      className="h-8 px-2 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-mono"
+                    >
+                      {[1, 2, 3, 5].map((n) => (
+                        <option key={n} value={n}>
+                          {n} PR{n === 1 ? "" : "s"}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
               </div>
 
-              {selectedFinding && (
-                <div className="flex-1 flex flex-col min-w-0">
-                  <div className="px-5 py-3.5 border-b border-[var(--spock-hair)] space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 font-mono text-xs">
-                        <LangIcon value={selectedFinding.ecosystem} size={15} />
-                        <span className="font-semibold">{selectedFinding.repo}</span>
-                        {selectedFinding.ghsaId && (
-                          <span className="px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px]">
-                            {selectedFinding.ghsaId}
-                          </span>
-                        )}
-                        {selectedFinding.prUrl && (
-                          <a
-                            href={selectedFinding.prUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] hover:underline"
-                          >
-                            PR #{selectedFinding.githubPrNumber ?? ""}
-                          </a>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => copyText("finding-url", window.location.href)}
-                        >
-                          {copiedKey === "finding-url" ? (
-                            <CheckIcon size={12} />
-                          ) : (
-                            <LinkSimpleIcon size={12} />
-                          )}
-                          <span>{copiedKey === "finding-url" ? "Copied link" : "Share"}</span>
-                        </Button>
-                        {route.nav === "advisories" && (
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            onClick={() => void acknowledgeAdvisory(selectedFinding.id)}
-                          >
-                            <CheckIcon size={13} />
-                            <span>Acknowledge</span>
-                          </Button>
-                        )}
+              <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+                <div className="px-4 py-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/60 text-xs font-semibold">
+                  GitHub App & Appearance
+                </div>
+                <div className="p-4 space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="font-medium">GitHub App Installation</div>
+                      <div className="text-[11px] text-[var(--spock-ink-2)]">
+                        Grant repository access for private repo scans, Private GHSA drafts, and
+                        draft Fix PRs.
                       </div>
                     </div>
-                    <h2 className="font-display text-base font-bold">{selectedFinding.title}</h2>
+                    <a
+                      href={installUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-medium text-[var(--spock-ink)] hover:bg-[var(--spock-sidebar-hover)] no-underline"
+                    >
+                      <GithubLogoIcon size={14} weight="fill" />
+                      <span>Configure on GitHub</span>
+                    </a>
                   </div>
 
-                  <div className="h-9 px-5 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 flex items-center gap-4 text-xs">
-                    {(
-                      [
-                        ["report", "Report", FileTextIcon],
-                        ["diff", "Patch Diff", GitDiffIcon],
-                        ["reproduce", "Reproduce & Clone", TerminalWindowIcon],
-                      ] as const
-                    ).map(([id, label, Icon]) => (
-                      <a
-                        key={id}
-                        href={buildPortalUrl(route.basePrefix, route.nav, {
-                          itemId: selectedFinding.id,
-                          tab: id,
-                        })}
-                        onClick={(e) =>
-                          handleLinkClick(e, route.nav, {
-                            itemId: selectedFinding.id,
-                            tab: id,
-                          })
-                        }
-                        className={`h-full inline-flex items-center gap-1.5 border-b-2 no-underline ${
-                          route.tab === id
-                            ? "border-[var(--spock-teal)] text-[var(--spock-ink)] font-semibold"
-                            : "border-transparent text-[var(--spock-ink-2)]"
-                        }`}
-                      >
-                        <Icon size={13} />
-                        <span>{label}</span>
-                      </a>
-                    ))}
-                  </div>
-
-                  <div className="flex-1 overflow-y-auto p-5">
-                    {route.tab === "report" && (
-                      <MarkdownView
-                        content={detail?.report_md || selectedFinding.summary || ""}
-                        defaultCodeLang={selectedFinding.ecosystem}
-                      />
-                    )}
-                    {route.tab === "diff" && (
-                      <DiffViewer
-                        patch={`${detail?.repro_patch ?? ""}\n${detail?.fix_patch ?? ""}`}
-                        fallbackLang={selectedFinding.ecosystem}
-                      />
-                    )}
-                    {route.tab === "reproduce" && (
-                      <div className="max-w-3xl space-y-4 text-xs">
-                        {reproInfo?.cloneUrl && (
-                          <div className="p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 space-y-2">
-                            <div className="flex items-center justify-between">
-                              <span className="font-semibold flex items-center gap-1.5">
-                                <ClockIcon size={13} />
-                                <span>Read-Only Verified Repository (15m token)</span>
-                              </span>
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                onClick={() => copyText("clone", `git clone ${reproInfo.cloneUrl}`)}
-                              >
-                                {copiedKey === "clone" ? (
-                                  <CheckIcon size={12} />
-                                ) : (
-                                  <CopyIcon size={12} />
-                                )}
-                                <span>{copiedKey === "clone" ? "Copied" : "Copy clone"}</span>
-                              </Button>
-                            </div>
-                            <pre className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] font-mono text-[11px] overflow-x-auto">
-                              git clone {reproInfo.cloneUrl}
-                            </pre>
-                          </div>
-                        )}
-                        <div className="p-3.5 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 space-y-2">
-                          <div className="flex items-center justify-between">
-                            <span className="font-semibold">Native Reproducer Command</span>
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => copyText("cmd", selectedFinding.reproCmd)}
-                            >
-                              {copiedKey === "cmd" ? (
-                                <CheckIcon size={12} />
-                              ) : (
-                                <CopyIcon size={12} />
-                              )}
-                              <span>{copiedKey === "cmd" ? "Copied" : "Copy"}</span>
-                            </Button>
-                          </div>
-                          <pre className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] font-mono text-[11px] overflow-x-auto">
-                            {selectedFinding.reproCmd}
-                          </pre>
-                        </div>
+                  <div className="pt-3 border-t border-[var(--spock-hair)] flex items-center justify-between gap-3">
+                    <div>
+                      <div className="font-medium">Appearance</div>
+                      <div className="text-[11px] text-[var(--spock-ink-2)]">
+                        Switch between light and dark themes.
                       </div>
-                    )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant={mode === "light" ? "primary" : "secondary"}
+                        size="sm"
+                        onClick={() => setMode("light")}
+                      >
+                        <SunIcon size={12} />
+                        <span>Light</span>
+                      </Button>
+                      <Button
+                        variant={mode === "dark" ? "primary" : "secondary"}
+                        size="sm"
+                        onClick={() => setMode("dark")}
+                      >
+                        <MoonIcon size={12} />
+                        <span>Dark</span>
+                      </Button>
+                    </div>
                   </div>
                 </div>
-              )}
+              </div>
             </div>
-          ))}
+          </main>
+        )}
       </div>
     </div>
   );

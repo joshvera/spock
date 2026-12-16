@@ -1737,13 +1737,13 @@ app.get("/portal/api/me", async (c) => {
   }
   const { session } = resolved;
   const allowedSet = new Set(session.maintainedRepos.map((r) => r.repo.toLowerCase()));
-  const saved = await storage.listConnectedRepos(allowedSet);
-  const savedByKey = new Map(saved.map((r) => [r.repo.toLowerCase(), r]));
-
-  const [allFindings, allCampaigns] = await Promise.all([
+  const [saved, allFindings, allCampaigns, userSettings] = await Promise.all([
+    storage.listConnectedRepos(allowedSet),
     storage.listFindings({ limit: 200 }),
     storage.listCampaigns(100),
+    storage.getPortalUserSettings(session.githubUserId),
   ]);
+  const savedByKey = new Map(saved.map((r) => [r.repo.toLowerCase(), r]));
 
   // Strict repo-ACL isolation: ONLY verified findings for repos the GitHub user maintains.
   const scopedFindings = allFindings.filter(
@@ -1774,10 +1774,11 @@ app.get("/portal/api/me", async (c) => {
       connected: cfg?.connected ?? false,
       pvrEnabled: m.pvrEnabled || Boolean(cfg?.pvrEnabled),
       hasSecurityMd: m.hasSecurityMd || Boolean(cfg?.hasSecurityMd),
-      trigger: cfg?.trigger ?? "on_push",
-      allowAutoPr: cfg?.allowAutoPr ?? false,
-      prAsDraft: cfg?.prAsDraft ?? true,
-      maxOpenPrs: cfg?.maxOpenPrs ?? 2,
+      trigger: cfg?.trigger ?? userSettings.defaultTrigger,
+      durationMinutes: cfg?.durationMinutes ?? userSettings.defaultDurationMinutes,
+      allowAutoPr: cfg?.allowAutoPr ?? userSettings.defaultAllowAutoPr,
+      prAsDraft: cfg?.prAsDraft ?? userSettings.defaultPrAsDraft,
+      maxOpenPrs: cfg?.maxOpenPrs ?? userSettings.defaultMaxOpenPrs,
       defaultBranch: m.defaultBranch,
       updatedAt: m.updatedAt,
       hasAdvisory: advisoryRepos.has(m.repo.toLowerCase()),
@@ -1827,7 +1828,9 @@ app.get("/portal/api/me", async (c) => {
       email: session.email,
     },
     install_url: portalInstallUrl(c.env),
+    settings: userSettings,
     repos,
+    findings: scopedFindings,
     advisories,
     pullRequests,
     campaigns: scopedCampaigns,
@@ -1835,11 +1838,48 @@ app.get("/portal/api/me", async (c) => {
   });
 });
 
+app.put("/portal/api/settings", async (c) => {
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const resolved = await resolvePortalSession(c, storage);
+  if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  let body: {
+    defaultTrigger?: RepoTriggerMode;
+    defaultDurationMinutes?: number;
+    defaultAllowAutoPr?: boolean;
+    defaultPrAsDraft?: boolean;
+    defaultMaxOpenPrs?: number;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const updated = await storage.putPortalUserSettings(resolved.session.githubUserId, {
+    ...(body.defaultTrigger && VALID_REPO_TRIGGERS.has(body.defaultTrigger)
+      ? { defaultTrigger: body.defaultTrigger }
+      : {}),
+    ...(typeof body.defaultDurationMinutes === "number"
+      ? { defaultDurationMinutes: body.defaultDurationMinutes }
+      : {}),
+    ...(typeof body.defaultAllowAutoPr === "boolean"
+      ? { defaultAllowAutoPr: body.defaultAllowAutoPr }
+      : {}),
+    ...(typeof body.defaultPrAsDraft === "boolean"
+      ? { defaultPrAsDraft: body.defaultPrAsDraft }
+      : {}),
+    ...(typeof body.defaultMaxOpenPrs === "number"
+      ? { defaultMaxOpenPrs: body.defaultMaxOpenPrs }
+      : {}),
+  });
+  return c.json({ settings: updated });
+});
+
 app.put("/portal/api/repos", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
   const { session } = resolved;
+  const userSettings = await storage.getPortalUserSettings(session.githubUserId);
   const allowedByKey = new Map(session.maintainedRepos.map((r) => [r.repo.toLowerCase(), r]));
 
   let body: {
@@ -1847,6 +1887,7 @@ app.put("/portal/api/repos", async (c) => {
       repo: string;
       connected?: boolean;
       trigger?: RepoTriggerMode;
+      durationMinutes?: number;
       allowAutoPr?: boolean;
       prAsDraft?: boolean;
       maxOpenPrs?: number;
@@ -1868,7 +1909,11 @@ app.put("/portal/api/repos", async (c) => {
     const trigger: RepoTriggerMode =
       u.trigger && VALID_REPO_TRIGGERS.has(u.trigger)
         ? u.trigger
-        : (prev?.trigger ?? "on_push");
+        : (prev?.trigger ?? userSettings.defaultTrigger);
+    const durationMinutes =
+      typeof u.durationMinutes === "number" && Number.isFinite(u.durationMinutes)
+        ? Math.max(15, Math.min(240, Math.round(u.durationMinutes)))
+        : (prev?.durationMinutes ?? userSettings.defaultDurationMinutes);
     const rec = await storage.upsertConnectedRepo({
       repo: maintained.repo,
       org: maintained.org,
@@ -1880,12 +1925,19 @@ app.put("/portal/api/repos", async (c) => {
       pvrEnabled: maintained.pvrEnabled,
       hasSecurityMd: maintained.hasSecurityMd,
       trigger,
-      allowAutoPr: typeof u.allowAutoPr === "boolean" ? u.allowAutoPr : (prev?.allowAutoPr ?? false),
-      prAsDraft: typeof u.prAsDraft === "boolean" ? u.prAsDraft : (prev?.prAsDraft ?? true),
+      durationMinutes,
+      allowAutoPr:
+        typeof u.allowAutoPr === "boolean"
+          ? u.allowAutoPr
+          : (prev?.allowAutoPr ?? userSettings.defaultAllowAutoPr),
+      prAsDraft:
+        typeof u.prAsDraft === "boolean"
+          ? u.prAsDraft
+          : (prev?.prAsDraft ?? userSettings.defaultPrAsDraft),
       maxOpenPrs:
         typeof u.maxOpenPrs === "number" && Number.isInteger(u.maxOpenPrs)
-          ? Math.max(1, Math.min(10, u.maxOpenPrs))
-          : (prev?.maxOpenPrs ?? 2),
+          ? Math.max(1, Math.min(5, u.maxOpenPrs))
+          : (prev?.maxOpenPrs ?? userSettings.defaultMaxOpenPrs),
       connectedBy: session.login,
       updatedAt: Date.now(),
     });
@@ -1964,11 +2016,15 @@ app.post("/portal/api/repos/scan", async (c) => {
     return c.json({ error: `invalid HEAD sha returned for ${maintained.repo}@${branch}` }, 502);
   }
 
-  const defaults = await storage.getCampaignDefaults();
+  const [defaults, userSettings] = await Promise.all([
+    storage.getCampaignDefaults(),
+    storage.getPortalUserSettings(resolved.session.githubUserId),
+  ]);
+  const fallbackMins = existingRecord.durationMinutes ?? userSettings.defaultDurationMinutes ?? 60;
   const requestedMins =
     typeof body.duration_minutes === "number" && Number.isFinite(body.duration_minutes)
-      ? Math.max(10, Math.min(240, Math.round(body.duration_minutes)))
-      : 60;
+      ? Math.max(15, Math.min(240, Math.round(body.duration_minutes)))
+      : fallbackMins;
   const durationMs = requestedMins * 60_000;
   const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
   const actor = `github:${resolved.session.login}`;
@@ -2067,17 +2123,59 @@ app.get("/portal/api/campaigns/:id", async (c) => {
       const s = (await statusResp.json().catch(() => null)) as {
         state?: Record<string, unknown>;
       } | null;
-      agentState = s?.state ?? null;
+      const raw = s?.state ?? null;
+      if (raw) {
+        // Expose only user-facing DST progress; never leak internal control-plane model/token/cost metrics.
+        agentState = {
+          status: raw.status,
+          iteration: raw.iteration,
+          maxIterations: raw.maxIterations,
+          containerMs: raw.containerMs,
+          startedAt: raw.startedAt,
+          updatedAt: raw.updatedAt,
+          finishedAt: raw.finishedAt,
+          durationMs: raw.durationMs,
+          findingsSubmitted: raw.findingsSubmitted,
+          findingsVerified: raw.findingsVerified,
+          ...(typeof raw.summary === "string" ? { summary: raw.summary } : {}),
+          ...(typeof raw.lastError === "string" ? { lastError: raw.lastError } : {}),
+        };
+      }
     }
     if (logsResp?.ok) {
       const l = (await logsResp.json().catch(() => null)) as {
         logs?: Array<Record<string, unknown>>;
       } | null;
-      logs = Array.isArray(l?.logs) ? l.logs : [];
+      const rawLogs = Array.isArray(l?.logs) ? l.logs : [];
+      logs = rawLogs.map((entry) => ({
+        seq: entry.seq,
+        ts: entry.ts,
+        kind: entry.kind,
+        tool: entry.tool,
+        message: entry.message,
+        summary: entry.summary,
+        text: entry.text,
+      }));
     }
   }
 
-  return c.json({ campaign, findings, agent: agentState, logs });
+  return c.json({
+    campaign: {
+      id: campaign.id,
+      repo: campaign.repo,
+      baseSha: campaign.baseSha,
+      ecosystem: campaign.ecosystem ?? "unknown",
+      status: campaign.status,
+      createdAt: campaign.createdAt,
+      updatedAt: campaign.updatedAt,
+      durationMs: campaign.durationMs,
+      startedBy: campaign.startedBy ?? campaign.user,
+      notes: campaign.notes,
+    },
+    findings,
+    agent: agentState,
+    logs,
+  });
 });
 
 app.post("/portal/api/campaigns/:id/:action", async (c) => {
