@@ -58,7 +58,7 @@ enum CloudCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Join this machine as a private Spock Cloud compute node over outbound WSS (zero open ports).
+    /// Join this machine as a private Spock Cloud compute node via background `spock daemon`.
     Join {
         /// Spock Cloud base URL (defaults to saved `spock cloud login` endpoint).
         url: Option<String>,
@@ -77,7 +77,12 @@ enum CloudCommand {
         /// Extra capability tags (repeatable).
         #[arg(long = "tag", value_name = "TAG")]
         tags: Vec<String>,
+        /// Stay attached in the foreground instead of running inside background `spock daemon`.
+        #[arg(long)]
+        foreground: bool,
     },
+    /// Disconnect this machine from Spock Cloud compute nodes (keeps CLI login).
+    Leave,
     /// Connect to a `spock cloud` Worker or join a P2P `spock daemon` mesh peer.
     Connect {
         /// Base URL of a `spock cloud` Worker (e.g. `https://spock.example.com`) or a P2P `spock daemon` peer (e.g. `http://192.168.0.98:7420`).
@@ -284,7 +289,7 @@ pub(crate) enum AuthMode {
     None,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct CloudConfig {
     pub(crate) endpoint: String,
     #[serde(default)]
@@ -295,6 +300,16 @@ pub(crate) struct CloudConfig {
     pub(crate) user: Option<String>,
     #[serde(default)]
     pub(crate) default: bool,
+    #[serde(default)]
+    pub(crate) node_joined: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) node_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) node_slots: Option<u32>,
+    #[serde(default)]
+    pub(crate) node_docker: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) node_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,9 +526,10 @@ pub fn run(args: CloudArgs) -> ExitCode {
             run_login(url, name, no_browser, default, json)
         }
         CloudCommand::Logout { json } => run_disconnect(json),
-        CloudCommand::Join { url, token, name, slots, docker, tags } => {
-            run_join(url, token, name, slots, docker, tags)
+        CloudCommand::Join { url, token, name, slots, docker, tags, foreground } => {
+            run_join(url, token, name, slots, docker, tags, foreground)
         }
+        CloudCommand::Leave => run_leave(),
         CloudCommand::Connect {
             url,
             token,
@@ -662,7 +678,14 @@ fn run_connect(
         AuthMode::None
     };
 
-    let mut cfg = CloudConfig { endpoint, auth_mode, token: explicit_token, user: None, default };
+    let mut cfg = CloudConfig {
+        endpoint,
+        auth_mode,
+        token: explicit_token,
+        user: None,
+        default,
+        ..Default::default()
+    };
     let mut client = CloudClient::new(&cfg);
 
     let health = if use_access {
@@ -911,6 +934,11 @@ fn run_login(
                 token: Some(token),
                 user: user.clone(),
                 default: make_default,
+                node_joined: false,
+                node_name: None,
+                node_slots: None,
+                node_docker: false,
+                node_tags: Vec::new(),
             };
             let path = match save_config(&cfg) {
                 Ok(p) => p,
@@ -945,6 +973,50 @@ fn run_login(
     }
 }
 
+pub(crate) fn load_saved_node_options() -> Option<crate::cloud_node::JoinNodeOptions> {
+    let cfg = load_config().ok().flatten()?;
+    if !cfg.node_joined {
+        return None;
+    }
+    let token = cfg.token.filter(|t| !t.trim().is_empty())?;
+    let host = cfg.node_name.filter(|s| !s.trim().is_empty()).unwrap_or_else(default_hostname);
+    let node_id: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let default_slots = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
+    Some(crate::cloud_node::JoinNodeOptions {
+        endpoint: cfg.endpoint,
+        token,
+        node_id,
+        name: host,
+        slots: cfg.node_slots.unwrap_or(default_slots).max(1),
+        docker_sandbox: cfg.node_docker,
+        tags: cfg.node_tags,
+    })
+}
+
+fn restart_background_daemon() -> Result<(u32, PathBuf), String> {
+    use spock_cli::daemon::{client::Client, default_socket_path, protocol::PingInfo};
+    let socket = default_socket_path();
+    if let Ok(mut existing) = Client::connect(Some(&socket)) {
+        let _: Result<serde_json::Value, _> = existing.call("shutdown", &serde_json::json!({}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && Client::connect(Some(&socket)).is_ok() {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    let mut client = Client::connect_or_start(Some(&socket))?;
+    let ping: PingInfo = client.call("ping", &serde_json::json!({}))?;
+    Ok((ping.pid, socket))
+}
+
 fn run_join(
     url: Option<String>,
     token: Option<String>,
@@ -952,6 +1024,7 @@ fn run_join(
     slots: Option<u32>,
     docker: bool,
     tags: Vec<String>,
+    foreground: bool,
 ) -> ExitCode {
     let saved = load_config().ok().flatten();
     let endpoint = match url {
@@ -969,7 +1042,7 @@ fn run_join(
     };
     let bearer = token
         .or_else(|| std::env::var("SPOCK_CLOUD_TOKEN").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(|| saved.and_then(|c| c.token));
+        .or_else(|| saved.as_ref().and_then(|c| c.token.clone()));
     let Some(bearer) = bearer else {
         emit_error(
             false,
@@ -977,30 +1050,111 @@ fn run_join(
         );
         return ExitCode::from(1);
     };
-    let host = name.unwrap_or_else(default_hostname);
+    let host = name
+        .or_else(|| saved.as_ref().and_then(|c| c.node_name.clone()))
+        .unwrap_or_else(default_hostname);
     let node_id: String = host
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     let default_slots = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(4);
-    let opts = crate::cloud_node::JoinNodeOptions {
-        endpoint,
-        token: bearer,
-        node_id,
-        name: host,
-        slots: slots.unwrap_or(default_slots).max(1),
-        docker_sandbox: docker,
-        tags,
+    let effective_slots =
+        slots.or_else(|| saved.as_ref().and_then(|c| c.node_slots)).unwrap_or(default_slots).max(1);
+
+    if foreground {
+        let opts = crate::cloud_node::JoinNodeOptions {
+            endpoint,
+            token: bearer,
+            node_id,
+            name: host,
+            slots: effective_slots,
+            docker_sandbox: docker,
+            tags,
+        };
+        return match crate::cloud_node::run_node_connector(opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                emit_error(false, &e);
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    // Default: persist node join config and run inside background `spock daemon`.
+    let next_cfg = CloudConfig {
+        endpoint: endpoint.clone(),
+        auth_mode: AuthMode::Bearer,
+        token: Some(bearer),
+        user: saved.as_ref().and_then(|c| c.user.clone()),
+        default: saved.as_ref().is_some_and(|c| c.default),
+        node_joined: true,
+        node_name: Some(host.clone()),
+        node_slots: Some(effective_slots),
+        node_docker: docker,
+        node_tags: tags,
     };
-    match crate::cloud_node::run_node_connector(opts) {
-        Ok(()) => ExitCode::SUCCESS,
+    if let Err(e) = save_config(&next_cfg) {
+        emit_error(false, &e);
+        return ExitCode::from(1);
+    }
+
+    match restart_background_daemon() {
+        Ok((pid, socket)) => {
+            let term = crate::ui::Term::stdout();
+            term.check_line(&format!(
+                "Joined {} as {} via {} {}",
+                term.bold(&endpoint),
+                term.cyan(&host),
+                term.bold("spock daemon"),
+                term.dim(&format!("(pid {pid})")),
+            ));
+            term.kv(
+                "compute",
+                &format!(
+                    "{effective_slots} slots ({})",
+                    if docker { "docker --network=none" } else { "local sandbox" }
+                ),
+            );
+            term.kv("socket", &socket.display().to_string());
+            term.kv("manage", "spock daemon status  |  spock cloud leave");
+            ExitCode::SUCCESS
+        }
         Err(e) => {
-            emit_error(false, &e);
+            emit_error(false, &format!("failed to start spock daemon: {e}"));
             ExitCode::from(1)
         }
     }
+}
+
+fn run_leave() -> ExitCode {
+    let saved = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            println!("spock cloud: not joined");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            emit_error(false, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let next_cfg = CloudConfig { node_joined: false, ..saved };
+    if let Err(e) = save_config(&next_cfg) {
+        emit_error(false, &e);
+        return ExitCode::from(1);
+    }
+    let _ = restart_background_daemon();
+    let term = crate::ui::Term::stdout();
+    term.check_line("Disconnected compute node from Spock Cloud (spock daemon reloaded)");
+    ExitCode::SUCCESS
 }
 
 fn run_status(as_json: bool) -> ExitCode {
@@ -1375,6 +1529,7 @@ fn run_mesh_join(
         token: Some(cluster_token),
         user: updated_mesh.node_id.clone(),
         default,
+        ..Default::default()
     };
     let mut local_client = CloudClient::new(&probe_cfg);
 
@@ -1460,6 +1615,7 @@ fn load_cluster_or_mesh_config() -> Result<Option<CloudConfig>, String> {
             token: Some(mcfg.token),
             user: mcfg.node_id,
             default: false,
+            ..Default::default()
         }));
     }
     Ok(None)

@@ -275,6 +275,19 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             } else {
                 None
             };
+            let _cloud_node_thread = if !stdio {
+                crate::cloud_cmd::load_saved_node_options().map(|node_opts| {
+                    std::thread::Builder::new()
+                        .name("spock-cloud-node".into())
+                        .spawn(move || {
+                            if let Err(err) = crate::cloud_node::run_node_connector(node_opts) {
+                                eprintln!("spock daemon cloud node error: {err}");
+                            }
+                        })
+                })
+            } else {
+                None
+            };
             let opts = ServeOptions {
                 socket,
                 idle_timeout_secs: idle_secs,
