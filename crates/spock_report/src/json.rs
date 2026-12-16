@@ -26,6 +26,13 @@ pub struct TraceCoverage {
     pub spec_fields: Vec<String>,
     pub missing_fields: Vec<String>,
     pub stutters: usize,
+    /// Terminal-state completion status across all surviving final candidate states when the
+    /// model declares a `terminal` predicate and the trace matched (issue #50).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<trace::TerminalStatus>,
+    /// Whether the trace ended with an explicit `{"end": true}` marker (issue #60).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<bool>,
 }
 
 impl TraceCoverage {
@@ -66,7 +73,21 @@ impl TraceCoverage {
             spec_fields,
             missing_fields,
             stutters,
+            terminal: None,
+            ended: None,
         }
+    }
+
+    /// Attaches terminal-state completion metadata from a trace report (issue #50).
+    pub fn with_terminal(mut self, terminal: Option<trace::TerminalStatus>) -> Self {
+        self.terminal = terminal;
+        self
+    }
+
+    /// Attaches end-marker presence metadata from a parsed trace (issue #60).
+    pub fn with_ended(mut self, ended: bool) -> Self {
+        self.ended = Some(ended);
+        self
     }
 
     /// Like [`TraceCoverage::of`], but restricts observed fields to the trace events actually
@@ -107,6 +128,8 @@ impl TraceCoverage {
             spec_fields,
             missing_fields,
             stutters,
+            terminal: None,
+            ended: None,
         }
     }
 }

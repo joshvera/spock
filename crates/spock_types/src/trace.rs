@@ -40,17 +40,35 @@ use spock_syntax::{
     parse_changes, parse_expr, parse_path,
 };
 
+/// A parsed trace together with framing metadata (such as whether it ended with `{"end": true}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTrace {
+    pub trace: Trace,
+    /// `true` when the trace ended with an explicit `{"end": true}` marker line (issue #60).
+    pub ended: bool,
+}
+
 /// The trace `text`, of the file at `path`, read against `program`'s model.
 pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Diagnostic>> {
+    trace_with_meta(program, path, text).map(|parsed| parsed.trace)
+}
+
+/// Like [`trace`], also reporting whether the trace ended with an explicit `{"end": true}` marker.
+pub fn trace_with_meta(
+    program: &Program,
+    path: &str,
+    text: &str,
+) -> Result<ParsedTrace, Vec<Diagnostic>> {
     let reader = Reader::new(program);
     let lines = lines(text);
     let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
-    let read = if json { reader.json(&lines) } else { reader.spock(&lines) };
+    let read =
+        if json { reader.json(&lines) } else { reader.spock(&lines).map(|events| (events, false)) };
     let errors = match read {
-        Ok(events) if events.is_empty() => {
+        Ok((events, _)) if events.is_empty() => {
             vec![Diagnostic::new(Span::new(0, text.len()), "the trace has no states")]
         }
-        Ok(events) => return Ok(Trace { events }),
+        Ok((events, ended)) => return Ok(ParsedTrace { trace: Trace { events }, ended }),
         Err(errors) => errors,
     };
     Err(errors.into_iter().map(|d| d.in_file(path)).collect())
@@ -705,20 +723,41 @@ impl<'p> Reader<'p> {
     }
 
     /// A trace of JSON lines.
-    fn json(&self, lines: &[Line]) -> Result<Vec<Event>, Vec<Diagnostic>> {
+    fn json(&self, lines: &[Line]) -> Result<(Vec<Event>, bool), Vec<Diagnostic>> {
         let mut events = Vec::new();
         let mut errors = Vec::new();
+        let mut ended = false;
         for line in lines.iter().filter(|l| !l.ignored()) {
+            if ended {
+                errors.push(Diagnostic::new(
+                    line.span(),
+                    "trace event after end marker (`{\"end\": true}`)",
+                ));
+                continue;
+            }
             let first = events.is_empty();
-            match self.json_line(line, first) {
-                Ok(event) => events.push(event),
+            match self.json_line_or_end(line, first) {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => ended = true,
                 Err(e) => errors.push(e),
             }
         }
-        if errors.is_empty() { Ok(events) } else { Err(errors) }
+        if errors.is_empty() { Ok((events, ended)) } else { Err(errors) }
     }
 
     fn json_line(&self, line: &Line, first: bool) -> R<Event> {
+        match self.json_line_or_end(line, first)? {
+            Some(event) => Ok(event),
+            None => Err(Diagnostic::new(
+                line.span(),
+                "end marker (`{\"end\": true}`) is not a trace event",
+            )),
+        }
+    }
+
+    /// Parses one JSON trace line, returning `Ok(None)` for the explicit end marker
+    /// `{"end": true}` (issue #60).
+    fn json_line_or_end(&self, line: &Line, first: bool) -> R<Option<Event>> {
         let span = line.span();
         let fail = |m: String| Diagnostic::new(span, m);
         let object =
@@ -737,6 +776,17 @@ impl<'p> Reader<'p> {
                     fail(format!("expected a JSON object on each line: {detail}"))
                 }
             })?;
+        if let Some((_, end_val)) = object.iter().find(|(key, _)| key == "end") {
+            if object.len() > 1 {
+                return Err(fail(
+                    "`end` cannot be combined with `action`, `args`, or `state`".to_owned(),
+                ));
+            }
+            return match end_val {
+                RawJson::Bool(true) => Ok(None),
+                _ => Err(fail("`end` must be `true`".to_owned())),
+            };
+        }
         for (key, _) in &object {
             if !["action", "args", "state"].contains(&key.as_str()) {
                 let message = format!("a line has `action`, `args` and `state`, not `{key}`");
@@ -800,7 +850,7 @@ impl<'p> Reader<'p> {
             }
             Some(_) => return Err(fail("`state` is an object of fields".to_owned())),
         }
-        Ok(event)
+        Ok(Some(event))
     }
 
     /// The path a key of a JSON state names: a field, `x`, or a path, `pc[a]`.

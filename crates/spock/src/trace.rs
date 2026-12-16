@@ -19,7 +19,9 @@ use spock_cli::daemon::{
     default_socket_path,
     protocol::{TraceCheckParams, TraceCheckResult, TraceGenParams, TraceGenResult},
 };
-use spock_engine::trace::{GenerateOptions, GenerateStrategy, Options, Outcome, Session};
+use spock_engine::trace::{
+    GenerateOptions, GenerateStrategy, Options, Outcome, Session, TerminalStatus,
+};
 use spock_report::{Sources, TraceFile, json as report_json, json::TraceCoverage};
 
 use crate::{SPEC_ERROR, in_color, load_with_root, location};
@@ -87,6 +89,12 @@ pub struct TraceCheckArgs {
     /// Fail if pure-stutter observations exceed N.
     #[arg(long, value_name = "N")]
     max_stutters: Option<usize>,
+    /// Fail (exit 16) unless every surviving final candidate state satisfies the model's `terminal` predicate.
+    #[arg(long)]
+    require_terminal: bool,
+    /// Fail (exit 16) unless the trace ends with an explicit `{"end": true}` marker line.
+    #[arg(long)]
+    complete: bool,
     /// Submit to `spock daemon` (auto-starting it if not running) for warm JIT reuse.
     #[arg(long)]
     daemon: bool,
@@ -215,7 +223,7 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
 
     // Use `spock daemon` automatically if already running (or auto-start if `--daemon`), unless
     // `--no-daemon` or using local-only options not yet forwarded by the daemon RPC.
-    if !args.no_daemon && args.max_hidden.is_none() {
+    if !args.no_daemon && args.max_hidden.is_none() && !args.require_terminal && !args.complete {
         let socket = args.socket.clone().unwrap_or_else(default_socket_path);
         let client_opt = if args.daemon {
             match Client::connect_or_start(Some(&socket)) {
@@ -275,14 +283,15 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         Ok(loaded) => loaded,
         Err(not) => return cannot(&not.message, not.location, &not.text),
     };
-    let trace = match spock_types::trace(&program, path, &text) {
-        Ok(trace) => trace,
+    let parsed = match spock_types::trace_with_meta(&program, path, &text) {
+        Ok(parsed) => parsed,
         Err(diagnostics) => {
             let out = spock_report::diagnostics(&diagnostics, path, &text, color);
             let first = &diagnostics[0];
             return cannot(&first.message, Some(location(path, &text, first.span)), &out);
         }
     };
+    let trace = parsed.trace;
     let defaults = Options::default();
     let options = Options {
         max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
@@ -296,9 +305,16 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         | Outcome::Diverges { behavior, .. }
         | Outcome::Error { behavior, .. } => behavior,
     };
-    let coverage = Some(TraceCoverage::of(&program, &trace, behavior));
+    let mut cov = TraceCoverage::of(&program, &trace, behavior).with_terminal(report.terminal);
+    if parsed.ended || args.complete {
+        cov = cov.with_ended(parsed.ended);
+    }
+    let coverage = Some(cov);
+    let last_line = trace.events.last().map(|e| e.line).unwrap_or(1);
     let coverage_errors = if matches!(report.outcome, Outcome::Matches { .. }) {
-        coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, &args))
+        coverage.as_ref().map_or_else(Vec::new, |cov| {
+            check_coverage_gates(cov, &args, report.terminal, parsed.ended, last_line)
+        })
     } else {
         Vec::new()
     };
@@ -556,7 +572,13 @@ fn action_matches(observed: &[String], req: &str) -> bool {
     observed.iter().any(|name| name.ends_with(&suffix))
 }
 
-fn check_coverage_gates(cov: &TraceCoverage, args: &TraceCheckArgs) -> Vec<String> {
+fn check_coverage_gates(
+    cov: &TraceCoverage,
+    args: &TraceCheckArgs,
+    terminal: Option<TerminalStatus>,
+    ended: bool,
+    last_line: u32,
+) -> Vec<String> {
     let mut errors = Vec::new();
     let mut missing_actions = Vec::new();
     if args.require_all_actions {
@@ -606,6 +628,30 @@ fn check_coverage_gates(cov: &TraceCoverage, args: &TraceCheckArgs) -> Vec<Strin
         && cov.stutters > max
     {
         errors.push(format!("stutters {} exceeded --max-stutters {max}", cov.stutters));
+    }
+
+    if args.require_terminal {
+        match terminal {
+            None => errors.push(
+                "--require-terminal requires the model to declare a `terminal` predicate"
+                    .to_owned(),
+            ),
+            Some(TerminalStatus::All { .. }) => {}
+            Some(TerminalStatus::None { total }) => errors.push(format!(
+                "final state did not reach terminal predicate (prefix only; 0 of {total} \
+                 candidate state(s) terminal)"
+            )),
+            Some(TerminalStatus::Some { terminal: term, total }) => errors.push(format!(
+                "terminal completion is ambiguous: {term} of {total} final candidate states \
+                 satisfy `terminal` (log more of the final state to establish completion)"
+            )),
+        }
+    }
+
+    if args.complete && !ended {
+        errors.push(format!(
+            "line {last_line}: trace ended without an end marker (`{{\"end\": true}}`)"
+        ));
     }
     errors
 }

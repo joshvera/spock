@@ -158,6 +158,19 @@ pub struct SessionMark {
     most: usize,
 }
 
+/// Whether the surviving candidate states after the last matched event satisfy the model's
+/// `terminal` predicate (issue #50).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalStatus {
+    /// Every surviving final candidate state satisfies `terminal` (established completion).
+    All { total: u32 },
+    /// Some surviving final candidate states satisfy `terminal` and others do not (ambiguous).
+    Some { terminal: u32, total: u32 },
+    /// No surviving final candidate state satisfies `terminal` (prefix only).
+    None { total: u32 },
+}
+
 /// What checking a trace found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
@@ -170,6 +183,10 @@ pub struct Report {
     pub generated: u64,
     pub elapsed: Duration,
     pub outcome: Outcome,
+    /// Terminal-state completion status across all surviving final candidate states when the
+    /// trace matches and the model declares a `terminal` predicate (issue #50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,7 +439,14 @@ pub(crate) fn validate(
 }
 
 fn failure(started: Instant, outcome: Outcome) -> Report {
-    Report { matched: 0, most: 0, generated: 0, elapsed: started.elapsed(), outcome }
+    Report {
+        matched: 0,
+        most: 0,
+        generated: 0,
+        elapsed: started.elapsed(),
+        outcome,
+        terminal: None,
+    }
 }
 
 fn run(
@@ -455,11 +479,24 @@ fn run(
     }
     for _ in 0..trace.events.len() {
         if let Err(outcome) = progress.advance(model, &mut machines) {
-            return progress.report(started, outcome);
+            return progress.report(started, outcome, None);
         }
     }
+    let terminal = match progress.terminal_status(model, &mut machines) {
+        Ok(status) => status,
+        Err((error, at_node)) => {
+            let behavior = progress.behavior_to(model, at_node);
+            let outcome = Outcome::Error {
+                message: error.message,
+                span: error.span,
+                at: Some(progress.matched.saturating_sub(1)),
+                behavior,
+            };
+            return progress.report(started, outcome, None);
+        }
+    };
     let outcome = Outcome::Matches { behavior: progress.behavior(model) };
-    progress.report(started, outcome)
+    progress.report(started, outcome, terminal)
 }
 
 /// A trace checked as it grows (RFD0011). A system pushes each event as it happens, its first
@@ -669,6 +706,7 @@ impl Session {
     /// Takes `event`, the trace's next, if some behavior of the model matches the events so
     /// far and it: then the number of states the run could be in after it. Otherwise the
     /// report of why not, its `at` the event's index, and the session is as it was before.
+    #[allow(clippy::result_large_err)]
     pub fn push(&mut self, event: &Event) -> Result<usize, Report> {
         let Session { model, progress } = self;
         let started = Instant::now();
@@ -676,7 +714,7 @@ impl Session {
             threads::on_session_stack(|| progress.push(model, &mut Machines::new(model), event));
         pushed.unwrap_or_else(|no| {
             let outcome = no_stack(no, Some(progress.events.len()));
-            Err(progress.report(started, outcome))
+            Err(progress.report(started, outcome, None))
         })
     }
 
@@ -1304,11 +1342,24 @@ impl Progress {
         }
         for _ in 0..trace.events.len() {
             if let Err(outcome) = self.advance(model, &mut machines) {
-                return self.report(started, outcome);
+                return self.report(started, outcome, None);
             }
         }
+        let terminal = match self.terminal_status(model, &mut machines) {
+            Ok(status) => status,
+            Err((error, at_node)) => {
+                let behavior = self.behavior_to(model, at_node);
+                let outcome = Outcome::Error {
+                    message: error.message,
+                    span: error.span,
+                    at: Some(self.matched.saturating_sub(1)),
+                    behavior,
+                };
+                return self.report(started, outcome, None);
+            }
+        };
         let outcome = Outcome::Matches { behavior: self.behavior(model) };
-        self.report(started, outcome)
+        self.report(started, outcome, terminal)
     }
 
     fn enabled_steps(&self, model: &Model, limit: usize) -> Result<Vec<EnabledStep>, Outcome> {
@@ -1417,6 +1468,7 @@ impl Progress {
     }
 
     /// [`Session::push`].
+    #[allow(clippy::result_large_err)]
     fn push<'m>(
         &mut self,
         model: &'m Model,
@@ -1428,12 +1480,12 @@ impl Progress {
         if let Err(message) = self.read(model, &mut machines.heap, event) {
             let outcome =
                 Outcome::Error { message, span: None, at: Some(at), behavior: Vec::new() };
-            return Err(self.report(Instant::now(), outcome));
+            return Err(self.report(Instant::now(), outcome, None));
         }
         match self.advance(model, machines) {
             Ok(()) => Ok(self.states.len()),
             Err(outcome) => {
-                let report = self.report(Instant::now(), outcome);
+                let report = self.report(Instant::now(), outcome, None);
                 let (events, nodes, generated, most) = before;
                 self.events.truncate(events);
                 self.lines.truncate(events);
@@ -1506,13 +1558,60 @@ impl Progress {
         model.check(events, lines, &mut self.nodes, self.generated, self.most).behavior(last)
     }
 
-    fn report(&self, started: Instant, outcome: Outcome) -> Report {
+    /// Evaluates the model's `terminal` predicate across every surviving final candidate state
+    /// (`self.states`), distinguishing established completion (`All`) from partial/ambiguous
+    /// (`Some`) and prefix-only (`None`) runs (issue #50).
+    fn terminal_status(
+        &self,
+        model: &Model,
+        machines: &mut Machines<'_>,
+    ) -> Result<Option<TerminalStatus>, (Error, u32)> {
+        let Some(terminal) = &model.compiled.terminal else {
+            return Ok(None);
+        };
+        let total = u32::try_from(self.states.len()).unwrap_or(u32::MAX);
+        let mut count = 0u32;
+        for &id in &self.states {
+            let slots = self.nodes.slots(id);
+            match machines
+                .checks
+                .holds(&mut machines.heap, &terminal.entry, slots, None)
+                .map_err(|e| e.context(&terminal.name))
+            {
+                Ok(true) => count = count.saturating_add(1),
+                Ok(false) => {}
+                Err(err) => return Err((err, id)),
+            }
+        }
+        let status = if count == 0 {
+            TerminalStatus::None { total }
+        } else if count == total {
+            TerminalStatus::All { total }
+        } else {
+            TerminalStatus::Some { terminal: count, total }
+        };
+        Ok(Some(status))
+    }
+
+    fn behavior_to(&mut self, model: &Model, id: u32) -> Vec<Matched> {
+        let check =
+            model.check(&self.events, &self.lines, &mut self.nodes, self.generated, self.most);
+        check.behavior(id)
+    }
+
+    fn report(
+        &self,
+        started: Instant,
+        outcome: Outcome,
+        terminal: Option<TerminalStatus>,
+    ) -> Report {
         Report {
             matched: self.matched,
             most: self.most,
             generated: self.generated,
             elapsed: started.elapsed(),
             outcome,
+            terminal,
         }
     }
 }

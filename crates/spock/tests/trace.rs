@@ -772,3 +772,157 @@ fn max_hidden_bounds_hidden_steps_per_invocation() {
         report["behavior"].as_array().unwrap().iter().filter(|s| s["line"].is_null()).count();
     assert_eq!(hidden_count, 2);
 }
+
+#[test]
+fn require_terminal_distinguishes_prefix_established_and_ambiguous_completion_issue_50() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("count.spock"),
+        r#"
+struct State { n: Int }
+impl State {
+    action init() -> State { Self { n: 0 } }
+    action advance(self) -> State {
+        require self.n < 2;
+        Self { n: self.n + 1 }
+    }
+    fn done(self) -> Bool { self.n == 2 }
+}
+model count { init = State::init; next = State::advance; terminal = State::done; }
+"#,
+    )
+    .unwrap();
+    // 1) Prefix only: passes by default, fails --require-terminal with exit 16 (`none`).
+    std::fs::write(
+        d.path().join("prefix.jsonl"),
+        "{\"state\":{\"n\":0}}\n{\"action\":\"advance\",\"args\":[],\"state\":{\"n\":1}}\n",
+    )
+    .unwrap();
+    let (code, v) = json(
+        d.path(),
+        &["trace", "--no-daemon", "count.spock", "prefix.jsonl", "--model", "count"],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["coverage"]["terminal"]["kind"], "none");
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "count.spock",
+            "prefix.jsonl",
+            "--model",
+            "count",
+            "--require-terminal",
+        ],
+    );
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(v["coverage"]["terminal"]["kind"], "none");
+
+    // 2) Reached terminal: passes --require-terminal with exit 0 (`all`).
+    std::fs::write(
+        d.path().join("done.jsonl"),
+        "{\"state\":{\"n\":0}}\n{\"action\":\"advance\",\"args\":[],\"state\":{\"n\":1}}\n\
+         {\"action\":\"advance\",\"args\":[],\"state\":{\"n\":2}}\n",
+    )
+    .unwrap();
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "count.spock",
+            "done.jsonl",
+            "--model",
+            "count",
+            "--require-terminal",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["coverage"]["terminal"]["kind"], "all");
+
+    // 3) Partial observation leaving both terminal (n=2) and nonterminal (n=1, stutter) candidates:
+    //    must report ambiguous (`some`) and fail --require-terminal with exit 16.
+    std::fs::write(
+        d.path().join("ambiguous.jsonl"),
+        "{\"state\":{\"n\":0}}\n{\"action\":\"advance\",\"args\":[],\"state\":{\"n\":1}}\n{\"state\":{}}\n",
+    )
+    .unwrap();
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "count.spock",
+            "ambiguous.jsonl",
+            "--model",
+            "count",
+            "--require-terminal",
+        ],
+    );
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["coverage"]["terminal"]["kind"], "some");
+    assert_eq!(v["coverage"]["terminal"]["terminal"], 1);
+    assert_eq!(v["coverage"]["terminal"]["total"], 2);
+}
+
+#[test]
+fn complete_flag_and_end_marker_catch_truncated_logs_issue_60() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("send.spock"),
+        r#"
+struct State { started: Bool, sent: 0..=2, done: Bool }
+impl State {
+    action init() -> State { State { started: false, sent: 0, done: false } }
+    action start(self) -> State { require !self.started; Self { ..self, started: true } }
+    action send(self, v: 1..=2) -> State {
+        require self.started && !self.done && v == self.sent + 1;
+        Self { ..self, sent: v }
+    }
+    action finish(self) -> State { require self.sent == 2 && !self.done; Self { ..self, done: true } }
+    action next(self) -> State {
+        any { self.start(), any v in 1..=2 { self.send(v) }, self.finish() }
+    }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+    let body = "{\"state\":{\"started\":false,\"sent\":0,\"done\":false}}\n\
+                {\"action\":\"State::start\"}\n\
+                {\"action\":\"State::send\",\"args\":[1]}\n";
+    std::fs::write(d.path().join("cut.jsonl"), body).unwrap();
+    std::fs::write(d.path().join("full.jsonl"), format!("{body}{{\"end\":true}}\n")).unwrap();
+    std::fs::write(
+        d.path().join("after_end.jsonl"),
+        format!("{body}{{\"end\":true}}\n{{\"action\":\"State::send\",\"args\":[2]}}\n"),
+    )
+    .unwrap();
+    std::fs::write(d.path().join("bad_end.jsonl"), format!("{body}{{\"end\":false}}\n")).unwrap();
+
+    // Default prefix-accepting behavior passes both cut and end-marked logs.
+    let (code, _) = json(d.path(), &["trace", "--no-daemon", "send.spock", "cut.jsonl"]);
+    assert_eq!(code, 0);
+    let (code, v) = json(d.path(), &["trace", "--no-daemon", "send.spock", "full.jsonl"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["coverage"]["ended"], serde_json::json!(true));
+
+    // `--complete` accepts end-marked log and rejects cut log naming the last line read (line 3).
+    let (code, v) =
+        json(d.path(), &["trace", "--no-daemon", "send.spock", "full.jsonl", "--complete"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) =
+        json(d.path(), &["trace", "--no-daemon", "send.spock", "cut.jsonl", "--complete"]);
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["coverage"]["ended"], serde_json::json!(false));
+    let errs = v["outcome"]["errors"].as_array().unwrap();
+    assert!(errs[0].as_str().unwrap().contains("line 3:"), "{v}");
+
+    // Trailing event after end marker and `{"end": false}` are rejected as parse errors.
+    let run = spock(d.path(), &["trace", "--no-daemon", "send.spock", "after_end.jsonl"]);
+    assert_eq!(run.code, 150, "{}", run.stderr);
+    let run = spock(d.path(), &["trace", "--no-daemon", "send.spock", "bad_end.jsonl"]);
+    assert_eq!(run.code, 150, "{}", run.stderr);
+}
