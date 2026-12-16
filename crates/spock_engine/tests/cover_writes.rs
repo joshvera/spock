@@ -446,3 +446,93 @@ fn large_simple_specs_and_write_probes_fall_back_to_vm_without_jit_blowup_issues
     assert_eq!(rep.outcome, Outcome::Ok);
     assert!(cov.expect("covered").writes.expect("writes").len() >= 20);
 }
+
+#[test]
+fn writes_explains_partial_masked_unchanged_skipped_and_inconclusive_issue_75() {
+    use spock_engine::writes::WriteExplanation;
+
+    // 1) Partial / undefined behaviour: dropping an empty-sequence guard causes `value[0]`
+    //    on an empty sequence (the exact pattern reported in #75) and `6 / 0` when denom is 0.
+    let partial_src = r#"
+        struct State { out: Int, xs: Seq<Int> }
+        impl State {
+            action init() -> State { State { out: 0, xs: [] } }
+            action run(self) -> State {
+                let head = if self.xs.len() == 0 { 0 } else { self.xs[0] };
+                Self { ..self, out: head }
+            }
+            action next(self) -> State { self.run() }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let p_partial = load(partial_src);
+    let (rep, cov) = cover(&p_partial, &Options::default(), &[Family::Writes]);
+    assert_eq!(rep.outcome, Outcome::Ok);
+    let writes = cov.expect("covered").writes.expect("writes");
+    let partials: Vec<_> = writes
+        .iter()
+        .filter(|g| matches!(g.explanation, Some(WriteExplanation::Partial { .. })))
+        .collect();
+    assert!(
+        !partials.is_empty(),
+        "expected empty-seq `else` branch mutation to be flagged Partial, got: {writes:#?}"
+    );
+    for g in &partials {
+        assert!(g.undefined, "Partial mutations must also set undefined = true");
+        assert_eq!(g.explanation.as_ref().unwrap().kind(), "partial");
+        if let Some(WriteExplanation::Partial { witness, reason }) = &g.explanation {
+            assert!(witness.is_some(), "Partial mutation should carry a replayable witness");
+            assert!(!reason.is_empty());
+        }
+    }
+
+    // 2) Masked (local value changes, complete successor stays equal) + Unchanged (expression
+    //    reaches site, value never differs within bounds) + Skipped (dead branch).
+    let eq_src = r#"
+        struct State { x: 0..=2, y: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0, y: 0 } }
+            action step(self) -> State {
+                require self.x < 2;
+                // Masked: mutating `<= 1` to `< 1` flips `tmp` from 1 to 2 at x=1, but
+                // `if tmp > 0 { 1 } else { 0 }` always yields 1 either way.
+                let tmp = if self.x <= 1 { 1 } else { 2 };
+                let clamped = if tmp > 0 { 1 } else { 0 };
+                // Unchanged within bounds: `self.x <= 2` and `self.x < 2` agree for every
+                // enabled state (`require self.x < 2`).
+                let always_true = if self.x <= 2 { 1 } else { 0 };
+                // Skipped: dead branch (`self.x > 10`) is never entered on reachable states.
+                if self.x > 10 {
+                    let dead_v = if self.y == 0 { 1 } else { 2 };
+                    Self { x: self.x + 1, y: dead_v }
+                } else {
+                    Self { x: self.x + 1, y: if clamped == always_true { 1 } else { 0 } }
+                }
+            }
+            action next(self) -> State { self.step() }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    "#;
+    let p_eq = load(eq_src);
+    let (rep, cov) = cover(&p_eq, &Options::default(), &[Family::Writes]);
+    assert_eq!(rep.outcome, Outcome::Ok);
+    let writes = cov.expect("covered").writes.expect("writes");
+    let has_masked =
+        writes.iter().any(|g| matches!(g.explanation, Some(WriteExplanation::Masked { .. })));
+    let has_unchanged =
+        writes.iter().any(|g| matches!(g.explanation, Some(WriteExplanation::Unchanged)));
+    let has_skipped =
+        writes.iter().any(|g| matches!(g.explanation, Some(WriteExplanation::Skipped)));
+    assert!(has_masked, "expected at least one Masked write explanation: {writes:#?}");
+    assert!(has_unchanged, "expected at least one Unchanged write explanation: {writes:#?}");
+    assert!(has_skipped, "expected at least one Skipped write explanation: {writes:#?}");
+
+    // 3) Inconclusive when the search hits `max_distinct` before completing.
+    let bounded_opts = Options { max_distinct: Some(1), ..Options::default() };
+    let (_, cov_inc) = cover(&p_eq, &bounded_opts, &[Family::Writes]);
+    let writes_inc = cov_inc.expect("covered").writes.expect("writes");
+    assert!(
+        writes_inc.iter().any(|g| matches!(g.explanation, Some(WriteExplanation::Inconclusive))),
+        "expected Inconclusive under incomplete max_distinct search: {writes_inc:#?}"
+    );
+}

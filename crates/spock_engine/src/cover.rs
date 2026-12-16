@@ -1,7 +1,7 @@
 //! Discovery and coverage for model-derived implementation tests (RFD0016).
 //! Based on Josh Vera's guard and write transforms. Each family uses the existing
 //! checker; no predicted state is an implementation input.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use spock_ir::{ActionId, Program};
 
@@ -10,6 +10,8 @@ use crate::{
     requires::{self, RequireGoal},
     writes::{self, Truncated, WriteGoal},
 };
+
+pub use crate::writes::WriteExplanation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Family {
@@ -89,7 +91,7 @@ pub fn plan(program: &Program, families: &[Family]) -> Covered {
     if families.contains(&Family::Writes) {
         let (_, goals, truncated) = writes::augment(&visible, base);
         planned.writes =
-            Some(writes::finish(goals, &HashSet::new(), &mut reached, &planned.actions));
+            Some(writes::finish(goals, &HashMap::new(), &mut reached, None, &planned.actions));
         planned.truncated = truncated;
     }
     planned

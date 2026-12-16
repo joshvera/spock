@@ -82,6 +82,43 @@ impl Op {
     }
 }
 
+/// Machine-readable explanation of why a write mutation had no defined distinguishing witness,
+/// or why it was flagged as undefined behaviour (issue #75).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteExplanation {
+    /// A defined distinguishing witness was found (`WriteGoal::witness` is `Some`).
+    Witnessed,
+    /// Execution on reachable enabled calls never evaluates the expression at this call site
+    /// (within the checked model bounds).
+    Skipped,
+    /// Execution reaches the expression, but the replacement always evaluates to the same value
+    /// as the original (within the checked model bounds).
+    Unchanged,
+    /// The local value at the mutated site can differ (shown by `witness`), but every reachable
+    /// enabled execution still yields the same complete successor state (within model bounds).
+    Masked { witness: (Vec<State>, State) },
+    /// The original update succeeds on a reachable enabled input (`witness`), while the mutated
+    /// expression is undefined (`reason`). Precedence over `Skipped`, `Unchanged`, and `Masked`.
+    Partial { witness: Option<(Vec<State>, State)>, reason: String },
+    /// The search was incomplete (hit a state/depth limit) or constrained by state/step
+    /// constraints, so absence of a witness does not establish equivalence.
+    Inconclusive,
+}
+
+impl WriteExplanation {
+    /// Short machine-readable tag for reports and JSON serializers.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            WriteExplanation::Witnessed => "witnessed",
+            WriteExplanation::Skipped => "skipped",
+            WriteExplanation::Unchanged => "unchanged",
+            WriteExplanation::Masked { .. } => "masked",
+            WriteExplanation::Partial { .. } => "partial",
+            WriteExplanation::Inconclusive => "inconclusive",
+        }
+    }
+}
+
 /// A wrong version of something an action of `next` writes, and the shortest behavior to a
 /// state where it would write something else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,8 +134,11 @@ pub struct WriteGoal {
     /// The behavior to the state, and the action and arguments taken there.
     pub witness: Option<(Vec<State>, State)>,
     /// Whether the mutant's evaluation is undefined in some reachable state, so it was left
-    /// out of the search.
+    /// out of the search (or flagged as [`WriteExplanation::Partial`]).
     pub undefined: bool,
+    /// Machine-readable classification of this write goal once searched (issue #75).
+    /// `None` during witness-free structural planning (`cover::plan`).
+    pub explanation: Option<WriteExplanation>,
     pub complete: bool,
     /// Whether the model has state or step constraints: a goal they keep out of reach is
     /// unreachable within them, not unreachable.
@@ -137,11 +177,11 @@ pub(crate) fn cover_writes(
 
     let (augmented, goals, truncated) = augment(&quiet, quiet.actions.len());
     // A mutant can be undefined where the original isn't: leave out each goal whose step the
-    // search reports an error in, and search again.
-    let mut dropped: HashSet<ActionId> = HashSet::new();
+    // search reports an error in, recording its failure reason and trace, and search again.
+    let mut dropped: HashMap<ActionId, (String, Vec<State>)> = HashMap::new();
     let mut coverage = loop {
         let mut program = augmented.clone();
-        let keep: Vec<&Goal> = goals.iter().filter(|g| !dropped.contains(&g.goal)).collect();
+        let keep: Vec<&Goal> = goals.iter().filter(|g| !dropped.contains_key(&g.goal)).collect();
         bind_goals(&mut program, &keep);
         // Write-mutation augmentation duplicates every candidate write into one large probe
         // program and may re-run after dropping undefined mutants; run probes on Tier 0 VM
@@ -150,18 +190,22 @@ pub(crate) fn cover_writes(
             crate::search::cover_actions(&program, options, crate::Backend::Vm);
         match (&searched.outcome, coverage) {
             (_, Some(coverage)) => break coverage,
-            (Outcome::Error { .. }, None) => match blame(&program, &searched, &keep) {
-                Some(goal) => {
-                    dropped.insert(goal);
+            (Outcome::Error { message, trace, .. }, None) => {
+                match blame(&program, &searched, &keep) {
+                    Some(goal) => {
+                        dropped.insert(goal, (message.clone(), trace.clone()));
+                    }
+                    None => return (searched, None),
                 }
-                None => return (searched, None),
-            },
+            }
             (_, None) => return (searched, None),
         }
     };
     let mut reached: HashMap<ActionId, Vec<State>> =
         std::mem::take(&mut coverage.witnesses).into_iter().collect();
-    let writes = finish(goals, &dropped, &mut reached, &coverage);
+    let explanations =
+        explain_unwitnessed(&augmented, &goals, &dropped, &reached, &coverage, options);
+    let writes = finish(goals, &dropped, &mut reached, Some(&explanations), &coverage);
     (report, Some(WriteCoverage { goals: writes, truncated }))
 }
 
@@ -169,8 +213,9 @@ pub(crate) fn cover_writes(
 /// are the goal actions left out as undefined.
 pub(crate) fn finish(
     goals: Vec<Goal>,
-    dropped: &HashSet<ActionId>,
+    dropped: &HashMap<ActionId, (String, Vec<State>)>,
     reached: &mut HashMap<ActionId, Vec<State>>,
+    explanations: Option<&HashMap<ActionId, WriteExplanation>>,
     coverage: &Coverage,
 ) -> Vec<WriteGoal> {
     goals
@@ -182,6 +227,15 @@ pub(crate) fn finish(
                     State { action: Some(goal.action), args: last.args, fields: last.fields };
                 (trace, input)
             });
+            let explanation = explanations.map(|map| {
+                if witness.is_some() {
+                    WriteExplanation::Witnessed
+                } else {
+                    map.get(&goal.goal).cloned().unwrap_or(WriteExplanation::Inconclusive)
+                }
+            });
+            let undefined = dropped.contains_key(&goal.goal)
+                || matches!(explanation, Some(WriteExplanation::Partial { .. }));
             WriteGoal {
                 action: goal.action,
                 index: goal.index,
@@ -189,7 +243,8 @@ pub(crate) fn finish(
                 span: goal.span,
                 with: goal.with,
                 witness,
-                undefined: dropped.contains(&goal.goal),
+                undefined,
+                explanation,
                 complete: coverage.complete,
                 constrained: coverage.constrained,
                 depth: coverage.depth,
@@ -234,6 +289,9 @@ pub(crate) struct Goal {
     with: String,
     goal: ActionId,
     state_ty: spock_ir::Ty,
+    site: usize,
+    variant_expr: Expr,
+    orig_locals: Vec<Local>,
 }
 
 /// A wrong version of an expression.
@@ -470,6 +528,9 @@ pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>, Ve
                     with: variant.with,
                     goal,
                     state_ty: original.locals[0].ty,
+                    site,
+                    variant_expr: variant.expr,
+                    orig_locals: original.locals.clone(),
                 });
             }
         }
@@ -1285,5 +1346,558 @@ impl Definer<'_> {
         });
         self.memo.insert(f, found);
         found
+    }
+}
+
+/// Explains every write goal that had no defined distinguishing witness (or was dropped due to a
+/// runtime error) by running targeted diagnostic probes over the original reachable states
+/// (issue #75). Precedence: `Partial` > `Masked` > `Inconclusive` (when incomplete/constrained)
+/// > `Unchanged` > `Skipped`.
+fn explain_unwitnessed(
+    augmented: &Program,
+    goals: &[Goal],
+    dropped: &HashMap<ActionId, (String, Vec<State>)>,
+    reached: &HashMap<ActionId, Vec<State>>,
+    coverage: &Coverage,
+    options: &Options,
+) -> HashMap<ActionId, WriteExplanation> {
+    let mut explanations = HashMap::new();
+    let to_explain: Vec<&Goal> = goals.iter().filter(|g| !reached.contains_key(&g.goal)).collect();
+    if to_explain.is_empty() {
+        return explanations;
+    }
+
+    // Build diagnostic probe actions for unwitnessed goals (reusing `augmented`'s mutated fns).
+    let mut diag = augmented.clone();
+    let mut defs = DefMemo::new();
+    let mut targets: Vec<ProbeTarget> = Vec::new();
+    let mut partial_probes: HashMap<ActionId, ActionId> = HashMap::new();
+    let mut local_diff_probes: HashMap<ActionId, ActionId> = HashMap::new();
+    let mut site_reached_probes: HashMap<(ActionId, usize), ActionId> = HashMap::new();
+    let mut probe_owner: HashMap<ActionId, ActionId> = HashMap::new();
+
+    for &g in &to_explain {
+        if let Some((reason, trace)) = dropped.get(&g.goal) {
+            let witness = split_witness(g.action, trace.clone());
+            explanations
+                .insert(g.goal, WriteExplanation::Partial { witness, reason: reason.clone() });
+            continue;
+        }
+        let orig_action = augmented.actions[g.action.index()].clone();
+
+        // 1) Partial / undefined-behaviour probe: fires when `defined_in` fails on the mutant
+        //    or any dependent shadow while the original action still completes to a `Yield`.
+        let mut p_locals = g.orig_locals.clone();
+        let mut p_shadow = HashMap::new();
+        let p_body = shadowed_partial(
+            &orig_action.body,
+            g.site,
+            &mut 0,
+            &g.variant_expr,
+            &mut p_shadow,
+            &mut p_locals,
+            &mut diag,
+            &mut defs,
+            g.state_ty,
+        );
+        if yields(&p_body) {
+            let pid = ActionId(diag.actions.len() as u32);
+            diag.actions.push(Action {
+                name: format!("{}!{}?partial", orig_action.name, g.index),
+                params: orig_action.params,
+                locals: p_locals,
+                body: p_body,
+                span: orig_action.span,
+            });
+            targets.push(ProbeTarget {
+                action: g.action,
+                goal: pid,
+                state_ty: g.state_ty,
+                span: g.span,
+            });
+            partial_probes.insert(g.goal, pid);
+            probe_owner.insert(pid, g.goal);
+        }
+
+        // 2) Site-reached probe (deduplicated per `(action, site)`): fires iff execution reaches
+        //    `g.site` on an enabled call that completes to a `Yield`.
+        site_reached_probes.entry((g.action, g.site)).or_insert_with(|| {
+            let r_body = site_reached(&orig_action.body, g.site, &mut 0, g.state_ty);
+            let rid = ActionId(diag.actions.len() as u32);
+            diag.actions.push(Action {
+                name: format!("{}!s{}?reached", orig_action.name, g.site),
+                params: orig_action.params,
+                locals: orig_action.locals.clone(),
+                body: r_body,
+                span: orig_action.span,
+            });
+            if yields(&diag.actions[rid.index()].body) {
+                targets.push(ProbeTarget {
+                    action: g.action,
+                    goal: rid,
+                    state_ty: g.state_ty,
+                    span: g.span,
+                });
+            }
+            rid
+        });
+
+        // 3) Local-difference probe: fires iff `g.variant_expr != orig_expr` at `g.site` (under
+        //    `defined_in`) on an enabled call that completes to a `Yield`.
+        let d_body = site_local_diff(
+            &orig_action.body,
+            g.site,
+            &mut 0,
+            &g.variant_expr,
+            &mut diag,
+            &mut defs,
+            g.state_ty,
+        );
+        if yields(&d_body) {
+            let did = ActionId(diag.actions.len() as u32);
+            diag.actions.push(Action {
+                name: format!("{}!{}?local", orig_action.name, g.index),
+                params: orig_action.params,
+                locals: g.orig_locals.clone(),
+                body: d_body,
+                span: orig_action.span,
+            });
+            targets.push(ProbeTarget {
+                action: g.action,
+                goal: did,
+                state_ty: g.state_ty,
+                span: g.span,
+            });
+            local_diff_probes.insert(g.goal, did);
+            probe_owner.insert(did, g.goal);
+        }
+    }
+
+    let mut diag_dropped: HashSet<ActionId> = HashSet::new();
+    let mut runtime_partial: HashMap<ActionId, (String, Vec<State>)> = HashMap::new();
+    let diag_witnesses: HashMap<ActionId, Vec<State>> = if targets.is_empty() {
+        HashMap::new()
+    } else {
+        loop {
+            let mut program = diag.clone();
+            let active: Vec<ProbeTarget> =
+                targets.iter().copied().filter(|t| !diag_dropped.contains(&t.goal)).collect();
+            if active.is_empty() {
+                break HashMap::new();
+            }
+            bind_goal_probes(&mut program, &active);
+            let (searched, cov) =
+                crate::search::cover_actions(&program, options, crate::Backend::Vm);
+            match (&searched.outcome, cov) {
+                (_, Some(cov)) => break cov.witnesses.into_iter().collect(),
+                (Outcome::Error { message, trace, .. }, None) => {
+                    let blamed = trace
+                        .last()
+                        .and_then(|s| s.action)
+                        .filter(|a| active.iter().any(|t| t.goal == *a))
+                        .or_else(|| {
+                            active
+                                .iter()
+                                .filter(|t| {
+                                    message.contains(program.actions[t.goal.index()].name.as_str())
+                                })
+                                .max_by_key(|t| program.actions[t.goal.index()].name.len())
+                                .map(|t| t.goal)
+                        });
+                    if let Some(probe_id) = blamed {
+                        diag_dropped.insert(probe_id);
+                        if let Some(&owner) = probe_owner.get(&probe_id) {
+                            runtime_partial
+                                .entry(owner)
+                                .or_insert((message.clone(), trace.clone()));
+                        }
+                    } else {
+                        break HashMap::new();
+                    }
+                }
+                (_, None) => break HashMap::new(),
+            }
+        }
+    };
+
+    for &g in &to_explain {
+        if explanations.contains_key(&g.goal) {
+            continue;
+        }
+        // Precedence 1: undefined behaviour (runtime error in probe or violated `defined_in` guard).
+        if let Some((reason, trace)) = runtime_partial.get(&g.goal) {
+            let witness = split_witness(g.action, trace.clone());
+            explanations
+                .insert(g.goal, WriteExplanation::Partial { witness, reason: reason.clone() });
+            continue;
+        }
+        if let Some(pid) = partial_probes.get(&g.goal)
+            && let Some(trace) = diag_witnesses.get(pid)
+        {
+            let witness = split_witness(g.action, trace.clone());
+            explanations.insert(
+                g.goal,
+                WriteExplanation::Partial {
+                    witness,
+                    reason: "mutated expression is undefined on an enabled input".to_owned(),
+                },
+            );
+            continue;
+        }
+        // Precedence 2: masked local change (local value differs, final successor state unchanged).
+        if let Some(did) = local_diff_probes.get(&g.goal)
+            && let Some(trace) = diag_witnesses.get(did)
+            && let Some(witness) = split_witness(g.action, trace.clone())
+        {
+            explanations.insert(g.goal, WriteExplanation::Masked { witness });
+            continue;
+        }
+        // Precedence 3: incomplete or constrained searches cannot establish equivalence.
+        if !coverage.complete || coverage.constrained {
+            explanations.insert(g.goal, WriteExplanation::Inconclusive);
+            continue;
+        }
+        // Precedence 4: site reached but value never differed vs site never reached.
+        let was_reached = site_reached_probes
+            .get(&(g.action, g.site))
+            .is_some_and(|rid| diag_witnesses.contains_key(rid));
+        explanations.insert(
+            g.goal,
+            if was_reached { WriteExplanation::Unchanged } else { WriteExplanation::Skipped },
+        );
+    }
+    explanations
+}
+
+fn split_witness(action: ActionId, mut trace: Vec<State>) -> Option<(Vec<State>, State)> {
+    let last = trace.pop()?;
+    let input = State { action: Some(action), args: last.args, fields: last.fields };
+    Some((trace, input))
+}
+
+/// Replaces every `Step::Yield(_)` with `Step::Yield(self)` (a stutter) so the probe fires iff
+/// the original action reaches a yield without stopping.
+fn original_reaches_yield(step: &Step, state_ty: spock_ir::Ty) -> Step {
+    match step {
+        Step::Yield(e) => {
+            Step::Yield(Expr { kind: ExprKind::Local(LocalId(0)), ty: state_ty, span: e.span })
+        }
+        Step::Stop | Step::Random { .. } => Step::Stop,
+        Step::Let { local, value, then } => Step::Let {
+            local: *local,
+            value: value.clone(),
+            then: Box::new(original_reaches_yield(then, state_ty)),
+        },
+        Step::OneOf { local, domain, then } => Step::OneOf {
+            local: *local,
+            domain: domain.clone(),
+            then: Box::new(original_reaches_yield(then, state_ty)),
+        },
+        Step::Bind { local, action, args, then } => Step::Bind {
+            local: *local,
+            action: *action,
+            args: args.clone(),
+            then: Box::new(original_reaches_yield(then, state_ty)),
+        },
+        Step::Any(steps) => {
+            Step::Any(steps.iter().map(|s| original_reaches_yield(s, state_ty)).collect())
+        }
+        Step::If { cond, then, otherwise } => Step::If {
+            cond: cond.clone(),
+            then: Box::new(original_reaches_yield(then, state_ty)),
+            otherwise: Box::new(original_reaches_yield(otherwise, state_ty)),
+        },
+        Step::Match { scrutinee, arms } => Step::Match {
+            scrutinee: scrutinee.clone(),
+            arms: arms
+                .iter()
+                .map(|(p, s)| (p.clone(), original_reaches_yield(s, state_ty)))
+                .collect(),
+        },
+    }
+}
+
+/// Probe body that fires (yields `self`) when the mutated expression (or a downstream dependent
+/// shadow expression) violates its `defined_in` precondition while the original action still
+/// completes to a `Yield` (issue #75).
+#[allow(clippy::too_many_arguments)]
+fn shadowed_partial(
+    step: &Step,
+    site: usize,
+    seen: &mut usize,
+    variant: &Expr,
+    shadow: &mut HashMap<LocalId, LocalId>,
+    locals: &mut Vec<Local>,
+    program: &mut Program,
+    memo: &mut DefMemo,
+    state_ty: spock_ir::Ty,
+) -> Step {
+    match step {
+        Step::Let { local, value, then } => {
+            let here = *seen;
+            *seen += 1;
+            let other = if here == site {
+                Some(variant.clone())
+            } else if reads(value, shadow) {
+                Some(substitute(value, shadow))
+            } else {
+                None
+            };
+            let saved = shadow.get(local).copied();
+            let mut wrap: Option<(LocalId, Expr)> = None;
+            if let Some(other) = other {
+                let id = LocalId(locals.len() as u32);
+                let mut l = locals[local.index()].clone();
+                l.name = format!("{}'", l.name);
+                locals.push(l);
+                shadow.insert(*local, id);
+                wrap = Some((id, other));
+            } else {
+                shadow.remove(local);
+            }
+            let inner = shadowed_partial(
+                then, site, seen, variant, shadow, locals, program, memo, state_ty,
+            );
+            match saved {
+                Some(s) => {
+                    shadow.insert(*local, s);
+                }
+                None => {
+                    shadow.remove(local);
+                }
+            }
+            let inner = match wrap {
+                Some((id, other)) => {
+                    let def = defined_in(program, memo, &other);
+                    let defined_branch =
+                        Step::Let { local: id, value: other, then: Box::new(inner) };
+                    match def {
+                        None => defined_branch,
+                        Some(cond) => Step::If {
+                            cond,
+                            then: Box::new(defined_branch),
+                            otherwise: Box::new(original_reaches_yield(then, state_ty)),
+                        },
+                    }
+                }
+                None => inner,
+            };
+            Step::Let { local: *local, value: value.clone(), then: Box::new(inner) }
+        }
+        Step::Yield(e) => {
+            let here = *seen;
+            *seen += 1;
+            let other = if here == site { variant.clone() } else { substitute(e, shadow) };
+            if other == *e {
+                return Step::Stop;
+            }
+            let this = Expr { kind: ExprKind::Local(LocalId(0)), ty: state_ty, span: e.span };
+            match defined_in(program, memo, &other) {
+                None => Step::Stop,
+                Some(cond) => Step::If {
+                    cond,
+                    then: Box::new(Step::Stop),
+                    otherwise: Box::new(Step::Yield(this)),
+                },
+            }
+        }
+        Step::Stop | Step::Random { .. } => Step::Stop,
+        Step::OneOf { local, domain, then } => Step::OneOf {
+            local: *local,
+            domain: domain.clone(),
+            then: Box::new(shadowed_partial(
+                then, site, seen, variant, shadow, locals, program, memo, state_ty,
+            )),
+        },
+        Step::Bind { local, action, args, then } => Step::Bind {
+            local: *local,
+            action: *action,
+            args: args.clone(),
+            then: Box::new(shadowed_partial(
+                then, site, seen, variant, shadow, locals, program, memo, state_ty,
+            )),
+        },
+        Step::Any(steps) => Step::Any(
+            steps
+                .iter()
+                .map(|s| {
+                    shadowed_partial(
+                        s, site, seen, variant, shadow, locals, program, memo, state_ty,
+                    )
+                })
+                .collect(),
+        ),
+        Step::If { cond, then, otherwise } => Step::If {
+            cond: cond.clone(),
+            then: Box::new(shadowed_partial(
+                then, site, seen, variant, shadow, locals, program, memo, state_ty,
+            )),
+            otherwise: Box::new(shadowed_partial(
+                otherwise, site, seen, variant, shadow, locals, program, memo, state_ty,
+            )),
+        },
+        Step::Match { scrutinee, arms } => Step::Match {
+            scrutinee: scrutinee.clone(),
+            arms: arms
+                .iter()
+                .map(|(p, s)| {
+                    (
+                        p.clone(),
+                        shadowed_partial(
+                            s, site, seen, variant, shadow, locals, program, memo, state_ty,
+                        ),
+                    )
+                })
+                .collect(),
+        },
+    }
+}
+
+/// Probe body that fires iff execution reaches expression site `site` on an enabled call that
+/// completes to a `Yield` (issue #75).
+fn site_reached(step: &Step, site: usize, seen: &mut usize, state_ty: spock_ir::Ty) -> Step {
+    match step {
+        Step::Let { local, value, then } => {
+            let here = *seen;
+            *seen += 1;
+            let next = if here == site {
+                original_reaches_yield(then, state_ty)
+            } else {
+                site_reached(then, site, seen, state_ty)
+            };
+            Step::Let { local: *local, value: value.clone(), then: Box::new(next) }
+        }
+        Step::Yield(e) => {
+            let here = *seen;
+            *seen += 1;
+            if here == site {
+                Step::Yield(Expr { kind: ExprKind::Local(LocalId(0)), ty: state_ty, span: e.span })
+            } else {
+                Step::Stop
+            }
+        }
+        Step::Stop | Step::Random { .. } => Step::Stop,
+        Step::OneOf { local, domain, then } => Step::OneOf {
+            local: *local,
+            domain: domain.clone(),
+            then: Box::new(site_reached(then, site, seen, state_ty)),
+        },
+        Step::Bind { local, action, args, then } => Step::Bind {
+            local: *local,
+            action: *action,
+            args: args.clone(),
+            then: Box::new(site_reached(then, site, seen, state_ty)),
+        },
+        Step::Any(steps) => {
+            Step::Any(steps.iter().map(|s| site_reached(s, site, seen, state_ty)).collect())
+        }
+        Step::If { cond, then, otherwise } => Step::If {
+            cond: cond.clone(),
+            then: Box::new(site_reached(then, site, seen, state_ty)),
+            otherwise: Box::new(site_reached(otherwise, site, seen, state_ty)),
+        },
+        Step::Match { scrutinee, arms } => Step::Match {
+            scrutinee: scrutinee.clone(),
+            arms: arms
+                .iter()
+                .map(|(p, s)| (p.clone(), site_reached(s, site, seen, state_ty)))
+                .collect(),
+        },
+    }
+}
+
+/// Probe body that fires iff execution reaches `site` and the mutated expression evaluates to a
+/// different local value than the original expression on an enabled call (issue #75).
+fn site_local_diff(
+    step: &Step,
+    site: usize,
+    seen: &mut usize,
+    variant: &Expr,
+    program: &mut Program,
+    memo: &mut DefMemo,
+    state_ty: spock_ir::Ty,
+) -> Step {
+    match step {
+        Step::Let { local, value, then } => {
+            let here = *seen;
+            *seen += 1;
+            if here == site {
+                let bool_ty = program.intern(spock_ir::Type::Bool);
+                let orig_ref =
+                    Expr { kind: ExprKind::Local(*local), ty: value.ty, span: value.span };
+                let def = defined_in(program, memo, variant);
+                let diff_check = Step::If {
+                    cond: Expr {
+                        kind: ExprKind::Binary(
+                            BinOp::Ne,
+                            Box::new(orig_ref),
+                            Box::new(variant.clone()),
+                        ),
+                        ty: bool_ty,
+                        span: value.span,
+                    },
+                    then: Box::new(original_reaches_yield(then, state_ty)),
+                    otherwise: Box::new(Step::Stop),
+                };
+                let guarded = match def {
+                    None => diff_check,
+                    Some(cond) => Step::If {
+                        cond,
+                        then: Box::new(diff_check),
+                        otherwise: Box::new(Step::Stop),
+                    },
+                };
+                Step::Let { local: *local, value: value.clone(), then: Box::new(guarded) }
+            } else {
+                let next = site_local_diff(then, site, seen, variant, program, memo, state_ty);
+                Step::Let { local: *local, value: value.clone(), then: Box::new(next) }
+            }
+        }
+        Step::Yield(e) => {
+            let here = *seen;
+            *seen += 1;
+            if here == site {
+                // For a yield site, a local diff IS a successor diff, which the primary search
+                // already tested.
+                Step::Stop
+            } else {
+                let _ = e;
+                Step::Stop
+            }
+        }
+        Step::Stop | Step::Random { .. } => Step::Stop,
+        Step::OneOf { local, domain, then } => Step::OneOf {
+            local: *local,
+            domain: domain.clone(),
+            then: Box::new(site_local_diff(then, site, seen, variant, program, memo, state_ty)),
+        },
+        Step::Bind { local, action, args, then } => Step::Bind {
+            local: *local,
+            action: *action,
+            args: args.clone(),
+            then: Box::new(site_local_diff(then, site, seen, variant, program, memo, state_ty)),
+        },
+        Step::Any(steps) => Step::Any(
+            steps
+                .iter()
+                .map(|s| site_local_diff(s, site, seen, variant, program, memo, state_ty))
+                .collect(),
+        ),
+        Step::If { cond, then, otherwise } => Step::If {
+            cond: cond.clone(),
+            then: Box::new(site_local_diff(then, site, seen, variant, program, memo, state_ty)),
+            otherwise: Box::new(site_local_diff(
+                otherwise, site, seen, variant, program, memo, state_ty,
+            )),
+        },
+        Step::Match { scrutinee, arms } => Step::Match {
+            scrutinee: scrutinee.clone(),
+            arms: arms
+                .iter()
+                .map(|(p, s)| {
+                    (p.clone(), site_local_diff(s, site, seen, variant, program, memo, state_ty))
+                })
+                .collect(),
+        },
     }
 }
