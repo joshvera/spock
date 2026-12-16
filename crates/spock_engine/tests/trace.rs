@@ -7,9 +7,9 @@ mod common;
 
 use common::*;
 use spock_engine::{
-    State, Value,
+    Backend, State, Value,
     trace::{Difference, Matched, Miss, Options, Outcome, Report, Select, Session, Why},
-    validate,
+    validate, validate_on,
 };
 use spock_ir::{ActionId, Event, Program, Seen, Trace};
 
@@ -541,7 +541,7 @@ fn a_map_with_a_slot_per_key_matches_by_key_or_whole() {
 #[test]
 fn a_trace_that_says_too_little_stops_with_an_error() {
     let program = load(CHANNEL, "lossy");
-    let options = Options { max_states: 3 };
+    let options = Options { max_states: 3, ..Options::default() };
     let trace = read(&program, "{\"state\": {}}\n{\"state\": {}}\n");
     let report = validate(&program, &trace, &options);
     let Outcome::Error { message, at: Some(1), .. } = &report.outcome else { panic!("{report:?}") };
@@ -820,7 +820,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
     // the state with both done.
     assert_eq!(report.most, 3);
     let program = load(CHANNEL, "lossy_log");
-    let options = Options { max_states: 6 };
+    let options = Options { max_states: 6, ..Options::default() };
     // Losing 1 then 2, or 2 then 1, reaches the same state: the states before the last
     // event hold it once.
     let text = "{\"state\": {}}\n{\"action\": \"send\", \"args\": [1]}\n{\"action\": \"send\", \"args\": [2]}\n{\"state\": {\"inbox\": []}}\n";
@@ -828,7 +828,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
     assert_eq!(report.most, 4, "none lost, 1 lost, 2 lost, both lost");
     // Hidden steps alone can pass the limit.
-    let options = Options { max_states: 3 };
+    let options = Options { max_states: 3, ..Options::default() };
     let report = validate(&program, &read(&program, text), &options);
     let Outcome::Error { message, at: Some(3), .. } = &report.outcome else { panic!("{report:?}") };
     assert!(message.contains("more than 3 states"), "{message}");
@@ -937,7 +937,7 @@ mod brute {
     }
 
     /// What checking `events` against `common::lost_update` must find.
-    pub fn expected(events: &[Event], hidden: Option<u32>) -> Expected {
+    pub fn expected(events: &[Event], hidden: Option<u32>, max_hidden: Option<usize>) -> Expected {
         if !state_sees(&events[0], INIT) {
             return Expected::Diverges(0);
         }
@@ -946,17 +946,19 @@ mod brute {
         }
         let mut states = vec![INIT];
         for (i, event) in events.iter().enumerate().skip(1) {
-            let mut closure = states.clone();
+            let mut closure: Vec<(S, usize)> = states.iter().map(|&s| (s, 0)).collect();
+            let mut seen: Vec<S> = states.clone();
             let mut after = Vec::new();
             let mut idx = 0;
             while idx < closure.len() {
-                let s = closure[idx];
+                let (s, depth) = closure[idx];
                 idx += 1;
+                let can_hide = hidden.is_some() && max_hidden.is_none_or(|limit| depth < limit);
                 if event.action.is_none() && state_sees(event, s) && !after.contains(&s) {
                     after.push(s);
                 }
                 for (action, p, t) in steps(s) {
-                    let is_hidden = Some(action) == hidden;
+                    let is_hidden = can_hide && Some(action) == hidden;
                     let matches = step_sees(event, Some((action, p)), t);
                     if !is_hidden && !matches {
                         continue;
@@ -964,8 +966,9 @@ mod brute {
                     if !invariant(t) {
                         return Expected::Invariant(i);
                     }
-                    if is_hidden && !closure.contains(&t) {
-                        closure.push(t);
+                    if is_hidden && !seen.contains(&t) {
+                        seen.push(t);
+                        closure.push((t, depth + 1));
                     }
                     if matches && !after.contains(&t) {
                         after.push(t);
@@ -1124,7 +1127,7 @@ fn the_answer_is_the_brute_force_one_on_random_traces() {
         let program = if hidden.is_some() { &reads_hidden } else { &program };
         let trace = Trace { events: events.clone() };
         let report = validate(program, &trace, &Options::default());
-        let expected = brute::expected(&events, hidden);
+        let expected = brute::expected(&events, hidden, None);
         match (&report.outcome, expected) {
             (Outcome::Matches { behavior }, brute::Expected::Matches) => {
                 assert_eq!(report.matched, events.len(), "case {case}");
@@ -1692,4 +1695,171 @@ fn a_runtime_error_in_an_invariant_is_an_error_with_its_state() {
     assert_eq!(at, Some(0));
     assert_eq!(behavior.len(), 1);
     assert!(message.contains("State::bad"), "{message}");
+}
+
+#[test]
+fn max_hidden_bounds_hidden_steps_between_events() {
+    let program = load(CHANNEL, "lossy_log");
+    let two_losses = read(
+        &program,
+        r#"{"state": {"inbox": [], "got": []}}
+{"action": "send", "args": [0]}
+{"action": "send", "args": [1]}
+{"action": "send", "args": [2], "state": {"inbox": [0, 1, 2]}}
+{"action": "recv", "args": [2], "state": {"inbox": [], "got": [2]}}
+"#,
+    );
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let zero = validate_on(
+            &program,
+            &two_losses,
+            &Options { max_hidden: Some(0), ..Options::default() },
+            backend,
+        );
+        assert!(matches!(zero.outcome, Outcome::Diverges { at: 4, .. }), "{backend:?}: {zero:?}");
+
+        let one = validate_on(
+            &program,
+            &two_losses,
+            &Options { max_hidden: Some(1), ..Options::default() },
+            backend,
+        );
+        assert!(matches!(one.outcome, Outcome::Diverges { at: 4, .. }), "{backend:?}: {one:?}");
+
+        let two = validate_on(
+            &program,
+            &two_losses,
+            &Options { max_hidden: Some(2), ..Options::default() },
+            backend,
+        );
+        let Outcome::Matches { behavior } = &two.outcome else {
+            panic!("{backend:?}: {two:?}");
+        };
+        let hidden_steps = behavior.iter().filter(|m| m.event.is_none()).count();
+        assert_eq!(hidden_steps, 2, "{backend:?}");
+
+        let explicit_loss = read(
+            &program,
+            r#"{"state": {"inbox": [], "got": []}}
+{"action": "send", "args": [1]}
+{"action": "lose", "args": [1], "state": {"inbox": []}}
+"#,
+        );
+        let logged = validate_on(
+            &program,
+            &explicit_loss,
+            &Options { max_hidden: Some(0), ..Options::default() },
+            backend,
+        );
+        assert!(matches!(logged.outcome, Outcome::Matches { .. }), "{backend:?}: {logged:?}");
+    }
+}
+
+#[test]
+fn max_hidden_prevents_unbounded_hidden_explosion_and_scopes_invariants() {
+    let spec = r#"
+struct State { x: Int, committed: Bool }
+impl State {
+    action init() -> State { State { x: 0, committed: false } }
+    action tick(self) -> State { Self { ..self, x: self.x + 1 } }
+    action commit(self) -> State { Self { ..self, committed: true } }
+    action next(self) -> State { any { self.tick(), self.commit() } }
+    fn small(self) -> Bool { self.x <= 3 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    hidden = [State::tick];
+    invariants = [State::small];
+    deadlock = false;
+}
+"#;
+    let program = load(spec, "m");
+    let trace = read(
+        &program,
+        r#"{"state": {"x": 0, "committed": false}}
+{"action": "commit", "state": {"x": 2, "committed": true}}
+"#,
+    );
+    let unbounded = validate(&program, &trace, &Options { max_states: 20, max_hidden: None });
+    assert!(
+        matches!(unbounded.outcome, Outcome::InvariantViolated { ref name, at: 1, .. } if name == "State::small"),
+        "{unbounded:?}"
+    );
+    let too_tight = validate(&program, &trace, &Options { max_states: 20, max_hidden: Some(1) });
+    assert!(matches!(too_tight.outcome, Outcome::Diverges { at: 1, .. }), "{too_tight:?}");
+    for limit in [2, 3] {
+        let ok = validate(&program, &trace, &Options { max_states: 20, max_hidden: Some(limit) });
+        assert!(matches!(ok.outcome, Outcome::Matches { .. }), "limit {limit}: {ok:?}");
+    }
+    let violates = validate(&program, &trace, &Options { max_states: 20, max_hidden: Some(4) });
+    assert!(
+        matches!(violates.outcome, Outcome::InvariantViolated { ref name, at: 1, .. } if name == "State::small"),
+        "{violates:?}"
+    );
+}
+
+#[test]
+fn max_hidden_matches_brute_force_oracle_and_session_rollback() {
+    let mut reads_hidden = lost_update();
+    reads_hidden.model.hidden = vec![ActionId(1)];
+    let mut rng = Rng(0xbadc_0ffe);
+    for max_hidden in [Some(0), Some(1), Some(2), None] {
+        let options = Options { max_hidden, ..Options::default() };
+        for case in 0..200 {
+            let events = random_trace(&mut rng);
+            let trace = Trace { events: events.clone() };
+            let report = validate(&reads_hidden, &trace, &options);
+            let expected = brute::expected(&events, Some(1), max_hidden);
+            match (&report.outcome, expected) {
+                (Outcome::Matches { behavior }, brute::Expected::Matches) => {
+                    assert_witness(&events, behavior, Some(1));
+                    if let Some(limit) = max_hidden {
+                        let mut run = 0usize;
+                        for step in behavior {
+                            if step.event.is_none() {
+                                run += 1;
+                                assert!(run <= limit, "case {case} exceeded max_hidden {limit}");
+                            } else {
+                                run = 0;
+                            }
+                        }
+                    }
+                }
+                (Outcome::Diverges { at, .. }, brute::Expected::Diverges(exp)) => {
+                    assert_eq!(*at, exp, "max_hidden={max_hidden:?} case {case}");
+                }
+                (Outcome::InvariantViolated { at, .. }, brute::Expected::Invariant(exp)) => {
+                    assert_eq!(*at, exp, "max_hidden={max_hidden:?} case {case}");
+                }
+                (got, want) => {
+                    panic!("max_hidden={max_hidden:?} case {case}: got {got:?}, want {want:?}")
+                }
+            }
+        }
+    }
+
+    let program = load(CHANNEL, "lossy_log");
+    let mut session =
+        Session::open(&program, &Options { max_hidden: Some(1), ..Options::default() })
+            .expect("session opens");
+    let trace = read(
+        &program,
+        r#"{"state": {"inbox": [], "got": []}}
+{"action": "send", "args": [0], "state": {"inbox": [0]}}
+{"action": "send", "args": [1], "state": {"inbox": [0, 1]}}
+{"action": "recv", "args": [1], "state": {"inbox": [], "got": [1]}}
+"#,
+    );
+    assert_eq!(session.push(&trace.events[0]), Ok(1));
+    assert_eq!(session.push(&trace.events[1]), Ok(1));
+    assert_eq!(session.push(&trace.events[2]), Ok(1));
+    let bad = read(
+        &program,
+        "{\"state\": {}}\n{\"action\": \"send\", \"args\": [2], \"state\": {\"inbox\": [2]}}\n",
+    );
+    assert!(session.push(&bad.events[1]).is_err());
+    assert_eq!(session.matched(), 3);
+    assert_eq!(session.push(&trace.events[3]), Ok(1));
+    assert_eq!(session.matched(), 4);
 }

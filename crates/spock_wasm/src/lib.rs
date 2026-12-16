@@ -60,6 +60,9 @@ pub struct TraceOptions {
     /// Stop with an error when the run could be in more than this many states at one of the
     /// trace's events, as `--max-states` does: 1,000,000 unless given.
     pub max_states: Option<usize>,
+    /// Allow at most this many hidden steps between consecutive trace events, as `--max-hidden`
+    /// does: unbounded unless given.
+    pub max_hidden: Option<usize>,
     /// Whether to add `text` to the report: what `spock trace` prints for it, without color.
     pub text: bool,
 }
@@ -319,8 +322,10 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
         }
     };
     let defaults = engine_trace::Options::default();
-    let engine =
-        engine_trace::Options { max_states: options.max_states.unwrap_or(defaults.max_states) };
+    let engine = engine_trace::Options {
+        max_states: options.max_states.unwrap_or(defaults.max_states),
+        max_hidden: options.max_hidden,
+    };
     let started = clock::Started::now();
     let mut report = spock_engine::validate(&program, &trace, &engine);
     report.elapsed = started.elapsed_or(report.elapsed);

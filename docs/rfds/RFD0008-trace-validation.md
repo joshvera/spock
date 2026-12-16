@@ -337,6 +337,9 @@ pub struct Options {
     /// Stop with an error once the states the run could be in, at one event, pass this.
     /// One million by default.
     pub max_states: usize,
+    /// At most this many steps of the model's `hidden` actions between two consecutive
+    /// events (`None` is unbounded).
+    pub max_hidden: Option<usize>,
 }
 ```
 

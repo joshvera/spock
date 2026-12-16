@@ -727,3 +727,48 @@ model many { init = State::init; next = State::choose_result; terminal = State::
         run.stdout
     );
 }
+
+#[test]
+fn max_hidden_bounds_hidden_steps_per_invocation() {
+    let trace = "State::init\nState::send(0)\nState::send(1)\nState::send(2)\n  inbox = {0, 1, 2}\n\
+                 State::recv(2)\n  inbox = {}\n";
+    let d = dir(&[("two_losses.trace", trace)]);
+
+    for limit in ["0", "1"] {
+        let (code, report) = json(
+            d.path(),
+            &[
+                "trace",
+                "--no-daemon",
+                "channel.spock",
+                "two_losses.trace",
+                "--model",
+                "unlogged_losses",
+                "--max-hidden",
+                limit,
+            ],
+        );
+        assert_eq!(code, 14, "limit {limit}: {report}");
+        assert_eq!(report["outcome"]["kind"], "diverges");
+        assert_eq!(report["outcome"]["line"], 6);
+    }
+
+    let (code, report) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "channel.spock",
+            "two_losses.trace",
+            "--model",
+            "unlogged_losses",
+            "--max-hidden",
+            "2",
+        ],
+    );
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["outcome"]["kind"], "matches");
+    let hidden_count =
+        report["behavior"].as_array().unwrap().iter().filter(|s| s["line"].is_null()).count();
+    assert_eq!(hidden_count, 2);
+}

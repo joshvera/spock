@@ -69,6 +69,9 @@ pub struct TraceCheckArgs {
     /// [default: 1000000].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     max_states: Option<u64>,
+    /// Allow at most N hidden steps between consecutive trace events (default: unbounded).
+    #[arg(long, value_name = "N")]
+    max_hidden: Option<usize>,
     /// Fail unless every leaf action reachable from `next` is exercised by the trace.
     #[arg(long)]
     require_all_actions: bool,
@@ -210,8 +213,9 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         }
     };
 
-    // Use `spock daemon` automatically if already running (or auto-start if `--daemon`), unless `--no-daemon`.
-    if !args.no_daemon {
+    // Use `spock daemon` automatically if already running (or auto-start if `--daemon`), unless
+    // `--no-daemon` or using local-only options not yet forwarded by the daemon RPC.
+    if !args.no_daemon && args.max_hidden.is_none() {
         let socket = args.socket.clone().unwrap_or_else(default_socket_path);
         let client_opt = if args.daemon {
             match Client::connect_or_start(Some(&socket)) {
@@ -280,8 +284,10 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options =
-        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let options = Options {
+        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
+        max_hidden: args.max_hidden,
+    };
     let report = spock_engine::validate(&program, &trace, &options);
     let behavior = match &report.outcome {
         Outcome::Matches { behavior }

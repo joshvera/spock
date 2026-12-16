@@ -38,18 +38,22 @@ use crate::{
     word::Word,
 };
 
-/// How to check a trace. The actions the system doesn't log are the model's `hidden`: any
-/// number of their steps may come between two events.
+/// How to check a trace. The actions the system doesn't log are the model's `hidden`: by default
+/// any number of their steps may come between two events, or at most `max_hidden` when bounded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
     /// The most states the run may be in at an event. Past it the check stops with an error:
     /// the trace says too little to tell the states apart.
     pub max_states: usize,
+    /// At most this many steps of the model's `hidden` actions between two consecutive events
+    /// (`None` is unbounded).
+    #[serde(default)]
+    pub max_hidden: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_states: 1_000_000 }
+        Options { max_states: 1_000_000, max_hidden: None }
     }
 }
 
@@ -487,6 +491,7 @@ struct Model {
     hidden: Vec<bool>,
     any_hidden: bool,
     max_states: usize,
+    max_hidden: Option<usize>,
 }
 
 /// How far a session has got.
@@ -542,6 +547,7 @@ impl Model {
             hidden: &self.hidden,
             any_hidden: self.any_hidden,
             max_states: self.max_states,
+            max_hidden: self.max_hidden,
         };
         Check { m, nodes, generated, most }
     }
@@ -645,6 +651,7 @@ impl Session {
             Nodes { vars: compiled.vars, slots: Vec::new(), args: Vec::new(), nodes: Vec::new() };
         let any_hidden = hidden.contains(&true);
         let max_states = options.max_states;
+        let max_hidden = options.max_hidden;
         let progress = Progress {
             events: Vec::new(),
             lines: Vec::new(),
@@ -654,7 +661,8 @@ impl Session {
             generated: 0,
             most: 0,
         };
-        let model = Model { program, store, compiled, steps, hidden, any_hidden, max_states };
+        let model =
+            Model { program, store, compiled, steps, hidden, any_hidden, max_states, max_hidden };
         Ok((model, progress))
     }
 
@@ -861,6 +869,7 @@ impl Model {
             hidden: &self.hidden,
             any_hidden: self.any_hidden,
             max_states: self.max_states,
+            max_hidden: self.max_hidden,
         };
         if let Err(err) = grow(&self.store) {
             return Err(Outcome::Error {
@@ -933,6 +942,7 @@ impl Model {
             hidden: &self.hidden,
             any_hidden: self.any_hidden,
             max_states: self.max_states,
+            max_hidden: self.max_hidden,
         };
         let mut out = Vec::new();
         let mut args = Vec::new();
@@ -1007,6 +1017,7 @@ impl Model {
             hidden: &self.hidden,
             any_hidden: self.any_hidden,
             max_states: self.max_states,
+            max_hidden: self.max_hidden,
         };
         let (action, args) = match step {
             None => (None, Vec::new()),
@@ -1894,6 +1905,7 @@ struct Matcher<'a, 's> {
     hidden: &'a [bool],
     any_hidden: bool,
     max_states: usize,
+    max_hidden: Option<usize>,
 }
 
 impl Matcher<'_, '_> {
@@ -2231,18 +2243,20 @@ impl<'s> Check<'_, 's> {
         let line = &m.lines[i];
         let event = i as u32;
         // Every state the run could be in before the event's step: those before it, and those
-        // hidden steps reach from them.
-        let mut closure = before.to_vec();
+        // hidden steps reach from them (up to `max_hidden` hidden steps when bounded).
+        let mut closure: Vec<(u32, usize)> = before.iter().map(|&id| (id, 0)).collect();
         let mut in_closure = FxHashSet::<Box<[Word]>>::default();
-        if m.any_hidden {
+        let allow_hidden = m.any_hidden && m.max_hidden != Some(0);
+        if allow_hidden {
             in_closure.extend(before.iter().map(|&id| Box::from(self.nodes.slots(id))));
         }
         let (mut after, mut in_after) = (Vec::new(), FxHashSet::<Box<[Word]>>::default());
         let (mut cur, mut args) = (vec![Word::FALSE; m.compiled.vars], Vec::new());
         let mut next = 0;
         while next < closure.len() {
-            let from = closure[next];
+            let (from, hidden_depth) = closure[next];
             next += 1;
+            let can_hide = allow_hidden && m.max_hidden.is_none_or(|limit| hidden_depth < limit);
             cur.copy_from_slice(self.nodes.slots(from));
             if line.action.is_none()
                 && m.state_matches(&cur, None, &line.state)
@@ -2259,7 +2273,7 @@ impl<'s> Check<'_, 's> {
             let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
                 *generated += 1;
                 let site = m.site(emitted.site);
-                let hidden = m.hidden[site.action as usize];
+                let hidden = can_hide && m.hidden[site.action as usize];
                 let named = line.action.as_ref();
                 if !hidden && named.is_some_and(|(action, _)| *action != site.action) {
                     return Ok(true);
@@ -2326,11 +2340,9 @@ impl<'s> Check<'_, 's> {
                 }
                 if hidden && !in_closure.contains(succ) {
                     in_closure.insert(Box::from(succ));
-                    closure.push(nodes.push(
-                        succ,
-                        from,
-                        Step::Hidden { site: emitted.site },
-                        &args,
+                    closure.push((
+                        nodes.push(succ, from, Step::Hidden { site: emitted.site }, &args),
+                        hidden_depth + 1,
                     ));
                 }
                 if matches && !in_after.contains(succ) {
@@ -2352,7 +2364,11 @@ impl<'s> Check<'_, 's> {
             }
         }
         self.most = self.most.max(closure.len()).max(after.len());
-        Ok(if after.is_empty() { Stepped::Missed(closure) } else { Stepped::Matched(after) })
+        Ok(if after.is_empty() {
+            Stepped::Missed(closure.into_iter().map(|(id, _)| id).collect())
+        } else {
+            Stepped::Matched(after)
+        })
     }
 
     /// The divergence at the first event: no initial state matches it.

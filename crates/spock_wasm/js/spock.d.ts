@@ -23,6 +23,8 @@ export interface TraceOptions {
   model?: string;
   /** Stop with an error when the run could be in more states than this, as `--max-states` does. */
   maxStates?: number;
+  /** Allow at most this many hidden steps between consecutive trace events, as `--max-hidden` does. */
+  maxHidden?: number;
   /** Add `text` to the report: what `spock trace` prints for it, without color. */
   text?: boolean;
 }

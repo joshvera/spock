@@ -710,6 +710,7 @@ impl EngineState {
         let (source, program) = load_program(&spec_path, model, root_path.as_deref())?;
         let opts = TraceOptions {
             max_states: max_states.unwrap_or_else(|| TraceOptions::default().max_states),
+            ..TraceOptions::default()
         };
         let session = Session::open(&program, &opts).map_err(|outcome| match outcome {
             TraceOutcome::Error { message, .. } => message,
@@ -844,7 +845,9 @@ impl EngineState {
             "z3" => Solver::Z3,
             "cvc5" => Solver::Cvc5,
             other => {
-                return Err(format!("unknown solver `{other}` (expected `native`, `z3`, or `cvc5`)"));
+                return Err(format!(
+                    "unknown solver `{other}` (expected `native`, `z3`, or `cvc5`)"
+                ));
             }
         };
         let opts = ProveOptions {
