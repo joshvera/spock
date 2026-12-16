@@ -761,7 +761,7 @@ export async function exchangeGithubOAuthCode(
   clientId: string,
   clientSecret: string,
   code: string,
-  redirectUri: string,
+  redirectUri?: string,
   fetchImpl?: typeof fetch,
 ): Promise<{ accessToken: string }> {
   const fn = fetchImpl ?? fetch;
@@ -776,7 +776,7 @@ export async function exchangeGithubOAuthCode(
       client_id: clientId,
       client_secret: clientSecret,
       code,
-      redirect_uri: redirectUri,
+      ...(redirectUri ? { redirect_uri: redirectUri } : {}),
     }),
     signal: AbortSignal.timeout(15_000),
   });

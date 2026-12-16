@@ -1,5 +1,5 @@
 import { Badge, Banner, Button } from "@cloudflare/kumo";
-import { CheckCircleIcon, PlayIcon, SparkleIcon, WrenchIcon } from "@phosphor-icons/react";
+import { CheckCircleIcon, CloudIcon, PlayIcon, SparkleIcon, WrenchIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { SpockEditor } from "./SpockEditor.tsx";
 import { SpockSelect } from "./SpockSelect.tsx";
@@ -108,9 +108,61 @@ model three_rms {
 }
 `,
   },
+  {
+    label: "Die Hard",
+    filename: "spec/die_hard.spock",
+    source: `struct State {
+    big: 0..=5,
+    small: 0..=3,
+}
+
+fn min(m: Int, n: Int) -> Int {
+    if m < n { m } else { n }
+}
+
+impl State {
+    action init() -> State {
+        State { big: 0, small: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            Self { ..self, small: 3 },
+            Self { ..self, big: 5 },
+            Self { ..self, small: 0 },
+            Self { ..self, big: 0 },
+            {
+                let big = min(self.big + self.small, 5);
+                State { big, small: self.small - (big - self.big) }
+            },
+            {
+                let small = min(self.big + self.small, 3);
+                State { big: self.big - (small - self.small), small }
+            },
+        }
+    }
+
+    fn not_solved(self) -> Bool {
+        self.big != 4
+    }
+}
+
+model die_hard {
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_solved];
+}
+`,
+  },
 ];
 
-export function PlaygroundView() {
+export function PlaygroundView({
+  operator = false,
+  onCloudJobCreated,
+}: {
+  operator?: boolean;
+  onCloudJobCreated?: (jobId: string) => void;
+}) {
   const wasm = useSpockWasm();
   const isReady = wasm.status === "ready";
   const [filename, setFilename] = useState(PRESETS[0].filename);
@@ -121,6 +173,7 @@ export function PlaygroundView() {
   const [localCheck, setLocalCheck] = useState<{ report: WasmCheckReport; ms: number } | null>(null);
   const [lintReport, setLintReport] = useState<WasmLintReport | null>(null);
   const [busy, setBusy] = useState(false);
+  const [cloudBusy, setCloudBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -194,47 +247,66 @@ export function PlaygroundView() {
     }
   }
 
+  async function runInCloud() {
+    setCloudBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/run", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          filename,
+          source,
+          ...(model ? { model } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { job?: { id?: string }; error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      if (data.job?.id && onCloudJobCreated) {
+        onCloudJobCreated(data.job.id);
+      } else {
+        setNotice("Submitted cloud job.");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudBusy(false);
+    }
+  }
+
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       <div className="px-4 py-2 border-b border-[var(--spock-hair)] bg-[var(--spock-surface)] flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {PRESETS.map((preset) => (
-            <button
-              key={preset.filename}
-              type="button"
-              onClick={() => {
-                setFilename(preset.filename);
-                setSource(preset.source);
-                setModel("");
-                setLocalCheck(null);
-                setLintReport(null);
-                setError(null);
-                setNotice(null);
-              }}
-              className={`px-2 py-0.5 rounded border text-[11px] font-mono transition-colors ${
-                filename === preset.filename
-                  ? "border-[var(--spock-teal)] bg-[var(--spock-teal)]/10 text-[var(--spock-teal)] font-semibold"
-                  : "border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
-              }`}
-            >
-              {preset.label}
-            </button>
-          ))}
-          <input
+        <div className="flex flex-wrap items-center gap-2">
+          <SpockSelect
             value={filename}
-            onChange={(e) => setFilename(e.target.value)}
-            aria-label="Spock filename"
-            className="ml-1 h-7 w-40 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-2 text-[11px] font-mono text-[var(--spock-ink)] focus:outline-none focus:border-[var(--spock-teal)]"
+            onChange={(nextFilename) => {
+              const preset = PRESETS.find((p) => p.filename === nextFilename);
+              if (!preset) return;
+              setFilename(preset.filename);
+              setSource(preset.source);
+              setModel("");
+              setLocalCheck(null);
+              setLintReport(null);
+              setError(null);
+              setNotice(null);
+            }}
+            aria-label="Sample spec"
+            size="sm"
+            className="w-44"
+            options={PRESETS.map((p) => ({ value: p.filename, label: p.label }))}
           />
           {validation && validation.models.length > 0 && (
             <SpockSelect
-              value={model}
-              onChange={setModel}
+              value={model || "__all__"}
+              onChange={(v) => setModel(v === "__all__" ? "" : v)}
               aria-label="Select Spock model"
               size="sm"
               className="w-40"
               options={[
-                { value: "", label: "All models" },
+                { value: "__all__", label: "All models" },
                 ...validation.models.map((m) => ({ value: m, label: m })),
               ]}
             />
@@ -265,6 +337,17 @@ export function PlaygroundView() {
             <PlayIcon size={12} weight="fill" />
             <span>{busy ? "Checking…" : isReady ? "Check in Browser" : "Loading WASM…"}</span>
           </Button>
+          {operator && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={cloudBusy}
+              onClick={() => void runInCloud()}
+            >
+              <CloudIcon size={13} />
+              <span>{cloudBusy ? "Running…" : "Run in Cloud"}</span>
+            </Button>
+          )}
         </div>
       </div>
 

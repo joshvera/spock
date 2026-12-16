@@ -1458,21 +1458,26 @@ function isPublicPortalOnly(env: Env): boolean {
   return env.SPOCK_PUBLIC_PORTAL === "1" || env.SPOCK_PUBLIC_PORTAL === "true";
 }
 
-// Fail-closed route isolation when deployed as the public Maintainer Portal.
-// Blocks internal operator APIs (/api/*, /admin/api/*, /ws, /mcp) and keeps /health minimal.
+// Fail-closed route isolation when deployed in public GitHub Auth mode (`SPOCK_PUBLIC_PORTAL=1`).
+// Serves the unified `/api/*` surface scoped strictly to the authenticated GitHub user's repos,
+// blocks internal operator APIs (`/ws`, `/mcp`, `/admin/api/*`, and any non-user `/api/*`),
+// and keeps `/health` minimal.
 app.use("*", async (c, next) => {
   if (!isPublicPortalOnly(c.env)) return next();
-  const path = new URL(c.req.url).pathname;
+  const url = new URL(c.req.url);
+  const path = url.pathname;
   if (path === "/health") {
-    return c.json({ ok: true, mode: "portal", version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0" });
+    return c.json({ ok: true, mode: "github", version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0" });
   }
-  if (
-    path === "/ws" ||
-    path === "/mcp" ||
-    path.startsWith("/api/") ||
-    path.startsWith("/admin/api/")
-  ) {
-    return c.json({ error: "not available on public maintainer portal" }, 404);
+  if (path.startsWith("/api/") || path === "/portal/api/auth/callback") {
+    const stripped =
+      path === "/portal/api/auth/callback" ? "/auth/callback" : path.slice("/api".length);
+    const rewrittenUrl = new URL(stripped + url.search, url.origin);
+    const forwarded = new Request(rewrittenUrl.toString(), c.req.raw);
+    return portalApi.fetch(forwarded, c.env, c.executionCtx);
+  }
+  if (path === "/ws" || path === "/mcp" || path.startsWith("/admin/api/")) {
+    return c.json({ error: "not available on public deployment" }, 404);
   }
   return next();
 });
@@ -1612,13 +1617,16 @@ function portalInstallUrl(env: Env): string {
   return `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`;
 }
 
-function portalHomePath(env: Env): string {
-  return isPublicPortalOnly(env) ? "/" : "/portal";
+function portalHomePath(): string {
+  return "/";
 }
 
-app.get("/portal/api/config", (c) => {
+const portalApi = new Hono<AppEnv>();
+
+portalApi.get("/config", (c) => {
   return c.json({
-    portal_only: isPublicPortalOnly(c.env),
+    auth_mode: "github",
+    operator: false,
     oauth_configured: Boolean(
       c.env.GITHUB_APP_CLIENT_ID?.trim() && c.env.GITHUB_APP_CLIENT_SECRET?.trim(),
     ),
@@ -1626,19 +1634,17 @@ app.get("/portal/api/config", (c) => {
   });
 });
 
-app.get("/portal/api/auth/login", (c) => {
+portalApi.get("/auth/login", (c) => {
   const clientId = c.env.GITHUB_APP_CLIENT_ID?.trim();
   const url = new URL(c.req.url);
-  const home = portalHomePath(c.env);
+  const home = portalHomePath();
   if (!clientId) {
     return c.redirect(`${home}?auth_error=github_oauth_not_configured`, 302);
   }
   const nextPath = sanitizePortalNext(c.req.query("next"), home);
   const state = crypto.randomUUID().replace(/-/g, "");
-  const redirectUri = `${url.origin}/portal/api/auth/callback`;
   const authUrl = new URL("https://github.com/login/oauth/authorize");
   authUrl.searchParams.set("client_id", clientId);
-  authUrl.searchParams.set("redirect_uri", redirectUri);
   authUrl.searchParams.set("state", state);
 
   const res = c.redirect(authUrl.toString(), 302);
@@ -1648,9 +1654,9 @@ app.get("/portal/api/auth/login", (c) => {
   return res;
 });
 
-app.get("/portal/api/auth/callback", async (c) => {
+portalApi.get("/auth/callback", async (c) => {
   const url = new URL(c.req.url);
-  const home = portalHomePath(c.env);
+  const home = portalHomePath();
   const code = c.req.query("code") ?? "";
   const state = c.req.query("state") ?? "";
   const expectedState = readCookie(c.req.header("cookie"), PORTAL_STATE_COOKIE);
@@ -1664,8 +1670,7 @@ app.get("/portal/api/auth/callback", async (c) => {
     return c.redirect(`${home}?auth_error=github_oauth_not_configured`, 302);
   }
   try {
-    const redirectUri = `${url.origin}/portal/api/auth/callback`;
-    const { accessToken } = await exchangeGithubOAuthCode(clientId, clientSecret, code, redirectUri);
+    const { accessToken } = await exchangeGithubOAuthCode(clientId, clientSecret, code);
     const [ghUser, maintainedRepos] = await Promise.all([
       fetchGithubOAuthUser(accessToken),
       fetchGithubUserMaintainedRepos(accessToken),
@@ -1705,7 +1710,7 @@ app.get("/portal/api/auth/callback", async (c) => {
   }
 });
 
-app.post("/portal/api/auth/logout", async (c) => {
+portalApi.post("/auth/logout", async (c) => {
   const url = new URL(c.req.url);
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
@@ -1720,7 +1725,7 @@ app.post("/portal/api/auth/logout", async (c) => {
   return res;
 });
 
-app.get("/portal/api/me", async (c) => {
+portalApi.get("/me", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) {
@@ -1838,7 +1843,7 @@ app.get("/portal/api/me", async (c) => {
   });
 });
 
-app.put("/portal/api/settings", async (c) => {
+portalApi.put("/settings", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -1874,7 +1879,7 @@ app.put("/portal/api/settings", async (c) => {
   return c.json({ settings: updated });
 });
 
-app.put("/portal/api/repos", async (c) => {
+portalApi.put("/repos", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -1946,7 +1951,7 @@ app.put("/portal/api/repos", async (c) => {
   return c.json({ saved });
 });
 
-app.post("/portal/api/repos/scan", async (c) => {
+portalApi.post("/repos/scan", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -2059,7 +2064,7 @@ app.post("/portal/api/repos/scan", async (c) => {
   }
 });
 
-app.post("/portal/api/repos/scan/stop", async (c) => {
+portalApi.post("/repos/scan/stop", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -2089,7 +2094,7 @@ app.post("/portal/api/repos/scan/stop", async (c) => {
   return c.json({ ok: true, campaign: updated ?? campaign });
 });
 
-app.get("/portal/api/campaigns/:id", async (c) => {
+portalApi.get("/campaigns/:id", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -2178,7 +2183,7 @@ app.get("/portal/api/campaigns/:id", async (c) => {
   });
 });
 
-app.post("/portal/api/campaigns/:id/:action", async (c) => {
+portalApi.post("/campaigns/:id/:action", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -2207,7 +2212,7 @@ app.post("/portal/api/campaigns/:id/:action", async (c) => {
   return c.json({ ok: true, campaign: updated ?? campaign });
 });
 
-app.get("/portal/api/findings/:id", async (c) => {
+portalApi.get("/findings/:id", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -2220,7 +2225,7 @@ app.get("/portal/api/findings/:id", async (c) => {
   return c.json(detail);
 });
 
-app.post("/portal/api/findings/:id/repro-prompt", async (c) => {
+portalApi.post("/findings/:id/repro-prompt", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -2250,7 +2255,7 @@ app.post("/portal/api/findings/:id/repro-prompt", async (c) => {
   return c.json({ clone_url: cloneUrl, expires_at: expiresAt, prompt });
 });
 
-app.post("/portal/api/findings/:id/acknowledge", async (c) => {
+portalApi.post("/findings/:id/acknowledge", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
@@ -2370,11 +2375,275 @@ app.post("/v1/auth/login", async (c) => {
   });
 });
 
-// Live KeystoneDB runner config (shared by CLI `/v1/config`, SPA `/api/config`, legacy `/admin/api/config`).
+// Live KeystoneDB runner config + unified auth mode descriptor.
 async function handleGetConfig(c: AppContext) {
   const config = await c.get("storage").getRunnerConfig();
-  return c.json({ config });
+  return c.json({
+    config,
+    auth_mode: "access",
+    operator: true,
+    oauth_configured: Boolean(
+      c.env.GITHUB_APP_CLIENT_ID?.trim() && c.env.GITHUB_APP_CLIENT_SECRET?.trim(),
+    ),
+    install_url: portalInstallUrl(c.env),
+  });
 }
+
+// Unified `/api/me` for Access / operator deployments so the single SPA uses identical endpoints.
+app.get("/api/me", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const [connectedList, allFindings, allCampaigns, userSettings] = await Promise.all([
+    storage.listConnectedRepos(),
+    storage.listFindings({ limit: 300 }),
+    storage.listCampaigns(200),
+    storage.getPortalUserSettings(0),
+  ]);
+  const repoMap = new Map<
+    string,
+    {
+      repo: string;
+      org: string;
+      name: string;
+      ecosystem: string;
+      defaultBranch: string;
+      role: "admin" | "maintain";
+      connected: boolean;
+      pvrEnabled: boolean;
+      hasSecurityMd: boolean;
+      allowAutoPr: boolean;
+      prAsDraft: boolean;
+      trigger: RepoTriggerMode;
+      durationMinutes: number;
+      maxOpenPrs: number;
+      hasAdvisory: boolean;
+    }
+  >();
+  const splitRepo = (r: string) => {
+    const idx = r.indexOf("/");
+    return idx > 0 ? { org: r.slice(0, idx), name: r.slice(idx + 1) } : { org: r, name: r };
+  };
+  for (const cr of connectedList) {
+    const { org, name } = splitRepo(cr.repo);
+    repoMap.set(cr.repo.toLowerCase(), {
+      repo: cr.repo,
+      org: cr.org || org,
+      name: cr.name || name,
+      ecosystem: cr.ecosystem || "unknown",
+      defaultBranch: "main",
+      role: cr.role ?? "admin",
+      connected: cr.connected,
+      pvrEnabled: Boolean(cr.pvrEnabled),
+      hasSecurityMd: Boolean(cr.hasSecurityMd),
+      allowAutoPr: cr.allowAutoPr,
+      prAsDraft: cr.prAsDraft,
+      trigger: cr.trigger,
+      durationMinutes: cr.durationMinutes ?? userSettings.defaultDurationMinutes,
+      maxOpenPrs: cr.maxOpenPrs,
+      hasAdvisory: false,
+    });
+  }
+  const findingsByCampaign = new Map<string, number>();
+  for (const f of allFindings) {
+    if (f.campaignId) {
+      findingsByCampaign.set(f.campaignId, (findingsByCampaign.get(f.campaignId) ?? 0) + 1);
+    }
+    const k = f.repo.toLowerCase();
+    let entry = repoMap.get(k);
+    if (!entry) {
+      const { org, name } = splitRepo(f.repo);
+      entry = {
+        repo: f.repo,
+        org,
+        name,
+        ecosystem: f.ecosystem || "unknown",
+        defaultBranch: "main",
+        role: "admin",
+        connected: true,
+        pvrEnabled: false,
+        hasSecurityMd: false,
+        allowAutoPr: false,
+        prAsDraft: true,
+        trigger: "manual",
+        durationMinutes: userSettings.defaultDurationMinutes,
+        maxOpenPrs: 2,
+        hasAdvisory: false,
+      };
+      repoMap.set(k, entry);
+    } else if (entry.ecosystem === "unknown" && f.ecosystem) {
+      entry.ecosystem = f.ecosystem;
+    }
+    if (!f.securityTriage || f.securityTriage.disclosurePath !== "public_pr") {
+      entry.hasAdvisory = true;
+    }
+  }
+  const advisories = allFindings.filter(
+    (f) => !f.securityTriage || f.securityTriage.disclosurePath !== "public_pr",
+  );
+  const pullRequests = allFindings.filter(
+    (f) => f.securityTriage?.disclosurePath === "public_pr" && !f.securityTriage.error,
+  );
+  const campaigns = allCampaigns
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((camp) => ({
+      id: camp.id,
+      repo: camp.repo,
+      baseSha: camp.baseSha,
+      ecosystem: camp.ecosystem ?? "unknown",
+      status: camp.status,
+      durationMs: camp.durationMs,
+      findingsCount: findingsByCampaign.get(camp.id) ?? 0,
+      createdAt: camp.createdAt,
+      updatedAt: camp.updatedAt,
+      startedBy: camp.startedBy ?? camp.user,
+      notes: camp.notes,
+    }));
+  const activeRuns = campaigns
+    .filter(
+      (camp) => camp.status === "active" || camp.status === "running" || camp.status === "paused",
+    )
+    .map((camp) => ({
+      campaignId: camp.id,
+      repo: camp.repo,
+      status: camp.status,
+      startedAt: camp.createdAt,
+      durationMs: camp.durationMs,
+      findingsCount: camp.findingsCount,
+    }));
+  return c.json({
+    authenticated: true,
+    operator: true,
+    user: {
+      login: identity.user,
+      ...(identity.email ? { email: identity.email } : {}),
+    },
+    install_url: portalInstallUrl(c.env),
+    settings: userSettings,
+    repos: [...repoMap.values()].sort((a, b) => a.repo.localeCompare(b.repo)),
+    findings: allFindings,
+    advisories,
+    pullRequests,
+    campaigns,
+    activeRuns,
+  });
+});
+
+app.put("/api/settings", async (c) => {
+  const storage = c.get("storage");
+  let body: {
+    defaultTrigger?: RepoTriggerMode;
+    defaultDurationMinutes?: number;
+    defaultAllowAutoPr?: boolean;
+    defaultPrAsDraft?: boolean;
+    defaultMaxOpenPrs?: number;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const saved = await storage.putPortalUserSettings(0, {
+    ...(body.defaultTrigger && VALID_REPO_TRIGGERS.has(body.defaultTrigger)
+      ? { defaultTrigger: body.defaultTrigger }
+      : {}),
+    ...(typeof body.defaultDurationMinutes === "number"
+      ? { defaultDurationMinutes: body.defaultDurationMinutes }
+      : {}),
+    ...(typeof body.defaultAllowAutoPr === "boolean"
+      ? { defaultAllowAutoPr: body.defaultAllowAutoPr }
+      : {}),
+    ...(typeof body.defaultPrAsDraft === "boolean"
+      ? { defaultPrAsDraft: body.defaultPrAsDraft }
+      : {}),
+    ...(typeof body.defaultMaxOpenPrs === "number"
+      ? { defaultMaxOpenPrs: body.defaultMaxOpenPrs }
+      : {}),
+  });
+  return c.json({ settings: saved });
+});
+
+app.put("/api/repos", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  let body: {
+    updates?: Array<{
+      repo: string;
+      connected?: boolean;
+      allowAutoPr?: boolean;
+      prAsDraft?: boolean;
+      trigger?: RepoTriggerMode;
+      durationMinutes?: number;
+      maxOpenPrs?: number;
+    }>;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const updates = Array.isArray(body.updates) ? body.updates : [];
+  const defaults = await storage.getPortalUserSettings(0);
+  const saved: ConnectedRepoRecord[] = [];
+  for (const item of updates) {
+    const repo = String(item.repo ?? "").trim();
+    if (!repo) continue;
+    const idx = repo.indexOf("/");
+    const org = idx > 0 ? repo.slice(0, idx) : repo;
+    const name = idx > 0 ? repo.slice(idx + 1) : repo;
+    const existing = await storage.getConnectedRepo(repo);
+    const trigger: RepoTriggerMode =
+      item.trigger && VALID_REPO_TRIGGERS.has(item.trigger)
+        ? item.trigger
+        : (existing?.trigger ?? defaults.defaultTrigger);
+    const durationMinutes =
+      typeof item.durationMinutes === "number" && Number.isFinite(item.durationMinutes)
+        ? Math.max(15, Math.min(240, Math.round(item.durationMinutes)))
+        : (existing?.durationMinutes ?? defaults.defaultDurationMinutes);
+    const maxOpenPrs =
+      typeof item.maxOpenPrs === "number" && Number.isFinite(item.maxOpenPrs)
+        ? Math.max(1, Math.min(5, Math.round(item.maxOpenPrs)))
+        : (existing?.maxOpenPrs ?? defaults.defaultMaxOpenPrs);
+    const rec = await storage.upsertConnectedRepo({
+      repo,
+      org: existing?.org ?? org,
+      name: existing?.name ?? name,
+      ecosystem: existing?.ecosystem ?? "unknown",
+      role: existing?.role ?? "admin",
+      connected: typeof item.connected === "boolean" ? item.connected : (existing?.connected ?? true),
+      pvrEnabled: existing?.pvrEnabled ?? false,
+      hasSecurityMd: existing?.hasSecurityMd ?? false,
+      allowAutoPr:
+        typeof item.allowAutoPr === "boolean"
+          ? item.allowAutoPr
+          : (existing?.allowAutoPr ?? defaults.defaultAllowAutoPr),
+      prAsDraft:
+        typeof item.prAsDraft === "boolean"
+          ? item.prAsDraft
+          : (existing?.prAsDraft ?? defaults.defaultPrAsDraft),
+      trigger,
+      durationMinutes,
+      maxOpenPrs,
+      connectedBy: identity.user,
+      updatedAt: Date.now(),
+    });
+    saved.push(rec);
+  }
+  return c.json({ updated: saved.length, repos: saved });
+});
+
+app.post("/api/findings/:id/acknowledge", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const id = c.req.param("id") ?? "";
+  const existing = await storage.getFinding(id);
+  if (!existing) return c.json({ error: "finding not found" }, 404);
+  const updated = await storage.updateFinding(id, {
+    status: "review",
+    disclosureState: "ghsa_draft",
+    lastReviewSummary: `Acknowledged by ${identity.user}`,
+  });
+  return c.json({ finding: updated ?? existing });
+});
 async function handlePutConfig(c: AppContext) {
   let body: {
     maxInstances?: number | null;
