@@ -6648,6 +6648,76 @@ publicApp.get("/health", (c) =>
 publicApp.route("/auth", authRouter);
 publicApp.get("/portal/api/auth/callback", handleGithubCallback); // transition alias for existing GitHub App setting
 publicApp.route("/api", portalApi);
+publicApp.all("/v1/*", async (c) => {
+  const authHeader = c.req.header("authorization") ?? "";
+  const m = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!m) {
+    return c.json(
+      { error: "Authorization: Bearer <token> required (run `spock cloud login`)" },
+      401,
+    );
+  }
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const hash = await sha256Hex(new TextEncoder().encode(m[1].trim()));
+  const tokenRec = await storage.lookupDeviceTokenFull(hash);
+  if (!tokenRec || tokenRec.revoked) {
+    return c.json({ error: "invalid or revoked bearer token" }, 401);
+  }
+  const isAdmin =
+    tokenRec.scope === "operator" ||
+    isBootstrapAdmin(c.env, tokenRec.user, tokenRec.githubUserId) ||
+    (typeof tokenRec.githubUserId === "number" &&
+      (await storage.getUserAccount(tokenRec.githubUserId))?.tier === "admin");
+
+  const pathname = new URL(c.req.url).pathname;
+  if (!isAdmin) {
+    const allowedRepos = new Set((tokenRec.allowedRepos ?? []).map((r) => r.toLowerCase()));
+    if (
+      pathname.startsWith("/v1/config") ||
+      pathname.startsWith("/v1/campaign-defaults") ||
+      pathname.startsWith("/v1/models") ||
+      pathname.startsWith("/v1/artifacts/gc") ||
+      pathname.startsWith("/v1/findings/batch-process") ||
+      pathname.startsWith("/v1/jobs")
+    ) {
+      return c.json({ error: "admin tier required" }, 403);
+    }
+    if (pathname === "/v1/findings" && c.req.method === "GET") {
+      const repoParam = c.req.query("repo")?.trim().toLowerCase();
+      if (repoParam && !allowedRepos.has(repoParam)) {
+        return c.json({ error: "forbidden for repository" }, 403);
+      }
+      const all = await storage.listFindings({ limit: 200 });
+      const filtered = all.filter(
+        (f) =>
+          allowedRepos.has(f.repo.toLowerCase()) &&
+          (!repoParam || f.repo.toLowerCase() === repoParam),
+      );
+      return c.json({ findings: filtered });
+    }
+    if (pathname === "/v1/findings" && c.req.method === "POST") {
+      const clone = c.req.raw.clone();
+      const body = (await clone.json().catch(() => null)) as { repo?: string } | null;
+      const repo = typeof body?.repo === "string" ? body.repo.trim().toLowerCase() : "";
+      if (!repo || !allowedRepos.has(repo)) {
+        return c.json(
+          { error: "forbidden: bearer token does not have access to this repository" },
+          403,
+        );
+      }
+    } else if (pathname.startsWith("/v1/findings/")) {
+      const findingId = pathname.slice("/v1/findings/".length).split("/")[0] ?? "";
+      const existing = findingId ? await storage.getFinding(findingId) : null;
+      if (!existing || !allowedRepos.has(existing.repo.toLowerCase())) {
+        return c.json({ error: "finding not found" }, 404);
+      }
+    } else if (pathname.startsWith("/v1/campaigns")) {
+      return c.json({ error: "admin tier required for /v1/campaigns" }, 403);
+    }
+  }
+
+  return app.fetch(c.req.raw, c.env, c.executionCtx);
+});
 publicApp.get("/ws/node", handleNodeWebSocket);
 publicApp.get("/ws", async (c) => {
   if (!(await resolvePortalAdminContext(c))) {
