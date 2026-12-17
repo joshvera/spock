@@ -304,7 +304,7 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
             TypeDefKind::Variant(ctors) => {
                 let (ctor, fields) = data_of(store, w);
                 let decl = &ctors[ctor.index() as usize];
-                let fields = fields.iter().zip(&decl.fields);
+                let fields = fields.as_slice().iter().zip(&decl.fields);
                 Value::Ctor(
                     *id,
                     ctor.index(),

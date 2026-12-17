@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use spock_ir::Span;
 
 use crate::{
-    order::{cmp, data_of, int_of},
+    order::{cmp, ctor_of, int_of, payload_of},
     store::{Kind, Store, StoreWriter},
     word::{Tag, Word},
 };
@@ -1258,13 +1258,19 @@ impl<'s> Heap<'s> {
     /// Interns a constructor whose `ctor` and payload fields are already contiguous in `words`.
     #[inline]
     pub fn data_words(&mut self, words: &[Word]) -> Word {
+        if words.len() == 2
+            && let Some(small) = Word::try_small_ctor1(words[0], words[1])
+        {
+            return small;
+        }
         self.writer.intern(Kind::Data, words)
     }
 
     /// The constructor `ctor` (a `Ctor` word) with a payload.
     pub fn data(&mut self, ctor: Word, fields: &[Word]) -> Word {
         if fields.len() == 1 {
-            return self.writer.intern(Kind::Data, &[ctor, fields[0]]);
+            return Word::try_small_ctor1(ctor, fields[0])
+                .unwrap_or_else(|| self.writer.intern(Kind::Data, &[ctor, fields[0]]));
         }
         if fields.len() <= 7 {
             let mut buf = [Word::FALSE; 8];
@@ -1280,12 +1286,12 @@ impl<'s> Heap<'s> {
 
     /// A constructor value's `Ctor` word.
     pub fn ctor_of(&self, w: Word) -> Word {
-        data_of(self.store, w).0
+        ctor_of(self.store, w)
     }
 
     /// Field `i` of a constructor's payload.
     pub fn payload(&self, w: Word, i: u32) -> Word {
-        data_of(self.store, w).1[i as usize]
+        payload_of(self.store, w, i)
     }
 
     /// Fast transitive closure `r+` of a binary relation `Set<(A, A)>`:

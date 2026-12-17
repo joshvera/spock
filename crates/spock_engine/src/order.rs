@@ -23,14 +23,53 @@ pub(crate) fn int_of(store: &Store, w: Word) -> i64 {
     }
 }
 
-/// A constructor value's `Ctor` word and its fields.
+/// Stack-allocated or store-borrowed payload fields of a constructor value (zero heap allocation).
+pub(crate) enum CtorFields<'a> {
+    Slice(&'a [Word]),
+    One([Word; 1]),
+}
+
+impl CtorFields<'_> {
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[Word] {
+        match self {
+            CtorFields::Slice(s) => s,
+            CtorFields::One(a) => a,
+        }
+    }
+}
+
+/// A constructor value's `Ctor` word and its payload fields.
 #[inline(always)]
-pub(crate) fn data_of(store: &Store, w: Word) -> (Word, &[Word]) {
-    if w.tag() == Tag::Ctor {
-        (w, &[])
+pub(crate) fn data_of(store: &Store, w: Word) -> (Word, CtorFields<'_>) {
+    match w.tag() {
+        Tag::Ctor => (w, CtorFields::Slice(&[])),
+        Tag::SmallCtor1 => (w.small_ctor1_ctor(), CtorFields::One([w.small_ctor1_payload()])),
+        _ => {
+            let words = store.words(w);
+            (words[0], CtorFields::Slice(&words[1..]))
+        }
+    }
+}
+
+/// A constructor value's `Ctor` word.
+#[inline(always)]
+pub(crate) fn ctor_of(store: &Store, w: Word) -> Word {
+    match w.tag() {
+        Tag::Ctor => w,
+        Tag::SmallCtor1 => w.small_ctor1_ctor(),
+        _ => store.words(w)[0],
+    }
+}
+
+/// Field `i` of a constructor value's payload.
+#[inline(always)]
+pub(crate) fn payload_of(store: &Store, w: Word, i: u32) -> Word {
+    if w.tag() == Tag::SmallCtor1 {
+        debug_assert_eq!(i, 0);
+        w.small_ctor1_payload()
     } else {
-        let words = store.words(w);
-        (words[0], &words[1..])
+        store.words(w)[i as usize + 1]
     }
 }
 
@@ -57,8 +96,9 @@ pub(crate) fn cmp(store: &Store, a: Word, b: Word) -> Ordering {
 fn cmp_slow(store: &Store, a: Word, b: Word, ta: Tag, tb: Tag) -> Ordering {
     match (ta, tb) {
         (Tag::Int | Tag::Big, Tag::Int | Tag::Big) => int_of(store, a).cmp(&int_of(store, b)),
-        (Tag::Ctor | Tag::Data, Tag::Ctor | Tag::Data) => {
-            let ((ca, fa), (cb, fb)) = (data_of(store, a), data_of(store, b));
+        (Tag::Ctor | Tag::SmallCtor1 | Tag::Data, Tag::Ctor | Tag::SmallCtor1 | Tag::Data) => {
+            let ((ca, fa_buf), (cb, fb_buf)) = (data_of(store, a), data_of(store, b));
+            let (fa, fb) = (fa_buf.as_slice(), fb_buf.as_slice());
             let o = ca.raw().cmp(&cb.raw());
             if o.is_ne() {
                 return o;

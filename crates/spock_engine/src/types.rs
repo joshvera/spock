@@ -179,7 +179,7 @@ impl TypeChecks {
                 DefPlan::Struct(fields) => self.all(store, store.words(w), fields),
                 DefPlan::Variant(ctors) => {
                     let (ctor, fields) = data_of(store, w);
-                    self.all(store, fields, &ctors[ctor.index() as usize])
+                    self.all(store, fields.as_slice(), &ctors[ctor.index() as usize])
                 }
             },
             Plan::Fields(fields) => self.all(store, store.words(w), fields),

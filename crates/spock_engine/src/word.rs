@@ -44,16 +44,20 @@ pub enum Tag {
     Rational = 14,
     /// An exact canonical small rational (`|num| < 2^27`, `1 <= den < 2^28`), unboxed in payload.
     SmallRat = 15,
+    /// An unboxed 1-payload constructor (`Option<T>`, `Result<T, E>`, 1-field variants) when
+    /// `ty < 2^14`, `ctor < 2^6`, and payload is `Bool`, 34-bit signed `Int`, `Atom(ty<2^14, idx<2^20)`,
+    /// or 0-payload `Ctor(ty<2^14, idx<2^20)`. Mechanized in `TypedTLA.smallCtor1_*` (Part 10).
+    SmallCtor1 = 16,
     /// An unboxed bitset of small non-negative integers in `0..56` (56-bit mask in payload).
     /// `mask == 0` (`Word::EMPTY_SET`) is the universal canonical empty set for every `Set<T>`.
     /// Soundness mechanized in `formal/TypedTLA/TypedTLA/TypeDirectedOpts.lean` (Part 7).
-    SmallIntSet = 16,
+    SmallIntSet = 17,
     /// An unboxed non-empty bitset of atoms of one type `ty < 2^24` with indices `< 32`.
     /// Payload: `(ty << 32) | mask` with `mask != 0`.
-    SmallAtomSet = 17,
+    SmallAtomSet = 18,
     /// An unboxed non-empty bitset of 0-payload constructors of one type `ty < 2^24` with
     /// indices `< 32`. Payload: `(ty << 32) | mask` with `mask != 0`.
-    SmallCtorSet = 18,
+    SmallCtorSet = 19,
 }
 
 pub(crate) const TAG_SHIFT: u32 = 56;
@@ -103,6 +107,77 @@ impl Word {
     /// The constructor `index` of the variant `ty`, without its payload.
     pub const fn ctor(ty: u32, index: u32) -> Word {
         Word(((Tag::Ctor as u64) << TAG_SHIFT) | ((ty as u64) << 32) | index as u64)
+    }
+
+    /// Packs a 1-payload constructor `(ctor, payload)` into an unboxed immediate `Tag::SmallCtor1`
+    /// word if `ty < 2^14`, `ctor_idx < 2^6`, and `payload` is an eligible scalar immediate
+    /// (`Bool`, 34-bit signed `Int`, `Atom(ty<2^14, idx<2^20)`, or 0-payload `Ctor(ty<2^14, idx<2^20)`).
+    #[inline]
+    pub fn try_small_ctor1(ctor: Word, payload: Word) -> Option<Word> {
+        debug_assert_eq!(ctor.tag(), Tag::Ctor);
+        let ty = ctor.type_id();
+        let idx = ctor.index();
+        if ty >= (1 << 14) || idx >= (1 << 6) {
+            return None;
+        }
+        let (pkind, pay): (u64, u64) = match payload.tag() {
+            Tag::Bool => (0, payload.0 & 1),
+            Tag::Int => {
+                let n = ((payload.0 << 8) as i64) >> 8;
+                if !(-(1i64 << 33)..(1i64 << 33)).contains(&n) {
+                    return None;
+                }
+                (1, (n as u64) & ((1u64 << 34) - 1))
+            }
+            Tag::Atom => {
+                let aty = payload.type_id();
+                let aidx = payload.index();
+                if aty >= (1 << 14) || aidx >= (1 << 20) {
+                    return None;
+                }
+                (2, ((aty as u64) << 20) | (aidx as u64))
+            }
+            Tag::Ctor => {
+                let cty = payload.type_id();
+                let cidx = payload.index();
+                if cty >= (1 << 14) || cidx >= (1 << 20) {
+                    return None;
+                }
+                (3, ((cty as u64) << 20) | (cidx as u64))
+            }
+            _ => return None,
+        };
+        Some(Word(
+            ((Tag::SmallCtor1 as u64) << TAG_SHIFT)
+                | ((ty as u64) << 42)
+                | ((idx as u64) << 36)
+                | (pkind << 34)
+                | pay,
+        ))
+    }
+
+    /// Extracts the `Tag::Ctor` word of a `Tag::SmallCtor1` value.
+    #[inline(always)]
+    pub const fn small_ctor1_ctor(self) -> Word {
+        let ty = ((self.0 >> 42) & 0x3FFF) as u32;
+        let idx = ((self.0 >> 36) & 0x3F) as u32;
+        Word::ctor(ty, idx)
+    }
+
+    /// Extracts the payload `Word` of a `Tag::SmallCtor1` value.
+    #[inline(always)]
+    pub const fn small_ctor1_payload(self) -> Word {
+        let pkind = (self.0 >> 34) & 3;
+        let pay = self.0 & ((1u64 << 34) - 1);
+        match pkind {
+            0 => Word(pay & 1),
+            1 => {
+                let n = ((pay << 30) as i64) >> 30;
+                Word(((Tag::Int as u64) << TAG_SHIFT) | ((n as u64) & PAYLOAD))
+            }
+            2 => Word::atom((pay >> 20) as u32, (pay & 0xF_FFFF) as u32),
+            _ => Word::ctor((pay >> 20) as u32, (pay & 0xF_FFFF) as u32),
+        }
     }
 
     /// A Unicode scalar character, unboxed in the payload.
@@ -171,13 +246,16 @@ impl Word {
     /// in `mask` corresponds to element word `Word(elem_base | i)` and `i < limit`.
     #[inline]
     pub const fn small_set_parts(self) -> Option<(u64, u64, u64)> {
+        const INT_SET: u64 = Tag::SmallIntSet as u64;
+        const ATOM_SET: u64 = Tag::SmallAtomSet as u64;
+        const CTOR_SET: u64 = Tag::SmallCtorSet as u64;
         match self.0 >> TAG_SHIFT {
-            16 => Some((self.0 & PAYLOAD, (Tag::Int as u64) << TAG_SHIFT, 56)),
-            17 => {
+            INT_SET => Some((self.0 & PAYLOAD, (Tag::Int as u64) << TAG_SHIFT, 56)),
+            ATOM_SET => {
                 let ty = (self.0 & PAYLOAD) >> 32;
                 Some((self.0 & 0xFFFF_FFFF, ((Tag::Atom as u64) << TAG_SHIFT) | (ty << 32), 32))
             }
-            18 => {
+            CTOR_SET => {
                 let ty = (self.0 & PAYLOAD) >> 32;
                 Some((self.0 & 0xFFFF_FFFF, ((Tag::Ctor as u64) << TAG_SHIFT) | (ty << 32), 32))
             }
@@ -293,9 +371,10 @@ impl Word {
             13 => Tag::Float,
             14 => Tag::Rational,
             15 => Tag::SmallRat,
-            16 => Tag::SmallIntSet,
-            17 => Tag::SmallAtomSet,
-            18 => Tag::SmallCtorSet,
+            16 => Tag::SmallCtor1,
+            17 => Tag::SmallIntSet,
+            18 => Tag::SmallAtomSet,
+            19 => Tag::SmallCtorSet,
             tag => unreachable!("a word with tag {tag}"),
         }
     }
@@ -367,6 +446,7 @@ impl Word {
                 | Tag::Ctor
                 | Tag::Char
                 | Tag::SmallRat
+                | Tag::SmallCtor1
                 | Tag::SmallIntSet
                 | Tag::SmallAtomSet
                 | Tag::SmallCtorSet
@@ -424,6 +504,35 @@ mod tests {
         assert!(!a.is_compound() && !c.is_compound());
         assert_eq!(Word::TRUE.as_bool(), Some(true));
         assert_eq!(Word::bool(false), Word::FALSE);
+    }
+
+    #[test]
+    fn small_ctor1_round_trip_and_spill_at_bounds() {
+        let ctor = Word::ctor(7, 3);
+        let samples = [
+            Word::FALSE,
+            Word::TRUE,
+            Word::small(0).unwrap(),
+            Word::small(-1).unwrap(),
+            Word::small(-(1i64 << 33)).unwrap(),
+            Word::small((1i64 << 33) - 1).unwrap(),
+            Word::atom(12, 99),
+            Word::ctor(5, 42),
+        ];
+        for p in samples {
+            let w = Word::try_small_ctor1(ctor, p).expect("fits SmallCtor1");
+            assert_eq!(w.tag(), Tag::SmallCtor1);
+            assert!(!w.is_compound());
+            assert!(!w.is_small_set());
+            assert_eq!(w.small_ctor1_ctor(), ctor);
+            assert_eq!(w.small_ctor1_payload(), p);
+        }
+        // Out-of-range integer / type / ctor / compound payloads cleanly spill to heap Kind::Data.
+        assert!(Word::try_small_ctor1(ctor, Word::small(1i64 << 33).unwrap()).is_none());
+        assert!(Word::try_small_ctor1(ctor, Word::small(-(1i64 << 33) - 1).unwrap()).is_none());
+        assert!(Word::try_small_ctor1(Word::ctor(1 << 14, 0), Word::TRUE).is_none());
+        assert!(Word::try_small_ctor1(Word::ctor(1, 64), Word::TRUE).is_none());
+        assert!(Word::try_small_ctor1(ctor, Word::EMPTY_SET).is_none());
     }
 
     #[test]

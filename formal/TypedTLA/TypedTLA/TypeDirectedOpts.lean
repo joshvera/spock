@@ -804,4 +804,198 @@ theorem bvGpu_sub_exact (w : Nat) (x y : BitVec w) :
     (x - y).toNat = (2 ^ w - y.toNat + x.toNat) % 2 ^ w :=
   BitVec.toNat_sub x y
 
+/-! ### Part 10: Immediate Unboxed 1-Payload Constructors (`SmallCtor1`) -/
+
+/-- Bit-packed 64-bit immediate encoding for 1-payload constructors (`Option<T>`, `Result<T, E>`,
+    1-field variants) with tag `16` in bits `56..63`:
+    `[tag=16: 8b][ty: 14b][ctor: 6b][pkind: 2b][payload: 34b]`. -/
+def encodeSmallCtor1 (ty ctor pkind payload : Nat) : Nat :=
+  16 * 2 ^ 56 + ty * 2 ^ 42 + ctor * 2 ^ 36 + pkind * 2 ^ 34 + payload
+
+def decodeSmallCtor1 (w : Nat) : Nat × Nat × Nat × Nat :=
+  let ty := (w / 2 ^ 42) % 2 ^ 14
+  let ctor := (w / 2 ^ 36) % 2 ^ 6
+  let pkind := (w / 2 ^ 34) % 4
+  let payload := w % 2 ^ 34
+  (ty, ctor, pkind, payload)
+
+theorem smallCtor1_roundtrip (ty ctor pkind payload : Nat)
+    (hty : ty < 2 ^ 14) (hctor : ctor < 2 ^ 6)
+    (hpk : pkind < 4) (hpay : payload < 2 ^ 34) :
+    decodeSmallCtor1 (encodeSmallCtor1 ty ctor pkind payload) = (ty, ctor, pkind, payload) := by
+  simp only [decodeSmallCtor1, encodeSmallCtor1, Prod.mk.injEq]
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
+theorem smallCtor1_injective
+    (ty₁ ctor₁ pk₁ pay₁ ty₂ ctor₂ pk₂ pay₂ : Nat)
+    (hty₁ : ty₁ < 2 ^ 14) (hctor₁ : ctor₁ < 2 ^ 6) (hpk₁ : pk₁ < 4) (hpay₁ : pay₁ < 2 ^ 34)
+    (hty₂ : ty₂ < 2 ^ 14) (hctor₂ : ctor₂ < 2 ^ 6) (hpk₂ : pk₂ < 4) (hpay₂ : pay₂ < 2 ^ 34)
+    (heq : encodeSmallCtor1 ty₁ ctor₁ pk₁ pay₁ = encodeSmallCtor1 ty₂ ctor₂ pk₂ pay₂) :
+    ty₁ = ty₂ ∧ ctor₁ = ctor₂ ∧ pk₁ = pk₂ ∧ pay₁ = pay₂ := by
+  have h := congrArg decodeSmallCtor1 heq
+  rw [smallCtor1_roundtrip ty₁ ctor₁ pk₁ pay₁ hty₁ hctor₁ hpk₁ hpay₁,
+      smallCtor1_roundtrip ty₂ ctor₂ pk₂ pay₂ hty₂ hctor₂ hpk₂ hpay₂] at h
+  simp only [Prod.mk.injEq] at h
+  exact h
+
+theorem smallCtor1_tag_exact (ty ctor pkind payload : Nat)
+    (hty : ty < 2 ^ 14) (hctor : ctor < 2 ^ 6)
+    (hpk : pkind < 4) (hpay : payload < 2 ^ 34) :
+    encodeSmallCtor1 ty ctor pkind payload / 2 ^ 56 = 16 := by
+  simp only [encodeSmallCtor1]
+  omega
+
+/-! ### Part 11: Type-Directed Hybrid Bit-Packing for CPU `SeenSet` -/
+
+/-- Packs a list of `(bitWidth, code)` fields tightly into a single natural number (bit stream)
+    starting from bit 0. -/
+def packBitFields : List (Nat × Nat) → Nat
+  | [] => 0
+  | (w, v) :: rest => v + 2 ^ w * packBitFields rest
+
+/-- Unpacks a bit stream according to a list of field widths. -/
+def unpackBitFields : List Nat → Nat → List Nat
+  | [], _ => []
+  | w :: ws, acc => (acc % 2 ^ w) :: unpackBitFields ws (acc / 2 ^ w)
+
+theorem packBitFields_roundtrip :
+    ∀ (fs : List (Nat × Nat)),
+      (∀ p ∈ fs, p.2 < 2 ^ p.1) →
+      unpackBitFields (fs.map Prod.fst) (packBitFields fs) = fs.map Prod.snd
+  | [], _ => rfl
+  | (w, v) :: rest, h => by
+      have hv : v < 2 ^ w := h (w, v) (List.mem_cons_self ..)
+      have hrest : ∀ p ∈ rest, p.2 < 2 ^ p.1 :=
+        fun p hp => h p (List.mem_cons_of_mem _ hp)
+      have hpos : 0 < 2 ^ w := Nat.pow_pos (by decide)
+      simp only [List.map_cons, packBitFields, unpackBitFields]
+      have hmod : (v + 2 ^ w * packBitFields rest) % 2 ^ w = v := by
+        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hv]
+      have hdiv : (v + 2 ^ w * packBitFields rest) / 2 ^ w = packBitFields rest := by
+        rw [Nat.add_mul_div_left _ _ hpos, Nat.div_eq_of_lt hv, Nat.zero_add]
+      rw [hmod, hdiv, packBitFields_roundtrip rest hrest]
+
+/-- Exact bijectivity of hybrid `(packed_scalars, raw_words)` CPU `SeenSet` keys:
+    two states with the same field widths have identical packed keys iff every scalar slot
+    and every raw word is equal. -/
+theorem hybridSeenPack_injective
+    (ws : List Nat) (vs₁ vs₂ : List Nat) (raw₁ raw₂ : List Nat)
+    (hlen₁ : vs₁.length = ws.length) (hlen₂ : vs₂.length = ws.length)
+    (hb₁ : ∀ p ∈ ws.zip vs₁, p.2 < 2 ^ p.1)
+    (hb₂ : ∀ p ∈ ws.zip vs₂, p.2 < 2 ^ p.1)
+    (heq : (packBitFields (ws.zip vs₁), raw₁) = (packBitFields (ws.zip vs₂), raw₂)) :
+    vs₁ = vs₂ ∧ raw₁ = raw₂ := by
+  have hpack : packBitFields (ws.zip vs₁) = packBitFields (ws.zip vs₂) := congrArg Prod.fst heq
+  have hraw : raw₁ = raw₂ := congrArg Prod.snd heq
+  have hm₁ : (ws.zip vs₁).map Prod.fst = ws := by
+    rw [List.map_fst_zip (by omega)]
+  have hm₂ : (ws.zip vs₂).map Prod.fst = ws := by
+    rw [List.map_fst_zip (by omega)]
+  have hs₁ : (ws.zip vs₁).map Prod.snd = vs₁ := by
+    rw [List.map_snd_zip (by omega)]
+  have hs₂ : (ws.zip vs₂).map Prod.snd = vs₂ := by
+    rw [List.map_snd_zip (by omega)]
+  have hu₁ := packBitFields_roundtrip (ws.zip vs₁) hb₁
+  have hu₂ := packBitFields_roundtrip (ws.zip vs₂) hb₂
+  rw [hm₁, hs₁] at hu₁
+  rw [hm₂, hs₂] at hu₂
+  rw [hpack] at hu₁
+  exact ⟨hu₁.symm.trans hu₂, hraw⟩
+
+/-! ### Part 12: Type-Driven Static Symmetry Quotient Soundness -/
+
+section SymmetryQuotient
+
+variable {S G : Type}
+
+/-- Reachability in an arbitrary transition system `(init, step)`. -/
+inductive Reach (init : S → Prop) (step : S → S → Prop) : S → Prop where
+  | init {s} : init s → Reach init step s
+  | step {s t} : Reach init step s → step s t → Reach init step t
+
+/-- Quotient reachability under canonical representative map `canon : S → S`:
+    canonicalizes initial states and every transition target. -/
+inductive QReach (init : S → Prop) (step : S → S → Prop) (canon : S → S) : S → Prop where
+  | init {s} : init s → QReach init step canon (canon s)
+  | step {q t} : QReach init step canon q → step q t → QReach init step canon (canon t)
+
+/-- If `act : G → S → S` preserves `init` and `step`, then reachability is equivariant. -/
+theorem symmetry_reach_equivariant
+    (init : S → Prop) (step : S → S → Prop) (act : G → S → S)
+    (hinit : ∀ g s, init s → init (act g s))
+    (hstep : ∀ g s t, step s t → step (act g s) (act g t)) :
+    ∀ g {s}, Reach init step s → Reach init step (act g s) := by
+  intro g s h
+  induction h with
+  | init hi => exact Reach.init (hinit g _ hi)
+  | step _ hst ih => exact Reach.step ih (hstep g _ _ hst)
+
+/-- Soundness & completeness of canonical-representative symmetry quotient for safety:
+    assuming `canon s` is always in the orbit of `s` (i.e., `∃ g, canon s = act g s` with
+    invertible group action) and `safe` is symmetry-invariant, an invariant holds on all
+    concrete reachable states iff it holds on all canonical quotient-reachable states. -/
+theorem symmetry_quotient_safety_iff
+    (init : S → Prop) (step : S → S → Prop)
+    (act : G → S → S) (canon : S → S) (safe : S → Prop)
+    (hinit : ∀ g s, init s → init (act g s))
+    (hstep : ∀ g s t, step s t → step (act g s) (act g t))
+    (hcanon_orbit : ∀ s, ∃ g, canon s = act g s)
+    (hcanon_invar : ∀ g s, canon (act g s) = canon s)
+    (hsafe : ∀ g s, safe (act g s) ↔ safe s) :
+    (∀ s, Reach init step s → safe s) ↔ (∀ q, QReach init step canon q → safe q) := by
+  have hq_to_r : ∀ {q}, QReach init step canon q → Reach init step q := by
+    intro q hq
+    induction hq with
+    | init hi =>
+        obtain ⟨g, hg⟩ := hcanon_orbit _
+        rw [hg]
+        exact Reach.init (hinit g _ hi)
+    | step _ hst ih =>
+        obtain ⟨g, hg⟩ := hcanon_orbit _
+        rw [hg]
+        exact symmetry_reach_equivariant init step act hinit hstep g (Reach.step ih hst)
+  have hr_to_q : ∀ {s}, Reach init step s → QReach init step canon (canon s) := by
+    intro s hs
+    induction hs with
+    | init hi => exact QReach.init hi
+    | step hr hst ih =>
+        rename_i s' t'
+        obtain ⟨g, hg⟩ := hcanon_orbit s'
+        have hstep_g : step (canon s') (act g t') := by
+          rw [hg]
+          exact hstep g s' t' hst
+        have hq := QReach.step ih hstep_g
+        rw [hcanon_invar g t'] at hq
+        exact hq
+  constructor
+  · intro hall q hq
+    exact hall q (hq_to_r hq)
+  · intro hqall s hs
+    have hq := hr_to_q hs
+    have hsafe_c : safe (canon s) := hqall (canon s) hq
+    obtain ⟨g, hg⟩ := hcanon_orbit s
+    rw [hg] at hsafe_c
+    exact (hsafe g s).mp hsafe_c
+
+/-- Sharpness counterexample: if an invariant distinguishes a specific atom (`s == 0`, breaking
+    symmetry under the swap permutation `0 ↔ 1`), quotient checking on canonical representative
+    `0` misses the violation at `1`. This justifies why static symmetry analysis MUST reject
+    any atom type referenced by concrete atom literals, ordering ops, or non-symmetric constants. -/
+theorem symmetry_breaking_counterexample :
+    let init : Bool → Prop := fun _ => True
+    let step : Bool → Bool → Prop := fun s t => s = t
+    let canon : Bool → Bool := fun _ => false
+    let unsafe_asym : Bool → Prop := fun s => s = false
+    (∀ q, QReach init step canon q → unsafe_asym q) ∧
+    ¬ (∀ s, Reach init step s → unsafe_asym s) := by
+  refine ⟨?_, ?_⟩
+  · intro q hq
+    cases hq <;> rfl
+  · intro hall
+    have htrue : Reach (fun _ => True) (fun s t => s = t) true := Reach.init trivial
+    have := hall true htrue
+    contradiction
+
+end SymmetryQuotient
+
 end TypedTLA

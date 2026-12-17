@@ -857,7 +857,8 @@ impl RawSeed<'_> {
             crate::word::Tag::Big => RawScalar::Int(self.store.words(w)[0].raw() as i64),
             crate::word::Tag::Atom => RawScalar::Atom(w.index()),
             crate::word::Tag::Ctor => RawScalar::Ctor(w.index()),
-            crate::word::Tag::Data
+            crate::word::Tag::SmallCtor1
+            | crate::word::Tag::Data
             | crate::word::Tag::Tuple
             | crate::word::Tag::Set
             | crate::word::Tag::SmallIntSet
@@ -971,6 +972,7 @@ impl RawSeed<'_> {
                 | crate::word::Tag::SmallRat
                 | crate::word::Tag::Char
                 | crate::word::Tag::String => false,
+                crate::word::Tag::SmallCtor1 => word_ok(store, w.small_ctor1_payload(), lo, hi),
                 crate::word::Tag::Data => {
                     store.words(w)[1..].iter().all(|&x| word_ok(store, x, lo, hi))
                 }

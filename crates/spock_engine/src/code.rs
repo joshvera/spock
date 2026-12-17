@@ -147,6 +147,9 @@ pub(crate) enum Op2 {
     RelReachable,
     /// Relational composition `a.join(b)`: `{(x, z) | (x, y) ∈ a, (y, z) ∈ b}` via linear hash-join.
     RelJoin,
+    /// Single-payload constructor `ctor(payload)`: packs unboxed `SmallCtor1` inline when
+    /// eligible, falling back to interned `Kind::Data`.
+    Ctor1,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

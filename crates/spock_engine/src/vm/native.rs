@@ -1421,17 +1421,39 @@ impl Gen<'_, '_> {
                 }
             }
             Inst::Op1 { op: Op1::CtorOf, dst, a } => {
-                // A constructor's `Ctor` word: the word itself without a payload, the entry's
-                // first word with one.
+                // A constructor's `Ctor` word: the word itself without a payload, unpacked inline
+                // from `SmallCtor1`, or the store entry's first word for heap `Data`.
                 let w = self.reg(a);
-                let (entry, done) = (self.b.create_block(), self.b.create_block());
+                let (non_bare, small, entry, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
                 self.b.append_block_param(done, I64);
                 let tag = self.b.ins().ushr_imm_u(w, 56);
                 let bare = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Ctor as i64);
-                self.b.ins().brif(bare, done, &[BlockArg::Value(w)], entry, &[]);
+                self.b.ins().brif(bare, done, &[BlockArg::Value(w)], non_bare, &[]);
+
+                self.b.switch_to_block(non_bare);
+                let is_small = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::SmallCtor1 as i64);
+                self.b.ins().brif(is_small, small, &[], entry, &[]);
+
+                self.b.switch_to_block(small);
+                let ty = self.b.ins().ushr_imm_u(w, 42);
+                let ty = self.b.ins().band_imm_u(ty, 0x3FFFi64);
+                let idx = self.b.ins().ushr_imm_u(w, 36);
+                let idx = self.b.ins().band_imm_u(idx, 0x3Fi64);
+                let ty_sh = self.b.ins().ishl_imm_u(ty, 32);
+                let hdr = self.b.ins().iconst(I64, (Tag::Ctor as i64) << 56);
+                let c1 = self.b.ins().bor(hdr, ty_sh);
+                let c2 = self.b.ins().bor(c1, idx);
+                self.b.ins().jump(done, &[BlockArg::Value(c2)]);
+
                 self.b.switch_to_block(entry);
                 let ctor = self.entry_word(w, 1);
                 self.b.ins().jump(done, &[BlockArg::Value(ctor)]);
+
                 self.b.switch_to_block(done);
                 let ctor = self.b.block_params(done)[0];
                 self.set(dst, ctor);
@@ -1571,6 +1593,96 @@ impl Gen<'_, '_> {
                 self.b.switch_to_block(slow);
                 self.fallible(H::Op2, &[Op2::Index as i64, r(dst), r(a), r(b), at]);
                 self.give_back(done, dst);
+                self.joined(done, dst);
+            }
+            Inst::Op2 { op: Op2::Ctor1, dst, a, b } => {
+                // Fast unboxed `SmallCtor1` packing for `Option<T>` / 1-field variants when
+                // `ty < 2^14`, `idx < 2^6`, and payload is Bool / 34-bit Int / Atom / Ctor0.
+                let (c, p) = (self.reg(a), self.reg(b));
+                let (chk_pay, pack_bool, chk_int, pack_int, chk_named, pack_named, slow, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.join(),
+                );
+                let ty = self.b.ins().ushr_imm_u(c, 32);
+                let ty = self.b.ins().band_imm_u(ty, 0xFF_FFFFi64);
+                let idx = self.b.ins().band_imm_u(c, 0xFFFF_FFFFi64);
+                let ty_ok = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, ty, 1 << 14);
+                let idx_ok = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, idx, 1 << 6);
+                let hdr_ok = self.b.ins().band(ty_ok, idx_ok);
+                self.b.ins().brif(hdr_ok, chk_pay, &[], slow, &[]);
+
+                self.b.switch_to_block(chk_pay);
+                let tag_bits = self.b.ins().iconst(I64, (Tag::SmallCtor1 as i64) << 56);
+                let ty_sh = self.b.ins().ishl_imm_u(ty, 42);
+                let idx_sh = self.b.ins().ishl_imm_u(idx, 36);
+                let hdr0 = self.b.ins().bor(tag_bits, ty_sh);
+                let hdr = self.b.ins().bor(hdr0, idx_sh);
+                let ptag = self.b.ins().ushr_imm_u(p, 56);
+                let is_bool = self.b.ins().icmp_imm_u(IntCC::Equal, ptag, Tag::Bool as i64);
+                self.b.ins().brif(is_bool, pack_bool, &[], chk_int, &[]);
+
+                self.b.switch_to_block(pack_bool);
+                let bv = self.b.ins().band_imm_u(p, 1);
+                let w_bool = self.b.ins().bor(hdr, bv);
+                self.give(done, w_bool);
+
+                self.b.switch_to_block(chk_int);
+                let is_int = self.b.ins().icmp_imm_u(IntCC::Equal, ptag, Tag::Int as i64);
+                self.b.ins().brif(is_int, pack_int, &[], chk_named, &[]);
+
+                self.b.switch_to_block(pack_int);
+                let sh8 = self.b.ins().ishl_imm_u(p, 8);
+                let n = self.b.ins().sshr_imm_u(sh8, 8);
+                let bias = self.b.ins().iconst(I64, 1i64 << 33);
+                let shifted = self.b.ins().iadd(n, bias);
+                let lim34 = self.b.ins().iconst(I64, 1i64 << 34);
+                let fits = self.b.ins().icmp(IntCC::UnsignedLessThan, shifted, lim34);
+                let int_ok = self.b.create_block();
+                self.b.ins().brif(fits, int_ok, &[], slow, &[]);
+
+                self.b.switch_to_block(int_ok);
+                let mask34 = self.b.ins().iconst(I64, (1i64 << 34) - 1);
+                let pay_i = self.b.ins().band(n, mask34);
+                let pk1 = self.b.ins().iconst(I64, 1i64 << 34);
+                let w1 = self.b.ins().bor(hdr, pk1);
+                let w_int = self.b.ins().bor(w1, pay_i);
+                self.give(done, w_int);
+
+                self.b.switch_to_block(chk_named);
+                let is_atom = self.b.ins().icmp_imm_u(IntCC::Equal, ptag, Tag::Atom as i64);
+                let is_ctor = self.b.ins().icmp_imm_u(IntCC::Equal, ptag, Tag::Ctor as i64);
+                let is_named = self.b.ins().bor(is_atom, is_ctor);
+                self.b.ins().brif(is_named, pack_named, &[], slow, &[]);
+
+                self.b.switch_to_block(pack_named);
+                let nty = self.b.ins().ushr_imm_u(p, 32);
+                let nty = self.b.ins().band_imm_u(nty, 0xFF_FFFFi64);
+                let nidx = self.b.ins().band_imm_u(p, 0xFFFF_FFFFi64);
+                let nty_ok = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, nty, 1 << 14);
+                let nidx_ok = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, nidx, 1 << 20);
+                let named_ok = self.b.ins().band(nty_ok, nidx_ok);
+                let emit_named = self.b.create_block();
+                self.b.ins().brif(named_ok, emit_named, &[], slow, &[]);
+
+                self.b.switch_to_block(emit_named);
+                let pk2 = self.b.ins().iconst(I64, 2i64 << 34);
+                let pk3 = self.b.ins().iconst(I64, 3i64 << 34);
+                let pk = self.b.ins().select(is_atom, pk2, pk3);
+                let nty_sh = self.b.ins().ishl_imm_u(nty, 20);
+                let w_n1 = self.b.ins().bor(hdr, pk);
+                let w_n2 = self.b.ins().bor(w_n1, nty_sh);
+                let w_named = self.b.ins().bor(w_n2, nidx);
+                self.give(done, w_named);
+
+                self.b.switch_to_block(slow);
+                let w_slow = self.call_vals(H::Op2Ctor1, &[c, p]);
+                self.give(done, w_slow);
                 self.joined(done, dst);
             }
             Inst::Op2 { op: Op2::In, dst, a, b } => self.member(pc, dst, a, b, at),
@@ -1889,17 +2001,76 @@ impl Gen<'_, '_> {
                 self.set(dst, w);
             }
             Inst::Payload { dst, src, index } => {
-                // A constructor with a payload is a store entry: its `Ctor` word, then its
-                // fields. One without has none, and the helper reports it.
+                // A constructor with a payload is either an unboxed `SmallCtor1` (index 0) or a
+                // heap `Data` store entry: its `Ctor` word, then its fields.
                 let w = self.reg(src);
-                let (fast, slow, done) =
-                    (self.b.create_block(), self.b.create_block(), self.join());
+                let (fast, non_data, slow, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.join(),
+                );
                 let tag = self.b.ins().ushr_imm_u(w, 56);
                 let data = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Data as i64);
-                self.b.ins().brif(data, fast, &[], slow, &[]);
+                self.b.ins().brif(data, fast, &[], non_data, &[]);
+
                 self.b.switch_to_block(fast);
                 let v = self.entry_word(w, index + 2);
                 self.give(done, v);
+
+                self.b.switch_to_block(non_data);
+                if index == 0 {
+                    let (small, dec_bool, chk_int, dec_int, dec_named) = (
+                        self.b.create_block(),
+                        self.b.create_block(),
+                        self.b.create_block(),
+                        self.b.create_block(),
+                        self.b.create_block(),
+                    );
+                    let is_small =
+                        self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::SmallCtor1 as i64);
+                    self.b.ins().brif(is_small, small, &[], slow, &[]);
+
+                    self.b.switch_to_block(small);
+                    let pkind = self.b.ins().ushr_imm_u(w, 34);
+                    let pkind = self.b.ins().band_imm_u(pkind, 3);
+                    let mask34 = self.b.ins().iconst(I64, (1i64 << 34) - 1);
+                    let pay = self.b.ins().band(w, mask34);
+                    let is_bool = self.b.ins().icmp_imm_u(IntCC::Equal, pkind, 0);
+                    self.b.ins().brif(is_bool, dec_bool, &[], chk_int, &[]);
+
+                    self.b.switch_to_block(dec_bool);
+                    let bv = self.b.ins().band_imm_u(pay, 1);
+                    self.give(done, bv);
+
+                    self.b.switch_to_block(chk_int);
+                    let is_int = self.b.ins().icmp_imm_u(IntCC::Equal, pkind, 1);
+                    self.b.ins().brif(is_int, dec_int, &[], dec_named, &[]);
+
+                    self.b.switch_to_block(dec_int);
+                    let sh30 = self.b.ins().ishl_imm_u(pay, 30);
+                    let n = self.b.ins().sshr_imm_u(sh30, 30);
+                    let mask56 = self.b.ins().iconst(I64, (1i64 << 56) - 1);
+                    let n56 = self.b.ins().band(n, mask56);
+                    let int_hdr = self.b.ins().iconst(I64, (Tag::Int as i64) << 56);
+                    let w_int = self.b.ins().bor(int_hdr, n56);
+                    self.give(done, w_int);
+
+                    self.b.switch_to_block(dec_named);
+                    let is_atom = self.b.ins().icmp_imm_u(IntCC::Equal, pkind, 2);
+                    let atom_hdr = self.b.ins().iconst(I64, (Tag::Atom as i64) << 56);
+                    let ctor_hdr = self.b.ins().iconst(I64, (Tag::Ctor as i64) << 56);
+                    let nhdr = self.b.ins().select(is_atom, atom_hdr, ctor_hdr);
+                    let nty = self.b.ins().ushr_imm_u(pay, 20);
+                    let nty_sh = self.b.ins().ishl_imm_u(nty, 32);
+                    let nidx = self.b.ins().band_imm_u(pay, 0xF_FFFFi64);
+                    let w_n1 = self.b.ins().bor(nhdr, nty_sh);
+                    let w_named = self.b.ins().bor(w_n1, nidx);
+                    self.give(done, w_named);
+                } else {
+                    self.b.ins().jump(slow, &[]);
+                }
+
                 self.b.switch_to_block(slow);
                 self.call(H::Payload, &[r(dst), r(src), index.into()]);
                 self.give_back(done, dst);
@@ -2494,6 +2665,7 @@ enum H {
     Op2Push,
     Op2Concat,
     Op2Remove,
+    Op2Ctor1,
     Op3Put,
     Op3InMaps,
 }
@@ -2549,6 +2721,7 @@ const HELPERS: &[Helper] = &[
     ("spock_op2_push", h_op2_push as *const u8, 2),
     ("spock_op2_concat", h_op2_concat as *const u8, 2),
     ("spock_op2_remove", h_op2_remove as *const u8, 2),
+    ("spock_op2_ctor1", h_op2_ctor1 as *const u8, 2),
     ("spock_op3_put", h_op3_put as *const u8, 3),
     ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3),
 ];
@@ -2858,7 +3031,7 @@ extern "C" fn h_op1_union_all(ctx: *mut Ctx, a: i64) -> i64 {
     heap_of(ctx).union_all(Word::from_bits(a as u64)).raw() as i64
 }
 
-const OP2S: [Op2; 33] = [
+const OP2S: [Op2; 34] = [
     Op2::Eq,
     Op2::Ne,
     Op2::Lt,
@@ -2892,6 +3065,7 @@ const OP2S: [Op2; 33] = [
     Op2::MapsLen,
     Op2::RelReachable,
     Op2::RelJoin,
+    Op2::Ctor1,
 ];
 
 extern "C" fn h_op2(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, at: i64) -> i64 {
@@ -2899,6 +3073,10 @@ extern "C" fn h_op2(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, at: i64) -
         let w = op2(r.heap, OP2S[op as usize], r.reg(a), r.reg(b));
         r.tri(w, dst, at)
     })
+}
+
+extern "C" fn h_op2_ctor1(ctx: *mut Ctx, c: i64, p: i64) -> i64 {
+    heap_of(ctx).data(Word::from_bits(c as u64), &[Word::from_bits(p as u64)]).raw() as i64
 }
 
 extern "C" fn h_op2_with(ctx: *mut Ctx, s: i64, x: i64) -> i64 {

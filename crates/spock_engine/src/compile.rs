@@ -2289,6 +2289,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.build(Build::Tuple, None, fields, scope)?
             }
             ExprKind::Ctor(ty, i, fields) if fields.is_empty() => self.konst(Word::ctor(ty.0, *i)),
+            ExprKind::Ctor(ty, i, fields) if fields.len() == 1 => {
+                let c = self.konst(Word::ctor(ty.0, *i));
+                let p = self.expr(&fields[0], scope)?;
+                self.op2(Op2::Ctor1, c, p)
+            }
             ExprKind::Ctor(ty, i, fields) => {
                 self.build(Build::Data, Some(Word::ctor(ty.0, *i)), fields, scope)?
             }

@@ -315,8 +315,42 @@ fn cmp_renamed(
     pb: Option<&Perm>,
     b: Word,
 ) -> Option<Ordering> {
-    let a = if a.tag() == Tag::Atom { pa.map_or(a, |p| p.atom(a)) } else { a };
-    let b = if b.tag() == Tag::Atom { pb.map_or(b, |p| p.atom(b)) } else { b };
+    let rename_imm = |perm: Option<&Perm>, w: Word| -> Word {
+        let Some(p) = perm else {
+            return w;
+        };
+        match w.tag() {
+            Tag::Atom => p.atom(w),
+            Tag::SmallAtomSet => {
+                let ty = w.type_id();
+                let Some(Some(pm)) = p.atoms.get(ty as usize) else {
+                    return w;
+                };
+                let mut mask = w.raw() as u32;
+                let mut out = 0u32;
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    out |= 1u32 << pm[idx];
+                }
+                Word::small_atom_set(ty, out)
+            }
+            Tag::SmallCtor1 => {
+                let pay = w.small_ctor1_payload();
+                if pay.tag() == Tag::Atom {
+                    let ren = p.atom(pay);
+                    if ren != pay {
+                        return Word::try_small_ctor1(w.small_ctor1_ctor(), ren)
+                            .expect("renamed atom fits SmallCtor1");
+                    }
+                }
+                w
+            }
+            _ => w,
+        }
+    };
+    let a = rename_imm(pa, a);
+    let b = rename_imm(pb, b);
     if a == b && (!a.is_compound() || (pa.is_none() && pb.is_none())) {
         return Some(Ordering::Equal);
     }
@@ -324,8 +358,9 @@ fn cmp_renamed(
         return Some(fast_cmp(store, a, b));
     }
     match (a.tag(), b.tag()) {
-        (Tag::Ctor | Tag::Data, Tag::Ctor | Tag::Data) => {
-            let ((ca, fa), (cb, fb)) = (order::data_of(store, a), order::data_of(store, b));
+        (Tag::Ctor | Tag::SmallCtor1 | Tag::Data, Tag::Ctor | Tag::SmallCtor1 | Tag::Data) => {
+            let ((ca, fa_buf), (cb, fb_buf)) = (order::data_of(store, a), order::data_of(store, b));
+            let (fa, fb) = (fa_buf.as_slice(), fb_buf.as_slice());
             let o = ca.raw().cmp(&cb.raw());
             if o.is_ne() {
                 return Some(o);
@@ -708,6 +743,17 @@ impl Renamer {
             | Tag::Char
             | Tag::String => return w,
             Tag::Atom => return perm.atom(w),
+            Tag::SmallCtor1 => {
+                let pay = w.small_ctor1_payload();
+                if pay.tag() == Tag::Atom {
+                    let ren = perm.atom(pay);
+                    if ren != pay {
+                        return Word::try_small_ctor1(w.small_ctor1_ctor(), ren)
+                            .expect("renamed atom fits SmallCtor1");
+                    }
+                }
+                return w;
+            }
             Tag::SmallAtomSet => {
                 let ty = w.type_id();
                 let Some(Some(p)) = perm.atoms.get(ty as usize) else {
@@ -792,6 +838,7 @@ impl Renamer {
                 | Tag::Float
                 | Tag::Rational
                 | Tag::SmallRat
+                | Tag::SmallCtor1
                 | Tag::SmallIntSet
                 | Tag::SmallAtomSet
                 | Tag::SmallCtorSet

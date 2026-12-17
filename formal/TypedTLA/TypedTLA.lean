@@ -321,3 +321,11 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.natGpu_underflow_counterexample
 #print axioms TypedTLA.bvGpu_add_exact
 #print axioms TypedTLA.bvGpu_sub_exact
+#print axioms TypedTLA.smallCtor1_roundtrip
+#print axioms TypedTLA.smallCtor1_injective
+#print axioms TypedTLA.smallCtor1_tag_exact
+#print axioms TypedTLA.packBitFields_roundtrip
+#print axioms TypedTLA.hybridSeenPack_injective
+#print axioms TypedTLA.symmetry_reach_equivariant
+#print axioms TypedTLA.symmetry_quotient_safety_iff
+#print axioms TypedTLA.symmetry_breaking_counterexample
