@@ -514,3 +514,84 @@ model both {
             .unwrap_or_else(|es| panic!("failed for {m}: {es:?}"));
     }
 }
+
+#[test]
+fn nested_impl_arguments_bind_inner_parameters() {
+    let src = r#"
+struct Cell<T> { value: T }
+impl<T> Cell<Seq<T>> {
+    fn first(self) -> T { self.value.head() }
+}
+struct S { xs: Cell<Seq<Int>> }
+impl S {
+    action init() -> S { S { xs: Cell { value: [11] } } }
+    action next(self) -> S { self }
+    fn ok(self) -> Bool { self.xs.first() == 11 }
+}
+model m { init = S::init; next = S::next; invariants = [S::ok]; }
+"#;
+    ok(src);
+    // A different constructor must not make the Seq method available.
+    let other = src.replace("Cell<Seq<Int>>", "Cell<Set<Int>>").replace("[11]", "{11}");
+    assert!(fail(&other).contains("first"));
+}
+
+#[test]
+fn discovery_and_lowering_both_match_nested_trait_impls() {
+    let src = r#"
+trait Store<M> { action init() -> Self; }
+struct Nested<T> { last: Option<T> }
+impl<T> Store<Seq<T>> for Nested<T> {
+    action init() -> Self { Nested { last: None } }
+}
+struct Plain<T> { last: Option<T> }
+impl<T> Store<T> for Plain<T> {
+    action init() -> Self { Plain { last: None } }
+}
+struct S { db: any Store<Seq<Int>> }
+impl S {
+    action init() -> S { let db: any Store<Seq<Int>> = Store::init(); S { db } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; }
+"#;
+    let names = models(&parse(src).unwrap());
+    assert_eq!(names, ["m[Store<Seq<Int>>=Nested]", "m[Store<Seq<Int>>=Plain]"]);
+    for name in names {
+        ok_model(src, &name);
+    }
+    let no_match = src.replace("Store<Seq<Int>>", "Store<Set<Int>>");
+    assert_eq!(models(&parse(&no_match).unwrap()), ["m[Store<Set<Int>>=Plain]"]);
+    ok_model(&no_match, "m[Store<Set<Int>>=Plain]");
+}
+
+#[test]
+fn repeated_impl_parameters_agree_even_inside_aliases_and_tuples() {
+    let src = r#"
+type Wrapped<T> = Seq<(T, T)>;
+trait Slot<M> { action init() -> Self; }
+struct EqPair<T> { last: Option<T> }
+impl<T> Slot<Seq<(T, T)>> for EqPair<T> {
+    action init() -> Self { EqPair { last: None } }
+}
+struct Any<T> { last: Option<T> }
+impl<T> Slot<T> for Any<T> {
+    action init() -> Self { Any { last: None } }
+}
+struct S { db: any Slot<Wrapped<Int>> }
+impl S {
+    action init() -> S { let db: any Slot<Wrapped<Int>> = Slot::init(); S { db } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; }
+"#;
+    let names = models(&parse(src).unwrap());
+    assert_eq!(names, ["m[Slot<Wrapped<Int>>=EqPair]", "m[Slot<Wrapped<Int>>=Any]"]);
+    for name in names {
+        ok_model(src, &name);
+    }
+    let different = src.replace("Wrapped<Int>", "Seq<(Int, Bool)>");
+    let names = models(&parse(&different).unwrap());
+    assert_eq!(names, ["m[Slot<Seq<(Int, Bool)>>=Any]"]);
+    ok_model(&different, &names[0]);
+}

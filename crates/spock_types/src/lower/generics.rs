@@ -365,45 +365,45 @@ impl<'a> Lowerer<'a> {
         concrete_args: &[Ty],
         unit: usize,
     ) -> R<Option<HashMap<String, Ty>>> {
-        if pat_args.len() != concrete_args.len() {
-            return Ok(None);
-        }
-        let param_set: HashSet<&str> = type_params.iter().map(|p| p.text.as_str()).collect();
-        let mut subst: HashMap<String, Ty> = HashMap::new();
-        for (pat, &concrete) in pat_args.iter().zip(concrete_args.iter()) {
-            if !self.match_one_type_arg(&param_set, pat, concrete, unit, &mut subst)? {
-                return Ok(None);
-            }
-        }
-        if subst.len() != type_params.len() {
-            return Ok(None);
-        }
-        Ok(Some(subst))
+        use crate::lower::impl_patterns::{Constructor, match_args};
+        match_args(
+            self,
+            type_params,
+            pat_args,
+            concrete_args,
+            |this, path| crate::lower::traits::qualify_in_units(&this.units, unit, path),
+            |this, pat, bound| this.impl_pattern_ty(unit, bound, pat),
+            |this, ty| {
+                let (name, parts) = match this.program.ty(ty) {
+                    Type::Tuple(parts) => return Some((Constructor::Tuple, parts.clone())),
+                    Type::Set(t) => ("Set".to_owned(), vec![*t]),
+                    Type::Seq(t) => ("Seq".to_owned(), vec![*t]),
+                    Type::Map(k, v) => ("Map".to_owned(), vec![*k, *v]),
+                    Type::Def(id) => match this.option_inner.get(id) {
+                        Some(t) => ("Option".to_owned(), vec![*t]),
+                        None => this.mono_origin.get(id)?.clone(),
+                    },
+                    _ => return None,
+                };
+                Some((Constructor::Named(name), parts))
+            },
+        )
     }
 
-    fn match_one_type_arg(
+    // A cache miss can happen inside an unrelated specialization. Only parameters
+    // bound so far in this impl are in scope. Its receiver is not known yet.
+    fn impl_pattern_ty(
         &mut self,
-        param_set: &HashSet<&str>,
-        pat: &TypeExpr,
-        concrete: Ty,
         unit: usize,
-        subst: &mut HashMap<String, Ty>,
-    ) -> R<bool> {
-        if let TypeExprKind::Path(path, args) = &pat.kind
-            && path.segments.len() == 1
-            && args.is_empty()
-            && param_set.contains(path.last().text.as_str())
-        {
-            let name = path.last().text.clone();
-            if let Some(&prev) = subst.get(&name) {
-                return Ok(prev == concrete);
-            }
-            subst.insert(name, concrete);
-            return Ok(true);
-        }
-        // Concrete pattern arg: lower in `unit` with current bindings and compare.
-        let lowered = self.in_unit(unit, |this| this.ty(pat))?;
-        Ok(lowered == concrete)
+        subst: &HashMap<String, Ty>,
+        pat: &TypeExpr,
+    ) -> R<Ty> {
+        self.in_unit(unit, |this| {
+            let caller_self = this.self_ty.take();
+            let result = this.with_subst(subst.clone(), |this| this.ty(pat));
+            this.self_ty = caller_self;
+            result
+        })
     }
 
     /// Instantiates a generic trait `Net<Node, Token>` into a concrete `TraitDef` entry in

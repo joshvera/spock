@@ -46,6 +46,7 @@ mod clauses;
 mod contracts;
 mod defunc;
 mod generics;
+mod impl_patterns;
 mod ghost;
 mod history;
 mod hofs;
