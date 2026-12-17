@@ -6,6 +6,7 @@
  *   bun run ./bench/run_all.ts
  *   bun run ./bench/run_all.ts --update-contenders
  *   bun run ./bench/run_all.ts --only checkers,proofs,numbers,gpu,v18,arena,telemetry
+ *   bun run ./bench/run_all.ts --only checkers --only-spock
  *   bun run ./bench/run_all.ts --only checkers --models ewd998_4,key_value_store_k2v2t4,lamport_mutex_4
  *
  * Fairness policy (applied identically to every contender):
@@ -60,6 +61,7 @@ const TIMEOUT_S = Number(getArg('--timeout') ?? '120');
 const TIMEOUT_MS = TIMEOUT_S * 1000;
 const WORKERS = String(MACHINE_CORES);
 const UPDATE_CONTENDERS = hasFlag('--update-contenders');
+const ONLY_SPOCK = hasFlag('--only-spock');
 
 function runSyncOrThrow(cmd: string, cmdArgs: string[], opts: { cwd?: string; env?: Record<string, string> } = {}): string {
   const r = spawnSync(cmd, cmdArgs, {
@@ -451,6 +453,15 @@ async function runCheckersTrack(): Promise<void> {
     }
     console.log(`    spock:      ${sp.wall_s}s  distinct=${sp.distinct} ${sp.distinct === m.distinct ? '✓' : '✗'}`);
 
+    const cell = (r: RunOut): number | string =>
+      typeof r.wall_s === 'number' && r.distinct === m.distinct ? r.wall_s : typeof r.wall_s === 'number' ? 'error' : r.wall_s;
+
+    if (ONLY_SPOCK && doc.specs[m.key]) {
+      doc.specs[m.key]!.wall_s.spock = cell(sp);
+      writeFileSync(checkersPath, JSON.stringify(doc, null, 2) + '\n');
+      continue;
+    }
+
     // 2. warpspec (auto Metal GPU + 12w Cranelift JIT; direct --gpu if Metal used)
     let wp: RunOut = { wall_s: 'error', distinct: null };
     if (tools.warpspec) {
@@ -540,9 +551,6 @@ async function runCheckersTrack(): Promise<void> {
     } else if (doc.specs[m.key]?.wall_s?.Quint !== undefined) {
       quintVal = doc.specs[m.key]!.wall_s.Quint;
     }
-
-    const cell = (r: RunOut): number | string =>
-      typeof r.wall_s === 'number' && r.distinct === m.distinct ? r.wall_s : typeof r.wall_s === 'number' ? 'error' : r.wall_s;
 
     doc.specs[m.key] = {
       protocol: m.protocol,

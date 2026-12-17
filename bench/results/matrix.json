@@ -11,14 +11,14 @@
       "states": "10,340,352 states",
       "bars": [
         {
-          "checker": "spock",
-          "secs": 0.139,
-          "kind": "spock"
-        },
-        {
           "checker": "warpspec",
           "secs": 0.145,
           "kind": "other"
+        },
+        {
+          "checker": "spock",
+          "secs": 0.15,
+          "kind": "spock"
         },
         {
           "checker": "everystate",
@@ -49,14 +49,14 @@
       "states": "4,799,352 states",
       "bars": [
         {
+          "checker": "spock",
+          "secs": 0.094,
+          "kind": "spock"
+        },
+        {
           "checker": "warpspec",
           "secs": 0.124,
           "kind": "other"
-        },
-        {
-          "checker": "spock",
-          "secs": 0.179,
-          "kind": "spock"
         },
         {
           "checker": "manyan",
@@ -93,7 +93,7 @@
         },
         {
           "checker": "spock",
-          "secs": 0.235,
+          "secs": 0.208,
           "kind": "spock"
         },
         {
@@ -126,7 +126,7 @@
       "bars": [
         {
           "checker": "spock",
-          "secs": 0.778,
+          "secs": 0.308,
           "kind": "spock"
         },
         {
@@ -261,7 +261,7 @@
           "scale": "10,340,352",
           "spock": {
             "kind": "ok",
-            "secs": 0.139
+            "secs": 0.15
           },
           "warpspec": {
             "kind": "ok",
@@ -625,7 +625,7 @@
           "scale": "61,515,776",
           "spock": {
             "kind": "ok",
-            "secs": 0.516
+            "secs": 0.611
           },
           "warpspec": {
             "kind": "ok",
@@ -677,7 +677,7 @@
             "bars": [
               {
                 "label": "Spock",
-                "secs": 0.516,
+                "secs": 0.611,
                 "ours": true,
                 "ratioLabel": "best"
               },
@@ -685,19 +685,19 @@
                 "label": "warpspec",
                 "secs": 0.545,
                 "ours": false,
-                "ratioLabel": "1.06×"
+                "ratioLabel": "0.89×"
               },
               {
                 "label": "manyan",
                 "secs": 36.511,
                 "ours": false,
-                "ratioLabel": "70.8×"
+                "ratioLabel": "59.8×"
               },
               {
                 "label": "everystate",
                 "secs": 25.621,
                 "ours": false,
-                "ratioLabel": "49.7×"
+                "ratioLabel": "41.9×"
               }
             ],
             "memoryPlot": {
@@ -875,7 +875,7 @@
           "scale": "366,993,408",
           "spock": {
             "kind": "ok",
-            "secs": 3.671
+            "secs": 4.532
           },
           "warpspec": {
             "kind": "ok",
@@ -927,7 +927,7 @@
             "bars": [
               {
                 "label": "Spock",
-                "secs": 3.671,
+                "secs": 4.532,
                 "ours": true,
                 "ratioLabel": "best"
               },
@@ -935,7 +935,7 @@
                 "label": "warpspec",
                 "secs": 4.412,
                 "ours": false,
-                "ratioLabel": "1.20×"
+                "ratioLabel": "0.97×"
               }
             ],
             "memoryPlot": {
@@ -1113,7 +1113,7 @@
           "scale": "4,799,352",
           "spock": {
             "kind": "ok",
-            "secs": 0.179
+            "secs": 0.094
           },
           "warpspec": {
             "kind": "ok",
@@ -1275,7 +1275,7 @@
           "scale": "2,192,020",
           "spock": {
             "kind": "ok",
-            "secs": 0.235
+            "secs": 0.208
           },
           "warpspec": {
             "kind": "ok",
@@ -1639,7 +1639,7 @@
           "scale": "823,543",
           "spock": {
             "kind": "ok",
-            "secs": 0.778
+            "secs": 0.308
           },
           "warpspec": {
             "kind": "ok",
@@ -1958,7 +1958,7 @@
           "scale": "655,200",
           "spock": {
             "kind": "ok",
-            "secs": 0.194
+            "secs": 0.225
           },
           "warpspec": {
             "kind": "err",
@@ -2236,7 +2236,7 @@
           "scale": "724,274",
           "spock": {
             "kind": "ok",
-            "secs": 0.122
+            "secs": 0.112
           },
           "warpspec": {
             "kind": "ok",
@@ -2600,7 +2600,7 @@
           "scale": "1,321,761",
           "spock": {
             "kind": "ok",
-            "secs": 0.136
+            "secs": 0.122
           },
           "warpspec": {
             "kind": "ok",
@@ -2964,7 +2964,7 @@
           "scale": "2,057,174",
           "spock": {
             "kind": "ok",
-            "secs": 0.935
+            "secs": 0.313
           },
           "warpspec": {
             "kind": "ok",
@@ -3278,7 +3278,7 @@
           "scale": "7,866,982",
           "spock": {
             "kind": "ok",
-            "secs": 0.184
+            "secs": 0.196
           },
           "warpspec": {
             "kind": "ok",
@@ -3642,7 +3642,7 @@
           "scale": "9,886,336",
           "spock": {
             "kind": "ok",
-            "secs": 0.288
+            "secs": 0.277
           },
           "warpspec": {
             "kind": "ok",
@@ -4006,7 +4006,7 @@
           "scale": "33,288,512",
           "spock": {
             "kind": "ok",
-            "secs": 0.324
+            "secs": 0.457
           },
           "warpspec": {
             "kind": "ok",
@@ -4328,7 +4328,7 @@
           "scale": "248,006,200",
           "spock": {
             "kind": "ok",
-            "secs": 1.866
+            "secs": 2.358
           },
           "warpspec": {
             "kind": "ok",
@@ -4380,7 +4380,7 @@
             "bars": [
               {
                 "label": "Spock",
-                "secs": 1.866,
+                "secs": 2.358,
                 "ours": true,
                 "ratioLabel": "best"
               },
@@ -4388,7 +4388,7 @@
                 "label": "warpspec",
                 "secs": 62.171,
                 "ours": false,
-                "ratioLabel": "33.3×"
+                "ratioLabel": "26.4×"
               }
             ],
             "memoryPlot": {
@@ -4472,7 +4472,7 @@
           "scale": "343,576,953",
           "spock": {
             "kind": "ok",
-            "secs": 4.245
+            "secs": 5.14
           },
           "warpspec": {
             "kind": "ok",
@@ -4524,7 +4524,7 @@
             "bars": [
               {
                 "label": "Spock",
-                "secs": 4.245,
+                "secs": 5.14,
                 "ours": true,
                 "ratioLabel": "best"
               },
@@ -4532,7 +4532,7 @@
                 "label": "warpspec",
                 "secs": 8.687,
                 "ours": false,
-                "ratioLabel": "2.05×"
+                "ratioLabel": "1.69×"
               }
             ],
             "memoryPlot": {
@@ -4615,8 +4615,8 @@
           "detail": "N = 4, C = 5",
           "scale": "561,679,480",
           "spock": {
-            "kind": "err",
-            "label": "TLC error"
+            "kind": "ok",
+            "secs": 14.367
           },
           "warpspec": {
             "kind": "ok",
@@ -4649,8 +4649,8 @@
               },
               {
                 "label": "Throughput",
-                "value": "—",
-                "good": false
+                "value": "39.10M states/s",
+                "good": true
               },
               {
                 "label": "Parity",
@@ -4665,10 +4665,16 @@
             "barsTitle": "Checker wall time (lower is better)",
             "bars": [
               {
+                "label": "Spock",
+                "secs": 14.367,
+                "ours": true,
+                "ratioLabel": "best"
+              },
+              {
                 "label": "warpspec",
                 "secs": 88.32,
                 "ours": false,
-                "ratioLabel": "—"
+                "ratioLabel": "6.15×"
               }
             ]
           }
