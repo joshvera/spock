@@ -430,6 +430,81 @@ pub enum PackError {
     Unsupported(String),
 }
 
+/// Chooses the sequence-capacity widening ladder for `program`.
+///
+/// By default starts at `[3, 7, 15, 31]` so specs with many map-indexed queues (e.g.
+/// `Map<Proc, Map<Proc, Seq<Msg>>>`) stay compact. When a state has only direct (non-map)
+/// `Seq<T>` fields whose finite element domain size `D` is in `4..=15` and `seq_cap = D` still
+/// fits inside the 62-bit inline GPU tier (or 52-bit QUOT32), starts directly at `D` to avoid
+/// blind `3 -> 7 -> 15` retries and keep the layout as tight as `D` allows. `CheckSeqCap` still
+/// widens cleanly to `15` and `31` if duplicates exceed `D`.
+pub fn initial_seq_caps(
+    program: &Program,
+    consts: &[Value],
+    total_maps: &[bool],
+    int_bits: u32,
+) -> Vec<u32> {
+    let default = vec![3, 7, 15, 31];
+    let TypeDefKind::Struct(state_fields) = &program.def(program.state).kind else {
+        return default;
+    };
+    let mut max_direct_dom: Option<u32> = None;
+    for f in state_fields {
+        match program.ty(f.ty) {
+            Type::Seq(elem_ty) => {
+                if let Ok(dom) = finite_domain(program, consts, *elem_ty, 15) {
+                    let len = dom.len() as u32;
+                    if len >= 4 {
+                        max_direct_dom = Some(max_direct_dom.map_or(len, |m| m.max(len)));
+                    }
+                }
+            }
+            ty if ty_contains_seq(program, ty) => {
+                // Map/nested sequences multiply slot width; keep conservative starting cap 3.
+                return default;
+            }
+            _ => {}
+        }
+    }
+    let Some(cap) = max_direct_dom else {
+        return default;
+    };
+    let hint = IntHint::Signed(int_bits);
+    if let Ok(layout) = StateLayout::build(program, consts, int_bits, hint, cap, total_maps, &[])
+        && layout.total_bits <= 62
+    {
+        let mut caps = vec![cap];
+        for &c in &[15u32, 31] {
+            if c > cap {
+                caps.push(c);
+            }
+        }
+        return caps;
+    }
+    default
+}
+
+fn ty_contains_seq(program: &Program, ty: &Type) -> bool {
+    match ty {
+        Type::Seq(_) => true,
+        Type::Set(inner) => ty_contains_seq(program, program.ty(*inner)),
+        Type::Map(k, v) => {
+            ty_contains_seq(program, program.ty(*k)) || ty_contains_seq(program, program.ty(*v))
+        }
+        Type::Tuple(ts) => ts.iter().any(|t| ty_contains_seq(program, program.ty(*t))),
+        Type::Def(id) => match &program.def(*id).kind {
+            TypeDefKind::Struct(fs) => {
+                fs.iter().any(|f| ty_contains_seq(program, program.ty(f.ty)))
+            }
+            TypeDefKind::Variant(cs) => cs
+                .iter()
+                .any(|c| c.fields.iter().any(|f| ty_contains_seq(program, program.ty(f.ty)))),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Evaluates the finite domain of `ty` in canonical value order, if `ty` is small and finite.
 pub fn finite_domain(
     program: &Program,

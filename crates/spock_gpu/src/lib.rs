@@ -181,7 +181,6 @@ pub fn check_with_options(
     let seed_opts = Options { por: false, ..*options };
     const INT_WIDTHS_SIGNED: &[u32] = &[6, 8, 16, 32];
     const INT_WIDTHS_U3: &[u32] = &[3, 6, 8, 16, 32];
-    const SEQ_CAPS: [u32; 4] = [3, 7, 15, 31];
 
     // Seed initial states and bit-pack straight from the engine's raw `Seen`/`Store` words
     // without allocating `Vec<Vec<spock_ir::Value>>` or per-state `BTreeMap`s. Returning
@@ -202,6 +201,7 @@ pub fn check_with_options(
             INT_WIDTHS_SIGNED
         };
         let total_maps = lower::infer_total_map_fields_raw(gpu_program, &consts, &raw);
+        let seq_caps = layout::initial_seq_caps(gpu_program, &consts, &total_maps, int_widths[0]);
         let gpu_live_plan = if cfg!(target_os = "macos")
             && matches!(backend, Backend::Auto | Backend::Metal)
             && !gpu_options.skip_liveness
@@ -217,7 +217,7 @@ pub fn check_with_options(
         let mut seq_idx = 0usize;
         loop {
             let int_bits = int_widths[int_idx];
-            let seq_cap = SEQ_CAPS[seq_idx];
+            let seq_cap = seq_caps[seq_idx];
             let total_maps_clone = total_maps.clone();
             let prog = std::thread::scope(|s| {
                 std::thread::Builder::new()
@@ -306,6 +306,7 @@ pub fn check_with_options(
                         consts,
                         total_maps,
                         int_widths,
+                        seq_caps,
                         int_idx,
                         seq_idx,
                         prog,
@@ -323,7 +324,7 @@ pub fn check_with_options(
                     ));
                 }
                 Err(PackError::SeqOverflow { .. }) => {
-                    if seq_idx + 1 < SEQ_CAPS.len() {
+                    if seq_idx + 1 < seq_caps.len() {
                         seq_idx += 1;
                         continue;
                     }
@@ -342,6 +343,7 @@ pub fn check_with_options(
         consts,
         total_maps,
         int_widths,
+        seq_caps,
         mut int_idx,
         mut seq_idx,
         mut prog,
@@ -354,7 +356,7 @@ pub fn check_with_options(
     let mut first_iter = true;
     loop {
         let int_bits = int_widths[int_idx];
-        let seq_cap = SEQ_CAPS[seq_idx];
+        let seq_cap = seq_caps[seq_idx];
         if !first_iter {
             // Runtime widening triggered during GPU BFS (e.g. an Int or Seq grew past its
             // initial bit width): re-seed and re-pack at the wider layout.
@@ -589,7 +591,7 @@ pub fn check_with_options(
                 )));
             }
             PackedOutcome::SeqOverflow => {
-                if seq_idx + 1 < SEQ_CAPS.len() {
+                if seq_idx + 1 < seq_caps.len() {
                     seq_idx += 1;
                     continue;
                 }

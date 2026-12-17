@@ -38,7 +38,7 @@ struct LiveRecParams {
     table_mask: u32,
     edge_base: u32,
     n_states: u32,
-    _pad: u32,
+    edge_cap: u32,
 }
 
 #[repr(C)]
@@ -69,6 +69,7 @@ const LIVE_REC_KERNEL_NAMES: &[&str] = &[
     "live_record_expand",
     "live_record_claim",
     "live_record_commit",
+    "live_record_resolve",
     "live_rehash_table",
     "live_eval_all_states",
 ];
@@ -269,7 +270,8 @@ pub(crate) fn run_metal_liveness(
     let msl = emit_msl_liveness(prog).map_err(|e| e.to_string())?;
     let (_lib, rec_pipes) = compile_library_with_deadline(msl, LIVE_REC_KERNEL_NAMES)?;
     let scc_pipes = scc_pipelines()?;
-    let [p_expand, p_claim, p_commit, p_rehash, p_eval_states] = rec_pipes.as_slice() else {
+    let [p_expand, p_claim, p_commit, p_resolve, p_rehash, p_eval_states] = rec_pipes.as_slice()
+    else {
         unreachable!()
     };
     let [
@@ -307,7 +309,7 @@ pub(crate) fn run_metal_liveness(
     let mut states_cap: usize = (n_init + n_init / 4).max(65_536);
     let mut table_cap: usize = (states_cap * 2).next_power_of_two();
     let mut edge_cap: usize = (states_cap * 6).max(1_048_576);
-    let mut cand_cap: usize = 1_048_576;
+    let mut cand_cap: usize = 2_097_152;
 
     let mut states_buf = try_alloc_uninit(device, states_cap * w * 4)?;
     let mut table_buf = try_alloc_zeroed_gpu(device, queue, table_cap * 4)?;
@@ -321,6 +323,32 @@ pub(crate) fn run_metal_liveness(
     let mut cand_ebits_buf = try_alloc_uninit(device, cand_cap * 4)?;
     let mut cand_dst_buf = try_alloc_uninit(device, cand_cap * 4)?;
     let mut cand_slot_buf = try_alloc_uninit(device, cand_cap * 4)?;
+
+    // Helper: grow all three edge arrays in a single blit command buffer.
+    let grow_edge_buffers = |src: &metal::Buffer,
+                             dst: &metal::Buffer,
+                             bits: &metal::Buffer,
+                             used: usize,
+                             next_cap: usize|
+     -> Result<(metal::Buffer, metal::Buffer, metal::Buffer), String> {
+        let bytes =
+            next_cap.checked_mul(4).ok_or_else(|| "edge buffer size overflow".to_owned())?;
+        let n_src = try_alloc_uninit(device, bytes)?;
+        let n_dst = try_alloc_uninit(device, bytes)?;
+        let n_bits = try_alloc_uninit(device, bytes)?;
+        if used > 0 {
+            let copy_bytes = (used * 4) as u64;
+            let cb = queue.new_command_buffer();
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(src, 0, &n_src, 0, copy_bytes);
+            blit.copy_from_buffer(dst, 0, &n_dst, 0, copy_bytes);
+            blit.copy_from_buffer(bits, 0, &n_bits, 0, copy_bytes);
+            blit.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        }
+        Ok((n_src, n_dst, n_bits))
+    };
 
     let status_buf = try_alloc_zeroed(device, mem::size_of::<StatusWords>())?;
     // rec_ctrl[0] = seen_count, rec_ctrl[1] = any_retry, rec_ctrl[2] = new_claims
@@ -365,6 +393,9 @@ pub(crate) fn run_metal_liveness(
     let mut depth: u32 = 1;
     let mut generated: u64 = init_generated;
     let mut rehashes: u32 = 0;
+    // Recorded edge index ranges per BFS level, used for single-pass topological reachability
+    // pre-sweeps in Phase 3a.
+    let mut level_edge_ranges: Vec<(usize, usize)> = Vec::new();
 
     let make_stats = |levels: u32, rehashes: u32, table_cap: usize, states_cap: usize| GpuStats {
         compile_ms,
@@ -380,11 +411,37 @@ pub(crate) fn run_metal_liveness(
     };
 
     // Phase 1: Exact-state recording BFS.
+    let mut max_out_deg: usize = 8;
     while frontier_lo < frontier_hi {
+        let level_edge_start = edge_count;
         let mut chunk_lo = frontier_lo;
-        let mut chunk_limit = frontier_hi - frontier_lo;
+        // Proactively bound each chunk so candidates stay within `cand_cap` (hot in SLC)
+        // and avoid wasted overflow expand passes.
+        let mut chunk_limit =
+            (cand_cap / max_out_deg.max(1)).max(16_384).min(frontier_hi - frontier_lo);
         while chunk_lo < frontier_hi {
             let chunk_len = (frontier_hi - chunk_lo).min(chunk_limit);
+            let est_chunk_edges = chunk_len.saturating_mul(max_out_deg);
+            if edge_count.saturating_add(est_chunk_edges) > edge_cap {
+                let tg = Instant::now();
+                let target = edge_count.saturating_add(est_chunk_edges);
+                let next_ecap = (target + target / 2).max(edge_cap * 2);
+                if next_ecap >= (1usize << 31) {
+                    return Err("liveness edge count exceeds GPU u32 index limit".to_owned());
+                }
+                let (ns, nd, nb) = grow_edge_buffers(
+                    &edge_src_buf,
+                    &edge_dst_buf,
+                    &edge_bits_buf,
+                    edge_count,
+                    next_ecap,
+                )?;
+                edge_src_buf = ns;
+                edge_dst_buf = nd;
+                edge_bits_buf = nb;
+                edge_cap = next_ecap;
+                t_grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+            }
             unsafe {
                 let st = status_buf.contents() as *mut StatusWords;
                 *st = StatusWords::default();
@@ -396,6 +453,7 @@ pub(crate) fn run_metal_liveness(
                 table_mask: (table_cap - 1) as u32,
                 edge_base: edge_count as u32,
                 n_states: seen_count as u32,
+                edge_cap: edge_cap as u32,
                 ..LiveRecParams::default()
             };
             let te = Instant::now();
@@ -403,13 +461,17 @@ pub(crate) fn run_metal_liveness(
                 let cb = queue.new_command_buffer();
                 let enc = cb.new_compute_command_encoder();
                 enc.set_buffer(0, Some(&states_buf), 0);
-                enc.set_buffer(1, Some(&cand_src_buf), 0);
-                enc.set_buffer(2, Some(&cand_states_buf), 0);
-                enc.set_buffer(3, Some(&cand_ebits_buf), 0);
-                enc.set_buffer(4, Some(&cand_dst_buf), 0);
-                enc.set_buffer(5, Some(&status_buf), 0);
+                enc.set_buffer(1, Some(&table_buf), 0);
+                enc.set_buffer(2, Some(&edge_src_buf), 0);
+                enc.set_buffer(3, Some(&edge_dst_buf), 0);
+                enc.set_buffer(4, Some(&edge_bits_buf), 0);
+                enc.set_buffer(5, Some(&cand_src_buf), 0);
+                enc.set_buffer(6, Some(&cand_states_buf), 0);
+                enc.set_buffer(7, Some(&cand_ebits_buf), 0);
+                enc.set_buffer(8, Some(&cand_dst_buf), 0);
+                enc.set_buffer(9, Some(&status_buf), 0);
                 enc.set_bytes(
-                    6,
+                    10,
                     mem::size_of::<LiveRecParams>() as u64,
                     &rp as *const _ as *const _,
                 );
@@ -421,9 +483,42 @@ pub(crate) fn run_metal_liveness(
             t_expand_ms += te.elapsed().as_secs_f64() * 1000.0;
 
             let st = unsafe { *(status_buf.contents() as *const StatusWords) };
+            if st.fault_kind == 11 {
+                // Direct-hit edge buffer overflow: grow `edge_*` (preserving committed
+                // `0..edge_count`) and retry this chunk cleanly.
+                let tg = Instant::now();
+                let est_needed = edge_count
+                    .saturating_add(st.next_count as usize)
+                    .saturating_add(st.cand_count as usize)
+                    .saturating_add(524_288);
+                let next_ecap = (est_needed + est_needed / 2).max(edge_cap * 2);
+                if next_ecap >= (1usize << 31) {
+                    return Err("liveness edge count exceeds GPU u32 index limit".to_owned());
+                }
+                let (ns, nd, nb) = grow_edge_buffers(
+                    &edge_src_buf,
+                    &edge_dst_buf,
+                    &edge_bits_buf,
+                    edge_count,
+                    next_ecap,
+                )?;
+                edge_src_buf = ns;
+                edge_dst_buf = nd;
+                edge_bits_buf = nb;
+                edge_cap = next_ecap;
+                t_grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                continue;
+            }
             if st.fault_kind == 6 {
-                // Candidate buffer overflow: grow up to 8M or split the frontier chunk and retry.
+                // Candidate buffer overflow: split the frontier chunk first to stay SLC-resident,
+                // growing `cand_cap` only if a small chunk still overflows.
+                if chunk_len > 4_096 {
+                    chunk_limit = chunk_len / 2;
+                    max_out_deg = (max_out_deg * 2).min(256);
+                    continue;
+                }
                 if cand_cap < 8_388_608 {
+                    let tg = Instant::now();
                     let next_cap = (cand_cap * 2).min(8_388_608);
                     drop(cand_src_buf);
                     drop(cand_states_buf);
@@ -436,6 +531,7 @@ pub(crate) fn run_metal_liveness(
                     cand_ebits_buf = try_alloc_uninit(device, cand_cap * 4)?;
                     cand_dst_buf = try_alloc_uninit(device, cand_cap * 4)?;
                     cand_slot_buf = try_alloc_uninit(device, cand_cap * 4)?;
+                    t_grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
                     continue;
                 }
                 if chunk_len > 1 {
@@ -449,7 +545,14 @@ pub(crate) fn run_metal_liveness(
             }
 
             generated += ((st.gen_hi as u64) << 32) | (st.gen_lo as u64);
+            let hit_edges = st.next_count as usize;
+            edge_count += hit_edges;
             let cand_count = st.cand_count as usize;
+            let chunk_edges = hit_edges + cand_count;
+            if chunk_len >= 1_024 {
+                let obs_deg = chunk_edges.div_ceil(chunk_len).max(1);
+                max_out_deg = max_out_deg.max(obs_deg.saturating_add(2)).min(256);
+            }
             if cand_count == 0 {
                 chunk_lo += chunk_len;
                 continue;
@@ -464,27 +567,25 @@ pub(crate) fn run_metal_liveness(
             if needed_edges > edge_cap {
                 let tg = Instant::now();
                 let next_ecap = (needed_edges + needed_edges / 2).max(edge_cap * 2);
-                edge_src_buf =
-                    grow_buffer_blit(device, queue, &edge_src_buf, edge_count * 4, next_ecap * 4)?;
-                edge_dst_buf =
-                    grow_buffer_blit(device, queue, &edge_dst_buf, edge_count * 4, next_ecap * 4)?;
-                edge_bits_buf =
-                    grow_buffer_blit(device, queue, &edge_bits_buf, edge_count * 4, next_ecap * 4)?;
+                let (ns, nd, nb) = grow_edge_buffers(
+                    &edge_src_buf,
+                    &edge_dst_buf,
+                    &edge_bits_buf,
+                    edge_count,
+                    next_ecap,
+                )?;
+                edge_src_buf = ns;
+                edge_dst_buf = nd;
+                edge_bits_buf = nb;
                 edge_cap = next_ecap;
                 t_grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
             }
 
-            // Wait-free claim + exact-sized grow + commit loop until all new candidates settle.
-            // Because `live_record_claim` resolves all already-seen edges immediately and counts
-            // only genuinely new empty slots in `rec_ctrl[2]`, late levels with 0 new states
-            // trigger zero `states` growth, zero table rehashes, and zero commit dispatches.
+            // Wait-free claim + commit loop until all colliding new candidates settle.
+            // Whenever `states_cap` and `table_cap` already have enough headroom for `cand_count`,
+            // fuse `claim` + `commit` into a single command buffer (halving CPU<->GPU sync latency).
+            // Otherwise, run `claim` first so `new_claims` sizes any growth/rehash exactly.
             loop {
-                let tc = Instant::now();
-                unsafe {
-                    let ctrl = rec_ctrl_buf.contents() as *mut u32;
-                    *ctrl.add(1) = 0;
-                    *ctrl.add(2) = 0;
-                }
                 let crp = LiveRecParams {
                     cand_count: cand_count as u32,
                     table_mask: (table_cap - 1) as u32,
@@ -492,118 +593,227 @@ pub(crate) fn run_metal_liveness(
                     n_states: seen_count as u32,
                     ..LiveRecParams::default()
                 };
-                {
-                    let cb = queue.new_command_buffer();
-                    let enc = cb.new_compute_command_encoder();
-                    enc.set_buffer(0, Some(&states_buf), 0);
-                    enc.set_buffer(1, Some(&table_buf), 0);
-                    enc.set_buffer(2, Some(&slot_claim_buf), 0);
-                    enc.set_buffer(3, Some(&cand_src_buf), 0);
-                    enc.set_buffer(4, Some(&cand_states_buf), 0);
-                    enc.set_buffer(5, Some(&cand_ebits_buf), 0);
-                    enc.set_buffer(6, Some(&cand_dst_buf), 0);
-                    enc.set_buffer(7, Some(&cand_slot_buf), 0);
-                    enc.set_buffer(8, Some(&edge_src_buf), 0);
-                    enc.set_buffer(9, Some(&edge_dst_buf), 0);
-                    enc.set_buffer(10, Some(&edge_bits_buf), 0);
-                    enc.set_buffer(11, Some(&rec_ctrl_buf), 0);
-                    enc.set_bytes(
-                        12,
-                        mem::size_of::<LiveRecParams>() as u64,
-                        &crp as *const _ as *const _,
-                    );
-                    dispatch_1d(enc, p_claim, cand_count);
-                    enc.end_encoding();
-                    cb.commit();
-                    cb.wait_until_completed();
+                let has_headroom = seen_count
+                    .checked_add(cand_count)
+                    .is_some_and(|n| n <= states_cap && n * 2 <= table_cap);
+                unsafe {
+                    let ctrl = rec_ctrl_buf.contents() as *mut u32;
+                    *ctrl.add(1) = 0;
+                    *ctrl.add(2) = 0;
                 }
-                t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
-
-                let new_claims =
-                    unsafe { *(rec_ctrl_buf.contents() as *const u32).add(2) } as usize;
-                if new_claims == 0 {
-                    break;
-                }
-
-                let needed_states = seen_count
-                    .checked_add(new_claims)
-                    .filter(|&n| n < (1usize << 30))
-                    .ok_or_else(|| "liveness state count exceeds GPU u32 index limit".to_owned())?;
-                if needed_states > states_cap {
-                    let tg = Instant::now();
-                    let next_cap = (needed_states + needed_states / 2).max(states_cap * 2);
-                    states_buf = grow_buffer_blit(
-                        device,
-                        queue,
-                        &states_buf,
-                        seen_count * w * 4,
-                        next_cap * w * 4,
-                    )?;
-                    states_cap = next_cap;
-                    t_grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
-                }
-                if needed_states * 2 > table_cap {
-                    let tr = Instant::now();
-                    let next_tcap = (needed_states * 2).next_power_of_two();
-                    drop(table_buf);
-                    drop(slot_claim_buf);
-                    table_buf = try_alloc_zeroed_gpu(device, queue, next_tcap * 4)?;
-                    slot_claim_buf = try_alloc_zeroed_gpu(device, queue, next_tcap * 4)?;
-                    table_cap = next_tcap;
-                    rehashes += 1;
-                    let rrp = LiveRecParams {
-                        table_mask: (table_cap - 1) as u32,
-                        n_states: seen_count as u32,
-                        ..LiveRecParams::default()
-                    };
+                if has_headroom {
+                    let tc = Instant::now();
+                    {
+                        let cb = queue.new_command_buffer();
+                        {
+                            let enc = cb.new_compute_command_encoder();
+                            enc.set_buffer(0, Some(&states_buf), 0);
+                            enc.set_buffer(1, Some(&table_buf), 0);
+                            enc.set_buffer(2, Some(&slot_claim_buf), 0);
+                            enc.set_buffer(3, Some(&cand_src_buf), 0);
+                            enc.set_buffer(4, Some(&cand_states_buf), 0);
+                            enc.set_buffer(5, Some(&cand_ebits_buf), 0);
+                            enc.set_buffer(6, Some(&cand_dst_buf), 0);
+                            enc.set_buffer(7, Some(&cand_slot_buf), 0);
+                            enc.set_buffer(8, Some(&edge_src_buf), 0);
+                            enc.set_buffer(9, Some(&edge_dst_buf), 0);
+                            enc.set_buffer(10, Some(&edge_bits_buf), 0);
+                            enc.set_buffer(11, Some(&rec_ctrl_buf), 0);
+                            enc.set_bytes(
+                                12,
+                                mem::size_of::<LiveRecParams>() as u64,
+                                &crp as *const _ as *const _,
+                            );
+                            dispatch_1d(enc, p_claim, cand_count);
+                            enc.end_encoding();
+                        }
+                        {
+                            let enc = cb.new_compute_command_encoder();
+                            enc.set_buffer(0, Some(&states_buf), 0);
+                            enc.set_buffer(1, Some(&table_buf), 0);
+                            enc.set_buffer(2, Some(&slot_claim_buf), 0);
+                            enc.set_buffer(3, Some(&cand_src_buf), 0);
+                            enc.set_buffer(4, Some(&cand_states_buf), 0);
+                            enc.set_buffer(5, Some(&cand_ebits_buf), 0);
+                            enc.set_buffer(6, Some(&cand_dst_buf), 0);
+                            enc.set_buffer(7, Some(&cand_slot_buf), 0);
+                            enc.set_buffer(8, Some(&edge_src_buf), 0);
+                            enc.set_buffer(9, Some(&edge_dst_buf), 0);
+                            enc.set_buffer(10, Some(&edge_bits_buf), 0);
+                            enc.set_buffer(11, Some(&status_buf), 0);
+                            enc.set_buffer(12, Some(&rec_ctrl_buf), 0);
+                            enc.set_bytes(
+                                13,
+                                mem::size_of::<LiveRecParams>() as u64,
+                                &crp as *const _ as *const _,
+                            );
+                            dispatch_1d(enc, p_commit, cand_count);
+                            enc.end_encoding();
+                        }
+                        {
+                            let enc = cb.new_compute_command_encoder();
+                            enc.set_buffer(0, Some(&states_buf), 0);
+                            enc.set_buffer(1, Some(&table_buf), 0);
+                            enc.set_buffer(2, Some(&cand_src_buf), 0);
+                            enc.set_buffer(3, Some(&cand_states_buf), 0);
+                            enc.set_buffer(4, Some(&cand_ebits_buf), 0);
+                            enc.set_buffer(5, Some(&cand_dst_buf), 0);
+                            enc.set_buffer(6, Some(&cand_slot_buf), 0);
+                            enc.set_buffer(7, Some(&edge_src_buf), 0);
+                            enc.set_buffer(8, Some(&edge_dst_buf), 0);
+                            enc.set_buffer(9, Some(&edge_bits_buf), 0);
+                            enc.set_buffer(10, Some(&rec_ctrl_buf), 0);
+                            enc.set_bytes(
+                                11,
+                                mem::size_of::<LiveRecParams>() as u64,
+                                &crp as *const _ as *const _,
+                            );
+                            dispatch_1d(enc, p_resolve, cand_count);
+                            enc.end_encoding();
+                        }
+                        cb.commit();
+                        cb.wait_until_completed();
+                    }
+                    t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
+                } else {
+                    let tc = Instant::now();
                     {
                         let cb = queue.new_command_buffer();
                         let enc = cb.new_compute_command_encoder();
                         enc.set_buffer(0, Some(&states_buf), 0);
                         enc.set_buffer(1, Some(&table_buf), 0);
+                        enc.set_buffer(2, Some(&slot_claim_buf), 0);
+                        enc.set_buffer(3, Some(&cand_src_buf), 0);
+                        enc.set_buffer(4, Some(&cand_states_buf), 0);
+                        enc.set_buffer(5, Some(&cand_ebits_buf), 0);
+                        enc.set_buffer(6, Some(&cand_dst_buf), 0);
+                        enc.set_buffer(7, Some(&cand_slot_buf), 0);
+                        enc.set_buffer(8, Some(&edge_src_buf), 0);
+                        enc.set_buffer(9, Some(&edge_dst_buf), 0);
+                        enc.set_buffer(10, Some(&edge_bits_buf), 0);
+                        enc.set_buffer(11, Some(&rec_ctrl_buf), 0);
                         enc.set_bytes(
-                            2,
+                            12,
                             mem::size_of::<LiveRecParams>() as u64,
-                            &rrp as *const _ as *const _,
+                            &crp as *const _ as *const _,
                         );
-                        dispatch_1d(enc, p_rehash, seen_count);
+                        dispatch_1d(enc, p_claim, cand_count);
                         enc.end_encoding();
                         cb.commit();
                         cb.wait_until_completed();
                     }
-                    t_rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
-                    // Re-claim unresolved candidates into the newly sized table.
-                    continue;
-                }
+                    t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
 
-                let tcm = Instant::now();
-                {
-                    let cb = queue.new_command_buffer();
-                    let enc = cb.new_compute_command_encoder();
-                    enc.set_buffer(0, Some(&states_buf), 0);
-                    enc.set_buffer(1, Some(&table_buf), 0);
-                    enc.set_buffer(2, Some(&slot_claim_buf), 0);
-                    enc.set_buffer(3, Some(&cand_src_buf), 0);
-                    enc.set_buffer(4, Some(&cand_states_buf), 0);
-                    enc.set_buffer(5, Some(&cand_ebits_buf), 0);
-                    enc.set_buffer(6, Some(&cand_dst_buf), 0);
-                    enc.set_buffer(7, Some(&cand_slot_buf), 0);
-                    enc.set_buffer(8, Some(&edge_src_buf), 0);
-                    enc.set_buffer(9, Some(&edge_dst_buf), 0);
-                    enc.set_buffer(10, Some(&edge_bits_buf), 0);
-                    enc.set_buffer(11, Some(&status_buf), 0);
-                    enc.set_buffer(12, Some(&rec_ctrl_buf), 0);
-                    enc.set_bytes(
-                        13,
-                        mem::size_of::<LiveRecParams>() as u64,
-                        &crp as *const _ as *const _,
-                    );
-                    dispatch_1d(enc, p_commit, cand_count);
-                    enc.end_encoding();
-                    cb.commit();
-                    cb.wait_until_completed();
+                    let new_claims =
+                        unsafe { *(rec_ctrl_buf.contents() as *const u32).add(2) } as usize;
+                    if new_claims == 0 {
+                        break;
+                    }
+
+                    let needed_states = seen_count
+                        .checked_add(new_claims)
+                        .filter(|&n| n < (1usize << 30))
+                        .ok_or_else(|| {
+                            "liveness state count exceeds GPU u32 index limit".to_owned()
+                        })?;
+                    if needed_states > states_cap {
+                        let tg = Instant::now();
+                        let next_cap = (needed_states * 2).max(states_cap * 2);
+                        states_buf = grow_buffer_blit(
+                            device,
+                            queue,
+                            &states_buf,
+                            seen_count * w * 4,
+                            next_cap * w * 4,
+                        )?;
+                        states_cap = next_cap;
+                        t_grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    if needed_states * 2 > table_cap {
+                        let tr = Instant::now();
+                        let next_tcap = (needed_states * 2).next_power_of_two();
+                        drop(table_buf);
+                        drop(slot_claim_buf);
+                        table_buf = try_alloc_zeroed_gpu(device, queue, next_tcap * 4)?;
+                        slot_claim_buf = try_alloc_zeroed_gpu(device, queue, next_tcap * 4)?;
+                        table_cap = next_tcap;
+                        rehashes += 1;
+                        let rrp = LiveRecParams {
+                            table_mask: (table_cap - 1) as u32,
+                            n_states: seen_count as u32,
+                            ..LiveRecParams::default()
+                        };
+                        {
+                            let cb = queue.new_command_buffer();
+                            let enc = cb.new_compute_command_encoder();
+                            enc.set_buffer(0, Some(&states_buf), 0);
+                            enc.set_buffer(1, Some(&table_buf), 0);
+                            enc.set_bytes(
+                                2,
+                                mem::size_of::<LiveRecParams>() as u64,
+                                &rrp as *const _ as *const _,
+                            );
+                            dispatch_1d(enc, p_rehash, seen_count);
+                            enc.end_encoding();
+                            cb.commit();
+                            cb.wait_until_completed();
+                        }
+                        t_rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
+                        continue;
+                    }
+
+                    let tcm = Instant::now();
+                    {
+                        let cb = queue.new_command_buffer();
+                        {
+                            let enc = cb.new_compute_command_encoder();
+                            enc.set_buffer(0, Some(&states_buf), 0);
+                            enc.set_buffer(1, Some(&table_buf), 0);
+                            enc.set_buffer(2, Some(&slot_claim_buf), 0);
+                            enc.set_buffer(3, Some(&cand_src_buf), 0);
+                            enc.set_buffer(4, Some(&cand_states_buf), 0);
+                            enc.set_buffer(5, Some(&cand_ebits_buf), 0);
+                            enc.set_buffer(6, Some(&cand_dst_buf), 0);
+                            enc.set_buffer(7, Some(&cand_slot_buf), 0);
+                            enc.set_buffer(8, Some(&edge_src_buf), 0);
+                            enc.set_buffer(9, Some(&edge_dst_buf), 0);
+                            enc.set_buffer(10, Some(&edge_bits_buf), 0);
+                            enc.set_buffer(11, Some(&status_buf), 0);
+                            enc.set_buffer(12, Some(&rec_ctrl_buf), 0);
+                            enc.set_bytes(
+                                13,
+                                mem::size_of::<LiveRecParams>() as u64,
+                                &crp as *const _ as *const _,
+                            );
+                            dispatch_1d(enc, p_commit, cand_count);
+                            enc.end_encoding();
+                        }
+                        {
+                            let enc = cb.new_compute_command_encoder();
+                            enc.set_buffer(0, Some(&states_buf), 0);
+                            enc.set_buffer(1, Some(&table_buf), 0);
+                            enc.set_buffer(2, Some(&cand_src_buf), 0);
+                            enc.set_buffer(3, Some(&cand_states_buf), 0);
+                            enc.set_buffer(4, Some(&cand_ebits_buf), 0);
+                            enc.set_buffer(5, Some(&cand_dst_buf), 0);
+                            enc.set_buffer(6, Some(&cand_slot_buf), 0);
+                            enc.set_buffer(7, Some(&edge_src_buf), 0);
+                            enc.set_buffer(8, Some(&edge_dst_buf), 0);
+                            enc.set_buffer(9, Some(&edge_bits_buf), 0);
+                            enc.set_buffer(10, Some(&rec_ctrl_buf), 0);
+                            enc.set_bytes(
+                                11,
+                                mem::size_of::<LiveRecParams>() as u64,
+                                &crp as *const _ as *const _,
+                            );
+                            dispatch_1d(enc, p_resolve, cand_count);
+                            enc.end_encoding();
+                        }
+                        cb.commit();
+                        cb.wait_until_completed();
+                    }
+                    t_commit_ms += tcm.elapsed().as_secs_f64() * 1000.0;
                 }
-                t_commit_ms += tcm.elapsed().as_secs_f64() * 1000.0;
 
                 let st_after = unsafe { *(status_buf.contents() as *const StatusWords) };
                 if let Some(outcome) = decode_fault(prog, st_after, depth) {
@@ -620,6 +830,9 @@ pub(crate) fn run_metal_liveness(
             chunk_lo += chunk_len;
         }
 
+        if edge_count > level_edge_start {
+            level_edge_ranges.push((level_edge_start, edge_count));
+        }
         frontier_lo = frontier_hi;
         frontier_hi = seen_count;
         if frontier_lo < frontier_hi {
@@ -681,24 +894,30 @@ pub(crate) fn run_metal_liveness(
         .ok_or_else(|| "liveness product graph exceeds 2^31 GPU vertices".to_owned())?;
     let v_bytes = max_verts.max(1) * 4;
 
+    let any_wf = live.parts.iter().any(|p| p.fair.iter().any(|f| !f.strong));
+    let any_sf = live.parts.iter().any(|p| p.fair.iter().any(|f| f.strong));
+    let dummy_u32 = try_alloc_zeroed(device, 4)?;
     let active_buf = try_alloc_uninit(device, v_bytes)?;
     let label_buf = try_alloc_uninit(device, v_bytes)?;
     let color_buf = try_alloc_uninit(device, v_bytes)?;
+    // `rev_mark_buf` doubles as `deg_flags_buf` during Phase 3b trim (disjoint lifetime).
     let rev_mark_buf = try_alloc_uninit(device, v_bytes)?;
-    let deg_flags_buf = try_alloc_uninit(device, v_bytes)?;
+    let deg_flags_buf = &rev_mark_buf;
     let scc_count_buf = try_alloc_uninit(device, v_bytes)?;
     let scc_acc_buf = try_alloc_uninit(device, v_bytes)?;
-    let scc_wf_dis_buf = try_alloc_uninit(device, v_bytes)?;
-    let scc_wf_tk_buf = try_alloc_uninit(device, v_bytes)?;
-    let scc_sf_en_buf = try_alloc_uninit(device, v_bytes)?;
-    let scc_sf_tk_buf = try_alloc_uninit(device, v_bytes)?;
+    let scc_wf_dis_buf =
+        if any_wf { try_alloc_uninit(device, v_bytes)? } else { dummy_u32.clone() };
+    let scc_wf_tk_buf = if any_wf { try_alloc_uninit(device, v_bytes)? } else { dummy_u32.clone() };
+    let scc_sf_en_buf = if any_sf { try_alloc_uninit(device, v_bytes)? } else { dummy_u32.clone() };
+    let scc_sf_tk_buf = if any_sf { try_alloc_uninit(device, v_bytes)? } else { dummy_u32.clone() };
     let scc_cycle_buf = try_alloc_uninit(device, v_bytes)?;
-    let scc_prune_sf_buf = try_alloc_uninit(device, v_bytes)?;
-    // Ping-pong compacted active-edge index lists so later SCC coloring rounds skip dead and
-    // cross-partition edges.
+    let scc_prune_sf_buf =
+        if any_sf { try_alloc_uninit(device, v_bytes)? } else { dummy_u32.clone() };
+    // Ping-pong compacted active-edge index lists; `act_edges_b` is allocated lazily on the
+    // first multi-round re-compaction sized to `n_act_edges` rather than `edge_count`.
     let e_bytes = edge_count.max(1) * 4;
     let mut act_edges_a = try_alloc_uninit(device, e_bytes)?;
-    let mut act_edges_b = try_alloc_uninit(device, e_bytes)?;
+    let mut act_edges_b: Option<metal::Buffer> = None;
     // ctrl[0] = changed, ctrl[1] = any_active, ctrl[2] = found_violation, ctrl[3] = n_active_edges.
     let scc_ctrl_buf = try_alloc_zeroed(device, 16)?;
 
@@ -736,8 +955,42 @@ pub(crate) fn run_metal_liveness(
             }
         }
 
-        // 3a. Forward reachability on product graph (batched 4 hops per commit).
+        // 3a. Forward reachability on product graph:
+        // First run a single-pass topological pre-sweep along the recorded BFS level edge ranges
+        // (1x total edge scan instead of depth x full edge scans), then finish any remaining
+        // cross-level/back-edge transitions to exact fixpoint.
         let t_r = Instant::now();
+        if !level_edge_ranges.is_empty() {
+            let cb = queue.new_command_buffer();
+            if has_nontrivial_stutter {
+                let enc = cb.new_compute_command_encoder();
+                enc.set_buffer(0, Some(&state_bits_buf), 0);
+                enc.set_buffer(1, Some(&active_buf), 0);
+                enc.set_buffer(2, Some(&scc_ctrl_buf), 0);
+                enc.set_bytes(3, sp_size, &sp as *const _ as *const _);
+                dispatch_1d(enc, p_reach_stutter, seen_count);
+                enc.end_encoding();
+            }
+            for &(e_lo, e_hi) in &level_edge_ranges {
+                let mut lsp = sp;
+                lsp.n_active_edges = e_lo as u32;
+                lsp.n_edges = e_hi as u32;
+                let enc = cb.new_compute_command_encoder();
+                enc.set_buffer(0, Some(&edge_src_buf), 0);
+                enc.set_buffer(1, Some(&edge_dst_buf), 0);
+                enc.set_buffer(2, Some(&edge_bits_buf), 0);
+                enc.set_buffer(3, Some(&state_bits_buf), 0);
+                enc.set_buffer(4, Some(&active_buf), 0);
+                enc.set_buffer(5, Some(&scc_ctrl_buf), 0);
+                enc.set_bytes(6, sp_size, &lsp as *const _ as *const _);
+                dispatch_1d(enc, p_reach_edges, e_hi - e_lo);
+                enc.end_encoding();
+            }
+            cb.commit();
+            cb.wait_until_completed();
+        }
+        sp.n_active_edges = 0;
+        sp.n_edges = edge_count as u32;
         loop {
             unsafe {
                 let c = scc_ctrl_buf.contents() as *mut u32;
@@ -745,7 +998,7 @@ pub(crate) fn run_metal_liveness(
             }
             {
                 let cb = queue.new_command_buffer();
-                for _ in 0..4 {
+                for _ in 0..2 {
                     if edge_count > 0 {
                         let enc = cb.new_compute_command_encoder();
                         enc.set_buffer(0, Some(&edge_src_buf), 0);
@@ -791,7 +1044,7 @@ pub(crate) fn run_metal_liveness(
                 let cb = queue.new_command_buffer();
                 {
                     let enc = cb.new_compute_command_encoder();
-                    enc.set_buffer(0, Some(&deg_flags_buf), 0);
+                    enc.set_buffer(0, Some(deg_flags_buf), 0);
                     enc.set_bytes(1, sp_size, &sp as *const _ as *const _);
                     dispatch_1d(enc, p_trim_clear, n_verts);
                     enc.end_encoding();
@@ -803,7 +1056,7 @@ pub(crate) fn run_metal_liveness(
                     enc.set_buffer(2, Some(&edge_bits_buf), 0);
                     enc.set_buffer(3, Some(&state_bits_buf), 0);
                     enc.set_buffer(4, Some(&active_buf), 0);
-                    enc.set_buffer(5, Some(&deg_flags_buf), 0);
+                    enc.set_buffer(5, Some(deg_flags_buf), 0);
                     enc.set_bytes(6, sp_size, &sp as *const _ as *const _);
                     dispatch_1d(enc, p_trim_edges, edge_count);
                     enc.end_encoding();
@@ -812,7 +1065,7 @@ pub(crate) fn run_metal_liveness(
                     let enc = cb.new_compute_command_encoder();
                     enc.set_buffer(0, Some(&state_bits_buf), 0);
                     enc.set_buffer(1, Some(&active_buf), 0);
-                    enc.set_buffer(2, Some(&deg_flags_buf), 0);
+                    enc.set_buffer(2, Some(deg_flags_buf), 0);
                     enc.set_bytes(3, sp_size, &sp as *const _ as *const _);
                     dispatch_1d(enc, p_trim_stutter, seen_count);
                     enc.end_encoding();
@@ -820,7 +1073,7 @@ pub(crate) fn run_metal_liveness(
                 {
                     let enc = cb.new_compute_command_encoder();
                     enc.set_buffer(0, Some(&active_buf), 0);
-                    enc.set_buffer(1, Some(&deg_flags_buf), 0);
+                    enc.set_buffer(1, Some(deg_flags_buf), 0);
                     enc.set_buffer(2, Some(&scc_ctrl_buf), 0);
                     enc.set_bytes(3, sp_size, &sp as *const _ as *const _);
                     dispatch_1d(enc, p_trim_apply, n_verts);
@@ -1071,6 +1324,16 @@ pub(crate) fn run_metal_liveness(
                 *c.add(2) = 0;
                 *c.add(3) = 0;
             }
+            let compact_b_buf = if n_act_edges > 0 {
+                let need = n_act_edges * 4;
+                let realloc = act_edges_b.as_ref().is_none_or(|b| (b.length() as usize) < need);
+                if realloc {
+                    act_edges_b = Some(try_alloc_uninit(device, need)?);
+                }
+                act_edges_b.as_ref()
+            } else {
+                None
+            };
             {
                 let cb = queue.new_command_buffer();
                 {
@@ -1136,7 +1399,7 @@ pub(crate) fn run_metal_liveness(
                     dispatch_1d(enc, p_advance, n_verts);
                     enc.end_encoding();
                 }
-                if n_act_edges > 0 {
+                if let Some(b_buf) = compact_b_buf {
                     let enc = cb.new_compute_command_encoder();
                     enc.set_buffer(0, Some(&act_edges_a), 0);
                     enc.set_buffer(1, Some(&edge_src_buf), 0);
@@ -1145,7 +1408,7 @@ pub(crate) fn run_metal_liveness(
                     enc.set_buffer(4, Some(&state_bits_buf), 0);
                     enc.set_buffer(5, Some(&active_buf), 0);
                     enc.set_buffer(6, Some(&label_buf), 0);
-                    enc.set_buffer(7, Some(&act_edges_b), 0);
+                    enc.set_buffer(7, Some(b_buf), 0);
                     enc.set_buffer(8, Some(&scc_ctrl_buf), 0);
                     enc.set_bytes(9, sp_size, &sp as *const _ as *const _);
                     dispatch_1d(enc, p_compact_edges, n_act_edges);
@@ -1172,7 +1435,9 @@ pub(crate) fn run_metal_liveness(
             if any_active == 0 {
                 break;
             }
-            mem::swap(&mut act_edges_a, &mut act_edges_b);
+            if let Some(b_buf) = act_edges_b.as_mut() {
+                mem::swap(&mut act_edges_a, b_buf);
+            }
             n_act_edges = next_edges;
             sp.n_active_edges = n_act_edges as u32;
         }

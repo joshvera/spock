@@ -3937,18 +3937,47 @@ struct LiveRecParams {
     uint table_mask;
     uint edge_base;
     uint n_states;
-    uint _pad;
+    uint edge_cap;
 };
 
 struct LiveRecordSink {
     uint                 cur_id;
     thread const uint*   cur;
+    device const uint*   states;
+    device const uint*   table;
+    device uint*         edge_src;
+    device uint*         edge_dst;
+    device uint*         edge_bits;
     device uint*         cand_src;
     device uint*         cand_states;
     device uint*         cand_ebits;
     device uint*         cand_dst;
     device Status*       status;
+    uint                 table_mask;
+    uint                 edge_base;
+    uint                 edge_cap;
     uint                 cand_cap;
+    uint                 hit_dst[4];
+    uint                 hit_eb[4];
+    uint                 hit_n;
+
+    inline void flush_hits(thread bool& aborted) {
+        if (hit_n == 0u) return;
+        uint e_off = atomic_fetch_add_explicit(&status->next_count, hit_n, memory_order_relaxed);
+        uint e = edge_base + e_off;
+        if (e + hit_n > edge_cap) {
+            record_fault(status, 11u, 0u);
+            aborted = true;
+            hit_n = 0u;
+            return;
+        }
+        for (uint k = 0u; k < hit_n; ++k) {
+            edge_src[e + k] = cur_id;
+            edge_dst[e + k] = hit_dst[k];
+            edge_bits[e + k] = hit_eb[k];
+        }
+        hit_n = 0u;
+    }
 
     inline void emit(thread const uint* next, thread uint& flags, thread bool& aborted) {
         bool eq = true;
@@ -3961,6 +3990,29 @@ struct LiveRecordSink {
             record_fault(status, fault_code_for(flags), 0u);
             aborted = true;
             return;
+        }
+        // Fast-path read-only probe of `table`: already-seen destinations (~80-100% of edges)
+        // write directly into `edge_*` and bypass `cand_*`, `claim`, and `commit` completely.
+        uint slot = hash_state(next) & table_mask;
+        for (;;) {
+            uint entry = table[slot];
+            if (entry == 0u) break;
+            uint old_id = entry - 1u;
+            uint ob = old_id * STATE_WORDS;
+            bool match = true;
+            for (uint i = 0u; i < STATE_WORDS; ++i) {
+                if (states[ob + i] != next[i]) { match = false; break; }
+            }
+            if (match) {
+                hit_dst[hit_n] = old_id;
+                hit_eb[hit_n] = eb;
+                hit_n += 1u;
+                if (hit_n == 4u) {
+                    flush_hits(aborted);
+                }
+                return;
+            }
+            slot = (slot + 1u) & table_mask;
         }
         uint idx = atomic_fetch_add_explicit(&status->cand_count, 1u, memory_order_relaxed);
         if (idx >= cand_cap) {
@@ -3979,18 +4031,24 @@ struct LiveRecordSink {
 
     inline void finish(thread uint& flags, thread bool& aborted) {
         (void)flags;
-        (void)aborted;
+        if (!aborted) {
+            flush_hits(aborted);
+        }
     }
 };
 
 kernel void live_record_expand(
     device const uint*     states      [[buffer(0)]],
-    device uint*           cand_src    [[buffer(1)]],
-    device uint*           cand_states [[buffer(2)]],
-    device uint*           cand_ebits  [[buffer(3)]],
-    device uint*           cand_dst    [[buffer(4)]],
-    device Status*         status      [[buffer(5)]],
-    constant LiveRecParams& rp         [[buffer(6)]],
+    device const uint*     table       [[buffer(1)]],
+    device uint*           edge_src    [[buffer(2)]],
+    device uint*           edge_dst    [[buffer(3)]],
+    device uint*           edge_bits   [[buffer(4)]],
+    device uint*           cand_src    [[buffer(5)]],
+    device uint*           cand_states [[buffer(6)]],
+    device uint*           cand_ebits  [[buffer(7)]],
+    device uint*           cand_dst    [[buffer(8)]],
+    device Status*         status      [[buffer(9)]],
+    constant LiveRecParams& rp         [[buffer(10)]],
     uint                   gid         [[thread_position_in_grid]])
 {
     uint local_gen = 0u;
@@ -4004,12 +4062,21 @@ kernel void live_record_expand(
         LiveRecordSink sink;
         sink.cur_id      = sid;
         sink.cur         = cur;
+        sink.states      = states;
+        sink.table       = table;
+        sink.edge_src    = edge_src;
+        sink.edge_dst    = edge_dst;
+        sink.edge_bits   = edge_bits;
         sink.cand_src    = cand_src;
         sink.cand_states = cand_states;
         sink.cand_ebits  = cand_ebits;
         sink.cand_dst    = cand_dst;
         sink.status      = status;
+        sink.table_mask  = rp.table_mask;
+        sink.edge_base   = rp.edge_base;
+        sink.edge_cap    = rp.edge_cap;
         sink.cand_cap    = rp.cand_cap;
+        sink.hit_n       = 0u;
         run_actions(cur, status, local_gen, sink);
     }
     uint sg_gen = simd_sum(local_gen);
@@ -4037,39 +4104,43 @@ kernel void live_record_claim(
     constant LiveRecParams& rp         [[buffer(12)]],
     uint                   gid         [[thread_position_in_grid]])
 {
-    if (gid >= rp.cand_count) return;
-    if (cand_dst[gid] != 0xFFFFFFFFu) return;
+    uint claimed_new = 0u;
+    if (gid < rp.cand_count && cand_dst[gid] == 0xFFFFFFFFu) {
+        uint s[STATE_WORDS];
+        uint base = gid * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = cand_states[base + i];
 
-    uint s[STATE_WORDS];
-    uint base = gid * STATE_WORDS;
-    for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = cand_states[base + i];
-
-    uint slot = hash_state(s) & rp.table_mask;
-    for (;;) {
-        uint entry = atomic_load_explicit(&table[slot], memory_order_relaxed);
-        if (entry == 0u) {
-            uint prev = atomic_fetch_max_explicit(&slot_claim[slot], gid + 1u, memory_order_relaxed);
-            if (prev == 0u) {
-                atomic_fetch_add_explicit(&rec_ctrl[2], 1u, memory_order_relaxed);
+        uint slot = hash_state(s) & rp.table_mask;
+        for (;;) {
+            uint entry = atomic_load_explicit(&table[slot], memory_order_relaxed);
+            if (entry == 0u) {
+                uint prev = atomic_fetch_max_explicit(&slot_claim[slot], gid + 1u, memory_order_relaxed);
+                if (prev == 0u) {
+                    claimed_new = 1u;
+                }
+                cand_slot[gid] = slot;
+                break;
             }
-            cand_slot[gid] = slot;
-            return;
+            uint old_id = entry - 1u;
+            uint ob = old_id * STATE_WORDS;
+            bool eq = true;
+            for (uint i = 0u; i < STATE_WORDS; ++i) {
+                if (states[ob + i] != s[i]) { eq = false; break; }
+            }
+            if (eq) {
+                cand_dst[gid] = old_id;
+                uint e = rp.edge_base + gid;
+                edge_src[e] = cand_src[gid];
+                edge_dst[e] = old_id;
+                edge_bits[e] = cand_ebits[gid];
+                break;
+            }
+            slot = (slot + 1u) & rp.table_mask;
         }
-        uint old_id = entry - 1u;
-        uint ob = old_id * STATE_WORDS;
-        bool eq = true;
-        for (uint i = 0u; i < STATE_WORDS; ++i) {
-            if (states[ob + i] != s[i]) { eq = false; break; }
-        }
-        if (eq) {
-            cand_dst[gid] = old_id;
-            uint e = rp.edge_base + gid;
-            edge_src[e] = cand_src[gid];
-            edge_dst[e] = old_id;
-            edge_bits[e] = cand_ebits[gid];
-            return;
-        }
-        slot = (slot + 1u) & rp.table_mask;
+    }
+    uint sg_new = simd_sum(claimed_new);
+    if (simd_is_first() && sg_new > 0u) {
+        atomic_fetch_add_explicit(&rec_ctrl[2], sg_new, memory_order_relaxed);
     }
 }
 
@@ -4090,12 +4161,25 @@ kernel void live_record_commit(
     constant LiveRecParams& rp         [[buffer(13)]],
     uint                   gid         [[thread_position_in_grid]])
 {
-    if (gid >= rp.cand_count) return;
-    if (cand_dst[gid] != 0xFFFFFFFFu) return;
+    bool is_winner = false;
+    uint slot = 0u;
+    if (gid < rp.cand_count && cand_dst[gid] == 0xFFFFFFFFu) {
+        slot = cand_slot[gid];
+        uint winner = atomic_load_explicit(&slot_claim[slot], memory_order_relaxed);
+        if (winner == gid + 1u) {
+            is_winner = true;
+        }
+    }
+    uint vote = is_winner ? 1u : 0u;
+    uint sg_total = simd_sum(vote);
+    uint sg_off = simd_prefix_exclusive_sum(vote);
+    uint sg_base = 0u;
+    if (simd_is_first() && sg_total > 0u) {
+        sg_base = atomic_fetch_add_explicit(&rec_ctrl[0], sg_total, memory_order_relaxed);
+    }
+    sg_base = simd_broadcast_first(sg_base);
 
-    uint slot = cand_slot[gid];
-    uint winner = atomic_load_explicit(&slot_claim[slot], memory_order_relaxed);
-    if (winner == gid + 1u) {
+    if (is_winner) {
         atomic_store_explicit(&slot_claim[slot], 0u, memory_order_relaxed);
         uint s[STATE_WORDS];
         uint base = gid * STATE_WORDS;
@@ -4109,7 +4193,7 @@ kernel void live_record_commit(
             record_fault(status, 1u, uint(inv));
         }
 
-        uint new_id = atomic_fetch_add_explicit(&rec_ctrl[0], 1u, memory_order_relaxed);
+        uint new_id = sg_base + sg_off;
         uint nb = new_id * STATE_WORDS;
         for (uint i = 0u; i < STATE_WORDS; ++i) states[nb + i] = s[i];
         atomic_store_explicit(&table[slot], new_id + 1u, memory_order_relaxed);
@@ -4118,9 +4202,51 @@ kernel void live_record_commit(
         edge_src[e] = cand_src[gid];
         edge_dst[e] = new_id;
         edge_bits[e] = cand_ebits[gid];
-    } else {
-        atomic_store_explicit(&rec_ctrl[1], 1u, memory_order_relaxed);
     }
+}
+
+// Immediately follows `live_record_commit` in the same command buffer: resolves every
+// duplicate loser whose state matches the winner that just populated `table[cand_slot[gid]]`,
+// eliminating ~99% of claim/commit CPU<->GPU retry rounds. Only genuine hash collisions
+// (distinct states claiming the same slot) set `rec_ctrl[1] = 1` for a retry.
+kernel void live_record_resolve(
+    device const uint*     states      [[buffer(0)]],
+    device const uint*     table       [[buffer(1)]],
+    device const uint*     cand_src    [[buffer(2)]],
+    device const uint*     cand_states [[buffer(3)]],
+    device const uint*     cand_ebits  [[buffer(4)]],
+    device uint*           cand_dst    [[buffer(5)]],
+    device const uint*     cand_slot   [[buffer(6)]],
+    device uint*           edge_src    [[buffer(7)]],
+    device uint*           edge_dst    [[buffer(8)]],
+    device uint*           edge_bits   [[buffer(9)]],
+    device atomic_uint*    rec_ctrl    [[buffer(10)]],
+    constant LiveRecParams& rp         [[buffer(11)]],
+    uint                   gid         [[thread_position_in_grid]])
+{
+    if (gid >= rp.cand_count) return;
+    if (cand_dst[gid] != 0xFFFFFFFFu) return;
+
+    uint slot = cand_slot[gid];
+    uint entry = table[slot];
+    if (entry != 0u) {
+        uint old_id = entry - 1u;
+        uint ob = old_id * STATE_WORDS;
+        uint base = gid * STATE_WORDS;
+        bool eq = true;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            if (states[ob + i] != cand_states[base + i]) { eq = false; break; }
+        }
+        if (eq) {
+            cand_dst[gid] = old_id;
+            uint e = rp.edge_base + gid;
+            edge_src[e] = cand_src[gid];
+            edge_dst[e] = old_id;
+            edge_bits[e] = cand_ebits[gid];
+            return;
+        }
+    }
+    atomic_store_explicit(&rec_ctrl[1], 1u, memory_order_relaxed);
 }
 
 kernel void live_rehash_table(
@@ -4246,16 +4372,27 @@ kernel void live_scc_reach_edges(
     constant LiveSccParams& sp        [[buffer(6)]],
     uint                   gid        [[thread_position_in_grid]])
 {
-    if (gid >= sp.n_edges) return;
-    uint s = edge_src[gid];
-    uint t = edge_dst[gid];
-    uint sb = state_bits[s];
-    uint eb = edge_bits[gid];
+    // `sp.n_active_edges` carries `edge_base` during BFS-level pre-sweep (0 for full sweep),
+    // and `sp.n_edges` carries the slice end offset.
+    uint e = sp.n_active_edges + gid;
+    if (e >= sp.n_edges) return;
+    uint s = edge_src[e];
     uint K = sp.n_auto;
     uint su = s * K;
-    uint tv = t * K;
+    uint act_mask = 0u;
     for (uint q = 0u; q < K; ++q) {
-        if (atomic_load_explicit(&active[su + q], memory_order_relaxed) == 0u) continue;
+        if (atomic_load_explicit(&active[su + q], memory_order_relaxed) != 0u) {
+            act_mask |= (1u << q);
+        }
+    }
+    if (act_mask == 0u) return;
+    uint t = edge_dst[e];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[e];
+    uint tv = t * K;
+    while (act_mask != 0u) {
+        uint q = ctz(act_mask);
+        act_mask &= act_mask - 1u;
         if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
         uint nm = sp.q_next_mask[q];
         while (nm != 0u) {
@@ -4319,15 +4456,21 @@ kernel void live_scc_trim_edges(
 {
     if (gid >= sp.n_edges) return;
     uint s = edge_src[gid];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint act_mask = 0u;
+    for (uint q = 0u; q < K; ++q) {
+        if (active[su + q] != 0u) act_mask |= (1u << q);
+    }
+    if (act_mask == 0u) return;
     uint t = edge_dst[gid];
     uint sb = state_bits[s];
     uint eb = edge_bits[gid];
-    uint K = sp.n_auto;
-    uint su = s * K;
     uint tv = t * K;
-    for (uint q = 0u; q < K; ++q) {
+    while (act_mask != 0u) {
+        uint q = ctz(act_mask);
+        act_mask &= act_mask - 1u;
         uint u = su + q;
-        if (active[u] == 0u) continue;
         if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
         uint nm = sp.q_next_mask[q];
         bool u_out = false;
@@ -4416,16 +4559,24 @@ kernel void live_scc_init_round(
     uint                   gid          [[thread_position_in_grid]])
 {
     if (gid >= sp.n_verts) return;
-    color[gid]        = (active[gid] != 0u) ? (gid + 1u) : 0u;
-    rev_mark[gid]     = 0u;
-    scc_count[gid]    = 0u;
-    scc_acc[gid]      = 0u;
-    scc_wf_dis[gid]   = 0u;
-    scc_wf_tk[gid]    = 0u;
-    scc_sf_en[gid]    = 0u;
-    scc_sf_tk[gid]    = 0u;
-    scc_cycle[gid]    = 0u;
-    scc_prune_sf[gid] = 0u;
+    if (active[gid] == 0u) {
+        color[gid] = 0u;
+        return;
+    }
+    color[gid]     = gid + 1u;
+    rev_mark[gid]  = 0u;
+    scc_count[gid] = 0u;
+    scc_acc[gid]   = 0u;
+    scc_cycle[gid] = 0u;
+    if (sp.n_wf != 0u) {
+        scc_wf_dis[gid] = 0u;
+        scc_wf_tk[gid]  = 0u;
+    }
+    if (sp.n_sf != 0u) {
+        scc_sf_en[gid]    = 0u;
+        scc_sf_tk[gid]    = 0u;
+        scc_prune_sf[gid] = 0u;
+    }
 }
 
 kernel void live_scc_compact_edges_init(
@@ -4443,25 +4594,32 @@ kernel void live_scc_compact_edges_init(
     bool keep = false;
     if (gid < sp.n_edges) {
         uint s = edge_src[gid];
-        uint t = edge_dst[gid];
-        uint sb = state_bits[s];
-        uint eb = edge_bits[gid];
         uint K = sp.n_auto;
         uint su = s * K;
-        uint tv = t * K;
-        for (uint q = 0u; q < K && !keep; ++q) {
-            uint u = su + q;
-            if (active[u] == 0u) continue;
-            if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
-            uint lu = label[u];
-            uint nm = sp.q_next_mask[q];
-            while (nm != 0u) {
-                uint q2 = ctz(nm);
-                nm &= nm - 1u;
-                uint v = tv + q2;
-                if (active[v] != 0u && label[v] == lu) {
-                    keep = true;
-                    break;
+        uint act_mask = 0u;
+        for (uint q = 0u; q < K; ++q) {
+            if (active[su + q] != 0u) act_mask |= (1u << q);
+        }
+        if (act_mask != 0u) {
+            uint t = edge_dst[gid];
+            uint sb = state_bits[s];
+            uint eb = edge_bits[gid];
+            uint tv = t * K;
+            while (act_mask != 0u && !keep) {
+                uint q = ctz(act_mask);
+                act_mask &= act_mask - 1u;
+                uint u = su + q;
+                if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+                uint lu = label[u];
+                uint nm = sp.q_next_mask[q];
+                while (nm != 0u) {
+                    uint q2 = ctz(nm);
+                    nm &= nm - 1u;
+                    uint v = tv + q2;
+                    if (active[v] != 0u && label[v] == lu) {
+                        keep = true;
+                        break;
+                    }
                 }
             }
         }
@@ -4722,19 +4880,29 @@ kernel void live_scc_check_verts(
     uint q = gid - s * sp.n_auto;
     uint sb = state_bits[s];
 
-    atomic_fetch_add_explicit(&scc_count[r], 1u, memory_order_relaxed);
+    if (atomic_load_explicit(&scc_count[r], memory_order_relaxed) < 2u) {
+        atomic_fetch_add_explicit(&scc_count[r], 1u, memory_order_relaxed);
+    }
     uint acc = sp.q_acc_mask[q];
-    if (acc != 0u) atomic_fetch_or_explicit(&scc_acc[r], acc, memory_order_relaxed);
+    if (acc != 0u && (atomic_load_explicit(&scc_acc[r], memory_order_relaxed) & acc) != acc) {
+        atomic_fetch_or_explicit(&scc_acc[r], acc, memory_order_relaxed);
+    }
     if (sp.n_wf > 0u) {
         uint dis = live_wf_disabled_mask(sp, sb);
-        if (dis != 0u) atomic_fetch_or_explicit(&scc_wf_dis[r], dis, memory_order_relaxed);
+        if (dis != 0u && (atomic_load_explicit(&scc_wf_dis[r], memory_order_relaxed) & dis) != dis) {
+            atomic_fetch_or_explicit(&scc_wf_dis[r], dis, memory_order_relaxed);
+        }
     }
     if (sp.n_sf > 0u) {
         uint en = live_sf_enabled_mask(sp, sb);
-        if (en != 0u) atomic_fetch_or_explicit(&scc_sf_en[r], en, memory_order_relaxed);
+        if (en != 0u && (atomic_load_explicit(&scc_sf_en[r], memory_order_relaxed) & en) != en) {
+            atomic_fetch_or_explicit(&scc_sf_en[r], en, memory_order_relaxed);
+        }
     }
     if (sp.q_stutter_ok[q] != 0u && ((sp.q_next_mask[q] >> q) & 1u) != 0u && live_q_open(sp, sb, q)) {
-        atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
+        if (atomic_load_explicit(&scc_cycle[r], memory_order_relaxed) == 0u) {
+            atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
+        }
     }
 }
 
@@ -4779,8 +4947,12 @@ kernel void live_scc_check_edges(
             if (atomic_load_explicit(&scc_cycle[r], memory_order_relaxed) == 0u) {
                 atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
             }
-            if (wf_tk != 0u) atomic_fetch_or_explicit(&scc_wf_tk[r], wf_tk, memory_order_relaxed);
-            if (sf_tk != 0u) atomic_fetch_or_explicit(&scc_sf_tk[r], sf_tk, memory_order_relaxed);
+            if (wf_tk != 0u && (atomic_load_explicit(&scc_wf_tk[r], memory_order_relaxed) & wf_tk) != wf_tk) {
+                atomic_fetch_or_explicit(&scc_wf_tk[r], wf_tk, memory_order_relaxed);
+            }
+            if (sf_tk != 0u && (atomic_load_explicit(&scc_sf_tk[r], memory_order_relaxed) & sf_tk) != sf_tk) {
+                atomic_fetch_or_explicit(&scc_sf_tk[r], sf_tk, memory_order_relaxed);
+            }
         }
     }
 }
@@ -4807,9 +4979,11 @@ kernel void live_scc_decide(
     bool has_cycle = (scc_cycle[gid] != 0u) || (scc_count[gid] >= 2u);
     if (!has_cycle) return;
     if (scc_acc[gid] != sp.all_acc_mask) return;
-    uint all_wf = (sp.n_wf == 32u) ? 0xFFFFFFFFu : ((1u << sp.n_wf) - 1u);
-    if ((scc_wf_dis[gid] | scc_wf_tk[gid]) != all_wf) return;
-    uint bad_sf = scc_sf_en[gid] & (~scc_sf_tk[gid]);
+    if (sp.n_wf != 0u) {
+        uint all_wf = (sp.n_wf == 32u) ? 0xFFFFFFFFu : ((1u << sp.n_wf) - 1u);
+        if ((scc_wf_dis[gid] | scc_wf_tk[gid]) != all_wf) return;
+    }
+    uint bad_sf = (sp.n_sf != 0u) ? (scc_sf_en[gid] & (~scc_sf_tk[gid])) : 0u;
     if (bad_sf == 0u) {
         atomic_store_explicit(&ctrl[2], 1u, memory_order_relaxed);
     } else {
@@ -4833,7 +5007,7 @@ kernel void live_scc_advance(
     uint c = color[gid];
     if (rev_mark[gid] != 0u) {
         uint r = c - 1u;
-        uint bad_sf = scc_prune_sf[r];
+        uint bad_sf = (sp.n_sf != 0u) ? scc_prune_sf[r] : 0u;
         if (bad_sf == 0u) {
             active[gid] = 0u;
         } else {
