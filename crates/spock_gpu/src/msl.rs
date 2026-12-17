@@ -8,6 +8,7 @@
 
 use spock_ir::{
     RationalOp,
+    bitvec::{ArithMode, ArithOp, BitOp, BitVecType, BvOp, DivRemOp, Signedness},
     float::{FloatOp, FloatType},
 };
 
@@ -2420,7 +2421,9 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 (a <= MAX_I32).then_some(a)
             }
             ScalarKind::SignedInt { bits } if bits <= 16 => Some(1i64 << (bits - 1)),
-            ScalarKind::UnsignedInt { bits } if bits <= 16 => Some((1i64 << bits) - 1),
+            ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits } if bits <= 16 => {
+                Some((1i64 << bits) - 1)
+            }
             ScalarKind::Enum { count, .. } => Some(i64::from(count)),
             ScalarKind::BitSet64 { bits } | ScalarKind::RawBits { bits } if bits <= 30 => {
                 Some((1i64 << bits) - 1)
@@ -2457,7 +2460,7 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 expr_bound(inner, vars)?;
                 1
             }
-            PExpr::Neg(inner) => expr_bound(inner, vars)?,
+            PExpr::Neg(inner) | PExpr::ToNat(inner) => expr_bound(inner, vars)?,
             PExpr::BitLen(inner) => {
                 expr_bound(inner, vars)?;
                 30
@@ -2573,7 +2576,9 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 expr_bound(len, vars)?;
                 i64::from(*cap)
             }
-            PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => return None,
+            PExpr::BitVecOp { .. } | PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => {
+                return None;
+            }
         };
         (b <= MAX_I32).then_some(b)
     }
@@ -2800,9 +2805,13 @@ fn checked_write_range(kind: ScalarKind) -> Option<(i64, i64)> {
             let bias = 1i64 << (bits - 1);
             Some((-bias, bias - 1))
         }
-        ScalarKind::UnsignedInt { bits } if bits <= 62 => Some((0, (1i64 << bits) - 1)),
+        ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits } if bits <= 62 => {
+            Some((0, (1i64 << bits) - 1))
+        }
         ScalarKind::Enum { count, .. } => (count > 0).then(|| (0, i64::from(count) - 1)),
-        ScalarKind::SignedInt { .. } | ScalarKind::UnsignedInt { .. } => None,
+        ScalarKind::SignedInt { .. } | ScalarKind::UnsignedInt { .. } | ScalarKind::Nat { .. } => {
+            None
+        }
         ScalarKind::Bool
         | ScalarKind::RawBits { .. }
         | ScalarKind::RawBits64
@@ -2844,7 +2853,9 @@ fn emit_write_scalar_in_range(
             writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});");
             return;
         }
-        ScalarKind::UnsignedInt { bits } | ScalarKind::Enum { bits, .. } => bits,
+        ScalarKind::UnsignedInt { bits }
+        | ScalarKind::Nat { bits }
+        | ScalarKind::Enum { bits, .. } => bits,
         ScalarKind::Bool
         | ScalarKind::RawBits { .. }
         | ScalarKind::RawBits64
@@ -2862,6 +2873,7 @@ fn write_can_fail(kind: ScalarKind) -> bool {
         ScalarKind::Range { .. }
             | ScalarKind::SignedInt { .. }
             | ScalarKind::UnsignedInt { .. }
+            | ScalarKind::Nat { .. }
             | ScalarKind::Enum { .. }
     )
 }
@@ -2878,6 +2890,8 @@ fn expr_is_pure(e: &PExpr, use_i32: bool) -> bool {
         | PExpr::BitExtremum { .. }
         | PExpr::BitSingleton { .. }
         | PExpr::CheckSeqCap { .. }
+        | PExpr::ToNat(_)
+        | PExpr::BitVecOp { .. }
         | PExpr::FloatOp { .. }
         | PExpr::RationalOp { .. } => false,
         PExpr::Neg(index) => use_i32 && expr_is_pure(index, use_i32),
@@ -3049,6 +3063,13 @@ impl ExprGen {
                 } else {
                     writeln!(out, "{ind}Val {dst} = safe_neg({v}, flags);");
                 }
+                dst
+            }
+            PExpr::ToNat(inner) => {
+                let v = self.emit(out, inner, has_next, ind);
+                let dst = self.fresh("nat");
+                writeln!(out, "{ind}Val {dst} = {v};");
+                writeln!(out, "{ind}if ({dst} < Val(0)) {{ flags |= FLAG_EVAL_ERR; }}");
                 dst
             }
             PExpr::Bin { op, lhs, rhs } => match op {
@@ -3307,6 +3328,13 @@ impl ExprGen {
                                 "{ind}    if ({v} < Val(0) || {v} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ {dst}_u |= ((uint({v}) & {mask}u) << {off}u); }}"
                             );
                         }
+                        ScalarKind::Nat { bits } => {
+                            let hi = (1i64 << bits) - 1;
+                            writeln!(
+                                out,
+                                "{ind}    if ({v} < Val(0)) {{ flags |= FLAG_EVAL_ERR; }} else if ({v} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ {dst}_u |= ((uint({v}) & {mask}u) << {off}u); }}"
+                            );
+                        }
                         ScalarKind::Enum { .. }
                         | ScalarKind::RawBits { .. }
                         | ScalarKind::RawBits64
@@ -3329,6 +3357,7 @@ impl ExprGen {
                 let expr_str = match kind {
                     ScalarKind::Bool
                     | ScalarKind::UnsignedInt { .. }
+                    | ScalarKind::Nat { .. }
                     | ScalarKind::Enum { .. }
                     | ScalarKind::RawBits { .. }
                     | ScalarKind::RawBits64
@@ -3440,6 +3469,14 @@ impl ExprGen {
                 writeln!(out, "{ind}}}");
                 dst
             }
+            PExpr::BitVecOp { op, ty, src_ty, a, b } => {
+                let av = self.emit(out, a, has_next, ind);
+                let bv = b.as_deref().map(|rhs| self.emit(out, rhs, has_next, ind));
+                let dst = self.fresh("bv");
+                let call = emit_bitvec_op_call(*op, *ty, *src_ty, &av, bv.as_deref());
+                writeln!(out, "{ind}Val {dst} = (flags == 0u) ? {call} : Val(0);");
+                dst
+            }
             PExpr::FloatOp { op, ty, a, b } => {
                 let av = self.emit(out, a, has_next, ind);
                 let bv = b.as_deref().map(|rhs| self.emit(out, rhs, has_next, ind));
@@ -3491,7 +3528,7 @@ fn emit_read_scalar_assign(
             let bias = 1i64 << (bits - 1);
             writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u)) - Val({bias});");
         }
-        ScalarKind::UnsignedInt { bits } => {
+        ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits } => {
             writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u));");
         }
         ScalarKind::Enum { bits, .. } | ScalarKind::RawBits { bits } => {
@@ -3548,6 +3585,13 @@ fn emit_write_scalar(
                 "{ind}if ({val_expr} < Val(0) || {val_expr} >= Val({limit})) {{ flags |= FLAG_OVERFLOW; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr})); }}"
             );
         }
+        ScalarKind::Nat { bits } => {
+            let limit = 1i64 << bits;
+            writeln!(
+                out,
+                "{ind}if ({val_expr} < Val(0)) {{ flags |= FLAG_EVAL_ERR; }} else if ({val_expr} >= Val({limit})) {{ flags |= FLAG_OVERFLOW; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr})); }}"
+            );
+        }
         ScalarKind::Enum { count, bits } => {
             writeln!(
                 out,
@@ -3574,7 +3618,7 @@ fn emit_write_scalar(
 
 fn pexpr_uses_numeric(e: &PExpr) -> bool {
     match e {
-        PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => true,
+        PExpr::BitVecOp { .. } | PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => true,
         PExpr::Bool(_)
         | PExpr::Int(_)
         | PExpr::Bits(_)
@@ -3586,6 +3630,7 @@ fn pexpr_uses_numeric(e: &PExpr) -> bool {
         | PExpr::BitSingleton { idx: index, .. }
         | PExpr::Not(index)
         | PExpr::Neg(index)
+        | PExpr::ToNat(index)
         | PExpr::BitLen(index)
         | PExpr::BitExtremum { set: index, .. }
         | PExpr::CheckSeqCap { len: index, .. }
@@ -3850,6 +3895,253 @@ QFN Val spock_rat_round(Val a) {{
 "#
     );
     s.push_str(&helpers.replace("QFN", q_fn).replace("QTHR ", q_thread));
+    let bv_helpers = r#"
+// Fixed-width BitVec helpers (u8/u16/u32/u64, i8/i16/i32/i64; mechanized in TypedTLA.bvGpu_*).
+QFN uint64_t spock_bv_mask(uint bits) {
+    return (bits >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << bits) - 1ULL);
+}
+QFN int64_t spock_bv_sext(uint64_t raw, uint bits) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t u = raw & m;
+    if (bits >= 64u) return int64_t(u);
+    uint64_t sign = 1ULL << (bits - 1u);
+    return (u & sign) ? int64_t(u | ~m) : int64_t(u);
+}
+QFN uint64_t spock_u64_mul_hi(uint64_t a, uint64_t b) {
+    uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+    uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+QFN Val spock_bv_arith(Val a, Val b, uint bits, bool is_signed, uint op, uint mode, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    uint64_t ub = uint64_t(b) & m;
+    if (mode == 1u) { // Wrapping
+        uint64_t r = (op == 0u) ? (ua + ub) : ((op == 1u) ? (ua - ub) : (ua * ub));
+        return Val(int64_t(r & m));
+    }
+    if (!is_signed) {
+        bool ovf = false;
+        uint64_t r = 0ULL;
+        if (op == 0u) {
+            r = ua + ub;
+            ovf = (r < ua) || (r > m);
+        } else if (op == 1u) {
+            if (ua < ub) { ovf = true; r = 0ULL; } else { r = ua - ub; }
+        } else {
+            uint64_t hi = spock_u64_mul_hi(ua, ub);
+            r = ua * ub;
+            ovf = (hi != 0ULL) || (r > m);
+        }
+        if (ovf) {
+            if (mode == 0u) { flags |= FLAG_EVAL_ERR; return Val(0); }
+            return Val(int64_t((op == 1u) ? 0ULL : m));
+        }
+        return Val(int64_t(r & m));
+    }
+    int64_t sa = spock_bv_sext(ua, bits);
+    int64_t sb = spock_bv_sext(ub, bits);
+    int64_t smin = (bits >= 64u) ? (-9223372036854775807LL - 1LL) : -(1LL << (bits - 1u));
+    int64_t smax = (bits >= 64u) ? 9223372036854775807LL : ((1LL << (bits - 1u)) - 1LL);
+    bool ovf_hi = false, ovf_lo = false;
+    int64_t r = 0LL;
+    if (op == 0u) {
+        if (sb > 0LL && sa > smax - sb) ovf_hi = true;
+        else if (sb < 0LL && sa < smin - sb) ovf_lo = true;
+        else r = sa + sb;
+    } else if (op == 1u) {
+        if (sb < 0LL && sa > smax + sb) ovf_hi = true;
+        else if (sb > 0LL && sa < smin + sb) ovf_lo = true;
+        else r = sa - sb;
+    } else {
+        if (bits < 64u) {
+            r = sa * sb;
+            if (r > smax) ovf_hi = true;
+            else if (r < smin) ovf_lo = true;
+        } else {
+            bool neg = (sa < 0LL) != (sb < 0LL);
+            uint64_t aa = (sa < 0LL) ? (0ULL - uint64_t(sa)) : uint64_t(sa);
+            uint64_t ab = (sb < 0LL) ? (0ULL - uint64_t(sb)) : uint64_t(sb);
+            uint64_t hi = spock_u64_mul_hi(aa, ab);
+            uint64_t lo = aa * ab;
+            uint64_t lim = neg ? 0x8000000000000000ULL : 0x7FFFFFFFFFFFFFFFULL;
+            if (hi != 0ULL || lo > lim) {
+                if (neg) ovf_lo = true; else ovf_hi = true;
+            } else {
+                r = neg ? int64_t(0ULL - lo) : int64_t(lo);
+            }
+        }
+    }
+    if (ovf_hi || ovf_lo) {
+        if (mode == 0u) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        int64_t sat = ovf_hi ? smax : smin;
+        return Val(int64_t(uint64_t(sat) & m));
+    }
+    return Val(int64_t(uint64_t(r) & m));
+}
+QFN Val spock_bv_divrem(Val a, Val b, uint bits, bool is_signed, bool is_rem, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    uint64_t ub = uint64_t(b) & m;
+    if (ub == 0ULL) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    if (!is_signed) {
+        uint64_t r = is_rem ? (ua % ub) : (ua / ub);
+        return Val(int64_t(r & m));
+    }
+    int64_t sa = spock_bv_sext(ua, bits);
+    int64_t sb = spock_bv_sext(ub, bits);
+    int64_t smin = (bits >= 64u) ? (-9223372036854775807LL - 1LL) : -(1LL << (bits - 1u));
+    if (sa == smin && sb == -1LL) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    int64_t r = is_rem ? (sa % sb) : (sa / sb);
+    return Val(int64_t(uint64_t(r) & m));
+}
+QFN Val spock_bv_bits(Val a, Val b, uint bits, bool is_signed, uint op, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    uint64_t ub = uint64_t(b) & m;
+    if (op == 0u) return Val(int64_t((ua & ub) & m));
+    if (op == 1u) return Val(int64_t((ua | ub) & m));
+    if (op == 2u) return Val(int64_t((ua ^ ub) & m));
+    bool wrapping = (op == 5u || op == 6u);
+    uint64_t sh = wrapping ? (ub % uint64_t(bits)) : ub;
+    if (!wrapping && ub >= uint64_t(bits)) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    if (op == 3u || op == 5u) return Val(int64_t((ua << sh) & m));
+    if (!is_signed) return Val(int64_t((ua >> sh) & m));
+    int64_t sa = spock_bv_sext(ua, bits);
+    return Val(int64_t(uint64_t(sa >> sh) & m));
+}
+QFN Val spock_bv_not(Val a, uint bits) {
+    uint64_t m = spock_bv_mask(bits);
+    return Val(int64_t((~uint64_t(a)) & m));
+}
+QFN Val spock_bv_neg(Val a, uint bits, bool is_signed, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    if (!is_signed) {
+        if (ua != 0ULL) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        return Val(0);
+    }
+    int64_t sa = spock_bv_sext(ua, bits);
+    int64_t smin = (bits >= 64u) ? (-9223372036854775807LL - 1LL) : -(1LL << (bits - 1u));
+    if (sa == smin) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    return Val(int64_t(uint64_t(-sa) & m));
+}
+QFN Val spock_bv_cmp(Val a, Val b, uint bits, bool is_signed, uint cmp_op) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    uint64_t ub = uint64_t(b) & m;
+    bool res = false;
+    if (!is_signed) {
+        res = (cmp_op == 0u) ? (ua < ub) : ((cmp_op == 1u) ? (ua <= ub) : ((cmp_op == 2u) ? (ua > ub) : (ua >= ub)));
+    } else {
+        int64_t sa = spock_bv_sext(ua, bits);
+        int64_t sb = spock_bv_sext(ub, bits);
+        res = (cmp_op == 0u) ? (sa < sb) : ((cmp_op == 1u) ? (sa <= sb) : ((cmp_op == 2u) ? (sa > sb) : (sa >= sb)));
+    }
+    return Val(res ? 1 : 0);
+}
+QFN Val spock_bv_cast(Val a, bool src_is_bv, uint src_bits, bool src_signed, uint dst_bits, bool dst_signed, QTHR uint& flags) {
+    uint64_t dm = spock_bv_mask(dst_bits);
+    if (src_is_bv && !src_signed) {
+        uint64_t u = uint64_t(a) & spock_bv_mask(src_bits);
+        if (!dst_signed) {
+            if (u > dm) { flags |= FLAG_EVAL_ERR; return Val(0); }
+            return Val(int64_t(u & dm));
+        }
+        uint64_t smax_u = (dst_bits >= 64u) ? 0x7FFFFFFFFFFFFFFFULL : ((1ULL << (dst_bits - 1u)) - 1ULL);
+        if (u > smax_u) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        return Val(int64_t(u & dm));
+    }
+    int64_t s = src_is_bv ? spock_bv_sext(uint64_t(a), src_bits) : int64_t(a);
+    if (!dst_signed) {
+        if (s < 0LL || uint64_t(s) > dm) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        return Val(int64_t(uint64_t(s) & dm));
+    }
+    int64_t smin = (dst_bits >= 64u) ? (-9223372036854775807LL - 1LL) : -(1LL << (dst_bits - 1u));
+    int64_t smax = (dst_bits >= 64u) ? 9223372036854775807LL : ((1LL << (dst_bits - 1u)) - 1LL);
+    if (s < smin || s > smax) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    return Val(int64_t(uint64_t(s) & dm));
+}
+QFN Val spock_bv_to_int(Val a, uint bits, bool is_signed, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t u = uint64_t(a) & m;
+    if (!is_signed) {
+        if (u > 0x7FFFFFFFFFFFFFFFULL) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        return Val(int64_t(u));
+    }
+    return Val(spock_bv_sext(u, bits));
+}
+"#;
+    s.push_str(&bv_helpers.replace("QFN", q_fn).replace("QTHR ", q_thread));
+}
+
+fn emit_bitvec_op_call(
+    op: BvOp,
+    ty: BitVecType,
+    src_ty: Option<BitVecType>,
+    a: &str,
+    b: Option<&str>,
+) -> String {
+    let bits = ty.width.bits();
+    let is_signed = if ty.signedness == Signedness::Signed { "true" } else { "false" };
+    let b = b.unwrap_or("Val(0)");
+    match op {
+        BvOp::Arith(aop, mode) => {
+            let op_code = match aop {
+                ArithOp::Add => 0u32,
+                ArithOp::Sub => 1u32,
+                ArithOp::Mul => 2u32,
+            };
+            let mode_code = match mode {
+                ArithMode::Checked => 0u32,
+                ArithMode::Wrapping => 1u32,
+                ArithMode::Saturating => 2u32,
+            };
+            format!(
+                "spock_bv_arith({a}, {b}, {bits}u, {is_signed}, {op_code}u, {mode_code}u, flags)"
+            )
+        }
+        BvOp::DivRem(dop) => {
+            let is_rem = if dop == DivRemOp::Rem { "true" } else { "false" };
+            format!("spock_bv_divrem({a}, {b}, {bits}u, {is_signed}, {is_rem}, flags)")
+        }
+        BvOp::Bits(bop) => {
+            let op_code = match bop {
+                BitOp::And => 0u32,
+                BitOp::Or => 1u32,
+                BitOp::Xor => 2u32,
+                BitOp::Shl => 3u32,
+                BitOp::Shr => 4u32,
+                BitOp::WrappingShl => 5u32,
+                BitOp::WrappingShr => 6u32,
+            };
+            format!("spock_bv_bits({a}, {b}, {bits}u, {is_signed}, {op_code}u, flags)")
+        }
+        BvOp::Not => format!("spock_bv_not({a}, {bits}u)"),
+        BvOp::Neg => format!("spock_bv_neg({a}, {bits}u, {is_signed}, flags)"),
+        BvOp::Lt => format!("spock_bv_cmp({a}, {b}, {bits}u, {is_signed}, 0u)"),
+        BvOp::Le => format!("spock_bv_cmp({a}, {b}, {bits}u, {is_signed}, 1u)"),
+        BvOp::Gt => format!("spock_bv_cmp({a}, {b}, {bits}u, {is_signed}, 2u)"),
+        BvOp::Ge => format!("spock_bv_cmp({a}, {b}, {bits}u, {is_signed}, 3u)"),
+        BvOp::Cast(to) => {
+            let (s_is_bv, s_bits, s_signed) = match src_ty {
+                Some(st) => (
+                    "true",
+                    st.width.bits(),
+                    if st.signedness == Signedness::Signed { "true" } else { "false" },
+                ),
+                None => ("false", 64u32, "true"),
+            };
+            let d_bits = to.width.bits();
+            let d_signed = if to.signedness == Signedness::Signed { "true" } else { "false" };
+            format!(
+                "spock_bv_cast({a}, {s_is_bv}, {s_bits}u, {s_signed}, {d_bits}u, {d_signed}, flags)"
+            )
+        }
+        BvOp::ToInt => format!("spock_bv_to_int({a}, {bits}u, {is_signed}, flags)"),
+    }
 }
 
 fn emit_float_op_call(op: FloatOp, ty: FloatType, a: &str, b: Option<&str>) -> String {

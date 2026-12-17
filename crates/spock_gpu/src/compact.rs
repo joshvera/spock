@@ -500,7 +500,7 @@ fn expr_small_int_mask(
                 }
                 Some(m)
             }
-            ScalarKind::UnsignedInt { bits } if bits <= 6 => {
+            ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits } if bits <= 6 => {
                 let n = 1u32 << bits;
                 Some(if n == 64 { u64::MAX } else { (1u64 << n) - 1 })
             }
@@ -671,6 +671,7 @@ fn collect_expr_intervals(
         }
         PExpr::Not(e)
         | PExpr::Neg(e)
+        | PExpr::ToNat(e)
         | PExpr::BitLen(e)
         | PExpr::BitSingleton { idx: e, .. }
         | PExpr::ExtractBits { val: e, .. }
@@ -715,7 +716,9 @@ fn collect_expr_intervals(
             }
             collect_expr_intervals(body, is_dynamic, non_bitset_access, bitset_spans, intervals);
         }
-        PExpr::FloatOp { a, b, .. } | PExpr::RationalOp { a, b, .. } => {
+        PExpr::BitVecOp { a, b, .. }
+        | PExpr::FloatOp { a, b, .. }
+        | PExpr::RationalOp { a, b, .. } => {
             collect_expr_intervals(a, is_dynamic, non_bitset_access, bitset_spans, intervals);
             if let Some(b) = b {
                 collect_expr_intervals(b, is_dynamic, non_bitset_access, bitset_spans, intervals);
@@ -841,6 +844,7 @@ fn const_expr_for_read(init0: &[u32], bit_offset: u32, kind: ScalarKind) -> PExp
             PExpr::Int(i64::from(read_bits(init0, bit_offset, bits)) - bias)
         }
         ScalarKind::UnsignedInt { bits }
+        | ScalarKind::Nat { bits }
         | ScalarKind::Enum { bits, .. }
         | ScalarKind::RawBits { bits } => PExpr::Int(i64::from(read_bits(init0, bit_offset, bits))),
         ScalarKind::BitSet64 { bits } => PExpr::Bits(read_u64_bits(init0, bit_offset, bits)),
@@ -967,6 +971,7 @@ fn rewrite_expr(
         }
         PExpr::Not(e)
         | PExpr::Neg(e)
+        | PExpr::ToNat(e)
         | PExpr::BitLen(e)
         | PExpr::BitSingleton { idx: e, .. }
         | PExpr::ExtractBits { val: e, .. }
@@ -1005,7 +1010,9 @@ fn rewrite_expr(
             }
             rewrite_expr(body, bit_remap, bitset_masks, init0);
         }
-        PExpr::FloatOp { a, b, .. } | PExpr::RationalOp { a, b, .. } => {
+        PExpr::BitVecOp { a, b, .. }
+        | PExpr::FloatOp { a, b, .. }
+        | PExpr::RationalOp { a, b, .. } => {
             rewrite_expr(a, bit_remap, bitset_masks, init0);
             if let Some(b) = b {
                 rewrite_expr(b, bit_remap, bitset_masks, init0);

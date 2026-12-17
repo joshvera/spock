@@ -8,6 +8,7 @@
 use rustc_hash::FxHashSet;
 use spock_ir::{
     Rational, RationalOp,
+    bitvec::{BitVec, BitVecType, BvOp},
     float::{FloatOp, FloatType, FloatVal},
 };
 
@@ -84,7 +85,9 @@ fn read_scalar(state: &[u32], bit_offset: u32, kind: ScalarKind) -> i64 {
             let bias = 1i64 << (bits - 1);
             i64::from(read_bits(state, bit_offset, bits)) - bias
         }
-        ScalarKind::UnsignedInt { bits } => i64::from(read_bits(state, bit_offset, bits)),
+        ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits } => {
+            i64::from(read_bits(state, bit_offset, bits))
+        }
         ScalarKind::Enum { bits, .. } | ScalarKind::RawBits { bits } => {
             i64::from(read_bits(state, bit_offset, bits))
         }
@@ -145,6 +148,17 @@ fn write_scalar(
         ScalarKind::UnsignedInt { bits } => {
             let limit = 1i64 << bits;
             if val < 0 || val >= limit {
+                return Err(EvalFault::IntOverflow);
+            }
+            write_bits(state, bit_offset, bits, val as u32);
+            Ok(())
+        }
+        ScalarKind::Nat { bits } => {
+            if val < 0 {
+                return Err(EvalFault::EvalError);
+            }
+            let limit = 1i64 << bits;
+            if val >= limit {
                 return Err(EvalFault::IntOverflow);
             }
             write_bits(state, bit_offset, bits, val as u32);
@@ -252,6 +266,10 @@ fn eval_expr(
         }
         PExpr::Not(e) => Ok(i64::from(eval_expr(e, cur, next, vars)? == 0)),
         PExpr::Neg(e) => eval_expr(e, cur, next, vars)?.checked_neg().ok_or(EvalFault::EvalError),
+        PExpr::ToNat(e) => {
+            let v = eval_expr(e, cur, next, vars)?;
+            if v < 0 { Err(EvalFault::EvalError) } else { Ok(v) }
+        }
         PExpr::Bin { op, lhs, rhs } => match op {
             PBinOp::And => {
                 if eval_expr(lhs, cur, next, vars)? == 0 {
@@ -436,6 +454,14 @@ fn eval_expr(
             }
             Ok(n)
         }
+        PExpr::BitVecOp { op, ty, src_ty, a, b } => {
+            let va = eval_expr(a, cur, next, vars)?;
+            let vb = match b {
+                Some(rhs) => Some(eval_expr(rhs, cur, next, vars)?),
+                None => None,
+            };
+            eval_bitvec_op(*op, *ty, *src_ty, va, vb)
+        }
         PExpr::FloatOp { op, ty, a, b } => {
             let va = eval_expr(a, cur, next, vars)?;
             let vb = match b {
@@ -452,6 +478,66 @@ fn eval_expr(
             };
             eval_rational_op(*op, va, vb)
         }
+    }
+}
+
+fn eval_bitvec_op(
+    op: BvOp,
+    ty: BitVecType,
+    src_ty: Option<BitVecType>,
+    va: i64,
+    vb: Option<i64>,
+) -> Result<i64, EvalFault> {
+    if let BvOp::Cast(to) = op {
+        let n = match src_ty {
+            Some(from) => BitVec::from_bits(from, (va as u64) & from.width.mask())
+                .map_err(|_| EvalFault::EvalError)?
+                .to_int(),
+            None => i128::from(va),
+        };
+        let out = BitVec::from_int(to, n).map_err(|_| EvalFault::EvalError)?;
+        return Ok(out.bits() as i64);
+    }
+    let a =
+        BitVec::from_bits(ty, (va as u64) & ty.width.mask()).map_err(|_| EvalFault::EvalError)?;
+    match op {
+        BvOp::Not => Ok(a.bit_not().bits() as i64),
+        BvOp::Neg => {
+            let out = BitVec::from_int(ty, -a.to_int()).map_err(|_| EvalFault::EvalError)?;
+            Ok(out.bits() as i64)
+        }
+        BvOp::ToInt => i64::try_from(a.to_int()).map_err(|_| EvalFault::EvalError),
+        BvOp::Arith(aop, mode) => {
+            let b = BitVec::from_bits(ty, (vb.unwrap_or(0) as u64) & ty.width.mask())
+                .map_err(|_| EvalFault::EvalError)?;
+            let out = a.arith(aop, mode, b).map_err(|_| EvalFault::EvalError)?;
+            Ok(out.bits() as i64)
+        }
+        BvOp::DivRem(dop) => {
+            let b = BitVec::from_bits(ty, (vb.unwrap_or(0) as u64) & ty.width.mask())
+                .map_err(|_| EvalFault::EvalError)?;
+            let out = a.div_rem(dop, b).map_err(|_| EvalFault::EvalError)?;
+            Ok(out.bits() as i64)
+        }
+        BvOp::Bits(bop) => {
+            let b = BitVec::from_bits(ty, (vb.unwrap_or(0) as u64) & ty.width.mask())
+                .map_err(|_| EvalFault::EvalError)?;
+            let out = a.bitwise(bop, b).map_err(|_| EvalFault::EvalError)?;
+            Ok(out.bits() as i64)
+        }
+        BvOp::Lt | BvOp::Le | BvOp::Gt | BvOp::Ge => {
+            let b = BitVec::from_bits(ty, (vb.unwrap_or(0) as u64) & ty.width.mask())
+                .map_err(|_| EvalFault::EvalError)?;
+            let ord = a.compare(b).map_err(|_| EvalFault::EvalError)?;
+            Ok(i64::from(match op {
+                BvOp::Lt => ord.is_lt(),
+                BvOp::Le => ord.is_le(),
+                BvOp::Gt => ord.is_gt(),
+                BvOp::Ge => ord.is_ge(),
+                _ => unreachable!(),
+            }))
+        }
+        BvOp::Cast(_) => unreachable!(),
     }
 }
 

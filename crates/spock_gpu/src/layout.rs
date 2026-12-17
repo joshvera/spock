@@ -9,19 +9,12 @@ use std::fmt;
 
 use spock_ir::{
     ConstId, Program, Rational, Ty, Type, TypeDefKind, TypeId, Value,
+    bitvec::{BitVec, BitVecType, IntWidth},
     float::{FloatType, FloatVal},
 };
 
 /// Maximum universe size for a finite `Set<T>` bitset or finite `Map<K, V>` key domain.
 pub const MAX_BITSET_ELEMS: usize = 512;
-
-pub(crate) const BITVEC_REQUIRES_CPU: &str = "fixed-width integers require the CPU check";
-
-/// Why the GPU declines `Nat` (RFD0018): a negative value at a `Nat` boundary must stop the
-/// check with an error at its source, and the GPU's packed integers have only an overflow flag
-/// that reruns a model on the CPU, so it would not report the boundary faithfully.
-pub(crate) const NAT_REQUIRES_CPU: &str =
-    "Nat requires the CPU check: the GPU has no Nat boundary check yet";
 
 /// Spock's canonical total order on `Value` (matches `spock_engine::order::cmp`, RFD0001):
 /// `false < true`; integers by value; atoms/ctors by index then fields; structs/tuples field by
@@ -158,6 +151,9 @@ pub enum PackedTy {
     Bool,
     /// Unicode scalar value (`0..=0x10FFFF`) stored unsigned in 21 bits.
     Char,
+    /// Fixed-width machine integer (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`) stored
+    /// in exact two's-complement `width` bits (soundness mechanized in `TypedTLA.bvGpu_*`).
+    BitVec(BitVecType),
     /// Sized IEEE-754 floating-point scalar (`f16` = 16 bits, `f32` = 32 bits) stored as
     /// canonical raw IEEE-754 bits.
     Float(FloatType),
@@ -177,6 +173,13 @@ pub enum PackedTy {
     /// Non-negative unbounded `Type::Int` hint stored unsigned `[0, (1 << bits) - 1]`.
     /// Any write `< 0` or `>= (1 << bits)` triggers `overflow_flag` (widening to `SignedInt`).
     UnsignedInt {
+        bits: u32,
+    },
+    /// Natural number `Type::Nat` (RFD0018) stored unsigned `[0, (1 << bits) - 1]`.
+    /// Any write `< 0` traps `EvalError` (replaying on CPU for exact RFD0018 boundary span),
+    /// while `>= (1 << bits)` traps `IntOverflow` (widening the bit-width ladder).
+    /// Soundness mechanized in `TypedTLA.natGpu_{add_sound,sub_sound,sub_underflow_traps}`.
+    Nat {
         bits: u32,
     },
     /// Atom type `Atoms(k)` or unit-only `Variant(k)` stored as `0..k` in `bits` bits.
@@ -257,11 +260,13 @@ impl PackedTy {
         match self {
             PackedTy::Bool => 1,
             PackedTy::Char => 21,
+            PackedTy::BitVec(bv) => bv.width.bits(),
             PackedTy::Float(ft) => ft.bits(),
             PackedTy::Rational => 64,
             PackedTy::Range { bits, .. }
             | PackedTy::SignedInt { bits }
             | PackedTy::UnsignedInt { bits }
+            | PackedTy::Nat { bits }
             | PackedTy::Enum { bits, .. }
             | PackedTy::Struct { bits, .. }
             | PackedTy::Tuple { bits, .. }
@@ -514,6 +519,17 @@ pub fn finite_domain(
 ) -> Result<Vec<Value>, Ineligible> {
     match program.ty(ty) {
         Type::Bool => Ok(vec![Value::Bool(false), Value::Bool(true)]),
+        Type::BitVec(bv) if bv.width == IntWidth::W8 => {
+            if 256 > limit {
+                return Err(Ineligible::new(format!(
+                    "finite {bv} domain (256 elems) exceeds GPU domain limit {limit}"
+                )));
+            }
+            let (lo, hi) = bv.bounds();
+            Ok((lo..=hi)
+                .map(|n| Value::BitVec(BitVec::from_int(*bv, n).expect("in-bounds W8")))
+                .collect())
+        }
         Type::Range { lo, hi } => {
             let lo_v = const_int(consts, *lo)?;
             let hi_v = const_int(consts, *hi)?;
@@ -649,12 +665,15 @@ pub fn finite_domain(
 fn scalar_code_cardinality(ty: &PackedTy) -> Option<u32> {
     match ty {
         PackedTy::Bool => Some(2),
+        PackedTy::BitVec(bv) if bv.width == IntWidth::W8 => Some(256),
         PackedTy::Range { lo, hi, .. } => {
             let span = hi.checked_sub(*lo)?.checked_add(1)?;
             u32::try_from(span).ok().filter(|&c| c <= (1 << 16))
         }
         PackedTy::Enum { count, .. } => (*count <= (1 << 16)).then_some(*count),
-        PackedTy::UnsignedInt { bits } | PackedTy::SignedInt { bits } if *bits <= 16 => {
+        PackedTy::UnsignedInt { bits } | PackedTy::Nat { bits } | PackedTy::SignedInt { bits }
+            if *bits <= 16 =>
+        {
             Some(1u32 << bits)
         }
         PackedTy::Variant { bits, dense_spans: Some(sp), .. } if *bits <= 16 => {
@@ -705,13 +724,19 @@ pub fn plan_ty(
 ) -> Result<PackedTy, Ineligible> {
     match program.ty(ty) {
         Type::Bool => Ok(PackedTy::Bool),
-        Type::BitVec(_) => Err(Ineligible::new(BITVEC_REQUIRES_CPU)),
+        Type::BitVec(bv) => Ok(PackedTy::BitVec(*bv)),
         Type::Float(ft @ (FloatType::F16 | FloatType::F32)) => Ok(PackedTy::Float(*ft)),
         Type::Float(_) => Err(Ineligible::new("f8 and f64 require CPU checking")),
         Type::Rational => Ok(PackedTy::Rational),
         Type::Char => Ok(PackedTy::Char),
         Type::String => Err(Ineligible::new("String requires CPU checking")),
-        Type::Nat => Err(Ineligible::new(NAT_REQUIRES_CPU)),
+        Type::Nat => {
+            *has_unbounded_int = true;
+            let bits = match hint {
+                IntHint::Signed(b) | IntHint::Unsigned(b) => b.min(31),
+            };
+            Ok(PackedTy::Nat { bits })
+        }
         Type::Int => {
             *has_unbounded_int = true;
             Ok(match hint {
@@ -973,6 +998,7 @@ fn is_direct_scalar_ty(ty: &PackedTy) -> bool {
             | PackedTy::Range { .. }
             | PackedTy::SignedInt { .. }
             | PackedTy::UnsignedInt { .. }
+            | PackedTy::Nat { .. }
             | PackedTy::Enum { .. }
     )
 }
@@ -1013,6 +1039,17 @@ fn pack_scalar(
             write_bits(buf, offset, *bits, n as u32);
             Ok(())
         }
+        (PackedTy::Nat { bits }, RawScalar::Int(n)) => {
+            if n < 0 {
+                return Err(PackError::Unsupported("negative value at Nat boundary".into()));
+            }
+            let limit = 1i64 << *bits;
+            if n >= limit {
+                return Err(PackError::IntOverflow { value: n, bits: *bits });
+            }
+            write_bits(buf, offset, *bits, n as u32);
+            Ok(())
+        }
         (PackedTy::Enum { is_variant: false, bits, .. }, RawScalar::Atom(idx)) => {
             write_bits(buf, offset, *bits, idx);
             Ok(())
@@ -1039,6 +1076,19 @@ pub fn pack_value(
         }
         (PackedTy::Char, Value::Char(c)) => {
             write_bits(buf, offset, 21, *c as u32);
+            Ok(())
+        }
+        (PackedTy::BitVec(bv_ty), Value::BitVec(bv)) if bv.ty() == *bv_ty => {
+            let raw = bv.bits();
+            match bv_ty.width {
+                IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => {
+                    write_bits(buf, offset, bv_ty.width.bits(), raw as u32);
+                }
+                IntWidth::W64 => {
+                    write_bits(buf, offset, 32, raw as u32);
+                    write_bits(buf, offset + 32, 32, (raw >> 32) as u32);
+                }
+            }
             Ok(())
         }
         (PackedTy::Float(ft), Value::Float(fv)) if fv.ty == *ft => {
@@ -1073,6 +1123,17 @@ pub fn pack_value(
         (PackedTy::UnsignedInt { bits }, Value::Int(n)) => {
             let limit = 1i64 << *bits;
             if *n < 0 || *n >= limit {
+                return Err(PackError::IntOverflow { value: *n, bits: *bits });
+            }
+            write_bits(buf, offset, *bits, *n as u32);
+            Ok(())
+        }
+        (PackedTy::Nat { bits }, Value::Int(n)) => {
+            if *n < 0 {
+                return Err(PackError::Unsupported("negative value at Nat boundary".into()));
+            }
+            let limit = 1i64 << *bits;
+            if *n >= limit {
                 return Err(PackError::IntOverflow { value: *n, bits: *bits });
             }
             write_bits(buf, offset, *bits, *n as u32);
@@ -1183,6 +1244,19 @@ pub fn unpack_value(words: &[u32], offset: u32, ty: &PackedTy) -> Value {
     match ty {
         PackedTy::Bool => Value::Bool(read_bits(words, offset, 1) != 0),
         PackedTy::Char => Value::Char(char::from_u32(read_bits(words, offset, 21)).unwrap_or('\0')),
+        PackedTy::BitVec(bv_ty) => {
+            let raw = match bv_ty.width {
+                IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => {
+                    u64::from(read_bits(words, offset, bv_ty.width.bits()))
+                }
+                IntWidth::W64 => {
+                    let lo = u64::from(read_bits(words, offset, 32));
+                    let hi = u64::from(read_bits(words, offset + 32, 32));
+                    lo | (hi << 32)
+                }
+            };
+            Value::BitVec(BitVec::from_bits(*bv_ty, raw).expect("packed bitvec"))
+        }
         PackedTy::Float(ft) => {
             Value::Float(FloatVal::from_bits(*ft, u64::from(read_bits(words, offset, ft.bits()))))
         }
@@ -1198,7 +1272,9 @@ pub fn unpack_value(words: &[u32], offset: u32, ty: &PackedTy) -> Value {
             let bias = 1i64 << (*bits - 1);
             Value::Int(i64::from(read_bits(words, offset, *bits)) - bias)
         }
-        PackedTy::UnsignedInt { bits } => Value::Int(i64::from(read_bits(words, offset, *bits))),
+        PackedTy::UnsignedInt { bits } | PackedTy::Nat { bits } => {
+            Value::Int(i64::from(read_bits(words, offset, *bits)))
+        }
         PackedTy::Enum { type_id, is_variant: false, bits, .. } => {
             Value::Atom(*type_id, read_bits(words, offset, *bits))
         }

@@ -1,52 +1,105 @@
-use spock_engine::Options;
-use spock_gpu::{Backend, GpuCheckResult, GpuOptions, check_with_options, lower};
-use spock_ir::Type;
+use spock_engine::{Options, Outcome};
+use spock_gpu::{Backend, GpuCheckResult, GpuOptions, check_with_options};
 
-const BASE: &str = r#"
-    struct State { ok: Bool }
-    impl State {
-        action init() -> State { State { ok: true } }
-        action next(self) -> State { self }
+fn check_parity(name: &str, src: &str, expect_gpu_direct: bool) {
+    let program = spock_types::load(name, src, None).unwrap();
+    let cpu = spock_engine::check(&program, &Options::default());
+    let gpu_opts = GpuOptions { skip_liveness: true };
+
+    for backend in [Backend::PackedCpu, Backend::Auto] {
+        let res = check_with_options(&program, &Options::default(), gpu_opts, backend).unwrap();
+        match res {
+            GpuCheckResult::Checked { report, replayed_on_cpu, .. } => {
+                assert_eq!(
+                    std::mem::discriminant(&report.outcome),
+                    std::mem::discriminant(&cpu.outcome),
+                    "{name} ({backend:?}): outcome mismatch gpu={:?} cpu={:?}",
+                    report.outcome,
+                    cpu.outcome
+                );
+                assert_eq!(report.distinct, cpu.distinct, "{name} ({backend:?}) distinct");
+                assert_eq!(report.depth, cpu.depth, "{name} ({backend:?}) depth");
+                if expect_gpu_direct {
+                    assert!(
+                        !replayed_on_cpu,
+                        "{name} ({backend:?}): expected native packed/GPU check without CPU replay"
+                    );
+                }
+            }
+            GpuCheckResult::Ineligible(why) => {
+                // Only initial-state failures are decided during seeding before GPU dispatch.
+                assert!(
+                    !expect_gpu_direct && matches!(cpu.outcome, Outcome::Error { .. }),
+                    "{name} ({backend:?}): unexpected GPU ineligibility: {why}"
+                );
+            }
+        }
     }
-    model m { init = State::init; next = State::next; }
-"#;
-
-fn refusal(program: &spock_ir::Program) {
-    let options = GpuOptions { skip_liveness: true };
-    let result =
-        check_with_options(program, &Options::default(), options, Backend::PackedCpu).unwrap();
-    assert!(
-        matches!(result, GpuCheckResult::Ineligible(ref why)
-        if why.reason.contains("Nat requires the CPU check") && why.reason.contains("boundary check")),
-        "{result:?}"
-    );
-    let Err(why) = lower::lower(program, &[], &[], 8, 3, true) else {
-        panic!("packed lowering admitted Nat");
-    };
-    assert!(why.reason.contains("Nat requires the CPU check"), "{why:?}");
 }
 
 #[test]
-fn nat_declines_honestly_before_seed_execution_or_packed_lowering() {
-    let ordinary = spock_types::load("base.spock", BASE, None).unwrap();
-    assert!(matches!(
-        check_with_options(
-            &ordinary,
-            &Options::default(),
-            GpuOptions { skip_liveness: true },
-            Backend::PackedCpu
-        )
-        .unwrap(),
-        GpuCheckResult::Checked { .. }
-    ));
-    // Eligibility must inspect unused types, not confuse a signed slot with checked Nat.
-    let mut typed = ordinary.clone();
-    typed.intern(Type::Nat);
-    assert!(typed.validate().is_ok());
-    refusal(&typed);
-    // This seed fails on the CPU. Ineligibility must be reported before seeding it, even
-    // when the caller requests safety-only mode. Do not turn an eval error into fallback.
-    let source = BASE.replace("ok: Bool", "ok: Nat").replace("ok: true", "ok: 0 - 1");
-    let bad_seed = spock_types::load("bad.spock", &source, None).unwrap();
-    refusal(&bad_seed);
+fn nat_counters_and_widening_run_natively_on_gpu_with_exact_parity() {
+    let src = r#"
+        struct State { n: Nat, step: Nat }
+        impl State {
+            action init() -> State { State { n: 0, step: 0 } }
+            action next(self) -> State {
+                any {
+                    {
+                        require self.n < 100 && self.step < 25;
+                        State { n: self.n + 3, step: self.step + 1 }
+                    },
+                    {
+                        require self.n >= 2 && self.step < 25;
+                        State { n: self.n - 2, step: self.step + 1 }
+                    },
+                    {
+                        require self.step == 25;
+                        self
+                    },
+                }
+            }
+            fn non_neg(self) -> Bool { self.n >= 0 && self.step >= 0 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::non_neg];
+        }
+    "#;
+    check_parity("nat_counter.spock", src, true);
+}
+
+#[test]
+fn nat_negative_boundary_traps_without_wrapping_and_matches_cpu_error() {
+    // Decrementing a Nat below 0 at depth > 0 must trap EvalError and match CPU's error
+    // (never wrap around modulo 2^bits).
+    let src = r#"
+        struct State { x: Nat }
+        impl State {
+            action init() -> State { State { x: 1 } }
+            action next(self) -> State {
+                State { x: self.x - 2 }
+            }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let program = spock_types::load("nat_underflow.spock", src, None).unwrap();
+    let cpu = spock_engine::check(&program, &Options::default());
+    assert!(matches!(cpu.outcome, Outcome::Error { .. }), "expected CPU Nat error, got {cpu:?}");
+    check_parity("nat_underflow.spock", src, false);
+
+    // Negative Nat at init must also produce the exact CPU error.
+    let bad_init = r#"
+        struct State { x: Nat }
+        impl State {
+            action init() -> State { State { x: 0 - 1 } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let bad_prog = spock_types::load("nat_bad_init.spock", bad_init, None).unwrap();
+    let bad_cpu = spock_engine::check(&bad_prog, &Options::default());
+    assert!(matches!(bad_cpu.outcome, Outcome::Error { .. }));
+    check_parity("nat_bad_init.spock", bad_init, false);
 }

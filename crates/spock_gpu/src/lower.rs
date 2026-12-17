@@ -10,6 +10,7 @@ use std::rc::Rc;
 use spock_ir::{
     BinOp, Builtin, Domain, Expr, ExprKind, FnId, LocalId, PathStep, Pattern, Program, Rational,
     RationalOp, Step, TextOp, Ty, Type, TypeDefKind, UnOp, Value,
+    bitvec::{BitVec, BitVecType, BvOp},
     float::{FloatOp, FloatType, FloatVal},
 };
 
@@ -123,6 +124,11 @@ pub enum ScalarKind {
     UnsignedInt {
         bits: u32,
     },
+    /// `Type::Nat` stored unsigned in `bits` bits: `< 0` traps `EvalError`, `>= 2^bits`
+    /// traps `IntOverflow` (widening the bit-width ladder).
+    Nat {
+        bits: u32,
+    },
     Enum {
         count: u32,
         bits: u32,
@@ -153,6 +159,7 @@ impl ScalarKind {
             ScalarKind::Range { bits, .. }
             | ScalarKind::SignedInt { bits }
             | ScalarKind::UnsignedInt { bits }
+            | ScalarKind::Nat { bits }
             | ScalarKind::Enum { bits, .. }
             | ScalarKind::RawBits { bits }
             | ScalarKind::BitSet64 { bits }
@@ -164,6 +171,10 @@ impl ScalarKind {
         match ty {
             PackedTy::Bool => Ok(ScalarKind::Bool),
             PackedTy::Char => Ok(ScalarKind::RawBits { bits: 21 }),
+            PackedTy::BitVec(bv) if bv.width.bits() <= 32 => {
+                Ok(ScalarKind::RawBits { bits: bv.width.bits() })
+            }
+            PackedTy::BitVec(_) => Ok(ScalarKind::RawBits64),
             PackedTy::Float(ft) if ft.bits() <= 32 => Ok(ScalarKind::RawBits { bits: ft.bits() }),
             PackedTy::Rational => Ok(ScalarKind::RawBits64),
             PackedTy::Range { lo, hi, bits } => {
@@ -171,6 +182,7 @@ impl ScalarKind {
             }
             PackedTy::SignedInt { bits } => Ok(ScalarKind::SignedInt { bits: *bits }),
             PackedTy::UnsignedInt { bits } => Ok(ScalarKind::UnsignedInt { bits: *bits }),
+            PackedTy::Nat { bits } => Ok(ScalarKind::Nat { bits: *bits }),
             PackedTy::Enum { count, bits, .. } => {
                 Ok(ScalarKind::Enum { count: *count, bits: *bits })
             }
@@ -232,6 +244,8 @@ pub enum PExpr {
     },
     Not(Box<PExpr>),
     Neg(Box<PExpr>),
+    /// RFD0018 `Nat` boundary check: evaluates inner integer, traps `EvalError` if `< 0`.
+    ToNat(Box<PExpr>),
     Bin {
         op: PBinOp,
         lhs: Box<PExpr>,
@@ -309,6 +323,16 @@ pub enum PExpr {
     CheckSeqCap {
         len: Box<PExpr>,
         cap: u32,
+    },
+    /// GPU fixed-width machine-integer operation (`u8..u64`, `i8..i64`).
+    /// `ty` is the operand `BitVecType` (or target type for `BvOp::Cast`), and `src_ty` is
+    /// `Some(from)` when `Cast` converts from another `BitVec` rather than `Int`/`Nat`.
+    BitVecOp {
+        op: BvOp,
+        ty: BitVecType,
+        src_ty: Option<BitVecType>,
+        a: Box<PExpr>,
+        b: Option<Box<PExpr>>,
     },
     /// Sized IEEE-754 floating-point operation (`f16` or `f32`, raw canonical IEEE bits in `Val`).
     FloatOp {
@@ -625,18 +649,20 @@ pub(crate) fn probability_eligibility(program: &Program) -> Result<(), Ineligibl
     Ok(())
 }
 
+/// Fixed-width integers (`u8..u64`, `i8..i64`) are supported natively on GPU with exact
+/// checked/wrapping/saturating arithmetic and overflow/div-zero/shift-bound trapping.
 pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
-    if program.uses_bitvec() {
-        return Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU));
+    for &inv in &program.model.invariants {
+        if !matches!(program.ty(program.fns[inv.index()].body.ty), Type::Bool) {
+            return Err(Ineligible::new("invariant body does not have Bool type"));
+        }
     }
     Ok(())
 }
 
-/// The GPU declines every model that uses `Nat`, before lowering any of it.
-pub(crate) fn nat_eligibility(program: &Program) -> Result<(), Ineligible> {
-    if program.uses_nat() {
-        return Err(Ineligible::new(crate::layout::NAT_REQUIRES_CPU));
-    }
+/// `Nat` is supported natively on GPU with exact negative-boundary `EvalError` trapping
+/// and unsigned auto-widening (mechanized in `TypedTLA.natGpu_*`).
+pub(crate) fn nat_eligibility(_program: &Program) -> Result<(), Ineligible> {
     Ok(())
 }
 
@@ -854,9 +880,9 @@ fn kind_range(kind: ScalarKind) -> Option<(i64, i64)> {
             let half = pow(bits.checked_sub(1)?)?;
             Some((-half, half - 1))
         }
-        ScalarKind::UnsignedInt { bits } | ScalarKind::RawBits { bits } => {
-            Some((0, pow(bits)? - 1))
-        }
+        ScalarKind::UnsignedInt { bits }
+        | ScalarKind::Nat { bits }
+        | ScalarKind::RawBits { bits } => Some((0, pow(bits)? - 1)),
         ScalarKind::Enum { count, .. } => Some((0, i64::from(count.max(1)) - 1)),
         ScalarKind::BitSet64 { .. } | ScalarKind::MaskedBitSet64 { .. } | ScalarKind::RawBits64 => {
             None
@@ -884,7 +910,7 @@ pub(crate) fn value_range(e: &PExpr, vars: &mut VarRanges) -> Option<(i64, i64)>
         | PExpr::ExtractBits { kind, .. } => kind_range(*kind),
         PExpr::MapLen { count, .. } => Some((0, i64::from(*count))),
         PExpr::CheckSeqCap { cap, .. } => Some((0, i64::from(*cap))),
-        PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => None,
+        PExpr::BitVecOp { .. } | PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => None,
         PExpr::BitLen(_) => Some((0, 64)),
         PExpr::BitExtremum { domain_lo, .. } => Some((*domain_lo, domain_lo.checked_add(63)?)),
         PExpr::Bool(_)
@@ -896,6 +922,10 @@ pub(crate) fn value_range(e: &PExpr, vars: &mut VarRanges) -> Option<(i64, i64)>
         PExpr::Neg(x) => {
             let (lo, hi) = value_range(x, vars)?;
             Some((hi.checked_neg()?, lo.checked_neg()?))
+        }
+        PExpr::ToNat(x) => {
+            let (lo, hi) = value_range(x, vars)?;
+            if hi < 0 { None } else { Some((lo.max(0), hi)) }
         }
         PExpr::Bin { op, lhs, rhs } => match op {
             PBinOp::And
@@ -979,6 +1009,7 @@ fn pexpr_work(e: &PExpr, vars: &mut VarRanges) -> u64 {
         | PExpr::BitSingleton { idx: index, .. }
         | PExpr::Not(index)
         | PExpr::Neg(index)
+        | PExpr::ToNat(index)
         | PExpr::BitLen(index)
         | PExpr::BitExtremum { set: index, .. }
         | PExpr::CheckSeqCap { len: index, .. }
@@ -988,7 +1019,9 @@ fn pexpr_work(e: &PExpr, vars: &mut VarRanges) -> u64 {
         | PExpr::BitRange { lo: lhs, hi: rhs, .. } => {
             1 + pexpr_work(lhs, vars) + pexpr_work(rhs, vars)
         }
-        PExpr::FloatOp { a, b, .. } | PExpr::RationalOp { a, b, .. } => {
+        PExpr::BitVecOp { a, b, .. }
+        | PExpr::FloatOp { a, b, .. }
+        | PExpr::RationalOp { a, b, .. } => {
             1 + pexpr_work(a, vars) + b.as_deref().map_or(0, |rhs| pexpr_work(rhs, vars))
         }
         PExpr::If { cond, then, otherwise } => {
@@ -1098,6 +1131,7 @@ fn pexpr_children(e: &PExpr) -> Vec<&PExpr> {
         | PExpr::BitSingleton { idx: index, .. }
         | PExpr::Not(index)
         | PExpr::Neg(index)
+        | PExpr::ToNat(index)
         | PExpr::BitLen(index)
         | PExpr::BitExtremum { set: index, .. }
         | PExpr::CheckSeqCap { len: index, .. }
@@ -1110,7 +1144,9 @@ fn pexpr_children(e: &PExpr) -> Vec<&PExpr> {
         PExpr::QuantRange { lo, hi, body, .. } => vec![lo, hi, body],
         PExpr::QuantBits { words, body, .. } => words.iter().chain([&**body]).collect(),
         PExpr::PackBits { parts } => parts.iter().map(|(_, _, p)| p).collect(),
-        PExpr::FloatOp { a, b, .. } | PExpr::RationalOp { a, b, .. } => {
+        PExpr::BitVecOp { a, b, .. }
+        | PExpr::FloatOp { a, b, .. }
+        | PExpr::RationalOp { a, b, .. } => {
             b.as_deref().map_or_else(|| vec![&**a], |rhs| vec![&**a, rhs])
         }
     }
@@ -1174,6 +1210,7 @@ pub(crate) fn count_pexpr_nodes(e: &PExpr) -> usize {
         | PExpr::BitSingleton { idx: index, .. }
         | PExpr::Not(index)
         | PExpr::Neg(index)
+        | PExpr::ToNat(index)
         | PExpr::BitLen(index)
         | PExpr::BitExtremum { set: index, .. }
         | PExpr::CheckSeqCap { len: index, .. } => 1 + count_pexpr_nodes(index),
@@ -1182,7 +1219,9 @@ pub(crate) fn count_pexpr_nodes(e: &PExpr) -> usize {
         | PExpr::BitRange { lo: lhs, hi: rhs, .. } => {
             1 + count_pexpr_nodes(lhs) + count_pexpr_nodes(rhs)
         }
-        PExpr::FloatOp { a, b, .. } | PExpr::RationalOp { a, b, .. } => {
+        PExpr::BitVecOp { a, b, .. }
+        | PExpr::FloatOp { a, b, .. }
+        | PExpr::RationalOp { a, b, .. } => {
             1 + count_pexpr_nodes(a) + b.as_deref().map_or(0, count_pexpr_nodes)
         }
         PExpr::If { cond, then, otherwise } => {
@@ -1405,12 +1444,12 @@ impl<'a> LowerCtx<'a> {
                     if (can_fail(&pe)
                         && matches!(
                             self.program.ty(a.ty),
-                            Type::Bool | Type::Int | Type::Range { .. }
+                            Type::Bool | Type::Int | Type::Nat | Type::Range { .. }
                         ))
                         || (!is_cheap_pexpr(&pe)
                             && (!matches!(
                                 self.program.ty(a.ty),
-                                Type::Int | Type::Range { .. } | Type::Set(_)
+                                Type::Int | Type::Nat | Type::Range { .. } | Type::Set(_)
                             ) || count_pexpr_nodes_capped(&pe, 33) > 32)) =>
                 {
                     let v = self.alloc_var();
@@ -2072,7 +2111,7 @@ impl<'a> LowerCtx<'a> {
                             if can_fail(&pe)
                                 && matches!(
                                     self.program.ty(arg.ty),
-                                    Type::Bool | Type::Int | Type::Range { .. }
+                                    Type::Bool | Type::Int | Type::Nat | Type::Range { .. }
                                 ) =>
                         {
                             let tmp = self.alloc_var();
@@ -2283,11 +2322,13 @@ impl<'a> LowerCtx<'a> {
             }
             PackedTy::Bool
             | PackedTy::Char
+            | PackedTy::BitVec(_)
             | PackedTy::Float(_)
             | PackedTy::Rational
             | PackedTy::Range { .. }
             | PackedTy::SignedInt { .. }
             | PackedTy::UnsignedInt { .. }
+            | PackedTy::Nat { .. }
             | PackedTy::Enum { .. }
             | PackedTy::Variant { .. }
             | PackedTy::BitSet { .. } => {
@@ -2787,7 +2828,7 @@ impl<'a> LowerCtx<'a> {
         match &expr.kind {
             ExprKind::Bool(b) => Ok(Sym::Const(Value::Bool(*b))),
             ExprKind::Int(n) => Ok(Sym::Const(Value::Int(*n))),
-            ExprKind::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
+            ExprKind::BitVec(bv) => Ok(Sym::Const(Value::BitVec(*bv))),
             ExprKind::Float(fv) if matches!(fv.ty, FloatType::F16 | FloatType::F32) => {
                 Ok(Sym::Const(Value::Float(*fv)))
             }
@@ -4504,6 +4545,77 @@ impl<'a> LowerCtx<'a> {
         Ok(Sym::Expr(wrap_lets(body, bound_lets), lhs_ty))
     }
 
+    fn lower_bitvec_builtin(
+        &mut self,
+        op: BvOp,
+        args: &[Expr],
+        env: &[Binding],
+        depth: usize,
+        ret_ty: Ty,
+    ) -> Result<Sym, Ineligible> {
+        op.check_types(self.program, args, ret_ty).map_err(Ineligible::new)?;
+        let src_ty = match self.program.ty(args[0].ty) {
+            Type::BitVec(bv) => Some(*bv),
+            _ => None,
+        };
+        let op_ty = match op {
+            BvOp::Cast(to) => to,
+            _ => src_ty.ok_or_else(|| Ineligible::new("expected BitVec operand"))?,
+        };
+        let sa = self.lower_expr(&args[0], env, depth)?;
+        let sb = if args.len() > 1 { Some(self.lower_expr(&args[1], env, depth)?) } else { None };
+        // Constant-fold infallible and checked-ok BitVec expressions.
+        if let Sym::Const(va) = &sa {
+            let folded: Option<Value> = match (op, va, &sb) {
+                (BvOp::Cast(to), Value::Int(n), None) => {
+                    BitVec::from_int(to, i128::from(*n)).ok().map(Value::BitVec)
+                }
+                (BvOp::Cast(to), Value::BitVec(a), None) => {
+                    BitVec::from_int(to, a.to_int()).ok().map(Value::BitVec)
+                }
+                (BvOp::Not, Value::BitVec(a), None) => Some(Value::BitVec(a.bit_not())),
+                (BvOp::Neg, Value::BitVec(a), None) => {
+                    BitVec::from_int(a.ty(), -a.to_int()).ok().map(Value::BitVec)
+                }
+                (BvOp::ToInt, Value::BitVec(a), None) => {
+                    i64::try_from(a.to_int()).ok().map(Value::Int)
+                }
+                (BvOp::Arith(aop, mode), Value::BitVec(a), Some(Sym::Const(Value::BitVec(b)))) => {
+                    a.arith(aop, mode, *b).ok().map(Value::BitVec)
+                }
+                (BvOp::DivRem(dop), Value::BitVec(a), Some(Sym::Const(Value::BitVec(b)))) => {
+                    a.div_rem(dop, *b).ok().map(Value::BitVec)
+                }
+                (BvOp::Bits(bop), Value::BitVec(a), Some(Sym::Const(Value::BitVec(b)))) => {
+                    a.bitwise(bop, *b).ok().map(Value::BitVec)
+                }
+                (
+                    BvOp::Lt | BvOp::Le | BvOp::Gt | BvOp::Ge,
+                    Value::BitVec(a),
+                    Some(Sym::Const(Value::BitVec(b))),
+                ) => a.compare(*b).ok().map(|ord| {
+                    Value::Bool(match op {
+                        BvOp::Lt => ord.is_lt(),
+                        BvOp::Le => ord.is_le(),
+                        BvOp::Gt => ord.is_gt(),
+                        BvOp::Ge => ord.is_ge(),
+                        _ => unreachable!(),
+                    })
+                }),
+                _ => None,
+            };
+            if let Some(v) = folded {
+                return Ok(Sym::Const(v));
+            }
+        }
+        let ea = self.sym_to_expr(&sa)?;
+        let eb = match sb {
+            Some(ref s) => Some(Box::new(self.sym_to_expr(s)?)),
+            None => None,
+        };
+        Ok(Sym::Expr(PExpr::BitVecOp { op, ty: op_ty, src_ty, a: Box::new(ea), b: eb }, ret_ty))
+    }
+
     fn lower_float_builtin(
         &mut self,
         op: FloatOp,
@@ -4785,11 +4897,23 @@ impl<'a> LowerCtx<'a> {
         ret_ty: Ty,
     ) -> Result<Sym, Ineligible> {
         match b {
-            Builtin::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
+            Builtin::BitVec(bvop) => self.lower_bitvec_builtin(bvop, args, env, depth, ret_ty),
             Builtin::Float(fop) => self.lower_float_builtin(fop, args, env, depth, ret_ty),
             Builtin::Rational(rop) => self.lower_rational_builtin(rop, args, env, depth, ret_ty),
             Builtin::Text(top) => self.lower_text_builtin(top, args, env, depth, ret_ty),
-            Builtin::ToNat => Err(Ineligible::new(crate::layout::NAT_REQUIRES_CPU)),
+            Builtin::ToNat => {
+                let v = self.lower_expr(&args[0], env, depth)?;
+                match v {
+                    Sym::Const(Value::Int(n)) if n >= 0 => Ok(Sym::Const(Value::Int(n))),
+                    Sym::Const(Value::Int(n)) => {
+                        Ok(Sym::Expr(PExpr::ToNat(Box::new(PExpr::Int(n))), ret_ty))
+                    }
+                    other => {
+                        let pe = self.sym_to_expr(&other)?;
+                        Ok(Sym::Expr(PExpr::ToNat(Box::new(pe)), ret_ty))
+                    }
+                }
+            }
             Builtin::Len => {
                 // Fold (lo..=hi).len() and (lo..hi).len() directly without materializing the range.
                 if let ExprKind::Builtin(rb @ (Builtin::RangeSet | Builtin::RangeSetExcl), rargs) =
@@ -8294,7 +8418,14 @@ impl<'a> LowerCtx<'a> {
                 }),
                 env2,
             )),
-            Pattern::BitVec(_) => Err(Ineligible::new(crate::layout::BITVEC_REQUIRES_CPU)),
+            Pattern::BitVec(bv) => Ok((
+                Some(PExpr::Bin {
+                    op: PBinOp::Eq,
+                    lhs: Box::new(scrut),
+                    rhs: Box::new(PExpr::Bits(bv.bits())),
+                }),
+                env2,
+            )),
             Pattern::Float(fv) if matches!(fv.ty, FloatType::F16 | FloatType::F32) => Ok((
                 Some(PExpr::FloatOp {
                     op: FloatOp::TotalEq,
@@ -8500,6 +8631,7 @@ impl<'a> LowerCtx<'a> {
             Sym::Const(Value::Bool(b)) => Ok(PExpr::Bool(*b)),
             Sym::Const(Value::Int(n)) => Ok(PExpr::Int(*n)),
             Sym::Const(Value::Char(c)) => Ok(PExpr::Int(i64::from(*c as u32))),
+            Sym::Const(Value::BitVec(bv)) => Ok(PExpr::Bits(bv.bits())),
             Sym::Const(Value::Float(fv)) if matches!(fv.ty, FloatType::F16 | FloatType::F32) => {
                 Ok(PExpr::Int(fv.bits as i64))
             }
@@ -8914,6 +9046,7 @@ fn count_pexpr_nodes_capped(e: &PExpr, limit: usize) -> usize {
             | PExpr::BitSingleton { idx: index, .. }
             | PExpr::Not(index)
             | PExpr::Neg(index)
+            | PExpr::ToNat(index)
             | PExpr::BitLen(index)
             | PExpr::BitExtremum { set: index, .. }
             | PExpr::CheckSeqCap { len: index, .. }
@@ -8924,7 +9057,9 @@ fn count_pexpr_nodes_capped(e: &PExpr, limit: usize) -> usize {
                 walk(lhs, rem);
                 walk(rhs, rem);
             }
-            PExpr::FloatOp { a, b, .. } | PExpr::RationalOp { a, b, .. } => {
+            PExpr::BitVecOp { a, b, .. }
+            | PExpr::FloatOp { a, b, .. }
+            | PExpr::RationalOp { a, b, .. } => {
                 walk(a, rem);
                 if let Some(b) = b {
                     walk(b, rem);
@@ -9284,6 +9419,8 @@ fn pexpr_is_total(e: &PExpr) -> bool {
         | PExpr::BitSingleton { .. }
         | PExpr::CheckSeqCap { .. }
         | PExpr::Neg(_)
+        | PExpr::ToNat(_)
+        | PExpr::BitVecOp { .. }
         | PExpr::FloatOp { .. }
         | PExpr::RationalOp { .. }
         | PExpr::PackBits { .. } => false,
@@ -9319,9 +9456,9 @@ fn int_bounds(e: &PExpr) -> Option<(i64, i64)> {
     match e {
         PExpr::Int(n) => Some((*n, *n)),
         PExpr::Read { kind: ScalarKind::Range { lo, hi, .. }, .. } => Some((*lo, *hi)),
-        PExpr::Read { kind: ScalarKind::UnsignedInt { bits }, .. } if *bits <= 30 => {
-            Some((0, (1i64 << *bits) - 1))
-        }
+        PExpr::Read {
+            kind: ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits }, ..
+        } if *bits <= 30 => Some((0, (1i64 << *bits) - 1)),
         PExpr::Read { kind: ScalarKind::Enum { count, .. }, .. } if *count > 0 => {
             Some((0, i64::from(*count) - 1))
         }
