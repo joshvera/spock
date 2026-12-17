@@ -1277,7 +1277,6 @@ export function App() {
     ["nodes", "Nodes", HardDrivesIcon, false],
     ...(isOperator ? ([["jobs", "Jobs", TerminalWindowIcon, false]] as const) : []),
     ["playground", "Playground", CodeIcon, false],
-    ["settings", "Settings", GearSixIcon, false],
   ] as const;
 
   return (
@@ -1292,43 +1291,33 @@ export function App() {
             sidebarCollapsed ? "justify-center px-2" : "justify-between px-3 gap-2"
           }`}
         >
-          {!sidebarCollapsed && (
-            <a
-              href={buildPortalUrl(route.basePrefix, "dashboard")}
-              onClick={(e) => handleLinkClick(e, "dashboard")}
-              className="flex items-center gap-2.5 min-w-0 text-[var(--spock-ink)] no-underline"
-            >
-              <SpockMark mode={mode} size={24} />
-              <div className="font-display text-sm font-bold leading-none truncate">Spock</div>
-            </a>
-          )}
-          <div className="flex items-center gap-1">
+          <a
+            href={buildPortalUrl(route.basePrefix, "dashboard")}
+            onClick={(e) => handleLinkClick(e, "dashboard")}
+            className="flex items-center gap-2.5 min-w-0 text-[var(--spock-ink)] no-underline"
+            title="Spock"
+          >
+            <SpockMark mode={mode} size={24} />
             {!sidebarCollapsed && (
-              <button
-                type="button"
-                onClick={cycleTheme}
-                className="p-1 rounded hover:bg-[var(--spock-sidebar-hover)] text-[var(--spock-ink-2)]"
-                title={`Theme: ${themePref} (click to cycle)`}
-              >
-                {themePref === "system" ? (
-                  <DesktopIcon size={13} />
-                ) : themePref === "light" ? (
-                  <SunIcon size={13} />
-                ) : (
-                  <MoonIcon size={13} />
-                )}
-              </button>
+              <div className="font-display text-sm font-bold leading-none truncate">Spock</div>
             )}
+          </a>
+          {!sidebarCollapsed && (
             <button
               type="button"
-              onClick={() => setSidebarCollapsed((c) => !c)}
+              onClick={cycleTheme}
               className="p-1 rounded hover:bg-[var(--spock-sidebar-hover)] text-[var(--spock-ink-2)]"
-              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              title={`Theme: ${themePref} (click to cycle)`}
             >
-              <SidebarSimpleIcon size={14} />
+              {themePref === "system" ? (
+                <DesktopIcon size={13} />
+              ) : themePref === "light" ? (
+                <SunIcon size={13} />
+              ) : (
+                <MoonIcon size={13} />
+              )}
             </button>
-          </div>
+          )}
         </div>
 
         <div className="px-2 pt-2">
@@ -1386,7 +1375,7 @@ export function App() {
           })}
         </nav>
 
-        <div className="px-2 pb-2">
+        <div className="px-2 pb-2 space-y-1">
           <a
             href="/onboard"
             onClick={(e) => handleLinkClick(e, "onboard")}
@@ -1404,60 +1393,51 @@ export function App() {
           </a>
         </div>
 
-        <div className="p-2.5 border-t border-[var(--spock-hair)] text-[11px]">
+        <div className="p-2 border-t border-[var(--spock-hair)] space-y-1 text-xs">
+          <a
+            href={buildPortalUrl(route.basePrefix, "settings")}
+            onClick={(e) => handleLinkClick(e, "settings")}
+            title={sidebarCollapsed ? "Settings" : undefined}
+            className={`w-full flex items-center ${
+              sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5"
+            } py-1.5 rounded-md font-medium transition-colors no-underline ${
+              route.nav === "settings"
+                ? "bg-[var(--spock-sidebar-active)] text-[var(--spock-ink)] font-semibold"
+                : "text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
+            }`}
+          >
+            <GearSixIcon
+              size={15}
+              className={route.nav === "settings" ? "text-[var(--spock-teal)] shrink-0" : "shrink-0"}
+            />
+            {!sidebarCollapsed && <span className="truncate">Settings</span>}
+          </a>
+
           {sidebarCollapsed ? (
-            <div className="flex flex-col items-center gap-1.5">
+            <div className="flex flex-col items-center gap-1 pt-0.5">
               <button
                 type="button"
-                onClick={cycleTheme}
-                className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
-                title={`Theme: ${themePref} (click to cycle)`}
+                onClick={() => setSidebarCollapsed(false)}
+                className="p-1.5 rounded hover:bg-[var(--spock-sidebar-hover)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)] cursor-pointer"
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
               >
-                {themePref === "system" ? (
-                  <DesktopIcon size={12} />
-                ) : themePref === "light" ? (
-                  <SunIcon size={12} />
-                ) : (
-                  <MoonIcon size={12} />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSignOut()}
-                className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
-                title={`Sign out (@${me.user.login})`}
-              >
-                <SignOutIcon size={12} />
+                <SidebarSimpleIcon size={14} />
               </button>
             </div>
           ) : (
-            <div className="flex items-center justify-between gap-2 px-0.5">
-              <div className="min-w-0">
-                <div className="font-semibold truncate flex items-center gap-1.5">
-                  <span className="truncate">@{me.user.login}</span>
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono uppercase tracking-wider shrink-0 border ${
-                      me.tier === "admin" || isOperator
-                        ? "border-[var(--spock-teal)]/40 bg-[var(--spock-teal)]/10 text-[var(--spock-teal)]"
-                        : me.tier === "pro"
-                          ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400"
-                          : "border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[var(--spock-ink-3)]"
-                    }`}
-                  >
-                    {me.tier_limits?.label ?? (isOperator ? "Admin" : "FOSS")}
-                  </span>
-                </div>
-                <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate">
-                  {connectedRepos.length} connected
-                </div>
-              </div>
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1">
+              <span className="font-semibold text-[var(--spock-ink)] truncate">
+                @{me.user.login}
+              </span>
               <button
                 type="button"
-                onClick={() => void handleSignOut()}
-                className="p-1.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
-                title="Sign out"
+                onClick={() => setSidebarCollapsed(true)}
+                className="p-1 rounded hover:bg-[var(--spock-sidebar-hover)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)] cursor-pointer shrink-0"
+                title="Collapse sidebar"
+                aria-label="Collapse sidebar"
               >
-                <SignOutIcon size={12} />
+                <SidebarSimpleIcon size={14} />
               </button>
             </div>
           )}
@@ -3065,6 +3045,16 @@ export function App() {
                   {isOperator && renderMenuGroup("Admin", operatorMenu)}
                   {renderMenuGroup("General", generalMenu)}
                 </nav>
+                <div className="p-2.5 border-t border-[var(--spock-hair)]">
+                  <button
+                    type="button"
+                    onClick={() => void handleSignOut()}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)] transition-colors cursor-pointer"
+                  >
+                    <SignOutIcon size={14} className="shrink-0" />
+                    <span>Sign out</span>
+                  </button>
+                </div>
               </aside>
 
               <main className="flex-1 overflow-y-auto p-6">
