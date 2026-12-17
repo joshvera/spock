@@ -44,9 +44,19 @@ pub enum Tag {
     Rational = 14,
     /// An exact canonical small rational (`|num| < 2^27`, `1 <= den < 2^28`), unboxed in payload.
     SmallRat = 15,
+    /// An unboxed bitset of small non-negative integers in `0..56` (56-bit mask in payload).
+    /// `mask == 0` (`Word::EMPTY_SET`) is the universal canonical empty set for every `Set<T>`.
+    /// Soundness mechanized in `formal/TypedTLA/TypedTLA/TypeDirectedOpts.lean` (Part 7).
+    SmallIntSet = 16,
+    /// An unboxed non-empty bitset of atoms of one type `ty < 2^24` with indices `< 32`.
+    /// Payload: `(ty << 32) | mask` with `mask != 0`.
+    SmallAtomSet = 17,
+    /// An unboxed non-empty bitset of 0-payload constructors of one type `ty < 2^24` with
+    /// indices `< 32`. Payload: `(ty << 32) | mask` with `mask != 0`.
+    SmallCtorSet = 18,
 }
 
-const TAG_SHIFT: u32 = 56;
+pub(crate) const TAG_SHIFT: u32 = 56;
 const PAYLOAD: u64 = (1 << TAG_SHIFT) - 1;
 /// The least integer a payload holds.
 pub const SMALL_MIN: i64 = -(1 << 55);
@@ -64,6 +74,8 @@ impl Word {
     /// The slot of a key that a map field with a slot per key lacks (`crate::layout`). No
     /// value has this word.
     pub const ABSENT: Word = Word(2);
+    /// The unique canonical empty set `{}` for every `Set<T>` (unboxed `SmallIntSet` with mask 0).
+    pub const EMPTY_SET: Word = Word((Tag::SmallIntSet as u64) << TAG_SHIFT);
 
     pub const fn bool(b: bool) -> Word {
         Word(b as u64)
@@ -122,6 +134,137 @@ impl Word {
         Some((num, den))
     }
 
+    /// An unboxed bitset of integers in `0..56`. `mask == 0` yields `Word::EMPTY_SET`.
+    #[inline]
+    pub const fn small_int_set(mask: u64) -> Word {
+        Word(((Tag::SmallIntSet as u64) << TAG_SHIFT) | (mask & PAYLOAD))
+    }
+
+    /// An unboxed bitset of atoms of type `ty < 2^24` with indices in `0..32`.
+    /// Returns `Word::EMPTY_SET` when `mask == 0` to maintain canonical uniqueness.
+    #[inline]
+    pub const fn small_atom_set(ty: u32, mask: u32) -> Word {
+        if mask == 0 {
+            return Word::EMPTY_SET;
+        }
+        Word(((Tag::SmallAtomSet as u64) << TAG_SHIFT) | ((ty as u64) << 32) | (mask as u64))
+    }
+
+    /// An unboxed bitset of 0-payload constructors of type `ty < 2^24` with indices in `0..32`.
+    /// Returns `Word::EMPTY_SET` when `mask == 0` to maintain canonical uniqueness.
+    #[inline]
+    pub const fn small_ctor_set(ty: u32, mask: u32) -> Word {
+        if mask == 0 {
+            return Word::EMPTY_SET;
+        }
+        Word(((Tag::SmallCtorSet as u64) << TAG_SHIFT) | ((ty as u64) << 32) | (mask as u64))
+    }
+
+    /// Whether this word is an unboxed small bitset (`SmallIntSet`, `SmallAtomSet`, or
+    /// `SmallCtorSet`), including `Word::EMPTY_SET`.
+    #[inline]
+    pub const fn is_small_set(self) -> bool {
+        (self.0 >> TAG_SHIFT) >= Tag::SmallIntSet as u64
+    }
+
+    /// Unpacks an unboxed small set into `(mask, elem_base, limit)`, where every set bit `i`
+    /// in `mask` corresponds to element word `Word(elem_base | i)` and `i < limit`.
+    #[inline]
+    pub const fn small_set_parts(self) -> Option<(u64, u64, u64)> {
+        match self.0 >> TAG_SHIFT {
+            16 => Some((self.0 & PAYLOAD, (Tag::Int as u64) << TAG_SHIFT, 56)),
+            17 => {
+                let ty = (self.0 & PAYLOAD) >> 32;
+                Some((self.0 & 0xFFFF_FFFF, ((Tag::Atom as u64) << TAG_SHIFT) | (ty << 32), 32))
+            }
+            18 => {
+                let ty = (self.0 & PAYLOAD) >> 32;
+                Some((self.0 & 0xFFFF_FFFF, ((Tag::Ctor as u64) << TAG_SHIFT) | (ty << 32), 32))
+            }
+            _ => None,
+        }
+    }
+
+    /// Unpacks a small set into `buf[..len]` in ascending canonical order.
+    #[inline]
+    pub fn unpack_small_set(self, buf: &mut [Word; 56]) -> Option<&[Word]> {
+        let (mut mask, base, _) = self.small_set_parts()?;
+        let mut n = 0usize;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as u64;
+            mask &= mask - 1;
+            buf[n] = Word(base | idx);
+            n += 1;
+        }
+        Some(&buf[..n])
+    }
+
+    /// Fast O(1) membership test for an unboxed small set.
+    #[inline]
+    pub const fn small_set_contains(self, x: Word) -> bool {
+        let Some((mask, base, limit)) = self.small_set_parts() else {
+            return false;
+        };
+        let d = x.0 ^ base;
+        d < limit && ((mask >> d) & 1) != 0
+    }
+
+    /// Canonical constructor: converts `elements` (sorted or unsorted) to an unboxed small
+    /// set word whenever eligible, guaranteeing one unique `Word` per mathematical set.
+    #[inline]
+    pub fn try_small_set(elements: &[Word]) -> Option<Word> {
+        let Some(&first) = elements.first() else {
+            return Some(Word::EMPTY_SET);
+        };
+        match first.tag() {
+            Tag::Int => {
+                let base = (Tag::Int as u64) << TAG_SHIFT;
+                let mut mask = 0u64;
+                for &e in elements {
+                    let d = e.0 ^ base;
+                    if d >= 56 {
+                        return None;
+                    }
+                    mask |= 1u64 << d;
+                }
+                Some(Word::small_int_set(mask))
+            }
+            Tag::Atom => {
+                let ty = first.type_id();
+                if ty >= (1 << 24) {
+                    return None;
+                }
+                let base = ((Tag::Atom as u64) << TAG_SHIFT) | ((ty as u64) << 32);
+                let mut mask = 0u32;
+                for &e in elements {
+                    let d = e.0 ^ base;
+                    if d >= 32 {
+                        return None;
+                    }
+                    mask |= 1u32 << d;
+                }
+                Some(Word::small_atom_set(ty, mask))
+            }
+            Tag::Ctor => {
+                let ty = first.type_id();
+                if ty >= (1 << 24) {
+                    return None;
+                }
+                let base = ((Tag::Ctor as u64) << TAG_SHIFT) | ((ty as u64) << 32);
+                let mut mask = 0u32;
+                for &e in elements {
+                    let d = e.0 ^ base;
+                    if d >= 32 {
+                        return None;
+                    }
+                    mask |= 1u32 << d;
+                }
+                Some(Word::small_ctor_set(ty, mask))
+            }
+            _ => None,
+        }
+    }
+
     /// A word of raw bits: a large integer's, inside its store entry. Never a value.
     pub(crate) const fn from_bits(bits: u64) -> Word {
         Word(bits)
@@ -150,6 +293,9 @@ impl Word {
             13 => Tag::Float,
             14 => Tag::Rational,
             15 => Tag::SmallRat,
+            16 => Tag::SmallIntSet,
+            17 => Tag::SmallAtomSet,
+            18 => Tag::SmallCtorSet,
             tag => unreachable!("a word with tag {tag}"),
         }
     }
@@ -215,7 +361,15 @@ impl Word {
     pub fn is_compound(self) -> bool {
         !matches!(
             self.tag(),
-            Tag::Bool | Tag::Int | Tag::Atom | Tag::Ctor | Tag::Char | Tag::SmallRat
+            Tag::Bool
+                | Tag::Int
+                | Tag::Atom
+                | Tag::Ctor
+                | Tag::Char
+                | Tag::SmallRat
+                | Tag::SmallIntSet
+                | Tag::SmallAtomSet
+                | Tag::SmallCtorSet
         )
     }
 

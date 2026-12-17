@@ -387,7 +387,8 @@ pub(crate) fn state_plan(predicates: &[(FnId, String)]) -> Plan {
 fn domain(env: &mut Env, f: FnId, args: &[Word]) -> Result<Vec<Word>, Error> {
     let param = env.params.get(&f).expect("every liveness function is compiled");
     let set = env.vm.value_with(env.heap, param, args, env.any, None)?;
-    Ok(env.store.words(set).to_vec())
+    let mut buf = [Word::FALSE; 56];
+    Ok(crate::rt::set_words(env.store, set, &mut buf).to_vec())
 }
 
 /// Every combination of the values of `binders`, each in `args`.

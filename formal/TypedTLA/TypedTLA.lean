@@ -310,6 +310,10 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.bitset_eq_iff
 #print axioms TypedTLA.bitset_subset_iff
 #print axioms TypedTLA.bitset_card_eq
+#print axioms TypedTLA.bitset_lex_order_iff
+#print axioms TypedTLA.encodeNamedSmallSet_low32
+#print axioms TypedTLA.encodeNamedSmallSet_testBit
+#print axioms TypedTLA.contiguous_word_step_exact
 #print axioms TypedTLA.deferred_resolve_exact
 #print axioms TypedTLA.natGpu_add_sound
 #print axioms TypedTLA.natGpu_sub_sound

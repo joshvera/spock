@@ -105,17 +105,22 @@ pub(crate) const MAX_DEPTH: usize = 100_000;
 /// Machine code steps through it at these offsets ([`native`]).
 #[repr(C)]
 struct Iter<'s> {
-    pos: usize,
-    n: usize,
-    /// The words gone over, or null for small integers.
+    pos: u64,
+    n: u64,
+    /// Three modes encoded in the pointer word (so `(words as isize) > 0` is a single-branch
+    /// fast path for heap slices on 64-bit user space):
+    /// - `> 0` (aligned pointer): store slice `&'s [Word]` of length `n`
+    /// - `== 0` (`null`): small-integer range `lo..lo+n`
+    /// - `< 0` (sign bit set): unboxed small bitset (`pos` = remaining mask, `n` = 0,
+    ///   `lo` = elem_base, `(words as usize) & 0xFF` = original cardinality)
     words: *const Word,
-    /// The first small integer, when `words` is null.
+    /// First small integer (range mode) or element base word (bitset mode).
     lo: i64,
     _words: std::marker::PhantomData<&'s [Word]>,
 }
 
-// SAFETY: `words` is either null or points to an immutable `&'s [Word]` slice (`Word: Sync`),
-// just like `&'s [Word]` itself.
+// SAFETY: `words` is null, an integer sentinel with low bit 1, or points to an immutable
+// `&'s [Word]` slice (`Word: Sync`), just like `&'s [Word]` itself.
 unsafe impl Send for Iter<'_> {}
 
 impl<'s> Iter<'s> {
@@ -125,30 +130,68 @@ impl<'s> Iter<'s> {
 
     fn slice(words: &'s [Word]) -> Self {
         let _words = std::marker::PhantomData;
-        Iter { pos: 0, n: words.len(), words: words.as_ptr(), lo: 0, _words }
+        Iter { pos: 0, n: words.len() as u64, words: words.as_ptr(), lo: 0, _words }
+    }
+
+    /// Unboxed small bitset iterator (`SmallIntSet` / `SmallAtomSet` / `SmallCtorSet`).
+    fn bitset(mask: u64, elem_base: u64) -> Self {
+        let _words = std::marker::PhantomData;
+        let sentinel = (1usize << (usize::BITS - 1)) | (mask.count_ones() as usize);
+        Iter {
+            pos: mask,
+            n: 0,
+            words: std::ptr::without_provenance(sentinel),
+            lo: elem_base as i64,
+            _words,
+        }
+    }
+
+    /// Starts an iterator over any collection word (unboxed small set or store slice).
+    #[inline]
+    fn from_collection(store: &'s crate::store::Store, w: Word) -> Self {
+        if let Some((mask, base, _)) = w.small_set_parts() {
+            Iter::bitset(mask, base)
+        } else {
+            Iter::slice(store.words(w))
+        }
     }
 
     /// The `n` small integers from `lo`, every one of which is small.
     fn range(lo: i64, n: usize) -> Self {
         let _words = std::marker::PhantomData;
-        Iter { pos: 0, n, words: std::ptr::null(), lo, _words }
+        Iter { pos: 0, n: n as u64, words: std::ptr::null(), lo, _words }
     }
 
-    /// The next word, as machine code's `IterNext` steps: a store entry's next word, or the
-    /// next small integer.
+    /// Total element count of the iterator (stable across iterations for `Split`).
+    #[inline]
+    fn total_len(&self) -> usize {
+        let bits = self.words as isize;
+        if bits < 0 { (bits as usize) & 0xFF } else { self.n as usize }
+    }
+
+    /// The next word, as machine code's `IterNext` steps: a store entry's next word,
+    /// an unboxed bitset's next set bit, or the next small integer.
     #[inline]
     fn next(&mut self) -> Option<Word> {
         if self.pos == self.n {
             return None;
         }
+        let bits = self.words as isize;
+        if bits > 0 {
+            let i = self.pos;
+            self.pos += 1;
+            // SAFETY: `words` holds `n` words of a store entry, which lives as long as `'s`.
+            return Some(unsafe { *self.words.add(i as usize) });
+        }
+        if bits < 0 {
+            let mask = self.pos;
+            let idx = mask.trailing_zeros() as u64;
+            self.pos = mask & (mask - 1);
+            return Some(Word::from_bits((self.lo as u64) | idx));
+        }
         let i = self.pos;
         self.pos += 1;
-        Some(if self.words.is_null() {
-            Word::small(self.lo + i as i64).expect("a small integer")
-        } else {
-            // SAFETY: `words` holds `n` words of a store entry, which lives as long as `'s`.
-            unsafe { *self.words.add(i) }
-        })
+        Some(Word::small(self.lo + i as i64).expect("a small integer"))
     }
 }
 
@@ -422,7 +465,7 @@ impl<'c, 's> Vm<'c, 's> {
     /// `Split`: whether this worker runs the iteration of loop `it` that starts, when `init`
     /// is split among workers; it runs every one otherwise.
     fn split(&mut self, it: u32, nested: bool) -> Enter {
-        let n = self.iters[it as usize].n;
+        let n = self.iters[it as usize].total_len();
         match &mut self.split {
             Some(split) => split.enter(n, nested),
             None => Enter::Run,
@@ -483,7 +526,7 @@ impl<'c, 's> Vm<'c, 's> {
             }
             _ => {
                 let set = if inclusive { heap.range(lo, hi)? } else { heap.range_excl(lo, hi)? };
-                Iter::slice(heap.store.words(set))
+                Iter::from_collection(heap.store, set)
             }
         };
         self.iters[it as usize] = iter;
@@ -711,9 +754,11 @@ impl<'c, 's> Vm<'c, 's> {
 
     fn store_map_at(&mut self, heap: &mut Heap<'s>, field: u32, keys: Word, vals: Word, idx: Word) {
         let (slots, domain) = self.map_field(field);
-        let ks = heap.store.words(keys);
+        let mut kbuf = [Word::FALSE; 56];
+        let ks = crate::rt::set_words(heap.store, keys, &mut kbuf);
         if ks == domain.keys.as_slice() {
-            let vs = heap.store.words(vals);
+            let mut vbuf = [Word::FALSE; 56];
+            let vs = crate::rt::set_words(heap.store, vals, &mut vbuf);
             let base = vs.len() as u64;
             let mut rem = heap.as_int(idx) as u64;
             for i in (0..ks.len()).rev() {
@@ -858,8 +903,8 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::Fail { message } => return Err(self.fail(message).at(code.spans[at])),
                 Inst::IterStart { it, src } => {
                     self.epochs[it as usize] += 1;
-                    let words = heap.store.words(self.regs[src as usize]);
-                    self.iters[it as usize] = Iter::slice(words);
+                    let w = self.regs[src as usize];
+                    self.iters[it as usize] = Iter::from_collection(heap.store, w);
                 }
                 Inst::IterRange { it, lo, hi, inclusive } => {
                     let (lo, hi) = (self.regs[lo as usize], self.regs[hi as usize]);

@@ -103,7 +103,33 @@ fn cmp_slow(store: &Store, a: Word, b: Word, ta: Tag, tb: Tag) -> Ordering {
             }
             cmp_all(store, xa, xb)
         }
-        (Tag::Set, Tag::Set) | (Tag::Seq, Tag::Seq) | (Tag::Map, Tag::Map) => {
+        (
+            Tag::Set | Tag::SmallIntSet | Tag::SmallAtomSet | Tag::SmallCtorSet,
+            Tag::Set | Tag::SmallIntSet | Tag::SmallAtomSet | Tag::SmallCtorSet,
+        ) => {
+            // Fast O(1) comparison for same-domain unboxed bitsets (proved in
+            // `TypedTLA.bitset_lex_order_iff`): shorter first, then lowest differing bit.
+            if let (Some((ma, ba, _)), Some((mb, bb, _))) =
+                (a.small_set_parts(), b.small_set_parts())
+                && ba == bb
+            {
+                let ord = ma.count_ones().cmp(&mb.count_ones());
+                if ord.is_ne() {
+                    return ord;
+                }
+                let diff = ma ^ mb;
+                if diff == 0 {
+                    return Ordering::Equal;
+                }
+                let lsb = diff & diff.wrapping_neg();
+                return if (ma & lsb) != 0 { Ordering::Less } else { Ordering::Greater };
+            }
+            let (mut ba, mut bb) = ([Word::FALSE; 56], [Word::FALSE; 56]);
+            let x = a.unpack_small_set(&mut ba).unwrap_or_else(|| store.words(a));
+            let y = b.unpack_small_set(&mut bb).unwrap_or_else(|| store.words(b));
+            x.len().cmp(&y.len()).then_with(|| cmp_all(store, x, y))
+        }
+        (Tag::Seq, Tag::Seq) | (Tag::Map, Tag::Map) => {
             let (x, y) = (store.words(a), store.words(b));
             x.len().cmp(&y.len()).then_with(|| cmp_all(store, x, y))
         }

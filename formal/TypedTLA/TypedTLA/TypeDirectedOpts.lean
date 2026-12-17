@@ -585,6 +585,145 @@ theorem bitset_card_eq : ∀ (n m : Nat), (bitsetElems n m).length = popcountN n
       · have hm0 : m % 2 = 0 := by omega
         simp [hm0, ih]
 
+/-- Strict lexicographic order on ascending `List Nat`. -/
+def listLexLt : List Nat → List Nat → Prop
+  | [], _ :: _ => True
+  | x :: xs, y :: ys => x < y ∨ (x = y ∧ listLexLt xs ys)
+  | _, [] => False
+
+/-- Bitwise order predicate mirroring `(ma ^ mb)` lowest differing bit:
+    returns `true` iff at the least bit position `i < n` where `a` and `b` differ,
+    `a` has bit `1` and `b` has bit `0`. -/
+def bitsetFirstDiffInA : Nat → Nat → Nat → Bool
+  | 0, _, _ => false
+  | n + 1, a, b =>
+      if a % 2 ≠ b % 2 then
+        a % 2 = 1
+      else
+        bitsetFirstDiffInA n (a / 2) (b / 2)
+
+private theorem listLexLt_map_succ (xs ys : List Nat) :
+    listLexLt (xs.map (· + 1)) (ys.map (· + 1)) ↔ listLexLt xs ys := by
+  induction xs generalizing ys with
+  | nil =>
+      cases ys <;> simp [listLexLt]
+  | cons x xs ih =>
+      cases ys with
+      | nil => simp [listLexLt]
+      | cons y ys =>
+          simp only [List.map_cons, listLexLt]
+          constructor
+          · rintro (h | ⟨h1, h2⟩)
+            · left; omega
+            · right; exact ⟨by omega, (ih ys).mp h2⟩
+          · rintro (h | ⟨h1, h2⟩)
+            · left; omega
+            · right; exact ⟨by omega, (ih ys).mpr h2⟩
+
+private theorem bitsetElems_map_succ_pos (n m : Nat) :
+    ∀ x ∈ (bitsetElems n m).map (· + 1), 0 < x := by
+  intro x hx
+  rcases List.mem_map.mp hx with ⟨y, _, rfl⟩
+  omega
+
+/-- Soundness of the O(1) `(ma ^ mb)` lowest-differing-bit lexicographic comparator
+    for equal-cardinality bitsets: for any two `n`-bit masks with equal popcount,
+    canonical element-by-element `<` holds iff the least differing bit is set in `a`. -/
+theorem bitset_lex_order_iff :
+    ∀ (n a b : Nat),
+      popcountN n a = popcountN n b →
+      (listLexLt (bitsetElems n a) (bitsetElems n b) ↔ bitsetFirstDiffInA n a b = true)
+  | 0, _, _, _ => by simp [bitsetElems, listLexLt, bitsetFirstDiffInA]
+  | n + 1, a, b, hcard => by
+      simp only [popcountN] at hcard
+      simp only [bitsetElems, bitsetFirstDiffInA]
+      have ha : a % 2 < 2 := Nat.mod_lt a (by decide)
+      have hb : b % 2 < 2 := Nat.mod_lt b (by decide)
+      by_cases ha1 : a % 2 = 1 <;> by_cases hb1 : b % 2 = 1
+      · -- Both contain 0: drop 0 and recurse on shifted tails.
+        have htail : popcountN n (a / 2) = popcountN n (b / 2) := by omega
+        rw [ha1, hb1]
+        simp only [ite_true, ne_eq, not_true_eq_false, ite_false, listLexLt, Nat.lt_irrefl,
+          false_or, true_and]
+        rw [listLexLt_map_succ]
+        exact bitset_lex_order_iff n (a / 2) (b / 2) htail
+      · -- `a` contains 0, `b` does not; equal cardinality forces `b`'s tail non-empty with head > 0.
+        have hb0 : b % 2 = 0 := by omega
+        have hblen : 0 < ((bitsetElems n (b / 2)).map (· + 1)).length := by
+          rw [List.length_map, bitset_card_eq]
+          omega
+        rw [ha1, hb0]
+        simp only [ite_true, ne_eq, Nat.one_ne_zero, not_false_eq_true, decide_true,
+          Nat.zero_ne_one, ite_false]
+        cases hcons : (bitsetElems n (b / 2)).map (· + 1) with
+        | nil => simp [hcons] at hblen
+        | cons y ys =>
+            have hy : 0 < y := bitsetElems_map_succ_pos n (b / 2) y (by rw [hcons]; simp)
+            simp [listLexLt, hy]
+      · -- `b` contains 0, `a` does not; equal cardinality forces `a`'s tail non-empty with head > 0.
+        have ha0 : a % 2 = 0 := by omega
+        have halen : 0 < ((bitsetElems n (a / 2)).map (· + 1)).length := by
+          rw [List.length_map, bitset_card_eq]
+          omega
+        rw [ha0, hb1]
+        simp only [ite_true, ne_eq, Nat.zero_ne_one, not_false_eq_true, decide_false,
+          ite_false, Bool.false_eq_true, iff_false]
+        cases hcons : (bitsetElems n (a / 2)).map (· + 1) with
+        | nil => simp [hcons] at halen
+        | cons x xs =>
+            have hx : 0 < x := bitsetElems_map_succ_pos n (a / 2) x (by rw [hcons]; simp)
+            simp only [listLexLt]
+            rintro (h | ⟨h, _⟩) <;> omega
+      · -- Neither contains 0: recurse on shifted tails.
+        have ha0 : a % 2 = 0 := by omega
+        have hb0 : b % 2 = 0 := by omega
+        have htail : popcountN n (a / 2) = popcountN n (b / 2) := by omega
+        rw [ha0, hb0]
+        simp only [Nat.zero_ne_one, ite_false, ne_eq, not_true_eq_false]
+        rw [listLexLt_map_succ]
+        exact bitset_lex_order_iff n (a / 2) (b / 2) htail
+
+/-- Universal empty set word `Word::EMPTY_SET = 16 <<< 56`. -/
+def EMPTY_SET_WORD : Nat := 16 * 2 ^ 56
+
+/-- Canonical encoding of a named small bitset (`SmallAtomSet` / `SmallCtorSet`):
+    mask 0 maps to `EMPTY_SET_WORD`; non-zero mask maps to `hdr + mask` where
+    `hdr` occupies bits 32..63. -/
+def encodeNamedSmallSet (hdr mask : Nat) : Nat :=
+  if mask = 0 then EMPTY_SET_WORD else hdr + mask
+
+/-- Low 32 bits of `encodeNamedSmallSet (hdr_hi * 2^32) mask` equal `mask` uniformly
+    for both `EMPTY_SET_WORD` and non-empty sets without branching on emptiness. -/
+theorem encodeNamedSmallSet_low32 (hdr_hi mask : Nat) (hm : mask < 2 ^ 32) :
+    encodeNamedSmallSet (hdr_hi * 2 ^ 32) mask % 2 ^ 32 = mask := by
+  unfold encodeNamedSmallSet EMPTY_SET_WORD
+  split
+  · next h0 =>
+    subst h0
+    have : 16 * 2 ^ 56 = (16 * 2 ^ 24) * 2 ^ 32 := by decide
+    rw [this, Nat.mul_mod_left]
+  · rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hm]
+
+/-- Branchless membership test on `encodeNamedSmallSet`: testing bit `d < 32` of the
+    encoded word agrees with `mask.testBit d` even when `mask = 0` (`EMPTY_SET_WORD`). -/
+theorem encodeNamedSmallSet_testBit (hdr_hi mask d : Nat) (hm : mask < 2 ^ 32) (hd : d < 32) :
+    (encodeNamedSmallSet (hdr_hi * 2 ^ 32) mask).testBit d = mask.testBit d := by
+  have h1 : (encodeNamedSmallSet (hdr_hi * 2 ^ 32) mask % 2 ^ 32).testBit d =
+      (encodeNamedSmallSet (hdr_hi * 2 ^ 32) mask).testBit d := by
+    rw [Nat.testBit_mod_two_pow]
+    simp [hd]
+  rw [← h1, encodeNamedSmallSet_low32 hdr_hi mask hm]
+
+/-- Contiguous word-step iteration: for aligned `base = base_hi * 2^32` and
+    `first + i < 2^32`, `(base + first) + i = base + (first + i)` with zero carry into `base`. -/
+theorem contiguous_word_step_exact (base_hi first i : Nat) (h : first + i < 2 ^ 32) :
+    (base_hi * 2 ^ 32 + first) + i = base_hi * 2 ^ 32 + (first + i) ∧
+    ((base_hi * 2 ^ 32 + first) + i) % 2 ^ 32 = first + i := by
+  constructor
+  · omega
+  · rw [Nat.add_assoc, Nat.add_comm (base_hi * 2 ^ 32), Nat.add_mul_mod_self_right,
+        Nat.mod_eq_of_lt h]
+
 /-! ### Part 8: Inline-62 Recording BFS Deferred Slot Resolution (`spock_gpu`) -/
 
 /-- Edge destination written during lock-free inline-62 recording:

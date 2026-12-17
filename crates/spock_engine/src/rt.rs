@@ -15,6 +15,24 @@ use crate::{
     word::{Tag, Word},
 };
 
+/// Returns the canonical sorted elements of set `w` without heap allocation:
+/// unpacks unboxed `SmallIntSet`/`SmallAtomSet`/`SmallCtorSet` words into `buf`,
+/// and borrows heap `Tag::Set` slices directly from `store`.
+#[inline]
+pub(crate) fn set_words<'a>(store: &'a Store, w: Word, buf: &'a mut [Word; 56]) -> &'a [Word] {
+    if w.is_small_set() { w.unpack_small_set(buf).unwrap() } else { store.words(w) }
+}
+
+/// Returns the cardinality of set `w` in O(1) for both unboxed small sets and heap sets.
+#[inline]
+pub(crate) fn set_len(store: &Store, w: Word) -> usize {
+    if let Some((mask, _, _)) = w.small_set_parts() {
+        mask.count_ones() as usize
+    } else {
+        store.words(w).len()
+    }
+}
+
 /// Why evaluating compiled code failed, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
@@ -137,7 +155,8 @@ fn search_immediate<T>(
                 _ if item.tag() == key.tag()
                     && !item.is_compound()
                     && item.tag() != Tag::Int
-                    && item.tag() != Tag::SmallRat =>
+                    && item.tag() != Tag::SmallRat
+                    && !item.is_small_set() =>
                 {
                     item.raw().cmp(&key.raw())
                 }
@@ -190,7 +209,11 @@ impl<'s> Heap<'s> {
 
     /// Interns the scratch buffer's words, keeping the buffer for the next use.
     fn intern_scratch(&mut self, kind: Kind, words: Vec<Word>) -> Word {
-        let w = self.writer.intern(kind, &words);
+        let w = if kind == Kind::Set {
+            Word::try_small_set(&words).unwrap_or_else(|| self.writer.intern(Kind::Set, &words))
+        } else {
+            self.writer.intern(kind, &words)
+        };
         self.scratch = words;
         w
     }
@@ -281,6 +304,9 @@ impl<'s> Heap<'s> {
 
     /// The set of `elements`, which this sorts and dedups.
     pub fn set(&mut self, elements: &mut Vec<Word>) -> Word {
+        if let Some(w) = Word::try_small_set(elements) {
+            return w;
+        }
         self.distinct(elements);
         self.writer.intern(Kind::Set, elements)
     }
@@ -338,10 +364,14 @@ impl<'s> Heap<'s> {
     /// The set of `elements`, already sorted and without duplicates.
     pub fn set_sorted(&mut self, elements: &[Word]) -> Word {
         debug_assert!(elements.is_sorted_by(|a, b| self.cmp(*a, *b).is_lt()));
-        self.writer.intern(Kind::Set, elements)
+        Word::try_small_set(elements).unwrap_or_else(|| self.writer.intern(Kind::Set, elements))
     }
 
+    #[inline]
     pub fn contains(&self, s: Word, x: Word) -> bool {
+        if s.is_small_set() {
+            return s.small_set_contains(x);
+        }
         let store = self.store;
         let elements = store.words(s);
         if guess(elements, x, |e| *e).is_some() {
@@ -355,11 +385,19 @@ impl<'s> Heap<'s> {
 
     /// Whether every element of `a` is in `b`.
     pub fn subset(&self, a: Word, b: Word) -> bool {
-        if a == b {
+        if a == b || a == Word::EMPTY_SET {
             return true;
         }
+        if b == Word::EMPTY_SET {
+            return false;
+        }
+        if let (Some((ma, ba, _)), Some((mb, bb, _))) = (a.small_set_parts(), b.small_set_parts()) {
+            return ba == bb && (ma & mb) == ma;
+        }
         let store = self.store;
-        let (x, y) = (store.words(a), store.words(b));
+        let (mut buf_a, mut buf_b) = ([Word::FALSE; 56], [Word::FALSE; 56]);
+        let x = set_words(store, a, &mut buf_a);
+        let y = set_words(store, b, &mut buf_b);
         if x.len() > y.len() {
             return false;
         }
@@ -382,16 +420,16 @@ impl<'s> Heap<'s> {
         true
     }
 
-    /// Where `x` is among the set `s`'s elements, or (with `Position::Insert`) where it would go.
+    /// Where `x` is among the heap set `s`'s elements, or (with `Position::Insert`) where it
+    /// would go.
     #[inline]
-    fn search_set(
+    fn search_set_slice(
         &self,
-        s: Word,
+        elements: &[Word],
         x: Word,
         position: Position,
     ) -> std::result::Result<usize, usize> {
         let store = self.store;
-        let elements = store.words(s);
         if let Some(i) = guess(elements, x, |e| *e) {
             return Ok(i);
         }
@@ -403,11 +441,29 @@ impl<'s> Heap<'s> {
 
     /// The set `s` with the element `x`, `s | {x}`, without building `{x}` or merging.
     pub fn with_element(&mut self, s: Word, x: Word) -> Word {
-        let elements = self.store.words(s);
-        if elements.is_empty() {
-            return self.writer.intern(Kind::Set, &[x]);
+        if s == Word::EMPTY_SET {
+            return Word::try_small_set(&[x])
+                .unwrap_or_else(|| self.writer.intern(Kind::Set, &[x]));
         }
-        let Err(i) = self.search_set(s, x, Position::Insert) else {
+        if let Some((_, base, limit)) = s.small_set_parts() {
+            let d = x.raw() ^ base;
+            if d < limit {
+                return Word::from_bits(s.raw() | (1u64 << d));
+            }
+            // Element falls outside the small bitset domain: unpack and spill to heap set.
+            let mut buf = [Word::FALSE; 56];
+            let elements = s.unpack_small_set(&mut buf).unwrap();
+            let Err(i) = self.search_set_slice(elements, x, Position::Insert) else {
+                return s;
+            };
+            let mut out = self.take_scratch();
+            out.extend_from_slice(&elements[..i]);
+            out.push(x);
+            out.extend_from_slice(&elements[i..]);
+            return self.intern_scratch(Kind::Set, out);
+        }
+        let elements = self.store.words(s);
+        let Err(i) = self.search_set_slice(elements, x, Position::Insert) else {
             return s;
         };
         let n = elements.len();
@@ -416,7 +472,7 @@ impl<'s> Heap<'s> {
             buf[..i].copy_from_slice(&elements[..i]);
             buf[i] = x;
             buf[i + 1..=n].copy_from_slice(&elements[i..]);
-            return self.writer.intern(Kind::Set, &buf[..=n]);
+            return self.set_sorted(&buf[..=n]);
         }
         let mut out = self.take_scratch();
         out.extend_from_slice(&elements[..i]);
@@ -427,19 +483,34 @@ impl<'s> Heap<'s> {
 
     /// The set `s` without the element `x`, `s - {x}`.
     pub fn without_element(&mut self, s: Word, x: Word) -> Word {
-        let Ok(i) = self.search_set(s, x, Position::Found) else {
+        if let Some((mask, base, limit)) = s.small_set_parts() {
+            let d = x.raw() ^ base;
+            if d >= limit {
+                return s;
+            }
+            let next = mask & !(1u64 << d);
+            if next == mask {
+                return s;
+            }
+            return if next == 0 {
+                Word::EMPTY_SET
+            } else {
+                Word::from_bits((s.raw() & !mask) | next)
+            };
+        }
+        let elements = self.store.words(s);
+        let Ok(i) = self.search_set_slice(elements, x, Position::Found) else {
             return s;
         };
-        let elements = self.store.words(s);
         let n = elements.len();
         if n == 1 {
-            return self.writer.intern(Kind::Set, &[]);
+            return Word::EMPTY_SET;
         }
         if n <= 16 {
             let mut buf = [Word::FALSE; 16];
             buf[..i].copy_from_slice(&elements[..i]);
             buf[i..n - 1].copy_from_slice(&elements[i + 1..]);
-            return self.writer.intern(Kind::Set, &buf[..n - 1]);
+            return self.set_sorted(&buf[..n - 1]);
         }
         let mut out = self.take_scratch();
         out.extend_from_slice(&elements[..i]);
@@ -451,23 +522,37 @@ impl<'s> Heap<'s> {
         if a == b {
             return match op {
                 SetOp::Union | SetOp::Intersect => a,
-                SetOp::Diff => self.set_sorted(&[]),
+                SetOp::Diff => Word::EMPTY_SET,
             };
         }
-        let store = self.store;
-        let (x, y) = (store.words(a), store.words(b));
-        if x.is_empty() {
+        if a == Word::EMPTY_SET {
             return match op {
                 SetOp::Union => b,
-                SetOp::Intersect | SetOp::Diff => a,
+                SetOp::Intersect | SetOp::Diff => Word::EMPTY_SET,
             };
         }
-        if y.is_empty() {
+        if b == Word::EMPTY_SET {
             return match op {
                 SetOp::Union | SetOp::Diff => a,
-                SetOp::Intersect => b,
+                SetOp::Intersect => Word::EMPTY_SET,
             };
         }
+        // O(1) bitwise fast path for same-domain unboxed small sets (proved in
+        // `TypedTLA.bitset_mem_{union,inter,diff}`).
+        if let (Some((ma, ba, _)), Some((mb, bb, _))) = (a.small_set_parts(), b.small_set_parts())
+            && ba == bb
+        {
+            let m = match op {
+                SetOp::Union => ma | mb,
+                SetOp::Intersect => ma & mb,
+                SetOp::Diff => ma & !mb,
+            };
+            return if m == 0 { Word::EMPTY_SET } else { Word::from_bits((a.raw() & !ma) | m) };
+        }
+        let store = self.store;
+        let (mut buf_a, mut buf_b) = ([Word::FALSE; 56], [Word::FALSE; 56]);
+        let x = set_words(store, a, &mut buf_a);
+        let y = set_words(store, b, &mut buf_b);
         if x.len() + y.len() <= 16 {
             let mut buf = [Word::FALSE; 16];
             let mut len = 0usize;
@@ -508,7 +593,7 @@ impl<'s> Heap<'s> {
                 buf[len..len + tail.len()].copy_from_slice(tail);
                 len += tail.len();
             }
-            return self.writer.intern(Kind::Set, &buf[..len]);
+            return self.set_sorted(&buf[..len]);
         }
         let mut out = self.take_scratch();
         let (mut i, mut j) = (0, 0);
@@ -546,10 +631,15 @@ impl<'s> Heap<'s> {
 
     /// The union of a set of sets.
     pub fn union_all(&mut self, s: Word) -> Word {
+        if s == Word::EMPTY_SET {
+            return Word::EMPTY_SET;
+        }
         let store = self.store;
+        let outer = store.words(s);
         let mut out = self.take_scratch();
-        for &t in store.words(s) {
-            out.extend_from_slice(store.words(t));
+        let mut buf = [Word::FALSE; 56];
+        for &t in outer {
+            out.extend_from_slice(set_words(store, t, &mut buf));
         }
         self.distinct(&mut out);
         self.intern_scratch(Kind::Set, out)
@@ -558,7 +648,8 @@ impl<'s> Heap<'s> {
     /// Every subset of `s`.
     pub fn subsets(&mut self, s: Word) -> Result<Word> {
         let store = self.store;
-        let elements = store.words(s);
+        let mut buf = [Word::FALSE; 56];
+        let elements = set_words(store, s, &mut buf);
         if elements.len() > MAX_SUBSETS_OF {
             return err(format!(
                 "the subsets of a set of {} elements are more than spock builds (2^{MAX_SUBSETS_OF})",
@@ -580,7 +671,7 @@ impl<'s> Heap<'s> {
     /// Capped at 2^54 so every subset index fits in a small integer word and binomial
     /// coefficients `C(n, k)` never overflow `u64`.
     pub fn subsets_count(&self, s: Word) -> Result<usize> {
-        let n = self.store.words(s).len();
+        let n = set_len(self.store, s);
         if n > 54 || (1u64 << n) > usize::MAX as u64 {
             return err(format!(
                 "the subsets of a set of {n} elements are more than spock builds (2^{MAX_SUBSETS_OF})"
@@ -592,7 +683,7 @@ impl<'s> Heap<'s> {
     /// How many elements `s.subsets()` has, without building it, enforcing the same build
     /// limit as [`Heap::subsets`].
     pub fn subsets_len(&mut self, s: Word) -> Result<Word> {
-        let n = self.store.words(s).len();
+        let n = set_len(self.store, s);
         if n > MAX_SUBSETS_OF {
             return err(format!(
                 "the subsets of a set of {n} elements are more than spock builds (2^{MAX_SUBSETS_OF})"
@@ -605,7 +696,8 @@ impl<'s> Heap<'s> {
     /// lexicographical), matching `self.subsets(s)[idx]` without building the powerset.
     pub fn subset_at(&mut self, s: Word, idx: Word) -> Word {
         let store = self.store;
-        let elements = store.words(s);
+        let mut buf = [Word::FALSE; 56];
+        let elements = set_words(store, s, &mut buf);
         let n = elements.len();
         let mut rem = self.as_int(idx) as u64;
         let mut k = 0usize;
@@ -657,8 +749,13 @@ impl<'s> Heap<'s> {
     /// The set `lo..=hi`.
     pub fn range(&mut self, lo: Word, hi: Word) -> Result<Word> {
         let (lo, hi) = (self.as_int(lo), self.as_int(hi));
-        if Self::range_count(lo, hi, true)? == 0 {
-            return Ok(self.set_sorted(&[]));
+        let count = Self::range_count(lo, hi, true)?;
+        if count == 0 {
+            return Ok(Word::EMPTY_SET);
+        }
+        if lo >= 0 && hi < 56 {
+            let mask = ((1u64 << count) - 1) << (lo as u32);
+            return Ok(Word::small_int_set(mask));
         }
         let mut out = self.take_scratch();
         for k in lo..=hi {
@@ -671,8 +768,13 @@ impl<'s> Heap<'s> {
     /// The set `lo..hi`. Empty whenever `hi <= lo` (including `hi == i64::MIN`).
     pub fn range_excl(&mut self, lo: Word, hi: Word) -> Result<Word> {
         let (lo, hi) = (self.as_int(lo), self.as_int(hi));
-        if Self::range_count(lo, hi, false)? == 0 {
-            return Ok(self.set_sorted(&[]));
+        let count = Self::range_count(lo, hi, false)?;
+        if count == 0 {
+            return Ok(Word::EMPTY_SET);
+        }
+        if lo >= 0 && hi <= 56 {
+            let mask = ((1u64 << count) - 1) << (lo as u32);
+            return Ok(Word::small_int_set(mask));
         }
         let mut out = self.take_scratch();
         for k in lo..hi {
@@ -683,6 +785,13 @@ impl<'s> Heap<'s> {
     }
 
     pub fn min(&self, s: Word) -> Result<Word> {
+        if let Some((mask, base, _)) = s.small_set_parts() {
+            return if mask == 0 {
+                err("min of an empty set")
+            } else {
+                Ok(Word::from_bits(base | (mask.trailing_zeros() as u64)))
+            };
+        }
         match self.store.words(s).first() {
             Some(w) => Ok(*w),
             None => err("min of an empty set"),
@@ -690,6 +799,13 @@ impl<'s> Heap<'s> {
     }
 
     pub fn max(&self, s: Word) -> Result<Word> {
+        if let Some((mask, base, _)) = s.small_set_parts() {
+            return if mask == 0 {
+                err("max of an empty set")
+            } else {
+                Ok(Word::from_bits(base | ((63 - mask.leading_zeros()) as u64)))
+            };
+        }
         match self.store.words(s).last() {
             Some(w) => Ok(*w),
             None => err("max of an empty set"),
@@ -698,6 +814,9 @@ impl<'s> Heap<'s> {
 
     /// The number of elements of a set or a sequence, or of keys of a map.
     pub fn len(&mut self, w: Word) -> Word {
+        if let Some((mask, _, _)) = w.small_set_parts() {
+            return self.int(mask.count_ones() as i64);
+        }
         let n = self.store.words(w).len();
         let n = if w.tag() == Tag::Map { n / 2 } else { n };
         self.int(n as i64)
@@ -706,7 +825,8 @@ impl<'s> Heap<'s> {
     /// Every map whose keys are exactly `keys` and whose values are in `values`.
     pub fn maps(&mut self, keys: Word, values: Word) -> Result<Word> {
         let store = self.store;
-        let (ks, vs) = (store.words(keys), store.words(values));
+        let (mut kbuf, mut vbuf) = ([Word::FALSE; 56], [Word::FALSE; 56]);
+        let (ks, vs) = (set_words(store, keys, &mut kbuf), set_words(store, values, &mut vbuf));
         let count = (vs.len() as f64).powi(ks.len() as i32);
         if count > MAX_ELEMENTS as f64 {
             return err("there are more such maps than spock builds");
@@ -743,7 +863,7 @@ impl<'s> Heap<'s> {
     /// How many maps `maps(keys, values)` has, for streaming iteration without building the
     /// set. Capped at [`crate::word::SMALL_MAX`] so every index fits in a small integer word.
     pub fn maps_count(&self, keys: Word, values: Word) -> Result<usize> {
-        let (ks, vs) = (self.store.words(keys).len(), self.store.words(values).len());
+        let (ks, vs) = (set_len(self.store, keys), set_len(self.store, values));
         if ks == 0 {
             return Ok(1);
         }
@@ -767,7 +887,7 @@ impl<'s> Heap<'s> {
     /// How many elements `maps(keys, values)` has, without building it, enforcing the same
     /// build limit as [`Heap::maps`].
     pub fn maps_len(&mut self, keys: Word, values: Word) -> Result<Word> {
-        let (ks, vs) = (self.store.words(keys).len(), self.store.words(values).len());
+        let (ks, vs) = (set_len(self.store, keys), set_len(self.store, values));
         let count = (vs as f64).powi(ks as i32);
         if count > MAX_ELEMENTS as f64 {
             return err("there are more such maps than spock builds");
@@ -786,7 +906,8 @@ impl<'s> Heap<'s> {
     /// turns fastest), matching `self.maps(keys, values)[idx]` without building the set.
     pub fn map_at(&mut self, keys: Word, values: Word, idx: Word) -> Word {
         let store = self.store;
-        let (ks, vs) = (store.words(keys), store.words(values));
+        let (mut kbuf, mut vbuf) = ([Word::FALSE; 56], [Word::FALSE; 56]);
+        let (ks, vs) = (set_words(store, keys, &mut kbuf), set_words(store, values, &mut vbuf));
         let mut out = self.take_scratch();
         out.resize(2 * ks.len(), Word::FALSE);
         let base = vs.len() as u64;
@@ -804,7 +925,8 @@ impl<'s> Heap<'s> {
     pub fn in_maps(&self, m: Word, keys: Word, values: Word) -> bool {
         let store = self.store;
         let pairs = store.words(m).as_chunks::<2>().0;
-        let ks = store.words(keys);
+        let mut kbuf = [Word::FALSE; 56];
+        let ks = set_words(store, keys, &mut kbuf);
         if pairs.len() != ks.len() {
             return false;
         }
@@ -913,7 +1035,7 @@ impl<'s> Heap<'s> {
             for (dst, pair) in buf[..n].iter_mut().zip(words.as_chunks::<2>().0) {
                 *dst = pair[0];
             }
-            return self.writer.intern(Kind::Set, &buf[..n]);
+            return self.set_sorted(&buf[..n]);
         }
         let mut out = self.take_scratch();
         out.extend(words.iter().step_by(2));
@@ -1170,6 +1292,9 @@ impl<'s> Heap<'s> {
     /// uses a 64-bit bitset adjacency matrix + Warshall when `|V| <= 64`, falling back to
     /// exact graph BFS for larger relations.
     pub(crate) fn rel_closure(&mut self, rel: Word) -> Word {
+        if rel == Word::EMPTY_SET {
+            return rel;
+        }
         let pairs = self.store.words(rel);
         if pairs.len() <= 1 {
             return rel;
@@ -1259,10 +1384,11 @@ impl<'s> Heap<'s> {
     /// Fast reflexive-transitive reachability `r*(roots)` over relation `Set<(A, A)>`:
     /// uses bit-parallel `u64` BFS when `|V| <= 64`, falling back to exact BFS otherwise.
     pub(crate) fn rel_reachable(&mut self, rel: Word, roots: Word) -> Word {
-        let root_words = self.store.words(roots);
-        if root_words.is_empty() {
+        if roots == Word::EMPTY_SET || rel == Word::EMPTY_SET {
             return roots;
         }
+        let mut rbuf = [Word::FALSE; 56];
+        let root_words = set_words(self.store, roots, &mut rbuf);
         let pairs = self.store.words(rel);
         if pairs.is_empty() {
             return roots;
@@ -1355,10 +1481,13 @@ impl<'s> Heap<'s> {
 
     /// Linear-time relational composition `lhs.join(rhs)`: `{(a, c) | (a, b) ∈ lhs, (b, c) ∈ rhs}`.
     pub(crate) fn rel_join(&mut self, lhs: Word, rhs: Word) -> Word {
-        let left = self.store.words(lhs);
-        if left.is_empty() {
+        if lhs == Word::EMPTY_SET {
             return lhs;
         }
+        if rhs == Word::EMPTY_SET {
+            return rhs;
+        }
+        let left = self.store.words(lhs);
         let right = self.store.words(rhs);
         if right.is_empty() {
             return rhs;
@@ -1560,6 +1689,72 @@ mod tests {
             assert_eq!(heap.subsets_len(s).unwrap(), int(expected.len() as i32));
             for (i, &sub) in expected.iter().enumerate() {
                 assert_eq!(heap.subset_at(s, int(i as i32)), sub, "n={n}, idx={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_bitset_canonical_uniqueness_and_order_agreement() {
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        // Empty set is universally Word::EMPTY_SET regardless of how it was constructed.
+        let e0 = heap.set(&mut vec![]);
+        let e1 = heap.set_sorted(&[]);
+        let e2 = heap.range_excl(int(5), int(5)).unwrap();
+        let a_one = heap.set(&mut vec![Word::atom(1, 0)]);
+        let e3 = heap.without_element(a_one, Word::atom(1, 0));
+        let c_one = heap.set(&mut vec![Word::ctor(2, 3)]);
+        let e4 = heap.set_op(SetOp::Diff, c_one, c_one);
+        assert_eq!(e0, Word::EMPTY_SET);
+        assert_eq!(e1, Word::EMPTY_SET);
+        assert_eq!(e2, Word::EMPTY_SET);
+        assert_eq!(e3, Word::EMPTY_SET);
+        assert_eq!(e4, Word::EMPTY_SET);
+
+        // Spill-to-heap at boundary 56 and -1, then re-box back to SmallIntSet upon removal!
+        let s = heap.set(&mut vec![int(0), int(55)]);
+        assert_eq!(s.tag(), Tag::SmallIntSet);
+        let spilled = heap.with_element(s, int(56));
+        assert_eq!(spilled.tag(), Tag::Set);
+        assert!(heap.contains(spilled, int(56)));
+        assert_eq!(heap.without_element(spilled, int(56)), s);
+        let spilled_neg = heap.with_element(s, int(-1));
+        assert_eq!(spilled_neg.tag(), Tag::Set);
+        assert_eq!(heap.without_element(spilled_neg, int(-1)), s);
+
+        // Atoms (0..32) and ctors (0..32) pack unboxed; index 32 spills and re-boxes cleanly.
+        let as_small = heap.set(&mut vec![Word::atom(4, 1), Word::atom(4, 31)]);
+        assert_eq!(as_small.tag(), Tag::SmallAtomSet);
+        let as_spill = heap.with_element(as_small, Word::atom(4, 32));
+        assert_eq!(as_spill.tag(), Tag::Set);
+        assert_eq!(heap.without_element(as_spill, Word::atom(4, 32)), as_small);
+
+        let cs_small = heap.set(&mut vec![Word::ctor(7, 0), Word::ctor(7, 31)]);
+        assert_eq!(cs_small.tag(), Tag::SmallCtorSet);
+        let cs_spill = heap.with_element(cs_small, Word::ctor(7, 32));
+        assert_eq!(cs_spill.tag(), Tag::Set);
+        assert_eq!(heap.without_element(cs_spill, Word::ctor(7, 32)), cs_small);
+
+        // Exhaustive order agreement across all 64 subsets of 0..6: unboxed SmallIntSet
+        // ordering matches element-wise (len, lex) ordering of unpacked sorted slices.
+        let sets: Vec<Word> = (0u64..64).map(Word::small_int_set).collect();
+        let mut ba = [Word::FALSE; 56];
+        let mut bb = [Word::FALSE; 56];
+        for &a in &sets {
+            for &b in &sets {
+                let got = cmp(&store, a, b);
+                let xa = a.unpack_small_set(&mut ba).unwrap();
+                let xb = b.unpack_small_set(&mut bb).unwrap();
+                let want = xa.len().cmp(&xb.len()).then_with(|| {
+                    xa.iter()
+                        .zip(xb.iter())
+                        .find_map(|(&u, &v)| {
+                            let o = cmp(&store, u, v);
+                            o.is_ne().then_some(o)
+                        })
+                        .unwrap_or(Ordering::Equal)
+                });
+                assert_eq!(got, want, "a={a:?} b={b:?}");
             }
         }
     }

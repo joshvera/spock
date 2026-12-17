@@ -13,6 +13,54 @@ use crate::{layout::Layout, types::TypeChecks, word::Word};
 
 pub(crate) type Reg = u32;
 
+/// Static representation domain of a collection operand, derived from Spock's static
+/// type system in `compile.rs` and consumed by `vm/native.rs` to eliminate dynamic tag
+/// dispatch and emit branchless bitset or zero-overhead slice code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum SetDom {
+    /// Unknown / generic: fall back to dynamic tag dispatch.
+    #[default]
+    Dynamic,
+    /// `Seq<T>` or `Map<K, V>`: never an unboxed small bitset and never `Word::EMPTY_SET`.
+    NeverBitset,
+    /// `Set<T>` whose elements cannot pack into a small bitset: only `Word::EMPTY_SET` is
+    /// unboxed; every non-empty set is a heap `Tag::Set`.
+    EmptyOnly,
+    /// `Set<Int>` / `Set<Nat>` / `Set<Range>`: small iff `tag == Tag::SmallIntSet`.
+    MaybeInt,
+    /// `Set<Atom(ty)>` with `|atoms| <= 32` and `ty < 2^24`: unconditionally unboxed
+    /// (`SmallAtomSet(ty, mask)` or `Word::EMPTY_SET`), never heap `Tag::Set`.
+    /// Soundness mechanized in `TypedTLA.encodeNamedSmallSet_{low32,testBit}`.
+    AlwaysAtom(u32),
+    /// `Set<Enum(ty)>` (all 0-payload variants, `|variants| <= 32`, `ty < 2^24`):
+    /// unconditionally unboxed (`SmallCtorSet(ty, mask)` or `Word::EMPTY_SET`).
+    AlwaysCtor(u32),
+    /// `Set<Atom(ty)>` with `|atoms| > 32`: may be `SmallAtomSet(ty, _)` or heap `Tag::Set`.
+    MaybeAtom(u32),
+    /// `Set<Enum(ty)>` with `|variants| > 32`: may be `SmallCtorSet(ty, _)` or heap `Tag::Set`.
+    MaybeCtor(u32),
+}
+
+impl SetDom {
+    /// For `AlwaysAtom(ty)` / `AlwaysCtor(ty)` / `MaybeAtom(ty)` / `MaybeCtor(ty)`, returns
+    /// `(elem_base_word, set_hdr_word)` for bits 32..63.
+    #[inline]
+    pub(crate) const fn named_words(self) -> Option<(u64, u64)> {
+        use crate::word::{TAG_SHIFT, Tag};
+        match self {
+            SetDom::AlwaysAtom(ty) | SetDom::MaybeAtom(ty) => Some((
+                ((Tag::Atom as u64) << TAG_SHIFT) | ((ty as u64) << 32),
+                ((Tag::SmallAtomSet as u64) << TAG_SHIFT) | ((ty as u64) << 32),
+            )),
+            SetDom::AlwaysCtor(ty) | SetDom::MaybeCtor(ty) => Some((
+                ((Tag::Ctor as u64) << TAG_SHIFT) | ((ty as u64) << 32),
+                ((Tag::SmallCtorSet as u64) << TAG_SHIFT) | ((ty as u64) << 32),
+            )),
+            _ => None,
+        }
+    }
+}
+
 /// Which state code reads: the current one, or the next one, being built or checked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Src {
@@ -527,6 +575,9 @@ pub(crate) struct Code {
     pub insts: Vec<Inst>,
     /// Where an error at each instruction is reported.
     pub spans: Vec<Span>,
+    /// Static collection-representation hints keyed by instruction PC (only populated for
+    /// non-`Dynamic` set/seq/map operations, consumed by `vm/native.rs`).
+    pub set_doms: std::collections::HashMap<u32, SetDom>,
     pub labels: Vec<u32>,
     pub masks: Vec<Vec<u32>>,
     pub sites: Vec<Site>,
@@ -564,6 +615,12 @@ pub(crate) struct Code {
 }
 
 impl Code {
+    /// Static collection-representation hint for instruction `pc`, or `SetDom::Dynamic`.
+    #[inline]
+    pub(crate) fn set_dom(&self, pc: usize) -> SetDom {
+        self.set_doms.get(&(pc as u32)).copied().unwrap_or(SetDom::Dynamic)
+    }
+
     /// Compiles machine code for this `Code` if `wants_native` is set and not yet compiled.
     pub(crate) fn promote_native(&self, store: &crate::store::Store) -> crate::rt::Result<()> {
         if !self.wants_native || self.native.get().is_some() {

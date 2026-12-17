@@ -725,15 +725,85 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         dst
     }
 
+    /// Static collection representation domain for a collection of IR type `ty`.
+    fn set_dom_of(&self, ty: Ty) -> SetDom {
+        match self.p.ty(ty) {
+            Type::Seq(_) | Type::Map(_, _) => SetDom::NeverBitset,
+            Type::Set(elem) => self.elem_set_dom(*elem),
+            _ => SetDom::Dynamic,
+        }
+    }
+
+    /// Static set representation domain for `Set<elem>`.
+    fn elem_set_dom(&self, elem: Ty) -> SetDom {
+        match self.p.ty(elem) {
+            Type::Int | Type::Nat | Type::Range { .. } => SetDom::MaybeInt,
+            Type::Def(id) => {
+                let ty = id.0;
+                if ty >= (1 << 24) {
+                    return SetDom::EmptyOnly;
+                }
+                match &self.p.def(*id).kind {
+                    TypeDefKind::Atoms(atoms) => {
+                        if atoms.len() <= 32 {
+                            SetDom::AlwaysAtom(ty)
+                        } else {
+                            SetDom::MaybeAtom(ty)
+                        }
+                    }
+                    TypeDefKind::Variant(ctors) => {
+                        if ctors.iter().all(|c| c.fields.is_empty()) {
+                            if ctors.len() <= 32 {
+                                SetDom::AlwaysCtor(ty)
+                            } else {
+                                SetDom::MaybeCtor(ty)
+                            }
+                        } else if ctors.iter().any(|c| c.fields.is_empty()) {
+                            // Mixed variant (e.g. `Option<T> = None | Some(T)`): sets containing
+                            // only 0-payload constructors pack into `SmallCtorSet`, while sets
+                            // containing payload constructors use heap `Tag::Set`.
+                            SetDom::MaybeCtor(ty)
+                        } else {
+                            SetDom::EmptyOnly
+                        }
+                    }
+                    TypeDefKind::Struct(_) => SetDom::EmptyOnly,
+                    TypeDefKind::Abstract => SetDom::Dynamic,
+                }
+            }
+            _ => SetDom::EmptyOnly,
+        }
+    }
+
+    /// Annotates the most recently emitted instruction with a non-`Dynamic` `SetDom` hint.
+    fn hint_last(&mut self, dom: SetDom) {
+        if dom != SetDom::Dynamic {
+            let pc = self.code.insts.len() as u32 - 1;
+            self.code.set_doms.insert(pc, dom);
+        }
+    }
+
     fn op1(&mut self, op: Op1, a: Reg) -> Reg {
         let dst = self.reg();
         self.emit(Inst::Op1 { op, dst, a });
         dst
     }
 
+    fn op1_hint(&mut self, op: Op1, a: Reg, dom: SetDom) -> Reg {
+        let dst = self.op1(op, a);
+        self.hint_last(dom);
+        dst
+    }
+
     fn op2(&mut self, op: Op2, a: Reg, b: Reg) -> Reg {
         let dst = self.reg();
         self.emit(Inst::Op2 { op, dst, a, b });
+        dst
+    }
+
+    fn op2_hint(&mut self, op: Op2, a: Reg, b: Reg, dom: SetDom) -> Reg {
+        let dst = self.op2(op, a, b);
+        self.hint_last(dom);
         dst
     }
 
@@ -2525,8 +2595,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let s_reg = self.expr(b, scope)?;
             let dst = self.fresh(Word::bool(true));
             let end = self.label();
+            let s_dom = self.set_dom_of(b.ty);
             for item_r in item_regs {
-                let hit = self.op2(Op2::In, item_r, s_reg);
+                let hit = self.op2_hint(Op2::In, item_r, s_reg, s_dom);
                 let ok = self.label();
                 self.emit(Inst::Test { cond: hit, when: true, to: ok });
                 self.emit(Inst::Const { dst, w: Word::bool(false) });
@@ -2543,7 +2614,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             // `{x} | s`, without building `{x}`: `x` first, so operands are evaluated in order.
             let x = only_element(a).expect("`{x} | s`");
             let (x, s) = (self.expr(x, scope)?, self.expr(b, scope)?);
-            return Ok(self.op2(Op2::With, s, x));
+            let dom = self.set_dom_of(b.ty);
+            return Ok(self.op2_hint(Op2::With, s, x, dom));
         };
         // A chain such as `a || b || c` or `a + b + c` nests down its left side as deep as it
         // is long, deeper than wasm's stack holds in some engines (RFD0011). So down that side
@@ -2576,7 +2648,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
                 AfterLeft::Op2 { op, right } => {
                     let y = self.expr(right, scope)?;
-                    self.op2(op, x, y)
+                    let dom = match op {
+                        Op2::Union | Op2::Intersect | Op2::Diff | Op2::Subset => {
+                            self.set_dom_of(right.ty)
+                        }
+                        Op2::With | Op2::Without => self.elem_set_dom(right.ty),
+                        _ => SetDom::Dynamic,
+                    };
+                    self.op2_hint(op, x, y, dom)
                 }
             };
         }
@@ -2778,7 +2857,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             ExprKind::Builtin(Builtin::Subsets, args) => {
                 let t = self.expr(&args[0], scope)?;
-                Ok(self.op2(Op2::Subset, x_reg, t))
+                let dom = self.set_dom_of(args[0].ty);
+                Ok(self.op2_hint(Op2::Subset, x_reg, t, dom))
             }
             ExprKind::Builtin(Builtin::Maps, args) => {
                 let (keys, vals) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
@@ -2787,8 +2867,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 Ok(dst)
             }
             _ => {
+                let dom = self.set_dom_of(s.ty);
                 let s = self.expr(s, scope)?;
-                Ok(self.op2(Op2::In, x_reg, s))
+                Ok(self.op2_hint(Op2::In, x_reg, s, dom))
             }
         }
     }
@@ -2839,7 +2920,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
         let arg = |i: usize| regs[i];
         Ok(match b {
-            Builtin::Len => self.op1(Op1::Len, arg(0)),
+            Builtin::Len => {
+                let dom = self.set_dom_of(args[0].ty);
+                self.op1_hint(Op1::Len, arg(0), dom)
+            }
             Builtin::Keys => self.op1(Op1::Keys, arg(0)),
             Builtin::HasKey => self.op2(Op2::HasKey, arg(0), arg(1)),
             Builtin::Remove => self.op2(Op2::Remove, arg(0), arg(1)),
@@ -2857,8 +2941,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             Builtin::Elements => self.op1(Op1::Elements, arg(0)),
-            Builtin::Min => self.op1(Op1::Min, arg(0)),
-            Builtin::Max => self.op1(Op1::Max, arg(0)),
+            Builtin::Min => {
+                let dom = self.set_dom_of(args[0].ty);
+                self.op1_hint(Op1::Min, arg(0), dom)
+            }
+            Builtin::Max => {
+                let dom = self.set_dom_of(args[0].ty);
+                self.op1_hint(Op1::Max, arg(0), dom)
+            }
             Builtin::ToNat => self.op1(Op1::ToNat, arg(0)),
             Builtin::BitVec(op) => {
                 let dst = self.reg();
@@ -3317,7 +3407,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Move { dst: acc, src: base_r });
         let it = self.code.iters;
         self.code.iters += 1;
+        let s_dom = self.set_dom_of(args[s_idx].ty);
         self.emit(Inst::IterStart { it, src: s_reg });
+        self.hint_last(s_dom);
         let (top, done) = (self.label(), self.label());
         let elem = self.reg();
         self.place(top);
@@ -3745,6 +3837,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let it = self.code.iters;
                 self.code.iters += 1;
                 self.emit(Inst::IterStart { it, src: seq_r });
+                self.hint_last(SetDom::NeverBitset);
                 let (ltop, ldone) = (self.label(), self.label());
                 let el = self.reg();
                 self.place(ltop);
@@ -4034,7 +4127,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 for x in peeled.into_iter().rev() {
                     skip_vals.push(self.expr(x, scope)?);
                 }
+                let s_dom = self.set_dom_of(set_ref.ty);
                 self.emit(Inst::IterStart { it, src });
+                self.hint_last(s_dom);
                 let (top, done) = (self.label(), self.label());
                 let raw = self.reg();
                 self.place(top);
@@ -4079,14 +4174,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
                 _ => {
                     let src = self.expr(set, scope)?;
+                    let s_dom = self.set_dom_of(set.ty);
                     self.emit(Inst::IterStart { it, src });
+                    self.hint_last(s_dom);
                     Lazy::Direct
                 }
             },
             Domain::Type(ty) => {
                 let w = self.type_values(*ty)?;
                 let src = self.konst(w);
+                let s_dom = self.elem_set_dom(*ty);
                 self.emit(Inst::IterStart { it, src });
+                self.hint_last(s_dom);
                 Lazy::Direct
             }
         };
@@ -4395,7 +4494,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Type::Range { lo, hi } => {
                 let (lo, hi) = (self.consts[lo.index()], self.consts[hi.index()]);
                 let set = self.heap.range(lo, hi).map_err(|e| e.at(self.span))?;
-                self.heap.store.words(set).to_vec()
+                let mut buf = [Word::FALSE; 56];
+                crate::rt::set_words(self.heap.store, set, &mut buf).to_vec()
             }
             Type::Def(id) => match &p.def(*id).kind {
                 TypeDefKind::Atoms(atoms) => {
@@ -4448,7 +4548,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
                 let set = self.heap.set_sorted(&elements);
                 let subsets = self.heap.subsets(set).map_err(|e| e.at(self.span))?;
-                self.heap.store.words(subsets).to_vec()
+                let mut buf = [Word::FALSE; 56];
+                crate::rt::set_words(self.heap.store, subsets, &mut buf).to_vec()
             }
             Type::Map(k, v) => {
                 let (keys, values) = (self.values_of(*k)?, self.values_of(*v)?);

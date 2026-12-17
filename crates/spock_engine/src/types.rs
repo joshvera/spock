@@ -183,7 +183,10 @@ impl TypeChecks {
                 }
             },
             Plan::Fields(fields) => self.all(store, store.words(w), fields),
-            Plan::Elements(plan) => store.words(w).iter().all(|x| self.holds(store, *x, plan)),
+            Plan::Elements(plan) => {
+                let mut buf = [Word::FALSE; 56];
+                crate::rt::set_words(store, w, &mut buf).iter().all(|x| self.holds(store, *x, plan))
+            }
             Plan::Map(keys, values) => {
                 let pairs = store.words(w).as_chunks::<2>().0;
                 let ok = |w: Word, plan: &Option<Box<Plan>>| {

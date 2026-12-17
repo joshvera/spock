@@ -388,6 +388,84 @@ fn leaders(code: &Code, ids: &[u32]) -> Vec<bool> {
     lead
 }
 
+/// Static iterator mode inferred once per iterator slot `0..code.iters` before lowering,
+/// eliminating dynamic mode dispatch inside `IterNext`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IterKind {
+    /// Unknown / mixed: 3-way dispatch (slice / bitset / small-int range).
+    Dynamic,
+    /// Guaranteed heap slice (or empty `pos == n == 0`): zero `words` mode branch.
+    Slice,
+    /// Guaranteed unboxed bitset (`pos` = remaining mask, `lo` = elem_base): zero mode branch.
+    Bitset,
+    /// Compile-time contiguous small set (`pos = 0..n`, `w = lo + pos`, zero memory loads).
+    /// Soundness mechanized in `TypedTLA.contiguous_word_step_exact`.
+    WordStep,
+}
+
+/// Returns `(first_word, count)` when `w` is a non-empty contiguous small bitset.
+fn contiguous_small_set(w: Word) -> Option<(u64, u64)> {
+    let (mask, base, _) = w.small_set_parts()?;
+    if mask == 0 {
+        return None;
+    }
+    let first = mask.trailing_zeros() as u64;
+    let cnt = mask.count_ones() as u64;
+    if cnt < 64 && mask == (((1u64 << cnt) - 1) << first) {
+        Some((base | first, cnt))
+    } else {
+        None
+    }
+}
+
+/// Pre-pass classifying each iterator slot `0..code.iters` from static `SetDom` hints and
+/// compile-time constant sets. Any slot initialized by two incompatible modes falls back to
+/// `IterKind::Dynamic`.
+fn compute_iter_kinds(code: &Code, consts: &std::collections::HashMap<Reg, Word>) -> Vec<IterKind> {
+    let mut kinds: Vec<Option<IterKind>> = vec![None; code.iters as usize];
+    let mut record = |it: u32, kind: IterKind| {
+        let slot = &mut kinds[it as usize];
+        *slot = match *slot {
+            None => Some(kind),
+            Some(prev) if prev == kind => Some(prev),
+            Some(_) => Some(IterKind::Dynamic),
+        };
+    };
+    for (pc, inst) in code.insts.iter().enumerate() {
+        match *inst {
+            Inst::IterStart { it, src } => {
+                let kind = if let Some(&w) = consts.get(&src) {
+                    if let Some((mask, _, _)) = w.small_set_parts() {
+                        if mask == 0 {
+                            IterKind::Slice
+                        } else if contiguous_small_set(w).is_some() {
+                            IterKind::WordStep
+                        } else {
+                            IterKind::Bitset
+                        }
+                    } else {
+                        IterKind::Slice
+                    }
+                } else {
+                    match code.set_dom(pc) {
+                        SetDom::NeverBitset | SetDom::EmptyOnly => IterKind::Slice,
+                        SetDom::AlwaysAtom(_) | SetDom::AlwaysCtor(_) => IterKind::Bitset,
+                        _ => IterKind::Dynamic,
+                    }
+                };
+                record(it, kind);
+            }
+            Inst::IterRange { it, .. }
+            | Inst::IterMaps { it, .. }
+            | Inst::IterSubsets { it, .. } => {
+                record(it, IterKind::Dynamic);
+            }
+            _ => {}
+        }
+    }
+    kinds.into_iter().map(|k| k.unwrap_or(IterKind::Dynamic)).collect()
+}
+
 struct Gen<'f, 'c> {
     b: FunctionBuilder<'f>,
     code: &'c Code,
@@ -411,6 +489,8 @@ struct Gen<'f, 'c> {
     consts: std::collections::HashMap<Reg, Word>,
     /// Where the constants' values are, for code specialized to them.
     store: &'c Store,
+    /// Static iterator mode per iterator slot `0..code.iters`.
+    iter_kinds: Vec<IterKind>,
     mem: Mem,
 }
 
@@ -523,6 +603,8 @@ fn translate(
     let tables = b.ins().load(I64, flags, ctx_v, TABLES);
     let builders = b.ins().load(I64, flags, ctx_v, BUILDERS);
     b.ins().jump(dispatch, &[BlockArg::Value(first)]);
+    let consts: std::collections::HashMap<Reg, Word> = code.consts.iter().copied().collect();
+    let iter_kinds = compute_iter_kinds(code, &consts);
     let mut g = Gen {
         b,
         code,
@@ -541,8 +623,9 @@ fn translate(
         exit,
         dispatch,
         ids: ids.clone(),
-        consts: code.consts.iter().copied().collect(),
+        consts,
         store,
+        iter_kinds,
         mem,
     };
     g.exit_block();
@@ -882,13 +965,156 @@ impl Gen<'_, '_> {
                 return false;
             }
             Inst::IterStart { it, src } => {
-                // As `Iter::slice` of the value's words in the store.
+                // Static-type-specialized iterator initialization:
+                // - compile-time constant sets: WordStep / Bitset / Slice with zero runtime tag work
+                // - Seq / Map (`NeverBitset`): direct `entry(w)`
+                // - Set<Compound> (`EmptyOnly`): single `EMPTY_SET` check, else `entry(w)`
+                // - Set<Atom/Enum <= 32> (`AlwaysAtom`/`AlwaysCtor`): branchless bitset
+                // - `MaybeInt` / `MaybeAtom` / `MaybeCtor` / `Dynamic`: specialized fast path
                 self.next_epoch(it);
-                let w = self.reg(src);
-                let (entry, len) = self.entry(w);
-                let words = self.b.ins().iadd_imm_s(entry, 8);
-                let zero = self.b.ins().iconst(I64, 0);
-                self.start_iter(it, len, words, zero);
+                let flags = self.mem.iters;
+                let iter = self.b.ins().iadd_imm_s(self.iters, i64::from(it) * ITER_SIZE);
+                if let Some(&cw) = self.consts.get(&src) {
+                    if let Some((mask, base, _)) = cw.small_set_parts() {
+                        if mask == 0 {
+                            let zero = self.b.ins().iconst(I64, 0);
+                            self.start_iter(it, zero, zero, zero);
+                        } else if let Some((first_word, cnt)) = contiguous_small_set(cw) {
+                            let n = self.b.ins().iconst(I64, cnt as i64);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            let lo = self.b.ins().iconst(I64, first_word as i64);
+                            self.start_iter(it, n, zero, lo);
+                        } else {
+                            let m = self.b.ins().iconst(I64, mask as i64);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            let sentinel =
+                                self.b.ins().iconst(I64, i64::MIN | i64::from(mask.count_ones()));
+                            let base_v = self.b.ins().iconst(I64, base as i64);
+                            self.b.ins().store(flags, m, iter, ITER_POS);
+                            self.b.ins().store(flags, zero, iter, ITER_N);
+                            self.b.ins().store(flags, sentinel, iter, ITER_WORDS);
+                            self.b.ins().store(flags, base_v, iter, ITER_LO);
+                        }
+                    } else {
+                        let w = self.reg(src);
+                        let (entry, len) = self.entry(w);
+                        let words = self.b.ins().iadd_imm_s(entry, 8);
+                        let zero = self.b.ins().iconst(I64, 0);
+                        self.start_iter(it, len, words, zero);
+                    }
+                } else {
+                    let w = self.reg(src);
+                    match self.code.set_dom(pc) {
+                        SetDom::NeverBitset => {
+                            let (entry, len) = self.entry(w);
+                            let words = self.b.ins().iadd_imm_s(entry, 8);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            self.start_iter(it, len, words, zero);
+                        }
+                        SetDom::EmptyOnly => {
+                            let is_empty = self.b.ins().icmp_imm_u(
+                                IntCC::Equal,
+                                w,
+                                Word::EMPTY_SET.raw() as i64,
+                            );
+                            let (empty_blk, heap_blk, done_blk) = (
+                                self.b.create_block(),
+                                self.b.create_block(),
+                                self.b.create_block(),
+                            );
+                            self.b.ins().brif(is_empty, empty_blk, &[], heap_blk, &[]);
+                            self.b.switch_to_block(empty_blk);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            self.start_iter(it, zero, zero, zero);
+                            self.b.ins().jump(done_blk, &[]);
+                            self.b.switch_to_block(heap_blk);
+                            let (entry, len) = self.entry(w);
+                            let words = self.b.ins().iadd_imm_s(entry, 8);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            self.start_iter(it, len, words, zero);
+                            self.b.ins().jump(done_blk, &[]);
+                            self.b.switch_to_block(done_blk);
+                        }
+                        dom @ (SetDom::AlwaysAtom(_) | SetDom::AlwaysCtor(_)) => {
+                            let (base_c, _) = dom.named_words().unwrap();
+                            let mask = self.b.ins().band_imm_u(w, 0xFFFF_FFFFi64);
+                            let cnt = self.b.ins().popcnt(mask);
+                            let sign_bit = self.b.ins().iconst(I64, i64::MIN);
+                            let sentinel = self.b.ins().bor(sign_bit, cnt);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            let base_v = self.b.ins().iconst(I64, base_c as i64);
+                            self.b.ins().store(flags, mask, iter, ITER_POS);
+                            self.b.ins().store(flags, zero, iter, ITER_N);
+                            self.b.ins().store(flags, sentinel, iter, ITER_WORDS);
+                            self.b.ins().store(flags, base_v, iter, ITER_LO);
+                        }
+                        SetDom::MaybeInt => {
+                            let tag = self.b.ins().ushr_imm_u(w, 56);
+                            let is_small =
+                                self.b.ins().icmp_imm_u(IntCC::Equal, tag, Tag::SmallIntSet as i64);
+                            let (small_blk, heap_blk, done_blk) = (
+                                self.b.create_block(),
+                                self.b.create_block(),
+                                self.b.create_block(),
+                            );
+                            self.b.ins().brif(is_small, small_blk, &[], heap_blk, &[]);
+                            self.b.switch_to_block(small_blk);
+                            let mask = self.b.ins().band_imm_u(w, ((1u64 << 56) - 1) as i64);
+                            let cnt = self.b.ins().popcnt(mask);
+                            let sign_bit = self.b.ins().iconst(I64, i64::MIN);
+                            let sentinel = self.b.ins().bor(sign_bit, cnt);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            let base_v = self.b.ins().iconst(I64, (Tag::Int as i64) << 56);
+                            self.b.ins().store(flags, mask, iter, ITER_POS);
+                            self.b.ins().store(flags, zero, iter, ITER_N);
+                            self.b.ins().store(flags, sentinel, iter, ITER_WORDS);
+                            self.b.ins().store(flags, base_v, iter, ITER_LO);
+                            self.b.ins().jump(done_blk, &[]);
+                            self.b.switch_to_block(heap_blk);
+                            let (entry, len) = self.entry(w);
+                            let words = self.b.ins().iadd_imm_s(entry, 8);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            self.start_iter(it, len, words, zero);
+                            self.b.ins().jump(done_blk, &[]);
+                            self.b.switch_to_block(done_blk);
+                        }
+                        _ => {
+                            let tag = self.b.ins().ushr_imm_u(w, 56);
+                            let is_small = self.b.ins().icmp_imm_u(
+                                IntCC::UnsignedGreaterThanOrEqual,
+                                tag,
+                                Tag::SmallIntSet as i64,
+                            );
+                            let (small_blk, heap_blk, done_blk) = (
+                                self.b.create_block(),
+                                self.b.create_block(),
+                                self.b.create_block(),
+                            );
+                            self.b.ins().brif(is_small, small_blk, &[], heap_blk, &[]);
+
+                            self.b.switch_to_block(small_blk);
+                            let (mask, base, _) = self.small_set_parts(w, tag);
+                            let cnt = self.b.ins().popcnt(mask);
+                            let sign_bit = self.b.ins().iconst(I64, i64::MIN);
+                            let sentinel = self.b.ins().bor(sign_bit, cnt);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            self.b.ins().store(flags, mask, iter, ITER_POS);
+                            self.b.ins().store(flags, zero, iter, ITER_N);
+                            self.b.ins().store(flags, sentinel, iter, ITER_WORDS);
+                            self.b.ins().store(flags, base, iter, ITER_LO);
+                            self.b.ins().jump(done_blk, &[]);
+
+                            self.b.switch_to_block(heap_blk);
+                            let (entry, len) = self.entry(w);
+                            let words = self.b.ins().iadd_imm_s(entry, 8);
+                            let zero = self.b.ins().iconst(I64, 0);
+                            self.start_iter(it, len, words, zero);
+                            self.b.ins().jump(done_blk, &[]);
+
+                            self.b.switch_to_block(done_blk);
+                        }
+                    }
+                }
             }
             Inst::IterRange { it, lo, hi, inclusive } => {
                 // As `Iter::range` when both ends are small integers, and the helper, which
@@ -927,33 +1153,103 @@ impl Gen<'_, '_> {
                 self.fallible(H::IterSubsets, &[it.into(), r(src), at]);
             }
             Inst::IterNext { it, dst, done } => {
-                // The next word of a store entry, or the next small integer.
+                // Static-mode-specialized iterator step: Slice / WordStep / Bitset emit zero
+                // mode branches; Dynamic falls back to the 3-way dispatch.
                 let flags = self.mem.iters;
                 let iter = self.b.ins().iadd_imm_s(self.iters, i64::from(it) * ITER_SIZE);
                 let pos = self.b.ins().load(I64, flags, iter, ITER_POS);
-                let n = self.b.ins().load(I64, flags, iter, ITER_N);
                 let (target, fall) = (self.block(done.0), self.block(pc as u32 + 1));
-                let (step, slice, range) =
-                    (self.b.create_block(), self.b.create_block(), self.b.create_block());
-                let finished = self.b.ins().icmp(IntCC::Equal, pos, n);
-                self.b.ins().brif(finished, target, &[], step, &[]);
-                self.b.switch_to_block(step);
-                let after = self.b.ins().iadd_imm_s(pos, 1);
-                self.b.ins().store(flags, after, iter, ITER_POS);
-                let words = self.b.ins().load(I64, flags, iter, ITER_WORDS);
-                self.b.ins().brif(words, slice, &[], range, &[]);
-                self.b.switch_to_block(slice);
-                let at = self.b.ins().ishl_imm_u(pos, 3);
-                let at = self.b.ins().iadd(words, at);
-                let w = self.b.ins().load(I64, self.mem.store, at, 0);
-                self.set(dst, w);
-                self.b.ins().jump(fall, &[]);
-                self.b.switch_to_block(range);
-                let lo = self.b.ins().load(I64, flags, iter, ITER_LO);
-                let v = self.b.ins().iadd(lo, pos);
-                let w = self.small_word(v);
-                self.set(dst, w);
-                self.b.ins().jump(fall, &[]);
+                match self.iter_kinds[it as usize] {
+                    IterKind::Slice => {
+                        let n = self.b.ins().load(I64, flags, iter, ITER_N);
+                        let step = self.b.create_block();
+                        let finished = self.b.ins().icmp(IntCC::Equal, pos, n);
+                        self.b.ins().brif(finished, target, &[], step, &[]);
+                        self.b.switch_to_block(step);
+                        let after = self.b.ins().iadd_imm_s(pos, 1);
+                        self.b.ins().store(flags, after, iter, ITER_POS);
+                        let words = self.b.ins().load(I64, flags, iter, ITER_WORDS);
+                        let at = self.b.ins().ishl_imm_u(pos, 3);
+                        let at = self.b.ins().iadd(words, at);
+                        let w = self.b.ins().load(I64, self.mem.store, at, 0);
+                        self.set(dst, w);
+                        self.b.ins().jump(fall, &[]);
+                    }
+                    IterKind::WordStep => {
+                        let n = self.b.ins().load(I64, flags, iter, ITER_N);
+                        let step = self.b.create_block();
+                        let finished = self.b.ins().icmp(IntCC::Equal, pos, n);
+                        self.b.ins().brif(finished, target, &[], step, &[]);
+                        self.b.switch_to_block(step);
+                        let after = self.b.ins().iadd_imm_s(pos, 1);
+                        self.b.ins().store(flags, after, iter, ITER_POS);
+                        let lo = self.b.ins().load(I64, flags, iter, ITER_LO);
+                        let w = self.b.ins().iadd(lo, pos);
+                        self.set(dst, w);
+                        self.b.ins().jump(fall, &[]);
+                    }
+                    IterKind::Bitset => {
+                        let step = self.b.create_block();
+                        let finished = self.b.ins().icmp_imm_u(IntCC::Equal, pos, 0);
+                        self.b.ins().brif(finished, target, &[], step, &[]);
+                        self.b.switch_to_block(step);
+                        let idx = self.b.ins().ctz(pos);
+                        let dec = self.b.ins().iadd_imm_s(pos, -1);
+                        let next_mask = self.b.ins().band(pos, dec);
+                        self.b.ins().store(flags, next_mask, iter, ITER_POS);
+                        let base = self.b.ins().load(I64, flags, iter, ITER_LO);
+                        let w = self.b.ins().bor(base, idx);
+                        self.set(dst, w);
+                        self.b.ins().jump(fall, &[]);
+                    }
+                    IterKind::Dynamic => {
+                        let n = self.b.ins().load(I64, flags, iter, ITER_N);
+                        let (step, special, bitset, slice, range) = (
+                            self.b.create_block(),
+                            self.b.create_block(),
+                            self.b.create_block(),
+                            self.b.create_block(),
+                            self.b.create_block(),
+                        );
+                        let finished = self.b.ins().icmp(IntCC::Equal, pos, n);
+                        self.b.ins().brif(finished, target, &[], step, &[]);
+                        self.b.switch_to_block(step);
+                        let words = self.b.ins().load(I64, flags, iter, ITER_WORDS);
+                        let is_slice = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, words, 0);
+                        self.b.ins().brif(is_slice, slice, &[], special, &[]);
+
+                        self.b.switch_to_block(special);
+                        self.b.ins().brif(words, bitset, &[], range, &[]);
+
+                        self.b.switch_to_block(bitset);
+                        let idx = self.b.ins().ctz(pos);
+                        let dec = self.b.ins().iadd_imm_s(pos, -1);
+                        let next_mask = self.b.ins().band(pos, dec);
+                        self.b.ins().store(flags, next_mask, iter, ITER_POS);
+                        let base = self.b.ins().load(I64, flags, iter, ITER_LO);
+                        let w = self.b.ins().bor(base, idx);
+                        self.set(dst, w);
+                        self.b.ins().jump(fall, &[]);
+
+                        self.b.switch_to_block(slice);
+                        let after = self.b.ins().iadd_imm_s(pos, 1);
+                        self.b.ins().store(flags, after, iter, ITER_POS);
+                        let at = self.b.ins().ishl_imm_u(pos, 3);
+                        let at = self.b.ins().iadd(words, at);
+                        let w = self.b.ins().load(I64, self.mem.store, at, 0);
+                        self.set(dst, w);
+                        self.b.ins().jump(fall, &[]);
+
+                        self.b.switch_to_block(range);
+                        let after = self.b.ins().iadd_imm_s(pos, 1);
+                        self.b.ins().store(flags, after, iter, ITER_POS);
+                        let lo = self.b.ins().load(I64, flags, iter, ITER_LO);
+                        let v = self.b.ins().iadd(lo, pos);
+                        let w = self.small_word(v);
+                        self.set(dst, w);
+                        self.b.ins().jump(fall, &[]);
+                    }
+                }
                 return false;
             }
             Inst::Cached { epoch, it, to } => {
@@ -1044,16 +1340,85 @@ impl Gen<'_, '_> {
                 self.joined(done, dst);
             }
             Inst::Op1 { op: Op1::Len, dst, a } => {
-                // The length in the entry's header: a set's or a sequence's elements, or a
-                // map's words, two for each key.
+                // Static-type-specialized cardinality: branchless popcnt for `AlwaysAtom`/`AlwaysCtor`,
+                // zero tag checks for `Seq`/`Map`, single `EMPTY_SET` check for `Set<Compound>`.
                 let w = self.reg(a);
-                let (_, len) = self.entry(w);
-                let tag = self.b.ins().ushr_imm_u(w, 56);
-                let map = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Map as i64);
-                let keys = self.b.ins().ushr_imm_u(len, 1);
-                let n = self.b.ins().select(map, keys, len);
-                let n = self.small_word(n);
-                self.set(dst, n);
+                match self.code.set_dom(pc) {
+                    SetDom::NeverBitset => {
+                        let (_, len) = self.entry(w);
+                        let tag = self.b.ins().ushr_imm_u(w, 56);
+                        let map = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Map as i64);
+                        let keys = self.b.ins().ushr_imm_u(len, 1);
+                        let n = self.b.ins().select(map, keys, len);
+                        let n = self.small_word(n);
+                        self.set(dst, n);
+                    }
+                    SetDom::EmptyOnly => {
+                        let is_empty =
+                            self.b.ins().icmp_imm_u(IntCC::Equal, w, Word::EMPTY_SET.raw() as i64);
+                        let (empty_blk, heap_blk, done) =
+                            (self.b.create_block(), self.b.create_block(), self.join());
+                        self.b.ins().brif(is_empty, empty_blk, &[], heap_blk, &[]);
+                        self.b.switch_to_block(empty_blk);
+                        let z = self.b.ins().iconst(I64, Word::int(0).raw() as i64);
+                        self.give(done, z);
+                        self.b.switch_to_block(heap_blk);
+                        let (_, len) = self.entry(w);
+                        let n = self.small_word(len);
+                        self.give(done, n);
+                        self.joined(done, dst);
+                    }
+                    SetDom::AlwaysAtom(_) | SetDom::AlwaysCtor(_) => {
+                        let mask = self.b.ins().band_imm_u(w, 0xFFFF_FFFFi64);
+                        let n = self.b.ins().popcnt(mask);
+                        let n = self.small_word(n);
+                        self.set(dst, n);
+                    }
+                    SetDom::MaybeInt => {
+                        let tag = self.b.ins().ushr_imm_u(w, 56);
+                        let is_small =
+                            self.b.ins().icmp_imm_u(IntCC::Equal, tag, Tag::SmallIntSet as i64);
+                        let (small_blk, heap_blk, done) =
+                            (self.b.create_block(), self.b.create_block(), self.join());
+                        self.b.ins().brif(is_small, small_blk, &[], heap_blk, &[]);
+                        self.b.switch_to_block(small_blk);
+                        let mask = self.b.ins().band_imm_u(w, ((1u64 << 56) - 1) as i64);
+                        let n = self.b.ins().popcnt(mask);
+                        let n = self.small_word(n);
+                        self.give(done, n);
+                        self.b.switch_to_block(heap_blk);
+                        let (_, len) = self.entry(w);
+                        let n = self.small_word(len);
+                        self.give(done, n);
+                        self.joined(done, dst);
+                    }
+                    _ => {
+                        let tag = self.b.ins().ushr_imm_u(w, 56);
+                        let is_small = self.b.ins().icmp_imm_u(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            tag,
+                            Tag::SmallIntSet as i64,
+                        );
+                        let (small_blk, heap_blk, done) =
+                            (self.b.create_block(), self.b.create_block(), self.join());
+                        self.b.ins().brif(is_small, small_blk, &[], heap_blk, &[]);
+
+                        self.b.switch_to_block(small_blk);
+                        let (mask, _, _) = self.small_set_parts(w, tag);
+                        let n = self.b.ins().popcnt(mask);
+                        let n = self.small_word(n);
+                        self.give(done, n);
+
+                        self.b.switch_to_block(heap_blk);
+                        let (_, len) = self.entry(w);
+                        let map = self.b.ins().icmp_imm_s(IntCC::Equal, tag, Tag::Map as i64);
+                        let keys = self.b.ins().ushr_imm_u(len, 1);
+                        let n = self.b.ins().select(map, keys, len);
+                        let n = self.small_word(n);
+                        self.give(done, n);
+                        self.joined(done, dst);
+                    }
+                }
             }
             Inst::Op1 { op: Op1::CtorOf, dst, a } => {
                 // A constructor's `Ctor` word: the word itself without a payload, the entry's
@@ -1073,20 +1438,59 @@ impl Gen<'_, '_> {
             }
             Inst::Op1 { op: op @ (Op1::Head | Op1::Min | Op1::Max), dst, a } => {
                 let w = self.reg(a);
-                let (entry, len) = self.entry(w);
-                let (fast, slow, done) =
-                    (self.b.create_block(), self.b.create_block(), self.join());
-                let ok = self.b.ins().icmp_imm_u(IntCC::NotEqual, len, 0);
-                self.b.ins().brif(ok, fast, &[], slow, &[]);
-                self.b.switch_to_block(fast);
-                let v = if op == Op1::Max {
-                    let at = self.b.ins().ishl_imm_u(len, 3);
-                    let at = self.b.ins().iadd(entry, at);
-                    self.b.ins().load(I64, self.mem.store, at, 0)
+                let (slow, done) = (self.b.create_block(), self.join());
+                if op != Op1::Head {
+                    let tag = self.b.ins().ushr_imm_u(w, 56);
+                    let is_small = self.b.ins().icmp_imm_u(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        tag,
+                        Tag::SmallIntSet as i64,
+                    );
+                    let (small_blk, small_ok, heap_blk, fast) = (
+                        self.b.create_block(),
+                        self.b.create_block(),
+                        self.b.create_block(),
+                        self.b.create_block(),
+                    );
+                    self.b.ins().brif(is_small, small_blk, &[], heap_blk, &[]);
+
+                    self.b.switch_to_block(small_blk);
+                    let (mask, base, _) = self.small_set_parts(w, tag);
+                    let nonempty = self.b.ins().icmp_imm_u(IntCC::NotEqual, mask, 0);
+                    self.b.ins().brif(nonempty, small_ok, &[], slow, &[]);
+                    self.b.switch_to_block(small_ok);
+                    let idx = if op == Op1::Max {
+                        let lz = self.b.ins().clz(mask);
+                        let c63 = self.b.ins().iconst(I64, 63);
+                        self.b.ins().isub(c63, lz)
+                    } else {
+                        self.b.ins().ctz(mask)
+                    };
+                    let v = self.b.ins().bor(base, idx);
+                    self.give(done, v);
+
+                    self.b.switch_to_block(heap_blk);
+                    let (entry, len) = self.entry(w);
+                    let ok = self.b.ins().icmp_imm_u(IntCC::NotEqual, len, 0);
+                    self.b.ins().brif(ok, fast, &[], slow, &[]);
+                    self.b.switch_to_block(fast);
+                    let v = if op == Op1::Max {
+                        let at = self.b.ins().ishl_imm_u(len, 3);
+                        let at = self.b.ins().iadd(entry, at);
+                        self.b.ins().load(I64, self.mem.store, at, 0)
+                    } else {
+                        self.b.ins().load(I64, self.mem.store, entry, 8)
+                    };
+                    self.give(done, v);
                 } else {
-                    self.b.ins().load(I64, self.mem.store, entry, 8)
-                };
-                self.give(done, v);
+                    let fast = self.b.create_block();
+                    let (entry, len) = self.entry(w);
+                    let ok = self.b.ins().icmp_imm_u(IntCC::NotEqual, len, 0);
+                    self.b.ins().brif(ok, fast, &[], slow, &[]);
+                    self.b.switch_to_block(fast);
+                    let v = self.b.ins().load(I64, self.mem.store, entry, 8);
+                    self.give(done, v);
+                }
                 self.b.switch_to_block(slow);
                 self.fallible(H::Op1, &[op as i64, r(dst), r(a), at]);
                 self.give_back(done, dst);
@@ -1169,33 +1573,275 @@ impl Gen<'_, '_> {
                 self.give_back(done, dst);
                 self.joined(done, dst);
             }
-            Inst::Op2 { op: Op2::In, dst, a, b } => self.member(dst, a, b, at),
+            Inst::Op2 { op: Op2::In, dst, a, b } => self.member(pc, dst, a, b, at),
             Inst::Op2 { op: op @ (Op2::Get | Op2::HasKey), dst, a, b } => {
                 self.lookup(op, dst, a, b, at)
             }
+            Inst::Op2 { op: op @ (Op2::With | Op2::Without), dst, a, b } => {
+                let (s, x) = (self.reg(a), self.reg(b));
+                let h = if op == Op2::With { H::Op2With } else { H::Op2Without };
+                match self.code.set_dom(pc) {
+                    SetDom::EmptyOnly => {
+                        let w = self.call_vals(h, &[s, x]);
+                        self.set(dst, w);
+                    }
+                    dom @ (SetDom::AlwaysAtom(_) | SetDom::AlwaysCtor(_)) => {
+                        // Branchless O(1) update (every value of type `Set<T>` is unboxed).
+                        let (base_c, hdr_c) = dom.named_words().unwrap();
+                        let base_v = self.b.ins().iconst(I64, base_c as i64);
+                        let d = self.b.ins().bxor(x, base_v);
+                        let one = self.b.ins().iconst(I64, 1);
+                        let bit = self.b.ins().ishl(one, d);
+                        let mask = self.b.ins().band_imm_u(s, 0xFFFF_FFFFi64);
+                        let hdr_v = self.b.ins().iconst(I64, hdr_c as i64);
+                        let w = if op == Op2::With {
+                            let next_m = self.b.ins().bor(mask, bit);
+                            self.b.ins().bor(hdr_v, next_m)
+                        } else {
+                            let not_bit = self.b.ins().bnot(bit);
+                            let next_m = self.b.ins().band(mask, not_bit);
+                            let combined = self.b.ins().bor(hdr_v, next_m);
+                            let is_empty = self.b.ins().icmp_imm_u(IntCC::Equal, next_m, 0);
+                            let empty = self.b.ins().iconst(I64, Word::EMPTY_SET.raw() as i64);
+                            self.b.ins().select(is_empty, empty, combined)
+                        };
+                        self.set(dst, w);
+                    }
+                    SetDom::MaybeInt => {
+                        let tag = self.b.ins().ushr_imm_u(s, 56);
+                        let is_small =
+                            self.b.ins().icmp_imm_u(IntCC::Equal, tag, Tag::SmallIntSet as i64);
+                        let (small_blk, slow, done) =
+                            (self.b.create_block(), self.b.create_block(), self.join());
+                        self.b.ins().brif(is_small, small_blk, &[], slow, &[]);
+                        self.b.switch_to_block(small_blk);
+                        let base_v = self.b.ins().iconst(I64, (Tag::Int as i64) << 56);
+                        let d = self.b.ins().bxor(x, base_v);
+                        let in_lim = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, d, 56);
+                        if op == Op2::With {
+                            let hit = self.b.create_block();
+                            self.b.ins().brif(in_lim, hit, &[], slow, &[]);
+                            self.b.switch_to_block(hit);
+                            let one = self.b.ins().iconst(I64, 1);
+                            let bit = self.b.ins().ishl(one, d);
+                            let w = self.b.ins().bor(s, bit);
+                            self.give(done, w);
+                        } else {
+                            let one = self.b.ins().iconst(I64, 1);
+                            let bit = self.b.ins().ishl(one, d);
+                            let not_bit = self.b.ins().bnot(bit);
+                            let cleared = self.b.ins().band(s, not_bit);
+                            let w = self.b.ins().select(in_lim, cleared, s);
+                            self.give(done, w);
+                        }
+                        self.b.switch_to_block(slow);
+                        let w = self.call_vals(h, &[s, x]);
+                        self.give(done, w);
+                        self.joined(done, dst);
+                    }
+                    _ => {
+                        let tag = self.b.ins().ushr_imm_u(s, 56);
+                        let is_small = self.b.ins().icmp_imm_u(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            tag,
+                            Tag::SmallIntSet as i64,
+                        );
+                        let (small_blk, slow, done) =
+                            (self.b.create_block(), self.b.create_block(), self.join());
+                        self.b.ins().brif(is_small, small_blk, &[], slow, &[]);
+
+                        self.b.switch_to_block(small_blk);
+                        let (mask, base, limit) = self.small_set_parts(s, tag);
+                        let d = self.b.ins().bxor(x, base);
+                        let in_lim = self.b.ins().icmp(IntCC::UnsignedLessThan, d, limit);
+                        if op == Op2::With {
+                            let hit = self.b.create_block();
+                            self.b.ins().brif(in_lim, hit, &[], slow, &[]);
+                            self.b.switch_to_block(hit);
+                            let one = self.b.ins().iconst(I64, 1);
+                            let bit = self.b.ins().ishl(one, d);
+                            let w = self.b.ins().bor(s, bit);
+                            self.give(done, w);
+                        } else {
+                            let one = self.b.ins().iconst(I64, 1);
+                            let bit = self.b.ins().ishl(one, d);
+                            let not_bit = self.b.ins().bnot(bit);
+                            let cleared = self.b.ins().band(mask, not_bit);
+                            let new_mask = self.b.ins().select(in_lim, cleared, mask);
+                            let hdr = self.b.ins().bxor(s, mask);
+                            let combined = self.b.ins().bor(hdr, new_mask);
+                            let is_empty = self.b.ins().icmp_imm_u(IntCC::Equal, new_mask, 0);
+                            let empty = self.b.ins().iconst(I64, Word::EMPTY_SET.raw() as i64);
+                            let w = self.b.ins().select(is_empty, empty, combined);
+                            self.give(done, w);
+                        }
+
+                        self.b.switch_to_block(slow);
+                        let w = self.call_vals(h, &[s, x]);
+                        self.give(done, w);
+                        self.joined(done, dst);
+                    }
+                }
+            }
             Inst::Op2 {
-                op:
-                    op @ (Op2::With
-                    | Op2::Without
-                    | Op2::Union
-                    | Op2::Intersect
-                    | Op2::Diff
-                    | Op2::Subset
-                    | Op2::Push
-                    | Op2::Concat
-                    | Op2::Remove),
+                op: op @ (Op2::Union | Op2::Intersect | Op2::Diff | Op2::Subset),
                 dst,
                 a,
                 b,
             } => {
+                // Static-type-specialized boolean algebra: branchless O(1) for `AlwaysAtom`/`AlwaysCtor`,
+                // zero wasted bitset code for `Set<Compound>` (`EmptyOnly`).
                 let (va, vb) = (self.reg(a), self.reg(b));
                 let h = match op {
-                    Op2::With => H::Op2With,
-                    Op2::Without => H::Op2Without,
                     Op2::Union => H::Op2Union,
                     Op2::Intersect => H::Op2Intersect,
                     Op2::Diff => H::Op2Diff,
                     Op2::Subset => H::Op2Subset,
+                    _ => unreachable!(),
+                };
+                match self.code.set_dom(pc) {
+                    SetDom::EmptyOnly => {
+                        let w = self.call_vals(h, &[va, vb]);
+                        self.set(dst, w);
+                    }
+                    dom @ (SetDom::AlwaysAtom(_) | SetDom::AlwaysCtor(_)) => {
+                        let (_, hdr_c) = dom.named_words().unwrap();
+                        let empty = self.b.ins().iconst(I64, Word::EMPTY_SET.raw() as i64);
+                        let w = match op {
+                            Op2::Union => {
+                                let raw = self.b.ins().bor(va, vb);
+                                let m = self.b.ins().band_imm_u(raw, 0xFFFF_FFFFi64);
+                                let hdr_v = self.b.ins().iconst(I64, hdr_c as i64);
+                                let combined = self.b.ins().bor(hdr_v, m);
+                                let is_empty = self.b.ins().icmp_imm_u(IntCC::Equal, m, 0);
+                                self.b.ins().select(is_empty, empty, combined)
+                            }
+                            Op2::Intersect => {
+                                let raw = self.b.ins().band(va, vb);
+                                let m = self.b.ins().band_imm_u(raw, 0xFFFF_FFFFi64);
+                                let hdr_v = self.b.ins().iconst(I64, hdr_c as i64);
+                                let combined = self.b.ins().bor(hdr_v, m);
+                                let is_empty = self.b.ins().icmp_imm_u(IntCC::Equal, m, 0);
+                                self.b.ins().select(is_empty, empty, combined)
+                            }
+                            Op2::Diff => {
+                                let not_b = self.b.ins().bnot(vb);
+                                let raw = self.b.ins().band(va, not_b);
+                                let m = self.b.ins().band_imm_u(raw, 0xFFFF_FFFFi64);
+                                let hdr_v = self.b.ins().iconst(I64, hdr_c as i64);
+                                let combined = self.b.ins().bor(hdr_v, m);
+                                let is_empty = self.b.ins().icmp_imm_u(IntCC::Equal, m, 0);
+                                self.b.ins().select(is_empty, empty, combined)
+                            }
+                            Op2::Subset => {
+                                let ma = self.b.ins().band_imm_u(va, 0xFFFF_FFFFi64);
+                                let mb = self.b.ins().band_imm_u(vb, 0xFFFF_FFFFi64);
+                                let inter = self.b.ins().band(ma, mb);
+                                let sub = self.b.ins().icmp(IntCC::Equal, inter, ma);
+                                self.bool_word(sub)
+                            }
+                            _ => unreachable!(),
+                        };
+                        self.set(dst, w);
+                    }
+                    SetDom::MaybeInt => {
+                        let ta = self.b.ins().ushr_imm_u(va, 56);
+                        let tb = self.b.ins().ushr_imm_u(vb, 56);
+                        let sa = self.b.ins().icmp_imm_u(IntCC::Equal, ta, Tag::SmallIntSet as i64);
+                        let sb = self.b.ins().icmp_imm_u(IntCC::Equal, tb, Tag::SmallIntSet as i64);
+                        let both = self.b.ins().band(sa, sb);
+                        let (fast, slow, done) =
+                            (self.b.create_block(), self.b.create_block(), self.join());
+                        self.b.ins().brif(both, fast, &[], slow, &[]);
+                        self.b.switch_to_block(fast);
+                        let w = match op {
+                            Op2::Union => self.b.ins().bor(va, vb),
+                            Op2::Intersect => self.b.ins().band(va, vb),
+                            Op2::Diff => {
+                                let not_b = self.b.ins().bnot(vb);
+                                let d = self.b.ins().band(va, not_b);
+                                let p = self.b.ins().band_imm_u(d, ((1u64 << 56) - 1) as i64);
+                                let hdr = self.b.ins().iconst(I64, Word::EMPTY_SET.raw() as i64);
+                                self.b.ins().bor(hdr, p)
+                            }
+                            Op2::Subset => {
+                                let inter = self.b.ins().band(va, vb);
+                                let sub = self.b.ins().icmp(IntCC::Equal, inter, va);
+                                self.bool_word(sub)
+                            }
+                            _ => unreachable!(),
+                        };
+                        self.give(done, w);
+                        self.b.switch_to_block(slow);
+                        let w = self.call_vals(h, &[va, vb]);
+                        self.give(done, w);
+                        self.joined(done, dst);
+                    }
+                    _ => {
+                        let tag_a = self.b.ins().ushr_imm_u(va, 56);
+                        let is_small = self.b.ins().icmp_imm_u(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            tag_a,
+                            Tag::SmallIntSet as i64,
+                        );
+                        let (check_dom, fast, slow, done) = (
+                            self.b.create_block(),
+                            self.b.create_block(),
+                            self.b.create_block(),
+                            self.join(),
+                        );
+                        self.b.ins().brif(is_small, check_dom, &[], slow, &[]);
+
+                        self.b.switch_to_block(check_dom);
+                        let is_int =
+                            self.b.ins().icmp_imm_u(IntCC::Equal, tag_a, Tag::SmallIntSet as i64);
+                        let hdr_int = self.b.ins().iconst(I64, 0xFF00_0000_0000_0000u64 as i64);
+                        let hdr_named = self.b.ins().iconst(I64, 0xFFFF_FFFF_0000_0000u64 as i64);
+                        let hdr_mask = self.b.ins().select(is_int, hdr_int, hdr_named);
+                        let ha = self.b.ins().band(va, hdr_mask);
+                        let hb = self.b.ins().band(vb, hdr_mask);
+                        let same_dom = self.b.ins().icmp(IntCC::Equal, ha, hb);
+                        self.b.ins().brif(same_dom, fast, &[], slow, &[]);
+
+                        self.b.switch_to_block(fast);
+                        let empty = self.b.ins().iconst(I64, Word::EMPTY_SET.raw() as i64);
+                        let w = match op {
+                            Op2::Union => self.b.ins().bor(va, vb),
+                            Op2::Intersect => {
+                                let r = self.b.ins().band(va, vb);
+                                let payload_mask = self.b.ins().bnot(hdr_mask);
+                                let payload = self.b.ins().band(r, payload_mask);
+                                let is_empty = self.b.ins().icmp_imm_u(IntCC::Equal, payload, 0);
+                                self.b.ins().select(is_empty, empty, r)
+                            }
+                            Op2::Diff => {
+                                let not_b = self.b.ins().bnot(vb);
+                                let diff = self.b.ins().band(va, not_b);
+                                let payload_mask = self.b.ins().bnot(hdr_mask);
+                                let payload = self.b.ins().band(diff, payload_mask);
+                                let combined = self.b.ins().bor(ha, payload);
+                                let is_empty = self.b.ins().icmp_imm_u(IntCC::Equal, payload, 0);
+                                self.b.ins().select(is_empty, empty, combined)
+                            }
+                            Op2::Subset => {
+                                let inter = self.b.ins().band(va, vb);
+                                let sub = self.b.ins().icmp(IntCC::Equal, inter, va);
+                                self.bool_word(sub)
+                            }
+                            _ => unreachable!(),
+                        };
+                        self.give(done, w);
+
+                        self.b.switch_to_block(slow);
+                        let w = self.call_vals(h, &[va, vb]);
+                        self.give(done, w);
+                        self.joined(done, dst);
+                    }
+                }
+            }
+            Inst::Op2 { op: op @ (Op2::Push | Op2::Concat | Op2::Remove), dst, a, b } => {
+                let (va, vb) = (self.reg(a), self.reg(b));
+                let h = match op {
                     Op2::Push => H::Op2Push,
                     Op2::Concat => H::Op2Concat,
                     Op2::Remove => H::Op2Remove,
@@ -1286,10 +1932,11 @@ impl Gen<'_, '_> {
     /// constructors of one type, or small integers, within 64 of each other, are a bit mask,
     /// and a few others are compared one by one. Any other set of a few elements is scanned,
     /// and a larger one is searched by the helper.
-    fn member(&mut self, dst: Reg, a: Reg, b: Reg, at: i64) {
+    fn member(&mut self, pc: usize, dst: Reg, a: Reg, b: Reg, at: i64) {
         let x = self.reg(a);
         if let Some(&set) = self.consts.get(&b) {
-            let elements = self.store.words(set);
+            let mut sbuf = [Word::FALSE; 56];
+            let elements = crate::rt::set_words(self.store, set, &mut sbuf);
             let found = match bits(elements) {
                 Some(Bits::Named { high, mask }) => {
                     let top = self.b.ins().ushr_imm_u(x, 32);
@@ -1322,19 +1969,149 @@ impl Gen<'_, '_> {
             return;
         }
         let set = self.reg(b);
-        let (scan, slow, done) = (self.b.create_block(), self.b.create_block(), self.join());
-        let (entry, len) = self.entry(set);
-        let few = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, SCAN_SET as i64);
-        self.b.ins().brif(few, scan, &[], slow, &[]);
-        self.b.switch_to_block(scan);
-        let found = self.contains(entry, len, x);
-        let w = self.bool_word(found);
-        self.give(done, w);
-        self.b.switch_to_block(slow);
-        let r = |reg: Reg| i64::from(reg);
-        self.fallible(H::Op2, &[Op2::In as i64, r(dst), r(a), r(b), at]);
-        self.give_back(done, dst);
-        self.joined(done, dst);
+        match self.code.set_dom(pc) {
+            dom @ (SetDom::AlwaysAtom(_) | SetDom::AlwaysCtor(_)) => {
+                // Branchless O(1) membership (proved in `TypedTLA.encodeNamedSmallSet_testBit`).
+                let (base_c, _) = dom.named_words().unwrap();
+                let base_v = self.b.ins().iconst(I64, base_c as i64);
+                let d = self.b.ins().bxor(x, base_v);
+                let shifted = self.b.ins().ushr(set, d);
+                let bit = self.b.ins().band_imm_u(shifted, 1);
+                let has_bit = self.b.ins().icmp_imm_u(IntCC::NotEqual, bit, 0);
+                let w = self.bool_word(has_bit);
+                self.set(dst, w);
+            }
+            SetDom::EmptyOnly => {
+                let is_empty =
+                    self.b.ins().icmp_imm_u(IntCC::Equal, set, Word::EMPTY_SET.raw() as i64);
+                let (empty_blk, heap_blk, scan, slow, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.join(),
+                );
+                self.b.ins().brif(is_empty, empty_blk, &[], heap_blk, &[]);
+                self.b.switch_to_block(empty_blk);
+                let f = self.b.ins().iconst(I64, Word::FALSE.raw() as i64);
+                self.give(done, f);
+                self.b.switch_to_block(heap_blk);
+                let (entry, len) = self.entry(set);
+                let few =
+                    self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, SCAN_SET as i64);
+                self.b.ins().brif(few, scan, &[], slow, &[]);
+                self.b.switch_to_block(scan);
+                let found = self.contains(entry, len, x);
+                let w = self.bool_word(found);
+                self.give(done, w);
+                self.b.switch_to_block(slow);
+                let r = |reg: Reg| i64::from(reg);
+                self.fallible(H::Op2, &[Op2::In as i64, r(dst), r(a), r(b), at]);
+                self.give_back(done, dst);
+                self.joined(done, dst);
+            }
+            SetDom::MaybeInt => {
+                let tag = self.b.ins().ushr_imm_u(set, 56);
+                let is_small = self.b.ins().icmp_imm_u(IntCC::Equal, tag, Tag::SmallIntSet as i64);
+                let (small_blk, heap_blk, scan, slow, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.join(),
+                );
+                self.b.ins().brif(is_small, small_blk, &[], heap_blk, &[]);
+                self.b.switch_to_block(small_blk);
+                let base_v = self.b.ins().iconst(I64, (Tag::Int as i64) << 56);
+                let d = self.b.ins().bxor(x, base_v);
+                let in_lim = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, d, 56);
+                let shifted = self.b.ins().ushr(set, d);
+                let bit = self.b.ins().band_imm_u(shifted, 1);
+                let has_bit = self.b.ins().icmp_imm_u(IntCC::NotEqual, bit, 0);
+                let found = self.b.ins().band(in_lim, has_bit);
+                let w = self.bool_word(found);
+                self.give(done, w);
+                self.b.switch_to_block(heap_blk);
+                let (entry, len) = self.entry(set);
+                let few =
+                    self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, SCAN_SET as i64);
+                self.b.ins().brif(few, scan, &[], slow, &[]);
+                self.b.switch_to_block(scan);
+                let found = self.contains(entry, len, x);
+                let w = self.bool_word(found);
+                self.give(done, w);
+                self.b.switch_to_block(slow);
+                let r = |reg: Reg| i64::from(reg);
+                self.fallible(H::Op2, &[Op2::In as i64, r(dst), r(a), r(b), at]);
+                self.give_back(done, dst);
+                self.joined(done, dst);
+            }
+            _ => {
+                let tag = self.b.ins().ushr_imm_u(set, 56);
+                let is_small = self.b.ins().icmp_imm_u(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    tag,
+                    Tag::SmallIntSet as i64,
+                );
+                let (small_blk, heap_blk, scan, slow, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.join(),
+                );
+                self.b.ins().brif(is_small, small_blk, &[], heap_blk, &[]);
+
+                self.b.switch_to_block(small_blk);
+                let (mask, base, limit) = self.small_set_parts(set, tag);
+                let d = self.b.ins().bxor(x, base);
+                let in_lim = self.b.ins().icmp(IntCC::UnsignedLessThan, d, limit);
+                let shifted = self.b.ins().ushr(mask, d);
+                let bit = self.b.ins().band_imm_u(shifted, 1);
+                let has_bit = self.b.ins().icmp_imm_u(IntCC::NotEqual, bit, 0);
+                let found = self.b.ins().band(in_lim, has_bit);
+                let w = self.bool_word(found);
+                self.give(done, w);
+
+                self.b.switch_to_block(heap_blk);
+                let (entry, len) = self.entry(set);
+                let few =
+                    self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, SCAN_SET as i64);
+                self.b.ins().brif(few, scan, &[], slow, &[]);
+                self.b.switch_to_block(scan);
+                let found = self.contains(entry, len, x);
+                let w = self.bool_word(found);
+                self.give(done, w);
+                self.b.switch_to_block(slow);
+                let r = |reg: Reg| i64::from(reg);
+                self.fallible(H::Op2, &[Op2::In as i64, r(dst), r(a), r(b), at]);
+                self.give_back(done, dst);
+                self.joined(done, dst);
+            }
+        }
+    }
+
+    /// Unpacks an unboxed small bitset word (`tag >= Tag::SmallIntSet`) into
+    /// `(mask, elem_base, limit)` in inline machine code.
+    fn small_set_parts(&mut self, w: Value, tag: Value) -> (Value, Value, Value) {
+        let is_int = self.b.ins().icmp_imm_u(IntCC::Equal, tag, Tag::SmallIntSet as i64);
+        let is_atom = self.b.ins().icmp_imm_u(IntCC::Equal, tag, Tag::SmallAtomSet as i64);
+        let mask_56 = self.b.ins().band_imm_u(w, ((1u64 << 56) - 1) as i64);
+        let mask_32 = self.b.ins().band_imm_u(w, 0xFFFF_FFFFi64);
+        let mask = self.b.ins().select(is_int, mask_56, mask_32);
+
+        let ty_hi = self.b.ins().band_imm_u(w, 0x00FF_FFFF_0000_0000u64 as i64);
+        let int_tag = self.b.ins().iconst(I64, (Tag::Int as i64) << 56);
+        let atom_tag = self.b.ins().iconst(I64, (Tag::Atom as i64) << 56);
+        let ctor_tag = self.b.ins().iconst(I64, (Tag::Ctor as i64) << 56);
+        let named_tag = self.b.ins().select(is_atom, atom_tag, ctor_tag);
+        let named_base = self.b.ins().bor(named_tag, ty_hi);
+        let base = self.b.ins().select(is_int, int_tag, named_base);
+
+        let c56 = self.b.ins().iconst(I64, 56);
+        let c32 = self.b.ins().iconst(I64, 32);
+        let limit = self.b.ins().select(is_int, c56, c32);
+        (mask, base, limit)
     }
 
     /// Whether `index` is set in `mask`, given that `valid` says the word has an index.

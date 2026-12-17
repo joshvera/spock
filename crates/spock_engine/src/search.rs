@@ -860,6 +860,9 @@ impl RawSeed<'_> {
             crate::word::Tag::Data
             | crate::word::Tag::Tuple
             | crate::word::Tag::Set
+            | crate::word::Tag::SmallIntSet
+            | crate::word::Tag::SmallAtomSet
+            | crate::word::Tag::SmallCtorSet
             | crate::word::Tag::Seq
             | crate::word::Tag::Map
             | crate::word::Tag::BitVec
@@ -944,7 +947,22 @@ impl RawSeed<'_> {
                 return true;
             }
             match w.tag() {
-                crate::word::Tag::Bool | crate::word::Tag::Atom | crate::word::Tag::Ctor => true,
+                crate::word::Tag::Bool
+                | crate::word::Tag::Atom
+                | crate::word::Tag::Ctor
+                | crate::word::Tag::SmallAtomSet
+                | crate::word::Tag::SmallCtorSet => true,
+                crate::word::Tag::SmallIntSet => {
+                    let mut mask = w.raw() & ((1u64 << 56) - 1);
+                    while mask != 0 {
+                        let n = mask.trailing_zeros() as i64;
+                        if !(lo..=hi).contains(&n) {
+                            return false;
+                        }
+                        mask &= mask - 1;
+                    }
+                    true
+                }
                 crate::word::Tag::Int => (lo..=hi).contains(&w.as_small().unwrap()),
                 crate::word::Tag::Big => (lo..=hi).contains(&(store.words(w)[0].raw() as i64)),
                 crate::word::Tag::BitVec

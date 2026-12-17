@@ -362,7 +362,31 @@ fn cmp_renamed(
             }
             Some(Ordering::Equal)
         }
-        (Tag::Set, Tag::Set) | (Tag::Map, Tag::Map) => {
+        (
+            Tag::Set | Tag::SmallIntSet | Tag::SmallAtomSet | Tag::SmallCtorSet,
+            Tag::Set | Tag::SmallIntSet | Tag::SmallAtomSet | Tag::SmallCtorSet,
+        ) => {
+            let len_of = |w: Word| {
+                w.small_set_parts()
+                    .map_or_else(|| store.words(w).len(), |(m, _, _)| m.count_ones() as usize)
+            };
+            let (la, lb) = (len_of(a), len_of(b));
+            let o = la.cmp(&lb);
+            if o.is_ne() {
+                return Some(o);
+            }
+            if la == 0 {
+                return Some(Ordering::Equal);
+            }
+            if (pa.is_none() && pb.is_none())
+                || (matches!(a.tag(), Tag::SmallIntSet | Tag::SmallCtorSet)
+                    && matches!(b.tag(), Tag::SmallIntSet | Tag::SmallCtorSet))
+            {
+                return Some(order::cmp(store, a, b));
+            }
+            None
+        }
+        (Tag::Map, Tag::Map) => {
             let (xa, xb) = (store.words(a), store.words(b));
             let o = xa.len().cmp(&xb.len());
             if o.is_ne() {
@@ -679,9 +703,25 @@ impl Renamer {
             | Tag::Float
             | Tag::Rational
             | Tag::SmallRat
+            | Tag::SmallIntSet
+            | Tag::SmallCtorSet
             | Tag::Char
             | Tag::String => return w,
             Tag::Atom => return perm.atom(w),
+            Tag::SmallAtomSet => {
+                let ty = w.type_id();
+                let Some(Some(p)) = perm.atoms.get(ty as usize) else {
+                    return w;
+                };
+                let mut mask = w.raw() as u32;
+                let mut out = 0u32;
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    out |= 1u32 << p[idx];
+                }
+                return Word::small_atom_set(ty, out);
+            }
             _ => {}
         }
         if let Some(k) = k
@@ -719,7 +759,9 @@ impl Renamer {
                     let store = heap.store;
                     self.scratch[base..base + len]
                         .sort_unstable_by(|a, b| order::cmp(store, *a, *b));
-                    heap.intern_raw(Kind::Set, &self.scratch[base..base + len])
+                    Word::try_small_set(&self.scratch[base..base + len]).unwrap_or_else(|| {
+                        heap.intern_raw(Kind::Set, &self.scratch[base..base + len])
+                    })
                 }
                 Tag::Map => {
                     if !keys_changed {
@@ -750,6 +792,9 @@ impl Renamer {
                 | Tag::Float
                 | Tag::Rational
                 | Tag::SmallRat
+                | Tag::SmallIntSet
+                | Tag::SmallAtomSet
+                | Tag::SmallCtorSet
                 | Tag::Char
                 | Tag::String => unreachable!(),
             }

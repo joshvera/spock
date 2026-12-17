@@ -316,7 +316,10 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
                 Value::Struct(*id, fields.map(|(w, f)| decode(program, store, *w, f.ty)).collect())
             }
         },
-        Type::Set(t) => Value::Set(all(store.words(w), *t)),
+        Type::Set(t) => {
+            let mut buf = [Word::FALSE; 56];
+            Value::Set(all(crate::rt::set_words(store, w, &mut buf), *t))
+        }
         Type::Seq(t) => Value::Seq(all(store.words(w), *t)),
         Type::Map(k, v) => Value::Map(
             store
