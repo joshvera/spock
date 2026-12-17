@@ -3952,6 +3952,8 @@ struct LiveRecordSink {
     device uint*         cand_states;
     device uint*         cand_ebits;
     device uint*         cand_dst;
+    device uint*         cand_slot;
+    device atomic_uint*  slot_claim;
     device Status*       status;
     uint                 table_mask;
     uint                 edge_base;
@@ -3960,6 +3962,7 @@ struct LiveRecordSink {
     uint                 hit_dst[4];
     uint                 hit_eb[4];
     uint                 hit_n;
+    uint                 claimed_new;
 
     inline void flush_hits(thread bool& aborted) {
         if (hit_n == 0u) return;
@@ -4023,9 +4026,16 @@ struct LiveRecordSink {
         cand_src[idx] = cur_id;
         cand_ebits[idx] = eb;
         cand_dst[idx] = 0xFFFFFFFFu;
+        cand_slot[idx] = slot;
         uint base = idx * STATE_WORDS;
         for (uint i = 0u; i < STATE_WORDS; ++i) {
             cand_states[base + i] = next[i];
+        }
+        // Fuse Pass-1 claim directly into expand: `table` is read-only during expand,
+        // so `slot` is already the exact first empty slot for `next`.
+        uint prev = atomic_fetch_max_explicit(&slot_claim[slot], idx + 1u, memory_order_relaxed);
+        if (prev == 0u) {
+            claimed_new += 1u;
         }
     }
 
@@ -4047,11 +4057,15 @@ kernel void live_record_expand(
     device uint*           cand_states [[buffer(6)]],
     device uint*           cand_ebits  [[buffer(7)]],
     device uint*           cand_dst    [[buffer(8)]],
-    device Status*         status      [[buffer(9)]],
-    constant LiveRecParams& rp         [[buffer(10)]],
+    device uint*           cand_slot   [[buffer(9)]],
+    device atomic_uint*    slot_claim  [[buffer(10)]],
+    device atomic_uint*    rec_ctrl    [[buffer(11)]],
+    device Status*         status      [[buffer(12)]],
+    constant LiveRecParams& rp         [[buffer(13)]],
     uint                   gid         [[thread_position_in_grid]])
 {
     uint local_gen = 0u;
+    uint local_claimed = 0u;
     if (gid < rp.frontier_len) {
         uint sid = rp.frontier_lo + gid;
         uint cur[STATE_WORDS];
@@ -4071,13 +4085,17 @@ kernel void live_record_expand(
         sink.cand_states = cand_states;
         sink.cand_ebits  = cand_ebits;
         sink.cand_dst    = cand_dst;
+        sink.cand_slot   = cand_slot;
+        sink.slot_claim  = slot_claim;
         sink.status      = status;
         sink.table_mask  = rp.table_mask;
         sink.edge_base   = rp.edge_base;
         sink.edge_cap    = rp.edge_cap;
         sink.cand_cap    = rp.cand_cap;
         sink.hit_n       = 0u;
+        sink.claimed_new = 0u;
         run_actions(cur, status, local_gen, sink);
+        local_claimed = sink.claimed_new;
     }
     uint sg_gen = simd_sum(local_gen);
     if (simd_is_first() && sg_gen > 0u) {
@@ -4085,6 +4103,10 @@ kernel void live_record_expand(
         if (prev + sg_gen < prev) {
             atomic_fetch_add_explicit(&status->gen_hi, 1u, memory_order_relaxed);
         }
+    }
+    uint sg_claimed = simd_sum(local_claimed);
+    if (simd_is_first() && sg_claimed > 0u) {
+        atomic_fetch_add_explicit(&rec_ctrl[2], sg_claimed, memory_order_relaxed);
     }
 }
 

@@ -445,6 +445,9 @@ pub(crate) fn run_metal_liveness(
             unsafe {
                 let st = status_buf.contents() as *mut StatusWords;
                 *st = StatusWords::default();
+                let ctrl = rec_ctrl_buf.contents() as *mut u32;
+                *ctrl.add(1) = 0;
+                *ctrl.add(2) = 0;
             }
             let rp = LiveRecParams {
                 frontier_lo: chunk_lo as u32,
@@ -469,9 +472,12 @@ pub(crate) fn run_metal_liveness(
                 enc.set_buffer(6, Some(&cand_states_buf), 0);
                 enc.set_buffer(7, Some(&cand_ebits_buf), 0);
                 enc.set_buffer(8, Some(&cand_dst_buf), 0);
-                enc.set_buffer(9, Some(&status_buf), 0);
+                enc.set_buffer(9, Some(&cand_slot_buf), 0);
+                enc.set_buffer(10, Some(&slot_claim_buf), 0);
+                enc.set_buffer(11, Some(&rec_ctrl_buf), 0);
+                enc.set_buffer(12, Some(&status_buf), 0);
                 enc.set_bytes(
-                    10,
+                    13,
                     mem::size_of::<LiveRecParams>() as u64,
                     &rp as *const _ as *const _,
                 );
@@ -483,10 +489,23 @@ pub(crate) fn run_metal_liveness(
             t_expand_ms += te.elapsed().as_secs_f64() * 1000.0;
 
             let st = unsafe { *(status_buf.contents() as *const StatusWords) };
+            let clear_slot_claim = || {
+                let cb = queue.new_command_buffer();
+                let blit = cb.new_blit_command_encoder();
+                blit.fill_buffer(
+                    &slot_claim_buf,
+                    metal::NSRange::new(0, (table_cap * 4) as u64),
+                    0,
+                );
+                blit.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            };
             if st.fault_kind == 11 {
-                // Direct-hit edge buffer overflow: grow `edge_*` (preserving committed
-                // `0..edge_count`) and retry this chunk cleanly.
+                // Direct-hit edge buffer overflow: clear partial claims, grow `edge_*`
+                // (preserving committed `0..edge_count`), and retry this chunk cleanly.
                 let tg = Instant::now();
+                clear_slot_claim();
                 let est_needed = edge_count
                     .saturating_add(st.next_count as usize)
                     .saturating_add(st.cand_count as usize)
@@ -510,8 +529,9 @@ pub(crate) fn run_metal_liveness(
                 continue;
             }
             if st.fault_kind == 6 {
-                // Candidate buffer overflow: split the frontier chunk first to stay SLC-resident,
-                // growing `cand_cap` only if a small chunk still overflows.
+                // Candidate buffer overflow: clear partial claims, then split chunk to stay
+                // SLC-resident (growing `cand_cap` only if a small chunk still overflows).
+                clear_slot_claim();
                 if chunk_len > 4_096 {
                     chunk_limit = chunk_len / 2;
                     max_out_deg = (max_out_deg * 2).min(256);
@@ -581,10 +601,10 @@ pub(crate) fn run_metal_liveness(
                 t_grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
             }
 
-            // Wait-free claim + commit loop until all colliding new candidates settle.
-            // Whenever `states_cap` and `table_cap` already have enough headroom for `cand_count`,
-            // fuse `claim` + `commit` into a single command buffer (halving CPU<->GPU sync latency).
-            // Otherwise, run `claim` first so `new_claims` sizes any growth/rehash exactly.
+            // Pass-1 claim was already fused into `live_record_expand`, so `slot_claim` and
+            // `rec_ctrl[2]` (`new_claims`) are ready immediately — skipping `live_record_claim`
+            // on the first pass whenever no rehash is needed.
+            let mut already_claimed = true;
             loop {
                 let crp = LiveRecParams {
                     cand_count: cand_count as u32,
@@ -593,13 +613,21 @@ pub(crate) fn run_metal_liveness(
                     n_states: seen_count as u32,
                     ..LiveRecParams::default()
                 };
-                let has_headroom = seen_count
-                    .checked_add(cand_count)
-                    .is_some_and(|n| n <= states_cap && n * 2 <= table_cap);
-                unsafe {
-                    let ctrl = rec_ctrl_buf.contents() as *mut u32;
-                    *ctrl.add(1) = 0;
-                    *ctrl.add(2) = 0;
+                let has_headroom = !already_claimed
+                    && seen_count
+                        .checked_add(cand_count)
+                        .is_some_and(|n| n <= states_cap && n * 2 <= table_cap);
+                if !already_claimed {
+                    unsafe {
+                        let ctrl = rec_ctrl_buf.contents() as *mut u32;
+                        *ctrl.add(1) = 0;
+                        *ctrl.add(2) = 0;
+                    }
+                } else {
+                    unsafe {
+                        let ctrl = rec_ctrl_buf.contents() as *mut u32;
+                        *ctrl.add(1) = 0;
+                    }
                 }
                 if has_headroom {
                     let tc = Instant::now();
@@ -676,33 +704,36 @@ pub(crate) fn run_metal_liveness(
                     }
                     t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
                 } else {
-                    let tc = Instant::now();
-                    {
-                        let cb = queue.new_command_buffer();
-                        let enc = cb.new_compute_command_encoder();
-                        enc.set_buffer(0, Some(&states_buf), 0);
-                        enc.set_buffer(1, Some(&table_buf), 0);
-                        enc.set_buffer(2, Some(&slot_claim_buf), 0);
-                        enc.set_buffer(3, Some(&cand_src_buf), 0);
-                        enc.set_buffer(4, Some(&cand_states_buf), 0);
-                        enc.set_buffer(5, Some(&cand_ebits_buf), 0);
-                        enc.set_buffer(6, Some(&cand_dst_buf), 0);
-                        enc.set_buffer(7, Some(&cand_slot_buf), 0);
-                        enc.set_buffer(8, Some(&edge_src_buf), 0);
-                        enc.set_buffer(9, Some(&edge_dst_buf), 0);
-                        enc.set_buffer(10, Some(&edge_bits_buf), 0);
-                        enc.set_buffer(11, Some(&rec_ctrl_buf), 0);
-                        enc.set_bytes(
-                            12,
-                            mem::size_of::<LiveRecParams>() as u64,
-                            &crp as *const _ as *const _,
-                        );
-                        dispatch_1d(enc, p_claim, cand_count);
-                        enc.end_encoding();
-                        cb.commit();
-                        cb.wait_until_completed();
+                    if !already_claimed {
+                        let tc = Instant::now();
+                        {
+                            let cb = queue.new_command_buffer();
+                            let enc = cb.new_compute_command_encoder();
+                            enc.set_buffer(0, Some(&states_buf), 0);
+                            enc.set_buffer(1, Some(&table_buf), 0);
+                            enc.set_buffer(2, Some(&slot_claim_buf), 0);
+                            enc.set_buffer(3, Some(&cand_src_buf), 0);
+                            enc.set_buffer(4, Some(&cand_states_buf), 0);
+                            enc.set_buffer(5, Some(&cand_ebits_buf), 0);
+                            enc.set_buffer(6, Some(&cand_dst_buf), 0);
+                            enc.set_buffer(7, Some(&cand_slot_buf), 0);
+                            enc.set_buffer(8, Some(&edge_src_buf), 0);
+                            enc.set_buffer(9, Some(&edge_dst_buf), 0);
+                            enc.set_buffer(10, Some(&edge_bits_buf), 0);
+                            enc.set_buffer(11, Some(&rec_ctrl_buf), 0);
+                            enc.set_bytes(
+                                12,
+                                mem::size_of::<LiveRecParams>() as u64,
+                                &crp as *const _ as *const _,
+                            );
+                            dispatch_1d(enc, p_claim, cand_count);
+                            enc.end_encoding();
+                            cb.commit();
+                            cb.wait_until_completed();
+                        }
+                        t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
                     }
-                    t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
+                    already_claimed = false;
 
                     let new_claims =
                         unsafe { *(rec_ctrl_buf.contents() as *const u32).add(2) } as usize;
