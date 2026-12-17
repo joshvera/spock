@@ -118,6 +118,21 @@ pub enum ScalarKind {
         hi: i64,
         bits: u32,
     },
+    /// Per-field interval-packed `Type::Int` (`[lo, hi]` in `bits` bits; OOB traps `IntOverflow`).
+    IntervalInt {
+        lo: i64,
+        hi: i64,
+        bits: u32,
+    },
+    /// Slot packed inside a 32-bit mixed-radix product word (`TypedTLA.mixedRadix_*`).
+    /// Logical value is `lo + ((word / stride) % radix)`; `check`: `0` = RangeViolation, `1` = IntOverflow.
+    MixedRadix {
+        group_bits: u32,
+        stride: u32,
+        radix: u32,
+        lo: i64,
+        check: u8,
+    },
     SignedInt {
         bits: u32,
     },
@@ -156,7 +171,9 @@ impl ScalarKind {
         match self {
             ScalarKind::Bool => 1,
             ScalarKind::RawBits64 => 64,
+            ScalarKind::MixedRadix { group_bits, .. } => group_bits,
             ScalarKind::Range { bits, .. }
+            | ScalarKind::IntervalInt { bits, .. }
             | ScalarKind::SignedInt { bits }
             | ScalarKind::UnsignedInt { bits }
             | ScalarKind::Nat { bits }
@@ -179,6 +196,9 @@ impl ScalarKind {
             PackedTy::Rational => Ok(ScalarKind::RawBits64),
             PackedTy::Range { lo, hi, bits } => {
                 Ok(ScalarKind::Range { lo: *lo, hi: *hi, bits: *bits })
+            }
+            PackedTy::IntervalInt { lo, hi, bits } => {
+                Ok(ScalarKind::IntervalInt { lo: *lo, hi: *hi, bits: *bits })
             }
             PackedTy::SignedInt { bits } => Ok(ScalarKind::SignedInt { bits: *bits }),
             PackedTy::UnsignedInt { bits } => Ok(ScalarKind::UnsignedInt { bits: *bits }),
@@ -875,7 +895,10 @@ fn kind_range(kind: ScalarKind) -> Option<(i64, i64)> {
     let pow = |bits: u32| 1i64.checked_shl(bits).filter(|_| bits < 63);
     match kind {
         ScalarKind::Bool => Some((0, 1)),
-        ScalarKind::Range { lo, hi, .. } => Some((lo, hi)),
+        ScalarKind::Range { lo, hi, .. } | ScalarKind::IntervalInt { lo, hi, .. } => Some((lo, hi)),
+        ScalarKind::MixedRadix { lo, radix, .. } => {
+            (radix > 0).then(|| (lo, lo.saturating_add(i64::from(radix) - 1)))
+        }
         ScalarKind::SignedInt { bits } => {
             let half = pow(bits.checked_sub(1)?)?;
             Some((-half, half - 1))
@@ -2326,6 +2349,7 @@ impl<'a> LowerCtx<'a> {
             | PackedTy::Float(_)
             | PackedTy::Rational
             | PackedTy::Range { .. }
+            | PackedTy::IntervalInt { .. }
             | PackedTy::SignedInt { .. }
             | PackedTy::UnsignedInt { .. }
             | PackedTy::Nat { .. }
@@ -8669,13 +8693,17 @@ fn infer_field_int_bits(
         return Vec::new();
     };
     let n = state_fields.len();
+    let default_bits = match default_hint {
+        IntHint::Signed(b) | IntHint::Unsigned(b) | IntHint::Interval { bits: b, .. } => b,
+    };
     if matches!(default_hint, IntHint::Signed(b) if b >= 8) {
         return vec![default_hint; n];
     }
-    // Lightweight, sound (always runtime-checked!) upper/non-negative bound hints from
-    // `state_constraint` and `invariants` so bounded counters pack into <= 54-bit QUOT32 states.
+    // Sound, runtime-checked per-field interval hints from `state_constraint` and `invariants`
+    // (mechanized in `TypedTLA.fieldInterval_*`). Any write outside `[lo, hi]` sets
+    // `FLAG_OVERFLOW` and widens cleanly to `Signed(12..31)`.
+    let mut lower: Vec<Option<i64>> = vec![None; n];
     let mut upper: Vec<Option<i64>> = vec![None; n];
-    let mut nonneg: Vec<bool> = vec![false; n];
 
     fn field_of(e: &Expr) -> Option<usize> {
         match &e.kind {
@@ -8689,6 +8717,7 @@ fn infer_field_int_bits(
     fn const_val(e: &Expr, consts: &[Value]) -> Option<i64> {
         match &e.kind {
             ExprKind::Int(v) => Some(*v),
+            ExprKind::Unary(UnOp::Neg, inner) => const_val(inner, consts)?.checked_neg(),
             ExprKind::Const(c) => match consts.get(c.index()) {
                 Some(Value::Int(v)) => Some(*v),
                 _ => None,
@@ -8696,23 +8725,104 @@ fn infer_field_int_bits(
             _ => None,
         }
     }
-    fn scan(e: &Expr, consts: &[Value], upper: &mut [Option<i64>], nonneg: &mut [bool]) {
+    fn set_lo(lower: &mut [Option<i64>], fi: usize, k: i64) {
+        lower[fi] = Some(lower[fi].map_or(k, |cur| cur.max(k)));
+    }
+    fn set_hi(upper: &mut [Option<i64>], fi: usize, k: i64) {
+        upper[fi] = Some(upper[fi].map_or(k, |cur| cur.min(k)));
+    }
+    fn scan(e: &Expr, consts: &[Value], lower: &mut [Option<i64>], upper: &mut [Option<i64>]) {
         match &e.kind {
             ExprKind::Binary(BinOp::And, a, b) => {
-                scan(a, consts, upper, nonneg);
-                scan(b, consts, upper, nonneg);
+                scan(a, consts, lower, upper);
+                scan(b, consts, lower, upper);
             }
-            ExprKind::Quant { exists: false, body, .. } => scan(body, consts, upper, nonneg),
+            ExprKind::Quant { exists: false, body, .. } => scan(body, consts, lower, upper),
             ExprKind::Binary(BinOp::Le, a, b) => {
                 if let (Some(fi), Some(k)) = (field_of(a), const_val(b, consts)) {
-                    upper[fi] = Some(upper[fi].map_or(k, |cur| cur.min(k)));
+                    set_hi(upper, fi, k);
+                } else if let (Some(k), Some(fi)) = (const_val(a, consts), field_of(b)) {
+                    set_lo(lower, fi, k);
+                }
+            }
+            ExprKind::Binary(BinOp::Lt, a, b) => {
+                if let (Some(fi), Some(k)) = (field_of(a), const_val(b, consts))
+                    && let Some(k1) = k.checked_sub(1)
+                {
+                    set_hi(upper, fi, k1);
+                } else if let (Some(k), Some(fi)) = (const_val(a, consts), field_of(b))
+                    && let Some(k1) = k.checked_add(1)
+                {
+                    set_lo(lower, fi, k1);
                 }
             }
             ExprKind::Binary(BinOp::Ge, a, b) => {
+                if let (Some(fi), Some(k)) = (field_of(a), const_val(b, consts)) {
+                    set_lo(lower, fi, k);
+                } else if let (Some(k), Some(fi)) = (const_val(a, consts), field_of(b)) {
+                    set_hi(upper, fi, k);
+                }
+            }
+            ExprKind::Binary(BinOp::Gt, a, b) => {
                 if let (Some(fi), Some(k)) = (field_of(a), const_val(b, consts))
-                    && k >= 0
+                    && let Some(k1) = k.checked_add(1)
                 {
-                    nonneg[fi] = true;
+                    set_lo(lower, fi, k1);
+                } else if let (Some(k), Some(fi)) = (const_val(a, consts), field_of(b))
+                    && let Some(k1) = k.checked_sub(1)
+                {
+                    set_hi(upper, fi, k1);
+                }
+            }
+            ExprKind::Binary(BinOp::Eq, a, b) => {
+                if let (Some(fi), Some(k)) = (field_of(a), const_val(b, consts)) {
+                    set_lo(lower, fi, k);
+                    set_hi(upper, fi, k);
+                } else if let (Some(k), Some(fi)) = (const_val(a, consts), field_of(b)) {
+                    set_lo(lower, fi, k);
+                    set_hi(upper, fi, k);
+                }
+            }
+            ExprKind::Binary(BinOp::In, elem, set_expr) => {
+                if let Some(fi) = field_of(elem) {
+                    match &set_expr.kind {
+                        ExprKind::Builtin(Builtin::RangeSet, rargs) if rargs.len() == 2 => {
+                            if let (Some(a), Some(b)) =
+                                (const_val(&rargs[0], consts), const_val(&rargs[1], consts))
+                            {
+                                set_lo(lower, fi, a);
+                                set_hi(upper, fi, b);
+                            }
+                        }
+                        ExprKind::Builtin(Builtin::RangeSetExcl, rargs) if rargs.len() == 2 => {
+                            if let (Some(a), Some(b)) =
+                                (const_val(&rargs[0], consts), const_val(&rargs[1], consts))
+                                && let Some(b1) = b.checked_sub(1)
+                            {
+                                set_lo(lower, fi, a);
+                                set_hi(upper, fi, b1);
+                            }
+                        }
+                        ExprKind::Set(elems) if !elems.is_empty() => {
+                            let mut lo = i64::MAX;
+                            let mut hi = i64::MIN;
+                            let mut all_const = true;
+                            for el in elems {
+                                if let Some(v) = const_val(el, consts) {
+                                    lo = lo.min(v);
+                                    hi = hi.max(v);
+                                } else {
+                                    all_const = false;
+                                    break;
+                                }
+                            }
+                            if all_const {
+                                set_lo(lower, fi, lo);
+                                set_hi(upper, fi, hi);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -8720,14 +8830,34 @@ fn infer_field_int_bits(
     }
 
     for &fid in program.model.constraints.iter().chain(&program.model.invariants) {
-        scan(&program.fns[fid.index()].body, consts, &mut upper, &mut nonneg);
+        scan(&program.fns[fid.index()].body, consts, &mut lower, &mut upper);
     }
 
+    let has_constraints = !program.model.constraints.is_empty();
     (0..n)
-        .map(|i| match (upper[i], nonneg[i]) {
-            (Some(k), true) if (0..=5).contains(&k) => IntHint::Unsigned(3), // 0..=7 holds 0..=k+2
-            (Some(k), true) if (6..=13).contains(&k) => IntHint::Unsigned(4), // 0..=15
-            (Some(k), false) if (0..=12).contains(&k) => IntHint::Signed(5), // -16..=15
+        .map(|i| match (lower[i], upper[i]) {
+            (Some(lo), Some(hi)) if lo <= hi => {
+                // When state_constraint filters out-of-range successors after writing `next`,
+                // allow +2 headroom so e.g. `x <= 5` with `x' = x + 1` doesn't spuriously widen.
+                let eff_hi = if has_constraints { hi.saturating_add(2) } else { hi };
+                let Some(span) = eff_hi.checked_sub(lo).and_then(|d| d.checked_add(1)) else {
+                    return default_hint;
+                };
+                if span <= 0 {
+                    return default_hint;
+                }
+                let bits = crate::layout::bits_for_count(span as u64);
+                if bits <= 30 && bits < default_bits {
+                    if lo == 0 && (1i64 << bits) - 1 == eff_hi {
+                        IntHint::Unsigned(bits)
+                    } else {
+                        IntHint::Interval { lo, hi: eff_hi, bits }
+                    }
+                } else {
+                    default_hint
+                }
+            }
+            (None, Some(k)) if (0..=12).contains(&k) && 5 < default_bits => IntHint::Signed(5),
             _ => default_hint,
         })
         .collect()
@@ -9455,7 +9585,13 @@ fn pexpr_is_total(e: &PExpr) -> bool {
 fn int_bounds(e: &PExpr) -> Option<(i64, i64)> {
     match e {
         PExpr::Int(n) => Some((*n, *n)),
-        PExpr::Read { kind: ScalarKind::Range { lo, hi, .. }, .. } => Some((*lo, *hi)),
+        PExpr::Read {
+            kind: ScalarKind::Range { lo, hi, .. } | ScalarKind::IntervalInt { lo, hi, .. },
+            ..
+        } => Some((*lo, *hi)),
+        PExpr::Read { kind: ScalarKind::MixedRadix { lo, radix, .. }, .. } if *radix > 0 => {
+            Some((*lo, lo.saturating_add(i64::from(*radix) - 1)))
+        }
         PExpr::Read {
             kind: ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits }, ..
         } if *bits <= 30 => Some((0, (1i64 << *bits) - 1)),

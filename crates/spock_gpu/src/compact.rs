@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    layout::{read_bits, write_bits},
+    layout::{bits_for_count, read_bits, write_bits},
     lower::{FieldWrite, FlatAction, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef},
 };
 
@@ -68,9 +68,20 @@ fn write_u64_bits(words: &mut [u32], bit_offset: u32, bits: u32, val: u64) {
     }
 }
 
-/// Compacts `prog` and `init_packed` in place by eliminating provably constant bit spans and
-/// unreachable bits of `BitSet64` fields. Returns the number of bits eliminated.
+/// Compacts `prog` and `init_packed` in place by:
+/// 1. Eliminating provably constant bit spans and unreachable bits of `BitSet64` fields.
+/// 2. Packing non-power-of-two scalar slots into 32-bit mixed-radix product words
+///    (`TypedTLA.mixedRadix_*`) whenever doing so drops a 32-bit state word or crosses the
+///    `<= 62`-bit inline GPU state threshold.
+///
+/// Returns the total number of bits eliminated.
 pub fn compact_packed_program(prog: &mut PackedProgram, init_packed: &mut [Vec<u32>]) -> u32 {
+    let saved_const = compact_const_and_bitset(prog, init_packed);
+    let saved_mr = compact_mixed_radix(prog, init_packed);
+    saved_const + saved_mr
+}
+
+fn compact_const_and_bitset(prog: &mut PackedProgram, init_packed: &mut [Vec<u32>]) -> u32 {
     let total_bits = prog.layout.total_bits as usize;
     if total_bits <= 1 || init_packed.is_empty() {
         return 0;
@@ -370,6 +381,580 @@ pub fn compact_packed_program(prog: &mut PackedProgram, init_packed: &mut [Vec<u
     saved
 }
 
+/// Extracts `(orig_bits, radix, lo, check)` if `kind` is a non-power-of-two scalar eligible for
+/// 32-bit mixed-radix product packing (`check`: `0` = RangeViolation, `1` = IntOverflow).
+fn mixed_radix_spec(kind: ScalarKind) -> Option<(u32, u32, i64, u8)> {
+    match kind {
+        ScalarKind::Enum { count, bits } if bits >= 2 && count >= 3 && !count.is_power_of_two() => {
+            Some((bits, count, 0, 0))
+        }
+        ScalarKind::Range { lo, hi, bits } if bits >= 2 => {
+            let span = hi.checked_sub(lo)?.checked_add(1)?;
+            let radix = u32::try_from(span).ok()?;
+            (radix >= 3 && !radix.is_power_of_two()).then_some((bits, radix, lo, 0))
+        }
+        ScalarKind::IntervalInt { lo, hi, bits } if bits >= 2 => {
+            let span = hi.checked_sub(lo)?.checked_add(1)?;
+            let radix = u32::try_from(span).ok()?;
+            (radix >= 3 && !radix.is_power_of_two()).then_some((bits, radix, lo, 1))
+        }
+        _ => None,
+    }
+}
+
+/// Pass 2: Packs exclusive non-power-of-two scalar slots (`Enum`/`Range`/`IntervalInt`) into
+/// 32-bit mixed-radix product words (`TypedTLA.mixedRadix_*`) whenever doing so drops a 32-bit
+/// state word or crosses the `<= 62`-bit inline GPU state threshold.
+fn compact_mixed_radix(prog: &mut PackedProgram, init_packed: &mut [Vec<u32>]) -> u32 {
+    let total_bits = prog.layout.total_bits as usize;
+    if total_bits <= 2 || init_packed.is_empty() {
+        return 0;
+    }
+
+    let mut is_dynamic = vec![false; total_bits];
+    let mut non_bitset_access = vec![false; total_bits];
+    let mut bitset_spans: HashMap<usize, u32> = HashMap::new();
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    let mut init_zero_dummy = vec![false; total_bits];
+    let mut is_written_dummy = vec![false; total_bits];
+
+    // Map `bit_offset -> Some((orig_bits, radix, lo, check))` when every Read/Scalar write at
+    // `bit_offset` uses that exact spec, or `None` if poisoned by incompatible access.
+    let mut mr_cands: HashMap<usize, Option<(u32, u32, i64, u8)>> = HashMap::new();
+
+    fn record_slot(
+        off: u32,
+        kind: ScalarKind,
+        total_bits: usize,
+        mr_cands: &mut HashMap<usize, Option<(u32, u32, i64, u8)>>,
+    ) {
+        let w = kind.bits();
+        if w == 0 || (off as usize) + (w as usize) > total_bits {
+            return;
+        }
+        let spec = mixed_radix_spec(kind);
+        let entry = mr_cands.entry(off as usize).or_insert(spec);
+        if *entry != spec {
+            *entry = None;
+        }
+    }
+
+    fn scan_expr_mr(
+        e: &PExpr,
+        total_bits: usize,
+        mr_cands: &mut HashMap<usize, Option<(u32, u32, i64, u8)>>,
+    ) {
+        match e {
+            PExpr::Bool(_) | PExpr::Int(_) | PExpr::Bits(_) | PExpr::Var(_) => {}
+            PExpr::Read { bit_offset, kind, .. } => {
+                record_slot(*bit_offset, *kind, total_bits, mr_cands);
+            }
+            PExpr::ReadIndexed { index, .. } | PExpr::HasKey { index, .. } => {
+                scan_expr_mr(index, total_bits, mr_cands);
+            }
+            PExpr::MapLen { .. } => {}
+            PExpr::Not(expr)
+            | PExpr::Neg(expr)
+            | PExpr::ToNat(expr)
+            | PExpr::BitLen(expr)
+            | PExpr::BitSingleton { idx: expr, .. }
+            | PExpr::ExtractBits { val: expr, .. }
+            | PExpr::BitExtremum { set: expr, .. }
+            | PExpr::CheckSeqCap { len: expr, .. } => {
+                scan_expr_mr(expr, total_bits, mr_cands);
+            }
+            PExpr::Bin { lhs, rhs, .. }
+            | PExpr::BitIn { idx: lhs, set: rhs, .. }
+            | PExpr::BitRange { lo: lhs, hi: rhs, .. } => {
+                scan_expr_mr(lhs, total_bits, mr_cands);
+                scan_expr_mr(rhs, total_bits, mr_cands);
+            }
+            PExpr::If { cond, then, otherwise } => {
+                scan_expr_mr(cond, total_bits, mr_cands);
+                scan_expr_mr(then, total_bits, mr_cands);
+                scan_expr_mr(otherwise, total_bits, mr_cands);
+            }
+            PExpr::Let { val, body, .. } => {
+                scan_expr_mr(val, total_bits, mr_cands);
+                scan_expr_mr(body, total_bits, mr_cands);
+            }
+            PExpr::QuantRange { lo, hi, body, .. } => {
+                scan_expr_mr(lo, total_bits, mr_cands);
+                scan_expr_mr(hi, total_bits, mr_cands);
+                scan_expr_mr(body, total_bits, mr_cands);
+            }
+            PExpr::PackBits { parts } => {
+                for (_, _, ex) in parts {
+                    scan_expr_mr(ex, total_bits, mr_cands);
+                }
+            }
+            PExpr::QuantBits { words, body, .. } => {
+                for ex in words {
+                    scan_expr_mr(ex, total_bits, mr_cands);
+                }
+                scan_expr_mr(body, total_bits, mr_cands);
+            }
+            PExpr::BitVecOp { a, b, .. }
+            | PExpr::FloatOp { a, b, .. }
+            | PExpr::RationalOp { a, b, .. } => {
+                scan_expr_mr(a, total_bits, mr_cands);
+                if let Some(b) = b {
+                    scan_expr_mr(b, total_bits, mr_cands);
+                }
+            }
+        }
+    }
+
+    fn scan_writes_mr(
+        writes: &[FieldWrite],
+        total_bits: usize,
+        mr_cands: &mut HashMap<usize, Option<(u32, u32, i64, u8)>>,
+    ) {
+        for w in writes {
+            match w {
+                FieldWrite::Scalar { bit_offset, kind, value, .. } => {
+                    scan_expr_mr(value, total_bits, mr_cands);
+                    record_slot(*bit_offset, *kind, total_bits, mr_cands);
+                }
+                FieldWrite::Indexed { index, value, .. } => {
+                    scan_expr_mr(index, total_bits, mr_cands);
+                    scan_expr_mr(value, total_bits, mr_cands);
+                }
+                FieldWrite::RemoveKey { index, .. } => {
+                    scan_expr_mr(index, total_bits, mr_cands);
+                }
+                FieldWrite::ZeroBits { bit_offset, width } => {
+                    let lo = *bit_offset as usize;
+                    let hi = (lo + *width as usize).min(total_bits);
+                    for b in lo..hi {
+                        mr_cands.insert(b, None);
+                    }
+                }
+                FieldWrite::Cond { cond, then, otherwise } => {
+                    scan_expr_mr(cond, total_bits, mr_cands);
+                    scan_writes_mr(then, total_bits, mr_cands);
+                    scan_writes_mr(otherwise, total_bits, mr_cands);
+                }
+                FieldWrite::Let { val, .. } => scan_expr_mr(val, total_bits, mr_cands),
+            }
+        }
+    }
+
+    for act in &prog.actions {
+        for pre in &act.pre {
+            match pre {
+                PreStep::Guard(e) | PreStep::Let { val: e, .. } => {
+                    collect_expr_intervals(
+                        e,
+                        &mut is_dynamic,
+                        &mut non_bitset_access,
+                        &mut bitset_spans,
+                        &mut intervals,
+                    );
+                    scan_expr_mr(e, total_bits, &mut mr_cands);
+                }
+            }
+        }
+        collect_writes_intervals(
+            &act.writes,
+            &init_zero_dummy,
+            &mut is_written_dummy,
+            &mut is_dynamic,
+            &mut non_bitset_access,
+            &mut bitset_spans,
+            &mut intervals,
+        );
+        scan_writes_mr(&act.writes, total_bits, &mut mr_cands);
+    }
+    let mut visit_expr = |e: &PExpr| {
+        collect_expr_intervals(
+            e,
+            &mut is_dynamic,
+            &mut non_bitset_access,
+            &mut bitset_spans,
+            &mut intervals,
+        );
+        scan_expr_mr(e, total_bits, &mut mr_cands);
+    };
+    for (_, e) in &prog.invariants {
+        visit_expr(e);
+    }
+    for (_, e) in &prog.step_properties {
+        visit_expr(e);
+    }
+    for e in &prog.constraints {
+        visit_expr(e);
+    }
+    for e in &prog.step_constraints {
+        visit_expr(e);
+    }
+    if let Some(e) = &prog.terminal {
+        visit_expr(e);
+    }
+    if let Some(live) = &prog.liveness {
+        for e in &live.state_preds {
+            visit_expr(e);
+        }
+        for e in &live.step_preds {
+            visit_expr(e);
+        }
+    }
+    let _ = (&mut init_zero_dummy, &mut is_written_dummy);
+
+    intervals.retain(|&(lo, hi)| lo < hi && hi <= total_bits);
+    intervals.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in intervals {
+        if let Some(last) = spans.last_mut()
+            && lo < last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            spans.push((lo, hi));
+        }
+    }
+    let mut full_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for (lo, hi) in spans {
+        for b in cursor..lo {
+            full_spans.push((b, b + 1));
+        }
+        full_spans.push((lo, hi));
+        cursor = hi;
+    }
+    for b in cursor..total_bits {
+        full_spans.push((b, b + 1));
+    }
+
+    // Collect eligible non-overlapping spans with exact matching mixed-radix specs.
+    // Tuple: (span_idx, old_off, orig_bits, radix, lo_val, check)
+    let mut eligible: Vec<(usize, u32, u32, u32, i64, u8)> = Vec::new();
+    for (si, &(lo, hi)) in full_spans.iter().enumerate() {
+        let width = (hi - lo) as u32;
+        let Some(Some((orig_bits, radix, lo_val, check))) = mr_cands.get(&lo).copied() else {
+            continue;
+        };
+        if orig_bits != width || (lo..hi).any(|b| is_dynamic[b]) {
+            continue;
+        }
+        // Verify no other candidate/non-candidate access starts strictly inside (lo, hi).
+        if ((lo + 1)..hi).any(|b| mr_cands.contains_key(&b)) {
+            continue;
+        }
+        // Defensive check: every initial state digit must be strictly `< radix`.
+        if init_packed.iter().any(|st| read_bits(st, lo as u32, orig_bits) >= radix) {
+            continue;
+        }
+        eligible.push((si, lo as u32, orig_bits, radix, lo_val, check));
+    }
+
+    if eligible.len() < 2 {
+        return 0;
+    }
+
+    // Sort by highest fractional bit-waste first (largest `(2^orig_bits - radix) / 2^orig_bits`).
+    eligible.sort_by(|a, b| {
+        let waste_a = ((1u64 << a.2) - u64::from(a.3)) << (32 - a.2);
+        let waste_b = ((1u64 << b.2) - u64::from(b.3)) << (32 - b.2);
+        waste_b.cmp(&waste_a).then_with(|| a.1.cmp(&b.1))
+    });
+
+    // Greedily pack eligible slots into `<= 32`-bit mixed-radix product groups.
+    struct MrMember {
+        span_idx: usize,
+        old_off: u32,
+        orig_bits: u32,
+        stride: u32,
+        radix: u32,
+        lo_val: i64,
+        check: u8,
+    }
+    struct MrGroup {
+        members: Vec<MrMember>,
+        group_bits: u32,
+        orig_bits_sum: u32,
+        new_off: u32,
+    }
+
+    let mut groups: Vec<MrGroup> = Vec::new();
+    let mut used = vec![false; eligible.len()];
+    for i in 0..eligible.len() {
+        if used[i] {
+            continue;
+        }
+        let mut prod: u64 = 1;
+        let mut orig_sum: u32 = 0;
+        let mut members: Vec<MrMember> = Vec::new();
+        for j in i..eligible.len() {
+            if used[j] {
+                continue;
+            }
+            let (span_idx, old_off, orig_bits, radix, lo_val, check) = eligible[j];
+            let Some(next_prod) = prod.checked_mul(u64::from(radix)) else {
+                continue;
+            };
+            if next_prod > (1u64 << 32) {
+                continue;
+            }
+            members.push(MrMember {
+                span_idx,
+                old_off,
+                orig_bits,
+                stride: prod as u32,
+                radix,
+                lo_val,
+                check,
+            });
+            prod = next_prod;
+            orig_sum += orig_bits;
+            used[j] = true;
+        }
+        let group_bits = bits_for_count(prod);
+        if members.len() >= 2 && group_bits < orig_sum {
+            groups.push(MrGroup { members, group_bits, orig_bits_sum: orig_sum, new_off: 0 });
+        }
+    }
+
+    let total_saved: u32 = groups.iter().map(|g| g.orig_bits_sum - g.group_bits).sum();
+    if total_saved == 0 {
+        return 0;
+    }
+
+    let old_total_bits = total_bits as u32;
+    let new_total_bits = old_total_bits - total_saved;
+    let new_words = (new_total_bits as usize).div_ceil(32).max(1);
+    let crosses_inline62 = old_total_bits > 62 && new_total_bits <= 62;
+    let drops_word = new_words < prog.layout.words;
+    let forced = std::env::var_os("SPOCK_GPU_FORCE_MIXED_RADIX").is_some();
+    if !(crosses_inline62 || drops_word || forced) {
+        return 0;
+    }
+
+    // Mark spans absorbed into mixed-radix groups.
+    let mut in_group = vec![false; full_spans.len()];
+    for g in &groups {
+        for m in &g.members {
+            in_group[m.span_idx] = true;
+        }
+    }
+
+    // Assign tight new offsets: first non-grouped live spans, then mixed-radix group words.
+    let mut bit_remap = vec![u32::MAX; total_bits];
+    let mut kept_spans: Vec<(usize, usize, u32)> = Vec::new();
+    let mut next_bit: u32 = 0;
+    for (si, &(lo, hi)) in full_spans.iter().enumerate() {
+        if in_group[si] {
+            continue;
+        }
+        kept_spans.push((lo, hi, next_bit));
+        for (delta, slot) in bit_remap[lo..hi].iter_mut().enumerate() {
+            *slot = next_bit + delta as u32;
+        }
+        next_bit += (hi - lo) as u32;
+    }
+
+    let mut mr_rewrite: HashMap<u32, (u32, ScalarKind)> = HashMap::new();
+    for g in &mut groups {
+        g.new_off = next_bit;
+        for m in &g.members {
+            mr_rewrite.insert(
+                m.old_off,
+                (
+                    g.new_off,
+                    ScalarKind::MixedRadix {
+                        group_bits: g.group_bits,
+                        stride: m.stride,
+                        radix: m.radix,
+                        lo: m.lo_val,
+                        check: m.check,
+                    },
+                ),
+            );
+        }
+        next_bit += g.group_bits;
+    }
+    debug_assert_eq!(next_bit, new_total_bits);
+
+    fn rewrite_expr_mr(
+        expr: &mut PExpr,
+        bit_remap: &[u32],
+        mr_rewrite: &HashMap<u32, (u32, ScalarKind)>,
+    ) {
+        match expr {
+            PExpr::Bool(_) | PExpr::Int(_) | PExpr::Bits(_) | PExpr::Var(_) => {}
+            PExpr::Read { bit_offset, kind, .. } => {
+                if let Some(&(new_off, new_kind)) = mr_rewrite.get(bit_offset) {
+                    *bit_offset = new_off;
+                    *kind = new_kind;
+                } else if kind.bits() > 0 {
+                    *bit_offset = bit_remap[*bit_offset as usize];
+                }
+            }
+            PExpr::ReadIndexed { base_offset, index, .. }
+            | PExpr::HasKey { base_offset, index, .. } => {
+                rewrite_expr_mr(index, bit_remap, mr_rewrite);
+                *base_offset = bit_remap[*base_offset as usize];
+            }
+            PExpr::MapLen { base_offset, .. } => {
+                *base_offset = bit_remap[*base_offset as usize];
+            }
+            PExpr::Not(e)
+            | PExpr::Neg(e)
+            | PExpr::ToNat(e)
+            | PExpr::BitLen(e)
+            | PExpr::BitSingleton { idx: e, .. }
+            | PExpr::ExtractBits { val: e, .. }
+            | PExpr::BitExtremum { set: e, .. }
+            | PExpr::CheckSeqCap { len: e, .. } => {
+                rewrite_expr_mr(e, bit_remap, mr_rewrite);
+            }
+            PExpr::Bin { lhs, rhs, .. }
+            | PExpr::BitIn { idx: lhs, set: rhs, .. }
+            | PExpr::BitRange { lo: lhs, hi: rhs, .. } => {
+                rewrite_expr_mr(lhs, bit_remap, mr_rewrite);
+                rewrite_expr_mr(rhs, bit_remap, mr_rewrite);
+            }
+            PExpr::If { cond, then, otherwise } => {
+                rewrite_expr_mr(cond, bit_remap, mr_rewrite);
+                rewrite_expr_mr(then, bit_remap, mr_rewrite);
+                rewrite_expr_mr(otherwise, bit_remap, mr_rewrite);
+            }
+            PExpr::Let { val, body, .. } => {
+                rewrite_expr_mr(val, bit_remap, mr_rewrite);
+                rewrite_expr_mr(body, bit_remap, mr_rewrite);
+            }
+            PExpr::QuantRange { lo, hi, body, .. } => {
+                rewrite_expr_mr(lo, bit_remap, mr_rewrite);
+                rewrite_expr_mr(hi, bit_remap, mr_rewrite);
+                rewrite_expr_mr(body, bit_remap, mr_rewrite);
+            }
+            PExpr::PackBits { parts } => {
+                for (_, _, e) in parts {
+                    rewrite_expr_mr(e, bit_remap, mr_rewrite);
+                }
+            }
+            PExpr::QuantBits { words, body, .. } => {
+                for e in words {
+                    rewrite_expr_mr(e, bit_remap, mr_rewrite);
+                }
+                rewrite_expr_mr(body, bit_remap, mr_rewrite);
+            }
+            PExpr::BitVecOp { a, b, .. }
+            | PExpr::FloatOp { a, b, .. }
+            | PExpr::RationalOp { a, b, .. } => {
+                rewrite_expr_mr(a, bit_remap, mr_rewrite);
+                if let Some(b) = b {
+                    rewrite_expr_mr(b, bit_remap, mr_rewrite);
+                }
+            }
+        }
+    }
+
+    fn rewrite_writes_mr(
+        writes: &mut [FieldWrite],
+        bit_remap: &[u32],
+        mr_rewrite: &HashMap<u32, (u32, ScalarKind)>,
+    ) {
+        for w in writes {
+            match w {
+                FieldWrite::Scalar { bit_offset, kind, value, .. } => {
+                    rewrite_expr_mr(value, bit_remap, mr_rewrite);
+                    if let Some(&(new_off, new_kind)) = mr_rewrite.get(bit_offset) {
+                        *bit_offset = new_off;
+                        *kind = new_kind;
+                    } else if kind.bits() > 0 {
+                        *bit_offset = bit_remap[*bit_offset as usize];
+                    }
+                }
+                FieldWrite::Indexed { base_offset, index, value, .. } => {
+                    rewrite_expr_mr(index, bit_remap, mr_rewrite);
+                    rewrite_expr_mr(value, bit_remap, mr_rewrite);
+                    *base_offset = bit_remap[*base_offset as usize];
+                }
+                FieldWrite::RemoveKey { base_offset, index, .. } => {
+                    rewrite_expr_mr(index, bit_remap, mr_rewrite);
+                    *base_offset = bit_remap[*base_offset as usize];
+                }
+                FieldWrite::ZeroBits { bit_offset, width } => {
+                    if *width > 0 {
+                        *bit_offset = bit_remap[*bit_offset as usize];
+                    }
+                }
+                FieldWrite::Cond { cond, then, otherwise } => {
+                    rewrite_expr_mr(cond, bit_remap, mr_rewrite);
+                    rewrite_writes_mr(then, bit_remap, mr_rewrite);
+                    rewrite_writes_mr(otherwise, bit_remap, mr_rewrite);
+                }
+                FieldWrite::Let { val, .. } => rewrite_expr_mr(val, bit_remap, mr_rewrite),
+            }
+        }
+    }
+
+    for act in &mut prog.actions {
+        for pre in &mut act.pre {
+            match pre {
+                PreStep::Guard(e) | PreStep::Let { val: e, .. } => {
+                    rewrite_expr_mr(e, &bit_remap, &mr_rewrite);
+                }
+            }
+        }
+        rewrite_writes_mr(&mut act.writes, &bit_remap, &mr_rewrite);
+    }
+    for (_, e) in &mut prog.invariants {
+        rewrite_expr_mr(e, &bit_remap, &mr_rewrite);
+    }
+    for (_, e) in &mut prog.step_properties {
+        rewrite_expr_mr(e, &bit_remap, &mr_rewrite);
+    }
+    for e in &mut prog.constraints {
+        rewrite_expr_mr(e, &bit_remap, &mr_rewrite);
+    }
+    for e in &mut prog.step_constraints {
+        rewrite_expr_mr(e, &bit_remap, &mr_rewrite);
+    }
+    if let Some(e) = &mut prog.terminal {
+        rewrite_expr_mr(e, &bit_remap, &mr_rewrite);
+    }
+    if let Some(live) = &mut prog.liveness {
+        for e in &mut live.state_preds {
+            rewrite_expr_mr(e, &bit_remap, &mr_rewrite);
+        }
+        for e in &mut live.step_preds {
+            rewrite_expr_mr(e, &bit_remap, &mr_rewrite);
+        }
+    }
+
+    // Repack every initial state into the mixed-radix compacted layout.
+    for st in init_packed.iter_mut() {
+        let mut dst = vec![0u32; new_words];
+        for &(lo, hi, new_lo) in &kept_spans {
+            let mut rem = (hi - lo) as u32;
+            let mut src_off = lo as u32;
+            let mut dst_off = new_lo;
+            while rem > 0 {
+                let chunk = rem.min(32);
+                write_bits(&mut dst, dst_off, chunk, read_bits(st, src_off, chunk));
+                src_off += chunk;
+                dst_off += chunk;
+                rem -= chunk;
+            }
+        }
+        for g in &groups {
+            let mut acc = 0u32;
+            for m in &g.members {
+                let d = read_bits(st, m.old_off, m.orig_bits);
+                acc = acc.wrapping_add(d.wrapping_mul(m.stride));
+            }
+            write_bits(&mut dst, g.new_off, g.group_bits, acc);
+        }
+        *st = dst;
+    }
+
+    prog.layout.total_bits = new_total_bits;
+    prog.layout.words = new_words;
+    total_saved
+}
+
 /// Abstract domain for a bitset expression relative to a target `BitSet64` field `field_lo`:
 /// `(inherits_cur_field, extra_1_bits)` means every `1` bit in the expression's value is either
 /// already set in `cur[field_lo]` (if `inherits_cur_field`) or set in `extra_1_bits`.
@@ -493,10 +1078,21 @@ fn expr_small_int_mask(
             ScalarKind::Enum { count, .. } if count > 0 && count <= 64 => {
                 Some(if count == 64 { u64::MAX } else { (1u64 << count) - 1 })
             }
-            ScalarKind::Range { lo, hi, .. } if lo >= 0 && hi >= lo && hi < 64 => {
+            ScalarKind::Range { lo, hi, .. } | ScalarKind::IntervalInt { lo, hi, .. }
+                if lo >= 0 && hi >= lo && hi < 64 =>
+            {
                 let mut m = 0u64;
                 for v in lo..=hi {
                     m |= 1u64 << (v as u32);
+                }
+                Some(m)
+            }
+            ScalarKind::MixedRadix { lo, radix, .. }
+                if lo >= 0 && radix > 0 && lo + i64::from(radix) <= 64 =>
+            {
+                let mut m = 0u64;
+                for d in 0..radix {
+                    m |= 1u64 << ((lo as u32) + d);
                 }
                 Some(m)
             }
@@ -836,8 +1432,12 @@ fn collect_writes_intervals(
 fn const_expr_for_read(init0: &[u32], bit_offset: u32, kind: ScalarKind) -> PExpr {
     match kind {
         ScalarKind::Bool => PExpr::Bool(read_bits(init0, bit_offset, 1) != 0),
-        ScalarKind::Range { lo, bits, .. } => {
+        ScalarKind::Range { lo, bits, .. } | ScalarKind::IntervalInt { lo, bits, .. } => {
             PExpr::Int(lo + i64::from(read_bits(init0, bit_offset, bits)))
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, .. } => {
+            let w = read_bits(init0, bit_offset, group_bits);
+            PExpr::Int(lo + i64::from((w / stride) % radix))
         }
         ScalarKind::SignedInt { bits } => {
             let bias = 1i64 << (bits - 1);
@@ -882,13 +1482,15 @@ fn rewrite_writes(
         match &mut w {
             FieldWrite::Scalar { bit_offset, kind, value, .. } => {
                 rewrite_expr(value, bit_remap, bitset_masks, init0);
-                let old_off = *bit_offset;
-                let new_off = bit_remap[old_off as usize];
-                debug_assert_ne!(new_off, u32::MAX, "written bit must remain live");
-                if let Some(&(live_bits, live_mask)) = bitset_masks.get(&old_off) {
-                    *kind = ScalarKind::MaskedBitSet64 { bits: live_bits, live_mask };
+                if kind.bits() > 0 {
+                    let old_off = *bit_offset;
+                    let new_off = bit_remap[old_off as usize];
+                    debug_assert_ne!(new_off, u32::MAX, "written bit must remain live");
+                    if let Some(&(live_bits, live_mask)) = bitset_masks.get(&old_off) {
+                        *kind = ScalarKind::MaskedBitSet64 { bits: live_bits, live_mask };
+                    }
+                    *bit_offset = new_off;
                 }
-                *bit_offset = new_off;
                 out.push(w);
             }
             FieldWrite::Indexed { base_offset, index, value, .. } => {

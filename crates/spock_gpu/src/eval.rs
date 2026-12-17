@@ -80,7 +80,13 @@ enum EvalFault {
 fn read_scalar(state: &[u32], bit_offset: u32, kind: ScalarKind) -> i64 {
     match kind {
         ScalarKind::Bool => i64::from(read_bits(state, bit_offset, 1)),
-        ScalarKind::Range { lo, bits, .. } => lo + i64::from(read_bits(state, bit_offset, bits)),
+        ScalarKind::Range { lo, bits, .. } | ScalarKind::IntervalInt { lo, bits, .. } => {
+            lo + i64::from(read_bits(state, bit_offset, bits))
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, .. } => {
+            let w = read_bits(state, bit_offset, group_bits);
+            lo + i64::from((w / stride) % radix)
+        }
         ScalarKind::SignedInt { bits } => {
             let bias = 1i64 << (bits - 1);
             i64::from(read_bits(state, bit_offset, bits)) - bias
@@ -135,6 +141,29 @@ fn write_scalar(
                 return Err(EvalFault::RangeViolation(write_idx));
             }
             write_bits(state, bit_offset, bits, (val - lo) as u32);
+            Ok(())
+        }
+        ScalarKind::IntervalInt { lo, hi, bits } => {
+            if val < lo || val > hi {
+                return Err(EvalFault::IntOverflow);
+            }
+            write_bits(state, bit_offset, bits, (val - lo) as u32);
+            Ok(())
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, check } => {
+            let hi = lo + i64::from(radix) - 1;
+            if val < lo || val > hi {
+                return Err(if check == 1 {
+                    EvalFault::IntOverflow
+                } else {
+                    EvalFault::RangeViolation(write_idx)
+                });
+            }
+            let w = read_bits(state, bit_offset, group_bits);
+            let old_d = (w / stride) % radix;
+            let new_d = (val - lo) as u32;
+            let w_new = w.wrapping_add(new_d.wrapping_sub(old_d).wrapping_mul(stride));
+            write_bits(state, bit_offset, group_bits, w_new);
             Ok(())
         }
         ScalarKind::SignedInt { bits } => {

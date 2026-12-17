@@ -2416,7 +2416,12 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
     fn kind_bound(kind: ScalarKind) -> Option<i64> {
         match kind {
             ScalarKind::Bool => Some(1),
-            ScalarKind::Range { lo, hi, .. } => {
+            ScalarKind::Range { lo, hi, .. } | ScalarKind::IntervalInt { lo, hi, .. } => {
+                let a = lo.checked_abs()?.max(hi.checked_abs()?);
+                (a <= MAX_I32).then_some(a)
+            }
+            ScalarKind::MixedRadix { lo, radix, .. } if radix > 0 => {
+                let hi = lo.checked_add(i64::from(radix) - 1)?;
                 let a = lo.checked_abs()?.max(hi.checked_abs()?);
                 (a <= MAX_I32).then_some(a)
             }
@@ -2800,7 +2805,10 @@ fn emit_writes_msl(
 /// for a kind it writes unchecked.
 fn checked_write_range(kind: ScalarKind) -> Option<(i64, i64)> {
     match kind {
-        ScalarKind::Range { lo, hi, .. } => Some((lo, hi)),
+        ScalarKind::Range { lo, hi, .. } | ScalarKind::IntervalInt { lo, hi, .. } => Some((lo, hi)),
+        ScalarKind::MixedRadix { lo, radix, .. } => {
+            (radix > 0).then(|| (lo, lo.saturating_add(i64::from(radix) - 1)))
+        }
         ScalarKind::SignedInt { bits } if (1..=63).contains(&bits) => {
             let bias = 1i64 << (bits - 1);
             Some((-bias, bias - 1))
@@ -2842,9 +2850,16 @@ fn emit_write_scalar_in_range(
     ind: &str,
 ) {
     let bits = match kind {
-        ScalarKind::Range { lo, bits, .. } => {
+        ScalarKind::Range { lo, bits, .. } | ScalarKind::IntervalInt { lo, bits, .. } => {
             let v = format!("uint({val_expr} - Val({lo}))");
             writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});");
+            return;
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, .. } => {
+            writeln!(
+                out,
+                "{ind}{{ uint _mr_w = read_bits({buf}, {off_expr}, {group_bits}u); uint _mr_old = (_mr_w / {stride}u) % {radix}u; write_bits({buf}, {off_expr}, {group_bits}u, _mr_w + (uint({val_expr} - Val({lo})) - _mr_old) * {stride}u); }}"
+            );
             return;
         }
         ScalarKind::SignedInt { bits } => {
@@ -2871,6 +2886,8 @@ fn write_can_fail(kind: ScalarKind) -> bool {
     matches!(
         kind,
         ScalarKind::Range { .. }
+            | ScalarKind::IntervalInt { .. }
+            | ScalarKind::MixedRadix { .. }
             | ScalarKind::SignedInt { .. }
             | ScalarKind::UnsignedInt { .. }
             | ScalarKind::Nat { .. }
@@ -3312,6 +3329,15 @@ impl ExprGen {
                                 "{ind}    if ({v} < Val({lo}) || {v} > Val({hi})) {{ flags |= FLAG_RANGE_VIOL; }} else {{ {dst}_u |= ((uint({v} - Val({lo})) & {mask}u) << {off}u); }}"
                             );
                         }
+                        ScalarKind::IntervalInt { lo, hi, .. } => {
+                            writeln!(
+                                out,
+                                "{ind}    if ({v} < Val({lo}) || {v} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ {dst}_u |= ((uint({v} - Val({lo})) & {mask}u) << {off}u); }}"
+                            );
+                        }
+                        ScalarKind::MixedRadix { .. } => {
+                            unreachable!("MixedRadix never appears inside PackBits")
+                        }
                         ScalarKind::SignedInt { bits } => {
                             let lo = -(1i64 << (bits - 1));
                             let hi = (1i64 << (bits - 1)) - 1;
@@ -3363,7 +3389,12 @@ impl ExprGen {
                     | ScalarKind::RawBits64
                     | ScalarKind::BitSet64 { .. }
                     | ScalarKind::MaskedBitSet64 { .. } => format!("Val({raw})"),
-                    ScalarKind::Range { lo, .. } => format!("(Val({lo}) + Val({raw}))"),
+                    ScalarKind::Range { lo, .. } | ScalarKind::IntervalInt { lo, .. } => {
+                        format!("(Val({lo}) + Val({raw}))")
+                    }
+                    ScalarKind::MixedRadix { .. } => {
+                        unreachable!("MixedRadix never appears inside ExtractBits")
+                    }
                     ScalarKind::SignedInt { bits } => {
                         let bias = 1i64 << (bits - 1);
                         format!("(Val({raw}) - Val({bias}))")
@@ -3521,8 +3552,14 @@ fn emit_read_scalar_assign(
         ScalarKind::Bool => {
             writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, 1u));");
         }
-        ScalarKind::Range { lo, bits, .. } => {
+        ScalarKind::Range { lo, bits, .. } | ScalarKind::IntervalInt { lo, bits, .. } => {
             writeln!(out, "{ind}{dst} = Val({lo}) + Val(read_bits({buf}, {off_expr}, {bits}u));");
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, .. } => {
+            writeln!(
+                out,
+                "{ind}{dst} = Val({lo}) + Val((read_bits({buf}, {off_expr}, {group_bits}u) / {stride}u) % {radix}u);"
+            );
         }
         ScalarKind::SignedInt { bits } => {
             let bias = 1i64 << (bits - 1);
@@ -3569,6 +3606,24 @@ fn emit_write_scalar(
             writeln!(
                 out,
                 "{ind}if ({val_expr} < Val({lo}) || {val_expr} > Val({hi})) {{ flags |= FLAG_RANGE_VIOL; range_id = {field_idx}u; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr} - Val({lo}))); }}"
+            );
+        }
+        ScalarKind::IntervalInt { lo, hi, bits } => {
+            writeln!(
+                out,
+                "{ind}if ({val_expr} < Val({lo}) || {val_expr} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr} - Val({lo}))); }}"
+            );
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, check } => {
+            let hi = lo + i64::from(radix) - 1;
+            let oob = if check == 1 {
+                "flags |= FLAG_OVERFLOW;".to_string()
+            } else {
+                format!("flags |= FLAG_RANGE_VIOL; range_id = {field_idx}u;")
+            };
+            writeln!(
+                out,
+                "{ind}if ({val_expr} < Val({lo}) || {val_expr} > Val({hi})) {{ {oob} }} else {{ uint _mr_w = read_bits({buf}, {off_expr}, {group_bits}u); uint _mr_old = (_mr_w / {stride}u) % {radix}u; write_bits({buf}, {off_expr}, {group_bits}u, _mr_w + (uint({val_expr} - Val({lo})) - _mr_old) * {stride}u); }}"
             );
         }
         ScalarKind::SignedInt { bits } => {

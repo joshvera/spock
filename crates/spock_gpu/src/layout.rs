@@ -165,6 +165,14 @@ pub enum PackedTy {
         hi: i64,
         bits: u32,
     },
+    /// Unbounded `Type::Int` with a statically inferred per-field interval `lo..=hi` stored
+    /// biased unsigned as `(v - lo)` in `bits` bits (mechanized in `TypedTLA.fieldInterval_*`).
+    /// Any write outside `[lo, hi]` traps `IntOverflow` and triggers clean width widening.
+    IntervalInt {
+        lo: i64,
+        hi: i64,
+        bits: u32,
+    },
     /// Unbounded `Type::Int` stored biased unsigned as `(v + (1 << (bits - 1)))` in `bits` bits.
     /// Any write outside `[-(1 << (bits - 1)), (1 << (bits - 1)) - 1]` triggers `overflow_flag`.
     SignedInt {
@@ -264,6 +272,7 @@ impl PackedTy {
             PackedTy::Float(ft) => ft.bits(),
             PackedTy::Rational => 64,
             PackedTy::Range { bits, .. }
+            | PackedTy::IntervalInt { bits, .. }
             | PackedTy::SignedInt { bits }
             | PackedTy::UnsignedInt { bits }
             | PackedTy::Nat { bits }
@@ -297,6 +306,12 @@ pub struct StateLayout {
 pub enum IntHint {
     Signed(u32),
     Unsigned(u32),
+    /// Per-field inferred interval `[lo, hi]` stored in `bits` bits (OOB traps `IntOverflow`).
+    Interval {
+        lo: i64,
+        hi: i64,
+        bits: u32,
+    },
 }
 
 impl StateLayout {
@@ -666,7 +681,7 @@ fn scalar_code_cardinality(ty: &PackedTy) -> Option<u32> {
     match ty {
         PackedTy::Bool => Some(2),
         PackedTy::BitVec(bv) if bv.width == IntWidth::W8 => Some(256),
-        PackedTy::Range { lo, hi, .. } => {
+        PackedTy::Range { lo, hi, .. } | PackedTy::IntervalInt { lo, hi, .. } => {
             let span = hi.checked_sub(*lo)?.checked_add(1)?;
             u32::try_from(span).ok().filter(|&c| c <= (1 << 16))
         }
@@ -734,6 +749,10 @@ pub fn plan_ty(
             *has_unbounded_int = true;
             let bits = match hint {
                 IntHint::Signed(b) | IntHint::Unsigned(b) => b.min(31),
+                IntHint::Interval { hi, .. } if hi >= 0 => {
+                    bits_for_count((hi as u64).saturating_add(1)).min(31)
+                }
+                IntHint::Interval { bits, .. } => bits.min(31),
             };
             Ok(PackedTy::Nat { bits })
         }
@@ -742,6 +761,7 @@ pub fn plan_ty(
             Ok(match hint {
                 IntHint::Signed(bits) => PackedTy::SignedInt { bits },
                 IntHint::Unsigned(bits) => PackedTy::UnsignedInt { bits },
+                IntHint::Interval { lo, hi, bits } => PackedTy::IntervalInt { lo, hi, bits },
             })
         }
         Type::Range { lo, hi } => {
@@ -996,6 +1016,7 @@ fn is_direct_scalar_ty(ty: &PackedTy) -> bool {
         ty,
         PackedTy::Bool
             | PackedTy::Range { .. }
+            | PackedTy::IntervalInt { .. }
             | PackedTy::SignedInt { .. }
             | PackedTy::UnsignedInt { .. }
             | PackedTy::Nat { .. }
@@ -1019,6 +1040,13 @@ fn pack_scalar(
         (PackedTy::Range { lo, hi, bits }, RawScalar::Int(n)) => {
             if n < *lo || n > *hi {
                 return Err(PackError::RangeViolation { value: n, lo: *lo, hi: *hi });
+            }
+            write_bits(buf, offset, *bits, (n - *lo) as u32);
+            Ok(())
+        }
+        (PackedTy::IntervalInt { lo, hi, bits }, RawScalar::Int(n)) => {
+            if n < *lo || n > *hi {
+                return Err(PackError::IntOverflow { value: n, bits: *bits });
             }
             write_bits(buf, offset, *bits, (n - *lo) as u32);
             Ok(())
@@ -1108,6 +1136,13 @@ pub fn pack_value(
         (PackedTy::Range { lo, hi, bits }, Value::Int(n)) => {
             if *n < *lo || *n > *hi {
                 return Err(PackError::RangeViolation { value: *n, lo: *lo, hi: *hi });
+            }
+            write_bits(buf, offset, *bits, (*n - *lo) as u32);
+            Ok(())
+        }
+        (PackedTy::IntervalInt { lo, hi, bits }, Value::Int(n)) => {
+            if *n < *lo || *n > *hi {
+                return Err(PackError::IntOverflow { value: *n, bits: *bits });
             }
             write_bits(buf, offset, *bits, (*n - *lo) as u32);
             Ok(())
@@ -1265,7 +1300,7 @@ pub fn unpack_value(words: &[u32], offset: u32, ty: &PackedTy) -> Value {
             let hi = u64::from(read_bits(words, offset + 32, 32));
             Value::Rational(unpack_rational_u64((hi << 32) | lo))
         }
-        PackedTy::Range { lo, bits, .. } => {
+        PackedTy::Range { lo, bits, .. } | PackedTy::IntervalInt { lo, bits, .. } => {
             Value::Int(*lo + i64::from(read_bits(words, offset, *bits)))
         }
         PackedTy::SignedInt { bits } => {
