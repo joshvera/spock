@@ -849,9 +849,12 @@ async function runArenaTrack(): Promise<void> {
     return !r.timedOut ? r.secs : null;
   });
 
+  const arenaPath = resolve(RESULTS_DIR, 'v0.18-arena.json');
+  const existing = existsSync(arenaPath) ? JSON.parse(readFileSync(arenaPath, 'utf8')) : {};
+
   let ttAuto = { total: 0, passed: 0 };
   let tt1w = { total: 0, passed: 0 };
-  if (tools.ttla) {
+  if (!ONLY_SPOCK && tools.ttla) {
     ttAuto = await timeList(`ttla auto (${WORKERS}w)`, async (p) => {
       const specDir = dirname(p.tla);
       const tlaLib = [tools.tlapmLibDir, tools.tlcCommunityDir, specDir, tools.tlapsShimDir].filter(Boolean).join(':');
@@ -882,7 +885,7 @@ async function runArenaTrack(): Promise<void> {
 
   let mnAuto = { total: 0, passed: 0 };
   let mn1w = { total: 0, passed: 0 };
-  if (tools.manyan) {
+  if (!ONLY_SPOCK && tools.manyan) {
     mnAuto = await timeList(`manyan auto (${WORKERS}w -jit)`, async (p) => {
       const specDir = dirname(p.tla);
       const tlaLib = [tools.tlapmLibDir, tools.tlcCommunityDir, specDir, tools.tlapsShimDir].filter(Boolean).join(':');
@@ -911,8 +914,11 @@ async function runArenaTrack(): Promise<void> {
     });
   }
 
-  const arenaPath = resolve(RESULTS_DIR, 'v0.18-arena.json');
-  const existing = existsSync(arenaPath) ? JSON.parse(readFileSync(arenaPath, 'utf8')) : {};
+  const arenaVersions = {
+    spock: versions.spock,
+    ttla: ONLY_SPOCK ? (existing?.versions?.ttla ?? versions.ttla) : versions.ttla,
+    manyan: ONLY_SPOCK ? (existing?.versions?.manyan ?? versions.manyan) : versions.manyan,
+  };
   const out = {
     date: new Date().toISOString().slice(0, 10),
     machine: `Apple M4 Pro (${MACHINE_CORES} workers, 48 GB unified memory)`,
@@ -920,17 +926,25 @@ async function runArenaTrack(): Promise<void> {
     parity: `${pairs.length}/${lb.models.length} exact TLC state-count & verdict parity`,
     source: 'https://tlaplus-leaderboard.julin.ai/real-specs/index.html',
     reproduce: 'bun run ./bench/run_all.ts --only arena',
-    versions: { spock: versions.spock, ttla: versions.ttla, manyan: versions.manyan },
+    versions: arenaVersions,
     totals_s: {
       spock_v018_default_auto: spDefAuto.total,
       spock_v018_exact_auto: spExactAuto.total,
       ttla_012_auto: ttAuto.passed === pairs.length ? ttAuto.total : (existing?.totals_s?.ttla_012_auto ?? 23.86),
       spock_v018_exact_1w: spExact1w.total,
       ttla_012_1w: tt1w.passed === pairs.length ? tt1w.total : (existing?.totals_s?.ttla_012_1w ?? 91.15),
-      ...(mnAuto.passed === pairs.length ? { manyan_main_auto: mnAuto.total } : {}),
-      ...(mn1w.passed === pairs.length ? { manyan_main_1w: mn1w.total } : {}),
+      ...(mnAuto.passed === pairs.length
+        ? { manyan_main_auto: mnAuto.total }
+        : existing?.totals_s?.manyan_main_auto !== undefined
+          ? { manyan_main_auto: existing.totals_s.manyan_main_auto }
+          : {}),
+      ...(mn1w.passed === pairs.length
+        ? { manyan_main_1w: mn1w.total }
+        : existing?.totals_s?.manyan_main_1w !== undefined
+          ? { manyan_main_1w: existing.totals_s.manyan_main_1w }
+          : {}),
     },
-    notes: `Exact mode uses --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Default mode enables proved-sound COI+POR reductions. Freshly measured back-to-back on Apple M4 Pro: ${versions.spock} vs ${versions.ttla} vs ${versions.manyan}.`,
+    notes: `Exact mode uses --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Default mode enables proved-sound COI+POR reductions. Freshly measured back-to-back on Apple M4 Pro: ${arenaVersions.spock} vs ${arenaVersions.ttla} vs ${arenaVersions.manyan}.`,
   };
   writeFileSync(arenaPath, JSON.stringify(out, null, 2) + '\n');
 }

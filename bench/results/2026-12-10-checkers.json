@@ -2,7 +2,7 @@
   "date": "2026-12-17",
   "machine": "Apple M4 Pro (12 workers, 16-core Metal GPU)",
   "timeout_s": 120,
-  "notes": "End-to-end wall-clock seconds on Apple M4 Pro (all contenders built from latest #main/#master with maximum fair multicore + GPU settings, warmed runs): spock 0.18.0 (e327648) (--gpu with 12w CPU fallback, --no-cache), warpspec 0.5.0 (22207ce) (--gpu / --threads auto Metal + Cranelift JIT), manyan version 0.29.2 (45a600e6) (PGO, -workers 12 -jit -lncheck final), everystate 0.4.12 (3bb2699) (fat-LTO, -workers 12 -lncheck final), TLC 2026.12.16.022133 (OpenJDK) (-XX:+UseParallelGC -Xmx16g -workers 12 -lncheck final), quint 0.35.0 (18a7095) (verify --backend tlc, workers=12). Every numeric cell verified the identical exact distinct state count per model; 'timeout' indicates >120 s; 'error' indicates runtime/checker failure; null indicates no official port.",
+  "notes": "End-to-end wall-clock seconds on Apple M4 Pro (all contenders built from latest #main/#master with maximum fair multicore + GPU settings, warmed runs): spock 0.18.0 (5cf0e38) (--gpu with 12w CPU fallback, --no-cache), warpspec 0.5.0 (22207ce) (--gpu / --threads auto Metal + Cranelift JIT), manyan version 0.29.2 (45a600e6) (PGO, -workers 12 -jit -lncheck final), everystate 0.4.12 (3bb2699) (fat-LTO, -workers 12 -lncheck final), TLC 2026.12.16.022133 (OpenJDK) (-XX:+UseParallelGC -Xmx16g -workers 12 -lncheck final), quint 0.35.0 (18a7095) (verify --backend tlc, workers=12). Every numeric cell verified the identical exact distinct state count per model; 'timeout' indicates >120 s; 'error' indicates runtime/checker failure; null indicates no official port.",
   "specs": {
     "two_phase_9": {
       "protocol": "TwoPhase (9 RMs)",
@@ -21,7 +21,7 @@
       "protocol": "TwoPhase (10 RMs)",
       "distinct_states": 61515776,
       "wall_s": {
-        "spock": 0.679,
+        "spock": 0.568,
         "warpspec": 0.545,
         "manyan": 36.511,
         "everystate": 25.621,
@@ -34,7 +34,7 @@
       "protocol": "TwoPhase (11 RMs)",
       "distinct_states": 366993408,
       "wall_s": {
-        "spock": 4.66,
+        "spock": 3.637,
         "warpspec": 4.412,
         "manyan": "timeout",
         "everystate": "timeout",
@@ -47,7 +47,7 @@
       "protocol": "TCommit (14 RMs)",
       "distinct_states": 4799352,
       "wall_s": {
-        "spock": 0.105,
+        "spock": 0.098,
         "warpspec": 0.124,
         "manyan": 3.763,
         "everystate": 23.447,
@@ -60,7 +60,7 @@
       "protocol": "ReadersWriters (4 actors)",
       "distinct_states": 2192020,
       "wall_s": {
-        "spock": 0.084,
+        "spock": 0.104,
         "warpspec": 0.168,
         "manyan": 1.674,
         "everystate": 7.643,
@@ -73,7 +73,7 @@
       "protocol": "EWD426 TokenRing (7 nodes)",
       "distinct_states": 823543,
       "wall_s": {
-        "spock": 0.444,
+        "spock": 0.289,
         "warpspec": 2.216,
         "manyan": 1.973,
         "everystate": 0.858,
@@ -86,7 +86,7 @@
       "protocol": "Bakery (two_procs)",
       "distinct_states": 655200,
       "wall_s": {
-        "spock": 0.237,
+        "spock": 0.188,
         "warpspec": "timeout",
         "manyan": 0.269,
         "everystate": 0.391,
@@ -99,7 +99,7 @@
       "protocol": "LamportMutex (three_procs)",
       "distinct_states": 724274,
       "wall_s": {
-        "spock": 0.109,
+        "spock": 0.111,
         "warpspec": 0.285,
         "manyan": 0.808,
         "everystate": 0.5,
@@ -112,7 +112,7 @@
       "protocol": "PaxosCommit (two_rms)",
       "distinct_states": 1321761,
       "wall_s": {
-        "spock": 0.127,
+        "spock": 0.134,
         "warpspec": 0.292,
         "manyan": 2.194,
         "everystate": 2.582,
@@ -125,7 +125,7 @@
       "protocol": "CF1S Folklore (four_procs)",
       "distinct_states": 2057174,
       "wall_s": {
-        "spock": 0.279,
+        "spock": 0.272,
         "warpspec": 0.272,
         "manyan": 7.041,
         "everystate": 3.831,
@@ -138,7 +138,7 @@
       "protocol": "Boulanger (three_procs)",
       "distinct_states": 7866982,
       "wall_s": {
-        "spock": 0.232,
+        "spock": 0.186,
         "warpspec": 0.223,
         "manyan": 4.645,
         "everystate": 5.731,
@@ -151,7 +151,7 @@
       "protocol": "Slush (medium)",
       "distinct_states": 9886336,
       "wall_s": {
-        "spock": 0.302,
+        "spock": 0.264,
         "warpspec": 0.281,
         "manyan": 5.031,
         "everystate": 4.062,
@@ -164,7 +164,7 @@
       "protocol": "DijkstraMutex (four)",
       "distinct_states": 33288512,
       "wall_s": {
-        "spock": 0.446,
+        "spock": 0.296,
         "warpspec": 0.479,
         "manyan": 11.008,
         "everystate": 10.181,
@@ -177,7 +177,7 @@
       "protocol": "EWD998 (N = 4, safety)",
       "distinct_states": 248006200,
       "wall_s": {
-        "spock": 2.399,
+        "spock": 1.921,
         "warpspec": 62.171,
         "manyan": "timeout",
         "everystate": "timeout",
@@ -190,7 +190,7 @@
       "protocol": "KeyValueStore (k2v2t4)",
       "distinct_states": 343576953,
       "wall_s": {
-        "spock": 5.161,
+        "spock": 3.989,
         "warpspec": 8.687,
         "manyan": "timeout",
         "everystate": "timeout",
@@ -203,7 +203,7 @@
       "protocol": "LamportMutex (N = 4, C = 5)",
       "distinct_states": 561679480,
       "wall_s": {
-        "spock": 14.555,
+        "spock": 11.007,
         "warpspec": 88.32,
         "manyan": "timeout",
         "everystate": "timeout",
@@ -215,7 +215,7 @@
     }
   },
   "versions": {
-    "spock": "spock 0.18.0 (e327648)",
+    "spock": "spock 0.18.0 (5cf0e38)",
     "warpspec": "warpspec 0.5.0 (22207ce)",
     "ttla": "ttla 0.12.2 (tiger-tla) (9ec3dc0)",
     "manyan": "manyan version 0.29.2 (45a600e6)",
