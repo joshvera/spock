@@ -28,6 +28,7 @@ import TypedTLA.Views
 import TypedTLA.ClosuresTry
 import TypedTLA.CoverageTransforms
 import TypedTLA.GpuLowering
+import TypedTLA.TypeDirectedOpts
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -281,3 +282,38 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.packWideSet_oob_triggers_range_viol
 #print axioms TypedTLA.packWideSet_in_domain_exact
 #print axioms TypedTLA.packWideSet_skip_zero_possible_counterexample
+-- v0.19: Type-Directed Engine & GPU Optimizations
+#print axioms TypedTLA.nextFairness_taken_edge_iff
+#print axioms TypedTLA.nextFairness_taken_stutter_iff
+#print axioms TypedTLA.nextFairness_taken_subaction_counterexample
+#print axioms TypedTLA.denseVariant_encode_lt_total
+#print axioms TypedTLA.denseVariant_decode_encode
+#print axioms TypedTLA.denseVariant_encode_inj
+#print axioms TypedTLA.gatherBitsN_lt
+#print axioms TypedTLA.scatter_gather_eq_and
+#print axioms TypedTLA.gather_scatter_eq_self
+#print axioms TypedTLA.maskedBitSet_inj
+#print axioms TypedTLA.constCoord_reach_bijection
+#print axioms TypedTLA.mixedRadix_encode_lt_prod
+#print axioms TypedTLA.mixedRadix_decode_encode
+#print axioms TypedTLA.mixedRadix_encode_inj
+#print axioms TypedTLA.mixedRadix_set_eq
+#print axioms TypedTLA.fieldInterval_roundtrip
+#print axioms TypedTLA.fieldInterval_oob_faults
+#print axioms TypedTLA.fieldInterval_inj
+#print axioms TypedTLA.fieldInterval_wrap_counterexample
+#print axioms TypedTLA.bitset_mem_empty
+#print axioms TypedTLA.bitset_mem_singleton
+#print axioms TypedTLA.bitset_mem_union
+#print axioms TypedTLA.bitset_mem_inter
+#print axioms TypedTLA.bitset_mem_diff
+#print axioms TypedTLA.bitset_eq_iff
+#print axioms TypedTLA.bitset_subset_iff
+#print axioms TypedTLA.bitset_card_eq
+#print axioms TypedTLA.deferred_resolve_exact
+#print axioms TypedTLA.natGpu_add_sound
+#print axioms TypedTLA.natGpu_sub_sound
+#print axioms TypedTLA.natGpu_sub_underflow_traps
+#print axioms TypedTLA.natGpu_underflow_counterexample
+#print axioms TypedTLA.bvGpu_add_exact
+#print axioms TypedTLA.bvGpu_sub_exact
