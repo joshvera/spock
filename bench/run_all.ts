@@ -422,16 +422,18 @@ async function runCheckersTrack(): Promise<void> {
   doc.date = new Date().toISOString().slice(0, 10);
   doc.machine = `Apple M4 Pro (${MACHINE_CORES} workers, 16-core Metal GPU)`;
   doc.timeout_s = TIMEOUT_S;
+  const prevVersions = ONLY_SPOCK ? doc.versions : undefined;
   doc.versions = {
     spock: versions.spock,
-    warpspec: versions.warpspec,
-    ttla: versions.ttla,
-    manyan: versions.manyan,
-    everystate: versions.everystate,
-    TLC: versions.TLC,
-    Quint: versions.Quint,
+    warpspec: prevVersions?.warpspec ?? versions.warpspec,
+    ttla: prevVersions?.ttla ?? versions.ttla,
+    manyan: prevVersions?.manyan ?? versions.manyan,
+    everystate: prevVersions?.everystate ?? versions.everystate,
+    TLC: prevVersions?.TLC ?? versions.TLC,
+    Quint: prevVersions?.Quint ?? versions.Quint,
   };
-  doc.notes = `End-to-end wall-clock seconds on Apple M4 Pro (all contenders built from latest #main/#master with maximum fair multicore + GPU settings, warmed runs): ${versions.spock} (--gpu with 12w CPU fallback, --no-cache), ${versions.warpspec} (--gpu / --threads auto Metal + Cranelift JIT), ${versions.manyan} (PGO, -workers ${WORKERS} -jit -lncheck final), ${versions.everystate} (fat-LTO, -workers ${WORKERS} -lncheck final), ${versions.TLC} (-XX:+UseParallelGC -Xmx16g -workers ${WORKERS} -lncheck final), ${versions.Quint} (verify --backend tlc, workers=${WORKERS}). Every numeric cell verified the identical exact distinct state count per model; 'timeout' indicates >${TIMEOUT_S} s; 'error' indicates runtime/checker failure; null indicates no official port.`;
+  const v = doc.versions;
+  doc.notes = `End-to-end wall-clock seconds on Apple M4 Pro (all contenders built from latest #main/#master with maximum fair multicore + GPU settings, warmed runs): ${v.spock} (--gpu with 12w CPU fallback, --no-cache), ${v.warpspec} (--gpu / --threads auto Metal + Cranelift JIT), ${v.manyan} (PGO, -workers ${WORKERS} -jit -lncheck final), ${v.everystate} (fat-LTO, -workers ${WORKERS} -lncheck final), ${v.TLC} (-XX:+UseParallelGC -Xmx16g -workers ${WORKERS} -lncheck final), ${v.Quint} (verify --backend tlc, workers=${WORKERS}). Every numeric cell verified the identical exact distinct state count per model; 'timeout' indicates >${TIMEOUT_S} s; 'error' indicates runtime/checker failure; null indicates no official port.`;
 
   for (const m of MODELS) {
     if (modelFilter && !modelFilter.has(m.key)) continue;
