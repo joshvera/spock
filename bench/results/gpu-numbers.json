@@ -1,11 +1,11 @@
 {
-  "date": "2026-12-12",
-  "rev": "3f3c690",
+  "date": "2026-12-17",
+  "rev": "afd4b2a",
   "core": [
     {
       "name": "Bakery (2 procs)",
       "distinct": 655200,
-      "wallMs": 365.0,
+      "wallMs": 365,
       "gpuBfsMs": null
     },
     {
@@ -24,23 +24,23 @@
   "gpuNumeric": [
     {
       "label": "3-Bucket Rational (5/3, 7/4, 3/5)",
-      "distinct": 499041,
-      "generated": 2949520,
-      "cpu1wMs": 361.8,
-      "cpu12wMs": 142.2,
-      "metalWallMs": 151.9,
-      "metalBfsMs": 76.8,
-      "speedupVs1w": 2.38
+      "distinct": 4913,
+      "generated": 27745,
+      "cpu1wMs": 13,
+      "cpu12wMs": 12,
+      "metalWallMs": 83,
+      "metalBfsMs": 24,
+      "speedupVs1w": 0.16
     },
     {
-      "label": "3-Sensor IEEE f32 Grid (0.5\u00b0 steps)",
+      "label": "3-Sensor IEEE f32 Grid (0.5° steps)",
       "distinct": 531441,
       "generated": 3149281,
-      "cpu1wMs": 372.5,
-      "cpu12wMs": 225.9,
-      "metalWallMs": 136.6,
-      "metalBfsMs": 63.4,
-      "speedupVs1w": 2.73
+      "cpu1wMs": 260,
+      "cpu12wMs": 96,
+      "metalWallMs": 145,
+      "metalBfsMs": 89.6,
+      "speedupVs1w": 1.79
     }
   ]
 }

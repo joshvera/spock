@@ -1,29 +1,29 @@
 {
-  "date": "2026-12-15",
+  "date": "2026-12-16",
   "machine": "Apple M4 Pro (12 workers, 16-core Metal GPU)",
   "timeout_s": 120,
-  "notes": "End-to-end wall-clock seconds on Apple M4 Pro: spock v0.18.0 (COI+POR default, Metal GPU with CPU fallback), warpspec 0.3.2 (auto/Metal), manyan 0.27.0 (PGO, -workers 12 -jit, with TLAPS + CommunityModules in TLA_LIBRARY), everystate 0.4.12 (-workers 12 -lncheck final), TLC (OpenJDK 27, -workers 12), Quint 0.33.1 (verify --backend tlc, workers=12). Every numeric cell verified the identical exact distinct state count per model; 'timeout' indicates >120 s; 'error' indicates runtime/checker failure; null indicates no official port or unsupported mode.",
+  "notes": "End-to-end wall-clock seconds on Apple M4 Pro (all contenders built from latest #main/#master with maximum fair multicore + GPU settings, warmed runs): spock 0.18.0 (afd4b2a) (--gpu with 12w CPU fallback, --no-cache), warpspec 0.5.0 (22207ce) (--gpu / --threads auto Metal + Cranelift JIT), manyan version 0.29.2 (45a600e6) (PGO, -workers 12 -jit -lncheck final), everystate 0.4.12 (3bb2699) (fat-LTO, -workers 12 -lncheck final), TLC 2026.12.16.022133 (OpenJDK) (-XX:+UseParallelGC -Xmx16g -workers 12 -lncheck final), quint 0.35.0 (18a7095) (verify --backend tlc, workers=12). Every numeric cell verified the identical exact distinct state count per model; 'timeout' indicates >120 s; 'error' indicates runtime/checker failure; null indicates no official port.",
   "specs": {
     "two_phase_9": {
       "protocol": "TwoPhase (9 RMs)",
       "distinct_states": 10340352,
       "wall_s": {
-        "spock": 0.136,
-        "warpspec": 0.168,
-        "manyan": 7.95,
-        "everystate": 4.09,
-        "TLC": 49.518,
-        "Quint": 107.958
+        "spock": 0.139,
+        "warpspec": 0.145,
+        "manyan": 6.341,
+        "everystate": 3.61,
+        "TLC": 36.796,
+        "Quint": 102.708
       }
     },
     "two_phase_10": {
       "protocol": "TwoPhase (10 RMs)",
       "distinct_states": 61515776,
       "wall_s": {
-        "spock": 0.68,
-        "warpspec": 0.727,
-        "manyan": 53.07,
-        "everystate": 27.87,
+        "spock": 0.516,
+        "warpspec": 0.545,
+        "manyan": 36.511,
+        "everystate": 25.621,
         "TLC": "timeout",
         "Quint": "timeout"
       }
@@ -32,8 +32,8 @@
       "protocol": "TwoPhase (11 RMs)",
       "distinct_states": 366993408,
       "wall_s": {
-        "spock": 4.06,
-        "warpspec": 5.69,
+        "spock": 3.671,
+        "warpspec": 4.412,
         "manyan": "timeout",
         "everystate": "timeout",
         "TLC": "timeout",
@@ -44,11 +44,11 @@
       "protocol": "TCommit (14 RMs)",
       "distinct_states": 4799352,
       "wall_s": {
-        "spock": 0.088,
-        "warpspec": 0.268,
-        "manyan": 4.19,
-        "everystate": 25.17,
-        "TLC": 45.249,
+        "spock": 0.179,
+        "warpspec": 0.124,
+        "manyan": 3.763,
+        "everystate": 23.447,
+        "TLC": 30.91,
         "Quint": 36.986
       }
     },
@@ -56,35 +56,35 @@
       "protocol": "ReadersWriters (4 actors)",
       "distinct_states": 2192020,
       "wall_s": {
-        "spock": 0.214,
-        "warpspec": 0.254,
-        "manyan": 2.289,
-        "everystate": 8.21,
-        "TLC": 6.33,
-        "Quint": 22.973
+        "spock": 0.235,
+        "warpspec": 0.168,
+        "manyan": 1.674,
+        "everystate": 7.643,
+        "TLC": 6.012,
+        "Quint": 21.638
       }
     },
     "ewd426_7": {
       "protocol": "EWD426 TokenRing (7 nodes)",
       "distinct_states": 823543,
       "wall_s": {
-        "spock": 0.115,
-        "warpspec": 3.577,
-        "manyan": 0.34,
-        "everystate": 0.687,
-        "TLC": 1.745,
-        "Quint": 7.189
+        "spock": 0.778,
+        "warpspec": 2.216,
+        "manyan": 1.973,
+        "everystate": 0.858,
+        "TLC": 13.858,
+        "Quint": "error"
       }
     },
     "bakery_2": {
       "protocol": "Bakery (two_procs)",
       "distinct_states": 655200,
       "wall_s": {
-        "spock": 0.239,
-        "warpspec": 67.722,
-        "manyan": 0.358,
-        "everystate": 0.408,
-        "TLC": 5.33,
+        "spock": 0.194,
+        "warpspec": "timeout",
+        "manyan": 0.269,
+        "everystate": 0.391,
+        "TLC": 5.475,
         "Quint": null
       }
     },
@@ -92,11 +92,11 @@
       "protocol": "LamportMutex (three_procs)",
       "distinct_states": 724274,
       "wall_s": {
-        "spock": 0.108,
-        "warpspec": 0.467,
-        "manyan": 1.493,
-        "everystate": 0.761,
-        "TLC": 4.15,
+        "spock": 0.122,
+        "warpspec": 0.285,
+        "manyan": 0.808,
+        "everystate": 0.5,
+        "TLC": 3.428,
         "Quint": "error"
       }
     },
@@ -104,11 +104,11 @@
       "protocol": "PaxosCommit (two_rms)",
       "distinct_states": 1321761,
       "wall_s": {
-        "spock": 0.121,
-        "warpspec": 0.27,
-        "manyan": 3.297,
-        "everystate": 2.89,
-        "TLC": 21.56,
+        "spock": 0.136,
+        "warpspec": 0.292,
+        "manyan": 2.194,
+        "everystate": 2.582,
+        "TLC": 19.127,
         "Quint": null
       }
     },
@@ -116,24 +116,23 @@
       "protocol": "CF1S Folklore (four_procs)",
       "distinct_states": 2057174,
       "wall_s": {
-        "spock": 1,
-        "warpspec": 0.304,
-        "manyan": 7.78,
-        "everystate": 4.68,
-        "TLC": 30.9,
+        "spock": 0.935,
+        "warpspec": 0.272,
+        "manyan": 7.041,
+        "everystate": 3.831,
+        "TLC": 28.895,
         "Quint": null
-      },
-      "notes": "warpspec checks safety only and skips LTL PROPERTIES OneStep0_Ltl / OneStep1_Ltl."
+      }
     },
     "boulanger_3": {
       "protocol": "Boulanger (three_procs)",
       "distinct_states": 7866982,
       "wall_s": {
-        "spock": 0.18,
-        "warpspec": 0.303,
-        "manyan": 6.38,
-        "everystate": 6.66,
-        "TLC": 34.87,
+        "spock": 0.184,
+        "warpspec": 0.223,
+        "manyan": 4.645,
+        "everystate": 5.731,
+        "TLC": 32.346,
         "Quint": null
       }
     },
@@ -141,11 +140,11 @@
       "protocol": "Slush (medium)",
       "distinct_states": 9886336,
       "wall_s": {
-        "spock": 0.3,
-        "warpspec": 0.325,
-        "manyan": 6.465,
-        "everystate": 4.99,
-        "TLC": 45.02,
+        "spock": 0.288,
+        "warpspec": 0.281,
+        "manyan": 5.031,
+        "everystate": 4.062,
+        "TLC": 34.445,
         "Quint": null
       }
     },
@@ -153,11 +152,11 @@
       "protocol": "DijkstraMutex (four)",
       "distinct_states": 33288512,
       "wall_s": {
-        "spock": 0.298,
-        "warpspec": 0.425,
-        "manyan": 15.606,
-        "everystate": 12.711,
-        "TLC": 88.31,
+        "spock": 0.324,
+        "warpspec": 0.479,
+        "manyan": 11.008,
+        "everystate": 10.181,
+        "TLC": 68.128,
         "Quint": null
       }
     },
@@ -165,11 +164,11 @@
       "protocol": "EWD998 (N = 4, safety)",
       "distinct_states": 248006200,
       "wall_s": {
-        "spock": 1.65,
-        "warpspec": 37.745,
+        "spock": 1.866,
+        "warpspec": 62.171,
         "manyan": "timeout",
         "everystate": "timeout",
-        "TLC": 401.5,
+        "TLC": "timeout",
         "Quint": null
       }
     },
@@ -177,8 +176,8 @@
       "protocol": "KeyValueStore (k2v2t4)",
       "distinct_states": 343576953,
       "wall_s": {
-        "spock": 4.54,
-        "warpspec": 8.862,
+        "spock": 4.245,
+        "warpspec": 8.687,
         "manyan": "timeout",
         "everystate": "timeout",
         "TLC": "timeout",
@@ -189,13 +188,22 @@
       "protocol": "LamportMutex (N = 4, C = 5)",
       "distinct_states": 561679480,
       "wall_s": {
-        "spock": 17.86,
-        "warpspec": 72.329,
+        "spock": "error",
+        "warpspec": 88.32,
         "manyan": "timeout",
         "everystate": "timeout",
-        "TLC": 1824,
+        "TLC": "timeout",
         "Quint": "error"
-      }
+      },
+      "notes": "Spock Metal 85%-working-set host-OOM guard stops cleanly at 11.7s (~30.6 GB cap on 48 GB unified RAM) instead of risking host freeze; warpspec 0.5.0 restarts with 67M-state frontiers and finishes in 88.32s."
     }
+  },
+  "versions": {
+    "spock": "spock 0.18.0 (afd4b2a)",
+    "warpspec": "warpspec 0.5.0 (22207ce)",
+    "manyan": "manyan version 0.29.2 (45a600e6)",
+    "everystate": "everystate 0.4.12 (3bb2699)",
+    "TLC": "TLC 2026.12.16.022133 (OpenJDK)",
+    "Quint": "quint 0.35.0 (18a7095)"
   }
 }

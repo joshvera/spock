@@ -1,83 +1,83 @@
 {
-  "date": "2026-12-14",
+  "date": "2026-12-17",
   "machine": "Apple M4 Pro (1 worker, --no-cache, median of 3 runs)",
   "v017Rev": "3f3c690",
-  "v018Rev": "c9ff5f9",
+  "v018Rev": "92c02f2",
   "repeats": 3,
-  "geomeanRatio": 0.795,
-  "geomeanSpeedup": 1.258,
+  "geomeanRatio": 0.7506,
+  "geomeanSpeedup": 1.332,
   "cases": [
     {
       "label": "paxos_commit.spock",
       "distinct": 1321761,
       "v017Ms": 4116.42,
-      "v018Ms": 3438.4,
-      "ratio": 0.8353,
-      "speedup": 1.2
+      "v018Ms": 2811.15,
+      "ratio": 0.6829,
+      "speedup": 1.46
     },
     {
       "label": "cf1s_folklore.spock",
       "distinct": 2057174,
       "v017Ms": 3753.13,
-      "v018Ms": 3760.8,
-      "ratio": 1.002,
-      "speedup": 1
+      "v018Ms": 3693.28,
+      "ratio": 0.9841,
+      "speedup": 1.02
     },
     {
       "label": "btree.spock",
       "distinct": 374727,
       "v017Ms": 2041.03,
-      "v018Ms": 1374.41,
-      "ratio": 0.6734,
-      "speedup": 1.49
+      "v018Ms": 1320.17,
+      "ratio": 0.6468,
+      "speedup": 1.55
     },
     {
       "label": "paxos.spock",
       "distinct": 185369,
       "v017Ms": 1289.86,
-      "v018Ms": 944.31,
-      "ratio": 0.7321,
-      "speedup": 1.37
+      "v018Ms": 905.37,
+      "ratio": 0.7019,
+      "speedup": 1.42
     },
     {
       "label": "lamport_mutex.spock",
       "distinct": 724274,
       "v017Ms": 1014.08,
-      "v018Ms": 800.47,
-      "ratio": 0.7894,
-      "speedup": 1.27
+      "v018Ms": 754.26,
+      "ratio": 0.7438,
+      "speedup": 1.34
     },
     {
       "label": "bakery.spock",
       "distinct": 655200,
       "v017Ms": 955.96,
-      "v018Ms": 906.45,
-      "ratio": 0.9482,
-      "speedup": 1.05
+      "v018Ms": 882.51,
+      "ratio": 0.9232,
+      "speedup": 1.08
     },
     {
       "label": "allocator_implementation.spock",
       "distinct": 17701,
       "v017Ms": 937.34,
-      "v018Ms": 657.17,
-      "ratio": 0.7011,
-      "speedup": 1.43
+      "v018Ms": 624.61,
+      "ratio": 0.6664,
+      "speedup": 1.5
     },
     {
       "label": "readers_writers.spock",
       "distinct": 21527,
       "v017Ms": 493.63,
-      "v018Ms": 369.41,
-      "ratio": 0.7484,
-      "speedup": 1.34
+      "v018Ms": 350.19,
+      "ratio": 0.7094,
+      "speedup": 1.41
     },
     {
       "label": "bcast_byz.spock",
       "distinct": 45,
       "v017Ms": 460.83,
-      "v018Ms": 360.56,
-      "ratio": 0.7824,
-      "speedup": 1.28
+      "v018Ms": 351.89,
+      "ratio": 0.7636,
+      "speedup": 1.31
     }
   ]
 }

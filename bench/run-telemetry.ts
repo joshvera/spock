@@ -129,9 +129,11 @@ async function runTlaAdversaries(
   const timeoutMs = opts.timeoutMs ?? 45_000;
   const specDir = dirname(tlaPath);
 
-  // 1. warpspec (auto Metal GPU / CPU)
+  const tlaLib = [tools.tlapmLibDir, tools.tlcCommunityDir, specDir, tools.tlapsShimDir].filter(Boolean).join(':');
+
+  // 1. warpspec (auto Metal GPU / 12-core Cranelift JIT)
   if (tools.warpspec) {
-    const r = await sampleCommand(tools.warpspec, ['check', tlaPath, cfgPath], {
+    const r = await sampleCommand(tools.warpspec, ['check', '--threads', 'auto', tlaPath, cfgPath], {
       cwd: specDir,
       timeoutMs,
       sampleGpu: true,
@@ -144,50 +146,52 @@ async function runTlaAdversaries(
 
   if (opts.onlyWarpspec) return out;
 
-  // 2. manyan (12w -jit)
+  // 2. manyan (12w PGO + -jit -lncheck final)
   if (tools.manyan) {
     const r = await sampleCommand(
       tools.manyan,
-      ['-workers', String(MACHINE_CORES), '-jit', `-DTLA-Library=${tools.tlapsShimDir}:${specDir}`, '-config', cfgPath, tlaPath],
+      ['-workers', String(MACHINE_CORES), '-jit', '-lncheck', 'final', `-DTLA-Library=${tlaLib}`, '-config', cfgPath, tlaPath],
       {
         cwd: specDir,
         timeoutMs,
-        env: { TLA_LIBRARY: `${tools.tlapsShimDir}:${specDir}` },
+        env: { TLA_LIBRARY: tlaLib },
       },
     );
     if (r) out['manyan (12w)'] = toRunnerTelemetry('manyan (12w)', r);
   }
 
-  // 3. everystate (12w -lncheck final)
+  // 3. everystate (12w fat-LTO -lncheck final)
   if (tools.everystate) {
     const r = await sampleCommand(
       tools.everystate,
-      ['-workers', String(MACHINE_CORES), '-lncheck', 'final', '-config', cfgPath, tlaPath],
+      ['-workers', String(MACHINE_CORES), '-lncheck', 'final', `-DTLA-Library=${tlaLib}`, '-config', cfgPath, tlaPath],
       {
         cwd: specDir,
         timeoutMs,
-        env: { TLA_LIBRARY: `${tools.tlapsShimDir}:${specDir}` },
+        env: { TLA_LIBRARY: tlaLib },
       },
     );
     if (r) out['everystate (12w)'] = toRunnerTelemetry('everystate (12w)', r);
   }
 
-  // 4. TLC (12w) with CommunityModules + TLAPS shim
+  // 4. TLC (12w) with CommunityModules + TLAPM library
   if (tools.java && tools.tlcJar) {
     const metaDir = join(work, `tlc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
     mkdirSync(metaDir, { recursive: true });
-    const cp = [tools.tlcJar, tools.tlcCommunityJar, tools.tlapsShimDir].filter(Boolean).join(':');
+    const cp = [tools.tlcJar, tools.tlcCommunityJar, tools.tlapmLibDir, tools.tlapsShimDir].filter(Boolean).join(':');
     const r = await sampleCommand(
       tools.java,
       [
         '-XX:+UseParallelGC',
-        '-Xmx8g',
-        `-DTLA-Library=${tools.tlapsShimDir}`,
+        '-Xmx16g',
+        `-DTLA-Library=${tlaLib}`,
         '-cp',
         cp,
         'tlc2.TLC',
         '-workers',
         String(MACHINE_CORES),
+        '-lncheck',
+        'final',
         '-cleanup',
         '-metadir',
         metaDir,
@@ -293,7 +297,7 @@ const rw4Cfg = writeScaledCfg(
 );
 const tokenRing7Cfg = writeScaledCfg(
   'TokenRing7.cfg',
-  'SPECIFICATION Spec\nCONSTANTS\n  N = 7\n  M = 7\n',
+  'SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTIES Stab\nCHECK_DEADLOCK FALSE\nCONSTANTS\n  N = 7\n  M = 7\n',
 );
 
 function saveCheckpoint(): void {
@@ -324,8 +328,8 @@ const MATRIX_TARGETS: MatrixTarget[] = [
   { slug: 'lamport-mutex-3', specPath: resolve(REPO_ROOT, 'specs/lamport_mutex.spock'), model: 'three_procs', tryGpu: true, tla: 'specifications/lamport_mutex/MCLamportMutex.tla', cfg: 'specifications/lamport_mutex/MCLamportMutex.cfg', timeoutMs: 25_000 },
   { slug: 'paxos-commit-2', specPath: resolve(REPO_ROOT, 'specs/paxos_commit.spock'), model: 'two_rms', tryGpu: true, tla: 'specifications/transaction_commit/PaxosCommit.tla', cfg: 'specifications/transaction_commit/PaxosCommit.cfg', timeoutMs: 40_000 },
   { slug: 'cf1s-folklore-4', specPath: resolve(REPO_ROOT, 'specs/cf1s_folklore.spock'), model: 'four_procs', tla: 'specifications/cf1s-folklore/cf1s_folklore.tla', cfg: 'specifications/cf1s-folklore/cf1s_folklore.cfg', timeoutMs: 40_000 },
-  { slug: 'boulanger-3', specPath: resolve(REPO_ROOT, 'specs/boulanger.spock'), model: 'three_procs', tla: 'specifications/Bakery-Boulangerie/MCBoulanger.tla', cfg: 'specifications/Bakery-Boulangerie/MCBoulanger.cfg', timeoutMs: 50_000 },
-  { slug: 'slush-medium', specPath: resolve(REPO_ROOT, 'specs/slush.spock'), model: 'medium', tla: 'specifications/SlushProtocol/Slush.tla', cfg: 'specifications/SlushProtocol/SlushMedium.cfg', timeoutMs: 50_000 },
+  { slug: 'boulanger-3', specPath: resolve(REPO_ROOT, 'specs/boulanger.spock'), model: 'three_procs', tryGpu: true, tla: 'specifications/Bakery-Boulangerie/MCBoulanger.tla', cfg: 'specifications/Bakery-Boulangerie/MCBoulanger.cfg', timeoutMs: 50_000 },
+  { slug: 'slush-medium', specPath: resolve(REPO_ROOT, 'specs/slush.spock'), model: 'medium', tryGpu: true, tla: 'specifications/SlushProtocol/Slush.tla', cfg: 'specifications/SlushProtocol/SlushMedium.cfg', timeoutMs: 50_000 },
   { slug: 'dijkstra-mutex-4', specPath: resolve(REPO_ROOT, 'specs/dijkstra_mutex.spock'), model: 'four', tryGpu: true, tla: 'specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.tla', cfg: 'specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg', timeoutMs: 65_000 },
   { slug: 'ewd998-4', specPath: ewd998_4, model: 'four_safety', tryGpu: true, gpuOnly: true, skipAdversaries: true },
   { slug: 'kvstore-k2v2t4', specPath: kvK2v2t4, model: 'k2v2t4', tryGpu: true, gpuOnly: true, skipAdversaries: true },

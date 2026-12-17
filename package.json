@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "bench:all": "bun bench/numbers/run.ts && bun bench/run-telemetry.ts",
+    "bench:all": "bun run ./bench/run_all.ts",
     "bench:matrix": "bun bench/build-matrix.ts",
     "bench:telemetry": "bun bench/run-telemetry.ts",
     "bench:v18": "bun bench/run-v18.ts",

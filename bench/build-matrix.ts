@@ -662,9 +662,7 @@ const MATRIX_DEF: {
         detail: 'four_procs · LTL',
         specPath: 'specs/cf1s_folklore.spock',
         reproduceCmd: 'spock check specs/cf1s_folklore.spock --model four_procs --no-cache',
-        summary: 'Full safety + LTL liveness verification across 2.06M states in 1.00 s (31× faster than TLC; warpspec skips LTL properties).',
-        warpspecSub: 'safety only',
-        warpspecExcluded: true,
+        summary: 'Full safety + LTL liveness verification across 2.06M states (both Spock and warpspec 0.5 check OneStep0_Ltl & OneStep1_Ltl with WF).',
       },
       {
         key: 'boulanger_3',

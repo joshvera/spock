@@ -5998,7 +5998,9 @@ impl<'a> Emitter<'a> {
                         .iter()
                         .skip(1)
                         .any(|t| !self.same_value_family(known_items[0], t));
-                if items_mixed {
+                let lhs_incompatible = !known_items.is_empty()
+                    && known_items.iter().any(|t| !self.same_value_family(t, &lt));
+                if items_mixed || lhs_incompatible {
                     let l_str = self.emit_expr(lhs, scope, None);
                     let mut disj = Vec::new();
                     for (it, it_ty) in items.iter().zip(&item_tys) {
@@ -8038,7 +8040,8 @@ impl<'a> Emitter<'a> {
         }
         match (a, b) {
             (Ty::Int | Ty::Nat | Ty::Range { .. }, Ty::Int | Ty::Nat | Ty::Range { .. }) => true,
-            (Ty::Enum(_) | Ty::Str, Ty::Enum(_) | Ty::Str) => true,
+            (Ty::Enum(x), Ty::Enum(y)) => x == y,
+            (Ty::Str, Ty::Str) => true,
             (Ty::Option(x), Ty::Option(y)) => self.same_value_family(x, y),
             (Ty::Option(x), other) | (other, Ty::Option(x)) => self.same_value_family(x, other),
             (Ty::Set(x), Ty::Set(y)) => self.same_value_family(x, y),

@@ -59,6 +59,8 @@ export interface DiscoveredTools {
   java: string | null;
   tlcJar: string | null;
   tlcCommunityJar: string | null;
+  tlcCommunityDir: string | null;
+  tlapmLibDir: string | null;
   tlapsShimDir: string;
   examplesDir: string | null;
   everystate: string | null;
@@ -81,9 +83,11 @@ function whichBin(name: string, extraPaths: string[] = []): string | null {
 
 export function discoverTools(repoRoot: string, spockOverride?: string): DiscoveredTools {
   const home = homedir();
+  const mainBin = resolve(home, '.cache/spock/bench-tools/main-bin');
   const spock =
     spockOverride ??
     whichBin('spock', [
+      resolve(mainBin, 'spock'),
       resolve(repoRoot, 'target/release/spock'),
       resolve(home, '.cache/spock/spock-oom-safe'),
       resolve(home, '.local/bin/spock'),
@@ -94,12 +98,14 @@ export function discoverTools(repoRoot: string, spockOverride?: string): Discove
     '/opt/homebrew/opt/openjdk/bin/java',
     '/opt/homebrew/opt/openjdk@27/bin/java',
   ]);
+  const tlcJarMain = resolve(mainBin, 'tla2tools.jar');
   const tlcJarCand = resolve(home, '.cache/spock/tlc-deps/tools/tla2tools.jar');
   const tlcCommCand = resolve(home, '.cache/spock/tlc-deps/community/modules.jar');
+  const tlcCommDir = resolve(home, 'Developer/github.com/tlaplus/CommunityModules/main/modules');
+  const tlapmLibDir = resolve(home, 'Developer/github.com/tlaplus/tlapm/main/library');
   const examplesCand = resolve(home, 'Developer/github.com/tlaplus/Examples/main');
 
-  // Lightweight TLAPS.tla shim so specs like Bakery/Boulanger that `EXTENDS TLAPS`
-  // only for proof blocks can be model-checked cleanly by TLC, everystate & manyan.
+  // Lightweight TLAPS.tla shim fallback when TLAPM library isn't checked out.
   const tlapsShimDir = '/tmp/spock-bench-tlaps-shim';
   mkdirSync(tlapsShimDir, { recursive: true });
   writeFileSync(
@@ -110,25 +116,33 @@ export function discoverTools(repoRoot: string, spockOverride?: string): Discove
   return {
     spock,
     java,
-    tlcJar: existsSync(tlcJarCand) ? tlcJarCand : null,
+    tlcJar: existsSync(tlcJarMain) ? tlcJarMain : existsSync(tlcJarCand) ? tlcJarCand : null,
     tlcCommunityJar: existsSync(tlcCommCand) ? tlcCommCand : null,
+    tlcCommunityDir: existsSync(tlcCommDir) ? tlcCommDir : null,
+    tlapmLibDir: existsSync(tlapmLibDir) ? tlapmLibDir : null,
     tlapsShimDir,
     examplesDir: existsSync(examplesCand) ? examplesCand : null,
     everystate: whichBin('everystate', [
+      resolve(mainBin, 'everystate'),
       resolve(home, '.cache/spock/bench-tools/bin/everystate'),
       resolve(home, 'Developer/github.com/mattzcarey/everystate/main/target/release/everystate'),
       resolve(home, '.cargo/bin/everystate'),
     ]),
     warpspec: whichBin('warpspec', [
+      resolve(mainBin, 'warpspec'),
       resolve(home, '.cache/spock/bench-tools/bin/warpspec'),
       resolve(home, '.cargo/bin/warpspec'),
     ]),
     manyan: whichBin('manyan', [
+      resolve(mainBin, 'manyan'),
       resolve(home, '.cache/spock/bench-tools/bin/manyan'),
       resolve(home, 'go/bin/manyan'),
     ]),
     ttla: whichBin('ttla', [resolve(home, '.cargo/bin/ttla')]),
-    quint: whichBin('quint', ['/opt/homebrew/bin/quint']),
+    quint: whichBin('quint', [
+      resolve(mainBin, 'quint'),
+      '/opt/homebrew/bin/quint',
+    ]),
     dafny: whichBin('dafny', ['/opt/homebrew/bin/dafny']),
     cbmc: whichBin('cbmc', ['/opt/homebrew/bin/cbmc']),
   };
