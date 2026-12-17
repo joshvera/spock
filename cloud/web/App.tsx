@@ -49,8 +49,6 @@ import { NewCampaignView } from "./NewCampaignView.tsx";
 import { NodesView, type OnlineNodeInfo } from "./NodesView.tsx";
 import { OnboardAgentView } from "./OnboardAgentView.tsx";
 import {
-  OperatorCampaignsView,
-  OperatorFindingsView,
   OperatorJobsView,
   OperatorSettingsSection,
 } from "./OperatorViews.tsx";
@@ -438,6 +436,53 @@ export function App() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [scanningRepo, setScanningRepo] = useState<string | null>(null);
   const [campaignActionBusy, setCampaignActionBusy] = useState(false);
+  const [adminFindingBusy, setAdminFindingBusy] = useState<string | null>(null);
+
+  const openCloneCampaign = (camp: PortalCampaignSummary) => {
+    const sp = new URLSearchParams();
+    sp.set("clone", camp.id);
+    sp.set("repo", camp.repo);
+    if (camp.durationMs > 0) {
+      sp.set("duration", String(Math.max(15, Math.round(camp.durationMs / 60_000))));
+    }
+    if (camp.notes) {
+      const clean = camp.notes
+        .replace(/^DST scan\s*\([^)]*\):\s*/i, "")
+        .replace(/^DST scan triggered by\s+\S+$/i, "")
+        .trim();
+      if (clean) sp.set("notes", clean);
+    }
+    setLocation(`/campaigns/new?${sp.toString()}`);
+  };
+
+  const runAdminFindingAction = async (
+    findingId: string,
+    action: "verify" | "triage" | "publish",
+  ) => {
+    setAdminFindingBusy(action);
+    try {
+      const res = await fetch(`/api/findings/${encodeURIComponent(findingId)}/${action}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      showToast(
+        action === "verify"
+          ? "Finding verification completed."
+          : action === "triage"
+            ? "Security triage updated."
+            : "Finding published to GitHub.",
+      );
+      await loadMe(false);
+    } catch (err) {
+      showToast(`Action failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAdminFindingBusy(null);
+    }
+  };
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [onlineNodes, setOnlineNodes] = useState<OnlineNodeInfo[]>([]);
   const [campaignQuery, setCampaignQuery] = useState("");
@@ -1458,16 +1503,9 @@ export function App() {
 
         {/* ================================================================= */}
         {/* FINDINGS & SECURITY ADVISORIES: /findings/:id, /advisories/:id    */}
+        {/* Unified paginated DataTable -> dedicated detail page (all tiers)  */}
         {/* ================================================================= */}
-        {route.nav === "findings" && isOperator && (
-          <OperatorFindingsView
-            selectedId={route.itemId}
-            onSelectId={(id) => navigate("findings", { itemId: id })}
-            onChanged={() => void loadMe(false)}
-          />
-        )}
-
-        {((route.nav === "findings" && !isOperator) || route.nav === "advisories") &&
+        {(route.nav === "findings" || route.nav === "advisories") &&
           (activeFindingList.length === 0 && !route.q ? (
             <main className="flex-1 flex items-center justify-center p-8">
               <div className="max-w-sm text-center space-y-3">
@@ -1698,7 +1736,7 @@ export function App() {
                           </a>
                         )}
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
                           variant="secondary"
                           size="sm"
@@ -1711,10 +1749,43 @@ export function App() {
                           )}
                           <span>{copiedKey === "finding-url" ? "Copied link" : "Share"}</span>
                         </Button>
+                        {isOperator && (
+                          <>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={adminFindingBusy !== null}
+                              onClick={() => void runAdminFindingAction(selectedFinding.id, "verify")}
+                            >
+                              <span>{adminFindingBusy === "verify" ? "Verifying…" : "Verify"}</span>
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={adminFindingBusy !== null}
+                              onClick={() => void runAdminFindingAction(selectedFinding.id, "triage")}
+                            >
+                              <span>{adminFindingBusy === "triage" ? "Triaging…" : "Triage"}</span>
+                            </Button>
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              disabled={adminFindingBusy !== null}
+                              onClick={() =>
+                                void runAdminFindingAction(selectedFinding.id, "publish")
+                              }
+                            >
+                              <GithubLogoIcon size={13} />
+                              <span>
+                                {adminFindingBusy === "publish" ? "Publishing…" : "Publish"}
+                              </span>
+                            </Button>
+                          </>
+                        )}
                         {(!selectedFinding.securityTriage ||
                           selectedFinding.securityTriage.disclosurePath !== "public_pr") && (
                           <Button
-                            variant="primary"
+                            variant={isOperator ? "secondary" : "primary"}
                             size="sm"
                             onClick={() => void acknowledgeAdvisory(selectedFinding.id)}
                           >
@@ -1840,49 +1911,47 @@ export function App() {
         {/* ================================================================= */}
         {/* CAMPAIGNS: /campaigns, /campaigns/new, & /campaigns/:campaignId   */}
         {/* ================================================================= */}
-        {route.nav === "campaigns" && route.itemId === "new" && (
-          <NewCampaignView
-            repos={me.repos}
-            onlineNodes={onlineNodes}
-            initialRepo={new URLSearchParams(searchStr).get("repo")}
-            defaultDurationMinutes={userSettings.defaultDurationMinutes}
-            onBack={() => navigate("campaigns")}
-            onConnectRepos={() => navigate("connect")}
-            onLaunched={({ startedIds, alreadyRunning, failed, repos }) => {
-              const newCount = Math.max(0, startedIds.length - alreadyRunning);
-              const parts: string[] = [];
-              if (newCount > 0) {
-                parts.push(
-                  newCount === 1 && repos.length === 1
-                    ? `Started DST campaign for ${repos[0]}.`
-                    : `Started ${newCount} DST campaign${newCount === 1 ? "" : "s"}.`,
-                );
-              }
-              if (alreadyRunning > 0) parts.push(`${alreadyRunning} already running.`);
-              if (failed > 0) parts.push(`${failed} failed.`);
-              showToast(parts.join(" ") || "Campaign request submitted.");
-              void loadMe(false);
-              if (repos.length === 1 && startedIds[0]) {
-                navigate("campaigns", { itemId: startedIds[0] });
-              } else {
-                navigate("campaigns");
-              }
-            }}
-          />
-        )}
-
-        {route.nav === "campaigns" && route.itemId !== "new" && isOperator && (
-          <OperatorCampaignsView
-            selectedId={route.itemId}
-            onSelectId={(id) => navigate("campaigns", { itemId: id })}
-            onOpenFinding={(findingId) => navigate("findings", { itemId: findingId })}
-            onChanged={() => void loadMe(false)}
-          />
-        )}
+        {route.nav === "campaigns" && route.itemId === "new" && (() => {
+          const sp = new URLSearchParams(searchStr);
+          const rawDur = Number(sp.get("duration"));
+          return (
+            <NewCampaignView
+              repos={me.repos}
+              onlineNodes={onlineNodes}
+              initialRepo={sp.get("repo")}
+              initialDurationMinutes={Number.isFinite(rawDur) && rawDur > 0 ? rawDur : null}
+              initialNotes={sp.get("notes")}
+              initialCompute={sp.get("compute")}
+              clonedFromId={sp.get("clone")}
+              defaultDurationMinutes={userSettings.defaultDurationMinutes}
+              onBack={() => navigate("campaigns")}
+              onConnectRepos={() => navigate("connect")}
+              onLaunched={({ startedIds, alreadyRunning, failed, repos }) => {
+                const newCount = Math.max(0, startedIds.length - alreadyRunning);
+                const parts: string[] = [];
+                if (newCount > 0) {
+                  parts.push(
+                    newCount === 1 && repos.length === 1
+                      ? `Started DST campaign for ${repos[0]}.`
+                      : `Started ${newCount} DST campaign${newCount === 1 ? "" : "s"}.`,
+                  );
+                }
+                if (alreadyRunning > 0) parts.push(`${alreadyRunning} already running.`);
+                if (failed > 0) parts.push(`${failed} failed.`);
+                showToast(parts.join(" ") || "Campaign request submitted.");
+                void loadMe(false);
+                if (repos.length === 1 && startedIds[0]) {
+                  navigate("campaigns", { itemId: startedIds[0] });
+                } else {
+                  navigate("campaigns");
+                }
+              }}
+            />
+          );
+        })()}
 
         {route.nav === "campaigns" &&
           route.itemId !== "new" &&
-          !isOperator &&
           (me.campaigns.length === 0 ? (
             <main className="flex-1 flex items-center justify-center p-8">
               <div className="max-w-sm text-center space-y-3">
@@ -2000,9 +2069,21 @@ export function App() {
                       key: "open",
                       header: "",
                       align: "right",
-                      widthClass: "w-10",
-                      render: () => (
-                        <ArrowRightIcon size={14} className="text-[var(--spock-ink-3)]" />
+                      widthClass: "w-28",
+                      render: (camp) => (
+                        <div
+                          className="inline-flex items-center justify-end gap-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => openCloneCampaign(camp)}
+                          >
+                            <CopyIcon size={12} />
+                            <span>Clone</span>
+                          </Button>
+                        </div>
                       ),
                     },
                   ]}
@@ -2044,7 +2125,15 @@ export function App() {
                         {selectedCampaign.status}
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => openCloneCampaign(selectedCampaign)}
+                      >
+                        <CopyIcon size={12} />
+                        <span>Clone campaign</span>
+                      </Button>
                       <Button
                         variant="secondary"
                         size="sm"

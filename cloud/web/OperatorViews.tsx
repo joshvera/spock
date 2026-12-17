@@ -1,5 +1,6 @@
 import { Badge, Banner, Button, ClipboardText, Empty, Input, Loader, Switch } from "@cloudflare/kumo";
 import {
+  ArrowLeftIcon,
   ArrowsClockwiseIcon,
   CheckCircleIcon,
   FloppyDiskIcon,
@@ -9,6 +10,7 @@ import {
 } from "@phosphor-icons/react";
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { CampaignsTab, ModelSelect } from "./CampaignsTab.tsx";
+import { DataTable } from "./DataTable.tsx";
 import { FindingsTab } from "./FindingsTab.tsx";
 import { JobDetail } from "./JobDetail.tsx";
 import { SpockSelect } from "./SpockSelect.tsx";
@@ -59,16 +61,17 @@ export function OperatorJobsView({
   onSelectJobId,
 }: {
   selectedJobId: string | null;
-  onSelectJobId: (id: string) => void;
+  onSelectJobId: (id: string | null) => void;
 }) {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [logsByJob, setLogsByJob] = useState<Record<string, JobLogEntry[]>>({});
-  const [jobFilter, setJobFilter] = useState<"all" | "running" | "passed" | "failed">("all");
+  const [jobFilter, setJobFilter] = useState<string>("all");
+  const [jobQuery, setJobQuery] = useState("");
   const [cancellingJob, setCancellingJob] = useState(false);
 
   const loadJobs = useCallback(async () => {
     try {
-      const res = await fetch("/api/jobs?limit=80", { credentials: "same-origin" });
+      const res = await fetch("/api/jobs?limit=200", { credentials: "same-origin" });
       if (!res.ok) return;
       const data = (await res.json()) as { jobs?: JobRecord[] };
       if (Array.isArray(data.jobs)) setJobs(data.jobs);
@@ -85,7 +88,7 @@ export function OperatorJobsView({
     if (ev.type === "job:created" || ev.type === "job:updated" || ev.type === "job:finished") {
       setJobs((prev) => {
         const idx = prev.findIndex((j) => j.id === ev.job.id);
-        if (idx === -1) return [ev.job, ...prev].slice(0, 120);
+        if (idx === -1) return [ev.job, ...prev].slice(0, 250);
         const next = prev.slice();
         next[idx] = ev.job;
         return next;
@@ -102,31 +105,40 @@ export function OperatorJobsView({
   useCloudSocket(handleEvent);
 
   const filteredJobs = useMemo(() => {
-    if (jobFilter === "all") return jobs;
-    return jobs.filter((j) => j.status === jobFilter);
-  }, [jobs, jobFilter]);
+    const q = jobQuery.trim().toLowerCase();
+    return jobs.filter((j) => {
+      if (jobFilter !== "all" && j.status !== jobFilter) return false;
+      if (!q) return true;
+      return (
+        j.spec.toLowerCase().includes(q) ||
+        j.kind.toLowerCase().includes(q) ||
+        (j.testName ?? "").toLowerCase().includes(q) ||
+        (j.user ?? "").toLowerCase().includes(q) ||
+        (j.summary ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [jobs, jobFilter, jobQuery]);
 
-  const activeId = selectedJobId ?? filteredJobs[0]?.id ?? null;
   const selectedJob = useMemo(
-    () => jobs.find((j) => j.id === activeId) ?? null,
-    [jobs, activeId],
+    () => (selectedJobId ? (jobs.find((j) => j.id === selectedJobId) ?? null) : null),
+    [jobs, selectedJobId],
   );
 
   useEffect(() => {
-    if (!activeId) return;
+    if (!selectedJobId) return;
     let cancelled = false;
-    fetch(`/api/jobs/${encodeURIComponent(activeId)}/logs`, { credentials: "same-origin" })
+    fetch(`/api/jobs/${encodeURIComponent(selectedJobId)}/logs`, { credentials: "same-origin" })
       .then((r) => (r.ok ? (r.json() as Promise<{ logs?: JobLogEntry[] }>) : null))
       .then((data) => {
         if (!cancelled && data?.logs) {
-          setLogsByJob((prev) => ({ ...prev, [activeId]: data.logs! }));
+          setLogsByJob((prev) => ({ ...prev, [selectedJobId]: data.logs! }));
         }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [activeId]);
+  }, [selectedJobId]);
 
   const cancelSelectedJob = async () => {
     if (!selectedJob) return;
@@ -144,92 +156,142 @@ export function OperatorJobsView({
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
 
-  return (
-    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-      <div className="w-full lg:w-[320px] xl:w-[350px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--spock-hair)] bg-[var(--spock-surface)] flex flex-col min-h-0 max-h-[38vh] lg:max-h-none">
-        <div className="px-2.5 py-2 border-b border-[var(--spock-hair)] flex items-center gap-1 shrink-0">
-          {(["all", "running", "passed", "failed"] as const).map((f) => (
-            <button
-              key={f}
-              type="button"
-              onClick={() => setJobFilter(f)}
-              className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${
-                jobFilter === f
-                  ? "bg-[var(--spock-paper)] text-[var(--spock-ink)] font-semibold border border-[var(--spock-hair)]"
-                  : "text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)] border border-transparent"
-              }`}
-            >
-              {f}
-            </button>
-          ))}
+  if (selectedJobId) {
+    return (
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div className="px-5 py-2.5 border-b border-[var(--spock-hair)] bg-[var(--spock-surface)] flex items-center justify-between gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onSelectJobId(null)}
+            className="inline-flex items-center gap-1.5 text-xs text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)] cursor-pointer"
+          >
+            <ArrowLeftIcon size={13} />
+            <span>Back to Jobs</span>
+          </button>
+          <span className="font-mono text-[11px] text-[var(--spock-ink-3)]">{selectedJobId}</span>
         </div>
-        {filteredJobs.length === 0 ? (
-          <div className="p-4">
+        <JobDetail
+          job={selectedJob}
+          logs={logsByJob[selectedJobId] ?? []}
+          cancelling={cancellingJob}
+          onCancel={() => void cancelSelectedJob()}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <main className="flex-1 overflow-y-auto p-6">
+      <div className="max-w-5xl mx-auto space-y-5">
+        <div className="pb-4 border-b border-[var(--spock-hair)] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="font-display text-lg font-bold tracking-tight">Jobs</h1>
+            <p className="text-xs text-[var(--spock-ink-2)] mt-0.5">
+              Live and completed model-checking, SMT proof, and sharded DST runner jobs.
+            </p>
+          </div>
+          <Button size="sm" variant="secondary" onClick={() => void loadJobs()}>
+            <ArrowsClockwiseIcon size={12} />
+            <span>Refresh</span>
+          </Button>
+        </div>
+
+        {jobs.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--spock-hair-strong)] bg-[var(--spock-surface)] p-8">
             <Empty
               size="sm"
               icon={<TerminalWindowIcon size={22} />}
-              title="No jobs"
+              title="No jobs yet"
               commandLine={`spock cloud connect ${origin} --default`}
             />
           </div>
         ) : (
-          <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--spock-hair)]">
-            {filteredJobs.map((job) => {
-              const selected = job.id === activeId;
-              return (
-                <button
-                  key={job.id}
-                  type="button"
-                  onClick={() => onSelectJobId(job.id)}
-                  className={`w-full text-left px-3 py-2 transition-colors border-l-2 ${
-                    selected
-                      ? "bg-[var(--spock-row-selected)] border-l-[var(--spock-teal)]"
-                      : "bg-[var(--spock-surface)] border-l-transparent hover:bg-[var(--spock-paper)]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <StatusIcon status={job.status} />
-                      <span className="font-mono text-[10px] font-bold uppercase tracking-wide text-[var(--spock-ink)] shrink-0">
-                        {job.kind}
-                      </span>
-                      <span className="font-mono text-xs font-medium text-[var(--spock-ink)] truncate">
-                        {job.spec}
-                        {job.testName ? `::${job.testName}` : ""}
-                      </span>
-                    </div>
-                    <span className="text-[10px] font-mono text-[var(--spock-ink-3)] shrink-0">
-                      {formatAgo(job.startedAt)}
+          <DataTable
+            rows={filteredJobs}
+            rowKey={(j) => j.id}
+            onRowClick={(j) => onSelectJobId(j.id)}
+            searchValue={jobQuery}
+            onSearchChange={setJobQuery}
+            searchPlaceholder={`Search ${jobs.length.toLocaleString()} jobs by spec, kind, user, or summary…`}
+            itemLabel="jobs"
+            filters={
+              <SpockSelect
+                value={jobFilter}
+                aria-label="Filter jobs by status"
+                className="w-40"
+                onChange={setJobFilter}
+                options={[
+                  { value: "all", label: "All statuses" },
+                  { value: "running", label: "Running" },
+                  { value: "passed", label: "Passed" },
+                  { value: "failed", label: "Failed" },
+                  { value: "cancelled", label: "Cancelled" },
+                ]}
+              />
+            }
+            columns={[
+              {
+                key: "spec",
+                header: "Job / Spec",
+                render: (job) => (
+                  <div className="flex items-center gap-2 min-w-0 font-mono">
+                    <StatusIcon status={job.status} />
+                    <span className="px-1.5 py-0.5 rounded bg-[var(--spock-paper)] border border-[var(--spock-hair)] text-[10px] font-bold uppercase shrink-0">
+                      {job.kind}
+                    </span>
+                    <span className="font-medium truncate">
+                      {job.spec}
+                      {job.testName ? `::${job.testName}` : ""}
                     </span>
                   </div>
-                  <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate mt-0.5 pl-5">
-                    {job.executionTier === "tier1-dynamic" && (
-                      <span className="text-[var(--spock-teal)] font-semibold">T1 · </span>
-                    )}
-                    {job.executionTier === "tier2-promoted" && (
-                      <span className="text-amber-600 dark:text-amber-400 font-semibold">
-                        T1→T2 ·{" "}
-                      </span>
-                    )}
-                    {job.shardsCompleted}/{job.shardsRequested} shards
-                    {job.wallMs != null ? ` · ${job.wallMs}ms` : ""}
-                    {job.user ? ` · ${job.user.split("@")[0]}` : ""}
-                    {job.summary ? ` · ${job.summary}` : ""}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+                ),
+              },
+              {
+                key: "tier",
+                header: "Compute",
+                render: (job) => (
+                  <span className="font-mono text-[11px] text-[var(--spock-ink-2)]">
+                    {job.executionTier === "tier1-dynamic"
+                      ? "Tier-1 Worker"
+                      : job.executionTier === "tier2-promoted"
+                        ? "Tier-1 → Container"
+                        : "Container"}
+                  </span>
+                ),
+              },
+              {
+                key: "shards",
+                header: "Shards",
+                render: (job) => (
+                  <span className="font-mono text-[var(--spock-ink-2)]">
+                    {job.shardsCompleted}/{job.shardsRequested}
+                  </span>
+                ),
+              },
+              {
+                key: "wall",
+                header: "Duration",
+                render: (job) => (
+                  <span className="font-mono text-[var(--spock-ink-2)]">
+                    {job.wallMs != null ? `${job.wallMs}ms` : "—"}
+                  </span>
+                ),
+              },
+              {
+                key: "started",
+                header: "Started",
+                align: "right",
+                render: (job) => (
+                  <span className="font-mono text-[11px] text-[var(--spock-ink-3)]">
+                    {formatAgo(job.startedAt)} ago
+                  </span>
+                ),
+              },
+            ]}
+          />
         )}
       </div>
-
-      <JobDetail
-        job={selectedJob}
-        logs={activeId ? (logsByJob[activeId] ?? []) : []}
-        cancelling={cancellingJob}
-        onCancel={() => void cancelSelectedJob()}
-      />
-    </div>
+    </main>
   );
 }
 

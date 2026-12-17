@@ -26,6 +26,10 @@ export function NewCampaignView({
   repos,
   onlineNodes,
   initialRepo,
+  initialDurationMinutes,
+  initialNotes,
+  initialCompute,
+  clonedFromId,
   defaultDurationMinutes,
   onBack,
   onConnectRepos,
@@ -34,6 +38,10 @@ export function NewCampaignView({
   repos: readonly NewCampaignRepoOption[];
   onlineNodes: readonly OnlineNodeInfo[];
   initialRepo?: string | null;
+  initialDurationMinutes?: number | null;
+  initialNotes?: string | null;
+  initialCompute?: string | null;
+  clonedFromId?: string | null;
   defaultDurationMinutes: number;
   onBack: () => void;
   onConnectRepos: () => void;
@@ -71,12 +79,14 @@ export function NewCampaignView({
     () => new Set(initialMatch ? [initialMatch.repo] : []),
   );
   const [durationMinutes, setDurationMinutes] = useState<number>(
-    initialMatch?.durationMinutes ?? defaultDurationMinutes ?? 60,
+    initialDurationMinutes && Number.isFinite(initialDurationMinutes) && initialDurationMinutes > 0
+      ? initialDurationMinutes
+      : (initialMatch?.durationMinutes ?? defaultDurationMinutes ?? 60),
   );
   const [computeTarget, setComputeTarget] = useState<string>(
-    initialMatch?.preferredNodeId || "repo_default",
+    initialCompute || initialMatch?.preferredNodeId || "repo_default",
   );
-  const [notes, setNotes] = useState("");
+  const [notes, setNotes] = useState(initialNotes ?? "");
   const [submitting, setSubmitting] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -197,11 +207,14 @@ export function NewCampaignView({
           </button>
           <div className="flex items-center gap-2">
             <LightningIcon size={20} className="text-[var(--spock-teal)]" />
-            <h1 className="font-display text-lg font-bold tracking-tight">New DST Campaign</h1>
+            <h1 className="font-display text-lg font-bold tracking-tight">
+              {clonedFromId ? "Clone DST Campaign" : "New DST Campaign"}
+            </h1>
           </div>
           <p className="text-xs text-[var(--spock-ink-2)]">
-            Select one repository or launch a bulk wave across dozens of repositories with shared
-            compute, time budget, and focus instructions.
+            {clonedFromId
+              ? `Pre-filled from campaign ${clonedFromId.slice(0, 8)} — adjust compute target, time budget, focus notes, or add more repositories before launching.`
+              : "Select one repository or launch a bulk wave across dozens of repositories with shared compute, time budget, and focus instructions."}
           </p>
         </div>
 

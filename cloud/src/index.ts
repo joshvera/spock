@@ -2045,15 +2045,18 @@ portalApi.get("/me", async (c) => {
   ]);
   const savedByKey = new Map(saved.map((r) => [r.repo.toLowerCase(), r]));
 
-  // Strict repo-ACL isolation: ONLY verified findings for repos the GitHub user maintains.
-  const scopedFindings = allFindings.filter(
-    (f) =>
-      allowedSet.has(f.repo.toLowerCase()) &&
-      f.status !== "rejected" &&
-      f.status !== "dismissed" &&
-      f.status !== "pending_verify" &&
-      f.status !== "verifying",
-  );
+  // Strict repo-ACL isolation for non-admins: ONLY verified findings for repos the GitHub user maintains.
+  // Admin tier sees all findings (including pending_verify/verifying) so they can verify & publish.
+  const scopedFindings = isAdmin
+    ? allFindings
+    : allFindings.filter(
+        (f) =>
+          allowedSet.has(f.repo.toLowerCase()) &&
+          f.status !== "rejected" &&
+          f.status !== "dismissed" &&
+          f.status !== "pending_verify" &&
+          f.status !== "verifying",
+      );
   const advisories = scopedFindings.filter(
     (f) => !f.securityTriage || f.securityTriage.disclosurePath !== "public_pr",
   );
@@ -2095,7 +2098,7 @@ portalApi.get("/me", async (c) => {
   }
 
   const scopedCampaigns = allCampaigns
-    .filter((camp) => allowedSet.has(camp.repo.toLowerCase()))
+    .filter((camp) => isAdmin || allowedSet.has(camp.repo.toLowerCase()))
     .sort((a, b) => b.createdAt - a.createdAt)
     .map((camp) => ({
       id: camp.id,
@@ -3425,19 +3428,23 @@ portalApi.get("/campaigns/:id", async (c) => {
   const id = c.req.param("id") ?? "";
   const campaign = await storage.getCampaign(id);
   if (!campaign) return c.json({ error: "campaign not found" }, 404);
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
+  const isAdmin = tier === "admin";
   const allowed = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
-  if (!allowed.has(campaign.repo.toLowerCase())) {
+  if (!isAdmin && !allowed.has(campaign.repo.toLowerCase())) {
     return c.json({ error: "forbidden" }, 403);
   }
 
   const allFindings = await storage.listFindings({ campaignId: id, limit: 100 });
-  const findings = allFindings.filter(
-    (f) =>
-      f.status !== "rejected" &&
-      f.status !== "dismissed" &&
-      f.status !== "pending_verify" &&
-      f.status !== "verifying",
-  );
+  const findings = isAdmin
+    ? allFindings
+    : allFindings.filter(
+        (f) =>
+          f.status !== "rejected" &&
+          f.status !== "dismissed" &&
+          f.status !== "pending_verify" &&
+          f.status !== "verifying",
+      );
 
   let agentState: Record<string, unknown> | null = null;
   let logs: Array<Record<string, unknown>> = [];
@@ -3518,8 +3525,9 @@ portalApi.post("/campaigns/:id/:action", async (c) => {
   }
   const campaign = await storage.getCampaign(id);
   if (!campaign) return c.json({ error: "campaign not found" }, 404);
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
   const allowed = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
-  if (!allowed.has(campaign.repo.toLowerCase())) {
+  if (tier !== "admin" && !allowed.has(campaign.repo.toLowerCase())) {
     return c.json({ error: "forbidden" }, 403);
   }
 
@@ -3539,10 +3547,11 @@ portalApi.get("/findings/:id", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
   const allowedSet = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
   const id = c.req.param("id") ?? "";
   const detail = await getFindingDetailService(c.env, storage, id);
-  if (!detail || !allowedSet.has(detail.finding.repo.toLowerCase())) {
+  if (!detail || (tier !== "admin" && !allowedSet.has(detail.finding.repo.toLowerCase()))) {
     return c.json({ error: "finding not found" }, 404);
   }
   return c.json(detail);
@@ -3552,10 +3561,11 @@ portalApi.post("/findings/:id/repro-prompt", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
   const allowedSet = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
   const id = c.req.param("id") ?? "";
   const detail = await getFindingDetailService(c.env, storage, id);
-  if (!detail || !allowedSet.has(detail.finding.repo.toLowerCase())) {
+  if (!detail || (tier !== "admin" && !allowedSet.has(detail.finding.repo.toLowerCase()))) {
     return c.json({ error: "finding not found" }, 404);
   }
   let cloneUrl: string | null = null;
