@@ -12,8 +12,11 @@ pub mod msl;
 mod source;
 
 #[cfg(target_os = "macos")]
+mod metal_live;
+#[cfg(target_os = "macos")]
 pub mod metal_rt;
 
+pub mod compact;
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub mod cuda_rt;
 
@@ -199,6 +202,17 @@ pub fn check_with_options(
             INT_WIDTHS_SIGNED
         };
         let total_maps = lower::infer_total_map_fields_raw(gpu_program, &consts, &raw);
+        let gpu_live_plan = if cfg!(target_os = "macos")
+            && matches!(backend, Backend::Auto | Backend::Metal)
+            && !gpu_options.skip_liveness
+            && options.max_distinct.is_none()
+        {
+            raw.live_plan()
+        } else {
+            None
+        };
+        let lower_program =
+            if gpu_live_plan.is_some() { raw.lowered_program() } else { gpu_program };
         let mut int_idx = 0usize;
         let mut seq_idx = 0usize;
         loop {
@@ -210,13 +224,14 @@ pub fn check_with_options(
                     .name("spock-gpu-lower".into())
                     .stack_size(256 * 1024 * 1024)
                     .spawn_scoped(s, || {
-                        lower::lower_with_total_maps(
-                            gpu_program,
+                        lower::lower_with_total_maps_and_live(
+                            lower_program,
                             &consts,
                             total_maps_clone,
                             int_bits,
                             seq_cap,
                             gpu_options.skip_liveness,
+                            gpu_live_plan,
                         )
                     })
                     .map_err(|e| {
@@ -351,18 +366,30 @@ pub fn check_with_options(
                     }
                     spock_engine::RawSeedResult::Ready(raw) => raw,
                 };
+                let gpu_live_plan = if cfg!(target_os = "macos")
+                    && matches!(backend, Backend::Auto | Backend::Metal)
+                    && !gpu_options.skip_liveness
+                    && options.max_distinct.is_none()
+                {
+                    raw.live_plan()
+                } else {
+                    None
+                };
+                let lower_program =
+                    if gpu_live_plan.is_some() { raw.lowered_program() } else { gpu_program };
                 let prog = std::thread::scope(|s| {
                     std::thread::Builder::new()
                         .name("spock-gpu-lower".into())
                         .stack_size(256 * 1024 * 1024)
                         .spawn_scoped(s, || {
-                            lower::lower_with_total_maps(
-                                gpu_program,
+                            lower::lower_with_total_maps_and_live(
+                                lower_program,
                                 &consts,
                                 total_maps_clone,
                                 int_bits,
                                 seq_cap,
                                 gpu_options.skip_liveness,
+                                gpu_live_plan,
                             )
                         })
                         .map_err(|e| {
@@ -394,6 +421,14 @@ pub fn check_with_options(
             }
         }
         first_iter = false;
+
+        let compacted_bits = compact::compact_packed_program(&mut prog, &mut init_packed);
+        if compacted_bits > 0 && std::env::var_os("SPOCK_GPU_DEBUG").is_some() {
+            eprintln!(
+                "spock_gpu compact: eliminated {} constant bits -> total_bits={} words={}",
+                compacted_bits, prog.layout.total_bits, prog.layout.words
+            );
+        }
 
         let (outcome, stats) = match backend {
             Backend::PackedCpu => {
@@ -616,6 +651,7 @@ pub fn check_with_options(
             PackedOutcome::InvariantViolated { .. }
             | PackedOutcome::StepPropertyViolated { .. }
             | PackedOutcome::Deadlock { .. }
+            | PackedOutcome::LivenessViolation { .. }
             | PackedOutcome::EvalError => {
                 // Violation or runtime eval error: replay via Cranelift CPU (with POR disabled
                 // so replay matches GPU BFS's exact shortest counterexample depth).

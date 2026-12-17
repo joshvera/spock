@@ -70,6 +70,9 @@ fn raw_tag(o: &PackedOutcome) -> (String, Option<(u64, u64, u32)>) {
             (format!("property:{name}@{depth}"), None)
         }
         PackedOutcome::Deadlock { depth } => (format!("deadlock@{depth}"), None),
+        PackedOutcome::LivenessViolation { distinct, generated, depth } => {
+            ("liveness_violation".into(), Some((*distinct, *generated, *depth)))
+        }
         PackedOutcome::IntOverflow => ("int_overflow".into(), None),
         PackedOutcome::SeqOverflow => ("seq_overflow".into(), None),
         // check() falls back to the CPU at once (Ineligible: "runtime set element exceeded finite GPU bitset domain").

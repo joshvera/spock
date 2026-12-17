@@ -35,6 +35,13 @@ pub enum PackedOutcome {
     Deadlock {
         depth: u32,
     },
+    /// A temporal liveness property was violated under fairness; caller replays on CPU for the
+    /// exact shortest concrete lasso counterexample.
+    LivenessViolation {
+        distinct: u64,
+        generated: u64,
+        depth: u32,
+    },
     /// An unbounded `Int` field exceeded the current packed bit width `int_bits`; caller should
     /// retry with a wider `int_bits` (or fall back to Cranelift CPU).
     IntOverflow,
@@ -89,6 +96,15 @@ fn read_scalar(state: &[u32], bit_offset: u32, kind: ScalarKind) -> i64 {
                 0
             };
             (lo | hi) as i64
+        }
+        ScalarKind::MaskedBitSet64 { bits, live_mask } => {
+            let lo = u64::from(read_bits(state, bit_offset, bits.min(32)));
+            let hi = if bits > 32 {
+                u64::from(read_bits(state, bit_offset + 32, bits - 32)) << 32
+            } else {
+                0
+            };
+            crate::compact::scatter_bits(lo | hi, live_mask) as i64
         }
         ScalarKind::RawBits64 => {
             let lo = u64::from(read_bits(state, bit_offset, 32));
@@ -150,6 +166,14 @@ fn write_scalar(
             write_bits(state, bit_offset, bits.min(32), raw as u32);
             if bits > 32 {
                 write_bits(state, bit_offset + 32, bits - 32, (raw >> 32) as u32);
+            }
+            Ok(())
+        }
+        ScalarKind::MaskedBitSet64 { bits, live_mask } => {
+            let packed = crate::compact::gather_bits(val as u64, live_mask);
+            write_bits(state, bit_offset, bits.min(32), packed as u32);
+            if bits > 32 {
+                write_bits(state, bit_offset + 32, bits - 32, (packed >> 32) as u32);
             }
             Ok(())
         }

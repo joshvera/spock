@@ -197,11 +197,14 @@ pub enum PackedTy {
         elems: Vec<PackedField>,
         bits: u32,
     },
-    /// Algebraic variant with payloads: `tag_bits` followed by union of constructor fields.
+    /// Algebraic variant with payloads: either `tag_bits` followed by union of constructor
+    /// fields, or (when `dense_spans` is `Some`) a tighter contiguous sum-of-cardinalities
+    /// encoding where ctor `i` occupies codes `[base, base + card)`.
     Variant {
         type_id: TypeId,
         tag_bits: u32,
         ctors: Vec<Vec<PackedField>>,
+        dense_spans: Option<Vec<(u32, u32)>>,
         bits: u32,
     },
     /// Finite `Set<T>` packed as a `domain.len()`-bit bitset.
@@ -567,6 +570,46 @@ pub fn finite_domain(
     }
 }
 
+/// Exact packed code cardinality for a small scalar payload type, used by dense sum-type packing.
+fn scalar_code_cardinality(ty: &PackedTy) -> Option<u32> {
+    match ty {
+        PackedTy::Bool => Some(2),
+        PackedTy::Range { lo, hi, .. } => {
+            let span = hi.checked_sub(*lo)?.checked_add(1)?;
+            u32::try_from(span).ok().filter(|&c| c <= (1 << 16))
+        }
+        PackedTy::Enum { count, .. } => (*count <= (1 << 16)).then_some(*count),
+        PackedTy::UnsignedInt { bits } | PackedTy::SignedInt { bits } if *bits <= 16 => {
+            Some(1u32 << bits)
+        }
+        PackedTy::Variant { bits, dense_spans: Some(sp), .. } if *bits <= 16 => {
+            sp.last().and_then(|&(b, c)| b.checked_add(c)).filter(|&c| c <= (1 << 16))
+        }
+        _ => None,
+    }
+}
+
+/// Computes a contiguous sum-of-cardinalities encoding for a variant when every constructor has
+/// 0 or 1 small scalar payload and the dense encoding uses strictly fewer bits than `naive_bits`.
+fn plan_dense_variant(
+    ctors: &[Vec<PackedField>],
+    naive_bits: u32,
+) -> Option<(Vec<(u32, u32)>, u32)> {
+    let mut spans = Vec::with_capacity(ctors.len());
+    let mut next_base = 0u32;
+    for fields in ctors {
+        let card = match fields.as_slice() {
+            [] => 1u32,
+            [f] => scalar_code_cardinality(&f.ty)?,
+            _ => return None,
+        };
+        spans.push((next_base, card));
+        next_base = next_base.checked_add(card)?;
+    }
+    let dense_bits = bits_for_count(u64::from(next_base));
+    if dense_bits < naive_bits && dense_bits <= 30 { Some((spans, dense_bits)) } else { None }
+}
+
 pub fn const_int(consts: &[Value], id: ConstId) -> Result<i64, Ineligible> {
     match consts.get(id.index()) {
         Some(Value::Int(n)) => Ok(*n),
@@ -665,11 +708,20 @@ pub fn plan_ty(
                     max_payload = max_payload.max(off - tag_bits);
                     packed_ctors.push(pfields);
                 }
+                let naive_bits = tag_bits + max_payload;
+                let (dense_spans, bits) = if let Some((spans, dense_bits)) =
+                    plan_dense_variant(&packed_ctors, naive_bits)
+                {
+                    (Some(spans), dense_bits)
+                } else {
+                    (None, naive_bits)
+                };
                 Ok(PackedTy::Variant {
                     type_id: *id,
                     tag_bits,
                     ctors: packed_ctors,
-                    bits: tag_bits + max_payload,
+                    dense_spans,
+                    bits,
                 })
             }
             TypeDefKind::Struct(fields) => {
@@ -971,7 +1023,21 @@ pub fn pack_value(
             }
             Ok(())
         }
-        (PackedTy::Variant { tag_bits, ctors, .. }, Value::Ctor(_, ci, vals)) => {
+        (
+            PackedTy::Variant { tag_bits, ctors, dense_spans, bits, .. },
+            Value::Ctor(_, ci, vals),
+        ) => {
+            if let Some(spans) = dense_spans {
+                let (base, _card) = spans[*ci as usize];
+                if vals.is_empty() {
+                    write_bits(buf, offset, *bits, base);
+                } else {
+                    let mut tmp = [0u32; 1];
+                    pack_value(&mut tmp, 0, &ctors[*ci as usize][0].ty, &vals[0])?;
+                    write_bits(buf, offset, *bits, base + tmp[0]);
+                }
+                return Ok(());
+            }
             write_bits(buf, offset, *tag_bits, *ci);
             for (f, v) in ctors[*ci as usize].iter().zip(vals) {
                 pack_value(buf, offset + f.bit_offset, &f.ty, v)?;
@@ -1071,7 +1137,22 @@ pub fn unpack_value(words: &[u32], offset: u32, ty: &PackedTy) -> Value {
         PackedTy::Tuple { elems, .. } => Value::Tuple(
             elems.iter().map(|f| unpack_value(words, offset + f.bit_offset, &f.ty)).collect(),
         ),
-        PackedTy::Variant { type_id, tag_bits, ctors, .. } => {
+        PackedTy::Variant { type_id, tag_bits, ctors, dense_spans, bits } => {
+            if let Some(spans) = dense_spans {
+                let raw = read_bits(words, offset, *bits);
+                let (ci, &(base, _)) = spans
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (b, c))| raw >= *b && raw < *b + *c)
+                    .expect("dense variant raw code in range");
+                let fields = if ctors[ci].is_empty() {
+                    Vec::new()
+                } else {
+                    let tmp = [raw - base];
+                    vec![unpack_value(&tmp, 0, &ctors[ci][0].ty)]
+                };
+                return Value::Ctor(*type_id, ci as u32, fields);
+            }
             let ci = read_bits(words, offset, *tag_bits);
             let fields = ctors[ci as usize]
                 .iter()

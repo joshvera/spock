@@ -130,6 +130,57 @@ pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> Result<String, SourceT
     within_cap(s, CodegenTarget::Msl)
 }
 
+/// Emits complete Metal Shading Language source for GPU recording BFS + LTL/fairness SCC checking.
+pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
+    let live = prog.liveness.as_ref().expect("emit_msl_liveness requires PackedProgram::liveness");
+    let use_i32 = prog.layout.int_bits <= 16 && program_fits_i32(prog);
+    let mut s = emit_body(prog, CodegenTarget::Msl, true)?;
+    let mut live_src = Source::default();
+
+    // Evaluate all state liveness predicates into a 32-bit bitmask.
+    writeln!(
+        live_src,
+        "__attribute__((noinline)) uint live_eval_state(thread const uint* cur, thread uint& flags) {{"
+    );
+    writeln!(live_src, "    uint bits = 0u;");
+    for (i, pred) in live.state_preds.iter().enumerate() {
+        let mut eg = ExprGen::new(use_i32);
+        writeln!(live_src, "    {{ // state_pred {i}");
+        let v = eg.emit(&mut live_src, pred, false, "        ");
+        writeln!(live_src, "        if (flags != 0u) return 0u;");
+        writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
+        writeln!(live_src, "    }}");
+    }
+    writeln!(live_src, "    return bits;\n}}\n");
+
+    // Evaluate all step liveness predicates into a 32-bit bitmask.
+    writeln!(
+        live_src,
+        "__attribute__((noinline)) uint live_eval_step(thread const uint* cur, thread const uint* next, thread uint& flags) {{"
+    );
+    writeln!(live_src, "    uint bits = 0u;");
+    for (i, pred) in live.step_preds.iter().enumerate() {
+        let mut eg = ExprGen::new(use_i32);
+        writeln!(live_src, "    {{ // step_pred {i}");
+        let v = eg.emit(&mut live_src, pred, true, "        ");
+        writeln!(live_src, "        if (flags != 0u) return 0u;");
+        writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
+        writeln!(live_src, "    }}");
+    }
+    writeln!(live_src, "    return bits;\n}}\n");
+
+    s.push_str(&live_src.into_string());
+    s.push_str(LIVE_REC_KERNELS);
+    within_cap(s, CodegenTarget::Msl)
+}
+
+/// Model-independent Metal kernels for GPU product-graph reachability, trimming, Orzan coloring
+/// SCC decomposition, and weak/strong fairness verification (compiled once and cached across all
+/// liveness models).
+pub fn emit_msl_liveness_scc() -> &'static str {
+    LIVE_SCC_MSL
+}
+
 /// The shared body (helpers, predicates, actions, `run_actions`) of every MSL and CUDA source.
 /// Stops with [`SourceTooLarge`] as soon as the source passes [`MAX_SOURCE_BYTES`].
 pub(crate) fn emit_body(
@@ -328,6 +379,33 @@ QFN void write_bitset64(QTHR uint* buf, uint bit_offset, uint bits, int64_t val)
     if (bits > 32u) {
         write_bits(buf, bit_offset + 32u, bits - 32u, uint(raw >> 32u));
     }
+}
+
+QFN int64_t read_bitset_masked(QTHR const uint* buf, uint bit_offset, uint bits, uint64_t mask) {
+    uint64_t packed = uint64_t(read_bitset64(buf, bit_offset, bits));
+    uint64_t out = 0ULL;
+    uint64_t m = mask;
+    while (m != 0ULL) {
+        uint64_t lsb = m & (0ULL - m);
+        if ((packed & 1ULL) != 0ULL) out |= lsb;
+        packed >>= 1u;
+        m ^= lsb;
+    }
+    return int64_t(out);
+}
+
+QFN void write_bitset_masked(QTHR uint* buf, uint bit_offset, uint bits, uint64_t mask, int64_t val) {
+    uint64_t v = uint64_t(val);
+    uint64_t packed = 0ULL;
+    uint64_t m = mask;
+    uint pos = 0u;
+    while (m != 0ULL) {
+        uint64_t lsb = m & (0ULL - m);
+        if ((v & lsb) != 0ULL) packed |= (1ULL << pos);
+        m ^= lsb;
+        ++pos;
+    }
+    write_bitset64(buf, bit_offset, bits, int64_t(packed));
 }
 
 QFN Val safe_add(Val a, Val b, QTHR uint& flags) {
@@ -2347,6 +2425,9 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
             ScalarKind::BitSet64 { bits } | ScalarKind::RawBits { bits } if bits <= 30 => {
                 Some((1i64 << bits) - 1)
             }
+            ScalarKind::MaskedBitSet64 { live_mask, .. } if live_mask < (1u64 << 30) => {
+                Some(live_mask as i64)
+            }
             _ => None,
         }
     }
@@ -2550,6 +2631,10 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
         && prog.constraints.iter().all(check_e)
         && prog.step_constraints.iter().all(check_e)
         && prog.terminal.as_ref().is_none_or(check_e)
+        && prog
+            .liveness
+            .as_ref()
+            .is_none_or(|l| l.state_preds.iter().all(check_e) && l.step_preds.iter().all(check_e))
 }
 
 fn pexpr_statically_false(e: &PExpr) -> bool {
@@ -2721,7 +2806,8 @@ fn checked_write_range(kind: ScalarKind) -> Option<(i64, i64)> {
         ScalarKind::Bool
         | ScalarKind::RawBits { .. }
         | ScalarKind::RawBits64
-        | ScalarKind::BitSet64 { .. } => None,
+        | ScalarKind::BitSet64 { .. }
+        | ScalarKind::MaskedBitSet64 { .. } => None,
     }
 }
 
@@ -2762,7 +2848,8 @@ fn emit_write_scalar_in_range(
         ScalarKind::Bool
         | ScalarKind::RawBits { .. }
         | ScalarKind::RawBits64
-        | ScalarKind::BitSet64 { .. } => {
+        | ScalarKind::BitSet64 { .. }
+        | ScalarKind::MaskedBitSet64 { .. } => {
             unreachable!("write_in_range accepts only checked kinds")
         }
     };
@@ -3223,7 +3310,8 @@ impl ExprGen {
                         ScalarKind::Enum { .. }
                         | ScalarKind::RawBits { .. }
                         | ScalarKind::RawBits64
-                        | ScalarKind::BitSet64 { .. } => {
+                        | ScalarKind::BitSet64 { .. }
+                        | ScalarKind::MaskedBitSet64 { .. } => {
                             writeln!(out, "{ind}    {dst}_u |= ((uint({v}) & {mask}u) << {off}u);");
                         }
                     }
@@ -3244,7 +3332,8 @@ impl ExprGen {
                     | ScalarKind::Enum { .. }
                     | ScalarKind::RawBits { .. }
                     | ScalarKind::RawBits64
-                    | ScalarKind::BitSet64 { .. } => format!("Val({raw})"),
+                    | ScalarKind::BitSet64 { .. }
+                    | ScalarKind::MaskedBitSet64 { .. } => format!("Val({raw})"),
                     ScalarKind::Range { lo, .. } => format!("(Val({lo}) + Val({raw}))"),
                     ScalarKind::SignedInt { bits } => {
                         let bias = 1i64 << (bits - 1);
@@ -3411,6 +3500,12 @@ fn emit_read_scalar_assign(
         ScalarKind::BitSet64 { bits } => {
             writeln!(out, "{ind}{dst} = Val(read_bitset64({buf}, {off_expr}, {bits}u));");
         }
+        ScalarKind::MaskedBitSet64 { bits, live_mask } => {
+            writeln!(
+                out,
+                "{ind}{dst} = Val(read_bitset_masked({buf}, {off_expr}, {bits}u, {live_mask}ULL));"
+            );
+        }
         ScalarKind::RawBits64 => {
             writeln!(out, "{ind}{dst} = Val(read_bitset64({buf}, {off_expr}, 64u));");
         }
@@ -3464,6 +3559,12 @@ fn emit_write_scalar(
         }
         ScalarKind::BitSet64 { bits } => {
             writeln!(out, "{ind}write_bitset64({buf}, {off_expr}, {bits}u, int64_t({val_expr}));");
+        }
+        ScalarKind::MaskedBitSet64 { bits, live_mask } => {
+            writeln!(
+                out,
+                "{ind}write_bitset_masked({buf}, {off_expr}, {bits}u, {live_mask}ULL, int64_t({val_expr}));"
+            );
         }
         ScalarKind::RawBits64 => {
             writeln!(out, "{ind}write_bitset64({buf}, {off_expr}, 64u, int64_t({val_expr}));");
@@ -3529,6 +3630,10 @@ fn program_uses_float_or_rational(prog: &PackedProgram) -> bool {
         || prog.constraints.iter().any(pexpr_uses_numeric)
         || prog.step_constraints.iter().any(pexpr_uses_numeric)
         || prog.terminal.as_ref().is_some_and(pexpr_uses_numeric)
+        || prog.liveness.as_ref().is_some_and(|l| {
+            l.state_preds.iter().any(pexpr_uses_numeric)
+                || l.step_preds.iter().any(pexpr_uses_numeric)
+        })
         || prog.actions.iter().any(|a| {
             a.pre.iter().any(|p| match p {
                 PreStep::Guard(e) | PreStep::Let { val: e, .. } => pexpr_uses_numeric(e),
@@ -3822,3 +3927,928 @@ fn emit_rational_op_call(op: RationalOp, a: &str, b: Option<&str>) -> String {
         RationalOp::IsInt => format!("Val((spock_rat_den({a}) == 1ULL) ? 1 : 0)"),
     }
 }
+
+const LIVE_REC_KERNELS: &str = r#"
+struct LiveRecParams {
+    uint frontier_lo;
+    uint frontier_len;
+    uint cand_cap;
+    uint cand_count;
+    uint table_mask;
+    uint edge_base;
+    uint n_states;
+    uint _pad;
+};
+
+struct LiveRecordSink {
+    uint                 cur_id;
+    thread const uint*   cur;
+    device uint*         cand_src;
+    device uint*         cand_states;
+    device uint*         cand_ebits;
+    device uint*         cand_dst;
+    device Status*       status;
+    uint                 cand_cap;
+
+    inline void emit(thread const uint* next, thread uint& flags, thread bool& aborted) {
+        bool eq = true;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            if (cur[i] != next[i]) { eq = false; break; }
+        }
+        if (eq) return;
+        uint eb = live_eval_step(cur, next, flags);
+        if (flags != 0u) {
+            record_fault(status, fault_code_for(flags), 0u);
+            aborted = true;
+            return;
+        }
+        uint idx = atomic_fetch_add_explicit(&status->cand_count, 1u, memory_order_relaxed);
+        if (idx >= cand_cap) {
+            record_fault(status, 6u, 0u);
+            aborted = true;
+            return;
+        }
+        cand_src[idx] = cur_id;
+        cand_ebits[idx] = eb;
+        cand_dst[idx] = 0xFFFFFFFFu;
+        uint base = idx * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            cand_states[base + i] = next[i];
+        }
+    }
+
+    inline void finish(thread uint& flags, thread bool& aborted) {
+        (void)flags;
+        (void)aborted;
+    }
+};
+
+kernel void live_record_expand(
+    device const uint*     states      [[buffer(0)]],
+    device uint*           cand_src    [[buffer(1)]],
+    device uint*           cand_states [[buffer(2)]],
+    device uint*           cand_ebits  [[buffer(3)]],
+    device uint*           cand_dst    [[buffer(4)]],
+    device Status*         status      [[buffer(5)]],
+    constant LiveRecParams& rp         [[buffer(6)]],
+    uint                   gid         [[thread_position_in_grid]])
+{
+    uint local_gen = 0u;
+    if (gid < rp.frontier_len) {
+        uint sid = rp.frontier_lo + gid;
+        uint cur[STATE_WORDS];
+        uint base = sid * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            cur[i] = states[base + i];
+        }
+        LiveRecordSink sink;
+        sink.cur_id      = sid;
+        sink.cur         = cur;
+        sink.cand_src    = cand_src;
+        sink.cand_states = cand_states;
+        sink.cand_ebits  = cand_ebits;
+        sink.cand_dst    = cand_dst;
+        sink.status      = status;
+        sink.cand_cap    = rp.cand_cap;
+        run_actions(cur, status, local_gen, sink);
+    }
+    uint sg_gen = simd_sum(local_gen);
+    if (simd_is_first() && sg_gen > 0u) {
+        uint prev = atomic_fetch_add_explicit(&status->gen_lo, sg_gen, memory_order_relaxed);
+        if (prev + sg_gen < prev) {
+            atomic_fetch_add_explicit(&status->gen_hi, 1u, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void live_record_claim(
+    device const uint*     states      [[buffer(0)]],
+    device atomic_uint*    table       [[buffer(1)]],
+    device atomic_uint*    slot_claim  [[buffer(2)]],
+    device const uint*     cand_src    [[buffer(3)]],
+    device const uint*     cand_states [[buffer(4)]],
+    device const uint*     cand_ebits  [[buffer(5)]],
+    device uint*           cand_dst    [[buffer(6)]],
+    device uint*           cand_slot   [[buffer(7)]],
+    device uint*           edge_src    [[buffer(8)]],
+    device uint*           edge_dst    [[buffer(9)]],
+    device uint*           edge_bits   [[buffer(10)]],
+    device atomic_uint*    rec_ctrl    [[buffer(11)]],
+    constant LiveRecParams& rp         [[buffer(12)]],
+    uint                   gid         [[thread_position_in_grid]])
+{
+    if (gid >= rp.cand_count) return;
+    if (cand_dst[gid] != 0xFFFFFFFFu) return;
+
+    uint s[STATE_WORDS];
+    uint base = gid * STATE_WORDS;
+    for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = cand_states[base + i];
+
+    uint slot = hash_state(s) & rp.table_mask;
+    for (;;) {
+        uint entry = atomic_load_explicit(&table[slot], memory_order_relaxed);
+        if (entry == 0u) {
+            uint prev = atomic_fetch_max_explicit(&slot_claim[slot], gid + 1u, memory_order_relaxed);
+            if (prev == 0u) {
+                atomic_fetch_add_explicit(&rec_ctrl[2], 1u, memory_order_relaxed);
+            }
+            cand_slot[gid] = slot;
+            return;
+        }
+        uint old_id = entry - 1u;
+        uint ob = old_id * STATE_WORDS;
+        bool eq = true;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            if (states[ob + i] != s[i]) { eq = false; break; }
+        }
+        if (eq) {
+            cand_dst[gid] = old_id;
+            uint e = rp.edge_base + gid;
+            edge_src[e] = cand_src[gid];
+            edge_dst[e] = old_id;
+            edge_bits[e] = cand_ebits[gid];
+            return;
+        }
+        slot = (slot + 1u) & rp.table_mask;
+    }
+}
+
+kernel void live_record_commit(
+    device uint*           states      [[buffer(0)]],
+    device atomic_uint*    table       [[buffer(1)]],
+    device atomic_uint*    slot_claim  [[buffer(2)]],
+    device const uint*     cand_src    [[buffer(3)]],
+    device const uint*     cand_states [[buffer(4)]],
+    device const uint*     cand_ebits  [[buffer(5)]],
+    device uint*           cand_dst    [[buffer(6)]],
+    device const uint*     cand_slot   [[buffer(7)]],
+    device uint*           edge_src    [[buffer(8)]],
+    device uint*           edge_dst    [[buffer(9)]],
+    device uint*           edge_bits   [[buffer(10)]],
+    device Status*         status      [[buffer(11)]],
+    device atomic_uint*    rec_ctrl    [[buffer(12)]],
+    constant LiveRecParams& rp         [[buffer(13)]],
+    uint                   gid         [[thread_position_in_grid]])
+{
+    if (gid >= rp.cand_count) return;
+    if (cand_dst[gid] != 0xFFFFFFFFu) return;
+
+    uint slot = cand_slot[gid];
+    uint winner = atomic_load_explicit(&slot_claim[slot], memory_order_relaxed);
+    if (winner == gid + 1u) {
+        atomic_store_explicit(&slot_claim[slot], 0u, memory_order_relaxed);
+        uint s[STATE_WORDS];
+        uint base = gid * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = cand_states[base + i];
+
+        uint flags = 0u;
+        int inv = check_invariants(s, flags);
+        if (flags != 0u) {
+            record_fault(status, fault_code_for(flags), 0u);
+        } else if (inv >= 0) {
+            record_fault(status, 1u, uint(inv));
+        }
+
+        uint new_id = atomic_fetch_add_explicit(&rec_ctrl[0], 1u, memory_order_relaxed);
+        uint nb = new_id * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) states[nb + i] = s[i];
+        atomic_store_explicit(&table[slot], new_id + 1u, memory_order_relaxed);
+        cand_dst[gid] = new_id;
+        uint e = rp.edge_base + gid;
+        edge_src[e] = cand_src[gid];
+        edge_dst[e] = new_id;
+        edge_bits[e] = cand_ebits[gid];
+    } else {
+        atomic_store_explicit(&rec_ctrl[1], 1u, memory_order_relaxed);
+    }
+}
+
+kernel void live_rehash_table(
+    device const uint*     states  [[buffer(0)]],
+    device atomic_uint*    table   [[buffer(1)]],
+    constant LiveRecParams& rp     [[buffer(2)]],
+    uint                   gid     [[thread_position_in_grid]])
+{
+    if (gid >= rp.n_states) return;
+    uint s[STATE_WORDS];
+    uint base = gid * STATE_WORDS;
+    for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = states[base + i];
+    uint slot = hash_state(s) & rp.table_mask;
+    uint obs = 0u;
+    while (!cas_empty(&table[slot], gid + 1u, obs)) {
+        slot = (slot + 1u) & rp.table_mask;
+    }
+}
+
+kernel void live_eval_all_states(
+    device const uint*     states     [[buffer(0)]],
+    device uint*           state_bits [[buffer(1)]],
+    device Status*         status     [[buffer(2)]],
+    constant LiveRecParams& rp        [[buffer(3)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= rp.n_states) return;
+    uint s[STATE_WORDS];
+    uint base = gid * STATE_WORDS;
+    for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = states[base + i];
+    uint flags = 0u;
+    uint bits = live_eval_state(s, flags);
+    if (flags != 0u) {
+        record_fault(status, fault_code_for(flags), 0u);
+    }
+    state_bits[gid] = bits;
+}
+
+"#;
+
+const LIVE_SCC_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct LiveSccParams {
+    uint n_states;
+    uint n_edges;
+    uint n_auto;
+    uint n_verts;
+    uint all_acc_mask;
+    uint n_wf;
+    uint n_sf;
+    uint n_active_edges;
+    uint q_state_pos[32];
+    uint q_state_neg[32];
+    uint q_step_pos[32];
+    uint q_step_neg[32];
+    uint q_next_mask[32];
+    uint q_acc_mask[32];
+    uint q_stutter_ok[32];
+    uint wf_en_spec[32];
+    uint wf_tk_spec[32];
+    uint sf_en_spec[32];
+    uint sf_tk_spec[32];
+};
+
+inline bool live_q_open(constant LiveSccParams& sp, uint sb, uint q) {
+    return ((sb & sp.q_state_pos[q]) == sp.q_state_pos[q])
+        && ((sb & sp.q_state_neg[q]) == 0u);
+}
+
+inline bool live_q_step_ok(constant LiveSccParams& sp, uint eb, uint q) {
+    return ((eb & sp.q_step_pos[q]) == sp.q_step_pos[q])
+        && ((eb & sp.q_step_neg[q]) == 0u);
+}
+
+inline bool live_bit_holds(uint bits, uint spec) {
+    uint idx = spec & 31u;
+    bool pos = (spec & 0x80000000u) != 0u;
+    bool val = ((bits >> idx) & 1u) != 0u;
+    return val == pos;
+}
+
+inline uint live_wf_disabled_mask(constant LiveSccParams& sp, uint sb) {
+    uint m = 0u;
+    for (uint i = 0u; i < sp.n_wf; ++i) {
+        if (!live_bit_holds(sb, sp.wf_en_spec[i])) m |= (1u << i);
+    }
+    return m;
+}
+
+inline uint live_wf_taken_mask(constant LiveSccParams& sp, uint eb) {
+    uint m = 0u;
+    for (uint i = 0u; i < sp.n_wf; ++i) {
+        if (live_bit_holds(eb, sp.wf_tk_spec[i])) m |= (1u << i);
+    }
+    return m;
+}
+
+inline uint live_sf_enabled_mask(constant LiveSccParams& sp, uint sb) {
+    uint m = 0u;
+    for (uint i = 0u; i < sp.n_sf; ++i) {
+        if (live_bit_holds(sb, sp.sf_en_spec[i])) m |= (1u << i);
+    }
+    return m;
+}
+
+inline uint live_sf_taken_mask(constant LiveSccParams& sp, uint eb) {
+    uint m = 0u;
+    for (uint i = 0u; i < sp.n_sf; ++i) {
+        if (live_bit_holds(eb, sp.sf_tk_spec[i])) m |= (1u << i);
+    }
+    return m;
+}
+
+kernel void live_scc_reach_edges(
+    device const uint*     edge_src   [[buffer(0)]],
+    device const uint*     edge_dst   [[buffer(1)]],
+    device const uint*     edge_bits  [[buffer(2)]],
+    device const uint*     state_bits [[buffer(3)]],
+    device atomic_uint*    active     [[buffer(4)]],
+    device atomic_uint*    ctrl       [[buffer(5)]],
+    constant LiveSccParams& sp        [[buffer(6)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_edges) return;
+    uint s = edge_src[gid];
+    uint t = edge_dst[gid];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[gid];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint tv = t * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (atomic_load_explicit(&active[su + q], memory_order_relaxed) == 0u) continue;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (atomic_load_explicit(&active[v], memory_order_relaxed) == 0u) {
+                atomic_store_explicit(&active[v], 1u, memory_order_relaxed);
+                atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_reach_stutter(
+    device const uint*     state_bits [[buffer(0)]],
+    device atomic_uint*    active     [[buffer(1)]],
+    device atomic_uint*    ctrl       [[buffer(2)]],
+    constant LiveSccParams& sp        [[buffer(3)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_states) return;
+    uint sb = state_bits[gid];
+    uint K = sp.n_auto;
+    uint su = gid * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (sp.q_stutter_ok[q] == 0u) continue;
+        if (atomic_load_explicit(&active[su + q], memory_order_relaxed) == 0u) continue;
+        if (!live_q_open(sp, sb, q)) continue;
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = su + q2;
+            if (atomic_load_explicit(&active[v], memory_order_relaxed) == 0u) {
+                atomic_store_explicit(&active[v], 1u, memory_order_relaxed);
+                atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_trim_clear(
+    device atomic_uint*    deg_flags [[buffer(0)]],
+    constant LiveSccParams& sp       [[buffer(1)]],
+    uint                   gid       [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    atomic_store_explicit(&deg_flags[gid], 0u, memory_order_relaxed);
+}
+
+kernel void live_scc_trim_edges(
+    device const uint*     edge_src   [[buffer(0)]],
+    device const uint*     edge_dst   [[buffer(1)]],
+    device const uint*     edge_bits  [[buffer(2)]],
+    device const uint*     state_bits [[buffer(3)]],
+    device const uint*     active     [[buffer(4)]],
+    device atomic_uint*    deg_flags  [[buffer(5)]],
+    constant LiveSccParams& sp        [[buffer(6)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_edges) return;
+    uint s = edge_src[gid];
+    uint t = edge_dst[gid];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[gid];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint tv = t * K;
+    for (uint q = 0u; q < K; ++q) {
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint nm = sp.q_next_mask[q];
+        bool u_out = false;
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (active[v] != 0u) {
+                u_out = true;
+                if ((atomic_load_explicit(&deg_flags[v], memory_order_relaxed) & 2u) == 0u) {
+                    atomic_fetch_or_explicit(&deg_flags[v], 2u, memory_order_relaxed);
+                }
+            }
+        }
+        if (u_out && (atomic_load_explicit(&deg_flags[u], memory_order_relaxed) & 1u) == 0u) {
+            atomic_fetch_or_explicit(&deg_flags[u], 1u, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void live_scc_trim_stutter(
+    device const uint*     state_bits [[buffer(0)]],
+    device const uint*     active     [[buffer(1)]],
+    device atomic_uint*    deg_flags  [[buffer(2)]],
+    constant LiveSccParams& sp        [[buffer(3)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_states) return;
+    uint sb = state_bits[gid];
+    uint K = sp.n_auto;
+    uint su = gid * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (sp.q_stutter_ok[q] == 0u) continue;
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q)) continue;
+        uint nm = sp.q_next_mask[q];
+        bool u_out = false;
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = su + q2;
+            if (active[v] != 0u) {
+                u_out = true;
+                if ((atomic_load_explicit(&deg_flags[v], memory_order_relaxed) & 2u) == 0u) {
+                    atomic_fetch_or_explicit(&deg_flags[v], 2u, memory_order_relaxed);
+                }
+            }
+        }
+        if (u_out && (atomic_load_explicit(&deg_flags[u], memory_order_relaxed) & 1u) == 0u) {
+            atomic_fetch_or_explicit(&deg_flags[u], 1u, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void live_scc_trim_apply(
+    device uint*           active    [[buffer(0)]],
+    device const uint*     deg_flags [[buffer(1)]],
+    device atomic_uint*    ctrl      [[buffer(2)]],
+    constant LiveSccParams& sp       [[buffer(3)]],
+    uint                   gid       [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u) return;
+    if (deg_flags[gid] != 3u) {
+        active[gid] = 0u;
+        atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&ctrl[1], 1u, memory_order_relaxed);
+    }
+}
+
+kernel void live_scc_init_round(
+    device const uint*     active       [[buffer(0)]],
+    device uint*           color        [[buffer(1)]],
+    device uint*           rev_mark     [[buffer(2)]],
+    device uint*           scc_count    [[buffer(3)]],
+    device uint*           scc_acc      [[buffer(4)]],
+    device uint*           scc_wf_dis   [[buffer(5)]],
+    device uint*           scc_wf_tk    [[buffer(6)]],
+    device uint*           scc_sf_en    [[buffer(7)]],
+    device uint*           scc_sf_tk    [[buffer(8)]],
+    device uint*           scc_cycle    [[buffer(9)]],
+    device uint*           scc_prune_sf [[buffer(10)]],
+    constant LiveSccParams& sp          [[buffer(11)]],
+    uint                   gid          [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    color[gid]        = (active[gid] != 0u) ? (gid + 1u) : 0u;
+    rev_mark[gid]     = 0u;
+    scc_count[gid]    = 0u;
+    scc_acc[gid]      = 0u;
+    scc_wf_dis[gid]   = 0u;
+    scc_wf_tk[gid]    = 0u;
+    scc_sf_en[gid]    = 0u;
+    scc_sf_tk[gid]    = 0u;
+    scc_cycle[gid]    = 0u;
+    scc_prune_sf[gid] = 0u;
+}
+
+kernel void live_scc_compact_edges_init(
+    device const uint*     edge_src   [[buffer(0)]],
+    device const uint*     edge_dst   [[buffer(1)]],
+    device const uint*     edge_bits  [[buffer(2)]],
+    device const uint*     state_bits [[buffer(3)]],
+    device const uint*     active     [[buffer(4)]],
+    device const uint*     label      [[buffer(5)]],
+    device uint*           out_edges  [[buffer(6)]],
+    device atomic_uint*    ctrl       [[buffer(7)]],
+    constant LiveSccParams& sp        [[buffer(8)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    bool keep = false;
+    if (gid < sp.n_edges) {
+        uint s = edge_src[gid];
+        uint t = edge_dst[gid];
+        uint sb = state_bits[s];
+        uint eb = edge_bits[gid];
+        uint K = sp.n_auto;
+        uint su = s * K;
+        uint tv = t * K;
+        for (uint q = 0u; q < K && !keep; ++q) {
+            uint u = su + q;
+            if (active[u] == 0u) continue;
+            if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+            uint lu = label[u];
+            uint nm = sp.q_next_mask[q];
+            while (nm != 0u) {
+                uint q2 = ctz(nm);
+                nm &= nm - 1u;
+                uint v = tv + q2;
+                if (active[v] != 0u && label[v] == lu) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+    }
+    uint vote = keep ? 1u : 0u;
+    uint lane_off = simd_prefix_exclusive_sum(vote);
+    uint sg_cnt = simd_sum(vote);
+    uint sg_base = 0u;
+    if (simd_is_first() && sg_cnt > 0u) {
+        sg_base = atomic_fetch_add_explicit(&ctrl[3], sg_cnt, memory_order_relaxed);
+    }
+    sg_base = simd_broadcast_first(sg_base);
+    if (keep) {
+        out_edges[sg_base + lane_off] = gid;
+    }
+}
+
+kernel void live_scc_compact_edges(
+    device const uint*     in_edges   [[buffer(0)]],
+    device const uint*     edge_src   [[buffer(1)]],
+    device const uint*     edge_dst   [[buffer(2)]],
+    device const uint*     edge_bits  [[buffer(3)]],
+    device const uint*     state_bits [[buffer(4)]],
+    device const uint*     active     [[buffer(5)]],
+    device const uint*     label      [[buffer(6)]],
+    device uint*           out_edges  [[buffer(7)]],
+    device atomic_uint*    ctrl       [[buffer(8)]],
+    constant LiveSccParams& sp        [[buffer(9)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    bool keep = false;
+    uint e = 0u;
+    if (gid < sp.n_active_edges) {
+        e = in_edges[gid];
+        uint s = edge_src[e];
+        uint t = edge_dst[e];
+        uint sb = state_bits[s];
+        uint eb = edge_bits[e];
+        uint K = sp.n_auto;
+        uint su = s * K;
+        uint tv = t * K;
+        for (uint q = 0u; q < K && !keep; ++q) {
+            uint u = su + q;
+            if (active[u] == 0u) continue;
+            if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+            uint lu = label[u];
+            uint nm = sp.q_next_mask[q];
+            while (nm != 0u) {
+                uint q2 = ctz(nm);
+                nm &= nm - 1u;
+                uint v = tv + q2;
+                if (active[v] != 0u && label[v] == lu) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+    }
+    uint vote = keep ? 1u : 0u;
+    uint lane_off = simd_prefix_exclusive_sum(vote);
+    uint sg_cnt = simd_sum(vote);
+    uint sg_base = 0u;
+    if (simd_is_first() && sg_cnt > 0u) {
+        sg_base = atomic_fetch_add_explicit(&ctrl[3], sg_cnt, memory_order_relaxed);
+    }
+    sg_base = simd_broadcast_first(sg_base);
+    if (keep) {
+        out_edges[sg_base + lane_off] = e;
+    }
+}
+
+kernel void live_scc_fwd_edges(
+    device const uint*     act_edges  [[buffer(0)]],
+    device const uint*     edge_src   [[buffer(1)]],
+    device const uint*     edge_dst   [[buffer(2)]],
+    device const uint*     edge_bits  [[buffer(3)]],
+    device const uint*     state_bits [[buffer(4)]],
+    device const uint*     active     [[buffer(5)]],
+    device const uint*     label      [[buffer(6)]],
+    device atomic_uint*    color      [[buffer(7)]],
+    device atomic_uint*    ctrl       [[buffer(8)]],
+    constant LiveSccParams& sp        [[buffer(9)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_active_edges) return;
+    uint e = act_edges[gid];
+    uint s = edge_src[e];
+    uint t = edge_dst[e];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[e];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint tv = t * K;
+    for (uint q = 0u; q < K; ++q) {
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint lu = label[u];
+        uint cu = atomic_load_explicit(&color[u], memory_order_relaxed);
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (active[v] == 0u || label[v] != lu) continue;
+            uint cv = atomic_load_explicit(&color[v], memory_order_relaxed);
+            if (cu > cv) {
+                uint old = atomic_fetch_max_explicit(&color[v], cu, memory_order_relaxed);
+                if (cu > old) atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_fwd_stutter(
+    device const uint*     state_bits [[buffer(0)]],
+    device const uint*     active     [[buffer(1)]],
+    device const uint*     label      [[buffer(2)]],
+    device atomic_uint*    color      [[buffer(3)]],
+    device atomic_uint*    ctrl       [[buffer(4)]],
+    constant LiveSccParams& sp        [[buffer(5)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_states) return;
+    uint sb = state_bits[gid];
+    uint K = sp.n_auto;
+    uint su = gid * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (sp.q_stutter_ok[q] == 0u) continue;
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q)) continue;
+        uint lu = label[u];
+        uint cu = atomic_load_explicit(&color[u], memory_order_relaxed);
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = su + q2;
+            if (active[v] == 0u || label[v] != lu) continue;
+            uint cv = atomic_load_explicit(&color[v], memory_order_relaxed);
+            if (cu > cv) {
+                uint old = atomic_fetch_max_explicit(&color[v], cu, memory_order_relaxed);
+                if (cu > old) atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_mark_roots(
+    device const uint*     active   [[buffer(0)]],
+    device const uint*     color    [[buffer(1)]],
+    device uint*           rev_mark [[buffer(2)]],
+    constant LiveSccParams& sp      [[buffer(3)]],
+    uint                   gid      [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] != 0u && color[gid] == gid + 1u) {
+        rev_mark[gid] = 1u;
+    }
+}
+
+kernel void live_scc_bwd_edges(
+    device const uint*     act_edges  [[buffer(0)]],
+    device const uint*     edge_src   [[buffer(1)]],
+    device const uint*     edge_dst   [[buffer(2)]],
+    device const uint*     edge_bits  [[buffer(3)]],
+    device const uint*     state_bits [[buffer(4)]],
+    device const uint*     active     [[buffer(5)]],
+    device const uint*     color      [[buffer(6)]],
+    device atomic_uint*    rev_mark   [[buffer(7)]],
+    device atomic_uint*    ctrl       [[buffer(8)]],
+    constant LiveSccParams& sp        [[buffer(9)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_active_edges) return;
+    uint e = act_edges[gid];
+    uint s = edge_src[e];
+    uint t = edge_dst[e];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[e];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint tv = t * K;
+    for (uint q = 0u; q < K; ++q) {
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (atomic_load_explicit(&rev_mark[u], memory_order_relaxed) != 0u) continue;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint cu = color[u];
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (active[v] == 0u || color[v] != cu) continue;
+            if (atomic_load_explicit(&rev_mark[v], memory_order_relaxed) != 0u) {
+                atomic_store_explicit(&rev_mark[u], 1u, memory_order_relaxed);
+                atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+                break;
+            }
+        }
+    }
+}
+
+kernel void live_scc_bwd_stutter(
+    device const uint*     state_bits [[buffer(0)]],
+    device const uint*     active     [[buffer(1)]],
+    device const uint*     color      [[buffer(2)]],
+    device atomic_uint*    rev_mark   [[buffer(3)]],
+    device atomic_uint*    ctrl       [[buffer(4)]],
+    constant LiveSccParams& sp        [[buffer(5)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_states) return;
+    uint sb = state_bits[gid];
+    uint K = sp.n_auto;
+    uint su = gid * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (sp.q_stutter_ok[q] == 0u) continue;
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (atomic_load_explicit(&rev_mark[u], memory_order_relaxed) != 0u) continue;
+        if (!live_q_open(sp, sb, q)) continue;
+        uint cu = color[u];
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = su + q2;
+            if (active[v] == 0u || color[v] != cu) continue;
+            if (atomic_load_explicit(&rev_mark[v], memory_order_relaxed) != 0u) {
+                atomic_store_explicit(&rev_mark[u], 1u, memory_order_relaxed);
+                atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+                break;
+            }
+        }
+    }
+}
+
+kernel void live_scc_check_verts(
+    device const uint*     state_bits [[buffer(0)]],
+    device const uint*     active     [[buffer(1)]],
+    device const uint*     color      [[buffer(2)]],
+    device const uint*     rev_mark   [[buffer(3)]],
+    device atomic_uint*    scc_count  [[buffer(4)]],
+    device atomic_uint*    scc_acc    [[buffer(5)]],
+    device atomic_uint*    scc_wf_dis [[buffer(6)]],
+    device atomic_uint*    scc_sf_en  [[buffer(7)]],
+    device atomic_uint*    scc_cycle  [[buffer(8)]],
+    constant LiveSccParams& sp        [[buffer(9)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u || rev_mark[gid] == 0u) return;
+    uint r = color[gid] - 1u;
+    uint s = gid / sp.n_auto;
+    uint q = gid - s * sp.n_auto;
+    uint sb = state_bits[s];
+
+    atomic_fetch_add_explicit(&scc_count[r], 1u, memory_order_relaxed);
+    uint acc = sp.q_acc_mask[q];
+    if (acc != 0u) atomic_fetch_or_explicit(&scc_acc[r], acc, memory_order_relaxed);
+    if (sp.n_wf > 0u) {
+        uint dis = live_wf_disabled_mask(sp, sb);
+        if (dis != 0u) atomic_fetch_or_explicit(&scc_wf_dis[r], dis, memory_order_relaxed);
+    }
+    if (sp.n_sf > 0u) {
+        uint en = live_sf_enabled_mask(sp, sb);
+        if (en != 0u) atomic_fetch_or_explicit(&scc_sf_en[r], en, memory_order_relaxed);
+    }
+    if (sp.q_stutter_ok[q] != 0u && ((sp.q_next_mask[q] >> q) & 1u) != 0u && live_q_open(sp, sb, q)) {
+        atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
+    }
+}
+
+kernel void live_scc_check_edges(
+    device const uint*     act_edges  [[buffer(0)]],
+    device const uint*     edge_src   [[buffer(1)]],
+    device const uint*     edge_dst   [[buffer(2)]],
+    device const uint*     edge_bits  [[buffer(3)]],
+    device const uint*     state_bits [[buffer(4)]],
+    device const uint*     active     [[buffer(5)]],
+    device const uint*     color      [[buffer(6)]],
+    device const uint*     rev_mark   [[buffer(7)]],
+    device atomic_uint*    scc_wf_tk  [[buffer(8)]],
+    device atomic_uint*    scc_sf_tk  [[buffer(9)]],
+    device atomic_uint*    scc_cycle  [[buffer(10)]],
+    constant LiveSccParams& sp        [[buffer(11)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_active_edges) return;
+    uint e = act_edges[gid];
+    uint s = edge_src[e];
+    uint t = edge_dst[e];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[e];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint tv = t * K;
+    uint wf_tk = (sp.n_wf > 0u) ? live_wf_taken_mask(sp, eb) : 0u;
+    uint sf_tk = (sp.n_sf > 0u) ? live_sf_taken_mask(sp, eb) : 0u;
+    for (uint q = 0u; q < K; ++q) {
+        uint u = su + q;
+        if (active[u] == 0u || rev_mark[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint cu = color[u];
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (active[v] == 0u || rev_mark[v] == 0u || color[v] != cu) continue;
+            uint r = cu - 1u;
+            if (atomic_load_explicit(&scc_cycle[r], memory_order_relaxed) == 0u) {
+                atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
+            }
+            if (wf_tk != 0u) atomic_fetch_or_explicit(&scc_wf_tk[r], wf_tk, memory_order_relaxed);
+            if (sf_tk != 0u) atomic_fetch_or_explicit(&scc_sf_tk[r], sf_tk, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void live_scc_decide(
+    device const uint*     active       [[buffer(0)]],
+    device const uint*     color        [[buffer(1)]],
+    device const uint*     rev_mark     [[buffer(2)]],
+    device const uint*     scc_count    [[buffer(3)]],
+    device const uint*     scc_acc      [[buffer(4)]],
+    device const uint*     scc_wf_dis   [[buffer(5)]],
+    device const uint*     scc_wf_tk    [[buffer(6)]],
+    device const uint*     scc_sf_en    [[buffer(7)]],
+    device const uint*     scc_sf_tk    [[buffer(8)]],
+    device const uint*     scc_cycle    [[buffer(9)]],
+    device uint*           scc_prune_sf [[buffer(10)]],
+    device atomic_uint*    ctrl         [[buffer(11)]],
+    constant LiveSccParams& sp          [[buffer(12)]],
+    uint                   gid          [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u || rev_mark[gid] == 0u || color[gid] != gid + 1u) return;
+
+    bool has_cycle = (scc_cycle[gid] != 0u) || (scc_count[gid] >= 2u);
+    if (!has_cycle) return;
+    if (scc_acc[gid] != sp.all_acc_mask) return;
+    uint all_wf = (sp.n_wf == 32u) ? 0xFFFFFFFFu : ((1u << sp.n_wf) - 1u);
+    if ((scc_wf_dis[gid] | scc_wf_tk[gid]) != all_wf) return;
+    uint bad_sf = scc_sf_en[gid] & (~scc_sf_tk[gid]);
+    if (bad_sf == 0u) {
+        atomic_store_explicit(&ctrl[2], 1u, memory_order_relaxed);
+    } else {
+        scc_prune_sf[gid] = bad_sf;
+    }
+}
+
+kernel void live_scc_advance(
+    device const uint*     state_bits   [[buffer(0)]],
+    device uint*           active       [[buffer(1)]],
+    device uint*           label        [[buffer(2)]],
+    device const uint*     color        [[buffer(3)]],
+    device const uint*     rev_mark     [[buffer(4)]],
+    device const uint*     scc_prune_sf [[buffer(5)]],
+    device atomic_uint*    ctrl         [[buffer(6)]],
+    constant LiveSccParams& sp          [[buffer(7)]],
+    uint                   gid          [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u) return;
+    uint c = color[gid];
+    if (rev_mark[gid] != 0u) {
+        uint r = c - 1u;
+        uint bad_sf = scc_prune_sf[r];
+        if (bad_sf == 0u) {
+            active[gid] = 0u;
+        } else {
+            uint s = gid / sp.n_auto;
+            uint sb = state_bits[s];
+            if ((live_sf_enabled_mask(sp, sb) & bad_sf) != 0u) {
+                active[gid] = 0u;
+            } else {
+                label[gid] = (c << 1u) | 1u;
+                atomic_store_explicit(&ctrl[1], 1u, memory_order_relaxed);
+            }
+        }
+    } else {
+        label[gid] = (c << 1u);
+        atomic_store_explicit(&ctrl[1], 1u, memory_order_relaxed);
+    }
+}
+"#;

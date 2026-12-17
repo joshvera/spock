@@ -796,6 +796,7 @@ pub struct RawSeed<'a> {
     consts: &'a [Value],
     init_generated: u64,
     workers: usize,
+    live: Option<live::LivePlan>,
 }
 
 pub enum RawSeedResult<'a> {
@@ -806,6 +807,17 @@ pub enum RawSeedResult<'a> {
 impl RawSeed<'_> {
     pub fn consts(&self) -> &[Value] {
         self.consts
+    }
+
+    /// The program after temporal safety/liveness lowering (contains any synthesized
+    /// invariant/step-property/fairness functions).
+    pub fn lowered_program(&self) -> &Program {
+        self.program
+    }
+
+    /// Exported liveness plan when the model has temporal liveness properties.
+    pub fn live_plan(&self) -> Option<&live::LivePlan> {
+        self.live.as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -1140,7 +1152,7 @@ fn seed_here<R: Send>(
         unchecked: unchecked.clone(),
         distinct_by_depth: Vec::new(),
     };
-    let compiled = match compile(program, initial, &[], &mut heap, backend) {
+    let compiled = match compile(program, initial, &lowered.live.fns, &mut heap, backend) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
@@ -1224,6 +1236,29 @@ fn seed_here<R: Send>(
         shared.start.wait();
         match res {
             Ok(None) => {
+                let live_plan = if !lowered.live.properties.is_empty() {
+                    let first = search.frontiers.first().and_then(|f| f.first().copied());
+                    match first {
+                        Some(first_id) => {
+                            match search
+                                .temporal_plan(first_id, |env| live::plan(&lowered.live, env))
+                            {
+                                Ok(plan) => Some(plan.export(program, &store)),
+                                Err(err) => {
+                                    return f(RawSeedResult::Done(report(
+                                        search.distinct,
+                                        search.generated,
+                                        0,
+                                        temporal_error(err),
+                                    )));
+                                }
+                            }
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let init_ids = search.frontiers.first().map(|f| f.as_ref()).unwrap_or(&[]);
                 let raw = RawSeed {
                     program,
@@ -1235,6 +1270,7 @@ fn seed_here<R: Send>(
                     consts: &consts,
                     init_generated: search.generated,
                     workers,
+                    live: live_plan,
                 };
                 f(RawSeedResult::Ready(raw))
             }

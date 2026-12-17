@@ -1971,3 +1971,116 @@ type Emit<'a, P> = dyn FnMut(&mut P, Vec<u32>) -> bool + 'a;
 struct FairCycle {
     component: Vec<u32>,
 }
+
+/// Exported liveness predicate for external backends (e.g. `spock_gpu`): a function `f`
+/// together with its decoded constant binder arguments (after the state/next parameters).
+#[derive(Clone, Debug)]
+pub struct LivePred {
+    pub f: FnId,
+    pub args: Vec<crate::report::Value>,
+    pub label: String,
+}
+
+/// Exported automaton literal referencing a predicate in `LivePlan::states` or `LivePlan::steps`.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveLiteral {
+    pub step: bool,
+    pub pred: u32,
+    pub positive: bool,
+    pub stutter: Option<bool>,
+}
+
+/// Exported generalized Büchi automaton for the negation of one liveness part.
+#[derive(Clone, Debug)]
+pub struct LiveAutomaton {
+    pub initial: Vec<u32>,
+    pub labels: Vec<Vec<LiveLiteral>>,
+    pub next: Vec<Vec<u32>>,
+    pub accepting: Vec<Vec<bool>>,
+}
+
+/// Exported fairness instance (weak or strong) referencing state/step predicates in `LivePlan`.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveFair {
+    pub strong: bool,
+    pub enabled: u32,
+    pub enabled_positive: bool,
+    pub taken: u32,
+    pub taken_positive: bool,
+}
+
+/// Exported liveness property part (negated GBA + fairness constraints).
+#[derive(Clone, Debug)]
+pub struct LivePart {
+    pub name: String,
+    pub automaton: LiveAutomaton,
+    pub fair: Vec<LiveFair>,
+}
+
+/// Complete exported liveness plan (with decoded binder arguments) for GPU liveness checking.
+#[derive(Clone, Debug)]
+pub struct LivePlan {
+    pub states: Vec<LivePred>,
+    pub steps: Vec<LivePred>,
+    pub parts: Vec<LivePart>,
+}
+
+impl Plan {
+    /// Exports this liveness plan with decoded constant arguments for external backends.
+    pub(crate) fn export(&self, program: &spock_ir::Program, store: &Store) -> LivePlan {
+        let decode_pred = |(pred, label): &(Pred, String), state_params: usize| -> LivePred {
+            let f = &program.fns[pred.f.index()];
+            let args = pred
+                .args
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| {
+                    let ty = f.locals[state_params + i].ty;
+                    crate::report::decode(program, store, w, ty)
+                })
+                .collect();
+            LivePred { f: pred.f, args, label: label.clone() }
+        };
+        let states = self.states.iter().map(|p| decode_pred(p, 1)).collect();
+        let steps = self.steps.iter().map(|p| decode_pred(p, 2)).collect();
+        let parts = self
+            .parts
+            .iter()
+            .map(|part| LivePart {
+                name: part.name.clone(),
+                automaton: LiveAutomaton {
+                    initial: part.automaton.initial.clone(),
+                    labels: part
+                        .automaton
+                        .labels
+                        .iter()
+                        .map(|lits| {
+                            lits.iter()
+                                .map(|l| LiveLiteral {
+                                    step: l.atom.step,
+                                    pred: l.atom.pred,
+                                    positive: l.positive,
+                                    stutter: l.stutter,
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                    next: part.automaton.next.clone(),
+                    accepting: part.automaton.accepting.clone(),
+                },
+                fair: part
+                    .fair
+                    .iter()
+                    .map(|f| LiveFair {
+                        strong: f.strong,
+                        enabled: f.enabled,
+                        enabled_positive: f.enabled_positive,
+                        taken: f.taken,
+                        taken_positive: f.taken_positive,
+                    })
+                    .collect(),
+            })
+            .collect();
+        LivePlan { states, steps, parts }
+    }
+}

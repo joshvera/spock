@@ -3095,3 +3095,300 @@ model m { init = State::init; next = State::next; }
         ),
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_liveness_parity() {
+    fn assert_metal_live(label: &str, prog: &spock_ir::Program, expect_ok: bool) {
+        let opts = Options { por: false, ..Options::default() };
+        let cpu = cpu_check(prog, &opts);
+        let res = gpu_check(prog, &opts, Backend::Metal).expect("metal liveness check");
+        let GpuCheckResult::Checked { report: gpu, replayed_on_cpu, .. } = res else {
+            panic!("{label}: expected Metal liveness to run on GPU, got Ineligible");
+        };
+        assert_eq!(
+            matches!(cpu.outcome, Outcome::Ok),
+            expect_ok,
+            "{label}: unexpected CPU outcome {:?}",
+            cpu.outcome
+        );
+        assert_eq!(
+            std::mem::discriminant(&gpu.outcome),
+            std::mem::discriminant(&cpu.outcome),
+            "{label}: Metal vs CPU outcome mismatch: gpu={:?} cpu={:?}",
+            gpu.outcome,
+            cpu.outcome
+        );
+        assert_eq!(
+            gpu.distinct, cpu.distinct,
+            "{label}: distinct mismatch (gpu={} cpu={})",
+            gpu.distinct, cpu.distinct
+        );
+        if expect_ok {
+            assert!(
+                !replayed_on_cpu,
+                "{label}: passing liveness model must be decided on GPU without CPU replay"
+            );
+            assert_eq!(
+                gpu.generated, cpu.generated,
+                "{label}: generated mismatch (gpu={} cpu={})",
+                gpu.generated, cpu.generated
+            );
+            assert_eq!(
+                gpu.depth, cpu.depth,
+                "{label}: depth mismatch (gpu={} cpu={})",
+                gpu.depth, cpu.depth
+            );
+        } else {
+            assert!(
+                replayed_on_cpu,
+                "{label}: failing liveness model must replay on CPU for exact shortest lasso"
+            );
+        }
+    }
+
+    // 1. Passing weakly-fair liveness (real spec: token_ring).
+    let tr = load_spec("token_ring.spock", Some("six"));
+    assert_metal_live("token_ring_six", &tr, true);
+
+    // 2. Passing multi-part LTL + weakly_fair (real spec: cf1s_folklore scaled to 2 procs for fast test).
+    let cf1s_src = format!(
+        "{}\nmodel two_procs {{ const N = 2; const T = 0; const F = 0; init = State::init; next = State::next; fairness = [weakly_fair(State::next)]; properties = [State::one_step0, State::one_step1]; deadlock = false; }}\n",
+        std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../specs/cf1s_folklore.spock")
+        )
+        .unwrap()
+    );
+    assert_metal_live("cf1s_two_procs", &load_src(&cf1s_src, "two_procs"), true);
+
+    // 3. Failing liveness (unfair stutter violates eventually(x == 2)).
+    let unfair_fail = r#"
+struct State { x: 0..=2 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State {
+        require self.x < 2;
+        State { x: self.x + 1 }
+    }
+    action next(self) -> State { self.step() }
+    fn is_two(self) -> Bool { self.x == 2 }
+    fn reaches_two() -> Temporal { eventually(State::is_two) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    properties = [State::reaches_two];
+    deadlock = false;
+}
+"#;
+    assert_metal_live("unfair_fail", &load_src(unfair_fail, "m"), false);
+
+    // 4. Same spec WITH weakly_fair(State::step) -> passes on GPU!
+    let wf_pass = r#"
+struct State { x: 0..=2 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State {
+        require self.x < 2;
+        State { x: self.x + 1 }
+    }
+    action next(self) -> State { self.step() }
+    fn is_two(self) -> Bool { self.x == 2 }
+    fn reaches_two() -> Temporal { eventually(State::is_two) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    fairness = [weakly_fair(State::step)];
+    properties = [State::reaches_two];
+    deadlock = false;
+}
+"#;
+    assert_metal_live("wf_pass", &load_src(wf_pass, "m"), true);
+
+    // 5. Strong fairness (Emerson-Lei): `toggle` flips `ready` 0 <-> 1, `done` only enabled when
+    //    `ready == 1`. Under WF(done), `toggle` can starve `done` (fails); under SF(done),
+    //    `done` is infinitely often enabled so it MUST fire (passes via Emerson-Lei GPU pruning!).
+    let sf_base = r#"
+struct State { ready: 0..=1, done: Bool }
+impl State {
+    action init() -> State { State { ready: 0, done: false } }
+    action toggle(self) -> State {
+        require !self.done;
+        State { ready: 1 - self.ready, done: false }
+    }
+    action finish(self) -> State {
+        require !self.done && self.ready == 1;
+        State { ready: 1, done: true }
+    }
+    action next(self) -> State {
+        any { self.toggle(), self.finish() }
+    }
+    fn is_done(self) -> Bool { self.done }
+    fn finishes() -> Temporal { eventually(State::is_done) }
+}
+"#;
+    let sf_wf_fails = format!(
+        "{sf_base}\nmodel m {{ init = State::init; next = State::next; fairness = [weakly_fair(State::toggle), weakly_fair(State::finish)]; properties = [State::finishes]; deadlock = false; }}"
+    );
+    let sf_passes = format!(
+        "{sf_base}\nmodel m {{ init = State::init; next = State::next; fairness = [weakly_fair(State::toggle), strongly_fair(State::finish)]; properties = [State::finishes]; deadlock = false; }}"
+    );
+    assert_metal_live("sf_needed_wf_fails", &load_src(&sf_wf_fails, "m"), false);
+    assert_metal_live("sf_emerson_lei_passes", &load_src(&sf_passes, "m"), true);
+
+    // 6. Safety invariant violated during liveness BFS (must detect at exact shortest depth).
+    let live_inv_fail = r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State {
+        require self.x < 3;
+        State { x: self.x + 1 }
+    }
+    action next(self) -> State { self.inc() }
+    fn safe(self) -> Bool { self.x < 2 }
+    fn is_three(self) -> Bool { self.x == 3 }
+    fn done() -> Temporal { eventually(State::is_three) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::safe];
+    fairness = [weakly_fair(State::inc)];
+    properties = [State::done];
+    deadlock = false;
+}
+"#;
+    assert_metal_live("live_inv_fail", &load_src(live_inv_fail, "m"), false);
+
+    // 7. 0-edge stuttering-only spec (passes for always(eventually(x == 0)), fails for eventually(x == 1)).
+    let zero_edge_ok = r#"
+struct State { x: 0..=1 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn is_zero(self) -> Bool { self.x == 0 }
+    fn p() -> Temporal { always(eventually(State::is_zero)) }
+}
+model m { init = State::init; next = State::next; properties = [State::p]; deadlock = false; }
+"#;
+    let zero_edge_fail = r#"
+struct State { x: 0..=1 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+    fn is_one(self) -> Bool { self.x == 1 }
+    fn p() -> Temporal { eventually(State::is_one) }
+}
+model m { init = State::init; next = State::next; properties = [State::p]; deadlock = false; }
+"#;
+    assert_metal_live("zero_edge_ok", &load_src(zero_edge_ok, "m"), true);
+    assert_metal_live("zero_edge_fail", &load_src(zero_edge_fail, "m"), false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn typed_compaction_and_dense_variant_parity() {
+    // 1. Constant map-diagonal + immutable field compaction preserves exact parity while shrinking
+    //    `total_bits`.
+    let const_diag = r#"
+type Node = 1..=3;
+struct State {
+    fixed_cfg: 0..=15,
+    ch: Map<Node, Map<Node, 0..=3>>,
+}
+impl State {
+    action init() -> State {
+        State {
+            fixed_cfg: 7,
+            ch: { p -> { q -> 0 for q: Node } for p: Node },
+        }
+    }
+    action send(self, p: Node, q: Node) -> State {
+        require p != q && self.ch[p][q] < 3;
+        State {
+            ..self,
+            ch: self.ch.update(p, self.ch[p].update(q, self.ch[p][q] + 1)),
+        }
+    }
+    action next(self) -> State {
+        any p: Node { any q: Node { self.send(p, q) } }
+    }
+    fn cfg_ok(self) -> Bool { self.fixed_cfg == 7 }
+}
+model m { init = State::init; next = State::next; invariants = [State::cfg_ok]; deadlock = false; }
+"#;
+    assert_parity("compact_const_diag", &load_src(const_diag, "m"));
+
+    // 2. Soundness guard: a field initialized nondeterministically across initial states and
+    //    never read or written MUST NOT be eliminated (distinct count must stay 4, not 1).
+    let nondet_unread = r#"
+struct State { tag: 0..=3, x: 0..=1 }
+impl State {
+    action init() -> State {
+        any t: 0..=3 { State { tag: t, x: 0 } }
+    }
+    action next(self) -> State {
+        State { ..self, x: 1 - self.x }
+    }
+}
+model m { init = State::init; next = State::next; }
+"#;
+    let prog_nondet = load_src(nondet_unread, "m");
+    let no_coi = Options { coi: false, por: false, ..Options::default() };
+    let cpu_nd = cpu_check(&prog_nondet, &no_coi);
+    assert_eq!(cpu_nd.distinct, 8, "nondet_unread without COI must have 4*2 = 8 distinct states");
+    let GpuCheckResult::Checked { report: gpu_nd, .. } =
+        gpu_check(&prog_nondet, &no_coi, Backend::Metal).expect("gpu check")
+    else {
+        panic!("expected GPU check");
+    };
+    assert_eq!(gpu_nd.distinct, 8, "compact.rs must NOT eliminate nondet unread initial bits");
+
+    // 3. Dead-bit BitSet64 compaction: only even elements are ever inserted into `s`.
+    let sparse_bitset = r#"
+type Elem = 0..=15;
+struct State { s: Set<Elem>, step: 0..=3 }
+impl State {
+    action init() -> State { State { s: {0}, step: 0 } }
+    action add_even(self) -> State {
+        require self.step < 3;
+        any {
+            State { s: self.s | {2}, step: self.step + 1 },
+            State { s: self.s | {6}, step: self.step + 1 },
+            State { s: self.s - {0}, step: self.step + 1 },
+        }
+    }
+    action next(self) -> State { self.add_even() }
+    fn only_even(self) -> Bool { !(1 in self.s) && !(15 in self.s) }
+}
+model m { init = State::init; next = State::next; invariants = [State::only_even]; deadlock = false; }
+"#;
+    assert_parity("compact_sparse_bitset", &load_src(sparse_bitset, "m"));
+
+    // 4. Dense sum-type packing (`Msg = | Data(0..=5) | Ack | Rel`: 6+1+1 = 8 values = 3 bits vs
+    //    naive 2+3 = 5 bits), exercising construction, match destructuring, and equality.
+    let dense_sum = r#"
+type Msg = | Data(0..=5) | Ack | Rel;
+struct State { m: Msg, count: 0..=5 }
+impl State {
+    action init() -> State { State { m: Ack, count: 0 } }
+    action next(self) -> State {
+        match self.m {
+            Ack => State { m: Data(self.count), count: self.count },
+            Data(v) => if v < 5 {
+                State { m: Rel, count: v + 1 }
+            } else {
+                State { m: Ack, count: 0 }
+            },
+            Rel => State { m: Ack, count: self.count },
+        }
+    }
+    fn inv(self) -> Bool { self.m != Data(5) || self.count == 5 }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; }
+"#;
+    assert_parity("dense_sum_variant", &load_src(dense_sum, "m"));
+}

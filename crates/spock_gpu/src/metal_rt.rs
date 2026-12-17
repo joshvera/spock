@@ -55,15 +55,15 @@ pub struct GpuStats {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct StatusWords {
-    cand_count: u32,
-    next_count: u32,
-    gen_lo: u32,
-    gen_hi: u32,
-    fault_kind: u32,
-    fault_id: u32,
-    batch_flen: u32,
-    _pad: u32,
+pub(crate) struct StatusWords {
+    pub(crate) cand_count: u32,
+    pub(crate) next_count: u32,
+    pub(crate) gen_lo: u32,
+    pub(crate) gen_hi: u32,
+    pub(crate) fault_kind: u32,
+    pub(crate) fault_id: u32,
+    pub(crate) batch_flen: u32,
+    pub(crate) _pad: u32,
 }
 
 #[repr(C)]
@@ -234,15 +234,16 @@ fn check_metal_budget(pending_bytes: u64) -> Result<(), String> {
     budget.check(pending_bytes).map_err(|msg| msg.to_owned())
 }
 
-fn try_alloc_uninit(device: &Device, bytes: usize) -> Result<Buffer, String> {
+pub(crate) fn try_alloc_uninit(device: &Device, bytes: usize) -> Result<Buffer, String> {
     let len = bytes.max(8) as u64;
     check_metal_budget(len)?;
     let rec = device.recommended_max_working_set_size();
     if rec > 0 {
         let cur = device.current_allocated_size();
-        // Stay under 85% of Metal's recommended working set so unified-memory Apple Silicon hosts
-        // never wire enough shared GPU buffers to OOM or freeze the OS.
-        let metal_cap = rec.saturating_mul(85) / 100;
+        // `recommended_max_working_set_size` is already Apple's safe GPU working-set limit
+        // (~75% of unified RAM, leaving ~25% for the OS). Keep a 5% margin below `rec` while
+        // `check_metal_budget` above continues to enforce the host available-RAM safety floor.
+        let metal_cap = rec.saturating_mul(95) / 100;
         if cur.saturating_add(len) > metal_cap {
             return Err(spock_engine::memory::OUT_OF_MEMORY.to_owned());
         }
@@ -258,14 +259,14 @@ fn try_alloc_uninit(device: &Device, bytes: usize) -> Result<Buffer, String> {
     Ok(buf)
 }
 
-fn try_alloc_zeroed(device: &Device, bytes: usize) -> Result<Buffer, String> {
+pub(crate) fn try_alloc_zeroed(device: &Device, bytes: usize) -> Result<Buffer, String> {
     let len = bytes.max(8);
     let buf = try_alloc_uninit(device, len)?;
     zero_bytes(&buf, len);
     Ok(buf)
 }
 
-fn try_alloc_zeroed_gpu(
+pub(crate) fn try_alloc_zeroed_gpu(
     device: &Device,
     queue: &metal::CommandQueue,
     bytes: usize,
@@ -326,7 +327,11 @@ fn dispatch_tgs(
     enc.end_encoding();
 }
 
-fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<PackedOutcome> {
+pub(crate) fn decode_fault(
+    prog: &PackedProgram,
+    st: StatusWords,
+    depth: u32,
+) -> Option<PackedOutcome> {
     match st.fault_kind {
         0 => None,
         1 => {
@@ -365,7 +370,7 @@ fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<Pac
 /// Runs `prog` on the system's default Apple Silicon Metal GPU.
 const COMPILE_DEADLINE_SECS: u64 = 20;
 
-fn compile_library_with_deadline(
+pub(crate) fn compile_library_with_deadline(
     msl: String,
     kernel_names: &'static [&'static str],
 ) -> Result<(metal::Library, Vec<ComputePipelineState>), String> {
@@ -591,6 +596,17 @@ pub fn run_metal(
     let device =
         Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
     let queue = device.new_command_queue();
+
+    if prog.liveness.is_some() {
+        return crate::metal_live::run_metal_liveness(
+            &device,
+            &queue,
+            prog,
+            init_packed,
+            init_generated,
+            max_distinct,
+        );
+    }
 
     let t_compile = Instant::now();
 
@@ -2649,6 +2665,9 @@ fn run_slab(
     let mut part_cpu_ptrs: Vec<Vec<*mut u32>> = vec![Vec::new(); SLAB_NUM_PARTS];
     let mut total_slab_pages: usize = 0;
 
+    let rec_cap = device.recommended_max_working_set_size().saturating_mul(95) / 100;
+    let high_mem_threshold = rec_cap.saturating_mul(65) / 100;
+
     let alloc_part_page = |b: usize,
                            slab_pools: &mut Vec<Buffer>,
                            pool_cap_pages: &mut usize,
@@ -2664,10 +2683,13 @@ fn run_slab(
             ));
         }
         if *pool_used_pages >= *pool_cap_pages {
+            let under_pressure =
+                rec_cap > 0 && device.current_allocated_size() >= high_mem_threshold;
+            let target_pool_bytes = if under_pressure { 64usize << 20 } else { 192usize << 20 };
             let pages_in_pool: usize = if slab_pools.is_empty() {
                 64
             } else {
-                (192usize << 20).div_ceil(page_bytes).clamp(32, 256)
+                target_pool_bytes.div_ceil(page_bytes).clamp(16, 256)
             };
             let pool = try_alloc_uninit(device, pages_in_pool * page_bytes)?;
             slab_pools.push(pool);
@@ -2816,13 +2838,29 @@ fn run_slab(
         check_metal_budget(0)?;
         stats.levels += 1;
 
-        // Grow scatter_buf lazily up to MAX_SCATTER_BYTES (1.5 GiB) as levels get fatter.
+        // Grow scatter_buf lazily up to MAX_SCATTER_BYTES (1.0 GiB), or shrink to 256 MiB under
+        // high Metal working-set pressure so large 300M-600M-state slabs stay comfortably under RAM.
+        let pressure_scatter_cap =
+            ((256usize << 20) / (SLAB_NUM_PARTS * state_bytes)).max(256).min(max_slice_cap);
+        let eff_max_slice = if rec_cap > 0 && device.current_allocated_size() >= high_mem_threshold
+        {
+            pressure_scatter_cap
+        } else {
+            max_slice_cap
+        };
         let est_level_gen = ((frontier_len as f64) * avg_fanout * 1.4).ceil() as usize;
         let cur_scatter_slots = SLAB_NUM_PARTS * slice_cap;
-        if est_level_gen > cur_scatter_slots && slice_cap < max_slice_cap {
+        if slice_cap > eff_max_slice {
+            let tg = Instant::now();
+            slice_cap = eff_max_slice;
+            drop(scatter_buf);
+            scatter_buf = try_alloc_uninit(device, SLAB_NUM_PARTS * slice_cap * state_bytes)?;
+            stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
+        } else if est_level_gen > cur_scatter_slots && slice_cap < eff_max_slice {
             let tg = Instant::now();
             let desired_slice = est_level_gen.div_ceil(SLAB_NUM_PARTS).next_power_of_two();
-            slice_cap = desired_slice.max(slice_cap * 2).min(max_slice_cap);
+            slice_cap = desired_slice.max(slice_cap * 2).min(eff_max_slice);
+            drop(scatter_buf);
             scatter_buf = try_alloc_uninit(device, SLAB_NUM_PARTS * slice_cap * state_bytes)?;
             stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
         }
@@ -2871,9 +2909,10 @@ fn run_slab(
                 if st.fault_kind == 6 {
                     // Grow per-partition slice capacity first when many states collide into one
                     // hot partition (e.g. shared reset/abort successor: P2-AS), then halve chunk.
-                    if slice_cap < max_slice_cap {
+                    if slice_cap < eff_max_slice {
                         let tg = Instant::now();
-                        slice_cap = (slice_cap * 2).min(max_slice_cap);
+                        slice_cap = (slice_cap * 2).min(eff_max_slice);
+                        drop(scatter_buf);
                         scatter_buf =
                             try_alloc_uninit(device, SLAB_NUM_PARTS * slice_cap * state_bytes)?;
                         stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;
@@ -2999,7 +3038,11 @@ fn run_slab(
             let needed_front = next_total.saturating_add(total_cands);
             if needed_front > front_b_cap {
                 let tg = Instant::now();
-                let new_cap = needed_front.max(front_b_cap * 2).next_power_of_two();
+                let new_cap = if needed_front >= (16 << 20) {
+                    needed_front.saturating_add(needed_front / 4).max(front_b_cap + (4 << 20))
+                } else {
+                    needed_front.max(front_b_cap * 2).next_power_of_two()
+                };
                 let new_fb = try_alloc_uninit(device, new_cap * 4)?;
                 copy_buffer_gpu(queue, &frontier_b, &new_fb, next_total * 4)?;
                 frontier_b = new_fb;
@@ -3008,7 +3051,13 @@ fn run_slab(
             }
             if total_cands > win_cap {
                 let tg = Instant::now();
-                win_cap = total_cands.next_power_of_two();
+                win_cap = if total_cands >= (8 << 20) {
+                    total_cands.saturating_add(total_cands / 4)
+                } else {
+                    total_cands.next_power_of_two()
+                };
+                drop(winner_slots);
+                drop(winner_vals);
                 winner_slots = try_alloc_uninit(device, win_cap * 4)?;
                 winner_vals = try_alloc_uninit(device, win_cap * 4)?;
                 stats.grow_ms += tg.elapsed().as_secs_f64() * 1000.0;

@@ -87,9 +87,11 @@ fn fold_balanced_bin(op: PBinOp, mut items: Vec<PExpr>, default: PExpr) -> PExpr
                     (PBinOp::And, _, PExpr::Bool(true)) => Some(a.clone()),
                     _ => None,
                 };
-                next.push(
-                    folded.unwrap_or_else(|| PExpr::Bin { op, lhs: Box::new(a), rhs: Box::new(b) }),
-                );
+                next.push(folded.unwrap_or_else(|| PExpr::Bin {
+                    op,
+                    lhs: Box::new(a),
+                    rhs: Box::new(b),
+                }));
             } else {
                 next.push(a);
             }
@@ -135,6 +137,12 @@ pub enum ScalarKind {
     BitSet64 {
         bits: u32,
     },
+    /// Dead-bit compacted bitset: only the `bits = live_mask.count_ones()` reachable bits in
+    /// `live_mask` are stored contiguously in state, scattered/gathered on read/write.
+    MaskedBitSet64 {
+        bits: u32,
+        live_mask: u64,
+    },
 }
 
 impl ScalarKind {
@@ -147,7 +155,8 @@ impl ScalarKind {
             | ScalarKind::UnsignedInt { bits }
             | ScalarKind::Enum { bits, .. }
             | ScalarKind::RawBits { bits }
-            | ScalarKind::BitSet64 { bits } => bits,
+            | ScalarKind::BitSet64 { bits }
+            | ScalarKind::MaskedBitSet64 { bits, .. } => bits,
         }
     }
 
@@ -391,6 +400,17 @@ pub struct FlatAction {
 }
 
 /// Complete lowered model ready for packed CPU execution or GPU MSL codegen.
+/// Lowered liveness plan attached to a `PackedProgram` for GPU liveness checking.
+#[derive(Clone, Debug)]
+pub struct PackedLiveness {
+    /// Lowered `fn(self) -> Bool` expressions for each state atom (len <= 32).
+    pub state_preds: Vec<PExpr>,
+    /// Lowered `fn(self, next) -> Bool` expressions for each step atom (len <= 32).
+    pub step_preds: Vec<PExpr>,
+    /// Negated GBA automata and fairness instances for every liveness part.
+    pub parts: Vec<spock_engine::LivePart>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PackedProgram {
     pub layout: StateLayout,
@@ -401,6 +421,7 @@ pub struct PackedProgram {
     pub step_constraints: Vec<PExpr>,
     pub deadlock: bool,
     pub terminal: Option<PExpr>,
+    pub liveness: Option<PackedLiveness>,
 }
 
 fn is_total_map_value(program: &Program, consts: &[Value], ty: Ty, val: &Value) -> bool {
@@ -641,11 +662,31 @@ pub fn lower_with_total_maps(
     seq_cap: u32,
     skip_liveness: bool,
 ) -> Result<PackedProgram, Ineligible> {
+    lower_with_total_maps_and_live(
+        program,
+        consts,
+        total_maps,
+        int_bits,
+        seq_cap,
+        skip_liveness,
+        None,
+    )
+}
+
+pub fn lower_with_total_maps_and_live(
+    program: &Program,
+    consts: &[Value],
+    total_maps: Vec<bool>,
+    int_bits: u32,
+    seq_cap: u32,
+    skip_liveness: bool,
+    live_plan: Option<&spock_engine::LivePlan>,
+) -> Result<PackedProgram, Ineligible> {
     bitvec_eligibility(program)?;
     nat_eligibility(program)?;
     probability_eligibility(program)?;
     branching_eligibility(program)?;
-    if !skip_liveness && !program.model.properties.is_empty() {
+    if !skip_liveness && !program.model.properties.is_empty() && live_plan.is_none() {
         return Err(Ineligible::new(
             "temporal liveness properties are checked on CPU (pass skip_liveness for safety-only GPU)",
         ));
@@ -715,6 +756,49 @@ pub fn lower_with_total_maps(
         None => None,
     };
 
+    let liveness = if !skip_liveness
+        && let Some(plan) = live_plan
+        && !plan.parts.is_empty()
+    {
+        if plan.states.len() > 32 || plan.steps.len() > 32 {
+            return Err(Ineligible::new("liveness plan exceeds 32 GPU state/step atom limit"));
+        }
+        for part in &plan.parts {
+            if part.automaton.labels.is_empty()
+                || part.automaton.labels.len() > 32
+                || part.automaton.accepting.len() > 32
+                || part.fair.len() > 32
+            {
+                return Err(Ineligible::new(
+                    "liveness automaton/fairness exceeds 32-bit GPU mask limit",
+                ));
+            }
+            for lits in &part.automaton.labels {
+                if lits.iter().any(|l| l.step && l.stutter.is_none()) {
+                    return Err(Ineligible::new(
+                        "step literal without stutter polarity requires CPU liveness check",
+                    ));
+                }
+            }
+        }
+        let mut state_preds = Vec::with_capacity(plan.states.len());
+        for p in &plan.states {
+            state_preds.push(ctx.lower_state_pred_with_args(p.f, StateRef::Cur, None, &p.args)?);
+        }
+        let mut step_preds = Vec::with_capacity(plan.steps.len());
+        for p in &plan.steps {
+            step_preds.push(ctx.lower_state_pred_with_args(
+                p.f,
+                StateRef::Cur,
+                Some(StateRef::Next),
+                &p.args,
+            )?);
+        }
+        Some(PackedLiveness { state_preds, step_preds, parts: plan.parts.clone() })
+    } else {
+        None
+    };
+
     let prog = PackedProgram {
         layout,
         actions,
@@ -724,6 +808,7 @@ pub fn lower_with_total_maps(
         step_constraints,
         deadlock: program.model.deadlock,
         terminal,
+        liveness,
     };
     // Before any pass that recurses over the program (P1-Y).
     if let Some(depth) = program_depth_over(&prog, MAX_PEXPR_DEPTH) {
@@ -773,7 +858,9 @@ fn kind_range(kind: ScalarKind) -> Option<(i64, i64)> {
             Some((0, pow(bits)? - 1))
         }
         ScalarKind::Enum { count, .. } => Some((0, i64::from(count.max(1)) - 1)),
-        ScalarKind::BitSet64 { .. } | ScalarKind::RawBits64 => None,
+        ScalarKind::BitSet64 { .. } | ScalarKind::MaskedBitSet64 { .. } | ScalarKind::RawBits64 => {
+            None
+        }
     }
 }
 
@@ -1523,14 +1610,33 @@ impl<'a> LowerCtx<'a> {
         cur: StateRef,
         next: Option<StateRef>,
     ) -> Result<PExpr, Ineligible> {
+        self.lower_state_pred_with_args(fid, cur, next, &[])
+    }
+
+    fn lower_state_pred_with_args(
+        &mut self,
+        fid: FnId,
+        cur: StateRef,
+        next: Option<StateRef>,
+        extra_args: &[Value],
+    ) -> Result<PExpr, Ineligible> {
         let f = &self.program.fns[fid.index()];
+        let state_params = if next.is_some() { 2 } else { 1 };
+        if (f.params as usize) < state_params + extra_args.len() {
+            return Err(Ineligible::new(format!(
+                "predicate {} expects {} params, got {}",
+                f.name,
+                f.params,
+                state_params + extra_args.len()
+            )));
+        }
         let mut env = vec![None; f.locals.len()];
         env[0] = Some(Rc::new(Sym::State(cur)));
         if let Some(n) = next {
-            if f.params < 2 {
-                return Err(Ineligible::new(format!("step predicate {} expects 2 params", f.name)));
-            }
             env[1] = Some(Rc::new(Sym::State(n)));
+        }
+        for (i, val) in extra_args.iter().enumerate() {
+            env[state_params + i] = Some(Rc::new(Sym::Const(val.clone())));
         }
         let sym = self.lower_expr(&f.body, &env, 0)?;
         self.sym_to_expr(&sym)
@@ -3886,7 +3992,9 @@ impl<'a> LowerCtx<'a> {
                 let new_chunks: Vec<PExpr> = chunks
                     .iter()
                     .zip(&clear_masks)
-                    .map(|(c, &cm)| if cm == 0 { c.clone() } else { pexpr_bitand(c.clone(), PExpr::Bits(!cm)) })
+                    .map(|(c, &cm)| {
+                        if cm == 0 { c.clone() } else { pexpr_bitand(c.clone(), PExpr::Bits(!cm)) }
+                    })
                     .collect();
                 let new_possible: Vec<u64> =
                     possible.iter().zip(&clear_masks).map(|(&p, &cm)| p & !cm).collect();
@@ -6558,13 +6666,32 @@ impl<'a> LowerCtx<'a> {
                     &mut has_int,
                     &mut has_seq,
                 )?;
-                let PackedTy::Variant { tag_bits, ctors, bits, .. } = pty else {
+                let PackedTy::Variant { tag_bits, ctors, dense_spans, bits, .. } = pty else {
                     return Err(Ineligible::new("Ctor type is not a payload Variant"));
                 };
                 if bits > 32 {
                     return Err(Ineligible::new(format!(
                         "payload variant exceeds 32-bit GPU scalar limit ({bits} bits)"
                     )));
+                }
+                if let Some(spans) = dense_spans {
+                    let (base, _card) = spans[*ctor_idx];
+                    if args.is_empty() {
+                        return Ok(PExpr::Int(i64::from(base)));
+                    }
+                    let pf = &ctors[*ctor_idx][0];
+                    let kind = ScalarKind::from_packed(&pf.ty)?;
+                    let pe = self.sym_to_expr_typed(&args[0], pf.ty_id)?;
+                    let raw = PExpr::PackBits { parts: vec![(0u32, kind, pe)] };
+                    return Ok(if base == 0 {
+                        raw
+                    } else {
+                        PExpr::Bin {
+                            op: PBinOp::Add,
+                            lhs: Box::new(PExpr::Int(i64::from(base))),
+                            rhs: Box::new(raw),
+                        }
+                    });
                 }
                 let mut parts = Vec::with_capacity(1 + args.len());
                 parts.push((
@@ -7526,60 +7653,92 @@ impl<'a> LowerCtx<'a> {
             &mut has_int,
             &mut has_seq,
         )?;
-        let PackedTy::Variant { tag_bits, ctors: p_ctors, .. } = pty else {
+        let PackedTy::Variant { tag_bits, ctors: p_ctors, dense_spans, bits, .. } = pty else {
             return Err(Ineligible::new("expected packed Variant in lower_variant_eq"));
         };
-        let tag_kind = ScalarKind::Enum { count: ctors.len() as u32, bits: tag_bits };
-        let (tag_expr, other_payloads): (PExpr, Vec<Sym>) = match other {
-            Sym::Slice {
-                which,
-                bit_offset,
-                ty: PackedTy::Variant { tag_bits: tb, ctors: s_ctors, .. },
-                ..
-            } => {
-                let t = PExpr::Read {
+        let (mut acc, other_payloads): (PExpr, Vec<Sym>) = if let Some(spans) = dense_spans {
+            let raw_expr = match other {
+                Sym::Slice { which, bit_offset, .. } => PExpr::Read {
                     which: *which,
                     bit_offset: *bit_offset,
-                    kind: ScalarKind::Enum { count: ctors.len() as u32, bits: *tb },
-                };
-                let ps = s_ctors[known_ci]
-                    .iter()
-                    .map(|pf| Sym::Slice {
-                        which: *which,
-                        bit_offset: bit_offset + pf.bit_offset,
-                        ty: pf.ty.clone(),
-                        ir_ty: pf.ty_id,
-                    })
-                    .collect();
-                (t, ps)
-            }
-            Sym::Expr(e, _) => {
-                let t =
-                    PExpr::ExtractBits { val: Box::new(e.clone()), bit_offset: 0, kind: tag_kind };
-                let mut ps = Vec::with_capacity(p_ctors[known_ci].len());
-                for pf in &p_ctors[known_ci] {
-                    let kind = ScalarKind::from_packed(&pf.ty)?;
-                    ps.push(Sym::Expr(
-                        PExpr::ExtractBits {
-                            val: Box::new(e.clone()),
-                            bit_offset: pf.bit_offset,
-                            kind,
-                        },
-                        pf.ty_id,
-                    ));
+                    kind: ScalarKind::RawBits { bits },
+                },
+                Sym::Expr(e, _) => e.clone(),
+                _ => {
+                    return Err(Ineligible::new(format!(
+                        "cannot compare payload variant against {other:?}"
+                    )));
                 }
-                (t, ps)
+            };
+            let (base, card) = spans[known_ci];
+            let cond = dense_variant_tag_cond(&raw_expr, base, card, known_ci, spans.len());
+            let mut ps = Vec::with_capacity(p_ctors[known_ci].len());
+            if let Some(pf) = p_ctors[known_ci].first() {
+                let kind = ScalarKind::from_packed(&pf.ty)?;
+                let shifted = dense_variant_unbias(&raw_expr, base);
+                ps.push(Sym::Expr(
+                    PExpr::ExtractBits { val: Box::new(shifted), bit_offset: 0, kind },
+                    pf.ty_id,
+                ));
             }
-            _ => {
-                return Err(Ineligible::new(format!(
-                    "cannot compare payload variant against {other:?}"
-                )));
-            }
-        };
-        let mut acc = PExpr::Bin {
-            op: PBinOp::Eq,
-            lhs: Box::new(tag_expr),
-            rhs: Box::new(PExpr::Int(known_ci as i64)),
+            (cond, ps)
+        } else {
+            let tag_kind = ScalarKind::Enum { count: ctors.len() as u32, bits: tag_bits };
+            let (tag_expr, ps): (PExpr, Vec<Sym>) = match other {
+                Sym::Slice {
+                    which,
+                    bit_offset,
+                    ty: PackedTy::Variant { tag_bits: tb, ctors: s_ctors, .. },
+                    ..
+                } => {
+                    let t = PExpr::Read {
+                        which: *which,
+                        bit_offset: *bit_offset,
+                        kind: ScalarKind::Enum { count: ctors.len() as u32, bits: *tb },
+                    };
+                    let ps = s_ctors[known_ci]
+                        .iter()
+                        .map(|pf| Sym::Slice {
+                            which: *which,
+                            bit_offset: bit_offset + pf.bit_offset,
+                            ty: pf.ty.clone(),
+                            ir_ty: pf.ty_id,
+                        })
+                        .collect();
+                    (t, ps)
+                }
+                Sym::Expr(e, _) => {
+                    let t = PExpr::ExtractBits {
+                        val: Box::new(e.clone()),
+                        bit_offset: 0,
+                        kind: tag_kind,
+                    };
+                    let mut ps = Vec::with_capacity(p_ctors[known_ci].len());
+                    for pf in &p_ctors[known_ci] {
+                        let kind = ScalarKind::from_packed(&pf.ty)?;
+                        ps.push(Sym::Expr(
+                            PExpr::ExtractBits {
+                                val: Box::new(e.clone()),
+                                bit_offset: pf.bit_offset,
+                                kind,
+                            },
+                            pf.ty_id,
+                        ));
+                    }
+                    (t, ps)
+                }
+                _ => {
+                    return Err(Ineligible::new(format!(
+                        "cannot compare payload variant against {other:?}"
+                    )));
+                }
+            };
+            let cond = PExpr::Bin {
+                op: PBinOp::Eq,
+                lhs: Box::new(tag_expr),
+                rhs: Box::new(PExpr::Int(known_ci as i64)),
+            };
+            (cond, ps)
         };
         for ((op_sym, k_sym), f) in
             other_payloads.iter().zip(&known_args).zip(&ctors[known_ci].fields)
@@ -8205,7 +8364,39 @@ impl<'a> LowerCtx<'a> {
                         }),
                         env2,
                     )),
-                    PackedTy::Variant { tag_bits, ctors, bits, .. } if bits <= 32 => {
+                    PackedTy::Variant { tag_bits, ctors, dense_spans, bits, .. } if bits <= 32 => {
+                        if let Some(spans) = dense_spans {
+                            let (base, card) = spans[*ci as usize];
+                            let mut cond = dense_variant_tag_cond(
+                                &scrut,
+                                base,
+                                card,
+                                *ci as usize,
+                                spans.len(),
+                            );
+                            if let (Some(sub_pat), Some(pf)) =
+                                (ps.first(), ctors[*ci as usize].first())
+                            {
+                                let kind = ScalarKind::from_packed(&pf.ty)?;
+                                let shifted = dense_variant_unbias(&scrut, base);
+                                let field_expr = PExpr::ExtractBits {
+                                    val: Box::new(shifted),
+                                    bit_offset: 0,
+                                    kind,
+                                };
+                                let (sub_c, next_env) =
+                                    self.match_runtime_pat(sub_pat, field_expr, pf.ty_id, &env2)?;
+                                env2 = next_env;
+                                if let Some(sc) = sub_c {
+                                    cond = PExpr::Bin {
+                                        op: PBinOp::And,
+                                        lhs: Box::new(cond),
+                                        rhs: Box::new(sc),
+                                    };
+                                }
+                            }
+                            return Ok((Some(cond), env2));
+                        }
                         let tag_expr = PExpr::ExtractBits {
                             val: Box::new(scrut.clone()),
                             bit_offset: 0,
@@ -8540,6 +8731,51 @@ pub fn program_prefers_unsigned3_raw(program: &Program, raw: &spock_engine::RawS
     // Check syntax identically to `program_prefers_unsigned3` using a dummy state that passes
     // `val_fits_u3`.
     program_prefers_unsigned3(program, &[Vec::new()])
+}
+
+fn dense_variant_tag_cond(
+    raw: &PExpr,
+    base: u32,
+    card: u32,
+    ctor_idx: usize,
+    ctor_count: usize,
+) -> PExpr {
+    if card == 1 {
+        return PExpr::Bin {
+            op: PBinOp::Eq,
+            lhs: Box::new(raw.clone()),
+            rhs: Box::new(PExpr::Int(i64::from(base))),
+        };
+    }
+    let lo = PExpr::Bin {
+        op: PBinOp::Ge,
+        lhs: Box::new(raw.clone()),
+        rhs: Box::new(PExpr::Int(i64::from(base))),
+    };
+    let hi = PExpr::Bin {
+        op: PBinOp::Lt,
+        lhs: Box::new(raw.clone()),
+        rhs: Box::new(PExpr::Int(i64::from(base + card))),
+    };
+    if ctor_idx == 0 {
+        hi
+    } else if ctor_idx + 1 == ctor_count {
+        lo
+    } else {
+        PExpr::Bin { op: PBinOp::And, lhs: Box::new(lo), rhs: Box::new(hi) }
+    }
+}
+
+fn dense_variant_unbias(raw: &PExpr, base: u32) -> PExpr {
+    if base == 0 {
+        raw.clone()
+    } else {
+        PExpr::Bin {
+            op: PBinOp::Sub,
+            lhs: Box::new(raw.clone()),
+            rhs: Box::new(PExpr::Int(i64::from(base))),
+        }
+    }
 }
 
 fn extract_map_keys(sym: &Sym) -> Result<(Ty, Vec<Value>), Ineligible> {
