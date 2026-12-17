@@ -7,16 +7,17 @@
   "reproduce": "bun run ./bench/run_all.ts --only arena",
   "versions": {
     "spock": "spock 0.18.0 (afd4b2a)",
-    "manyan": "manyan version 0.29.2 (45a600e6)"
+    "manyan": "manyan version 0.29.2 (45a600e6)",
+    "ttla": "ttla 0.12.2 (9ec3dc0)"
   },
   "totals_s": {
     "spock_v018_default_auto": 20.25,
     "spock_v018_exact_auto": 20.39,
-    "ttla_012_auto": 23.86,
+    "ttla_012_auto": 22.21,
     "spock_v018_exact_1w": 86.47,
-    "ttla_012_1w": 91.15,
+    "ttla_012_1w": 85.52,
     "manyan_main_auto": 50.46,
     "manyan_main_1w": 174.11
   },
-  "notes": "Exact mode uses --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Default mode enables proved-sound COI+POR reductions. Freshly measured back-to-back on Apple M4 Pro: spock 0.18.0 (afd4b2a) vs manyan version 0.29.2 (45a600e6)."
+  "notes": "Exact mode uses --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Default mode enables proved-sound COI+POR reductions. Freshly measured back-to-back on Apple M4 Pro: spock 0.18.0 (afd4b2a) vs ttla 0.12.2 (9ec3dc0) vs manyan 0.29.2 (45a600e6)."
 }

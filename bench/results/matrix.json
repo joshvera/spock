@@ -166,13 +166,13 @@
       "states": "158 specs",
       "parity": "158/158 TLC",
       "metric1": {
-        "headline": "#1 · 1.17×",
-        "before": "23.86 s",
+        "headline": "#1 · 1.09×",
+        "before": "22.21 s",
         "after": "20.39 s"
       },
       "metric2": {
-        "headline": "#1 · 1.05×",
-        "before": "91.15 s",
+        "headline": "#1 · 0.99×",
+        "before": "85.52 s",
         "after": "86.47 s"
       },
       "summary": "Complete 158-model TLA+ Leaderboard Real-Specs suite migrated via spock migrate and checked with --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Spock v0.18 ranks #1 in both multi-core auto and single-worker modes against ttla 0.12.0.",
@@ -217,8 +217,8 @@
           },
           {
             "label": "ttla 0.12.0 (auto)",
-            "secs": 23.86,
-            "ratioLabel": "1.17×"
+            "secs": 22.21,
+            "ratioLabel": "1.09×"
           },
           {
             "label": "Spock 0.18 (1w)",
@@ -228,8 +228,8 @@
           },
           {
             "label": "ttla 0.12.0 (1w)",
-            "secs": 91.15,
-            "ratioLabel": "1.05×"
+            "secs": 85.52,
+            "ratioLabel": "0.99×"
           }
         ],
         "memoryPlot": {

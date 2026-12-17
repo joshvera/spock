@@ -138,7 +138,7 @@ export function discoverTools(repoRoot: string, spockOverride?: string): Discove
       resolve(home, '.cache/spock/bench-tools/bin/manyan'),
       resolve(home, 'go/bin/manyan'),
     ]),
-    ttla: whichBin('ttla', [resolve(home, '.cargo/bin/ttla')]),
+    ttla: whichBin('ttla', [resolve(mainBin, 'ttla'), resolve(home, '.cargo/bin/ttla')]),
     quint: whichBin('quint', [
       resolve(mainBin, 'quint'),
       '/opt/homebrew/bin/quint',

@@ -13,7 +13,8 @@
         "manyan": 6.341,
         "everystate": 3.61,
         "TLC": 36.796,
-        "Quint": 102.708
+        "Quint": 102.708,
+        "ttla": 0.33
       }
     },
     "two_phase_10": {
@@ -25,7 +26,8 @@
         "manyan": 36.511,
         "everystate": 25.621,
         "TLC": "timeout",
-        "Quint": "timeout"
+        "Quint": "timeout",
+        "ttla": 2.033
       }
     },
     "two_phase_11": {
@@ -37,7 +39,8 @@
         "manyan": "timeout",
         "everystate": "timeout",
         "TLC": "timeout",
-        "Quint": "timeout"
+        "Quint": "timeout",
+        "ttla": "timeout"
       }
     },
     "tcommit_14": {
@@ -49,7 +52,8 @@
         "manyan": 3.763,
         "everystate": 23.447,
         "TLC": 30.91,
-        "Quint": 36.986
+        "Quint": 36.986,
+        "ttla": 6.87
       }
     },
     "readers_writers_4": {
@@ -61,7 +65,8 @@
         "manyan": 1.674,
         "everystate": 7.643,
         "TLC": 6.012,
-        "Quint": 21.638
+        "Quint": 21.638,
+        "ttla": 2.196
       }
     },
     "ewd426_7": {
@@ -73,7 +78,8 @@
         "manyan": 1.973,
         "everystate": 0.858,
         "TLC": 13.858,
-        "Quint": "error"
+        "Quint": "error",
+        "ttla": 0.984
       }
     },
     "bakery_2": {
@@ -85,7 +91,8 @@
         "manyan": 0.269,
         "everystate": 0.391,
         "TLC": 5.475,
-        "Quint": null
+        "Quint": null,
+        "ttla": 6.845
       }
     },
     "lamport_mutex_3": {
@@ -97,7 +104,8 @@
         "manyan": 0.808,
         "everystate": 0.5,
         "TLC": 3.428,
-        "Quint": "error"
+        "Quint": "error",
+        "ttla": 0.154
       }
     },
     "paxos_commit_2": {
@@ -109,7 +117,8 @@
         "manyan": 2.194,
         "everystate": 2.582,
         "TLC": 19.127,
-        "Quint": null
+        "Quint": null,
+        "ttla": 0.502
       }
     },
     "cf1s_folklore_4": {
@@ -121,7 +130,8 @@
         "manyan": 7.041,
         "everystate": 3.831,
         "TLC": 28.895,
-        "Quint": null
+        "Quint": null,
+        "ttla": 0.509
       }
     },
     "boulanger_3": {
@@ -133,7 +143,8 @@
         "manyan": 4.645,
         "everystate": 5.731,
         "TLC": 32.346,
-        "Quint": null
+        "Quint": null,
+        "ttla": "timeout"
       }
     },
     "slush_medium": {
@@ -145,7 +156,8 @@
         "manyan": 5.031,
         "everystate": 4.062,
         "TLC": 34.445,
-        "Quint": null
+        "Quint": null,
+        "ttla": 1.724
       }
     },
     "dijkstra_mutex_4": {
@@ -157,7 +169,8 @@
         "manyan": 11.008,
         "everystate": 10.181,
         "TLC": 68.128,
-        "Quint": null
+        "Quint": null,
+        "ttla": 9.323
       }
     },
     "ewd998_4": {
@@ -169,7 +182,8 @@
         "manyan": "timeout",
         "everystate": "timeout",
         "TLC": "timeout",
-        "Quint": null
+        "Quint": null,
+        "ttla": 113.552
       }
     },
     "key_value_store_k2v2t4": {
@@ -181,7 +195,8 @@
         "manyan": "timeout",
         "everystate": "timeout",
         "TLC": "timeout",
-        "Quint": null
+        "Quint": null,
+        "ttla": "timeout"
       }
     },
     "lamport_mutex_4": {
@@ -193,7 +208,8 @@
         "manyan": "timeout",
         "everystate": "timeout",
         "TLC": "timeout",
-        "Quint": "error"
+        "Quint": "error",
+        "ttla": "timeout"
       },
       "notes": "Spock Metal 85%-working-set host-OOM guard stops cleanly at 11.7s (~30.6 GB cap on 48 GB unified RAM) instead of risking host freeze; warpspec 0.5.0 restarts with 67M-state frontiers and finishes in 88.32s."
     }
@@ -204,6 +220,7 @@
     "manyan": "manyan version 0.29.2 (45a600e6)",
     "everystate": "everystate 0.4.12 (3bb2699)",
     "TLC": "TLC 2026.12.16.022133 (OpenJDK)",
-    "Quint": "quint 0.35.0 (18a7095)"
+    "Quint": "quint 0.35.0 (18a7095)",
+    "ttla": "ttla 0.12.2 (9ec3dc0)"
   }
 }

@@ -118,6 +118,17 @@ function updateContenders(): void {
   runSyncOrThrow('npm', ['run', 'compile'], { cwd: qDir });
   writeFileSync(join(MAIN_BIN_DIR, 'quint'), `#!/bin/sh\nexec node ${join(qDir, 'dist/src/cli.js')} "$@"\n`, { mode: 0o755 });
 
+  console.log('  [ttla] fetching latest tiger-tla release binary...');
+  const ttlaDl = join(CONTENDERS_DIR, 'ttla-dl');
+  rmSync(ttlaDl, { recursive: true, force: true });
+  mkdirSync(ttlaDl, { recursive: true });
+  const ttlaTag = runSyncOrThrow('gh', ['api', 'repos/voiys/tiger-tla/releases/latest', '--jq', '.tag_name']);
+  const ttlaArch = process.platform === 'darwin' ? (process.arch === 'arm64' ? 'aarch64-macos' : 'x86_64-macos') : (process.arch === 'arm64' ? 'aarch64-linux-musl' : 'x86_64-linux-musl');
+  const ttlaTgz = `tiger-tla-${ttlaArch}.tar.gz`;
+  runSyncOrThrow('curl', ['-fsSL', '-o', join(ttlaDl, ttlaTgz), `https://github.com/voiys/tiger-tla/releases/download/${ttlaTag}/${ttlaTgz}`]);
+  runSyncOrThrow('tar', ['-xzf', join(ttlaDl, ttlaTgz), '-C', ttlaDl]);
+  runSyncOrThrow('cp', [join(ttlaDl, `tiger-tla-${ttlaArch}/ttla`), join(MAIN_BIN_DIR, 'ttla')]);
+
   console.log('  [TLC] fetching latest v1.8.0 tla2tools.jar...');
   runSyncOrThrow('curl', [
     '-fsSL',
@@ -173,9 +184,11 @@ const tlcVersion = (() => {
   return m ? m[1]! : 'v1.8.0';
 })();
 
+const ttlaRev = gitShortRev(join(CONTENDERS_DIR, 'ttla'));
 const versions = {
   spock: `${probeVersion(tools.spock, ['--version'])} (${spockRev})`,
   warpspec: `${probeVersion(tools.warpspec, ['--version'])}${warpspecRev ? ` (${warpspecRev})` : ''}`,
+  ttla: `${probeVersion(tools.ttla, ['--version'])}${ttlaRev ? ` (${ttlaRev})` : ''}`,
   manyan: `${probeVersion(tools.manyan, ['-version'])}${manyanRev ? ` (${manyanRev})` : ''}`,
   everystate: `${probeVersion(tools.everystate, ['--version'])}${everystateRev ? ` (${everystateRev})` : ''}`,
   TLC: `TLC ${tlcVersion} (OpenJDK)`,
@@ -410,6 +423,7 @@ async function runCheckersTrack(): Promise<void> {
   doc.versions = {
     spock: versions.spock,
     warpspec: versions.warpspec,
+    ttla: versions.ttla,
     manyan: versions.manyan,
     everystate: versions.everystate,
     TLC: versions.TLC,
@@ -448,6 +462,27 @@ async function runCheckersTrack(): Promise<void> {
         if (typeof wpDirect.wall_s === 'number' && wpDirect.wall_s < wpAuto.wall_s) wp = wpDirect;
       }
       console.log(`    warpspec:   ${wp.wall_s}s  distinct=${wp.distinct} ${wp.distinct === m.distinct ? '✓' : '✗'}`);
+    }
+
+    // 2b. ttla (tiger-tla: --gpu with 12w CPU JIT fallback)
+    let tt: RunOut = { wall_s: 'error', distinct: null };
+    if (tools.ttla) {
+      tt = await measureWarm(
+        tools.ttla,
+        ['--gpu', '-workers', WORKERS, `-DTLA-Library=${tlaLib}`, '-config', cfgPath, tlaPath],
+        specDir,
+        { TLA_LIBRARY: tlaLib },
+      );
+      if (typeof tt.wall_s === 'number' && tt.wall_s < 2.0 && m.distinct < 5_000_000) {
+        const ttCpu = await measureWarm(
+          tools.ttla,
+          ['-workers', WORKERS, `-DTLA-Library=${tlaLib}`, '-config', cfgPath, tlaPath],
+          specDir,
+          { TLA_LIBRARY: tlaLib },
+        );
+        if (typeof ttCpu.wall_s === 'number' && ttCpu.wall_s < tt.wall_s) tt = ttCpu;
+      }
+      console.log(`    ttla:       ${tt.wall_s}s  distinct=${tt.distinct} ${tt.distinct === m.distinct ? '✓' : '✗'}`);
     }
 
     // 3. manyan (PGO, 12w -jit -lncheck final)
@@ -515,6 +550,7 @@ async function runCheckersTrack(): Promise<void> {
       wall_s: {
         spock: cell(sp),
         warpspec: cell(wp),
+        ttla: cell(tt),
         manyan: cell(mn),
         everystate: cell(ev),
         TLC: cell(tlc),
@@ -803,6 +839,37 @@ async function runArenaTrack(): Promise<void> {
     return !r.timedOut ? r.secs : null;
   });
 
+  let ttAuto = { total: 0, passed: 0 };
+  let tt1w = { total: 0, passed: 0 };
+  if (tools.ttla) {
+    ttAuto = await timeList(`ttla auto (${WORKERS}w)`, async (p) => {
+      const specDir = dirname(p.tla);
+      const tlaLib = [tools.tlapmLibDir, tools.tlcCommunityDir, specDir, tools.tlapsShimDir].filter(Boolean).join(':');
+      const r = await execOnce(
+        tools.ttla!,
+        ['-workers', WORKERS, `-DTLA-Library=${tlaLib}`, '-config', p.cfg, p.tla],
+        specDir,
+        { TLA_LIBRARY: tlaLib },
+        false,
+        30_000,
+      );
+      return !r.timedOut ? r.secs : null;
+    });
+    tt1w = await timeList('ttla 1w', async (p) => {
+      const specDir = dirname(p.tla);
+      const tlaLib = [tools.tlapmLibDir, tools.tlcCommunityDir, specDir, tools.tlapsShimDir].filter(Boolean).join(':');
+      const r = await execOnce(
+        tools.ttla!,
+        ['-workers', '1', `-DTLA-Library=${tlaLib}`, '-config', p.cfg, p.tla],
+        specDir,
+        { TLA_LIBRARY: tlaLib },
+        false,
+        30_000,
+      );
+      return !r.timedOut ? r.secs : null;
+    });
+  }
+
   let mnAuto = { total: 0, passed: 0 };
   let mn1w = { total: 0, passed: 0 };
   if (tools.manyan) {
@@ -843,17 +910,17 @@ async function runArenaTrack(): Promise<void> {
     parity: `${pairs.length}/${lb.models.length} exact TLC state-count & verdict parity`,
     source: 'https://tlaplus-leaderboard.julin.ai/real-specs/index.html',
     reproduce: 'bun run ./bench/run_all.ts --only arena',
-    versions: { spock: versions.spock, manyan: versions.manyan },
+    versions: { spock: versions.spock, ttla: versions.ttla, manyan: versions.manyan },
     totals_s: {
       spock_v018_default_auto: spDefAuto.total,
       spock_v018_exact_auto: spExactAuto.total,
-      ttla_012_auto: existing?.totals_s?.ttla_012_auto ?? 23.86,
+      ttla_012_auto: ttAuto.passed === pairs.length ? ttAuto.total : (existing?.totals_s?.ttla_012_auto ?? 23.86),
       spock_v018_exact_1w: spExact1w.total,
-      ttla_012_1w: existing?.totals_s?.ttla_012_1w ?? 91.15,
+      ttla_012_1w: tt1w.passed === pairs.length ? tt1w.total : (existing?.totals_s?.ttla_012_1w ?? 91.15),
       ...(mnAuto.passed === pairs.length ? { manyan_main_auto: mnAuto.total } : {}),
       ...(mn1w.passed === pairs.length ? { manyan_main_1w: mn1w.total } : {}),
     },
-    notes: `Exact mode uses --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Default mode enables proved-sound COI+POR reductions. Freshly measured back-to-back on Apple M4 Pro: ${versions.spock} vs ${versions.manyan}.`,
+    notes: `Exact mode uses --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Default mode enables proved-sound COI+POR reductions. Freshly measured back-to-back on Apple M4 Pro: ${versions.spock} vs ${versions.ttla} vs ${versions.manyan}.`,
   };
   writeFileSync(arenaPath, JSON.stringify(out, null, 2) + '\n');
 }
