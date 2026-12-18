@@ -2850,26 +2850,22 @@ const BATCH: usize = 16;
 /// together lets their slots load from memory while the others are found: the seen set is
 /// large, and a state's slot is anywhere in it.
 struct Batch {
-    /// Words of an entry: the state, and under a symmetry then its key.
+    /// Words of an entry stored in `entries`: packed width when `StatePacker` is active,
+    /// otherwise the state (and under a symmetry or view, then its key).
     width: usize,
     entries: Vec<Word>,
-    /// Packed words per entry when `StatePacker` is active, or 0 otherwise.
-    packed_width: usize,
-    packed: Vec<Word>,
     found: Vec<(u32, u64)>,
 }
 
 impl Batch {
-    fn new(width: usize, packed_width: usize) -> Self {
+    fn new(width: usize) -> Self {
         let entries = Vec::with_capacity(BATCH * width);
-        let packed = Vec::with_capacity(BATCH * packed_width);
-        Batch { width, entries, packed_width, packed, found: Vec::with_capacity(BATCH) }
+        Batch { width, entries, found: Vec::with_capacity(BATCH) }
     }
 
     #[inline]
     fn push(&mut self, at: u32, entry: &[Word], hash: u64) {
         debug_assert_eq!(entry.len(), self.width);
-        debug_assert_eq!(self.packed_width, 0);
         let len = entry.len();
         let cur = self.entries.len();
         if len <= 32 && cur + len <= self.entries.capacity() {
@@ -2888,13 +2884,20 @@ impl Batch {
         self.found.push((at, hash));
     }
 
+    /// Packs `succ` directly into the next batch entry slot, computes its hash, and returns it
+    /// (zero intermediate buffer copy, and `entries` stores only `packed_words` words).
     #[inline]
-    fn push_packed(&mut self, at: u32, succ: &[Word], packed_entry: &[Word], hash: u64) {
-        debug_assert_eq!(succ.len(), self.width);
-        debug_assert_eq!(packed_entry.len(), self.packed_width);
-        self.entries.extend_from_slice(succ);
-        self.packed.extend_from_slice(packed_entry);
+    fn push_packed(&mut self, at: u32, packer: &StatePacker, succ: &[Word]) -> u64 {
+        let len = self.width;
+        debug_assert_eq!(len, packer.packed_words);
+        let cur = self.entries.len();
+        debug_assert!(cur + len <= self.entries.capacity());
+        self.entries.resize(cur + len, Word::FALSE);
+        let dst = &mut self.entries[cur..cur + len];
+        packer.pack(succ, dst);
+        let hash = hash::state_words(dst);
         self.found.push((at, hash));
+        hash
     }
 
     fn is_full(&self) -> bool {
@@ -2903,7 +2906,6 @@ impl Batch {
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.packed.clear();
         self.found.clear();
     }
 }
@@ -2937,6 +2939,7 @@ struct Look<'a, 'w, 'c, 's> {
     checks: &'a mut Vm<'c, 's>,
     keys: &'a mut Keys,
     found: &'a mut Found,
+    unpack_buf: &'a mut [Word],
 }
 
 impl<'s> Look<'_, '_, '_, 's> {
@@ -2951,12 +2954,12 @@ impl<'s> Look<'_, '_, '_, 's> {
         let mut stop = None;
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
             let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];
-            let seen_entry = if batch.packed_width > 0 {
-                &batch.packed[i * batch.packed_width..(i + 1) * batch.packed_width]
+            let res = if let Some(packer) = &self.shared.packer {
+                self.look_packed(heap, packer, at, entry, hash)
             } else {
-                entry
+                self.look(heap, at, entry, hash)
             };
-            let event = match self.look(heap, at, entry, seen_entry, hash) {
+            let event = match res {
                 Ok(Flow::Go) => continue,
                 Ok(Flow::Stop) => None,
                 Ok(Flow::Problem(problem)) => Some((at, problem)),
@@ -2970,6 +2973,149 @@ impl<'s> Look<'_, '_, '_, 's> {
         stop
     }
 
+    /// Packed fast path (`!compiled.keyed() && !shared.record`): looks up/inserts the compact
+    /// packed entry BEFORE unpacking so the 80–90% duplicate successors never unpack at all!
+    fn look_packed(
+        &mut self,
+        heap: &mut Heap<'s>,
+        packer: &StatePacker,
+        at: u32,
+        packed_entry: &[Word],
+        hash: u64,
+    ) -> Result<Flow, Error> {
+        let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
+        let (compiled, seen) = (shared.compiled, shared.seen);
+        // Fast path: no constraints, no step constraints, no step properties (common safety BFS).
+        if compiled.constraints.is_empty()
+            && compiled.step_constraints.is_empty()
+            && compiled.step_properties.is_empty()
+        {
+            let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
+            let mut exceeded_max_distinct = false;
+            match self.writer.insert(as_u32(packed_entry), hash, pos) {
+                Inserted::New(id) => {
+                    self.found.new.push(id);
+                    packer.unpack(packed_entry, self.unpack_buf);
+                    let succ: &[Word] = self.unpack_buf;
+                    let changed = changes(compiled, succ, Some(cur));
+                    let checked = violated(self.checks, heap, compiled, succ, Some(cur), changed);
+                    if !matches!(checked, Ok(None)) {
+                        self.found.violations.push((id, checked.map(|v| v.expect("a violation"))));
+                        level.cut.fetch_min(p, Ordering::Relaxed);
+                        return Ok(Flow::Stop);
+                    }
+                    if let Some(max) = shared.max_distinct
+                        && shared.distinct_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+                    {
+                        exceeded_max_distinct = true;
+                    }
+                }
+                Inserted::Seen(id) => {
+                    if id.index() >= level.watermarks[id.worker()] {
+                        seen.lower_mark(id, pos);
+                    }
+                }
+            }
+            if exceeded_max_distinct {
+                level.cut.fetch_min(p, Ordering::Relaxed);
+                return Ok(Flow::Stop);
+            }
+            if let Some(max) = shared.max_generated
+                && shared.generated_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+            {
+                level.cut.fetch_min(p, Ordering::Relaxed);
+                return Ok(Flow::Stop);
+            }
+            if shared.budget.max_bytes.is_some() && (at & 0xff) == 0 && !shared.check_memory(0) {
+                level.cut.fetch_min(p, Ordering::Relaxed);
+                return Ok(Flow::Stop);
+            }
+            return Ok(Flow::Go);
+        }
+
+        // General packed path (with constraints / step constraints / step properties).
+        packer.unpack(packed_entry, self.unpack_buf);
+        let succ: &[Word] = self.unpack_buf;
+        let checks = &mut *self.checks;
+        let mut changed_cache: Option<Fields> = None;
+        let mut get_changed =
+            || *changed_cache.get_or_insert_with(|| changes(compiled, succ, Some(cur)));
+        let known = (!compiled.constraints.is_empty())
+            .then(|| seen.find(as_u32(packed_entry), hash))
+            .flatten();
+        let in_model = (known.is_some()
+            || compiled.constraints.is_empty()
+            || failing(checks, heap, &compiled.constraints, succ, None, get_changed())?.is_none())
+            && (compiled.step_constraints.is_empty()
+                || failing(
+                    checks,
+                    heap,
+                    &compiled.step_constraints,
+                    cur,
+                    Some(succ),
+                    Fields::ALL,
+                )?
+                .is_none());
+        if !in_model
+            && let Some(violation) =
+                violated(checks, heap, compiled, succ, Some(cur), get_changed())?
+        {
+            let fields = shared.fields(heap.store, succ);
+            return Ok(Flow::Problem(Problem::Invariant(violation, fields)));
+        }
+        let mut exceeded_max_distinct = false;
+        if in_model {
+            let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
+            let inserted = match known {
+                Some(id) => Inserted::Seen(id),
+                None => self.writer.insert(as_u32(packed_entry), hash, pos),
+            };
+            match inserted {
+                Inserted::New(id) => {
+                    self.found.new.push(id);
+                    let checked = violated(checks, heap, compiled, succ, Some(cur), get_changed());
+                    if !matches!(checked, Ok(None)) {
+                        self.found.violations.push((id, checked.map(|v| v.expect("a violation"))));
+                        level.cut.fetch_min(p, Ordering::Relaxed);
+                        return Ok(Flow::Stop);
+                    }
+                    if let Some(max) = shared.max_distinct
+                        && shared.distinct_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+                    {
+                        exceeded_max_distinct = true;
+                    }
+                }
+                Inserted::Seen(id) => {
+                    if id.index() >= level.watermarks[id.worker()] {
+                        seen.lower_mark(id, pos);
+                    }
+                }
+            }
+        }
+        if !compiled.step_properties.is_empty()
+            && succ != cur
+            && let Some(name) =
+                failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
+        {
+            return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
+        }
+        if exceeded_max_distinct {
+            level.cut.fetch_min(p, Ordering::Relaxed);
+            return Ok(Flow::Stop);
+        }
+        if let Some(max) = shared.max_generated
+            && shared.generated_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+        {
+            level.cut.fetch_min(p, Ordering::Relaxed);
+            return Ok(Flow::Stop);
+        }
+        if shared.budget.max_bytes.is_some() && (at & 0xff) == 0 && !shared.check_memory(0) {
+            level.cut.fetch_min(p, Ordering::Relaxed);
+            return Ok(Flow::Stop);
+        }
+        Ok(Flow::Go)
+    }
+
     /// Checks the successor of seen-set entry `entry`, the `at`th of the state, and adds it
     /// to the seen set if the constraints let it in. `hash` is its key's hash.
     fn look(
@@ -2977,7 +3123,6 @@ impl<'s> Look<'_, '_, '_, 's> {
         heap: &mut Heap<'s>,
         at: u32,
         entry: &[Word],
-        seen_entry: &[Word],
         hash: u64,
     ) -> Result<Flow, Error> {
         let (shared, level, p, cur) = (self.shared, self.level, self.p, self.cur);
@@ -2993,7 +3138,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         // Under a symmetry or view, the state stored may differ from this one and may not
         // hold the constraints in the same way.
         let known = (!compiled.keyed() && !compiled.constraints.is_empty())
-            .then(|| seen.find(as_u32(seen_entry), hash))
+            .then(|| seen.find(as_u32(entry), hash))
             .flatten();
         let in_model = (known.is_some()
             || compiled.constraints.is_empty()
@@ -3023,7 +3168,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             let found = &mut *self.found;
             let inserted = match known {
                 Some(id) => Inserted::Seen(id),
-                None => self.writer.insert(as_u32(seen_entry), hash, pos),
+                None => self.writer.insert(as_u32(entry), hash, pos),
             };
             match inserted {
                 Inserted::New(id) => {
@@ -3103,10 +3248,11 @@ fn expand_level<'s>(
     let vars = compiled.vars;
     let n = level.frontier.len();
     // Under a symmetry or view, an entry is the state and then its key (RFD0007).
-    let packed_width = shared.packer.as_ref().map_or(0, |p| p.packed_words);
-    let batch = &mut Batch::new(compiled.entry_words(), packed_width);
+    let batch_width = shared.packer.as_ref().map_or(compiled.entry_words(), |p| p.packed_words);
+    let batch = &mut Batch::new(batch_width);
     let mut cur_buf: Vec<Word> = Vec::new();
-    let mut pack_buf: Vec<Word> = vec![Word::FALSE; packed_width];
+    let mut unpack_buf: Vec<Word> =
+        if shared.packer.is_some() { vec![Word::FALSE; vars] } else { Vec::new() };
     let mut por_succs: Vec<Vec<Word>> = Vec::new();
     let claim = (n / (shared.workers * 8)).clamp(1, CLAIM);
     let mut claims_done = 0u32;
@@ -3145,7 +3291,17 @@ fn expand_level<'s>(
             // SAFETY: frontier ids came from this set.
             let cur = unsafe { shared.read_state(level.frontier[p], &mut cur_buf) };
             let _ = vars;
-            let mut look = Look { shared, level, p, cur, writer, checks, keys, found };
+            let mut look = Look {
+                shared,
+                level,
+                p,
+                cur,
+                writer,
+                checks,
+                keys,
+                found,
+                unpack_buf: &mut unpack_buf,
+            };
             let mut k = 0u64;
             let mut stop = None;
             let result = if !compiled.por_candidates.is_empty()
@@ -3155,10 +3311,8 @@ fn expand_level<'s>(
                     let at = k as u32;
                     k += 1;
                     if let Some(packer) = &shared.packer {
-                        packer.pack(succ, &mut pack_buf);
-                        let hash = hash::state_words(&pack_buf);
+                        let hash = batch.push_packed(at, packer, succ);
                         seen.prefetch(hash);
-                        batch.push_packed(at, succ, &pack_buf, hash);
                     } else {
                         let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
                             Ok(e) => e,
@@ -3216,10 +3370,8 @@ fn expand_level<'s>(
                     // Its slot starts loading now, and the batch looks it up after more
                     // successors are found.
                     if let Some(packer) = &shared.packer {
-                        packer.pack(succ, &mut pack_buf);
-                        let hash = hash::state_words(&pack_buf);
+                        let hash = batch.push_packed(at, packer, succ);
                         seen.prefetch(hash);
-                        batch.push_packed(at, succ, &pack_buf, hash);
                     } else {
                         let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
                             Ok(e) => e,
