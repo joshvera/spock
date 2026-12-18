@@ -155,6 +155,9 @@ struct CheckArgs {
     /// Disable BFS Ample-Set Partial-Order Reduction.
     #[arg(long, hide = true, conflicts_with = "symbolic")]
     no_por: bool,
+    /// Enable type-driven automatic symmetry reduction for provably equivariant atom types.
+    #[arg(long, conflicts_with = "symbolic", conflicts_with = "exact")]
+    auto_symmetry: bool,
 }
 
 fn main() -> ExitCode {
@@ -308,6 +311,7 @@ fn check(args: CheckArgs) -> ExitCode {
             max_memory_bytes,
             coi: !args.no_coi && !args.exact,
             por: !args.no_por && !args.exact,
+            auto_symmetry: args.auto_symmetry && !args.exact,
             proof: suite::run::ProofSettings::default(),
         }
     };

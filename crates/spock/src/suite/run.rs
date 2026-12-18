@@ -39,6 +39,7 @@ pub(crate) enum Engine {
         max_memory_bytes: Option<u64>,
         coi: bool,
         por: bool,
+        auto_symmetry: bool,
         proof: ProofSettings,
     },
     /// Bounded symbolic search.
@@ -259,7 +260,9 @@ fn run_case(
                 Err(problem) => CaseRun::not_run(problem, NotRunCause::Source),
             }
         }
-        Engine::Explicit { gpu, max_distinct, max_memory_bytes, coi, por, .. } => {
+        Engine::Explicit {
+            gpu, max_distinct, max_memory_bytes, coi, por, auto_symmetry, ..
+        } => {
             let options = Options {
                 workers: workers.get(),
                 progress: config.engine_progress,
@@ -268,6 +271,7 @@ fn run_case(
                 max_memory_bytes: *max_memory_bytes,
                 coi: *coi,
                 por: *por,
+                auto_symmetry: *auto_symmetry,
             };
             explicit(loaded, &options, cache, *gpu)
         }

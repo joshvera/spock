@@ -464,3 +464,107 @@ fn singleton_symmetry_types_give_exact_same_counts_as_omitting_them() {
     assert_eq!(counts(&r_single), counts(&r_plain));
     assert_eq!(r_single.generated, r_plain.generated);
 }
+
+#[test]
+fn static_auto_symmetry_infers_equivariant_atoms_and_rejects_symmetry_breakers() {
+    // 1. Fully equivariant model with 4 nodes: 2^4 = 16 concrete states, 5 orbit classes (|S| in 0..=4).
+    let sym_src = r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action toggle(self, n: Node) -> State {
+                State { active: if n in self.active { self.active - {n} } else { self.active | {n} } }
+            }
+            action next(self) -> State { any n: Node { self.toggle(n) } }
+            fn ok(self) -> Bool { self.active.len() <= 4 }
+        }
+        model m {
+            type Node = {n1, n2, n3, n4};
+            init = State::init;
+            next = State::next;
+            invariants = [State::ok];
+        }
+    "#;
+    let sym_prog = spock_types::load("auto_sym.spock", sym_src, None).unwrap();
+    let inferred = spock_engine::infer_symmetric_atom_types(&sym_prog);
+    assert_eq!(inferred.len(), 1, "Node must be inferred symmetric");
+
+    let exact = spock_engine::check(&sym_prog, &spock_engine::Options::exact());
+    let auto = spock_engine::check(
+        &sym_prog,
+        &spock_engine::Options { auto_symmetry: true, ..spock_engine::Options::exact() },
+    );
+    assert_eq!(exact.outcome, Outcome::Ok);
+    assert_eq!(auto.outcome, Outcome::Ok);
+    assert_eq!(exact.distinct, 16);
+    assert_eq!(auto.distinct, 5, "auto-symmetry must reduce 16 concrete states to 5 orbits");
+
+    // 2. Violation under auto-symmetry still finds a genuine concrete shortest counterexample!
+    let bug_src = r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action add(self, n: Node) -> State { State { active: self.active | {n} } }
+            action next(self) -> State { any n: Node { self.add(n) } }
+            fn at_most_two(self) -> Bool { self.active.len() <= 2 }
+        }
+        model m {
+            type Node = {n1, n2, n3, n4};
+            init = State::init;
+            next = State::next;
+            invariants = [State::at_most_two];
+        }
+    "#;
+    let bug_prog = spock_types::load("auto_sym_bug.spock", bug_src, None).unwrap();
+    assert_eq!(spock_engine::infer_symmetric_atom_types(&bug_prog).len(), 1);
+    let r_bug = spock_engine::check(
+        &bug_prog,
+        &spock_engine::Options { auto_symmetry: true, ..spock_engine::Options::exact() },
+    );
+    match r_bug.outcome {
+        Outcome::InvariantViolated { name, trace } => {
+            assert_eq!(name, "State::at_most_two");
+            assert_eq!(trace.len(), 4, "shortest trace: 0 -> 1 -> 2 -> 3 elements");
+        }
+        other => panic!("expected InvariantViolated, got {other:?}"),
+    }
+
+    // 3. Symmetry breakers (choose, const LEADER: Node, ordering <) MUST disqualify Node!
+    let choose_src = r#"
+        type Node;
+        struct State { picked: Node }
+        impl State {
+            action init() -> State { State { picked: choose n: Node { true } } }
+            action next(self) -> State { self }
+        }
+        model m { type Node = {n1, n2, n3}; init = State::init; next = State::next; }
+    "#;
+    let choose_prog = spock_types::load("choose_break.spock", choose_src, None).unwrap();
+    assert!(
+        spock_engine::infer_symmetric_atom_types(&choose_prog).is_empty(),
+        "choose over Node must disqualify auto-symmetry"
+    );
+
+    let const_src = r#"
+        type Node;
+        const LEADER: Node;
+        struct State { cur: Node }
+        impl State {
+            action init() -> State { State { cur: LEADER } }
+            action next(self) -> State { self }
+        }
+        model m {
+            type Node = {n1, n2, n3};
+            const LEADER = n1;
+            init = State::init;
+            next = State::next;
+        }
+    "#;
+    let const_prog = spock_types::load("const_break.spock", const_src, None).unwrap();
+    assert!(
+        spock_engine::infer_symmetric_atom_types(&const_prog).is_empty(),
+        "const LEADER: Node must disqualify auto-symmetry"
+    );
+}

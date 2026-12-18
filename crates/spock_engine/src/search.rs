@@ -1431,15 +1431,26 @@ fn run(
     // after the assumptions, so a model whose constants break both is reported as TLC
     // reports it, by the false assumption. So does the refusal below: the assumptions are
     // checked in full either way.
-    compiled.symmetry =
-        match Symmetry::new(program, &compiled.code.layout, &mut heap, &compiled.consts) {
-            Ok(symmetry) => symmetry,
-            Err(err) => {
-                let outcome =
-                    Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
-                return (report(0, 0, 0, outcome), false, None);
-            }
-        };
+    let use_auto_sym = options.auto_symmetry
+        && !cover
+        && arms.is_none()
+        && live.properties.is_empty()
+        && branch.formulas.is_empty()
+        && past.plan.is_none();
+    compiled.symmetry = match Symmetry::new(
+        program,
+        &compiled.code.layout,
+        &mut heap,
+        &compiled.consts,
+        use_auto_sym,
+    ) {
+        Ok(symmetry) => symmetry,
+        Err(err) => {
+            let outcome =
+                Outcome::Error { message: err.message, span: err.span, trace: Vec::new() };
+            return (report(0, 0, 0, outcome), false, None);
+        }
+    };
     if compiled.symmetry.is_some() && !live.properties.is_empty() {
         let message = "the engine doesn't check liveness under symmetry yet: checking it on the \
                        classes of states can miss violations under fairness (RFD0007)";

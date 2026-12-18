@@ -13,7 +13,9 @@ use std::cmp::Ordering;
 
 use rustc_hash::FxHashMap;
 
-use spock_ir::{Program, Ty, Type, TypeDefKind};
+use std::collections::HashSet;
+
+use spock_ir::{BinOp, Builtin, Expr, ExprKind, Pattern, Program, Ty, Type, TypeDefKind, TypeId};
 
 use crate::{
     layout::Layout,
@@ -25,6 +27,190 @@ use crate::{
 
 /// The most renamings the engine tries for each state: 9!.
 const MAX_RENAMINGS: usize = 362_880;
+/// Cap on auto-inferred symmetry group size: 8! = 40,320.
+const MAX_AUTO_RENAMINGS: usize = 40_320;
+
+/// Type-driven static symmetry inference (mechanized in `TypedTLA.symmetry_quotient_safety_iff`
+/// and `TypedTLA.symmetry_breaking_counterexample`): returns all atom types of cardinality >= 2
+/// not already listed in `program.model.symmetry` that are provably equivariant across the
+/// safety model (no atom literals, no `choose`, no ordering comparisons `</<=/>/>=/min/max`,
+/// and no `const` declarations mentioning the atom type).
+///
+/// Only activates on pure safety models (no liveness/branching/past properties, no fairness,
+/// no view, and not a probability model).
+pub fn infer_symmetric_atom_types(program: &Program) -> Vec<TypeId> {
+    let model = &program.model;
+    if !model.properties.is_empty()
+        || !model.fairness.is_empty()
+        || model.view.is_some()
+        || program.probability_model().unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let mut cands: Vec<(TypeId, usize)> = program
+        .types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, def)| match &def.kind {
+            TypeDefKind::Atoms(atoms) if atoms.len() >= 2 => {
+                let id = TypeId(i as u32);
+                (!model.symmetry.contains(&id)).then_some((id, atoms.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    if cands.is_empty() {
+        return Vec::new();
+    }
+
+    let mut broken: HashSet<TypeId> = HashSet::new();
+    let cand_set: HashSet<TypeId> = cands.iter().map(|(id, _)| *id).collect();
+
+    // Helper: collect all candidate atom types transitively mentioned by `ty`.
+    let mark_ty = |ty: Ty, broken: &mut HashSet<TypeId>| {
+        let mut seen_ty: HashSet<Ty> = HashSet::new();
+        let mut seen_def: HashSet<TypeId> = HashSet::new();
+        let mut todo = vec![ty];
+        while let Some(t) = todo.pop() {
+            if !seen_ty.insert(t) {
+                continue;
+            }
+            match program.ty(t) {
+                Type::Bool
+                | Type::Int
+                | Type::Nat
+                | Type::Range { .. }
+                | Type::BitVec(_)
+                | Type::Float(_)
+                | Type::Rational
+                | Type::Char
+                | Type::String => {}
+                Type::Set(e) | Type::Seq(e) => todo.push(*e),
+                Type::Map(k, v) => {
+                    todo.push(*k);
+                    todo.push(*v);
+                }
+                Type::Tuple(ts) => todo.extend(ts.iter().copied()),
+                Type::Def(id) => {
+                    if cand_set.contains(id) {
+                        broken.insert(*id);
+                        continue;
+                    }
+                    if !seen_def.insert(*id) {
+                        continue;
+                    }
+                    match &program.def(*id).kind {
+                        TypeDefKind::Struct(fs) => todo.extend(fs.iter().map(|f| f.ty)),
+                        TypeDefKind::Variant(cs) => {
+                            for c in cs {
+                                todo.extend(c.fields.iter().map(|f| f.ty));
+                            }
+                        }
+                        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. Any constant whose declared type mentions candidate `T` may pick a distinguished atom.
+    for c in &program.consts {
+        mark_ty(c.ty, &mut broken);
+    }
+
+    // 2. Walk every function and action body for symmetry-breaking operations:
+    //    - Concrete atom literals / patterns (`Atom(T, _)`)
+    //    - `Choose` over any domain whose element type mentions `T`
+    //    - Ordering ops (`<`, `<=`, `>`, `>=`, `min`, `max`) on types mentioning `T`
+    fn scan_pat(pat: &Pattern, cand_set: &HashSet<TypeId>, broken: &mut HashSet<TypeId>) {
+        match pat {
+            Pattern::Atom(ty, _) => {
+                if cand_set.contains(ty) {
+                    broken.insert(*ty);
+                }
+            }
+            Pattern::Ctor(_, _, ps)
+            | Pattern::Struct(_, ps)
+            | Pattern::Tuple(ps)
+            | Pattern::Or(ps) => {
+                for p in ps {
+                    scan_pat(p, cand_set, broken);
+                }
+            }
+            Pattern::Wild
+            | Pattern::Bind(_)
+            | Pattern::Bool(_)
+            | Pattern::Int(_)
+            | Pattern::BitVec(_)
+            | Pattern::Float(_)
+            | Pattern::Rational(_)
+            | Pattern::Char(_)
+            | Pattern::Str(_) => {}
+        }
+    }
+
+    let scan_expr = |e: &Expr, locals: &[spock_ir::Local], broken: &mut HashSet<TypeId>| {
+        e.visit(&mut |node| match &node.kind {
+            ExprKind::Atom(ty, _) => {
+                if cand_set.contains(ty) {
+                    broken.insert(*ty);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for (pat, _) in arms {
+                    scan_pat(pat, &cand_set, broken);
+                }
+            }
+            ExprKind::Choose { local, .. } => {
+                if let Some(l) = locals.get(local.index()) {
+                    mark_ty(l.ty, broken);
+                }
+            }
+            ExprKind::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, b) => {
+                mark_ty(a.ty, broken);
+                mark_ty(b.ty, broken);
+            }
+            ExprKind::Builtin(Builtin::Min | Builtin::Max, args) => {
+                for arg in args {
+                    mark_ty(arg.ty, broken);
+                }
+            }
+            _ => {}
+        });
+    };
+
+    for f in &program.fns {
+        scan_expr(&f.body, &f.locals, &mut broken);
+    }
+    for a in &program.actions {
+        a.body.visit(&mut |e| scan_expr(e, &a.locals, &mut broken), &mut |_| {});
+    }
+
+    // Keep surviving candidates in ascending cardinality order within `MAX_AUTO_RENAMINGS`.
+    cands.retain(|(id, _)| !broken.contains(id));
+    cands.sort_by_key(|&(id, n)| (n, id.0));
+
+    // Account for any explicit `model.symmetry` group size first.
+    let mut group_size: usize = 1;
+    for &id in &model.symmetry {
+        if let TypeDefKind::Atoms(atoms) = &program.def(id).kind {
+            for k in 2..=atoms.len() {
+                group_size = group_size.saturating_mul(k);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (id, n) in cands {
+        let next = (2..=n)
+            .try_fold(group_size, |acc, k| acc.checked_mul(k).filter(|&v| v <= MAX_AUTO_RENAMINGS));
+        if let Some(next_size) = next {
+            group_size = next_size;
+            out.push(id);
+        }
+    }
+    out.sort_by_key(|id| id.0);
+    out
+}
 
 /// A renaming: for each type, by id, the new index of each of its atoms, if it is permuted.
 struct Perm {
@@ -65,18 +251,23 @@ pub(crate) struct Symmetry {
 impl Symmetry {
     /// The symmetry of `program`'s model, whose state is laid out by `layout`, if it has
     /// one. `consts` are the constants' values: each must be the same under every renaming.
+    /// When `auto_symmetry` is `true`, statically inferred equivariant atom types
+    /// (`infer_symmetric_atom_types`) are included automatically.
     pub(crate) fn new(
         program: &Program,
         layout: &Layout,
         heap: &mut Heap,
         consts: &[Word],
+        auto_symmetry: bool,
     ) -> Result<Option<Symmetry>, Error> {
         let model = &program.model;
-        if model.symmetry.is_empty() {
+        let auto_types =
+            if auto_symmetry { infer_symmetric_atom_types(program) } else { Vec::new() };
+        if model.symmetry.is_empty() && auto_types.is_empty() {
             return Ok(None);
         }
         let mut sizes = vec![None; program.types.len()];
-        for id in &model.symmetry {
+        for id in model.symmetry.iter().chain(&auto_types) {
             let TypeDefKind::Atoms(atoms) = &program.def(*id).kind else {
                 unreachable!("spock_ir validates that symmetry lists atom types");
             };
@@ -909,7 +1100,7 @@ mod tests {
         let mut heap = Heap::new(store.writer(0));
         let compiled = crate::compile::compile(&program, &[], &[], &mut heap, crate::Backend::Vm)
             .unwrap_or_else(|e| panic!("compile failed: {}", e.message));
-        Symmetry::new(&program, &compiled.code.layout, &mut heap, &compiled.consts)
+        Symmetry::new(&program, &compiled.code.layout, &mut heap, &compiled.consts, false)
             .unwrap_or_else(|e| panic!("symmetry failed: {}", e.message))
     }
 

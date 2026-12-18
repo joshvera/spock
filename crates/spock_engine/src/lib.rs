@@ -45,6 +45,8 @@ pub use report::{
     WitnessKind,
 };
 pub use rt::MAX_ELEMENTS;
+pub use symmetry::infer_symmetric_atom_types;
+
 pub use search::{RawScalar, RawSeed, RawSeedResult, Seed};
 
 /// What runs a model's compiled code (RFD0004, RFD0011). Both give the same answers; the

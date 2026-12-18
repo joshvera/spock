@@ -34,6 +34,10 @@ pub struct Options {
     pub coi: bool,
     /// Safety + deadlock BFS Ample-Set Partial-Order Reduction (C0/C1/C2/C3-BFS proviso).
     pub por: bool,
+    /// Opt-in type-driven automatic symmetry reduction (`infer_symmetric_atom_types`,
+    /// mechanized in `TypedTLA.symmetry_quotient_safety_iff`). Default `false` to preserve
+    /// exact unreduced `distinct` counts unless explicitly enabled.
+    pub auto_symmetry: bool,
 }
 
 impl Default for Options {
@@ -47,6 +51,7 @@ impl Default for Options {
             max_memory_bytes: None,
             coi: true,
             por: true,
+            auto_symmetry: false,
         }
     }
 }
