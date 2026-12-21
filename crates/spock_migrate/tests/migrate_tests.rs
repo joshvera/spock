@@ -643,3 +643,71 @@ INVARIANT HighFourBit31Set
         broken_res.code
     );
 }
+
+/// Migrates `tla`, checks the result, and returns the generated code with the engine's report.
+fn migrate_and_check(tla: &str, cfg: &str) -> (String, spock_engine::Report) {
+    let code = migrate_str(tla, Some(cfg), &MigrateOptions::default()).expect("migrates").code;
+    let prog = spock_types::load_all("migrated.spock", &code, None)
+        .unwrap_or_else(|diags| panic!("migrated spec failed to load: {diags:?}\n{code}"));
+    let report = spock_engine::check(&prog, &spock_engine::Options::default());
+    (code, report)
+}
+
+#[test]
+fn migrate_range_union_its_next_value_keeps_the_value() {
+    // `Seats \cup {Count}` is the usual "seat or nobody": the union must not collapse to `Seats`.
+    let tla = r#"
+---- MODULE Fork ----
+EXTENDS Naturals
+CONSTANT Count
+VARIABLE owner
+Seats == 0..(Count - 1)
+TypeOK == owner \in Seats \cup {Count}
+Init == owner = Count
+Next == \/ owner = Count /\ owner' \in Seats
+        \/ owner # Count /\ owner' = Count
+Spec == Init /\ [][Next]_owner
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANT Count = 3\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 4, "{code}");
+    assert!(code.contains("owner: 0..=COUNT"), "{code}");
+
+    // One value past the union is still a violation.
+    let (code, report) =
+        migrate_and_check(&tla.replace("owner' = Count\n", "owner' = Count + 1\n"), cfg);
+    assert!(
+        matches!(report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "{:?}\n{code}",
+        report.outcome
+    );
+}
+
+#[test]
+fn migrate_range_union_a_distant_value_still_checks_type_ok() {
+    // No Spock range is exactly `0..2 \cup {9}`, so the field is `Int` and `TypeOK` must be kept.
+    let tla = r#"
+---- MODULE Gap ----
+EXTENDS Naturals
+VARIABLE x
+Low == 0..2
+TypeOK == x \in Low \cup {9}
+Init == x = 0
+Next == x' = IF x = 2 THEN 9 ELSE IF x = 9 THEN 0 ELSE x + 1
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 4, "{code}");
+
+    let (code, report) = migrate_and_check(&tla.replace("THEN 9 ELSE IF", "THEN 5 ELSE IF"), cfg);
+    assert!(
+        matches!(report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "{:?}\n{code}",
+        report.outcome
+    );
+}

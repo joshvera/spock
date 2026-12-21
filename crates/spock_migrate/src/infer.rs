@@ -216,6 +216,9 @@ pub struct TypeEnv {
     pub vars: BTreeMap<String, Ty>,
     /// State variables that have a tight range or enum enforced statically by `TypeOK`.
     pub typeok_covered_vars: HashSet<String>,
+    /// Set by `type_from_set_expr` when it widens a named range to `Int` (`Low \cup {9}` with
+    /// `Low == 0..2`). `State`'s type then enforces less than the set, so `TypeOK` must stay.
+    widened_to_int: bool,
     /// Operator signatures (keyed by TLA+ operator name).
     pub ops: HashMap<String, OpSig>,
     /// Duplicate enum constructor names across all enums/tagged enums (need `Enum::Ctor`).
@@ -240,6 +243,14 @@ pub struct TypeEnv {
 }
 
 impl TypeEnv {
+    /// `ty`, or the type it names when it is an alias.
+    fn resolve_alias(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Alias(name) => self.aliases.get(name).unwrap_or(ty).clone(),
+            _ => ty.clone(),
+        }
+    }
+
     /// Look up enum & variant name for a string literal given an expected type.
     pub fn resolve_enum_lit(&self, s: &str, expected: Option<&Ty>) -> Option<(String, String)> {
         if let Some(Ty::Enum(en)) = expected
@@ -2252,10 +2263,10 @@ fn type_from_set_expr(
             if let Some(opt) = try_option_cup(rhs, lhs, hint_name, defs, env, solver) {
                 return opt;
             }
-            if let Some(r) = try_range_extend_cup(lhs, rhs, env) {
+            if let Some(r) = try_range_extend_cup(lhs, rhs, defs, env) {
                 return r;
             }
-            if let Some(r) = try_range_extend_cup(rhs, lhs, env) {
+            if let Some(r) = try_range_extend_cup(rhs, lhs, defs, env) {
                 return r;
             }
             // Inline tagged record-set union
@@ -2272,10 +2283,19 @@ fn type_from_set_expr(
             let rt_raw = type_from_set_expr(rhs, hint_name, defs, env, solver);
             let lt = solver.resolve(&lt_raw);
             let rt = solver.resolve(&rt_raw);
-            match (&lt, &rt) {
+            // An alias of a range is as narrow as the range: unified with `Int` it would win, and the
+            // values the other side adds would fall outside the type.
+            let named = matches!(lt, Ty::Alias(_)) || matches!(rt, Ty::Alias(_));
+            match (&env.resolve_alias(&lt), &env.resolve_alias(&rt)) {
                 (Ty::Int | Ty::Nat, Ty::Range { .. } | Ty::Int | Ty::Nat)
-                | (Ty::Range { .. }, Ty::Int | Ty::Nat) => return Ty::Int,
-                (Ty::Range { .. }, Ty::Range { .. }) if lt != rt => return Ty::Int,
+                | (Ty::Range { .. }, Ty::Int | Ty::Nat) => {
+                    env.widened_to_int |= named;
+                    return Ty::Int;
+                }
+                (Ty::Range { .. }, Ty::Range { .. }) if lt != rt => {
+                    env.widened_to_int |= named;
+                    return Ty::Int;
+                }
                 (Ty::Sum(sn), other) if env.find_sum_variant(sn, other).is_some() => return lt,
                 (other, Ty::Sum(sn)) if env.find_sum_variant(sn, other).is_some() => return rt,
                 _ => {}
@@ -2692,27 +2712,35 @@ fn try_option_cup(
     None
 }
 
-fn try_range_extend_cup(base: &Expr, singleton: &Expr, env: &TypeEnv) -> Option<Ty> {
-    if let ExprKind::SetLit(items) = &singleton.kind
-        && items.len() == 1
-        && let ExprKind::Int(n) = items[0].kind
+/// The type of `lo..hi \cup {n}` when `n` extends the range by exactly one value at either end.
+fn try_range_extend_cup(
+    base: &Expr,
+    singleton: &Expr,
+    defs: &HashMap<String, &OpDef>,
+    env: &TypeEnv,
+) -> Option<Ty> {
+    let ExprKind::SetLit(items) = &singleton.kind else { return None };
+    let [item] = items.as_slice() else { return None };
+    let base_range = match &base.kind {
+        ExprKind::NatSet => env.nat_override.clone(),
+        ExprKind::Ident(name) => env.set_def_types.get(name).cloned(),
+        _ => try_range_type(base, defs, env),
+    }?;
+    let Ty::Range { lo, hi, inclusive } = env.resolve_alias(&base_range) else { return None };
+    if let ExprKind::Int(n) = item.kind
+        && lo.parse::<i64>().is_ok_and(|lo_n| n == lo_n - 1)
     {
-        let base_range = match &base.kind {
-            ExprKind::NatSet => env.nat_override.clone(),
-            ExprKind::Ident(name) => env.set_def_types.get(name).and_then(|t| match t {
-                Ty::Alias(a) => env.aliases.get(a).cloned(),
-                other => Some(other.clone()),
-            }),
-            _ => None,
-        };
-        if let Some(Ty::Range { lo, hi, inclusive }) = base_range
-            && let Ok(lo_n) = lo.parse::<i64>()
-            && n == lo_n - 1
-        {
-            return Some(Ty::Range { lo: n.to_string(), hi, inclusive });
-        }
+        return Some(Ty::Range { lo: n.to_string(), hi, inclusive });
     }
-    None
+    // `0..(N - 1) \cup {N}` -> `0..=N`: a half-open bound is the first value past the range. A
+    // symbolic `N` may lie below `lo`, where the union is `{N}` and `lo..=N` is empty; the state
+    // type check then reports the value, so this cannot hide one.
+    let next = if inclusive { (hi.parse::<i64>().ok()? + 1).to_string() } else { hi };
+    (try_render_const_int_expr(item, defs, env)? == next).then_some(Ty::Range {
+        lo,
+        hi: next,
+        inclusive: true,
+    })
 }
 
 fn extract_assume_constraints(expr: &Expr, env: &mut TypeEnv, solver: &mut Solver) {
@@ -2770,11 +2798,14 @@ fn extract_typeok_constraints(
                 if let ExprKind::Ident(v) = &lhs.kind
                     && var_set.contains(v)
                 {
+                    env.widened_to_int = false;
                     let ty = type_from_set_expr(rhs, v, defs, env, solver);
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &ty);
                         env.vars.insert(v.clone(), u);
-                        env.typeok_covered_vars.insert(v.clone());
+                        if !env.widened_to_int {
+                            env.typeok_covered_vars.insert(v.clone());
+                        }
                     }
                 }
             }
@@ -2782,12 +2813,15 @@ fn extract_typeok_constraints(
                 if let ExprKind::Ident(v) = &lhs.kind
                     && var_set.contains(v)
                 {
+                    env.widened_to_int = false;
                     let elem_ty = type_from_set_expr(rhs, v, defs, env, solver);
                     let set_ty = Ty::Set(Box::new(elem_ty));
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &set_ty);
                         env.vars.insert(v.clone(), u);
-                        env.typeok_covered_vars.insert(v.clone());
+                        if !env.widened_to_int {
+                            env.typeok_covered_vars.insert(v.clone());
+                        }
                     }
                 }
             }
