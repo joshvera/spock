@@ -14,11 +14,7 @@ fn main() {
     }
 
     let candidate = PathBuf::from(raw);
-    let archive = if candidate.is_dir() {
-        candidate.join("libbunkerd_bun.a")
-    } else {
-        candidate
-    };
+    let archive = if candidate.is_dir() { candidate.join("libbunkerd_bun.a") } else { candidate };
 
     if !archive.is_file() {
         panic!(
@@ -27,9 +23,7 @@ fn main() {
         );
     }
 
-    let dir = archive
-        .parent()
-        .expect("static archive path must have a parent directory");
+    let dir = archive.parent().expect("static archive path must have a parent directory");
 
     println!("cargo:rustc-cfg=spock_bunkerd_static");
     println!("cargo:rerun-if-changed={}", archive.display());

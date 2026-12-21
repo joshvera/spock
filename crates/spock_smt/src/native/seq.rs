@@ -470,7 +470,10 @@ impl SeqTheory {
                         .map(|c| ModelVal::Int(BigInt::from_i64(i64::from(c as u32))))
                         .collect(),
                     Some(ModelVal::Seq(_, mut v)) => {
-                        v.resize(l_usize, crate::native::model::default_val_for_sort(arena, elem_sort));
+                        v.resize(
+                            l_usize,
+                            crate::native::model::default_val_for_sort(arena, elem_sort),
+                        );
                         v
                     }
                     _ => {
@@ -571,9 +574,7 @@ impl SeqTheory {
             let all_ok = vs.iter().all(|v| match v {
                 ModelVal::Int(n) => n.to_i64().is_some_and(|cp| {
                     cp >= 0
-                        && ranges
-                            .iter()
-                            .any(|&(lo, hi)| cp >= i64::from(lo) && cp <= i64::from(hi))
+                        && ranges.iter().any(|&(lo, hi)| cp >= i64::from(lo) && cp <= i64::from(hi))
                 }),
                 _ => false,
             });

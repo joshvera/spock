@@ -39,10 +39,8 @@ fn bitvec_prove_and_symbolic_exact_operators() {
     );
     let program = spock_types::load("bv_ops.spock", &source, Some("m")).unwrap();
     for solver in solvers() {
-        let p_rep = prove(
-            &program,
-            &ProveOptions { solver, no_cache: true, ..ProveOptions::default() },
-        );
+        let p_rep =
+            prove(&program, &ProveOptions { solver, no_cache: true, ..ProveOptions::default() });
         assert!(
             matches!(p_rep.outcome, ProveOutcome::Proved),
             "{solver:?}: expected Proved, got {p_rep:?}"
@@ -174,10 +172,8 @@ fn bitvec_unbounded_inductive_proof_over_wrapping_ring_counter() {
     "#;
     let program = spock_types::load("bv_ring.spock", source, Some("ring")).unwrap();
     for solver in solvers() {
-        let p_rep = prove(
-            &program,
-            &ProveOptions { solver, no_cache: true, ..ProveOptions::default() },
-        );
+        let p_rep =
+            prove(&program, &ProveOptions { solver, no_cache: true, ..ProveOptions::default() });
         assert!(
             matches!(p_rep.outcome, ProveOutcome::Proved),
             "{solver:?}: expected Proved on 16-bit wrapping ring buffer, got {p_rep:?}"

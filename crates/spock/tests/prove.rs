@@ -6,7 +6,6 @@ fn spock() -> Command {
     Command::new(env!("CARGO_BIN_EXE_spock"))
 }
 
-
 fn write_spec(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
     let path = dir.path().join(name);
     std::fs::write(&path, body).unwrap();

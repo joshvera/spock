@@ -317,7 +317,9 @@ fn subst_rec(
                 let sb = subst_rec(arena, body, &inner, &mut imemo);
                 let sp = patterns
                     .into_iter()
-                    .map(|g| g.into_iter().map(|p| subst_rec(arena, p, &inner, &mut imemo)).collect())
+                    .map(|g| {
+                        g.into_iter().map(|p| subst_rec(arena, p, &inner, &mut imemo)).collect()
+                    })
                     .collect();
                 arena.intern_term(Term::Forall { vars, body: sb, patterns: sp }, sort)
             }
@@ -334,7 +336,9 @@ fn subst_rec(
                 let sb = subst_rec(arena, body, &inner, &mut imemo);
                 let sp = patterns
                     .into_iter()
-                    .map(|g| g.into_iter().map(|p| subst_rec(arena, p, &inner, &mut imemo)).collect())
+                    .map(|g| {
+                        g.into_iter().map(|p| subst_rec(arena, p, &inner, &mut imemo)).collect()
+                    })
                     .collect();
                 arena.intern_term(Term::Exists { vars, body: sb, patterns: sp }, sort)
             }
@@ -417,10 +421,8 @@ fn enumerate_rec(
                         combos = next;
                     }
                     for args in combos {
-                        let t = arena.intern_term(
-                            Term::App { func: ctor.name.clone(), args, sort },
-                            sort,
-                        );
+                        let t = arena
+                            .intern_term(Term::App { func: ctor.name.clone(), args, sort }, sort);
                         result.push(t);
                     }
                 }
@@ -659,13 +661,7 @@ impl QuantTheory {
         arena.mk_var(format!("__sk_{prefix}_{id}"), sort)
     }
 
-    pub fn register_lambda(
-        &mut self,
-        term: TermId,
-        node: NodeId,
-        var_name: String,
-        body: TermId,
-    ) {
+    pub fn register_lambda(&mut self, term: TermId, node: NodeId, var_name: String, body: TermId) {
         if self.seen_lambdas.insert(term) {
             self.lambdas.push(LambdaTerm { term, node, var_name, body });
         }
@@ -797,8 +793,11 @@ impl QuantTheory {
                         &ground_by_sort,
                     );
                     let mut next = Vec::new();
-                    let mut seen_cand_sigs: FxHashSet<(Option<NodeId>, Option<NodeId>, Option<NodeId>)> =
-                        FxHashSet::default();
+                    let mut seen_cand_sigs: FxHashSet<(
+                        Option<NodeId>,
+                        Option<NodeId>,
+                        Option<NodeId>,
+                    )> = FxHashSet::default();
                     let mut uniq_cands: Vec<TermId> = Vec::with_capacity(cands.len());
                     for &g in &cands {
                         let sig = match arena.term(g) {
@@ -812,11 +811,9 @@ impl QuantTheory {
                                 euf.node_of(*i).map(|n| euf.find(n)),
                                 euf.node_of(*v).map(|n| euf.find(n)),
                             ),
-                            Term::Tester { arg, .. } => (
-                                euf.node_of(*arg).map(|n| euf.find(n)),
-                                None,
-                                None,
-                            ),
+                            Term::Tester { arg, .. } => {
+                                (euf.node_of(*arg).map(|n| euf.find(n)), None, None)
+                            }
                             Term::App { args, .. } if args.len() <= 3 => (
                                 args.first().and_then(|t| euf.node_of(*t)).map(|n| euf.find(n)),
                                 args.get(1).and_then(|t| euf.node_of(*t)).map(|n| euf.find(n)),
@@ -961,10 +958,7 @@ pub fn model_val_to_term(
         }
         ModelVal::Fp { eb, sb, bits } => {
             let fps = arena.intern_sort(Sort::FloatingPoint { eb: *eb, sb: *sb });
-            Some(arena.intern_term(
-                Term::FpConst { eb: *eb, sb: *sb, bits: bits.clone() },
-                fps,
-            ))
+            Some(arena.intern_term(Term::FpConst { eb: *eb, sb: *sb, bits: bits.clone() }, fps))
         }
         ModelVal::Rm(rm) => {
             let rms = arena.intern_sort(Sort::RoundingMode);
@@ -995,10 +989,7 @@ pub fn model_val_to_term(
             for (a, &ps) in args.iter().zip(&sig.params) {
                 targs.push(model_val_to_term(arena, a, ps, uninterp_reps)?);
             }
-            Some(arena.intern_term(
-                Term::App { func: ctor.clone(), args: targs, sort },
-                sort,
-            ))
+            Some(arena.intern_term(Term::App { func: ctor.clone(), args: targs, sort }, sort))
         }
         ModelVal::Array { sort: asort, default, entries } => {
             let (ksort, vsort) = match *arena.sort(*asort) {
@@ -1052,8 +1043,14 @@ fn model_val_to_term_in_mbqi(
             let vterm = arena.mk_var(var.clone(), *var_sort);
             inner_bound.insert(var.clone(), vterm);
             let mut sub_memo = FxHashMap::default();
-            let sbody =
-                mbqi_subst_rec(arena, *body_term, model, &inner_bound, uninterp_reps, &mut sub_memo)?;
+            let sbody = mbqi_subst_rec(
+                arena,
+                *body_term,
+                model,
+                &inner_bound,
+                uninterp_reps,
+                &mut sub_memo,
+            )?;
             let mut acc = arena.intern_term(
                 Term::Lambda { vars: vec![(var.clone(), *var_sort)], body: sbody, sort: *asort },
                 *asort,
@@ -1299,13 +1296,8 @@ fn mbqi_subst_rec(
             let mut a_vars = FxHashSet::default();
             collect_free_bound_vars(arena, a, &bound_names, &mut a_vars);
             if a_vars.is_empty()
-                && let ModelVal::Lambda {
-                    sort: asort,
-                    var,
-                    body_term,
-                    overrides,
-                    ..
-                } = model.eval(arena, a)
+                && let ModelVal::Lambda { sort: asort, var, body_term, overrides, .. } =
+                    model.eval(arena, a)
             {
                 let mut inner_bound = bound_vars.clone();
                 inner_bound.insert(var, si);
@@ -1320,10 +1312,8 @@ fn mbqi_subst_rec(
                 )?;
                 if let Sort::Array(ksort, vsort) = *arena.sort(asort) {
                     for (k, v) in overrides {
-                        let kt =
-                            model_val_to_term_in_mbqi(arena, &k, ksort, model, uninterp_reps)?;
-                        let vt =
-                            model_val_to_term_in_mbqi(arena, &v, vsort, model, uninterp_reps)?;
+                        let kt = model_val_to_term_in_mbqi(arena, &k, ksort, model, uninterp_reps)?;
+                        let vt = model_val_to_term_in_mbqi(arena, &v, vsort, model, uninterp_reps)?;
                         let cond = arena.mk_eq(si, kt);
                         acc = arena.mk_ite(cond, vt, acc);
                     }
@@ -1491,10 +1481,9 @@ fn mbqi_subst_rec(
                         elems.sort_unstable();
                         elems.dedup();
                         if elems.is_empty() {
-                            elems.push(arena.mk_var(
-                                format!("__mbqi_nested_def_{}_{vi}", vsort.0),
-                                *vsort,
-                            ));
+                            elems.push(
+                                arena.mk_var(format!("__mbqi_nested_def_{}_{vi}", vsort.0), *vsort),
+                            );
                         }
                         Some(elems)
                     }
@@ -1545,11 +1534,7 @@ fn mbqi_subst_rec(
                         break;
                     }
                 }
-                if is_forall {
-                    arena.mk_and(instances)
-                } else {
-                    arena.mk_or(instances)
-                }
+                if is_forall { arena.mk_and(instances) } else { arena.mk_or(instances) }
             } else {
                 // Keep non-finite inner quantifier symbolic, shadowing inner bound variables.
                 let mut inner_bound = bound_vars.clone();
@@ -1558,14 +1543,8 @@ fn mbqi_subst_rec(
                     inner_bound.insert(vname.clone(), vt);
                 }
                 let mut sub_memo = FxHashMap::default();
-                let sbody = mbqi_subst_rec(
-                    arena,
-                    body,
-                    model,
-                    &inner_bound,
-                    uninterp_reps,
-                    &mut sub_memo,
-                )?;
+                let sbody =
+                    mbqi_subst_rec(arena, body, model, &inner_bound, uninterp_reps, &mut sub_memo)?;
                 let qterm = if is_forall {
                     Term::Forall { vars, body: sbody, patterns: Vec::new() }
                 } else {
@@ -1580,8 +1559,7 @@ fn mbqi_subst_rec(
             collect_free_bound_vars(arena, term, &bound_names, &mut free_vars);
             if free_vars.is_empty() {
                 let val = model.eval(arena, term);
-                if let Some(t) =
-                    model_val_to_term_in_mbqi(arena, &val, lsort, model, uninterp_reps)
+                if let Some(t) = model_val_to_term_in_mbqi(arena, &val, lsort, model, uninterp_reps)
                 {
                     return Some(t);
                 }
@@ -1910,10 +1888,8 @@ fn ematch_term(
         match (arena.term(pat), arena.term(m)) {
             (Term::Select(pa, pi), Term::Select(ga, gi))
             | (Term::SeqNth(pa, pi), Term::SeqNth(ga, gi)) => {
-                let sig = (
-                    euf.node_of(*ga).map(|n| euf.find(n)),
-                    euf.node_of(*gi).map(|n| euf.find(n)),
-                );
+                let sig =
+                    (euf.node_of(*ga).map(|n| euf.find(n)), euf.node_of(*gi).map(|n| euf.find(n)));
                 if !top_level && !seen_sigs.insert(sig) {
                     continue;
                 }
@@ -2140,12 +2116,10 @@ pub(crate) fn simplify_quantifier_der_with_supports(
             let (a, b) = eqs[idx];
             idx += 1;
             match (arena.term(a).clone(), arena.term(b).clone()) {
-                (
-                    Term::App { func: fa, args: aa, .. },
-                    Term::App { func: fb, args: ab, .. },
-                ) if fa == fb
-                    && aa.len() == ab.len()
-                    && arena.ctor_lookup.contains_key(fa.as_str()) =>
+                (Term::App { func: fa, args: aa, .. }, Term::App { func: fb, args: ab, .. })
+                    if fa == fb
+                        && aa.len() == ab.len()
+                        && arena.ctor_lookup.contains_key(fa.as_str()) =>
                 {
                     for (xa, xb) in aa.into_iter().zip(ab) {
                         eqs.push((xa, xb));
@@ -2231,8 +2205,7 @@ pub(crate) fn simplify_quantifier_der_with_supports(
                     break;
                 }
                 for (vname, _) in &rem_vars {
-                    if let Some(guarded) =
-                        extract_guarded_finite_member_domain(arena, c_eff, vname)
+                    if let Some(guarded) = extract_guarded_finite_member_domain(arena, c_eff, vname)
                         && guarded.len() <= 32
                     {
                         // Guarded membership `OR_i (g_i /\ x = e_i)` implies `x in {e_1..e_k}`;
@@ -2388,8 +2361,8 @@ fn try_eliminate_finite_support_forall(
             for e in elems {
                 let sel_e = arena.mk_select(arr, e);
                 acc = arena.mk_store(acc, e, sel_e);
-                let is_some_e =
-                    arena.intern_term(Term::Tester { ctor: ctor.clone(), arg: sel_e }, arena.bool_sort);
+                let is_some_e = arena
+                    .intern_term(Term::Tester { ctor: ctor.clone(), arg: sel_e }, arena.bool_sort);
                 conjs.push(is_some_e);
                 let mut subst = FxHashMap::default();
                 subst.insert(vname.to_owned(), e);
@@ -2524,14 +2497,18 @@ pub(crate) fn extract_guarded_finite_member_domain(
                         match (arena.term(l), arena.term(r)) {
                             (Term::Var { name, .. }, _)
                                 if name == vname
-                                    && !crate::native::model::term_contains_var(arena, r, vname) =>
+                                    && !crate::native::model::term_contains_var(
+                                        arena, r, vname,
+                                    ) =>
                             {
                                 elem = Some(r);
                                 continue;
                             }
                             (_, Term::Var { name, .. })
                                 if name == vname
-                                    && !crate::native::model::term_contains_var(arena, l, vname) =>
+                                    && !crate::native::model::term_contains_var(
+                                        arena, l, vname,
+                                    ) =>
                             {
                                 elem = Some(l);
                                 continue;

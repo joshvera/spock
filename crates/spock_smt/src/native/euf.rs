@@ -365,12 +365,7 @@ impl EufSolver {
         }
         while self.undo_ops.len() > target_len {
             match self.undo_ops.pop().unwrap() {
-                UndoOp::Merge {
-                    small_root,
-                    big_root,
-                    old_big_members_len,
-                    old_big_use_len,
-                } => {
+                UndoOp::Merge { small_root, big_root, old_big_members_len, old_big_use_len } => {
                     self.parent[small_root as usize] = small_root;
                     self.class_members[big_root as usize].truncate(old_big_members_len);
                     self.use_list[big_root as usize].truncate(old_big_use_len);
@@ -473,7 +468,8 @@ impl EufSolver {
             self.undo_ops.push(UndoOp::ProofEdge { a: x, b: y });
 
             // Check distinct-constant collision before/as we merge.
-            if let (Some(cx), Some(cy)) = (self.const_owner[rx as usize], self.const_owner[ry as usize])
+            if let (Some(cx), Some(cy)) =
+                (self.const_owner[rx as usize], self.const_owner[ry as usize])
                 && cx != cy
                 && self.pending_conflict.is_none()
             {
@@ -554,7 +550,13 @@ impl EufSolver {
 
     /// Traverses the proof forest restricted to `edge_idx < max_edge_idx` to collect all
     /// negated premise literals justifying `a = b`.
-    fn explain_into(&self, start_a: NodeId, start_b: NodeId, max_edge_idx: usize, out: &mut Vec<Lit>) {
+    fn explain_into(
+        &self,
+        start_a: NodeId,
+        start_b: NodeId,
+        max_edge_idx: usize,
+        out: &mut Vec<Lit>,
+    ) {
         let mut work = VecDeque::new();
         let mut explained_pairs: FxHashSet<(NodeId, NodeId)> = FxHashSet::default();
         work.push_back((start_a, start_b, max_edge_idx));

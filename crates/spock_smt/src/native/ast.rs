@@ -204,9 +204,15 @@ pub enum Term {
     BoolConst(bool),
     IntConst(BigInt),
     RealConst(BigRat),
-    BvConst { value: BigInt, width: u32 },
+    BvConst {
+        value: BigInt,
+        width: u32,
+    },
     StrConst(String),
-    Var { name: String, sort: SortId },
+    Var {
+        name: String,
+        sort: SortId,
+    },
 
     // Core Boolean / Equality
     Not(TermId),
@@ -236,32 +242,99 @@ pub enum Term {
     IsInt(TermId),
 
     // Theory of Fixed-Size Bit-Vectors (`QF_BV`)
-    BvUnary { op: BvUnaryOp, arg: TermId, width: u32 },
-    BvBinary { op: BvBinOp, lhs: TermId, rhs: TermId, width: u32 },
-    BvCmp { op: BvCmpOp, lhs: TermId, rhs: TermId },
+    BvUnary {
+        op: BvUnaryOp,
+        arg: TermId,
+        width: u32,
+    },
+    BvBinary {
+        op: BvBinOp,
+        lhs: TermId,
+        rhs: TermId,
+        width: u32,
+    },
+    BvCmp {
+        op: BvCmpOp,
+        lhs: TermId,
+        rhs: TermId,
+    },
     /// Unsigned bit-vector to non-negative integer conversion (`bv2nat` / `ubv_to_int`).
     BvToNat(TermId),
     /// Integer modulo `2^width` to fixed-width bit-vector conversion (`(_ int2bv width)`).
-    IntToBv { arg: TermId, width: u32 },
+    IntToBv {
+        arg: TermId,
+        width: u32,
+    },
 
     // Theory of IEEE-754 Floating-Point Arithmetic (`QF_FP`)
     RoundingModeConst(RoundingMode),
-    FpConst { eb: u32, sb: u32, bits: BigInt },
-    FpFromParts { sign: TermId, exp: TermId, sig: TermId, eb: u32, sb: u32 },
-    FpPred { op: FpPredOp, arg: TermId },
-    FpCmp { op: FpCmpOp, lhs: TermId, rhs: TermId },
-    FpUnary { op: FpUnaryOp, arg: TermId, eb: u32, sb: u32 },
-    FpBinary { op: FpBinOp, lhs: TermId, rhs: TermId, eb: u32, sb: u32 },
-    FpFromReal { rm: RoundingMode, arg: TermId, eb: u32, sb: u32 },
-    FpFromBv { arg: TermId, eb: u32, sb: u32, signed: Option<RoundingMode>, unsigned: Option<RoundingMode> },
-    FpToBv { rm: RoundingMode, arg: TermId, width: u32, signed: bool },
+    FpConst {
+        eb: u32,
+        sb: u32,
+        bits: BigInt,
+    },
+    FpFromParts {
+        sign: TermId,
+        exp: TermId,
+        sig: TermId,
+        eb: u32,
+        sb: u32,
+    },
+    FpPred {
+        op: FpPredOp,
+        arg: TermId,
+    },
+    FpCmp {
+        op: FpCmpOp,
+        lhs: TermId,
+        rhs: TermId,
+    },
+    FpUnary {
+        op: FpUnaryOp,
+        arg: TermId,
+        eb: u32,
+        sb: u32,
+    },
+    FpBinary {
+        op: FpBinOp,
+        lhs: TermId,
+        rhs: TermId,
+        eb: u32,
+        sb: u32,
+    },
+    FpFromReal {
+        rm: RoundingMode,
+        arg: TermId,
+        eb: u32,
+        sb: u32,
+    },
+    FpFromBv {
+        arg: TermId,
+        eb: u32,
+        sb: u32,
+        signed: Option<RoundingMode>,
+        unsigned: Option<RoundingMode>,
+    },
+    FpToBv {
+        rm: RoundingMode,
+        arg: TermId,
+        width: u32,
+        signed: bool,
+    },
     FpToReal(TermId),
 
     // Theory of Arrays
     Select(TermId, TermId),
     Store(TermId, TermId, TermId),
-    ConstArray { sort: SortId, value: TermId },
-    MapArray { op: String, args: Vec<TermId>, sort: SortId },
+    ConstArray {
+        sort: SortId,
+        value: TermId,
+    },
+    MapArray {
+        op: String,
+        args: Vec<TermId>,
+        sort: SortId,
+    },
 
     // Theory of Sequences (`Seq<E>`) and Strings (`String` = `Seq<Unicode scalar>`)
     SeqEmpty(SortId),
@@ -277,16 +350,38 @@ pub enum Term {
     StrContains(TermId, TermId),
     StrLt(TermId, TermId),
     StrLe(TermId, TermId),
-    StrInCharRanges { str_term: TermId, ranges: Vec<(u32, u32)> },
+    StrInCharRanges {
+        str_term: TermId,
+        ranges: Vec<(u32, u32)>,
+    },
 
     // Uninterpreted functions, datatype constructors/selectors, and generic ops
-    App { func: String, args: Vec<TermId>, sort: SortId },
-    Tester { ctor: String, arg: TermId },
+    App {
+        func: String,
+        args: Vec<TermId>,
+        sort: SortId,
+    },
+    Tester {
+        ctor: String,
+        arg: TermId,
+    },
 
     // Quantifiers and lambdas
-    Forall { vars: Vec<(String, SortId)>, body: TermId, patterns: Vec<Vec<TermId>> },
-    Exists { vars: Vec<(String, SortId)>, body: TermId, patterns: Vec<Vec<TermId>> },
-    Lambda { vars: Vec<(String, SortId)>, body: TermId, sort: SortId },
+    Forall {
+        vars: Vec<(String, SortId)>,
+        body: TermId,
+        patterns: Vec<Vec<TermId>>,
+    },
+    Exists {
+        vars: Vec<(String, SortId)>,
+        body: TermId,
+        patterns: Vec<Vec<TermId>>,
+    },
+    Lambda {
+        vars: Vec<(String, SortId)>,
+        body: TermId,
+        sort: SortId,
+    },
 }
 
 /// Hash-consed arena storing all sorts, terms, and SMT-LIB2 symbol declarations.
@@ -382,7 +477,9 @@ impl TermArena {
             Sort::RoundingMode => "RoundingMode".to_owned(),
             Sort::String => "String".to_owned(),
             Sort::Seq(e) => format!("(Seq {})", self.format_sort(*e)),
-            Sort::Array(k, v) => format!("(Array {} {})", self.format_sort(*k), self.format_sort(*v)),
+            Sort::Array(k, v) => {
+                format!("(Array {} {})", self.format_sort(*k), self.format_sort(*v))
+            }
             Sort::Uninterpreted(name) | Sort::Datatype(name) => name.clone(),
         }
     }
@@ -633,10 +730,7 @@ impl TermArena {
                 let Sort::Array(ks, _) = *self.sort(self.term_sort(a)) else {
                     return None;
                 };
-                if matches!(
-                    self.sort(ks),
-                    Sort::Int | Sort::Real | Sort::String | Sort::Seq(_)
-                ) {
+                if matches!(self.sort(ks), Sort::Int | Sort::Real | Sort::String | Sort::Seq(_)) {
                     Some(false)
                 } else {
                     None

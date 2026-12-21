@@ -259,7 +259,8 @@ pub fn parse_command(arena: &mut TermArena, sexp: &RawSexp) -> Result<Command, S
             if items.len() != 3 {
                 return Err("declare-datatypes expects 2 arguments".to_owned());
             }
-            let sort_decls = items[1].as_list().ok_or("declare-datatypes sort decls must be list")?;
+            let sort_decls =
+                items[1].as_list().ok_or("declare-datatypes sort decls must be list")?;
             let dt_bodies = items[2].as_list().ok_or("declare-datatypes bodies must be list")?;
             if sort_decls.is_empty() && !dt_bodies.is_empty() {
                 // SMT-LIB 2.0 form: `(declare-datatypes () ((Name Ctor1 (Ctor2 (f T))) ...))`
@@ -438,8 +439,7 @@ fn parse_dt_ctors(arena: &mut TermArena, ctor_list: &[RawSexp]) -> Result<Vec<Ct
             if f_items.len() != 2 {
                 return Err(format!("selector decl must have 2 elements: {f_sexp:?}"));
             }
-            let sel_name =
-                f_items[0].as_atom().ok_or("selector name must be atom")?.to_owned();
+            let sel_name = f_items[0].as_atom().ok_or("selector name must be atom")?.to_owned();
             let sel_sort = parse_sort(arena, &f_items[1])?;
             fields.push((sel_name, sel_sort));
         }
@@ -597,9 +597,7 @@ fn parse_list(
         return parse_compound_head(arena, head_list, &items[1..], env);
     }
 
-    let head = items[0]
-        .as_atom()
-        .ok_or_else(|| format!("expected operator in term {items:?}"))?;
+    let head = items[0].as_atom().ok_or_else(|| format!("expected operator in term {items:?}"))?;
     let rest = &items[1..];
 
     match head {
@@ -1087,10 +1085,8 @@ fn parse_list(
             check_arity("str.in_re", rest, 2)?;
             let s = parse_term(arena, &rest[0], env)?;
             if let Some(ranges) = parse_char_class_star_re(&rest[1]) {
-                return Ok(arena.intern_term(
-                    Term::StrInCharRanges { str_term: s, ranges },
-                    arena.bool_sort,
-                ));
+                return Ok(arena
+                    .intern_term(Term::StrInCharRanges { str_term: s, ranges }, arena.bool_sort));
             }
             Err(format!("unsupported regex in str.in_re: {:?}", rest[1]))
         }
@@ -1228,11 +1224,8 @@ fn parse_list(
                 Term::BvConst { value: sv, .. },
                 Term::BvConst { value: ev, .. },
                 Term::BvConst { value: fv, .. },
-            ) = (
-                arena.term(sign).clone(),
-                arena.term(exp).clone(),
-                arena.term(sig).clone(),
-            ) {
+            ) = (arena.term(sign).clone(), arena.term(exp).clone(), arena.term(sig).clone())
+            {
                 let bits = crate::native::fp::fp_from_parts(&sv, &ev, &fv, eb, sb);
                 return Ok(arena.intern_term(Term::FpConst { eb, sb, bits }, sort));
             }
@@ -1408,10 +1401,9 @@ fn parse_list(
                 && arena.ctor_lookup.contains_key(ctor)
             {
                 let arg = parse_term(arena, &rest[0], env)?;
-                return Ok(arena.intern_term(
-                    Term::Tester { ctor: ctor.to_owned(), arg },
-                    arena.bool_sort,
-                ));
+                return Ok(
+                    arena.intern_term(Term::Tester { ctor: ctor.to_owned(), arg }, arena.bool_sort)
+                );
             }
             Err(format!("undeclared function `{head}`"))
         }
@@ -1615,10 +1607,12 @@ fn desugar_match(
         let cond = match &pair[0] {
             RawSexp::Atom(sym) => {
                 if arena.ctor_lookup.contains_key(sym.as_str()) {
-                    Some(arena.intern_term(
-                        Term::Tester { ctor: sym.clone(), arg: scr },
-                        arena.bool_sort,
-                    ))
+                    Some(
+                        arena.intern_term(
+                            Term::Tester { ctor: sym.clone(), arg: scr },
+                            arena.bool_sort,
+                        ),
+                    )
                 } else {
                     // Wildcard / variable binding pattern
                     arm_env.insert(sym.clone(), scr);
@@ -1655,10 +1649,12 @@ fn desugar_match(
                     );
                     arm_env.insert(bname.to_owned(), sel_term);
                 }
-                Some(arena.intern_term(
-                    Term::Tester { ctor: ctor.to_owned(), arg: scr },
-                    arena.bool_sort,
-                ))
+                Some(
+                    arena.intern_term(
+                        Term::Tester { ctor: ctor.to_owned(), arg: scr },
+                        arena.bool_sort,
+                    ),
+                )
             }
         };
         let body = parse_term(arena, &pair[1], &arm_env)?;
@@ -1858,10 +1854,8 @@ fn try_beta_reduce_select(
         Term::MapArray { op, args, .. } => {
             // Only push `select` through `MapArray` if at least one argument reduces
             // (e.g. contains a `Lambda`, `ConstArray`, or nested reducible `MapArray`).
-            let reduced: Vec<Option<TermId>> = args
-                .iter()
-                .map(|&a| try_beta_reduce_select(arena, a, idx, depth + 1))
-                .collect();
+            let reduced: Vec<Option<TermId>> =
+                args.iter().map(|&a| try_beta_reduce_select(arena, a, idx, depth + 1)).collect();
             if !reduced.iter().any(Option::is_some) {
                 return None;
             }
@@ -1890,9 +1884,7 @@ fn parse_radix_bigint(digits: &str, radix: u32) -> Result<BigInt, String> {
     let base = BigInt::from_i64(i64::from(radix));
     let mut acc = BigInt::ZERO;
     for ch in digits.chars() {
-        let d = ch
-            .to_digit(radix)
-            .ok_or_else(|| format!("invalid base-{radix} digit `{ch}`"))?;
+        let d = ch.to_digit(radix).ok_or_else(|| format!("invalid base-{radix} digit `{ch}`"))?;
         acc = acc.mul_ref(&base).add_ref(&BigInt::from_i64(i64::from(d)));
     }
     Ok(acc)

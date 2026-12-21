@@ -372,14 +372,8 @@ test bunkerd_do_crash_catches_bug {
         buggy_row["passed"], true,
         "expected buggy DO crash test to match expect=diverges: {buggy_rows}"
     );
-    assert_eq!(
-        buggy_row["actual"], "diverges",
-        "expected diverges in JSON: {buggy_rows}"
-    );
-    assert_eq!(
-        buggy_row["failed_seed"], 0,
-        "expected failed_seed=0 in JSON: {buggy_rows}"
-    );
+    assert_eq!(buggy_row["actual"], "diverges", "expected diverges in JSON: {buggy_rows}");
+    assert_eq!(buggy_row["failed_seed"], 0, "expected failed_seed=0 in JSON: {buggy_rows}");
 
     // 7. Parallel multi-thread sweep over 50 seeds verifies M:N multi-thread isolation + speed
     let parallel_out = Command::new(spock_bin())
