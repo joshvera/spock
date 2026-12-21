@@ -214,11 +214,6 @@ pub struct TypeEnv {
     pub nat_override: Option<Ty>,
     /// State variable types (keyed by TLA+ variable name).
     pub vars: BTreeMap<String, Ty>,
-    /// State variables that have a tight range or enum enforced statically by `TypeOK`.
-    pub typeok_covered_vars: HashSet<String>,
-    /// Set by `type_from_set_expr` when it widens a named range to `Int` (`Low \cup {9}` with
-    /// `Low == 0..2`). `State`'s type then enforces less than the set, so `TypeOK` must stay.
-    widened_to_int: bool,
     /// Operator signatures (keyed by TLA+ operator name).
     pub ops: HashMap<String, OpSig>,
     /// Duplicate enum constructor names across all enums/tagged enums (need `Enum::Ctor`).
@@ -244,7 +239,7 @@ pub struct TypeEnv {
 
 impl TypeEnv {
     /// `ty`, or the type it names when it is an alias.
-    fn resolve_alias(&self, ty: &Ty) -> Ty {
+    pub(crate) fn resolve_alias(&self, ty: &Ty) -> Ty {
         match ty {
             Ty::Alias(name) => self.aliases.get(name).unwrap_or(ty).clone(),
             _ => ty.clone(),
@@ -2285,15 +2280,12 @@ fn type_from_set_expr(
             let rt = solver.resolve(&rt_raw);
             // An alias of a range is as narrow as the range: unified with `Int` it would win, and the
             // values the other side adds would fall outside the type.
-            let named = matches!(lt, Ty::Alias(_)) || matches!(rt, Ty::Alias(_));
             match (&env.resolve_alias(&lt), &env.resolve_alias(&rt)) {
                 (Ty::Int | Ty::Nat, Ty::Range { .. } | Ty::Int | Ty::Nat)
                 | (Ty::Range { .. }, Ty::Int | Ty::Nat) => {
-                    env.widened_to_int |= named;
                     return Ty::Int;
                 }
                 (Ty::Range { .. }, Ty::Range { .. }) if lt != rt => {
-                    env.widened_to_int |= named;
                     return Ty::Int;
                 }
                 (Ty::Sum(sn), other) if env.find_sum_variant(sn, other).is_some() => return lt,
@@ -2798,14 +2790,10 @@ fn extract_typeok_constraints(
                 if let ExprKind::Ident(v) = &lhs.kind
                     && var_set.contains(v)
                 {
-                    env.widened_to_int = false;
                     let ty = type_from_set_expr(rhs, v, defs, env, solver);
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &ty);
                         env.vars.insert(v.clone(), u);
-                        if !env.widened_to_int {
-                            env.typeok_covered_vars.insert(v.clone());
-                        }
                     }
                 }
             }
@@ -2813,15 +2801,11 @@ fn extract_typeok_constraints(
                 if let ExprKind::Ident(v) = &lhs.kind
                     && var_set.contains(v)
                 {
-                    env.widened_to_int = false;
                     let elem_ty = type_from_set_expr(rhs, v, defs, env, solver);
                     let set_ty = Ty::Set(Box::new(elem_ty));
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &set_ty);
                         env.vars.insert(v.clone(), u);
-                        if !env.widened_to_int {
-                            env.typeok_covered_vars.insert(v.clone());
-                        }
                     }
                 }
             }

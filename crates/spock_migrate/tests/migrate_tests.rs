@@ -647,9 +647,7 @@ INVARIANT HighFourBit31Set
 /// Migrates `tla`, checks the result, and returns the generated code with the engine's report.
 fn migrate_and_check(tla: &str, cfg: &str) -> (String, spock_engine::Report) {
     let code = migrate_str(tla, Some(cfg), &MigrateOptions::default()).expect("migrates").code;
-    let prog = spock_types::load_all("migrated.spock", &code, None)
-        .unwrap_or_else(|diags| panic!("migrated spec failed to load: {diags:?}\n{code}"));
-    let report = spock_engine::check(&prog, &spock_engine::Options::default());
+    let report = check_migrated(&code);
     (code, report)
 }
 
@@ -736,5 +734,116 @@ ISpec == Inv /\ [][Next]_x
         matches!(report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
         "{:?}\n{code}",
         report.outcome
+    );
+}
+
+/// `tla` keeps its invariants, and stops doing so with each replacement `(from, to)`.
+fn assert_each_edit_breaks_an_invariant(
+    tla: &str,
+    cfg: &str,
+    distinct: u64,
+    edits: &[(&str, &str)],
+) {
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, distinct, "{code}");
+    for (from, to) in edits {
+        assert!(tla.contains(from), "{from} is not in the module");
+        let (code, report) = migrate_and_check(&tla.replacen(from, to, 1), cfg);
+        assert!(
+            matches!(report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+            "{from} => {to}: {:?}\n{code}",
+            report.outcome
+        );
+    }
+}
+
+#[test]
+fn migrate_checks_the_part_of_type_ok_that_state_types_leave_open() {
+    // `bal` becomes `Int` and the two string sets share an enum, so the types admit more than
+    // `TypeOK` does. The shape is that of PaxosCommit, whose only invariant is its `TypeOK`.
+    let tla = r#"
+---- MODULE Vote ----
+EXTENDS Integers
+CONSTANTS RM, Ballot
+VARIABLES rmState, aState, msgs
+vars == <<rmState, aState, msgs>>
+Message == [type : {"1a"}, rm : RM, bal : Ballot]
+           \cup [type : {"2a"}, rm : RM, bal : Ballot, val : {"prepared", "aborted"}]
+TypeOK == /\ rmState \in [RM -> {"working", "prepared", "aborted"}]
+          /\ aState \in [RM -> [bal : Ballot \cup {-1}, val : {"prepared", "aborted", "none"}]]
+          /\ msgs \subseteq Message
+Init == /\ rmState = [r \in RM |-> "working"]
+        /\ aState = [r \in RM |-> [bal |-> -1, val |-> "none"]]
+        /\ msgs = {}
+Ask(r) == /\ rmState[r] = "working"
+          /\ msgs' = msgs \cup {[type |-> "1a", rm |-> r, bal |-> 0]}
+          /\ UNCHANGED <<rmState, aState>>
+Vote(r) == \E m \in msgs :
+             /\ m.type = "1a"
+             /\ m.rm = r
+             /\ aState' = [aState EXCEPT ![r] = [bal |-> m.bal, val |-> "prepared"]]
+             /\ rmState' = [rmState EXCEPT ![r] = "prepared"]
+             /\ msgs' = msgs \cup {[type |-> "2a", rm |-> r, bal |-> m.bal, val |-> "prepared"]}
+Next == \E r \in RM : Ask(r) \/ Vote(r)
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANTS RM = {r1, r2}\nBallot = {0, 1}\nINVARIANT TypeOK\n";
+    assert_each_edit_breaks_an_invariant(
+        tla,
+        cfg,
+        9,
+        &[
+            ("bal |-> -1", "bal |-> -5"),
+            ("bal |-> 0", "bal |-> 7"),
+            ("![r] = \"prepared\"", "![r] = \"none\""),
+            ("bal |-> m.bal, val |-> \"prepared\"]]", "bal |-> m.bal, val |-> \"working\"]]"),
+            ("bal |-> m.bal, val |-> \"prepared\"]}", "bal |-> m.bal, val |-> \"none\"]}"),
+        ],
+    );
+}
+
+#[test]
+fn migrate_checks_the_domain_and_elements_in_type_ok() {
+    let tla = r#"
+---- MODULE Inbox ----
+EXTENDS Naturals, Sequences
+CONSTANTS Node, Nobody
+VARIABLES clock, inbox, holder
+vars == <<clock, inbox, holder>>
+Clock == 1..2
+Req(c) == [kind |-> "req", clock |-> c]
+Ack == [kind |-> "ack", clock |-> 0]
+Message == {Ack} \cup {Req(c) : c \in Clock}
+TypeOK == /\ clock \in [Node -> Clock]
+          /\ inbox \in [Node -> Seq(Message)]
+          /\ holder \in Node \cup {Nobody}
+Init == /\ clock = [n \in Node |-> 1]
+        /\ inbox = [n \in Node |-> <<>>]
+        /\ holder = Nobody
+Send(n) == /\ inbox[n] = <<>>
+           /\ inbox' = [inbox EXCEPT ![n] = <<Req(clock[n]), Ack>>]
+           /\ clock' = [clock EXCEPT ![n] = 3 - @]
+           /\ holder' = n
+Drop(n) == /\ inbox[n] # <<>>
+           /\ inbox' = [inbox EXCEPT ![n] = Tail(@)]
+           /\ clock' = [m \in Node |-> clock[m]]
+           /\ holder' = Nobody
+Next == \E n \in Node : Send(n) \/ Drop(n)
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANTS Node = {n1, n2}\nNobody = Nobody\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    assert_each_edit_breaks_an_invariant(
+        tla,
+        cfg,
+        56,
+        &[
+            ("= 3 - @", "= 1 - @"),
+            ("Req(clock[n])", "Req(0)"),
+            ("Ack>>", "[kind |-> \"ack\", clock |-> 2]>>"),
+            ("[m \\in Node |-> clock[m]]", "[m \\in Node \\ {n} |-> clock[m]]"),
+        ],
     );
 }

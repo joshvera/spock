@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod typeok;
+
 use crate::action::{
     FairnessSpec, SpecStructure, SplitTagVar, analyze_tag_set_splitting, collect_unchanged_vars,
     detect_inline_subactions, expr_has_prime, extract_symmetry_types, extract_tag_guard,
@@ -65,6 +67,14 @@ struct Emitter<'a> {
     /// Unsupported constructs (e.g. unported INSTANCE refinement properties) that must prevent
     /// false-positive verification.
     unsupported_errors: Vec<String>,
+    /// Type invariants (and `Init`) that `State`'s types imply entirely.
+    covered_type_invariants: HashSet<String>,
+    /// Operators the emitted body of each type invariant refers to.
+    type_invariant_refs: HashMap<String, HashSet<String>>,
+    /// State variables whose maps always have their whole key type as domain.
+    total_vars: HashSet<String>,
+    /// Last number used by `fresh_binder`.
+    next_binder: usize,
     /// Whether the module uses integer exponentiation `a ^ b` (`InfixOp::Pow`).
     uses_pow: bool,
     /// Whether the module uses bitwise XOR (`a ^^ b` from `Bitwise`).
@@ -205,6 +215,10 @@ pub fn emit_spock(
         opts_applied,
         diagnostics: env.diagnostics.clone(),
         unsupported_errors: Vec::new(),
+        covered_type_invariants: HashSet::new(),
+        type_invariant_refs: HashMap::new(),
+        total_vars: HashSet::new(),
+        next_binder: 0,
         uses_pow: false,
         uses_bitxor: false,
         seqs_upto_helpers: BTreeMap::new(),
@@ -217,6 +231,7 @@ pub fn emit_spock(
         extra_helpers: Vec::new(),
     };
 
+    em.find_covered_type_invariants();
     let raw = em.render_file();
 
     // Format with `spock_syntax::format`!
@@ -759,7 +774,7 @@ impl<'a> Emitter<'a> {
             // Skip `TypeOK` if statically covered by State types (unless `--keep-typeok`).
             if !self.opts.keep_typeok
                 && is_type_invariant_name(&d.name)
-                && self.is_typeok_fully_covered(d)
+                && self.covered_type_invariants.contains(&d.name)
             {
                 skip.insert(d.name.clone());
             }
@@ -899,7 +914,10 @@ impl<'a> Emitter<'a> {
                 continue;
             };
             let mut ids = HashSet::new();
-            collect_referenced_ops(&def.body, &defs_owned, &mut ids);
+            match self.type_invariant_refs.get(&cur) {
+                Some(refs) if !self.opts.keep_typeok => ids.extend(refs.iter().cloned()),
+                _ => collect_referenced_ops(&def.body, &defs_owned, &mut ids),
+            }
             for id in ids {
                 if self.defs.contains_key(id.as_str()) {
                     enqueue(&id, &mut queue, &mut reachable);
@@ -927,7 +945,7 @@ impl<'a> Emitter<'a> {
             return None;
         }
         let def = *self.defs.get(init)?;
-        if self.is_typeok_fully_covered(def) {
+        if self.covered_type_invariants.contains(&def.name) {
             return None;
         }
         let mut name = to_snake(init);
@@ -935,19 +953,6 @@ impl<'a> Emitter<'a> {
             name.push_str("_inv");
         }
         Some((name, def))
-    }
-
-    fn is_typeok_fully_covered(&self, def: &OpDef) -> bool {
-        let conjs = split_conjuncts(&def.body);
-        !conjs.is_empty() && conjs.iter().all(|c| match &c.kind {
-            ExprKind::Infix(InfixOp::In | InfixOp::SubsetEq, lhs, _) => {
-                matches!(&lhs.kind, ExprKind::Ident(v) if self.env.typeok_covered_vars.contains(v))
-            }
-            ExprKind::Ident(name) if is_type_invariant_name(name) => {
-                self.defs.get(name.as_str()).is_some_and(|d| self.is_typeok_fully_covered(d))
-            }
-            _ => false,
-        })
     }
 
     fn emit_fn(
@@ -969,7 +974,15 @@ impl<'a> Emitter<'a> {
             scope.local_tys.insert(pname.clone(), pty.clone());
             param_strs.push(format!("{sp}: {}", pty.render()));
         }
-        let body = self.emit_expr(&def.body, &scope, Some(&sig.ret));
+        let body = if is_method
+            && def.params.is_empty()
+            && !self.opts.keep_typeok
+            && is_type_invariant_name(&def.name)
+        {
+            self.emit_type_invariant(def, &scope)
+        } else {
+            self.emit_expr(&def.body, &scope, Some(&sig.ret))
+        };
         let indent = if is_method { "    " } else { "" };
         out.push_str(&format!(
             "{indent}fn {fname}({}) -> {} {{\n{indent}    {body}\n{indent}}}\n\n",
@@ -4938,7 +4951,7 @@ impl<'a> Emitter<'a> {
             // substitute `true` since State types already enforce it!
             if !self.opts.keep_typeok
                 && is_type_invariant_name(name)
-                && self.defs.get(name).is_some_and(|d| self.is_typeok_fully_covered(d))
+                && self.covered_type_invariants.contains(name)
             {
                 return "true".into();
             }
@@ -5833,7 +5846,20 @@ impl<'a> Emitter<'a> {
                 )
                 && self.guess_expr_ty(lhs, scope).as_ref() == Some(set_el_ty)
             {
-                return if matches!(op, InfixOp::NotIn) { "false".into() } else { "true".into() };
+                // The type may admit more than the set (`bal: Int` for `bal : Ballot`).
+                let l = self.emit_expr(lhs, scope, None);
+                let l = if l.contains(' ') { format!("({l})") } else { l };
+                let set_el_ty = set_el_ty.clone();
+                let check = self.member(&l, &set_el_ty, rhs, scope).unwrap_or_else(|| {
+                    self.unsupported_errors.push(format!(
+                        "`\\in {tn}` at line {}: can't compare `{}` with the set",
+                        rhs.span.line + 1,
+                        set_el_ty.render()
+                    ));
+                    typeok::Check::Yes
+                });
+                let check = if matches!(op, InfixOp::NotIn) { check.not() } else { check };
+                return check.render();
             }
             // Disjoint Atom membership (e.g. `any \notin Values \cup {none}` where
             // `any: ValuesExtra` and `Values \cup {none}: Set<Option<Values>>`) -> statically disjoint!
@@ -8565,7 +8591,7 @@ impl<'a> Emitter<'a> {
         for inv in &self.cfg.invariants {
             let is_init_inv = self.spec.init_op.as_deref() == Some(inv.as_str());
             if (is_init_inv || (!self.opts.keep_typeok && is_type_invariant_name(inv)))
-                && self.defs.get(inv.as_str()).is_some_and(|d| self.is_typeok_fully_covered(d))
+                && self.covered_type_invariants.contains(inv)
             {
                 elided_typeoks.push(inv.clone());
                 continue;
