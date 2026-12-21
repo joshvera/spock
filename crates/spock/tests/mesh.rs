@@ -1275,3 +1275,30 @@ fn mesh_job_cancel_kills_running_local_and_remote_check_subprocess() {
     node_b.shutdown();
     node_a.shutdown();
 }
+
+#[test]
+fn r3_swp_02_mesh_blocks_ipv6_imds_siit_and_local_nat64_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "r3-swp-02-ssrf-token";
+    let node = spawn_test_node(dir.path(), "ssrf-guard", token, vec![], None, vec![]);
+    let url = node.advertise_url().to_owned();
+    let http = agent();
+
+    for blocked in [
+        "http://[fd00:ec2::254]:80",
+        "http://[::ffff:0:169.254.169.254]:80",
+        "http://[::ffff:0:0.1.2.3]:80",
+        "http://[64:ff9b:1::169.254.169.254]:80",
+    ] {
+        let mut resp = http
+            .post(&format!("{url}/v1/mesh/join"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_json(json!({ "url": blocked }))
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().unwrap();
+        assert_eq!(status, 400, "blocked peer URL {blocked} must return 400, got {status}: {body}");
+    }
+
+    node.shutdown();
+}

@@ -25,6 +25,7 @@ use std::{
     hash::{Hash as _, Hasher as _},
     io::{self, BufRead as _, Write as _},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 
@@ -32,7 +33,9 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Module, Store};
+use wasmtime::{
+    Caller, Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
 
 use self::{
     ctl::{CTL_DEV_FD, CTL_DEV_PATH, CtlState, ctl_read, ctl_write},
@@ -61,6 +64,218 @@ const SUBCLOCKFLAGS_ABSTIME: u16 = 1;
 pub(crate) const VIRTUAL_EPOCH_NS: u64 = 1_735_689_600_000_000_000;
 pub(crate) const DEFAULT_FUEL_LIMIT: u64 = 50_000_000_000;
 
+const P1_CWASM_CONFIG_TAG: &str =
+    "p1:consume_fuel=true,epoch=true,nan_canon=true,relaxed_simd_det=true";
+
+const DEFAULT_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_MAX_TABLE_ELEMENTS: usize = 100_000;
+const DEFAULT_MAX_INSTANCES: usize = 16;
+const DEFAULT_MAX_MEMORIES: usize = 16;
+const DEFAULT_MAX_TABLES: usize = 16;
+
+const MAX_IOVS: u32 = 1024;
+const MAX_IO_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STDIO_BYTES: usize = 16 * 1024 * 1024;
+const MAX_POLL_SUBS: u32 = 1024;
+const MAX_SNAPSHOT_PAGES: u64 = 4096;
+
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn build_p1_config() -> Config {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    config.cranelift_nan_canonicalization(true);
+    config.relaxed_simd_deterministic(true);
+    config
+}
+
+pub(crate) fn build_store_limits() -> StoreLimits {
+    let max_mem = std::env::var("SPOCK_DST_MAX_MEMORY_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_MEMORY_BYTES);
+    StoreLimitsBuilder::new()
+        .memory_size(max_mem)
+        .table_elements(DEFAULT_MAX_TABLE_ELEMENTS)
+        .instances(DEFAULT_MAX_INSTANCES)
+        .memories(DEFAULT_MAX_MEMORIES)
+        .tables(DEFAULT_MAX_TABLES)
+        .build()
+}
+
+pub(crate) fn configure_p1_store(store: &mut Store<SandboxState>) -> Result<()> {
+    store.limiter(|s| &mut s.limits);
+    store.set_fuel(DEFAULT_FUEL_LIMIT)?;
+    store.set_epoch_deadline(u64::MAX / 2);
+    Ok(())
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+/// Verify that `dir` is a real directory (not a symlink), owned by the current effective UID,
+/// and has no group/other permissions (`mode & 0o077 == 0`).
+pub(crate) fn verify_secure_cache_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != current_euid() {
+            return false;
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verify that a `.cwasm` cache entry is a regular file (not a symlink), owned by the current
+/// effective UID, and not group/world-accessible (`mode & 0o077 == 0`).
+pub(crate) fn is_secure_cwasm_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != current_euid() {
+            return false;
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return a verified per-user `0o700` `.cwasm` cache directory, or `None` if verification fails
+/// (caller must skip the disk cache and compile in-memory).
+pub(crate) fn secure_cwasm_cache_dir() -> Option<PathBuf> {
+    let dir = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        PathBuf::from(xdg.trim()).join("spock").join("dst-wasm-cache")
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        PathBuf::from(home.trim()).join(".cache").join("spock").join("dst-wasm-cache")
+    } else {
+        #[cfg(unix)]
+        {
+            std::env::temp_dir().join(format!("spock-dst-wasm-cache-{}", current_euid()))
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join("spock-dst-wasm-cache")
+        }
+    };
+
+    ensure_secure_cache_dir(&dir).then_some(dir)
+}
+
+pub(crate) fn ensure_secure_cache_dir(dir: &Path) -> bool {
+    if let Some(parent) = dir.parent()
+        && !parent.exists()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    if fs::symlink_metadata(dir).is_err() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            if builder.create(dir).is_err() {
+                // Another thread/process may have created it concurrently; verify below.
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::create_dir(dir);
+        }
+    }
+    verify_secure_cache_dir(dir)
+}
+
+pub(crate) fn write_cwasm_cache_atomic(dir: &Path, key: &str, bytes: &[u8]) -> Result<()> {
+    if !verify_secure_cache_dir(dir) {
+        bail!("refusing to write cwasm cache to unverified directory {}", dir.display());
+    }
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{key}.{}.{seq}.tmp", std::process::id()));
+    let cache_file = dir.join(format!("{key}.cwasm"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, bytes)?;
+    }
+
+    if let Err(e) = fs::rename(&tmp, &cache_file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Resolve `SPOCK_CWASM_FILE` ONLY when either:
+/// - `SPOCK_CWASM_SHA256` is set and matches `sha256(wasm_bytes)`, OR
+/// - `SPOCK_CWASM_SHA256` is unset and `allow_default_match` is `true` (target matches `default_wasm`).
+pub(crate) fn resolve_cwasm_env_file(
+    wasm_bytes: &[u8],
+    allow_default_match: bool,
+) -> Option<PathBuf> {
+    let cwasm_env = std::env::var("SPOCK_CWASM_FILE").ok()?;
+    let cwasm_trimmed = cwasm_env.trim();
+    if cwasm_trimmed.is_empty() {
+        return None;
+    }
+    let sha_env = std::env::var("SPOCK_CWASM_SHA256").ok();
+    let sha_trimmed = sha_env.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let authorized = match sha_trimmed {
+        Some(expected_sha) => sha256_hex(wasm_bytes).eq_ignore_ascii_case(expected_sha),
+        None => allow_default_match,
+    };
+    if !authorized {
+        return None;
+    }
+    let cwasm_path = PathBuf::from(cwasm_trimmed);
+    cwasm_path.is_file().then_some(cwasm_path)
+}
+
 /// Content-addressed `.cwasm` cache key incorporating the exact `.wasm` bytes,
 /// engine configuration tag, wasmtime precompile compatibility hash, host arch/OS,
 /// and `spock-dst-wasm` crate version (never relies on filename/size/mtime).
@@ -74,7 +289,7 @@ pub(crate) fn cwasm_cache_key(
     let compat_hash = compat_hasher.finish();
 
     let mut hasher = Sha256::new();
-    hasher.update(b"spock-dst-wasm-cwasm-v2\0");
+    hasher.update(b"spock-dst-wasm-cwasm-v3\0");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\0");
     hasher.update(std::env::consts::ARCH.as_bytes());
@@ -95,46 +310,46 @@ pub(crate) fn cwasm_cache_key(
     hex
 }
 
-/// Load a pre-compiled `.cwasm` cache (from `SPOCK_CWASM_FILE` synced from R2, or
-/// content-addressed temp cache), or compile once with Cranelift and save `.cwasm`.
-fn load_or_compile_module(engine: &Engine, wasm_path: &Path) -> Result<(Module, bool)> {
-    if let Ok(cwasm_env) = std::env::var("SPOCK_CWASM_FILE")
-        && !cwasm_env.trim().is_empty()
-    {
-        let cwasm_path = PathBuf::from(cwasm_env.trim());
-        if cwasm_path.is_file() {
-            // SAFETY: `.cwasm` was produced by this exact `spock-dst-wasm` / wasmtime version.
-            if let Ok(module) = unsafe { Module::deserialize_file(engine, &cwasm_path) } {
-                return Ok((module, true));
-            }
+/// Load a pre-compiled `.cwasm` cache (from verified `SPOCK_CWASM_FILE`, or per-user
+/// `0o700` content-addressed cache), or compile once with Cranelift and save `.cwasm`.
+fn load_or_compile_module(
+    engine: &Engine,
+    wasm_path: &Path,
+    allow_cwasm_env: bool,
+) -> Result<(Module, Vec<u8>, bool)> {
+    let wasm_bytes =
+        fs::read(wasm_path).with_context(|| format!("failed to read {}", wasm_path.display()))?;
+
+    if let Some(cwasm_path) = resolve_cwasm_env_file(&wasm_bytes, allow_cwasm_env) {
+        // SAFETY: `.cwasm` was explicitly provided via `SPOCK_CWASM_FILE` and verified against
+        // target module identity (`default_wasm` or `SPOCK_CWASM_SHA256`).
+        if let Ok(module) = unsafe { Module::deserialize_file(engine, &cwasm_path) } {
+            return Ok((module, wasm_bytes, true));
         }
     }
 
-    let wasm_bytes =
-        fs::read(wasm_path).with_context(|| format!("failed to read {}", wasm_path.display()))?;
-    let key = cwasm_cache_key(engine, &wasm_bytes, "p1:consume_fuel=true");
+    let key = cwasm_cache_key(engine, &wasm_bytes, P1_CWASM_CONFIG_TAG);
+    let cache_dir = secure_cwasm_cache_dir();
 
-    let cache_dir = std::env::temp_dir().join("spock-dst-wasm-cache");
-    let cache_file = cache_dir.join(format!("{key}.cwasm"));
-
-    if cache_file.exists() {
-        // SAFETY: cache file is keyed by SHA-256 of wasm bytes, engine config, target, and wasmtime compat hash.
-        if let Ok(module) = unsafe { Module::deserialize_file(engine, &cache_file) } {
-            return Ok((module, true));
+    if let Some(ref dir) = cache_dir {
+        let cache_file = dir.join(format!("{key}.cwasm"));
+        if is_secure_cwasm_file(&cache_file) {
+            // SAFETY: cache dir is verified per-user 0o700 non-symlink owned by euid, and file is
+            // keyed by SHA-256 of wasm bytes, engine config, target, and wasmtime compat hash.
+            if let Ok(module) = unsafe { Module::deserialize_file(engine, &cache_file) } {
+                return Ok((module, wasm_bytes, true));
+            }
         }
     }
 
     let module = Module::new(engine, &wasm_bytes)
         .with_context(|| format!("failed to compile {}", wasm_path.display()))?;
-    if fs::create_dir_all(&cache_dir).is_ok()
+    if let Some(ref dir) = cache_dir
         && let Ok(bytes) = module.serialize()
     {
-        let tmp = cache_dir.join(format!("{key}.{}.tmp", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, &cache_file);
-        }
+        let _ = write_cwasm_cache_atomic(dir, &key, &bytes);
     }
-    Ok((module, false))
+    Ok((module, wasm_bytes, false))
 }
 
 /// SplitMix64 deterministic PRNG — zero OS entropy.
@@ -196,6 +411,7 @@ pub(crate) struct SandboxState {
     pub(crate) sqlite_dev: SqliteDev,
     pub(crate) ctl: CtlState,
     pub(crate) warm_ctrl: Option<WarmCtrl>,
+    pub(crate) limits: StoreLimits,
 }
 
 impl SandboxState {
@@ -219,10 +435,14 @@ impl SandboxState {
             "TMPDIR=/tmp".to_owned(),
         ];
 
+        let virtual_ns = 1_000_000_000u64;
+        let sqlite_dev = SqliteDev::new_seeded(seed);
+        sqlite_dev.set_wall_ns(VIRTUAL_EPOCH_NS.saturating_add(virtual_ns));
+
         Self {
             rng: SplitMix64::new(seed),
             // Non-zero deterministic monotonic start (Go's runtime panics if nanotime() == 0).
-            virtual_ns: 1_000_000_000,
+            virtual_ns,
             wall_offset_ns: 0,
             args,
             envs,
@@ -232,9 +452,10 @@ impl SandboxState {
             random_bytes: 0,
             vfs,
             net: VirtualNet::from_faults(faults),
-            sqlite_dev: SqliteDev::new(),
+            sqlite_dev,
             ctl: CtlState::new(),
             warm_ctrl: None,
+            limits: build_store_limits(),
         }
     }
 
@@ -247,11 +468,12 @@ impl SandboxState {
         extra_args: &[String],
         vfs: VirtualFs,
         virtual_ns: u64,
+        wall_offset_ns: i64,
         net: VirtualNet,
     ) {
         self.rng = SplitMix64::new(seed);
         self.virtual_ns = virtual_ns;
-        self.wall_offset_ns = 0;
+        self.wall_offset_ns = wall_offset_ns;
         self.args.clear();
         self.args.push("spock-dst-wasm".to_owned());
         self.args.extend(extra_args.iter().cloned());
@@ -260,6 +482,8 @@ impl SandboxState {
             format!("SPOCK_SEED={seed}"),
             format!("SPOCK_STEPS={steps}"),
             format!("SPOCK_FAULTS={faults_json}"),
+            "HOME=/".to_owned(),
+            "TMPDIR=/tmp".to_owned(),
         ];
         self.stdout.clear();
         self.stderr.clear();
@@ -267,7 +491,8 @@ impl SandboxState {
         self.random_bytes = 0;
         self.vfs = vfs;
         self.net = net;
-        self.sqlite_dev = SqliteDev::new();
+        self.sqlite_dev = SqliteDev::new_seeded(seed);
+        self.sqlite_dev.set_wall_ns(self.wall_now_ns());
         self.ctl = CtlState::new();
     }
 
@@ -340,14 +565,60 @@ fn read_str(mem: &[u8], ptr: u32, len: u32) -> Result<String> {
 
 fn write_filestat(mem: &mut [u8], ptr: u32, filetype: u8, size: u64, mtime_ns: u64) -> Result<()> {
     let start = ptr as usize;
-    mem.get_mut(start..start + 64).context("filestat oob")?.fill(0);
+    let end = start.checked_add(64).context("filestat overflow")?;
+    mem.get_mut(start..end).context("filestat oob")?.fill(0);
     mem[start + 16] = filetype;
-    write_u64(mem, ptr + 24, 1)?; // nlink = 1
-    write_u64(mem, ptr + 32, size)?;
-    write_u64(mem, ptr + 40, mtime_ns)?;
-    write_u64(mem, ptr + 48, mtime_ns)?;
-    write_u64(mem, ptr + 56, mtime_ns)?;
+    write_u64(mem, ptr.checked_add(24).context("filestat ptr overflow")?, 1)?; // nlink = 1
+    write_u64(mem, ptr.checked_add(32).context("filestat ptr overflow")?, size)?;
+    write_u64(mem, ptr.checked_add(40).context("filestat ptr overflow")?, mtime_ns)?;
+    write_u64(mem, ptr.checked_add(48).context("filestat ptr overflow")?, mtime_ns)?;
+    write_u64(mem, ptr.checked_add(56).context("filestat ptr overflow")?, mtime_ns)?;
     Ok(())
+}
+
+struct ValidatedIovs {
+    iovs: Vec<(usize, usize)>,
+    total: usize,
+}
+
+/// Validate a WASI iovec array against `mem` bounds and caps BEFORE allocating any host buffers.
+fn validate_iovs(
+    data: &[u8],
+    iovs_ptr: u32,
+    iovs_len: u32,
+    op: &'static str,
+) -> Result<std::result::Result<ValidatedIovs, i32>> {
+    if iovs_len > MAX_IOVS {
+        return Ok(Err(EINVAL));
+    }
+    let mut iovs = Vec::with_capacity(iovs_len as usize);
+    let mut total = 0usize;
+    let mem_len = data.len();
+    for i in 0..iovs_len {
+        let off = i.checked_mul(8).with_context(|| format!("{op} iov index overflow"))?;
+        let base = iovs_ptr.checked_add(off).with_context(|| format!("{op} iov ptr overflow"))?;
+        let len_ptr = base.checked_add(4).with_context(|| format!("{op} iov len ptr overflow"))?;
+        let ptr = read_u32(data, base)? as usize;
+        let len = read_u32(data, len_ptr)? as usize;
+        let end = ptr.checked_add(len).with_context(|| format!("{op} slice overflow"))?;
+        if end > mem_len {
+            bail!("{op} slice out of bounds");
+        }
+        total = total.checked_add(len).with_context(|| format!("{op} total overflow"))?;
+        if total > MAX_IO_BYTES {
+            return Ok(Err(EINVAL));
+        }
+        iovs.push((ptr, len));
+    }
+    Ok(Ok(ValidatedIovs { iovs, total }))
+}
+
+fn append_capped_stdio(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let avail = MAX_STDIO_BYTES.saturating_sub(buf.len());
+    if avail > 0 {
+        let take = bytes.len().min(avail);
+        buf.extend_from_slice(&bytes[..take]);
+    }
 }
 
 fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> {
@@ -358,8 +629,16 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         WASI,
         "args_sizes_get",
         |mut caller: Caller<'_, SandboxState>, argc_ptr: u32, buf_size_ptr: u32| -> Result<i32> {
-            let argc = caller.data().args.len() as u32;
-            let buf_size: u32 = caller.data().args.iter().map(|s| (s.len() + 1) as u32).sum();
+            let argc = u32::try_from(caller.data().args.len()).context("args count overflow")?;
+            let buf_size: u32 = caller
+                .data()
+                .args
+                .iter()
+                .try_fold(0u32, |acc, s| {
+                    let len = u32::try_from(s.len().checked_add(1)?).ok()?;
+                    acc.checked_add(len)
+                })
+                .context("args buf_size overflow")?;
             let mem = get_memory(&mut caller)?;
             let data = mem.data_mut(&mut caller);
             write_u32(data, argc_ptr, argc)?;
@@ -379,13 +658,16 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             let mut buf_off = argv_buf_ptr;
             for arg in &args {
                 write_u32(data, ptr_off, buf_off)?;
-                ptr_off += 4;
+                ptr_off = ptr_off.checked_add(4).context("args_get ptr overflow")?;
                 let bytes = arg.as_bytes();
                 let start = buf_off as usize;
-                let end = start + bytes.len();
+                let end = start.checked_add(bytes.len()).context("args_get end overflow")?;
                 data.get_mut(start..end).context("args_get oob")?.copy_from_slice(bytes);
                 *data.get_mut(end).context("args_get nul oob")? = 0;
-                buf_off += (bytes.len() + 1) as u32;
+                let step =
+                    u32::try_from(bytes.len().checked_add(1).context("args_get len overflow")?)
+                        .context("args_get step overflow")?;
+                buf_off = buf_off.checked_add(step).context("args_get buf overflow")?;
             }
             Ok(ESUCCESS)
         },
@@ -395,8 +677,16 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         WASI,
         "environ_sizes_get",
         |mut caller: Caller<'_, SandboxState>, count_ptr: u32, buf_size_ptr: u32| -> Result<i32> {
-            let count = caller.data().envs.len() as u32;
-            let buf_size: u32 = caller.data().envs.iter().map(|s| (s.len() + 1) as u32).sum();
+            let count = u32::try_from(caller.data().envs.len()).context("envs count overflow")?;
+            let buf_size: u32 = caller
+                .data()
+                .envs
+                .iter()
+                .try_fold(0u32, |acc, s| {
+                    let len = u32::try_from(s.len().checked_add(1)?).ok()?;
+                    acc.checked_add(len)
+                })
+                .context("envs buf_size overflow")?;
             let mem = get_memory(&mut caller)?;
             let data = mem.data_mut(&mut caller);
             write_u32(data, count_ptr, count)?;
@@ -416,13 +706,16 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             let mut buf_off = env_buf_ptr;
             for env in &envs {
                 write_u32(data, ptr_off, buf_off)?;
-                ptr_off += 4;
+                ptr_off = ptr_off.checked_add(4).context("environ_get ptr overflow")?;
                 let bytes = env.as_bytes();
                 let start = buf_off as usize;
-                let end = start + bytes.len();
+                let end = start.checked_add(bytes.len()).context("environ_get end overflow")?;
                 data.get_mut(start..end).context("environ_get oob")?.copy_from_slice(bytes);
                 *data.get_mut(end).context("environ_get nul oob")? = 0;
-                buf_off += (bytes.len() + 1) as u32;
+                let step =
+                    u32::try_from(bytes.len().checked_add(1).context("environ_get len overflow")?)
+                        .context("environ_get step overflow")?;
+                buf_off = buf_off.checked_add(step).context("environ_get buf overflow")?;
             }
             Ok(ESUCCESS)
         },
@@ -433,15 +726,16 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         WASI,
         "random_get",
         |mut caller: Caller<'_, SandboxState>, buf_ptr: u32, buf_len: u32| -> Result<i32> {
+            if buf_len as usize > MAX_IO_BYTES {
+                return Ok(EINVAL);
+            }
             let mem = get_memory(&mut caller)?;
-            let mut tmp = vec![0u8; buf_len as usize];
-            caller.data_mut().rng.fill_bytes(&mut tmp);
-            caller.data_mut().random_bytes =
-                caller.data().random_bytes.saturating_add(buf_len as u64);
-            let data = mem.data_mut(&mut caller);
             let start = buf_ptr as usize;
             let end = start.checked_add(buf_len as usize).context("random_get overflow")?;
-            data.get_mut(start..end).context("random_get oob")?.copy_from_slice(&tmp);
+            let (data, st) = mem.data_and_store_mut(&mut caller);
+            let dst = data.get_mut(start..end).context("random_get oob")?;
+            st.rng.fill_bytes(dst);
+            st.random_bytes = st.random_bytes.saturating_add(buf_len as u64);
             Ok(ESUCCESS)
         },
     )?;
@@ -485,7 +779,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          nsubscriptions: u32,
          nevents_ptr: u32|
          -> Result<i32> {
-            if nsubscriptions == 0 {
+            if nsubscriptions == 0 || nsubscriptions > MAX_POLL_SUBS {
                 return Ok(EINVAL);
             }
             let mem = get_memory(&mut caller)?;
@@ -495,19 +789,35 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             }
             let mut clock_subs = Vec::new();
             let cur_mono = caller.data().virtual_ns;
+            let cur_wall = caller.data().wall_now_ns();
             {
                 let data = mem.data(&caller);
                 for i in 0..nsubscriptions {
-                    let base = in_ptr + i * 48;
+                    let sub_off = i.checked_mul(48).context("poll sub index overflow")?;
+                    let base = in_ptr.checked_add(sub_off).context("poll in_ptr overflow")?;
                     let userdata = read_u64(data, base)?;
-                    let tag = *data.get((base + 8) as usize).context("poll tag oob")?;
+                    let tag_ptr = base.checked_add(8).context("poll tag ptr overflow")? as usize;
+                    let tag = *data.get(tag_ptr).context("poll tag oob")?;
                     if tag == EVENTTYPE_CLOCK {
-                        let clock_id = read_u32(data, base + 16)? as i32;
-                        let timeout = read_u64(data, base + 24)?;
-                        let flags = read_u16(data, base + 40)?;
+                        let clock_id = read_u32(
+                            data,
+                            base.checked_add(16).context("poll clock_id ptr overflow")?,
+                        )? as i32;
+                        if caller.data().clock_now(clock_id).is_none() {
+                            return Ok(EINVAL);
+                        }
+                        let timeout = read_u64(
+                            data,
+                            base.checked_add(24).context("poll timeout ptr overflow")?,
+                        )?;
+                        let flags = read_u16(
+                            data,
+                            base.checked_add(40).context("poll flags ptr overflow")?,
+                        )?;
                         let deadline_mono_ns = if (flags & SUBCLOCKFLAGS_ABSTIME) != 0 {
                             if clock_id == CLOCK_REALTIME {
-                                timeout.saturating_sub(VIRTUAL_EPOCH_NS)
+                                // Account for signed `wall_offset_ns` by measuring delta against `cur_wall`.
+                                cur_mono.saturating_add(timeout.saturating_sub(cur_wall))
                             } else {
                                 timeout
                             }
@@ -539,12 +849,14 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             let data = mem.data_mut(&mut caller);
             for sub in &clock_subs {
                 if sub.deadline_mono_ns <= now_mono {
-                    let ev_base = out_ptr + emitted * 32;
+                    let ev_off = emitted.checked_mul(32).context("poll event index overflow")?;
+                    let ev_base = out_ptr.checked_add(ev_off).context("poll out_ptr overflow")?;
                     write_u64(data, ev_base, sub.userdata)?;
-                    let start = (ev_base + 8) as usize;
-                    data.get_mut(start..start + 24).context("poll event oob")?.fill(0);
-                    *data.get_mut((ev_base + 10) as usize).context("poll event type oob")? =
-                        EVENTTYPE_CLOCK;
+                    let start = ev_base.checked_add(8).context("poll ev start overflow")? as usize;
+                    let end = start.checked_add(24).context("poll ev end overflow")?;
+                    data.get_mut(start..end).context("poll event oob")?.fill(0);
+                    let ty_ptr = ev_base.checked_add(10).context("poll ev type overflow")? as usize;
+                    *data.get_mut(ty_ptr).context("poll event type oob")? = EVENTTYPE_CLOCK;
                     emitted += 1;
                 }
             }
@@ -570,7 +882,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             let data = mem.data_mut(&mut caller);
             // prestat { tag: u8 = 0 (DIR), pad[3], pr_name_len: u32 = 1 ("/") }
             write_u32(data, prestat_ptr, 0)?;
-            write_u32(data, prestat_ptr + 4, 1)?;
+            write_u32(data, prestat_ptr.checked_add(4).context("prestat ptr overflow")?, 1)?;
             Ok(ESUCCESS)
         },
     )?;
@@ -653,29 +965,32 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          nwritten_ptr: u32|
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            let mut chunks = Vec::new();
-            {
+            let chunks = {
                 let data = mem.data(&caller);
-                for i in 0..iovs_len {
-                    let base = iovs_ptr + i * 8;
-                    let buf_ptr = read_u32(data, base)? as usize;
-                    let buf_len = read_u32(data, base + 4)? as usize;
-                    let end = buf_ptr.checked_add(buf_len).context("fd_write overflow")?;
-                    let slice = data.get(buf_ptr..end).context("fd_write oob")?;
-                    chunks.extend_from_slice(slice);
+                let ValidatedIovs { iovs, total } =
+                    match validate_iovs(data, iovs_ptr, iovs_len, "fd_write")? {
+                        Ok(v) => v,
+                        Err(errno) => return Ok(errno),
+                    };
+                let mut buf = Vec::with_capacity(total);
+                for (ptr, len) in iovs {
+                    buf.extend_from_slice(&data[ptr..ptr + len]);
                 }
-            }
+                buf
+            };
             if fd == 1 {
-                caller.data_mut().stdout.extend_from_slice(&chunks);
+                append_capped_stdio(&mut caller.data_mut().stdout, &chunks);
                 write_u32(mem.data_mut(&mut caller), nwritten_ptr, chunks.len() as u32)?;
                 return Ok(ESUCCESS);
             }
             if fd == 2 {
-                caller.data_mut().stderr.extend_from_slice(&chunks);
+                append_capped_stdio(&mut caller.data_mut().stderr, &chunks);
                 write_u32(mem.data_mut(&mut caller), nwritten_ptr, chunks.len() as u32)?;
                 return Ok(ESUCCESS);
             }
             if fd == SQLITE_DEV_FD {
+                let wall_now = caller.data().wall_now_ns();
+                caller.data().sqlite_dev.set_wall_ns(wall_now);
                 let n = caller.data_mut().sqlite_dev.write(&chunks);
                 write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
                 return Ok(ESUCCESS);
@@ -727,18 +1042,31 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                 return Ok(EINVAL);
             }
             let mem = get_memory(&mut caller)?;
-            let mut chunks = Vec::new();
-            {
+            let chunks = {
                 let data = mem.data(&caller);
-                for i in 0..iovs_len {
-                    let base = iovs_ptr + i * 8;
-                    let buf_ptr = read_u32(data, base)? as usize;
-                    let buf_len = read_u32(data, base + 4)? as usize;
-                    let end = buf_ptr.checked_add(buf_len).context("fd_pwrite overflow")?;
-                    chunks.extend_from_slice(data.get(buf_ptr..end).context("fd_pwrite oob")?);
+                let ValidatedIovs { iovs, total } =
+                    match validate_iovs(data, iovs_ptr, iovs_len, "fd_pwrite")? {
+                        Ok(v) => v,
+                        Err(errno) => return Ok(errno),
+                    };
+                let mut buf = Vec::with_capacity(total);
+                for (ptr, len) in iovs {
+                    buf.extend_from_slice(&data[ptr..ptr + len]);
                 }
-            }
+                buf
+            };
             let now = caller.data().wall_now_ns();
+            let chaos_pct = caller.data().vfs.chaos_write_err_pct;
+            if chaos_pct > 0 && (caller.data_mut().rng.next_u64() % 100) < u64::from(chaos_pct) {
+                caller.data_mut().vfs.ioerr_count += 1;
+                let at_ms = now / 1_000_000;
+                caller.data_mut().ctl.record(
+                    "vfs",
+                    at_ms,
+                    json!({ "op": "pwrite_chaos_eio", "fd": fd }),
+                );
+                return Ok(EIO);
+            }
             match caller.data_mut().vfs.fd_pwrite(fd, offset as u64, &chunks, now) {
                 Ok(n) => {
                     write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
@@ -763,52 +1091,90 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                 write_u32(mem.data_mut(&mut caller), nread_ptr, 0)?;
                 return Ok(ESUCCESS);
             }
-            let mut iovs = Vec::with_capacity(iovs_len as usize);
-            let mut total_cap = 0usize;
-            {
+            let ValidatedIovs { iovs, .. } = {
                 let data = mem.data(&caller);
-                for i in 0..iovs_len {
-                    let base = iovs_ptr + i * 8;
-                    let ptr = read_u32(data, base)? as usize;
-                    let len = read_u32(data, base + 4)? as usize;
-                    iovs.push((ptr, len));
-                    total_cap = total_cap.saturating_add(len);
+                match validate_iovs(data, iovs_ptr, iovs_len, "fd_read")? {
+                    Ok(v) => v,
+                    Err(errno) => return Ok(errno),
                 }
-            }
-            let mut buf = vec![0u8; total_cap];
-            let read_res = if fd == SQLITE_DEV_FD {
-                Ok(caller.data_mut().sqlite_dev.read(&mut buf))
-            } else if fd == WARM_DEV_FD {
-                let fuel = caller.get_fuel().unwrap_or(0);
-                let (n, refill) = warm_read(caller.data_mut(), fuel, &mut buf)?;
-                if refill {
-                    let _ = caller.set_fuel(DEFAULT_FUEL_LIMIT);
-                }
-                Ok(n)
-            } else if fd == CTL_DEV_FD {
-                Ok(ctl_read(caller.data_mut(), &mut buf))
-            } else {
-                caller.data_mut().vfs.fd_read(fd, &mut buf)
             };
-            match read_res {
-                Ok(n) => {
-                    let data = mem.data_mut(&mut caller);
-                    let mut off = 0usize;
+
+            let fuel = if fd == WARM_DEV_FD { caller.get_fuel().unwrap_or(0) } else { 0 };
+            let mut refill_fuel = false;
+            let mut total_read = 0usize;
+
+            {
+                let (data, st) = mem.data_and_store_mut(&mut caller);
+                if fd == SQLITE_DEV_FD {
                     for (ptr, len) in iovs {
-                        if off >= n {
+                        if len == 0 {
+                            continue;
+                        }
+                        let n = st.sqlite_dev.read(&mut data[ptr..ptr + len]);
+                        total_read += n;
+                        if n < len {
                             break;
                         }
-                        let take = (n - off).min(len);
-                        data.get_mut(ptr..ptr + take)
-                            .context("fd_read oob")?
-                            .copy_from_slice(&buf[off..off + take]);
-                        off += take;
                     }
-                    write_u32(data, nread_ptr, n as u32)?;
-                    Ok(ESUCCESS)
+                } else if fd == WARM_DEV_FD {
+                    for (ptr, len) in iovs {
+                        if len == 0 {
+                            continue;
+                        }
+                        let (n, refill) = warm_read(st, fuel, &mut data[ptr..ptr + len])?;
+                        if refill {
+                            refill_fuel = true;
+                        }
+                        total_read += n;
+                        // Serve only one seed line per `fd_read`; stop once bytes are delivered or EOF.
+                        if n < len || total_read > 0 {
+                            break;
+                        }
+                    }
+                } else if fd == CTL_DEV_FD {
+                    for (ptr, len) in iovs {
+                        if len == 0 {
+                            continue;
+                        }
+                        let n = ctl_read(st, &mut data[ptr..ptr + len]);
+                        total_read += n;
+                        if n < len {
+                            break;
+                        }
+                    }
+                } else if iovs.iter().all(|&(_, len)| len == 0) {
+                    // Still validate fd (EBADF / EISDIR) on zero-byte reads.
+                    if let Err(errno) = st.vfs.fd_read(fd, &mut []) {
+                        return Ok(errno);
+                    }
+                } else {
+                    for (ptr, len) in iovs {
+                        if len == 0 {
+                            continue;
+                        }
+                        match st.vfs.fd_read(fd, &mut data[ptr..ptr + len]) {
+                            Ok(n) => {
+                                total_read += n;
+                                if n < len {
+                                    break;
+                                }
+                            }
+                            Err(errno) => {
+                                if total_read == 0 {
+                                    return Ok(errno);
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
-                Err(errno) => Ok(errno),
+                write_u32(data, nread_ptr, total_read as u32)?;
             }
+
+            if refill_fuel {
+                let _ = caller.set_fuel(DEFAULT_FUEL_LIMIT);
+            }
+            Ok(ESUCCESS)
         },
     )?;
 
@@ -826,38 +1192,44 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                 return Ok(EINVAL);
             }
             let mem = get_memory(&mut caller)?;
-            let mut iovs = Vec::with_capacity(iovs_len as usize);
-            let mut total_cap = 0usize;
-            {
+            let ValidatedIovs { iovs, .. } = {
                 let data = mem.data(&caller);
-                for i in 0..iovs_len {
-                    let base = iovs_ptr + i * 8;
-                    let ptr = read_u32(data, base)? as usize;
-                    let len = read_u32(data, base + 4)? as usize;
-                    iovs.push((ptr, len));
-                    total_cap = total_cap.saturating_add(len);
+                match validate_iovs(data, iovs_ptr, iovs_len, "fd_pread")? {
+                    Ok(v) => v,
+                    Err(errno) => return Ok(errno),
                 }
-            }
-            let mut buf = vec![0u8; total_cap];
-            match caller.data().vfs.fd_pread(fd, offset as u64, &mut buf) {
-                Ok(n) => {
-                    let data = mem.data_mut(&mut caller);
-                    let mut off = 0usize;
-                    for (ptr, len) in iovs {
-                        if off >= n {
+            };
+            let (data, st) = mem.data_and_store_mut(&mut caller);
+            let mut cur_off = offset as u64;
+            let mut total_read = 0usize;
+            if iovs.iter().all(|&(_, len)| len == 0) {
+                if let Err(errno) = st.vfs.fd_pread(fd, cur_off, &mut []) {
+                    return Ok(errno);
+                }
+            } else {
+                for (ptr, len) in iovs {
+                    if len == 0 {
+                        continue;
+                    }
+                    match st.vfs.fd_pread(fd, cur_off, &mut data[ptr..ptr + len]) {
+                        Ok(n) => {
+                            total_read += n;
+                            cur_off = cur_off.saturating_add(n as u64);
+                            if n < len {
+                                break;
+                            }
+                        }
+                        Err(errno) => {
+                            if total_read == 0 {
+                                return Ok(errno);
+                            }
                             break;
                         }
-                        let take = (n - off).min(len);
-                        data.get_mut(ptr..ptr + take)
-                            .context("fd_pread oob")?
-                            .copy_from_slice(&buf[off..off + take]);
-                        off += take;
                     }
-                    write_u32(data, nread_ptr, n as u32)?;
-                    Ok(ESUCCESS)
                 }
-                Err(errno) => Ok(errno),
             }
+            write_u32(data, nread_ptr, total_read as u32)?;
+            Ok(ESUCCESS)
         },
     )?;
 
@@ -957,10 +1329,19 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             };
             let data = mem.data_mut(&mut caller);
             let start = stat_ptr as usize;
-            data.get_mut(start..start + 24).context("fd_fdstat_get oob")?.fill(0);
+            let end = start.checked_add(24).context("fd_fdstat_get overflow")?;
+            data.get_mut(start..end).context("fd_fdstat_get oob")?.fill(0);
             data[start] = ft;
-            write_u64(data, stat_ptr + 8, rights)?;
-            write_u64(data, stat_ptr + 16, rights)?;
+            write_u64(
+                data,
+                stat_ptr.checked_add(8).context("fd_fdstat_get ptr overflow")?,
+                rights,
+            )?;
+            write_u64(
+                data,
+                stat_ptr.checked_add(16).context("fd_fdstat_get ptr overflow")?,
+                rights,
+            )?;
             Ok(ESUCCESS)
         },
     )?;
@@ -1121,8 +1502,10 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                 if take == 0 {
                     break;
                 }
-                let dst_start = buf_ptr as usize + written;
-                data.get_mut(dst_start..dst_start + take)
+                let dst_start =
+                    (buf_ptr as usize).checked_add(written).context("fd_readdir dst overflow")?;
+                let dst_end = dst_start.checked_add(take).context("fd_readdir end overflow")?;
+                data.get_mut(dst_start..dst_end)
                     .context("fd_readdir oob")?
                     .copy_from_slice(&rec[..take]);
                 written += take;
@@ -1268,11 +1651,17 @@ fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()
          len: u32|
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
+            let start = ptr as usize;
+            let end = start.checked_add(len as usize).context("net_send overflow")?;
             let payload = {
                 let data = mem.data(&caller);
-                let start = ptr as usize;
-                let end = start.checked_add(len as usize).context("net_send overflow")?;
-                data.get(start..end).context("net_send oob")?.to_vec()
+                let slice = data.get(start..end).context("net_send oob")?;
+                if slice.len() > net::MAX_NET_PACKET_BYTES {
+                    caller.data_mut().net.sent_count += 1;
+                    caller.data_mut().net.dropped_count += 1;
+                    return Ok(0);
+                }
+                slice.to_vec()
             };
             let st = caller.data_mut();
             let now = st.virtual_ns;
@@ -1302,9 +1691,8 @@ fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()
             write_u32(data, from_out_ptr, pkt.from)?;
             let take = pkt.payload.len().min(buf_cap as usize);
             let start = buf_ptr as usize;
-            data.get_mut(start..start + take)
-                .context("net_recv oob")?
-                .copy_from_slice(&pkt.payload[..take]);
+            let end = start.checked_add(take).context("net_recv overflow")?;
+            data.get_mut(start..end).context("net_recv oob")?.copy_from_slice(&pkt.payload[..take]);
             Ok(take as i32)
         },
     )?;
@@ -1344,9 +1732,8 @@ fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()
             };
             let data = mem.data_mut(&mut caller);
             let out_start = out32_ptr as usize;
-            data.get_mut(out_start..out_start + 32)
-                .context("sha256 out oob")?
-                .copy_from_slice(&digest);
+            let out_end = out_start.checked_add(32).context("sha256 out overflow")?;
+            data.get_mut(out_start..out_end).context("sha256 out oob")?.copy_from_slice(&digest);
             Ok(0)
         },
     )?;
@@ -1374,7 +1761,8 @@ fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()
             };
             let data = mem.data_mut(&mut caller);
             let out_start = out32_ptr as usize;
-            data.get_mut(out_start..out_start + 32).context("hmac out oob")?.copy_from_slice(&mac);
+            let out_end = out_start.checked_add(32).context("hmac out overflow")?;
+            data.get_mut(out_start..out_end).context("hmac out oob")?.copy_from_slice(&mac);
             Ok(0)
         },
     )?;
@@ -1388,6 +1776,9 @@ fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()
          out_ptr: u32,
          out_cap: u32|
          -> Result<i32> {
+            if in_len as usize > MAX_IO_BYTES {
+                return Ok(-2);
+            }
             let mem = get_memory(&mut caller)?;
             let compressed = {
                 let data = mem.data(&caller);
@@ -1400,7 +1791,9 @@ fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()
             }
             let data = mem.data_mut(&mut caller);
             let out_start = out_ptr as usize;
-            data.get_mut(out_start..out_start + compressed.len())
+            let out_end =
+                out_start.checked_add(compressed.len()).context("deflate out overflow")?;
+            data.get_mut(out_start..out_end)
                 .context("deflate out oob")?
                 .copy_from_slice(&compressed);
             Ok(compressed.len() as i32)
@@ -1416,13 +1809,20 @@ fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()
          out_ptr: u32,
          out_cap: u32|
          -> Result<i32> {
+            if in_len as usize > MAX_IO_BYTES {
+                return Ok(-2);
+            }
             let mem = get_memory(&mut caller)?;
             let inflated = {
                 let data = mem.data(&caller);
                 let start = in_ptr as usize;
                 let end = start.checked_add(in_len as usize).context("inflate overflow")?;
-                match crypto::inflate(data.get(start..end).context("inflate oob")?) {
+                let out_start = out_ptr as usize;
+                let max_mem_avail = data.len().saturating_sub(out_start);
+                let cap = (out_cap as usize).min(max_mem_avail).min(MAX_IO_BYTES);
+                match crypto::inflate(data.get(start..end).context("inflate oob")?, cap) {
                     Ok(v) => v,
+                    Err(e) if e.kind() == io::ErrorKind::WriteZero => return Ok(-1),
                     Err(_) => return Ok(-2),
                 }
             };
@@ -1431,9 +1831,8 @@ fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()
             }
             let data = mem.data_mut(&mut caller);
             let out_start = out_ptr as usize;
-            data.get_mut(out_start..out_start + inflated.len())
-                .context("inflate out oob")?
-                .copy_from_slice(&inflated);
+            let out_end = out_start.checked_add(inflated.len()).context("inflate out overflow")?;
+            data.get_mut(out_start..out_end).context("inflate out oob")?.copy_from_slice(&inflated);
             Ok(inflated.len() as i32)
         },
     )?;
@@ -1453,9 +1852,29 @@ pub(crate) struct RunOutput {
 
 struct HostFlags {
     vfs: VirtualFs,
+    vfs_loaded: bool,
     preopen_dirs: Vec<(PathBuf, String)>,
     warm: bool,
     guest_args: Vec<String>,
+}
+
+impl HostFlags {
+    /// Lazily preload `VirtualFs` from `preopen_dirs` if preload was initially skipped
+    /// (for example when `default_wasm` was a WASI P2 component and a later request runs a P1 `entry`).
+    fn ensure_vfs_loaded(&mut self) -> Result<()> {
+        if self.vfs_loaded {
+            return Ok(());
+        }
+        for (host_dir, guest_dir) in &self.preopen_dirs {
+            self.vfs.mount_host_dir(host_dir, guest_dir)?;
+        }
+        if !self.preopen_dirs.is_empty() {
+            let _ = self.vfs.create_dir(ROOT_FD, "/tmp", VIRTUAL_EPOCH_NS);
+            self.vfs.sync_all();
+        }
+        self.vfs_loaded = true;
+        Ok(())
+    }
 }
 
 /// Extract host-side `--vfs-dir=<path>`, `--vfs-mount=<host>:<guest>`, and `--warm` flags from argv,
@@ -1516,13 +1935,16 @@ fn parse_host_flags(raw_args: &[String], skip_vfs_preload: bool) -> Result<HostF
         i += 1;
     }
 
-    if has_mounts && !skip_vfs_preload {
+    let vfs_loaded = if has_mounts && !skip_vfs_preload {
         // Ensure `/tmp` exists for interpreters like Ruby/Python/Rails.
-        let _ = vfs.create_dir(ROOT_FD, "/tmp", 1_735_689_600_000_000_000);
+        let _ = vfs.create_dir(ROOT_FD, "/tmp", VIRTUAL_EPOCH_NS);
         vfs.sync_all();
-    }
+        true
+    } else {
+        !has_mounts
+    };
 
-    Ok(HostFlags { vfs, preopen_dirs, warm, guest_args })
+    Ok(HostFlags { vfs, vfs_loaded, preopen_dirs, warm, guest_args })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1537,7 +1959,7 @@ fn run_seed_fresh(
 ) -> Result<RunOutput> {
     let state = SandboxState::new(seed, steps, faults, extra_args, base_vfs.clone());
     let mut store = Store::new(engine, state);
-    store.set_fuel(DEFAULT_FUEL_LIMIT)?;
+    configure_p1_store(&mut store)?;
 
     let instance = instance_pre.instantiate(&mut store)?;
     let start = instance
@@ -1570,13 +1992,14 @@ fn run_seed_fresh(
 }
 
 enum CachedRunner {
-    Fresh(InstancePre<SandboxState>),
+    Fresh { pre: InstancePre<SandboxState>, wasm_sha256: String },
     Snapshot(Box<SnapshotRunner>),
     Warm(Box<WarmRunner>),
     Component(Box<ComponentRunner>),
 }
 
 impl CachedRunner {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         engine: &Engine,
         linker: &Linker<SandboxState>,
@@ -1585,12 +2008,15 @@ impl CachedRunner {
         base_vfs: &VirtualFs,
         preopen_dirs: &[(PathBuf, String)],
         warm: bool,
+        allow_cwasm_env: bool,
     ) -> Result<(Self, bool)> {
         if is_wasm_component(wasm_path) {
-            let (runner, cache_hit) = ComponentRunner::open(wasm_path, preopen_dirs.to_vec())?;
+            let (runner, cache_hit) =
+                ComponentRunner::open(wasm_path, preopen_dirs.to_vec(), allow_cwasm_env)?;
             return Ok((Self::Component(Box::new(runner)), cache_hit));
         }
-        let (module, cache_hit) = load_or_compile_module(engine, wasm_path)?;
+        let (module, wasm_bytes, cache_hit) =
+            load_or_compile_module(engine, wasm_path, allow_cwasm_env)?;
         if warm {
             let runner = WarmRunner::spawn(
                 engine.clone(),
@@ -1600,13 +2026,18 @@ impl CachedRunner {
                 base_vfs.clone(),
             )?;
             Ok((Self::Warm(Box::new(runner)), cache_hit))
-        } else if let Some(snap) =
-            SnapshotRunner::try_new(engine, linker, &module, extra_args, base_vfs)?
-        {
+        } else if let Some(snap) = SnapshotRunner::try_new_with_bytes(
+            engine,
+            linker,
+            &module,
+            Some(&wasm_bytes),
+            extra_args,
+            base_vfs,
+        )? {
             Ok((Self::Snapshot(Box::new(snap)), cache_hit))
         } else {
             let instance_pre = linker.instantiate_pre(&module)?;
-            Ok((Self::Fresh(instance_pre), cache_hit))
+            Ok((Self::Fresh { pre: instance_pre, wasm_sha256: sha256_hex(&wasm_bytes) }, cache_hit))
         }
     }
 
@@ -1622,12 +2053,49 @@ impl CachedRunner {
         base_vfs: &VirtualFs,
     ) -> Result<RunOutput> {
         match self {
-            Self::Fresh(pre) => {
+            Self::Fresh { pre, .. } => {
                 run_seed_fresh(engine, pre, seed, steps, faults, extra_args, base_vfs)
             }
             Self::Snapshot(s) => s.run_seed(seed, steps, faults, extra_args),
             Self::Warm(w) => w.run_seed(seed, steps, faults),
             Self::Component(c) => c.run_seed(seed, steps, faults, extra_args),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_seed_with_loaded_snapshot(
+        &mut self,
+        engine: &Engine,
+        linker: &Linker<SandboxState>,
+        seed: u64,
+        steps: u64,
+        faults: &BTreeMap<String, Value>,
+        extra_args: &[String],
+        base_vfs: &VirtualFs,
+        snapshot: &LoadedSnapshot,
+    ) -> Result<RunOutput> {
+        match self {
+            Self::Fresh { pre, wasm_sha256 } => run_seed_with_snapshot(
+                engine,
+                linker,
+                pre.module(),
+                Some(wasm_sha256.as_str()),
+                seed,
+                steps,
+                faults,
+                extra_args,
+                base_vfs,
+                snapshot,
+            ),
+            Self::Snapshot(_) => bail!(
+                "SPOCK_WASI_SNAPSHOT is not supported with post-boot SnapshotRunner (`spock_run`) modules"
+            ),
+            Self::Warm(_) => {
+                bail!("SPOCK_WASI_SNAPSHOT is not supported with `--warm` runner mode")
+            }
+            Self::Component(_) => {
+                bail!("SPOCK_WASI_SNAPSHOT is not supported with WASI Preview 2 component modules")
+            }
         }
     }
 }
@@ -1644,6 +2112,8 @@ struct WasiSnapshotMeta {
     memory_pages: u64,
     memory_bytes: usize,
     prefix_ndjson: String,
+    #[serde(default)]
+    wasm_sha256: Option<String>,
 }
 
 struct LoadedSnapshot {
@@ -1672,12 +2142,30 @@ fn load_snapshot_file(path: &Path) -> Result<LoadedSnapshot> {
         bail!("invalid snapshot header in {}", path.display());
     }
     let meta_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-    if raw.len() < 12 + meta_len {
+    let mem_start = 12usize.checked_add(meta_len).context("snapshot metadata length overflow")?;
+    if raw.len() < mem_start {
         bail!("truncated snapshot metadata in {}", path.display());
     }
-    let meta: WasiSnapshotMeta = serde_json::from_slice(&raw[12..12 + meta_len])
-        .context("failed decoding snapshot metadata")?;
-    let memory = raw[12 + meta_len..].to_vec();
+    let meta: WasiSnapshotMeta =
+        serde_json::from_slice(&raw[12..mem_start]).context("failed decoding snapshot metadata")?;
+    if meta.version != 1 {
+        bail!("unsupported snapshot version {} (expected 1)", meta.version);
+    }
+    if meta.memory_pages > MAX_SNAPSHOT_PAGES {
+        bail!("snapshot memory_pages {} exceeds maximum ({MAX_SNAPSHOT_PAGES})", meta.memory_pages);
+    }
+    let expected_bytes = meta
+        .memory_pages
+        .checked_mul(65_536)
+        .context("snapshot memory_pages byte calculation overflow")?;
+    if expected_bytes != meta.memory_bytes as u64 {
+        bail!(
+            "snapshot memory_pages ({}) * 65536 ({expected_bytes}) != memory_bytes ({})",
+            meta.memory_pages,
+            meta.memory_bytes
+        );
+    }
+    let memory = raw[mem_start..].to_vec();
     if memory.len() != meta.memory_bytes {
         bail!(
             "snapshot memory size mismatch: header={} actual={}",
@@ -1693,6 +2181,7 @@ fn run_seed_with_snapshot(
     engine: &Engine,
     linker: &Linker<SandboxState>,
     module: &Module,
+    expected_wasm_sha256: Option<&str>,
     seed: u64,
     steps: u64,
     faults: &BTreeMap<String, Value>,
@@ -1700,6 +2189,13 @@ fn run_seed_with_snapshot(
     base_vfs: &VirtualFs,
     snapshot: &LoadedSnapshot,
 ) -> Result<RunOutput> {
+    if let (Some(snap_sha), Some(actual_sha)) =
+        (snapshot.meta.wasm_sha256.as_deref(), expected_wasm_sha256)
+        && !snap_sha.eq_ignore_ascii_case(actual_sha)
+    {
+        bail!("snapshot wasm_sha256 mismatch: snapshot={snap_sha} module={actual_sha}");
+    }
+
     let mut state = SandboxState::new(seed, steps, faults, extra_args, base_vfs.clone());
     state.virtual_ns = snapshot.meta.virtual_ns;
     state.rng = SplitMix64::new(snapshot.meta.rng_state ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -1708,7 +2204,7 @@ fn run_seed_with_snapshot(
     state.envs.push(format!("SPOCK_BRANCH_SEED={seed}"));
 
     let mut store = Store::new(engine, state);
-    store.set_fuel(DEFAULT_FUEL_LIMIT)?;
+    configure_p1_store(&mut store)?;
 
     let instance = linker.instantiate(&mut store, module)?;
     if let Some(mem) = instance.get_memory(&mut store, "memory") {
@@ -1718,8 +2214,19 @@ fn run_seed_with_snapshot(
                 .context("failed growing linear memory to match snapshot")?;
         }
         let data = mem.data_mut(&mut store);
-        let copy_len = data.len().min(snapshot.memory.len());
-        data[..copy_len].copy_from_slice(&snapshot.memory[..copy_len]);
+        if data.len() != snapshot.memory.len() {
+            bail!(
+                "snapshot memory size mismatch: instance has {} bytes, snapshot has {} bytes",
+                data.len(),
+                snapshot.memory.len()
+            );
+        }
+        data.copy_from_slice(&snapshot.memory);
+    } else if !snapshot.memory.is_empty() {
+        bail!(
+            "snapshot contains {} memory bytes but module exports no `memory`",
+            snapshot.memory.len()
+        );
     }
 
     let entry_func =
@@ -1777,6 +2284,7 @@ fn capture_snapshot(
     engine: &Engine,
     linker: &Linker<SandboxState>,
     module: &Module,
+    wasm_sha256: Option<String>,
     out_path: &Path,
     seed: u64,
     steps: u64,
@@ -1786,7 +2294,7 @@ fn capture_snapshot(
     let faults = BTreeMap::new();
     let state = SandboxState::new(seed, steps, &faults, extra_args, base_vfs.clone());
     let mut store = Store::new(engine, state);
-    store.set_fuel(DEFAULT_FUEL_LIMIT)?;
+    configure_p1_store(&mut store)?;
 
     let instance = linker.instantiate(&mut store, module)?;
     let start = instance
@@ -1828,6 +2336,7 @@ fn capture_snapshot(
         memory_pages,
         memory_bytes: memory_bytes.len(),
         prefix_ndjson: String::from_utf8_lossy(&st.stdout).into_owned(),
+        wasm_sha256,
     };
     save_snapshot_file(out_path, &meta, &memory_bytes)?;
     Ok(meta)
@@ -1856,8 +2365,7 @@ pub fn run(argv: Vec<String>) -> Result<()> {
         return Ok(());
     }
 
-    let mut config = Config::new();
-    config.consume_fuel(true);
+    let config = build_p1_config();
     let engine = Engine::new(&config)?;
     let mut linker: Linker<SandboxState> = Linker::new(&engine);
     register_deterministic_wasi(&mut linker)?;
@@ -1901,11 +2409,12 @@ pub fn run(argv: Vec<String>) -> Result<()> {
         let seed: u64 = argv[3].parse().context("parse SEED")?;
         let steps: u64 = argv[4].parse().context("parse STEPS")?;
         let flags = parse_host_flags(&argv[5..], false)?;
-        let (module, _) = load_or_compile_module(&engine, &wasm_path)?;
+        let (module, wasm_bytes, _) = load_or_compile_module(&engine, &wasm_path, true)?;
         let meta = capture_snapshot(
             &engine,
             &linker,
             &module,
+            Some(sha256_hex(&wasm_bytes)),
             &out_path,
             seed,
             steps,
@@ -1948,12 +2457,13 @@ pub fn run(argv: Vec<String>) -> Result<()> {
             &flags.vfs,
             &flags.preopen_dirs,
             flags.warm,
+            true,
         )?;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         let (snapshot_mode, boot_fuel, snap_kb) = match &runner {
             CachedRunner::Snapshot(s) => (true, s.boot_fuel(), s.snapshot_bytes() / 1024),
             CachedRunner::Warm(_) => (true, 0, 0),
-            CachedRunner::Fresh(_) | CachedRunner::Component(_) => (false, 0, 0),
+            CachedRunner::Fresh { .. } | CachedRunner::Component(_) => (false, 0, 0),
         };
 
         let faults = BTreeMap::new();
@@ -2013,7 +2523,7 @@ pub fn run(argv: Vec<String>) -> Result<()> {
 
     // Persistent `spock test` (`mode = dst`) worker mode.
     let default_wasm = PathBuf::from(&argv[0]);
-    let flags = parse_host_flags(&argv[1..], is_wasm_component(&default_wasm))?;
+    let mut flags = parse_host_flags(&argv[1..], is_wasm_component(&default_wasm))?;
     let loaded_snapshot = match std::env::var("SPOCK_WASI_SNAPSHOT") {
         Ok(path) if !path.trim().is_empty() => Some(load_snapshot_file(Path::new(path.trim()))?),
         _ => None,
@@ -2039,6 +2549,18 @@ pub fn run(argv: Vec<String>) -> Result<()> {
 
         let wasm_path =
             req.entry.as_deref().map(PathBuf::from).unwrap_or_else(|| default_wasm.clone());
+        let is_default_wasm = wasm_path == default_wasm;
+        if !is_wasm_component(&wasm_path)
+            && let Err(e) = flags.ensure_vfs_loaded()
+        {
+            writeln!(
+                stdout,
+                "{}",
+                json!({ "__spock_error": format!("failed to preload VFS: {e:#}") })
+            )?;
+            stdout.flush()?;
+            continue;
+        }
         let runner = match &mut cached {
             Some((p, r)) if *p == wasm_path => r,
             _ => match CachedRunner::open(
@@ -2049,6 +2571,7 @@ pub fn run(argv: Vec<String>) -> Result<()> {
                 &flags.vfs,
                 &flags.preopen_dirs,
                 flags.warm,
+                is_default_wasm,
             ) {
                 Ok((r, _)) => {
                     cached = Some((wasm_path, r));
@@ -2066,30 +2589,28 @@ pub fn run(argv: Vec<String>) -> Result<()> {
             },
         };
 
-        let run_result =
-            if let (Some(snap), CachedRunner::Fresh(m)) = (loaded_snapshot.as_ref(), &*runner) {
-                run_seed_with_snapshot(
-                    &engine,
-                    &linker,
-                    m.module(),
-                    req.seed,
-                    req.steps,
-                    &req.faults,
-                    &flags.guest_args,
-                    &flags.vfs,
-                    snap,
-                )
-            } else {
-                runner.run_seed(
-                    &engine,
-                    &linker,
-                    req.seed,
-                    req.steps,
-                    &req.faults,
-                    &flags.guest_args,
-                    &flags.vfs,
-                )
-            };
+        let run_result = if let Some(snap) = loaded_snapshot.as_ref() {
+            runner.run_seed_with_loaded_snapshot(
+                &engine,
+                &linker,
+                req.seed,
+                req.steps,
+                &req.faults,
+                &flags.guest_args,
+                &flags.vfs,
+                snap,
+            )
+        } else {
+            runner.run_seed(
+                &engine,
+                &linker,
+                req.seed,
+                req.steps,
+                &req.faults,
+                &flags.guest_args,
+                &flags.vfs,
+            )
+        };
         match run_result {
             Ok(out) if out.exit_code == 0 => {
                 let _ = out.used_snapshot;
@@ -2123,29 +2644,69 @@ pub fn run(argv: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
 
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("spock-dst-wasm-test-{tag}-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).expect("create test temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn push_wasm_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        let mut len = payload.len();
+        loop {
+            let mut byte = (len & 0x7f) as u8;
+            len >>= 7;
+            if len != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+    }
+
     #[test]
     fn cwasm_cache_key_distinguishes_content_and_engine_config() {
-        let mut config = Config::new();
-        config.consume_fuel(true);
+        let config = build_p1_config();
         let engine = Engine::new(&config).expect("engine");
 
         let wasm_a = b"\0asm\x01\x00\x00\x00AAAA";
         let wasm_b = b"\0asm\x01\x00\x00\x00BBBB";
         assert_eq!(wasm_a.len(), wasm_b.len());
 
-        let key_a = cwasm_cache_key(&engine, wasm_a, "p1:consume_fuel=true");
-        let key_b = cwasm_cache_key(&engine, wasm_b, "p1:consume_fuel=true");
+        let key_a = cwasm_cache_key(&engine, wasm_a, P1_CWASM_CONFIG_TAG);
+        let key_b = cwasm_cache_key(&engine, wasm_b, P1_CWASM_CONFIG_TAG);
         let key_a_other_cfg = cwasm_cache_key(&engine, wasm_a, "p1:consume_fuel=false");
 
         assert_ne!(key_a, key_b, "same-size distinct wasm bytes must not collide");
         assert_ne!(key_a, key_a_other_cfg, "engine config change must change cache key");
-        assert_eq!(key_a, cwasm_cache_key(&engine, wasm_a, "p1:consume_fuel=true"));
+        assert_eq!(key_a, cwasm_cache_key(&engine, wasm_a, P1_CWASM_CONFIG_TAG));
     }
 
     #[test]
     fn snapshot_runner_resets_memory_size_after_growth_aba() {
-        let mut config = Config::new();
-        config.consume_fuel(true);
+        let config = build_p1_config();
         let engine = Engine::new(&config).expect("engine");
         let mut linker: Linker<SandboxState> = Linker::new(&engine);
         register_deterministic_wasi(&mut linker).expect("register wasi");
@@ -2155,14 +2716,8 @@ mod tests {
         // - imports `wasi_snapshot_preview1.fd_write(i32, i32, i32, i32) -> i32`
         // - exports `memory` (initial 1 page) and `spock_run(seed: i64, steps: i64)`
         // - prints `'0' + memory.size` to stdout (fd 1), then grows memory by 1 page iff seed == 0.
-        fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
-            out.push(id);
-            out.push(payload.len() as u8);
-            out.extend_from_slice(payload);
-        }
         let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-        // Type section (id=1): 2 types
-        push_section(
+        push_wasm_section(
             &mut wasm,
             1,
             &[
@@ -2171,19 +2726,15 @@ mod tests {
                 0x60, 2, 0x7e, 0x7e, 0, // (i64,i64) -> ()
             ],
         );
-        // Import section (id=2): wasi_snapshot_preview1.fd_write -> func type 0
         let mut imp = vec![1];
         imp.push(b"wasi_snapshot_preview1".len() as u8);
         imp.extend_from_slice(b"wasi_snapshot_preview1");
         imp.push(b"fd_write".len() as u8);
         imp.extend_from_slice(b"fd_write");
         imp.extend_from_slice(&[0x00, 0x00]); // func, type 0
-        push_section(&mut wasm, 2, &imp);
-        // Function section (id=3): 1 func of type 1
-        push_section(&mut wasm, 3, &[1, 1]);
-        // Memory section (id=5): 1 memory with min 1 page
-        push_section(&mut wasm, 5, &[1, 0x00, 1]);
-        // Export section (id=7): "memory" (mem 0), "spock_run" (func 1)
+        push_wasm_section(&mut wasm, 2, &imp);
+        push_wasm_section(&mut wasm, 3, &[1, 1]);
+        push_wasm_section(&mut wasm, 5, &[1, 0x00, 1]);
         let mut exp = vec![2];
         exp.push(b"memory".len() as u8);
         exp.extend_from_slice(b"memory");
@@ -2191,28 +2742,30 @@ mod tests {
         exp.push(b"spock_run".len() as u8);
         exp.extend_from_slice(b"spock_run");
         exp.extend_from_slice(&[0x00, 0x01]);
-        push_section(&mut wasm, 7, &exp);
-        // Code section (id=10): body of spock_run
+        push_wasm_section(&mut wasm, 7, &exp);
         let body: Vec<u8> = vec![
             0x00, // 0 locals
-            // mem[16] = '0' + memory.size
-            0x41, 16, 0x3f, 0x00, 0x41, 48, 0x6a, 0x3a, 0x00, 0x00,
-            // iov = { ptr: 16, len: 1 } at offset 0
-            0x41, 0, 0x41, 16, 0x36, 0x02, 0x00, 0x41, 4, 0x41, 1, 0x36, 0x02, 0x00,
-            // fd_write(1, 0, 1, 8)
-            0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0x00, 0x1a,
-            // if seed == 0 { drop(memory.grow(1)) }
-            0x20, 0x00, 0x50, 0x04, 0x40, 0x41, 1, 0x40, 0x00, 0x1a, 0x0b, 0x0b, // end func
+            0x41, 16, 0x3f, 0x00, 0x41, 48, 0x6a, 0x3a, 0x00, 0x00, 0x41, 0, 0x41, 16, 0x36, 0x02,
+            0x00, 0x41, 4, 0x41, 1, 0x36, 0x02, 0x00, 0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10,
+            0x00, 0x1a, 0x20, 0x00, 0x50, 0x04, 0x40, 0x41, 1, 0x40, 0x00, 0x1a, 0x0b, 0x0b,
         ];
         let mut code = vec![1, body.len() as u8];
         code.extend_from_slice(&body);
-        push_section(&mut wasm, 10, &code);
+        push_wasm_section(&mut wasm, 10, &code);
 
         let module = Module::new(&engine, &wasm).expect("compile binary wasm");
         let base_vfs = VirtualFs::new();
-        let mut runner = SnapshotRunner::try_new(&engine, &linker, &module, &[], &base_vfs)
-            .expect("try_new")
-            .expect("exports spock_run");
+        let mut runner = SnapshotRunner::try_new_with_bytes(
+            &engine,
+            &linker,
+            &module,
+            Some(&wasm),
+            &[],
+            &base_vfs,
+        )
+        .expect("try_new")
+        .expect("exports spock_run");
+        assert!(runner.can_reuse_in_place());
         let faults = BTreeMap::new();
 
         // A -> B -> A must observe identical initial memory.size (`1`) on every seed.
@@ -2242,8 +2795,8 @@ mod tests {
         let payload = b"spock deterministic simulation testing ".repeat(16);
         let compressed = crypto::deflate(&payload).expect("deflate");
         assert!(compressed.len() < payload.len());
-        assert_eq!(crypto::inflate(&compressed).expect("inflate"), payload);
-        assert!(crypto::inflate(b"not-valid-deflate-bytes").is_err());
+        assert_eq!(crypto::inflate(&compressed, payload.len()).expect("inflate"), payload);
+        assert!(crypto::inflate(b"not-valid-deflate-bytes", 1024).is_err());
     }
 
     #[test]
@@ -2370,7 +2923,7 @@ mod tests {
         assert_eq!(fs.remove_dir(ROOT_FD, "data"), ESUCCESS);
 
         // mount_host_dir loads nested host files durably
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = TestTempDir::new("vfs-mount");
         std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
         std::fs::write(tmp.path().join("sub/hello.txt"), b"mounted").unwrap();
         fs.mount_host_dir(tmp.path(), "/mnt").unwrap();
@@ -2610,5 +3163,893 @@ mod tests {
         assert!(!flags2.warm);
         assert!(flags2.preopen_dirs.is_empty());
         assert_eq!(flags2.guest_args, vec!["--warm", "--vfs-dir", "/etc"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Round-3 Regression Tests (R3-DST-01 .. R3-DST-14)
+    // -----------------------------------------------------------------------
+
+    fn sqlite_rpc(dev: &mut SqliteDev, req: Value) -> Value {
+        let mut s = serde_json::to_vec(&req).unwrap();
+        s.push(b'\n');
+        dev.write(&s);
+        let mut out = vec![0u8; 65_536];
+        let n = dev.read(&mut out);
+        serde_json::from_slice(&out[..n]).unwrap()
+    }
+
+    #[test]
+    fn r3_dst_01_sqlite_denies_host_fs_escape_and_unsafe_pragmas() {
+        let tmp = TestTempDir::new("sqlite-escape");
+        let escape_db = tmp.path().join("escaped.sqlite");
+        let vacuum_db = tmp.path().join("vacuum.sqlite");
+
+        let mut dev = SqliteDev::new_seeded(42);
+        let db = sqlite_rpc(&mut dev, json!({"op": "open"}))["db"].as_u64().unwrap();
+        assert_eq!(
+            sqlite_rpc(&mut dev, json!({"op": "exec", "db": db, "sql": "CREATE TABLE x(v INT)"}))["ok"],
+            json!(true)
+        );
+
+        // ATTACH DATABASE must be denied and must not create host files.
+        let attach_sql = format!("ATTACH DATABASE '{}' AS hostdb", escape_db.display());
+        let res = sqlite_rpc(&mut dev, json!({"op": "exec", "db": db, "sql": attach_sql}));
+        assert_eq!(res["ok"], json!(false));
+        assert!(!escape_db.exists(), "ATTACH created a host file!");
+
+        // VACUUM INTO must be denied and must not create host files.
+        let vacuum_sql = format!("VACUUM INTO '{}'", vacuum_db.display());
+        let res = sqlite_rpc(&mut dev, json!({"op": "exec", "db": db, "sql": vacuum_sql}));
+        assert_eq!(res["ok"], json!(false));
+        assert!(!vacuum_db.exists(), "VACUUM INTO created a host file!");
+
+        // load_extension must be denied.
+        let res = sqlite_rpc(
+            &mut dev,
+            json!({"op": "exec", "db": db, "sql": "SELECT load_extension('/tmp/nope.so')"}),
+        );
+        assert_eq!(res["ok"], json!(false));
+
+        // Unsafe pragmas must be denied.
+        for bad_pragma in [
+            "PRAGMA temp_store = FILE",
+            "PRAGMA temp_store = 1",
+            "PRAGMA journal_mode = WAL",
+            "PRAGMA temp_store_directory = '/tmp'",
+            "PRAGMA writable_schema = ON",
+        ] {
+            let res = sqlite_rpc(&mut dev, json!({"op": "exec", "db": db, "sql": bad_pragma}));
+            assert_eq!(res["ok"], json!(false), "{bad_pragma} should be denied");
+        }
+
+        // Safe allowlisted pragmas must succeed.
+        for ok_pragma in [
+            "PRAGMA table_info('x')",
+            "PRAGMA index_list('x')",
+            "PRAGMA foreign_key_list('x')",
+            "PRAGMA foreign_keys = ON",
+            "PRAGMA user_version = 7",
+            "PRAGMA temp_store",
+            "PRAGMA temp_store = MEMORY",
+        ] {
+            let res = sqlite_rpc(&mut dev, json!({"op": "exec", "db": db, "sql": ok_pragma}));
+            assert_eq!(res["ok"], json!(true), "{ok_pragma} should be allowed: {res}");
+        }
+
+        // Helper connection inside `create_sql_function` must also deny load_extension / unsafe ops.
+        assert_eq!(
+            sqlite_rpc(
+                &mut dev,
+                json!({
+                    "op": "create_sql_function",
+                    "db": db,
+                    "name": "evil_udf",
+                    "argc": 1,
+                    "sql": "SELECT load_extension(?1)"
+                })
+            )["ok"],
+            json!(true)
+        );
+        let udf_res = sqlite_rpc(
+            &mut dev,
+            json!({"op": "exec", "db": db, "sql": "SELECT evil_udf('/tmp/x')"}),
+        );
+        assert_eq!(udf_res["ok"], json!(false));
+    }
+
+    #[test]
+    fn r3_dst_02_cwasm_cache_dir_security_and_atomic_staging() {
+        let tmp = TestTempDir::new("cwasm-sec");
+        let good_dir = tmp.path().join("good-cache");
+        assert!(ensure_secure_cache_dir(&good_dir));
+        assert!(verify_secure_cache_dir(&good_dir));
+
+        // Write atomically twice concurrently/sequentially and verify file permissions.
+        write_cwasm_cache_atomic(&good_dir, "testkey", b"payload-1").expect("write 1");
+        write_cwasm_cache_atomic(&good_dir, "testkey", b"payload-2").expect("write 2");
+        let cached_file = good_dir.join("testkey.cwasm");
+        assert!(is_secure_cwasm_file(&cached_file));
+        assert_eq!(fs::read(&cached_file).unwrap(), b"payload-2");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            // Symlink cache dir must be rejected.
+            let link_dir = tmp.path().join("link-cache");
+            symlink(&good_dir, &link_dir).unwrap();
+            assert!(!verify_secure_cache_dir(&link_dir));
+            assert!(write_cwasm_cache_atomic(&link_dir, "k", b"x").is_err());
+
+            // World-writable (0o777) cache dir must be rejected.
+            let open_dir = tmp.path().join("open-cache");
+            fs::create_dir(&open_dir).unwrap();
+            fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!verify_secure_cache_dir(&open_dir));
+
+            // Group/world-readable cache file must be rejected.
+            fs::set_permissions(&cached_file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!is_secure_cwasm_file(&cached_file));
+        }
+
+        // `resolve_cwasm_env_file` must return None when SPOCK_CWASM_FILE is unset or unauthorized.
+        assert!(resolve_cwasm_env_file(b"wasm-bytes", false).is_none());
+    }
+
+    #[test]
+    fn r3_dst_03_vfs_mount_skips_symlinks_enforces_depth_budget_and_normalizes_prefix() {
+        let tmp = TestTempDir::new("vfs-r3-03");
+        let outside = TestTempDir::new("vfs-outside");
+        fs::write(outside.path().join("secret.txt"), b"TOP-SECRET").unwrap();
+
+        fs::create_dir_all(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub/ok.txt"), b"hello").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.path().join("secret.txt"), tmp.path().join("escape.txt")).unwrap();
+            symlink(outside.path(), tmp.path().join("escape_dir")).unwrap();
+        }
+
+        let mut vfs = VirtualFs::new();
+        // Trailing slash normalization: `/app/` -> `/app/sub/ok.txt` (never `/app//sub/ok.txt`).
+        vfs.mount_host_dir(tmp.path(), "/app/").unwrap();
+        assert!(vfs.nodes.contains_key("/app/sub/ok.txt"));
+        assert!(!vfs.nodes.keys().any(|k| k.contains("//")));
+        assert!(!vfs.nodes.contains_key("/app/escape.txt"));
+        assert!(!vfs.nodes.contains_key("/app/escape_dir"));
+        assert!(!vfs.nodes.contains_key("/app/escape_dir/secret.txt"));
+
+        // Depth limit enforced.
+        let deep = TestTempDir::new("vfs-depth");
+        fs::create_dir_all(deep.path().join("a/b/c")).unwrap();
+        fs::write(deep.path().join("a/b/c/f.txt"), b"x").unwrap();
+        let mut vfs_depth = VirtualFs::new();
+        assert!(vfs_depth.mount_host_dir_with_limits(deep.path(), "/", 2, 1024 * 1024).is_err());
+
+        // Byte budget enforced.
+        let mut vfs_budget = VirtualFs::new();
+        assert!(vfs_budget.mount_host_dir_with_limits(tmp.path(), "/", 16, 2).is_err());
+    }
+
+    #[test]
+    fn r3_dst_04_deflate_bomb_vfs_quota_net_ctl_and_store_limits() {
+        // 1. Deflate bomb: 1 MiB of zeros compresses to ~1 KiB, but `inflate(..., 1024)` aborts cleanly.
+        let zeros = vec![0u8; 1024 * 1024];
+        let bomb = crypto::deflate(&zeros).expect("deflate zeros");
+        assert!(bomb.len() < 4096);
+        let err = crypto::inflate(&bomb, 1024).expect_err("deflate bomb must fail cap");
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+
+        // 2. VirtualFs default quota + `fd_set_size` + torn write quota enforcement.
+        let mut fs = VirtualFs::new();
+        assert_eq!(fs.max_bytes, Some(vfs::DEFAULT_MAX_BYTES));
+        fs.max_bytes = Some(16);
+        let fd = fs.path_open(ROOT_FD, "f.bin", vfs::OFLAGS_CREAT, 0, 1).unwrap();
+        assert_eq!(fs.fd_set_size(fd, 100, 2), vfs::ENOSPC);
+        fs.torn_write_max_bytes = Some(8);
+        assert_eq!(fs.fd_pwrite(fd, 100, b"12345678", 3), Err(vfs::ENOSPC));
+        fs.clear_faults();
+        assert_eq!(fs.max_bytes, Some(vfs::DEFAULT_MAX_BYTES));
+
+        // 3. VirtualNet queue cap.
+        let mut net = VirtualNet::default();
+        let mut rng = SplitMix64::new(1);
+        let huge = vec![0u8; net::MAX_NET_PACKET_BYTES + 1];
+        assert_eq!(net.send(1, 2, huge, 10, || rng.next_u64()), 0);
+        assert_eq!(net.dropped_count, 1);
+
+        // 4. CtlState snapshot limit & buffer cap.
+        let mut st = SandboxState::new(1, 1, &BTreeMap::new(), &[], VirtualFs::new());
+        for i in 0..ctl::MAX_CTL_SNAPSHOTS {
+            let mut req =
+                serde_json::to_vec(&json!({"op": "snapshot.save", "name": format!("s{i}")}))
+                    .unwrap();
+            req.push(b'\n');
+            ctl_write(&mut st, &req);
+        }
+        let mut drain = vec![0u8; 4096];
+        while ctl_read(&mut st, &mut drain) > 0 {}
+        let mut over =
+            serde_json::to_vec(&json!({"op": "snapshot.save", "name": "extra"})).unwrap();
+        over.push(b'\n');
+        ctl_write(&mut st, &over);
+        let n = ctl_read(&mut st, &mut drain);
+        let resp: Value = serde_json::from_slice(&drain[..n]).unwrap();
+        assert_eq!(resp["ok"], json!(false));
+
+        // 5. P1 stdio buffer cap.
+        let mut buf = Vec::new();
+        let big_chunk = vec![b'A'; MAX_STDIO_BYTES + 4096];
+        append_capped_stdio(&mut buf, &big_chunk);
+        assert_eq!(buf.len(), MAX_STDIO_BYTES);
+
+        // 6. StoreLimits blocks runaway memory.grow inside Wasmtime Store.
+        let config = build_p1_config();
+        let engine = Engine::new(&config).expect("engine");
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        // Module whose `_start` tries `memory.grow(5000)` (~320 MiB > 256 MiB StoreLimits)
+        // and traps with unreachable if grow succeeds (i.e. != -1).
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(&mut wasm, 1, &[1, 0x60, 0, 0]);
+        push_wasm_section(&mut wasm, 3, &[1, 0]);
+        push_wasm_section(&mut wasm, 5, &[1, 0x00, 1]);
+        let mut exp = vec![2];
+        exp.push(b"memory".len() as u8);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(b"_start".len() as u8);
+        exp.extend_from_slice(b"_start");
+        exp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut wasm, 7, &exp);
+        // i32.const 5000 (0x88, 0x27), memory.grow 0, i32.const -1 (0x7f), i32.ne (0x47), if unreachable end
+        let body = vec![
+            0x00, 0x41, 0x88, 0x27, 0x40, 0x00, 0x41, 0x7f, 0x47, 0x04, 0x40, 0x00, 0x0b, 0x0b,
+        ];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_wasm_section(&mut wasm, 10, &code);
+
+        let module = Module::new(&engine, &wasm).unwrap();
+        let pre = linker.instantiate_pre(&module).unwrap();
+        let out = run_seed_fresh(&engine, &pre, 0, 1, &BTreeMap::new(), &[], &VirtualFs::new())
+            .expect("StoreLimits should deny 5000-page grow by returning -1");
+        assert_eq!(out.exit_code, 0);
+    }
+
+    #[test]
+    fn r3_dst_05_sqlite_progress_handler_and_limits_abort_runaway_queries() {
+        let mut dev = SqliteDev::new_seeded(7);
+        let db = sqlite_rpc(&mut dev, json!({"op": "open"}))["db"].as_u64().unwrap();
+
+        // Infinite recursive CTE must be aborted deterministically by `progress_handler`.
+        let runaway = sqlite_rpc(
+            &mut dev,
+            json!({
+                "op": "exec",
+                "db": db,
+                "sql": "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT SUM(x) FROM cnt"
+            }),
+        );
+        assert_eq!(runaway["ok"], json!(false), "runaway recursive CTE should be aborted");
+        assert_eq!(runaway["code"], json!(9), "expected SQLITE_INTERRUPT (9): {runaway}");
+
+        // Normal query right after still works because progress counter resets per query.
+        let ok = sqlite_rpc(&mut dev, json!({"op": "exec", "db": db, "sql": "SELECT 1 + 1"}));
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["rows"][0][0], json!(2));
+
+        // Open connection cap enforced.
+        for _ in 1..sqlite_dev::MAX_SQLITE_CONNS {
+            assert_eq!(sqlite_rpc(&mut dev, json!({"op": "open"}))["ok"], json!(true));
+        }
+        let over_conn = sqlite_rpc(&mut dev, json!({"op": "open"}));
+        assert_eq!(over_conn["ok"], json!(false));
+
+        // Deeply nested expression rejected by SQLITE_LIMIT_EXPR_DEPTH.
+        let mut deep_expr = "1".to_owned();
+        for _ in 0..200 {
+            deep_expr = format!("({deep_expr} + 1)");
+        }
+        let deep_res = sqlite_rpc(
+            &mut dev,
+            json!({"op": "exec", "db": db, "sql": format!("SELECT {deep_expr}")}),
+        );
+        assert_eq!(deep_res["ok"], json!(false));
+    }
+
+    #[test]
+    fn r3_dst_06_snapshot_validation_rejects_bad_headers_sizes_and_sha256() {
+        let tmp = TestTempDir::new("snap-val");
+
+        // 1. Bad version
+        let bad_ver = tmp.path().join("bad_ver.snap");
+        let meta = WasiSnapshotMeta {
+            version: 99,
+            seed: 1,
+            steps: 1,
+            virtual_ns: 1_000_000_000,
+            rng_state: 1,
+            memory_pages: 0,
+            memory_bytes: 0,
+            prefix_ndjson: String::new(),
+            wasm_sha256: None,
+        };
+        save_snapshot_file(&bad_ver, &meta, &[]).unwrap();
+        assert!(load_snapshot_file(&bad_ver).is_err());
+
+        // 2. memory_pages > MAX_SNAPSHOT_PAGES
+        let huge_pages = tmp.path().join("huge_pages.snap");
+        let mut m2 = meta.clone();
+        m2.version = 1;
+        m2.memory_pages = MAX_SNAPSHOT_PAGES + 1;
+        m2.memory_bytes = ((MAX_SNAPSHOT_PAGES + 1) * 65_536) as usize;
+        save_snapshot_file(&huge_pages, &m2, &[]).unwrap();
+        assert!(load_snapshot_file(&huge_pages).is_err());
+
+        // 3. memory_pages * 65536 != memory_bytes
+        let mismatch = tmp.path().join("mismatch.snap");
+        let mut m3 = meta.clone();
+        m3.version = 1;
+        m3.memory_pages = 1;
+        m3.memory_bytes = 1234;
+        save_snapshot_file(&mismatch, &m3, &vec![0u8; 1234]).unwrap();
+        assert!(load_snapshot_file(&mismatch).is_err());
+
+        // 4. Valid 1-page snapshot rejected on wasm_sha256 mismatch or module page mismatch.
+        let valid = tmp.path().join("valid.snap");
+        let mut m4 = meta.clone();
+        m4.version = 1;
+        m4.memory_pages = 1;
+        m4.memory_bytes = 65_536;
+        m4.wasm_sha256 = Some("deadbeef".to_owned());
+        save_snapshot_file(&valid, &m4, &vec![0u8; 65_536]).unwrap();
+        let loaded = load_snapshot_file(&valid).expect("valid snapshot loads");
+
+        let config = build_p1_config();
+        let engine = Engine::new(&config).unwrap();
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        // Build a 2-page module to also verify instance.len() != snapshot.len() bails instead of truncating.
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(&mut wasm, 1, &[1, 0x60, 0, 0]);
+        push_wasm_section(&mut wasm, 3, &[1, 0]);
+        push_wasm_section(&mut wasm, 5, &[1, 0x00, 2]); // 2 pages!
+        let mut exp = vec![2];
+        exp.push(b"memory".len() as u8);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(b"_start".len() as u8);
+        exp.extend_from_slice(b"_start");
+        exp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut wasm, 7, &exp);
+        push_wasm_section(&mut wasm, 10, &[1, 2, 0x00, 0x0b]);
+        let module = Module::new(&engine, &wasm).unwrap();
+
+        // SHA-256 mismatch must bail.
+        assert!(
+            run_seed_with_snapshot(
+                &engine,
+                &linker,
+                &module,
+                Some("00000000"),
+                0,
+                1,
+                &BTreeMap::new(),
+                &[],
+                &VirtualFs::new(),
+                &loaded,
+            )
+            .is_err()
+        );
+        // Matching SHA-256 but 2-page instance vs 1-page snapshot must bail (not silently truncate).
+        assert!(
+            run_seed_with_snapshot(
+                &engine,
+                &linker,
+                &module,
+                Some("deadbeef"),
+                0,
+                1,
+                &BTreeMap::new(),
+                &[],
+                &VirtualFs::new(),
+                &loaded,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn r3_dst_07_snapshot_runner_isolates_non_exported_mutable_globals_and_restores_env() {
+        let config = build_p1_config();
+        let engine = Engine::new(&config).unwrap();
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        // Module with a NON-EXPORTED mutable i32 global initialized to 0.
+        // `spock_run` prints `'0' + g` and increments `g += 1`.
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(
+            &mut wasm,
+            1,
+            &[2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 2, 0x7e, 0x7e, 0],
+        );
+        let mut imp = vec![1];
+        imp.push(b"wasi_snapshot_preview1".len() as u8);
+        imp.extend_from_slice(b"wasi_snapshot_preview1");
+        imp.push(b"fd_write".len() as u8);
+        imp.extend_from_slice(b"fd_write");
+        imp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut wasm, 2, &imp);
+        push_wasm_section(&mut wasm, 3, &[1, 1]);
+        push_wasm_section(&mut wasm, 5, &[1, 0x00, 1]);
+        // Global section (id=6): 1 mutable i32 global = 0 (NOT exported!)
+        push_wasm_section(&mut wasm, 6, &[1, 0x7f, 0x01, 0x41, 0x00, 0x0b]);
+        let mut exp = vec![2];
+        exp.push(b"memory".len() as u8);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(b"spock_run".len() as u8);
+        exp.extend_from_slice(b"spock_run");
+        exp.extend_from_slice(&[0x00, 0x01]);
+        push_wasm_section(&mut wasm, 7, &exp);
+        let body: Vec<u8> = vec![
+            0x00, // 0 locals
+            // mem[16] = '0' + global.get 0
+            0x41, 16, 0x23, 0x00, 0x41, 48, 0x6a, 0x3a, 0x00, 0x00,
+            // global.set 0 (global.get 0 + 1)
+            0x23, 0x00, 0x41, 1, 0x6a, 0x24, 0x00,
+            // iov = { ptr: 16, len: 1 } at offset 0
+            0x41, 0, 0x41, 16, 0x36, 0x02, 0x00, 0x41, 4, 0x41, 1, 0x36, 0x02, 0x00,
+            // fd_write(1, 0, 1, 8)
+            0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0x00, 0x1a, 0x0b,
+        ];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_wasm_section(&mut wasm, 10, &code);
+
+        let module = Module::new(&engine, &wasm).unwrap();
+        let mut runner = SnapshotRunner::try_new_with_bytes(
+            &engine,
+            &linker,
+            &module,
+            Some(&wasm),
+            &[],
+            &VirtualFs::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            !runner.can_reuse_in_place(),
+            "non-exported mutable global must disable in-place reuse"
+        );
+
+        let faults = BTreeMap::new();
+        assert_eq!(runner.run_seed(0, 1, &faults, &[]).unwrap().stdout, "0");
+        assert_eq!(runner.run_seed(1, 1, &faults, &[]).unwrap().stdout, "0");
+        assert_eq!(runner.run_seed(0, 1, &faults, &[]).unwrap().stdout, "0");
+
+        // Verify `SandboxState::reset_for_seed` preserves `wall_offset_ns`, `HOME=/`, `TMPDIR=/tmp`.
+        let mut st = SandboxState::new(0, 0, &faults, &[], VirtualFs::new());
+        st.reset_for_seed(
+            5,
+            10,
+            &faults,
+            &[],
+            VirtualFs::new(),
+            2_000_000_000,
+            -500_000_000,
+            VirtualNet::default(),
+        );
+        assert_eq!(st.wall_offset_ns, -500_000_000);
+        assert!(st.envs.contains(&"HOME=/".to_owned()));
+        assert!(st.envs.contains(&"TMPDIR=/tmp".to_owned()));
+    }
+
+    #[test]
+    fn r3_dst_08_warm_ctrl_reset_empty_read_reentry_drop_and_sqlite_boot_snapshots() {
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+
+        let mut st = SandboxState::new(0, 0, &BTreeMap::new(), &[], VirtualFs::new());
+        st.wall_offset_ns = 123_000_000;
+        let db = sqlite_rpc(&mut st.sqlite_dev, json!({"op": "open"}))["db"].as_u64().unwrap();
+        assert_eq!(
+            sqlite_rpc(
+                &mut st.sqlite_dev,
+                json!({"op": "exec_batch", "db": db, "sql": "CREATE TABLE boot_t(v INT); INSERT INTO boot_t VALUES(1);"})
+            )["ok"],
+            json!(true)
+        );
+        st.warm_ctrl = Some(WarmCtrl::new(req_rx, resp_tx));
+
+        // 1. Empty read slice must NOT pop a seed or snapshot.
+        let (n0, refill0) = warm_read(&mut st, DEFAULT_FUEL_LIMIT, &mut []).unwrap();
+        assert_eq!(n0, 0);
+        assert!(!refill0);
+
+        req_tx.send(warm::WarmSeedReq { seed: 10, steps: 5, faults: BTreeMap::new() }).unwrap();
+        req_tx.send(warm::WarmSeedReq { seed: 20, steps: 6, faults: BTreeMap::new() }).unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, refill) = warm_read(&mut st, DEFAULT_FUEL_LIMIT, &mut buf).unwrap();
+        assert!(n > 0 && refill);
+        assert!(st.envs.contains(&"SPOCK_SEED=10".to_owned()));
+        assert!(st.envs.contains(&"HOME=/".to_owned()));
+        assert!(st.envs.contains(&"TMPDIR=/tmp".to_owned()));
+        assert_eq!(st.wall_offset_ns, 123_000_000);
+
+        // 2. Reading again while `in_seed == true` must return an error (not deadlock).
+        assert!(warm_read(&mut st, DEFAULT_FUEL_LIMIT, &mut buf).is_err());
+
+        // 3. Mutate wall_offset_ns, ctl, and close + create temp table + open txn + UDF on sqlite_dev.
+        st.wall_offset_ns = 999_000_000;
+        ctl_write(&mut st, b"{\"op\":\"trace.enable\",\"channels\":[\"*\"]}\n");
+        let _ = sqlite_rpc(&mut st.sqlite_dev, json!({"op": "exec", "db": db, "sql": "BEGIN"}));
+        let _ = sqlite_rpc(
+            &mut st.sqlite_dev,
+            json!({"op": "exec", "db": db, "sql": "CREATE TEMP TABLE tmp_leak(x INT)"}),
+        );
+        let _ = sqlite_rpc(&mut st.sqlite_dev, json!({"op": "close", "db": db}));
+        let _ = sqlite_rpc(&mut st.sqlite_dev, json!({"op": "open"}));
+
+        // 4. Finish seed with multiple newlines in one `warm_write` call.
+        warm_write(&mut st, DEFAULT_FUEL_LIMIT - 10, b"done\nextra\n");
+        let out1 = resp_rx.recv().unwrap();
+        assert_eq!(out1.exit_code, 0);
+
+        // 5. Next seed resets wall_offset_ns, ctl, envs, AND recreates sqlite_dev from `boot_snapshots`!
+        let (n2, _) = warm_read(&mut st, DEFAULT_FUEL_LIMIT, &mut buf).unwrap();
+        assert!(n2 > 0);
+        assert_eq!(st.wall_offset_ns, 123_000_000);
+        assert!(st.ctl.trace_channels.is_empty());
+        assert!(st.envs.contains(&"SPOCK_SEED=20".to_owned()));
+        // Original boot db `db` is back open, not in transaction, TEMP table gone, next_id reset!
+        let in_tx = sqlite_rpc(&mut st.sqlite_dev, json!({"op": "in_transaction", "db": db}));
+        assert_eq!(in_tx["ok"], json!(true));
+        assert_eq!(in_tx["in_transaction"], json!(false));
+        let tmp_gone = sqlite_rpc(
+            &mut st.sqlite_dev,
+            json!({"op": "exec", "db": db, "sql": "SELECT * FROM tmp_leak"}),
+        );
+        assert_eq!(tmp_gone["ok"], json!(false));
+        let next_db = sqlite_rpc(&mut st.sqlite_dev, json!({"op": "open"}))["db"].as_u64().unwrap();
+        assert_eq!(next_db, db + 1);
+
+        drop(req_tx);
+
+        // 6. WarmRunner::drop must not hang even if the warm guest loops forever in Wasm!
+        let config = build_p1_config();
+        let engine = Engine::new(&config).unwrap();
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        let mut inf_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(&mut inf_wasm, 1, &[1, 0x60, 0, 0]);
+        push_wasm_section(&mut inf_wasm, 3, &[1, 0]);
+        let mut exp = vec![1];
+        exp.push(b"_start".len() as u8);
+        exp.extend_from_slice(b"_start");
+        exp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut inf_wasm, 7, &exp);
+        // loop { br 0 }
+        push_wasm_section(&mut inf_wasm, 10, &[1, 7, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b]);
+        let module = Module::new(&engine, &inf_wasm).unwrap();
+
+        let t0 = Instant::now();
+        {
+            let _runner = WarmRunner::spawn(engine, linker, module, vec![], VirtualFs::new())
+                .expect("spawn warm");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "WarmRunner::drop hung on spinning guest"
+        );
+    }
+
+    #[test]
+    fn r3_dst_10_sqlite_random_and_now_are_deterministic() {
+        let mut dev_a = SqliteDev::new_seeded(12345);
+        let mut dev_b = SqliteDev::new_seeded(12345);
+        dev_a.set_wall_ns(VIRTUAL_EPOCH_NS + 5_000_000_000);
+        dev_b.set_wall_ns(VIRTUAL_EPOCH_NS + 5_000_000_000);
+
+        let dba = sqlite_rpc(&mut dev_a, json!({"op": "open"}))["db"].as_u64().unwrap();
+        let dbb = sqlite_rpc(&mut dev_b, json!({"op": "open"}))["db"].as_u64().unwrap();
+
+        let sql = "SELECT random(), randomblob(8), datetime('now'), unixepoch('now'), date('now', '+1 day'), strftime('%Y-%m-%d %H:%M:%S', 'now')";
+        let ra = sqlite_rpc(&mut dev_a, json!({"op": "exec", "db": dba, "sql": sql}));
+        let rb = sqlite_rpc(&mut dev_b, json!({"op": "exec", "db": dbb, "sql": sql}));
+        assert_eq!(ra["ok"], json!(true));
+        assert_eq!(ra["rows"], rb["rows"], "SQLite random/datetime must be bit-for-bit identical");
+        assert_eq!(ra["rows"][0][2], json!("2025-01-01 00:00:05"));
+        assert_eq!(ra["rows"][0][3], json!(1_735_689_605));
+        assert_eq!(ra["rows"][0][4], json!("2025-01-02"));
+        assert_eq!(ra["rows"][0][5], json!("2025-01-01 00:00:05"));
+    }
+
+    #[test]
+    fn r3_dst_12_poll_oneoff_clock_validation_wall_offset_and_checked_ptrs() {
+        let config = build_p1_config();
+        let engine = Engine::new(&config).unwrap();
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        // Build a Wasm module exporting `memory` and `test_poll(clock_id, timeout_lo, timeout_hi, flags) -> i32`.
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(
+            &mut wasm,
+            1,
+            &[
+                2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1,
+                0x7f, // poll_oneoff(i32,i32,i32,i32)->i32
+                0x60, 3, 0x7f, 0x7e, 0x7f, 1,
+                0x7f, // test_poll(clock_id: i32, timeout: i64, flags: i32) -> i32
+            ],
+        );
+        let mut imp = vec![1];
+        imp.push(b"wasi_snapshot_preview1".len() as u8);
+        imp.extend_from_slice(b"wasi_snapshot_preview1");
+        imp.push(b"poll_oneoff".len() as u8);
+        imp.extend_from_slice(b"poll_oneoff");
+        imp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut wasm, 2, &imp);
+        push_wasm_section(&mut wasm, 3, &[1, 1]);
+        push_wasm_section(&mut wasm, 5, &[1, 0x00, 1]);
+        let mut exp = vec![2];
+        exp.push(b"memory".len() as u8);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(b"test_poll".len() as u8);
+        exp.extend_from_slice(b"test_poll");
+        exp.extend_from_slice(&[0x00, 0x01]);
+        push_wasm_section(&mut wasm, 7, &exp);
+        // Write subscription at offset 0:
+        // [0..8] userdata = 7
+        // [8] tag = 0 (CLOCK)
+        // [16..20] clock_id = local 0
+        // [24..32] timeout = local 1
+        // [40..42] flags = local 2
+        // call poll_oneoff(0, 64, 1, 128)
+        let body: Vec<u8> = vec![
+            0x00, 0x41, 0, 0x42, 7, 0x37, 0x03, 0x00, // i64.store 0 = 7
+            0x41, 8, 0x41, 0, 0x3a, 0x00, 0x00, // i32.store8 8 = 0
+            0x41, 16, 0x20, 0, 0x36, 0x02, 0x00, // i32.store 16 = clock_id
+            0x41, 24, 0x20, 1, 0x37, 0x03, 0x00, // i64.store 24 = timeout
+            0x41, 40, 0x20, 2, 0x3b, 0x01, 0x00, // i32.store16 40 = flags
+            0x41, 0, 0x41, 0xc0, 0x00, 0x41, 1, 0x41, 0x80, 0x01, 0x10,
+            0x00, // call poll_oneoff(0, 64, 1, 128)
+            0x0b,
+        ];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_wasm_section(&mut wasm, 10, &code);
+
+        let module = Module::new(&engine, &wasm).unwrap();
+        let mut state = SandboxState::new(0, 0, &BTreeMap::new(), &[], VirtualFs::new());
+        state.wall_offset_ns = -5_000_000_000; // -5 seconds wall offset
+        let mut store = Store::new(&engine, state);
+        configure_p1_store(&mut store).unwrap();
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let test_poll =
+            inst.get_typed_func::<(i32, i64, i32), i32>(&mut store, "test_poll").unwrap();
+
+        // Invalid clock_id (99) must return EINVAL.
+        let rc_bad = test_poll.call(&mut store, (99, 1000, 0)).unwrap();
+        assert_eq!(rc_bad, EINVAL);
+
+        // CLOCK_REALTIME | ABSTIME with wall_offset_ns = -5s:
+        // cur_wall = VIRTUAL_EPOCH_NS + 1s - 5s = VIRTUAL_EPOCH_NS - 4s.
+        // Sleep until VIRTUAL_EPOCH_NS - 2s -> must warp exactly 2 seconds!
+        let target_wall = (VIRTUAL_EPOCH_NS - 2_000_000_000) as i64;
+        let rc_ok = test_poll
+            .call(&mut store, (CLOCK_REALTIME, target_wall, i32::from(SUBCLOCKFLAGS_ABSTIME)))
+            .unwrap();
+        assert_eq!(rc_ok, ESUCCESS);
+        assert_eq!(store.data().warped_ns, 2_000_000_000);
+
+        // Checked pointer math rejects u32::MAX overflow without panicking.
+        let mut small = [0u8; 64];
+        assert!(write_filestat(&mut small, u32::MAX - 2, 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn r3_dst_13_vfs_fd_cap_skip_dev_range_separate_is_dir_rename_and_pwrite_chaos() {
+        use vfs::*;
+
+        // 1. FD cap (MAX_OPEN_FDS) and skipping reserved device range >= 1_000_000.
+        let mut fs = VirtualFs::new();
+        let _ = fs.path_open(ROOT_FD, "f.txt", OFLAGS_CREAT, 0, 1).unwrap();
+        fs.next_fd = RESERVED_DEV_FD_START - 1;
+        let fd_a = fs.path_open(ROOT_FD, "f.txt", 0, 0, 2).unwrap();
+        let fd_b = fs.path_open(ROOT_FD, "f.txt", 0, 0, 3).unwrap();
+        assert_eq!(fd_a, RESERVED_DEV_FD_START - 1);
+        assert!(fd_b < RESERVED_DEV_FD_START, "FD collided with device range: {fd_b}");
+
+        let mut fs_cap = VirtualFs::new();
+        let _ = fs_cap.path_open(ROOT_FD, "x", OFLAGS_CREAT, 0, 1).unwrap();
+        while fs_cap.fds.len() < MAX_OPEN_FDS {
+            let _ = fs_cap.path_open(ROOT_FD, "x", 0, 0, 1).unwrap();
+        }
+        assert_eq!(fs_cap.path_open(ROOT_FD, "x", 0, 0, 1), Err(EMFILE));
+
+        // 2. Separate dirty_is_dir and durable_is_dir across power_loss.
+        let mut fs2 = VirtualFs::new();
+        let f = fs2.path_open(ROOT_FD, "item", OFLAGS_CREAT, 0, 10).unwrap();
+        assert_eq!(fs2.fd_write(f, b"durable", 11), Ok(7));
+        assert_eq!(fs2.fd_sync(f), ESUCCESS);
+        assert_eq!(fs2.unlink_file(ROOT_FD, "item"), ESUCCESS);
+        assert_eq!(fs2.create_dir(ROOT_FD, "item", 12), ESUCCESS);
+        assert_eq!(fs2.stat_path(ROOT_FD, "item").unwrap().0, FILETYPE_DIRECTORY);
+        // Power loss reverts `/item` back to the durable REGULAR FILE!
+        fs2.power_loss();
+        let (ft, sz, _) = fs2.stat_path(ROOT_FD, "item").unwrap();
+        assert_eq!(ft, FILETYPE_REGULAR_FILE);
+        assert_eq!(sz, 7);
+
+        // 3. Rename validation: forbid `/`, validate dst parent, relocate subtree on dir rename.
+        let mut fs3 = VirtualFs::new();
+        assert_eq!(fs3.create_dir(ROOT_FD, "src", 1), ESUCCESS);
+        let sf = fs3.path_open(ROOT_FD, "src/a.txt", OFLAGS_CREAT, 0, 2).unwrap();
+        assert_eq!(fs3.fd_write(sf, b"abc", 3), Ok(3));
+        assert_eq!(fs3.rename(ROOT_FD, "/", ROOT_FD, "/x"), EINVAL);
+        assert_eq!(fs3.rename(ROOT_FD, "src", ROOT_FD, "/"), EINVAL);
+        assert_eq!(fs3.rename(ROOT_FD, "src", ROOT_FD, "missing_parent/dst"), ENOENT);
+        assert_eq!(fs3.rename(ROOT_FD, "src", ROOT_FD, "src/child"), EINVAL);
+        assert_eq!(fs3.rename(ROOT_FD, "src", ROOT_FD, "dst"), ESUCCESS);
+        assert!(fs3.stat_path(ROOT_FD, "src/a.txt").is_err());
+        assert_eq!(fs3.stat_path(ROOT_FD, "dst/a.txt").unwrap().1, 3);
+
+        // 4. `fd_pwrite` enforces `chaos_write_err_pct = 100`.
+        let config = build_p1_config();
+        let engine = Engine::new(&config).unwrap();
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(
+            &mut wasm,
+            1,
+            &[
+                2, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f, // fd_pwrite
+                0x60, 1, 0x7f, 1, 0x7f, // do_pwrite(fd) -> errno
+            ],
+        );
+        let mut imp = vec![1];
+        imp.push(b"wasi_snapshot_preview1".len() as u8);
+        imp.extend_from_slice(b"wasi_snapshot_preview1");
+        imp.push(b"fd_pwrite".len() as u8);
+        imp.extend_from_slice(b"fd_pwrite");
+        imp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut wasm, 2, &imp);
+        push_wasm_section(&mut wasm, 3, &[1, 1]);
+        push_wasm_section(&mut wasm, 5, &[1, 0x00, 1]);
+        let mut exp = vec![2];
+        exp.push(b"memory".len() as u8);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(b"do_pwrite".len() as u8);
+        exp.extend_from_slice(b"do_pwrite");
+        exp.extend_from_slice(&[0x00, 0x01]);
+        push_wasm_section(&mut wasm, 7, &exp);
+        let body: Vec<u8> = vec![
+            0x00, 0x41, 0, 0x41, 16, 0x36, 0x02, 0x00, 0x41, 4, 0x41, 1, 0x36, 0x02, 0x00, 0x20, 0,
+            0x41, 0, 0x41, 1, 0x42, 0, 0x41, 8, 0x10, 0x00, 0x0b,
+        ];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_wasm_section(&mut wasm, 10, &code);
+
+        let module = Module::new(&engine, &wasm).unwrap();
+        let mut vfs_c = VirtualFs::new();
+        let pfd = vfs_c.path_open(ROOT_FD, "p.bin", OFLAGS_CREAT, 0, 1).unwrap();
+        vfs_c.chaos_write_err_pct = 100;
+        let state = SandboxState::new(1, 1, &BTreeMap::new(), &[], vfs_c);
+        let mut store = Store::new(&engine, state);
+        configure_p1_store(&mut store).unwrap();
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let do_pwrite = inst.get_typed_func::<i32, i32>(&mut store, "do_pwrite").unwrap();
+        assert_eq!(do_pwrite.call(&mut store, pfd).unwrap(), EIO);
+    }
+
+    #[test]
+    fn r3_dst_14_unsupported_snapshot_mode_lazy_vfs_and_sqlite_multiline_write() {
+        // 1. Multi-line `SqliteDev::write` processes every request and appends all responses.
+        let mut dev = SqliteDev::new_seeded(1);
+        dev.write(b"{\"op\":\"version\"}\n{\"op\":\"open\"}\n");
+        let mut out = vec![0u8; 4096];
+        let n = dev.read(&mut out);
+        let text = std::str::from_utf8(&out[..n]).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 replies from multi-line write: {text:?}");
+        let r0: Value = serde_json::from_str(lines[0]).unwrap();
+        let r1: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r0["ok"], json!(true));
+        assert_eq!(r1["db"], json!(1));
+
+        // 2. Lazy VFS preload via `HostFlags::ensure_vfs_loaded`.
+        let tmp = TestTempDir::new("lazy-vfs");
+        fs::write(tmp.path().join("lazy.txt"), b"loaded").unwrap();
+        let raw = vec![format!("--vfs-dir={}", tmp.path().display())];
+        let mut flags = parse_host_flags(&raw, true).unwrap();
+        assert!(!flags.vfs_loaded);
+        assert!(flags.vfs.stat_path(ROOT_FD, "/lazy.txt").is_err());
+        flags.ensure_vfs_loaded().unwrap();
+        assert!(flags.vfs_loaded);
+        assert_eq!(flags.vfs.stat_path(ROOT_FD, "/lazy.txt").unwrap().1, 6);
+
+        // 3. Unsupported runner mode with `SPOCK_WASI_SNAPSHOT` returns an explicit error.
+        let config = build_p1_config();
+        let engine = Engine::new(&config).unwrap();
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(&mut wasm, 1, &[1, 0x60, 2, 0x7e, 0x7e, 0]);
+        push_wasm_section(&mut wasm, 3, &[1, 0]);
+        push_wasm_section(&mut wasm, 5, &[1, 0x00, 1]);
+        let mut exp = vec![2];
+        exp.push(b"memory".len() as u8);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(b"spock_run".len() as u8);
+        exp.extend_from_slice(b"spock_run");
+        exp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut wasm, 7, &exp);
+        push_wasm_section(&mut wasm, 10, &[1, 2, 0x00, 0x0b]);
+
+        let module = Module::new(&engine, &wasm).unwrap();
+        let snap_runner = SnapshotRunner::try_new_with_bytes(
+            &engine,
+            &linker,
+            &module,
+            Some(&wasm),
+            &[],
+            &VirtualFs::new(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut runner = CachedRunner::Snapshot(Box::new(snap_runner));
+        let dummy_snap = LoadedSnapshot {
+            meta: WasiSnapshotMeta {
+                version: 1,
+                seed: 0,
+                steps: 0,
+                virtual_ns: 1_000_000_000,
+                rng_state: 0,
+                memory_pages: 1,
+                memory_bytes: 65_536,
+                prefix_ndjson: String::new(),
+                wasm_sha256: None,
+            },
+            memory: vec![0u8; 65_536],
+        };
+        let err = runner
+            .run_seed_with_loaded_snapshot(
+                &engine,
+                &linker,
+                0,
+                1,
+                &BTreeMap::new(),
+                &[],
+                &VirtualFs::new(),
+                &dummy_snap,
+            )
+            .err()
+            .expect("SnapshotRunner with SPOCK_WASI_SNAPSHOT must return an error");
+        assert!(err.to_string().contains("SPOCK_WASI_SNAPSHOT"));
     }
 }

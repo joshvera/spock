@@ -58,6 +58,7 @@ import {
   classifyTestTier1,
   runDstShardInTier1Dynamic,
   stripSpockLineComments,
+  TIER1_CHECK_HARNESS_JS,
   TIER1_DST_HARNESS_JS,
 } from "../src/tier1_dynamic.ts";
 import {
@@ -2105,5 +2106,279 @@ describe("R2-BE-14: splitUnifiedDiffByFile handles multi-file plain unified diff
     assert.equal(sections[2].path, "src/third.py");
     assert.equal(sections[2].isNew, true);
     assert.match(sections[2].patchText, /\+created = True/);
+  });
+});
+
+// ===========================================================================
+// Round-3 Runner & Tier-1 Regressions (R3-BRG-07, R3-BRG-08, R3-BRG-09, R3-BRG-10, R3-BRG-14)
+// ===========================================================================
+describe("R3-BRG-07/08/09/14: runner --test exact flag, chmod 0755 on entry_bins & exec entries, auto-symmetry/max-memory/max-distinct=0/parametric model, unsafe seeds", () => {
+  it("passes --test instead of --filter, chmods entry_bins & runtime=exec entries, wires --auto-symmetry/--max-memory/--max-distinct 0/parametric model, and rejects unsafe seed integers", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spock-r3-runner-"));
+    const recordedCallFile = join(tmp, "recorded-call.json");
+    const mockSpock = join(tmp, "mock-spock");
+    const mockDst = join(tmp, "mock-dst");
+
+    writeFileSync(
+      mockSpock,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv.includes("--version")) { console.log("spock mock"); process.exit(0); }
+const modes = {};
+for (const p of ["bin/override_sut", "bin/exec_sut"]) {
+  if (fs.existsSync(p)) {
+    modes[p] = fs.statSync(p).mode & 0o777;
+  }
+}
+fs.writeFileSync(${JSON.stringify(recordedCallFile)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  modes,
+}));
+if (process.argv[2] === "test") {
+  console.log(JSON.stringify([{ name: "t1", passed: true, actual: "ok", expected: "ok" }]));
+} else {
+  console.log(JSON.stringify({ ok: true }));
+}
+`,
+      { mode: 0o755 },
+    );
+
+    writeFileSync(mockDst, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const prevEnv = {
+      SPOCK_BIN: process.env.SPOCK_BIN,
+      SPOCK_DST_WASM_BIN: process.env.SPOCK_DST_WASM_BIN,
+      SPOCK_ARTIFACT_DIR: process.env.SPOCK_ARTIFACT_DIR,
+      SPOCK_SNAPSHOT_DIR: process.env.SPOCK_SNAPSHOT_DIR,
+      SPOCK_CWASM_DIR: process.env.SPOCK_CWASM_DIR,
+      SPOCK_WORK_DIR: process.env.SPOCK_WORK_DIR,
+    };
+    process.env.SPOCK_BIN = mockSpock;
+    process.env.SPOCK_DST_WASM_BIN = mockDst;
+    process.env.SPOCK_ARTIFACT_DIR = join(tmp, "artifacts");
+    process.env.SPOCK_SNAPSHOT_DIR = join(tmp, "snapshots");
+    process.env.SPOCK_CWASM_DIR = join(tmp, "cwasm");
+    process.env.SPOCK_WORK_DIR = join(tmp, "work");
+
+    const mod = await import(`../runner/server.mjs?r3brg=${Date.now()}`);
+    const srv = mod.createRunnerServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    const putBlob = async (buf) => {
+      const hash = createHash("sha256").update(buf).digest("hex");
+      const r = await fetch(`${url}/internal/artifacts/${hash}`, { method: "PUT", body: buf });
+      assert.equal(r.status, 200);
+      return hash;
+    };
+
+    try {
+      const specContent = `
+model M { init = S::init; next = S::next; }
+test t1 {
+  model = M;
+  mode = dst;
+  runtime = exec;
+  entry = "bin/exec_sut";
+}
+`;
+      const specHash = await putBlob(Buffer.from(specContent));
+      const execBinHash = await putBlob(Buffer.from("#!/bin/sh\necho ok\n"));
+      const overrideBinHash = await putBlob(Buffer.from("#!/bin/sh\necho override\n"));
+
+      // R3-BRG-07 & R3-BRG-08: handleTest passes --test (not --filter) and chmod 0755 on both entry_bins and runtime=exec entry
+      const testRes = await fetch(`${url}/internal/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [
+            { path: "spec.spock", hash: specHash },
+            { path: "bin/exec_sut", hash: execBinHash },
+            { path: "bin/override_sut", hash: overrideBinHash },
+          ],
+          spec: "spec.spock",
+          test_name: "t1",
+          seed_start: 0,
+          seed_end: 2,
+          entry_bins: ["sut=bin/override_sut"],
+        }),
+      });
+      assert.equal(testRes.status, 200);
+      const testCall = JSON.parse(readFileSync(recordedCallFile, "utf8"));
+      assert.equal(testCall.argv.includes("--filter"), false, "R3-BRG-07: must not pass --filter");
+      const testFlagIdx = testCall.argv.indexOf("--test");
+      assert.ok(testFlagIdx > 0, "R3-BRG-07: must pass --test");
+      assert.equal(testCall.argv[testFlagIdx + 1], "t1");
+      assert.equal(
+        testCall.modes["bin/override_sut"] & 0o111,
+        0o111,
+        "R3-BRG-08: entry_bins target must be chmod 0755",
+      );
+      assert.equal(
+        testCall.modes["bin/exec_sut"] & 0o111,
+        0o111,
+        "R3-BRG-08: runtime=exec entry must be chmod 0755",
+      );
+
+      // R3-BRG-14: handleTest rejects unsafe integer seed_start / seed_end with HTTP 400
+      for (const [s0, s1] of [
+        [9007199254740992, 9007199254740994],
+        [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1],
+        [1e20, 1e20 + 100000],
+      ]) {
+        const badSeedRes = await fetch(`${url}/internal/test`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            spec: "spec.spock",
+            test_name: "t1",
+            seed_start: s0,
+            seed_end: s1,
+          }),
+        });
+        assert.equal(badSeedRes.status, 400, `R3-BRG-14: expected 400 for [${s0}, ${s1})`);
+      }
+
+      // R3-BRG-09: handleCheck supports --auto-symmetry, --max-memory, --max-distinct 0, and parametric model names
+      const checkRes = await fetch(`${url}/internal/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "spec.spock", hash: specHash }],
+          paths: ["spec.spock"],
+          model: "app[db::Db=db::Mem,cache=lru]",
+          max_distinct: 0,
+          max_memory: "512MiB",
+          auto_symmetry: true,
+        }),
+      });
+      assert.equal(checkRes.status, 200);
+      const checkCall = JSON.parse(readFileSync(recordedCallFile, "utf8"));
+      assert.equal(checkCall.argv[checkCall.argv.indexOf("--model") + 1], "app[db::Db=db::Mem,cache=lru]");
+      assert.equal(checkCall.argv[checkCall.argv.indexOf("--max-distinct") + 1], "0");
+      assert.equal(checkCall.argv[checkCall.argv.indexOf("--max-memory") + 1], "512MiB");
+      assert.equal(checkCall.argv.includes("--auto-symmetry"), true);
+
+      // R3-BRG-09: handleProve also accepts parametric model names
+      const proveRes = await fetch(`${url}/internal/prove`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "spec.spock", hash: specHash }],
+          paths: ["spec.spock"],
+          model: "app[db::Db=db::Mem]",
+        }),
+      });
+      assert.equal(proveRes.status, 200);
+      const proveCall = JSON.parse(readFileSync(recordedCallFile, "utf8"));
+      assert.equal(proveCall.argv[proveCall.argv.indexOf("--model") + 1], "app[db::Db=db::Mem]");
+
+      // R3-BRG-09: reject invalid model names (leading '-', whitespace, shell metachars, control chars) and invalid max_memory
+      for (const badModel of ["-evil", "--model", "app bad", "app;rm", "app$(id)", "app\nnext", "app|cat"]) {
+        const res = await fetch(`${url}/internal/check`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            paths: ["spec.spock"],
+            model: badModel,
+          }),
+        });
+        assert.equal(res.status, 400, `R3-BRG-09: expected 400 for model '${badModel}'`);
+      }
+      for (const badMem of ["--evil", "512M;id", "10000000000G", "1.5G", "-1M"]) {
+        const res = await fetch(`${url}/internal/check`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            paths: ["spec.spock"],
+            max_memory: badMem,
+          }),
+        });
+        assert.equal(res.status, 400, `R3-BRG-09: expected 400 for max_memory '${badMem}'`);
+      }
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(r));
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("R3-BRG-08/09/10: Tier-1 entry_bins, auto_symmetry, abstract type/const, json suite parity, and exit_code 150 + trailing newline", () => {
+  it("declines Tier-1 on entry_bins, auto_symmetry, max_memory, json: true, and unbound abstract type/const declarations", () => {
+    const singleFile = [{ path: "m.spock", hash: "a".repeat(64) }];
+    const coreWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const simpleSpec = `
+model M { init = S::init; next = S::next; }
+test t_ok { model = M; mode = dst; runtime = wasm; entry = "a.wasm"; }
+`;
+
+    // R3-BRG-08: entry_bins non-empty -> Tier-2; empty -> Tier-1 eligible
+    assert.equal(classifyTestTier1(simpleSpec, "t_ok", singleFile, coreWasm, { entryBins: [] }).eligible, true);
+    assert.equal(
+      classifyTestTier1(simpleSpec, "t_ok", singleFile, coreWasm, { entryBins: ["a=bin/a.wasm"] }).eligible,
+      false,
+    );
+    assert.equal(
+      classifyTestTier1(simpleSpec, "t_ok", singleFile, coreWasm, { entry_bins: ["a=bin/a.wasm"] }).eligible,
+      false,
+    );
+
+    // R3-BRG-09: auto_symmetry & max_memory -> Tier-2
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, auto_symmetry: true }).eligible, false);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, max_memory: "512M" }).eligible, false);
+
+    // R3-BRG-10: json: true -> Tier-2 for full suite assessment JSON parity
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, json: true }).eligible, false);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, json: false }).eligible, true);
+
+    // R3-BRG-10: unbound abstract `type X;` and `const X: ...;` -> Tier-2; bound in model -> Tier-1 eligible
+    const unboundTypeSpec = `
+type Node;
+model M { init = S::init; next = S::next; }
+`;
+    assert.equal(classifyCheckTier1(unboundTypeSpec, { files: singleFile }).eligible, false);
+
+    const boundTypeSpec = `
+type Node;
+model M {
+  type Node = {n1, n2};
+  init = S::init;
+  next = S::next;
+}
+`;
+    assert.equal(classifyCheckTier1(boundTypeSpec, { files: singleFile }).eligible, true);
+
+    const unboundConstSpec = `
+const N: Int;
+model M { init = S::init; next = S::next; }
+`;
+    assert.equal(classifyCheckTier1(unboundConstSpec, { files: singleFile }).eligible, false);
+
+    const boundConstSpec = `
+const N: Int;
+const ZERO: Int = 0;
+model M {
+  const N = 3;
+  init = S::init;
+  next = S::next;
+}
+`;
+    assert.equal(classifyCheckTier1(boundConstSpec, { files: singleFile }).eligible, true);
+  });
+
+  it("R3-BRG-10: TIER1_CHECK_HARNESS_JS maps SpockError and error/limit/out_of_memory outcomes to exit_code 150 and appends trailing newline to JSON", () => {
+    assert.match(TIER1_CHECK_HARNESS_JS, /outcomeKind === "error" \|\| outcomeKind === "limit" \|\| outcomeKind === "out_of_memory"/);
+    assert.match(TIER1_CHECK_HARNESS_JS, /\?\s*150\b/);
+    assert.match(TIER1_CHECK_HARNESS_JS, /JSON\.stringify\(report\)\s*\+\s*"\\n"/);
+    assert.match(TIER1_CHECK_HARNESS_JS, /exit_code:\s*150/);
+    assert.doesNotMatch(TIER1_CHECK_HARNESS_JS, /exit_code:\s*2\b/);
   });
 });

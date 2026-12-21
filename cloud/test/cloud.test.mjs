@@ -10,6 +10,7 @@ import {
   constantTimeEqual,
   findPrimaryWasmArtifact,
   isSemanticFailure,
+  isValidMaxMemory,
   matchesExpect,
   parseInstanceTypeOrThrow,
   partitionSeeds,
@@ -5784,5 +5785,309 @@ describe("Round-2 Control Plane & Storage regressions (R2-BE-* & R2-CLI-*)", () 
       assert.equal(storedCwasm?.user, "tenant-a");
       assert.equal(storedCwasm?.label, "tenant-a-private-label");
     });
+  });
+
+  // ===========================================================================
+  // Round-3 Bridge, Protocol, Deploy & Worker Regressions (R3-BRG-01/03/04/08/09/13/14)
+  // ===========================================================================
+  describe("Round-3 Cloud Bridge, Protocol, Deploy & Worker Regressions (R3-BRG-*)", () => {
+  it("R3-BRG-01: fails closed when a shard errors before any seed runs (failed_seed === null && actual === 'error')", () => {
+    const baseResult = {
+      spec: "spec/a.spock",
+      name: "t1",
+      model: "M",
+      runtime: "exec",
+      entry: "bin/sut",
+      mode: "dst",
+      passed: true,
+      expected: "ok",
+      actual: "ok",
+      seeds_run: 5,
+      failed_seed: null,
+      seconds: 0.1,
+      seeds_per_sec: 50,
+      actions_covered: 2,
+      actions_total: 2,
+      fields_covered: 1,
+      fields_total: 1,
+      missing_actions: [],
+      missing_fields: [],
+    };
+    const errResult = {
+      ...baseResult,
+      passed: false,
+      actual: "error",
+      seeds_run: 0,
+      failed_seed: null,
+      actions_covered: 0,
+      actions_total: 0,
+      fields_covered: 0,
+      fields_total: 0,
+      detail: "permission denied spawning sut",
+    };
+
+    assert.equal(isSemanticFailure(baseResult), false);
+    assert.equal(isSemanticFailure({ ...baseResult, actual: "coverage" }), false);
+    assert.equal(isSemanticFailure(errResult), true);
+
+    const req = {
+      files: [{ path: "spec/a.spock", hash: "a".repeat(64) }],
+      spec: "spec/a.spock",
+      test_name: "t1",
+      seed_start: 0,
+      seed_end: 10,
+      expect: "ok",
+      coverage: "strict",
+    };
+
+    // Mixed ok shard + pre-seed error shard must NEVER silently return passed: true
+    const agg = aggregateTestShards(
+      req,
+      [
+        { result: baseResult, seed_start: 0, seed_end: 5, elapsed_ms: 10, runner_id: "r0", exit_code: 0 },
+        { result: errResult, seed_start: 5, seed_end: 10, elapsed_ms: 5, runner_id: "r1", exit_code: 1 },
+      ],
+      2,
+      false,
+      15,
+    );
+    assert.equal(agg.result.passed, false);
+    assert.equal(agg.result.actual, "error");
+    assert.equal(agg.result.failed_seed, null);
+    assert.equal(agg.result.detail, "permission denied spawning sut");
+    assert.equal(agg.result.replay, undefined);
+    assert.equal(agg.result.actions_total, 2);
+    assert.equal(agg.result.actions_covered, 2);
+
+    // Concrete failed_seed sorts deterministically ahead of failed_seed === null error shard
+    const seedFailResult = {
+      ...baseResult,
+      passed: false,
+      actual: "diverges",
+      seeds_run: 3,
+      failed_seed: 2,
+      detail: "state mismatch at step 4",
+    };
+    const aggWithConcrete = aggregateTestShards(
+      req,
+      [
+        { result: errResult, seed_start: 5, seed_end: 10, elapsed_ms: 5, runner_id: "r1", exit_code: 1 },
+        { result: seedFailResult, seed_start: 0, seed_end: 5, elapsed_ms: 8, runner_id: "r0", exit_code: 1 },
+      ],
+      2,
+      true,
+      12,
+    );
+    assert.equal(aggWithConcrete.result.passed, false);
+    assert.equal(aggWithConcrete.result.actual, "diverges");
+    assert.equal(aggWithConcrete.result.failed_seed, 2);
+  });
+
+  it("R3-BRG-03, R3-BRG-04, R3-BRG-13: static _headers, /mcp/* runWorkerFirst, non-container bindings under NO_CONTAINERS, parameterized container names, 0.18.0 bump", () => {
+    const cloudRoot = resolve(import.meta.dirname, "..");
+
+    // R3-BRG-03: cloud/public/_headers
+    const headersPath = join(cloudRoot, "public", "_headers");
+    assert.equal(existsSync(headersPath), true, "cloud/public/_headers must exist");
+    const headersText = readFileSync(headersPath, "utf8");
+    assert.match(headersText, /^\/\*\s*$/m);
+    assert.match(headersText, /X-Frame-Options:\s*DENY/);
+    assert.match(headersText, /Content-Security-Policy:\s*frame-ancestors 'none'/);
+    assert.match(headersText, /X-Content-Type-Options:\s*nosniff/);
+    assert.match(headersText, /Referrer-Policy:\s*strict-origin-when-cross-origin/);
+
+    // R3-BRG-03 / 04 / 13: cloud/cloudflare.config.ts
+    const cfConfig = readFileSync(join(cloudRoot, "cloudflare.config.ts"), "utf8");
+    assert.match(cfConfig, /"\/mcp\/\*"/, "runWorkerFirst must include /mcp/*");
+    assert.match(cfConfig, /SPOCK_CLOUD_VERSION:\s*bindings\.text\("0\.18\.0"\)/);
+    assert.match(cfConfig, /SPOCK_RUNNER_CONTAINER_NAME/);
+    assert.match(cfConfig, /SPOCK_VERIFIER_CONTAINER_NAME/);
+    assert.match(cfConfig, /WORKER_NAME === "spock-cloud" \? "spock-runner" : `\$\{WORKER_NAME\}-runner`/);
+    assert.match(cfConfig, /WORKER_NAME === "spock-cloud" \? "spock-verifier" : `\$\{WORKER_NAME\}-verifier`/);
+
+    // Non-container bindings/exports must NOT be gated behind !NO_CONTAINERS
+    assert.doesNotMatch(cfConfig, /\.\.\.\(!NO_CONTAINERS\s*\?\s*\{\s*LOADER:/);
+    assert.match(cfConfig, /\n\s*LOADER:\s*bindings\.workerLoader\(\),/);
+    // Extract the !NO_CONTAINERS env block and ensure only SPOCK_RUNNER & VERIFIER_SANDBOX live inside it
+    const noContainerEnvMatch = /\.\.\.\(!NO_CONTAINERS\s*\?\s*\{([\s\S]*?)\}\s*:\s*\{\}\)/.exec(cfConfig);
+    assert.ok(noContainerEnvMatch, "expected !NO_CONTAINERS env gate for containers");
+    assert.match(noContainerEnvMatch[1], /SPOCK_RUNNER:/);
+    assert.match(noContainerEnvMatch[1], /VERIFIER_SANDBOX:/);
+    assert.doesNotMatch(noContainerEnvMatch[1], /JOB_COORDINATOR|CAMPAIGN_AGENT|EVENT_HUB|LOADER/);
+    // Ensure exports block keeps SpockJobCoordinator, CampaignAgent, EventHub unconditional
+    const exportsIdx = cfConfig.indexOf("exports: {");
+    assert.ok(exportsIdx > 0);
+    const exportsSection = cfConfig.slice(exportsIdx);
+    assert.doesNotMatch(exportsSection, /!NO_CONTAINERS/);
+    assert.match(exportsSection, /SpockJobCoordinator:\s*exports\.durableObject\(\{\s*storage:\s*"sqlite"\s*\}\)/);
+    assert.match(exportsSection, /CampaignAgent:\s*exports\.durableObject\(\{\s*storage:\s*"sqlite"\s*\}\)/);
+    assert.match(exportsSection, /EventHub:\s*exports\.durableObject\(\{\s*storage:\s*"sqlite"\s*\}\)/);
+
+    // R3-BRG-13: cloud/package.json version 0.18.0
+    const pkg = JSON.parse(readFileSync(join(cloudRoot, "package.json"), "utf8"));
+    assert.equal(pkg.version, "0.18.0");
+  });
+
+  it("R3-BRG-08, R3-BRG-09, R3-BRG-14: worker entry_bins Tier-1 bypass guard, auto_symmetry/max_memory validation & forwarding, unsafe seed integer rejection", async () => {
+    // Protocol max_memory validator
+    for (const good of ["512M", "2GiB", "1024B", "4G", "64KiB", "1048576", "1T"]) {
+      assert.equal(isValidMaxMemory(good), true, `expected valid max_memory: ${good}`);
+    }
+    for (const bad of ["", "--evil", "512M;id", "1234567890G", "1.5G", "-10M", "512 M", 512, null]) {
+      assert.equal(isValidMaxMemory(bad), false, `expected invalid max_memory: ${String(bad)}`);
+    }
+
+    await withWorkerModule(async (mod) => {
+      const { tables, storage } = makeStorageTables();
+      const specSrc = `
+model M { init = S::init; next = S::next; }
+test t {
+  model = M;
+  mode = dst;
+  runtime = wasm;
+  entry = "app.wasm";
+}
+`;
+      const specBytes = new TextEncoder().encode(specSrc);
+      const specHash = await sha256Hex(specBytes);
+      const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      const wasmHash = await sha256Hex(wasmBytes);
+      await storage.putArtifact(specHash, "spock", "spec.spock", specBytes);
+      await storage.putArtifact(wasmHash, "wasm", "app.wasm", wasmBytes);
+
+      let coordStartPayload = null;
+      let runnerCheckPayload = null;
+      const env = {
+        __tables: tables,
+        LOADER: { get() { throw new Error("Tier-1 LOADER must not be invoked"); } },
+        ASSETS: { async fetch() { return new Response("", { status: 404 }); } },
+        JOB_COORDINATOR: {
+          getByName() {
+            return {
+              async fetch(_url, init) {
+                coordStartPayload = JSON.parse(String(init?.body ?? "{}"));
+                return Response.json({ ok: true });
+              },
+            };
+          },
+        },
+        SPOCK_RUNNER: {
+          getByName() {
+            return {
+              async fetch(_url, init) {
+                runnerCheckPayload = JSON.parse(String(init?.body ?? "{}"));
+                return Response.json({
+                  exit_code: 0,
+                  stdout: "ok\n",
+                  stderr: "",
+                  elapsed_ms: 5,
+                  runner_id: "mock-runner",
+                });
+              },
+            };
+          },
+        },
+      };
+
+      // R3-BRG-08: POST /v1/test with entry_bins skips Tier-1 even for core WASI P1 Wasm
+      const ebRes = await mod.app.fetch(
+        new Request("http://127.0.0.1/v1/test", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [
+              { path: "spec.spock", hash: specHash },
+              { path: "app.wasm", hash: wasmHash },
+            ],
+            spec: "spec.spock",
+            test_name: "t",
+            seed_start: 0,
+            seed_end: 5,
+            entry_bins: ["app=app.wasm"],
+          }),
+        }),
+        env,
+        fakeExecCtx,
+      );
+      assert.equal(ebRes.status, 200);
+      assert.equal(coordStartPayload.tier1, undefined, "entry_bins must skip Tier-1");
+      assert.match(String(coordStartPayload.tier1SkipReason), /entry_bins requires Tier-2/);
+
+      // R3-BRG-14: POST /v1/test rejects unsafe integer seeds and negative seeds with HTTP 400
+      for (const [s0, s1] of [
+        [9007199254740992, 9007199254740994],
+        [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1],
+        [1e20, 1e20 + 100000],
+        [-1, 5],
+      ]) {
+        const badSeedRes = await mod.app.fetch(
+          new Request("http://127.0.0.1/v1/test", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              files: [{ path: "spec.spock", hash: specHash }],
+              spec: "spec.spock",
+              test_name: "t",
+              seed_start: s0,
+              seed_end: s1,
+            }),
+          }),
+          env,
+          fakeExecCtx,
+        );
+        assert.equal(badSeedRes.status, 400, `expected 400 for seed range [${s0}, ${s1})`);
+      }
+
+      // R3-BRG-09: POST /v1/check rejects invalid max_memory and non-boolean auto_symmetry (400)
+      const badMemRes = await mod.app.fetch(
+        new Request("http://127.0.0.1/v1/check", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            paths: ["spec.spock"],
+            max_memory: "--evil",
+          }),
+        }),
+        env,
+        fakeExecCtx,
+      );
+      assert.equal(badMemRes.status, 400);
+
+      const badSymRes = await mod.app.fetch(
+        new Request("http://127.0.0.1/v1/check", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            paths: ["spec.spock"],
+            auto_symmetry: "yes",
+          }),
+        }),
+        env,
+        fakeExecCtx,
+      );
+      assert.equal(badSymRes.status, 400);
+
+      // R3-BRG-09: POST /v1/check with auto_symmetry: true & max_memory: "512M" skips Tier-1 and forwards both
+      const okCheckRes = await mod.app.fetch(
+        new Request("http://127.0.0.1/v1/check", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            paths: ["spec.spock"],
+            auto_symmetry: true,
+            max_memory: "512M",
+          }),
+        }),
+        env,
+        fakeExecCtx,
+      );
+      assert.equal(okCheckRes.status, 200);
+      assert.equal(runnerCheckPayload.auto_symmetry, true);
+      assert.equal(runnerCheckPayload.max_memory, "512M");
+    });
+  });
   });
 });

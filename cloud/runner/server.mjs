@@ -7,6 +7,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -57,6 +58,8 @@ const HEX_SHA256 = /^[0-9a-f]{64}$/;
 // Reject ".", "..", leading ".", and any non-safe characters.
 const SAFE_SNAPSHOT_ID = /^(?!\.\.?$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/;
+const SAFE_MODEL_NAME = /^[A-Za-z_][A-Za-z0-9_.:=\[\],-]{0,255}$/;
+const SAFE_MAX_MEMORY = /^[0-9]{1,9}(?:[KMGTP]i?B?|B)?$/i;
 const ALLOWED_SOLVERS = new Set(["native", "z3", "cvc5"]);
 
 const artifactLastAccess = new Map();
@@ -319,6 +322,105 @@ function validateIdentifier(val, fieldName) {
     throw new HttpError(400, `invalid ${fieldName}: ${String(val)}`);
   }
   return val;
+}
+
+function validateModelName(val) {
+  if (typeof val !== "string" || !SAFE_MODEL_NAME.test(val) || val.startsWith("-")) {
+    throw new HttpError(400, `invalid model: ${String(val)}`);
+  }
+  return val;
+}
+
+function validateMaxMemory(val) {
+  if (typeof val !== "string" || !SAFE_MAX_MEMORY.test(val)) {
+    throw new HttpError(400, `invalid max_memory: ${String(val)}`);
+  }
+  return val;
+}
+
+function stripSpockLineComments(src) {
+  let out = "";
+  let inStr = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      out += ch;
+      if (ch === "\\" && i + 1 < src.length) {
+        out += src[++i];
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+    } else if (ch === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      if (i < src.length && src[i] === "\n") out += "\n";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function extractTestBlockExecEntry(specSource, testName) {
+  const clean = stripSpockLineComments(specSource);
+  const blocks = new Map();
+  const re = /\btest\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/g;
+  let m;
+  while ((m = re.exec(clean)) !== null) {
+    const name = m[1];
+    let depth = 1;
+    let i = m.index + m[0].length;
+    const bodyStart = i;
+    let inStr = false;
+    while (i < clean.length && depth > 0) {
+      const ch = clean[i];
+      if (ch === '"' && clean[i - 1] !== "\\") {
+        inStr = !inStr;
+      } else if (!inStr) {
+        if (ch === "{") depth += 1;
+        else if (ch === "}") depth -= 1;
+      }
+      i += 1;
+    }
+    if (depth === 0) {
+      blocks.set(name, clean.slice(bodyStart, i - 1));
+    }
+  }
+  if (!blocks.has(testName)) return null;
+  const visited = new Set();
+  const resolveBlock = (name) => {
+    if (visited.has(name)) return { runtime: undefined, entry: undefined };
+    visited.add(name);
+    const body = blocks.get(name) ?? "";
+    let base = { runtime: undefined, entry: undefined };
+    const inherit = /\.\.([A-Za-z_][A-Za-z0-9_]*)\s*;/.exec(body);
+    if (inherit && blocks.has(inherit[1])) {
+      base = resolveBlock(inherit[1]);
+    }
+    const runtime = /\bruntime\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*;/.exec(body)?.[1] ?? base.runtime;
+    const entry = /\bentry\s*=\s*"([^"]+)"\s*;/.exec(body)?.[1] ?? base.entry;
+    return { runtime, entry };
+  };
+  const resolved = resolveBlock(testName);
+  return resolved.runtime === "exec" && resolved.entry ? resolved.entry : null;
+}
+
+function chmodIfInsideJobDir(jobDir, dest) {
+  const checkRel = relative(jobDir, dest);
+  if (checkRel.startsWith("..") || checkRel.startsWith("/") || checkRel === "") {
+    return;
+  }
+  try {
+    if (existsSync(dest) && statSync(dest).isFile()) {
+      chmodSync(dest, 0o755);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function validateFilter(val) {
@@ -749,13 +851,13 @@ async function handleTest(req, signal) {
   const safeTestName = validateIdentifier(test_name, "test_name");
   const start = Number(seed_start);
   const end = Number(seed_end);
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) {
     throw new HttpError(400, `invalid seed range [${seed_start}, ${seed_end})`);
   }
 
   const jobDir = materializeWorkspace(files);
   try {
-    const cliArgs = ["test", "--local", "--json", "--filter", safeTestName];
+    const cliArgs = ["test", "--local", "--json", "--test", safeTestName];
     if (single_seed && end - start === 1) {
       cliArgs.push("--seed", String(start));
     } else {
@@ -789,8 +891,30 @@ async function handleTest(req, signal) {
         if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
           throw new HttpError(400, `entry_bin escapes workspace: ${eb}`);
         }
+        chmodIfInsideJobDir(jobDir, dest);
         cliArgs.push("--entry-bin", `${name}=${rel}`);
       }
+    }
+    // Restore executable bit on `runtime = exec` entry files materialized from content-addressed artifacts.
+    if (Array.isArray(files)) {
+      for (const f of files) {
+        if (!f || f.extract === true || typeof f.path !== "string") continue;
+        if (f.kind === "exec" || f.kind === "bin" || f.executable === true) {
+          chmodIfInsideJobDir(jobDir, resolve(jobDir, safeRelPath(f.path)));
+        }
+      }
+    }
+    const specAbs = resolve(jobDir, safeSpec);
+    try {
+      if (existsSync(specAbs) && statSync(specAbs).size <= 2 * 1024 * 1024) {
+        const execEntry = extractTestBlockExecEntry(readFileSync(specAbs, "utf8"), safeTestName);
+        if (execEntry && !execEntry.startsWith("/") && !execEntry.includes("\0")) {
+          chmodIfInsideJobDir(jobDir, resolve(jobDir, execEntry));
+          chmodIfInsideJobDir(jobDir, resolve(dirname(specAbs), execEntry));
+        }
+      }
+    } catch {
+      // non-fatal; spock itself reports spec parse issues
     }
     cliArgs.push("--", safeSpec);
 
@@ -853,7 +977,7 @@ async function handleCheck(req, signal) {
   const body = await readJson(req);
   const cliArgs = ["check", "--local"];
   if (body.model !== undefined && body.model !== null && body.model !== "") {
-    cliArgs.push("--model", validateIdentifier(body.model, "model"));
+    cliArgs.push("--model", validateModelName(body.model));
   }
   if (body.filter !== undefined && body.filter !== null && body.filter !== "") {
     cliArgs.push("--filter", validateFilter(body.filter));
@@ -869,7 +993,10 @@ async function handleCheck(req, signal) {
     cliArgs.push("--workers", validateIntFlag(body.workers, "workers", 1, 256));
   }
   if (body.max_distinct != null) {
-    cliArgs.push("--max-distinct", validateIntFlag(body.max_distinct, "max_distinct", 1, 1_000_000_000));
+    cliArgs.push("--max-distinct", validateIntFlag(body.max_distinct, "max_distinct", 0, 1_000_000_000));
+  }
+  if (body.max_memory !== undefined && body.max_memory !== null && body.max_memory !== "") {
+    cliArgs.push("--max-memory", validateMaxMemory(body.max_memory));
   }
   if (body.symbolic) {
     cliArgs.push("--symbolic");
@@ -889,6 +1016,7 @@ async function handleCheck(req, signal) {
     } else {
       if (body.no_coi) cliArgs.push("--no-coi");
       if (body.no_por) cliArgs.push("--no-por");
+      if (body.auto_symmetry) cliArgs.push("--auto-symmetry");
     }
   }
   const safePaths = [];
@@ -919,7 +1047,7 @@ async function handleProve(req, signal) {
   const body = await readJson(req);
   const cliArgs = ["prove", "--local"];
   if (body.model !== undefined && body.model !== null && body.model !== "") {
-    cliArgs.push("--model", validateIdentifier(body.model, "model"));
+    cliArgs.push("--model", validateModelName(body.model));
   }
   if (body.filter !== undefined && body.filter !== null && body.filter !== "") {
     cliArgs.push("--filter", validateFilter(body.filter));

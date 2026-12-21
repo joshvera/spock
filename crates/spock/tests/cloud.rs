@@ -1415,3 +1415,822 @@ fn cloud_node_exits_without_reconnecting_on_401_403_and_close_4000_4001() {
         });
     }
 }
+
+/// R3-BRG-02: CLI refuses out-of-root exfiltration via untrusted `.spock` specs, symlinks,
+/// and sensitive files BEFORE uploading any artifacts.
+#[test]
+fn r3_brg_02_cli_blocks_exfiltration_via_untrusted_spec_and_symlinks() {
+    let server = MockCloudServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    let conn = spock_cmd(&cfg_path)
+        .args(["cloud", "connect", &server.url, "--token", TEST_TOKEN])
+        .output()
+        .unwrap();
+    assert!(conn.status.success());
+
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let secret = outside.join("secret.js");
+    fs::write(&secret, "export function run() {}\n").unwrap();
+    let outside_spec = outside.join("secret.spock");
+    fs::write(&outside_spec, "struct S { x: Int }\n").unwrap();
+
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("spec")).unwrap();
+    fs::write(proj.join("spock.toml"), "").unwrap();
+
+    // 1. Untrusted `.spock` referencing `../outside/secret.js` in `entry` must fail with 0 uploads.
+    let spec_path = proj.join("spec/evil.spock");
+    fs::write(
+        &spec_path,
+        r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test steal {
+    model = m;
+    mode = dst;
+    runtime = js;
+    entry = "../outside/secret.js";
+    seeds = 1;
+    steps = 1;
+}
+"#,
+    )
+    .unwrap();
+
+    let out = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "spec/evil.spock", "--cloud", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "out-of-root entry must fail");
+    let arr: Vec<Value> = serde_json::from_slice(&out.stdout).expect("valid JSON test output");
+    assert!(
+        arr[0]["detail"].as_str().unwrap_or("").contains("out-of-root"),
+        "expected out-of-root error: {arr:?}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+
+    // 2. Escaping `.spock` symlink in `./spec` must fail `spock check --cloud` with 0 uploads.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_spec, proj.join("spec/escape.spock")).unwrap();
+        let chk = spock_cmd(&cfg_path)
+            .current_dir(&proj)
+            .args(["check", "--cloud", "--json"])
+            .output()
+            .unwrap();
+        assert!(!chk.status.success(), "escaping symlink in spec/ must fail check --cloud");
+        let stderr = String::from_utf8_lossy(&chk.stderr);
+        assert!(stderr.contains("out-of-root symlink"), "unexpected stderr: {stderr}");
+        assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+        fs::remove_file(proj.join("spec/escape.spock")).unwrap();
+    }
+}
+
+/// R3-BRG-05: `spock check --cloud` with no paths passes the default directory relative path
+/// (`spec`) in `remote_paths`, so library-only `.spock` files without models are skipped just like
+/// local `spock check`.
+#[test]
+fn r3_brg_05_cloud_check_default_spec_dir_skips_library_files() {
+    let captured_paths: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let cap_srv = Arc::clone(&captured_paths);
+    let artifacts: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let arts_srv = Arc::clone(&artifacts);
+    let spock_bin = PathBuf::from(env!("CARGO_BIN_EXE_spock"));
+
+    let srv = CustomHttpServer::start(move |method, path, _headers, body| match (method, path) {
+        ("GET", "/health") => (200, json!({ "ok": true, "authenticated": true })),
+        ("POST", "/v1/artifacts/check") => {
+            let req: Value = serde_json::from_slice(body).unwrap_or_default();
+            let hashes: Vec<String> = req["hashes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            (200, json!({ "present": [], "missing": hashes }))
+        }
+        ("POST", "/v1/artifacts") => {
+            let h = sha256_hex(body);
+            arts_srv.lock().unwrap().insert(h.clone(), body.to_vec());
+            (200, json!({ "hash": h, "size": body.len(), "existed": false }))
+        }
+        ("POST", "/v1/check") => {
+            let req: Value = serde_json::from_slice(body).unwrap();
+            let paths: Vec<String> = req["paths"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            *cap_srv.lock().unwrap() = Some(paths.clone());
+
+            let dir = tempfile::tempdir().unwrap();
+            let store = arts_srv.lock().unwrap();
+            for f in req["files"].as_array().cloned().unwrap_or_default() {
+                let rel = f["path"].as_str().unwrap();
+                let hash = f["hash"].as_str().unwrap();
+                let dest = dir.path().join(rel);
+                if let Some(par) = dest.parent() {
+                    fs::create_dir_all(par).unwrap();
+                }
+                fs::write(&dest, store.get(hash).unwrap()).unwrap();
+            }
+            let mut cmd = Command::new(&spock_bin);
+            cmd.current_dir(dir.path()).args(["check", "--local", "--json"]);
+            for p in &paths {
+                cmd.arg(p);
+            }
+            let out = cmd.output().unwrap();
+            (
+                200,
+                json!({
+                    "exit_code": out.status.code().unwrap_or(1),
+                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    "stderr": String::from_utf8_lossy(&out.stderr),
+                    "elapsed_ms": 1,
+                    "runner_id": "check-0",
+                }),
+            )
+        }
+        _ => (404, json!({ "error": "not found" })),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("spec")).unwrap();
+    // Library file with NO `model` block:
+    fs::write(proj.join("spec/lib.spock"), "fn inc(x: Int) -> Int { x + 1 }\n").unwrap();
+    // Entry model that imports `lib`:
+    fs::write(
+        proj.join("spec/app.spock"),
+        r#"
+use lib;
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S {
+        require self.x < 2;
+        S { x: lib::inc(self.x) }
+    }
+}
+model app {
+    init = S::init;
+    next = S::next;
+    deadlock = false;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &cfg_path,
+        json!({ "endpoint": srv.url, "auth_mode": "bearer", "token": TEST_TOKEN, "default": false })
+            .to_string(),
+    )
+    .unwrap();
+
+    let out = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["check", "--cloud", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "default-dir cloud check with library file must succeed; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        captured_paths.lock().unwrap().as_deref(),
+        Some(&["spec".to_owned()][..]),
+        "default-dir cloud check must send relative default dir `spec` instead of enumerating files"
+    );
+}
+
+/// R3-BRG-06: `--snapshot` uploads local `.snap` files via `POST /v1/snapshots`
+/// (`application/octet-stream`) and sends the returned `snapshot.id`; remote IDs are validated
+/// against `[A-Za-z0-9_-]{8,128}` BEFORE uploading artifacts.
+#[test]
+fn r3_brg_06_cloud_test_snapshot_uploads_local_file_and_validates_remote_id() {
+    let artifact_uploads = Arc::new(AtomicUsize::new(0));
+    let snapshot_uploads = Arc::new(AtomicUsize::new(0));
+    let captured_snap_ct: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_snap_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let captured_test_snap_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let au = Arc::clone(&artifact_uploads);
+    let su = Arc::clone(&snapshot_uploads);
+    let sct = Arc::clone(&captured_snap_ct);
+    let sb = Arc::clone(&captured_snap_bytes);
+    let tsid = Arc::clone(&captured_test_snap_id);
+
+    let srv = CustomHttpServer::start(move |method, path, headers, body| match (method, path) {
+        ("POST", "/v1/artifacts/check") => {
+            let req: Value = serde_json::from_slice(body).unwrap_or_default();
+            let hashes: Vec<String> = req["hashes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            (200, json!({ "present": [], "missing": hashes }))
+        }
+        ("POST", "/v1/artifacts") => {
+            au.fetch_add(1, Ordering::SeqCst);
+            (200, json!({ "hash": sha256_hex(body), "size": body.len(), "existed": false }))
+        }
+        ("POST", "/v1/snapshots") => {
+            su.fetch_add(1, Ordering::SeqCst);
+            *sct.lock().unwrap() = headers.get("content-type").cloned();
+            *sb.lock().unwrap() = Some(body.to_vec());
+            (200, json!({ "snapshot": { "id": "snap_uploaded_99887766", "size": body.len() } }))
+        }
+        ("POST", "/v1/test") => {
+            let req: Value = serde_json::from_slice(body).unwrap();
+            *tsid.lock().unwrap() = req["snapshot_id"].as_str().map(str::to_owned);
+            (
+                200,
+                json!({
+                    "result": {
+                        "spec": req["spec"],
+                        "name": req["test_name"],
+                        "model": "m",
+                        "runtime": "js",
+                        "entry": "sim.mjs",
+                        "mode": "dst",
+                        "passed": true,
+                        "expected": "ok",
+                        "actual": "ok",
+                        "seeds_run": 1,
+                        "failed_seed": null,
+                        "seconds": 0.01,
+                        "seeds_per_sec": 100.0,
+                        "actions_covered": 1,
+                        "actions_total": 1,
+                        "fields_covered": 1,
+                        "fields_total": 1,
+                        "missing_actions": [],
+                        "missing_fields": []
+                    },
+                    "cloud": {
+                        "shards_requested": 1,
+                        "shards_completed": 1,
+                        "stopped_early": false,
+                        "wall_ms": 10,
+                        "runner_ids": ["r-0"]
+                    }
+                }),
+            )
+        }
+        _ => (404, json!({ "error": "not found" })),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    fs::write(
+        &cfg_path,
+        json!({ "endpoint": srv.url, "auth_mode": "bearer", "token": TEST_TOKEN, "default": false })
+            .to_string(),
+    )
+    .unwrap();
+
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("sim.mjs"), "export function run() {}\n").unwrap();
+    fs::write(
+        proj.join("a.spock"),
+        r#"
+struct S { x: Int }
+impl S { action init() -> S { S { x: 0 } } action next(self) -> S { self } }
+model m { init = S::init; next = S::next; deadlock = false; }
+test t { model = m; mode = dst; runtime = js; entry = "sim.mjs"; seeds = 1; steps = 1; }
+"#,
+    )
+    .unwrap();
+
+    // 1. Invalid remote snapshot ID must fail BEFORE uploading any artifacts.
+    let bad = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "a.spock", "--cloud", "--snapshot", "bad!id", "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert_eq!(
+        artifact_uploads.load(Ordering::SeqCst),
+        0,
+        "must not upload artifacts on bad snapshot id"
+    );
+    assert_eq!(snapshot_uploads.load(Ordering::SeqCst), 0);
+
+    // 2. Local `.snap` file must upload via POST /v1/snapshots (application/octet-stream) and pass returned ID.
+    let snap_bytes = b"SPOCK-SNAP-BINARY-DATA";
+    fs::write(proj.join("boot.snap"), snap_bytes).unwrap();
+    let ok_local = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "a.spock", "--cloud", "--snapshot", "boot.snap", "--json"])
+        .output()
+        .unwrap();
+    assert!(ok_local.status.success(), "stdout={}", String::from_utf8_lossy(&ok_local.stdout));
+    assert_eq!(snapshot_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(captured_snap_ct.lock().unwrap().as_deref(), Some("application/octet-stream"));
+    assert_eq!(captured_snap_bytes.lock().unwrap().as_deref(), Some(&snap_bytes[..]));
+    assert_eq!(captured_test_snap_id.lock().unwrap().as_deref(), Some("snap_uploaded_99887766"));
+
+    // 3. Valid remote snapshot ID passes through directly without calling POST /v1/snapshots.
+    let ok_remote = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "a.spock", "--cloud", "--snapshot", "snap_remote_12345678", "--json"])
+        .output()
+        .unwrap();
+    assert!(ok_remote.status.success());
+    assert_eq!(
+        snapshot_uploads.load(Ordering::SeqCst),
+        1,
+        "remote ID must not call POST /v1/snapshots"
+    );
+    assert_eq!(captured_test_snap_id.lock().unwrap().as_deref(), Some("snap_remote_12345678"));
+}
+
+/// R3-BRG-08: Relative `--entry-bin` resolves against CWD first (falling back to project root)
+/// and returns an explicit error if the specified file does not exist.
+#[test]
+fn r3_brg_08_cloud_test_entry_bin_resolves_cwd_first_and_errors_when_missing() {
+    let captured_entry_bins: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let ceb = Arc::clone(&captured_entry_bins);
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let up = Arc::clone(&uploads);
+
+    let srv = CustomHttpServer::start(move |method, path, _headers, body| match (method, path) {
+        ("POST", "/v1/artifacts/check") => {
+            let req: Value = serde_json::from_slice(body).unwrap_or_default();
+            let hashes: Vec<String> = req["hashes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            (200, json!({ "present": [], "missing": hashes }))
+        }
+        ("POST", "/v1/artifacts") => {
+            up.fetch_add(1, Ordering::SeqCst);
+            (200, json!({ "hash": sha256_hex(body), "size": body.len(), "existed": false }))
+        }
+        ("POST", "/v1/test") => {
+            let req: Value = serde_json::from_slice(body).unwrap();
+            *ceb.lock().unwrap() = Some(
+                req["entry_bins"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+            );
+            (
+                200,
+                json!({
+                    "result": {
+                        "spec": req["spec"],
+                        "name": req["test_name"],
+                        "model": "m",
+                        "runtime": "exec",
+                        "entry": "mybin",
+                        "mode": "dst",
+                        "passed": true,
+                        "expected": "ok",
+                        "actual": "ok",
+                        "seeds_run": 1,
+                        "failed_seed": null,
+                        "seconds": 0.01,
+                        "seeds_per_sec": 100.0,
+                        "actions_covered": 1,
+                        "actions_total": 1,
+                        "fields_covered": 1,
+                        "fields_total": 1,
+                        "missing_actions": [],
+                        "missing_fields": []
+                    },
+                    "cloud": {
+                        "shards_requested": 1,
+                        "shards_completed": 1,
+                        "stopped_early": false,
+                        "wall_ms": 10,
+                        "runner_ids": ["r-0"]
+                    }
+                }),
+            )
+        }
+        _ => (404, json!({ "error": "not found" })),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    fs::write(
+        &cfg_path,
+        json!({ "endpoint": srv.url, "auth_mode": "bearer", "token": TEST_TOKEN, "default": false })
+            .to_string(),
+    )
+    .unwrap();
+
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("spec")).unwrap();
+    fs::write(proj.join("spock.toml"), "").unwrap();
+    fs::write(
+        proj.join("spec/a.spock"),
+        r#"
+struct S { x: Int }
+impl S { action init() -> S { S { x: 0 } } action next(self) -> S { self } }
+model m { init = S::init; next = S::next; deadlock = false; }
+test t { model = m; mode = dst; runtime = exec; entry = "mybin"; seeds = 1; steps = 1; }
+"#,
+    )
+    .unwrap();
+
+    // Missing `--entry-bin` must fail with explicit error and 0 uploads.
+    let missing = spock_cmd(&cfg_path)
+        .current_dir(tmp.path())
+        .args([
+            "test",
+            "proj/spec/a.spock",
+            "--cloud",
+            "--entry-bin",
+            "mybin=missing_bin",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let arr: Vec<Value> = serde_json::from_slice(&missing.stdout).unwrap();
+    assert!(
+        arr[0]["detail"].as_str().unwrap_or("").contains("does not exist"),
+        "expected explicit missing entry-bin error: {arr:?}"
+    );
+    assert_eq!(uploads.load(Ordering::SeqCst), 0);
+
+    // Relative `--entry-bin` existing in CWD (`tmp/cwd_bin`) must resolve against CWD first!
+    fs::write(tmp.path().join("cwd_bin"), "#!/bin/sh\nexit 0\n").unwrap();
+    let ok = spock_cmd(&cfg_path)
+        .current_dir(tmp.path())
+        .args(["test", "proj/spec/a.spock", "--cloud", "--entry-bin", "mybin=cwd_bin", "--json"])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "stdout={}", String::from_utf8_lossy(&ok.stdout));
+    let bins = captured_entry_bins.lock().unwrap().clone().unwrap_or_default();
+    assert_eq!(bins, vec!["mybin=cwd_bin".to_owned()]);
+}
+
+/// R3-BRG-09: `spock check --cloud` validates `--max-memory` locally via `parse_size` BEFORE
+/// cloud dispatch and threads `auto_symmetry` and `max_memory` through `CloudCheckRequest`.
+#[test]
+fn r3_brg_09_cloud_check_threads_auto_symmetry_and_validates_max_memory() {
+    let check_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cr = Arc::clone(&check_requests);
+    let any_request = Arc::new(AtomicUsize::new(0));
+    let ar = Arc::clone(&any_request);
+
+    let srv = CustomHttpServer::start(move |method, path, _headers, body| {
+        ar.fetch_add(1, Ordering::SeqCst);
+        match (method, path) {
+            ("POST", "/v1/artifacts/check") => (200, json!({ "present": [], "missing": [] })),
+            ("POST", "/v1/check") => {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                cr.lock().unwrap().push(req);
+                (
+                    200,
+                    json!({
+                        "exit_code": 0,
+                        "stdout": "{\"ok\":true}\n",
+                        "stderr": "",
+                        "elapsed_ms": 5,
+                        "runner_id": "check-0"
+                    }),
+                )
+            }
+            _ => (404, json!({ "error": "not found" })),
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    fs::write(
+        &cfg_path,
+        json!({ "endpoint": srv.url, "auth_mode": "bearer", "token": TEST_TOKEN, "default": false })
+            .to_string(),
+    )
+    .unwrap();
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("spec")).unwrap();
+    fs::write(
+        proj.join("spec/a.spock"),
+        "struct S { x: Int }\nimpl S { action init() -> S { S { x: 0 } } action next(self) -> S { self } }\nmodel m { init = S::init; next = S::next; deadlock = false; }\n",
+    )
+    .unwrap();
+
+    // 1. Invalid `--max-memory` must fail locally BEFORE hitting the cloud server!
+    let bad = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["check", "spec/a.spock", "--cloud", "--max-memory", "not-a-size", "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert_eq!(
+        any_request.load(Ordering::SeqCst),
+        0,
+        "invalid --max-memory must not dispatch to cloud"
+    );
+    let err_json: Value = serde_json::from_slice(&bad.stderr).expect("stderr must be valid JSON");
+    assert_eq!(err_json["kind"], "error");
+
+    // 2. Valid `--auto-symmetry` and `--max-memory 256M` must be threaded into CloudCheckRequest.
+    let ok = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args([
+            "check",
+            "spec/a.spock",
+            "--cloud",
+            "--auto-symmetry",
+            "--max-memory",
+            "256M",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    let reqs = check_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["auto_symmetry"], true);
+    assert_eq!(reqs[0]["max_memory"], "256M");
+}
+
+/// R3-BRG-11: When a spec lives in a subdirectory of a project without `spock.toml` (e.g. Cargo.toml
+/// project with `models/a.spock`), `spock test --cloud` synthesizes an empty `spock.toml` at project
+/// root so the container resolves the exact same project root and finds root-relative `sim.mjs`.
+#[test]
+fn r3_brg_11_cloud_test_synthesizes_spock_toml_for_subdir_project() {
+    let server = MockCloudServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    fs::write(
+        &cfg_path,
+        json!({ "endpoint": server.url, "auth_mode": "bearer", "token": TEST_TOKEN, "default": false })
+            .to_string(),
+    )
+    .unwrap();
+
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("models")).unwrap();
+    // Anchor project root with Cargo.toml (NO spock.toml on disk!):
+    fs::write(proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(
+        proj.join("sim.mjs"),
+        r#"
+export function run(ctx) {
+  ctx.init({ x: 0 });
+  ctx.step("next", { x: 0 });
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("models/a.spock"),
+        r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test t { model = m; mode = dst; runtime = js; entry = "sim.mjs"; seeds = 2; steps = 1; }
+"#,
+    )
+    .unwrap();
+
+    let out = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "models/a.spock", "--cloud", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cloud test must succeed via synthetic spock.toml; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let arr: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(arr[0]["passed"], true);
+}
+
+/// R3-BRG-12 & R3-BRG-14:
+/// - `format_replay` emits `--cloud`, `--snapshot`, `--bundle` on failing cloud tests;
+/// - embedded JS & Python DST drivers forward `test.args`;
+/// - `--json` suppresses plain-text `spock cloud: ...` progress lines on stderr (sync + async 202)
+///   and emits JSON for `parse_kv_flags` errors;
+/// - seeds `> (2^53) - 2` are rejected on cloud BEFORE artifact upload.
+#[test]
+fn r3_brg_12_and_14_replay_args_json_stderr_and_safe_cloud_seed() {
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let up = Arc::clone(&uploads);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let pl = Arc::clone(&polls);
+
+    let srv = CustomHttpServer::start(move |method, path, _headers, body| match (method, path) {
+        ("POST", "/v1/artifacts/check") => {
+            let req: Value = serde_json::from_slice(body).unwrap_or_default();
+            let hashes: Vec<String> = req["hashes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            (200, json!({ "present": [], "missing": hashes }))
+        }
+        ("POST", "/v1/artifacts") => {
+            up.fetch_add(1, Ordering::SeqCst);
+            (200, json!({ "hash": sha256_hex(body), "size": body.len(), "existed": false }))
+        }
+        ("POST", "/v1/test") => (
+            202,
+            json!({
+                "job_id": "job-r3-14",
+                "shards": 1,
+                "instance_type": "lite",
+                "poll_url": "/v1/jobs/job-r3-14"
+            }),
+        ),
+        ("GET", "/v1/jobs/job-r3-14") => {
+            pl.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                json!({
+                    "job": {
+                        "status": "failed",
+                        "shardsCompleted": 1,
+                        "shardsRequested": 1,
+                        "output": {
+                            "result": {
+                                "spec": "spec/a.spock",
+                                "name": "t",
+                                "model": "m",
+                                "runtime": "node",
+                                "entry": "sim.mjs",
+                                "mode": "dst",
+                                "passed": false,
+                                "expected": "ok",
+                                "actual": "diverges",
+                                "seeds_run": 1,
+                                "failed_seed": 7,
+                                "seconds": 0.01,
+                                "seeds_per_sec": 100.0,
+                                "actions_covered": 1,
+                                "actions_total": 1,
+                                "fields_covered": 1,
+                                "fields_total": 1,
+                                "missing_actions": [],
+                                "missing_fields": []
+                            },
+                            "cloud": {
+                                "shards_requested": 1,
+                                "shards_completed": 1,
+                                "stopped_early": true,
+                                "wall_ms": 10,
+                                "runner_ids": ["r-0"]
+                            }
+                        }
+                    }
+                }),
+            )
+        }
+        _ => (404, json!({ "error": "not found" })),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    fs::write(
+        &cfg_path,
+        json!({ "endpoint": srv.url, "auth_mode": "bearer", "token": TEST_TOKEN, "default": false })
+            .to_string(),
+    )
+    .unwrap();
+
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("spec")).unwrap();
+    fs::write(proj.join("spock.toml"), "").unwrap();
+    fs::write(proj.join("extra.txt"), "bundle-data").unwrap();
+    // Script that fails unless `--marker ok` is forwarded via `test.args`!
+    fs::write(
+        proj.join("sim.mjs"),
+        r#"
+export function run(ctx) {
+  if (!process.argv.includes("--marker") || !ctx.args.includes("ok")) {
+    throw new Error("missing forwarded test.args: " + JSON.stringify(process.argv));
+  }
+  ctx.init({ x: 0 });
+  ctx.step("next", { x: 0 });
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("spec/a.spock"),
+        r#"
+struct S { x: Int }
+impl S { action init() -> S { S { x: 0 } } action next(self) -> S { self } }
+model m { init = S::init; next = S::next; deadlock = false; }
+test t {
+    model = m;
+    mode = dst;
+    runtime = node;
+    entry = "sim.mjs";
+    args = ["--marker", "ok"];
+    seeds = 1;
+    steps = 1;
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Local run verifies embedded node DST driver forwards `test.args` cleanly!
+    let local_ok = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "spec/a.spock", "--local", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        local_ok.status.success(),
+        "embedded node driver must forward test.args; stdout={} stderr={}",
+        String::from_utf8_lossy(&local_ok.stdout),
+        String::from_utf8_lossy(&local_ok.stderr)
+    );
+
+    // 2. `parse_kv_flags` error with `--json` must emit structured JSON on stderr.
+    let bad_kv = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "spec/a.spock", "--entry-bin", "missing_equals", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_kv.status.code(), Some(2));
+    let kv_err: Value = serde_json::from_slice(&bad_kv.stderr)
+        .expect("parse_kv_flags error with --json must be valid JSON on stderr");
+    assert_eq!(kv_err["kind"], "error");
+
+    // 3. Seed > (2^53) - 2 (9_007_199_254_740_991) must fail BEFORE uploading artifacts.
+    let unsafe_seed = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "spec/a.spock", "--cloud", "--seed", "9007199254740991", "--json"])
+        .output()
+        .unwrap();
+    assert!(!unsafe_seed.status.success());
+    let seed_arr: Vec<Value> = serde_json::from_slice(&unsafe_seed.stdout).unwrap();
+    assert!(
+        seed_arr[0]["detail"].as_str().unwrap_or("").contains("9007199254740990"),
+        "expected safe cloud seed limit error: {seed_arr:?}"
+    );
+    assert_eq!(uploads.load(Ordering::SeqCst), 0, "unsafe seed must fail before artifact upload");
+
+    // 4. Async cloud test with `--cloud --snapshot --bundle --json`:
+    //    - stderr must NOT contain any plain-text `spock cloud:` progress lines;
+    //    - replay command must emit `--cloud`, `--snapshot`, and `--bundle`.
+    let cloud_fail = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args([
+            "test",
+            "spec/a.spock",
+            "--cloud",
+            "--snapshot",
+            "snap_remote_12345678",
+            "--bundle",
+            "extra.txt",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cloud_fail.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&cloud_fail.stderr);
+    assert!(
+        !stderr.contains("spock cloud:"),
+        "--json must suppress plain-text `spock cloud:` progress lines; stderr={stderr:?}"
+    );
+    let fail_arr: Vec<Value> = serde_json::from_slice(&cloud_fail.stdout).unwrap();
+    let replay = fail_arr[0]["replay"].as_str().unwrap_or("");
+    assert!(replay.contains("--cloud"), "expected --cloud in replay: {replay}");
+    assert!(
+        replay.contains("--snapshot snap_remote_12345678"),
+        "expected --snapshot in replay: {replay}"
+    );
+    assert!(replay.contains("--bundle extra.txt"), "expected --bundle in replay: {replay}");
+    assert!(uploads.load(Ordering::SeqCst) > 0, "expected artifacts uploaded");
+    assert!(polls.load(Ordering::SeqCst) > 0, "expected async job polled");
+}

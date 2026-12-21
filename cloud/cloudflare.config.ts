@@ -14,6 +14,12 @@ const PORTAL_ONLY = process.env.SPOCK_PORTAL_ONLY === "1" || process.env.SPOCK_P
 const NO_CONTAINERS = process.env.SPOCK_NO_CONTAINERS === "1" || process.env.SPOCK_NO_CONTAINERS === "true";
 const R2_BUCKET_NAME = process.env.SPOCK_R2_BUCKET?.trim() || "spock-cloud-snapshots";
 const ARTIFACTS_NAMESPACE = process.env.SPOCK_ARTIFACTS_NAMESPACE?.trim() ?? "spock-findings";
+const RUNNER_CONTAINER_NAME =
+  process.env.SPOCK_RUNNER_CONTAINER_NAME?.trim() ||
+  (WORKER_NAME === "spock-cloud" ? "spock-runner" : `${WORKER_NAME}-runner`);
+const VERIFIER_CONTAINER_NAME =
+  process.env.SPOCK_VERIFIER_CONTAINER_NAME?.trim() ||
+  (WORKER_NAME === "spock-cloud" ? "spock-verifier" : `${WORKER_NAME}-verifier`);
 
 const runnerImageRef = process.env.SPOCK_RUNNER_IMAGE?.trim();
 const verifierImageRef = process.env.SPOCK_VERIFIER_IMAGE?.trim();
@@ -21,7 +27,7 @@ const verifierImageRef = process.env.SPOCK_VERIFIER_IMAGE?.trim();
 const spockRunnerContainer = NO_CONTAINERS
   ? null
   : defineContainer({
-      name: "spock-runner",
+      name: RUNNER_CONTAINER_NAME,
       schedulingPolicy: "durable-object",
       observability: { enabled: true },
       images: {
@@ -34,7 +40,7 @@ const spockRunnerContainer = NO_CONTAINERS
 const spockVerifierContainer = NO_CONTAINERS
   ? null
   : defineContainer({
-      name: "spock-verifier",
+      name: VERIFIER_CONTAINER_NAME,
       schedulingPolicy: "durable-object",
       observability: { enabled: true },
       images: {
@@ -71,6 +77,7 @@ export default defineConfig(({ mode }) => {
           "/admin/api/*",
           "/portal/api/*",
           "/mcp",
+          "/mcp/*",
           "/webhooks/*",
         ],
       },
@@ -81,10 +88,10 @@ export default defineConfig(({ mode }) => {
       },
       env: {
         ASSETS: bindings.assets(),
-        SPOCK_CLOUD_VERSION: bindings.text("0.17.0"),
+        SPOCK_CLOUD_VERSION: bindings.text("0.18.0"),
         ...(PORTAL_ONLY ? { SPOCK_PUBLIC_PORTAL: bindings.text("1") } : {}),
         AI: bindings.ai(),
-        ...(!NO_CONTAINERS ? { LOADER: bindings.workerLoader() } : {}),
+        LOADER: bindings.workerLoader(),
         SNAPSHOTS: bindings.r2({ name: R2_BUCKET_NAME }),
         ...(ARTIFACTS_NAMESPACE && ARTIFACTS_NAMESPACE !== "none"
           ? { FINDING_REPOS: bindings.artifacts({ namespace: ARTIFACTS_NAMESPACE }) }
@@ -99,20 +106,20 @@ export default defineConfig(({ mode }) => {
                 worker: WORKER_NAME,
                 exportName: "VerifierSandbox",
               }),
-              JOB_COORDINATOR: bindings.durableObject({
-                worker: WORKER_NAME,
-                exportName: "SpockJobCoordinator",
-              }),
-              CAMPAIGN_AGENT: bindings.durableObject({
-                worker: WORKER_NAME,
-                exportName: "CampaignAgent",
-              }),
-              EVENT_HUB: bindings.durableObject({
-                worker: WORKER_NAME,
-                exportName: "EventHub",
-              }),
             }
           : {}),
+        JOB_COORDINATOR: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "SpockJobCoordinator",
+        }),
+        CAMPAIGN_AGENT: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "CampaignAgent",
+        }),
+        EVENT_HUB: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "EventHub",
+        }),
         PR_SHEPHERD: bindings.durableObject({
           worker: WORKER_NAME,
           exportName: "PrShepherd",
@@ -151,13 +158,9 @@ export default defineConfig(({ mode }) => {
               }),
             }
           : {}),
-        ...(!NO_CONTAINERS
-          ? {
-              SpockJobCoordinator: exports.durableObject({ storage: "sqlite" }),
-              CampaignAgent: exports.durableObject({ storage: "sqlite" }),
-              EventHub: exports.durableObject({ storage: "sqlite" }),
-            }
-          : {}),
+        SpockJobCoordinator: exports.durableObject({ storage: "sqlite" }),
+        CampaignAgent: exports.durableObject({ storage: "sqlite" }),
+        EventHub: exports.durableObject({ storage: "sqlite" }),
         PrShepherd: exports.durableObject({ storage: "sqlite" }),
         NodeHub: exports.durableObject({ storage: "sqlite" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),

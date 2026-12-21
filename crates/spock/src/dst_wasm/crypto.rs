@@ -49,10 +49,18 @@ pub fn deflate(input: &[u8]) -> Result<Vec<u8>, std::io::Error> {
     enc.finish()
 }
 
-/// Deterministic raw deflate decompression.
-pub fn inflate(input: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-    let mut dec = DeflateDecoder::new(input);
+/// Deterministic raw deflate decompression with a strict output byte cap
+/// (prevents deflate bombs from exhausting host memory before the cap check).
+pub fn inflate(input: &[u8], cap: usize) -> Result<Vec<u8>, std::io::Error> {
+    let dec = DeflateDecoder::new(input);
+    let mut limited = dec.take((cap as u64).saturating_add(1));
     let mut out = Vec::new();
-    dec.read_to_end(&mut out)?;
+    limited.read_to_end(&mut out)?;
+    if out.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "inflated output exceeds capacity",
+        ));
+    }
     Ok(out)
 }

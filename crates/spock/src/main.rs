@@ -255,34 +255,6 @@ fn check(args: CheckArgs) -> ExitCode {
         }
     };
 
-    match cloud_cmd::resolve_target(args.cloud) {
-        Ok(cloud_cmd::Target::Cloud(cfg)) => {
-            return cloud_cmd::execute_check(
-                &cfg,
-                &args.suite,
-                cloud_cmd::CloudCheckOptions {
-                    max_distinct: args.max_distinct.or(defaults.max_distinct),
-                    symbolic: args.symbolic,
-                    depth: args.depth,
-                    solver: args.solver.as_str(),
-                    timeout: args.timeout,
-                    dump_smt: args.dump_smt,
-                    no_coi: args.no_coi,
-                    no_por: args.no_por,
-                    exact: args.exact,
-                },
-            );
-        }
-        Ok(cloud_cmd::Target::Local) => {}
-        Err(error) => {
-            if args.suite.json {
-                eprintln!("{}", json_stderr_error(&error));
-            } else {
-                eprintln!("error: {error}");
-            }
-            return ExitCode::from(SPEC_ERROR);
-        }
-    }
     let max_memory_bytes = match args.max_memory.as_deref() {
         Some(raw) => match spock_engine::memory::parse_size(raw) {
             Ok(bytes) => Some(bytes),
@@ -297,6 +269,37 @@ fn check(args: CheckArgs) -> ExitCode {
         },
         None => None,
     };
+
+    match cloud_cmd::resolve_target(args.cloud) {
+        Ok(cloud_cmd::Target::Cloud(cfg)) => {
+            return cloud_cmd::execute_check(
+                &cfg,
+                &args.suite,
+                cloud_cmd::CloudCheckOptions {
+                    max_distinct: args.max_distinct.or(defaults.max_distinct),
+                    max_memory: args.max_memory.clone(),
+                    symbolic: args.symbolic,
+                    depth: args.depth,
+                    solver: args.solver.as_str(),
+                    timeout: args.timeout,
+                    dump_smt: args.dump_smt,
+                    no_coi: args.no_coi,
+                    no_por: args.no_por,
+                    exact: args.exact,
+                    auto_symmetry: args.auto_symmetry && !args.exact,
+                },
+            );
+        }
+        Ok(cloud_cmd::Target::Local) => {}
+        Err(error) => {
+            if args.suite.json {
+                eprintln!("{}", json_stderr_error(&error));
+            } else {
+                eprintln!("error: {error}");
+            }
+            return ExitCode::from(SPEC_ERROR);
+        }
+    }
     let engine = if args.symbolic {
         suite::run::Engine::Symbolic(suite::run::SymbolicSettings {
             solver: args.solver.into(),

@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+pub const MAX_NET_PACKET_BYTES: usize = 1024 * 1024;
+pub const MAX_NET_PACKETS_PER_NODE: usize = 4096;
+pub const MAX_NET_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct Packet {
     pub from: u32,
@@ -20,6 +24,7 @@ pub struct Packet {
 #[derive(Debug, Clone, Default)]
 pub struct VirtualNet {
     pub queues: BTreeMap<u32, Vec<Packet>>,
+    pub queued_bytes: usize,
     pub partitioned: BTreeSet<u32>,
     /// Directed `(from, to)` links blocked by asymmetric partitions.
     pub blocked_links: BTreeSet<(u32, u32)>,
@@ -38,6 +43,7 @@ impl VirtualNet {
             |k: &str| -> u8 { faults.get(k).and_then(Value::as_u64).unwrap_or(0).min(100) as u8 };
         Self {
             queues: BTreeMap::new(),
+            queued_bytes: 0,
             partitioned: BTreeSet::new(),
             blocked_links: BTreeSet::new(),
             drop_pct: pct("drop"),
@@ -98,6 +104,15 @@ impl VirtualNet {
             self.dropped_count += 1;
             return 0;
         }
+        let payload_len = payload.len();
+        let node_len = self.queues.get(&to).map_or(0, Vec::len);
+        if payload_len > MAX_NET_PACKET_BYTES
+            || node_len >= MAX_NET_PACKETS_PER_NODE
+            || self.queued_bytes.saturating_add(payload_len) > MAX_NET_TOTAL_BYTES
+        {
+            self.dropped_count += 1;
+            return 0;
+        }
 
         let base_delay = if self.reorder_pct > 0 && (rng_u64() % 100) < u64::from(self.reorder_pct)
         {
@@ -107,17 +122,24 @@ impl VirtualNet {
             1_000_000 // 1ms baseline LAN latency
         };
 
+        let want_dup = self.duplicate_pct > 0 && (rng_u64() % 100) < u64::from(self.duplicate_pct);
+        let dup_delay = if want_dup { ((rng_u64() % 25) + 1) * 1_000_000 } else { 0 };
+
         let q = self.queues.entry(to).or_default();
         q.push(Packet {
             from,
             payload: payload.clone(),
             deliver_at_ns: now_ns.saturating_add(base_delay),
         });
+        self.queued_bytes = self.queued_bytes.saturating_add(payload_len);
 
-        if self.duplicate_pct > 0 && (rng_u64() % 100) < u64::from(self.duplicate_pct) {
+        if want_dup
+            && q.len() < MAX_NET_PACKETS_PER_NODE
+            && self.queued_bytes.saturating_add(payload_len) <= MAX_NET_TOTAL_BYTES
+        {
             self.duplicated_count += 1;
-            let dup_delay = ((rng_u64() % 25) + 1) * 1_000_000;
             q.push(Packet { from, payload, deliver_at_ns: now_ns.saturating_add(dup_delay) });
+            self.queued_bytes = self.queued_bytes.saturating_add(payload_len);
         }
         1
     }
@@ -142,8 +164,10 @@ impl VirtualNet {
                 .map(|(idx, _)| idx)
                 .unwrap_or(0)
         };
+        let pkt = q.remove(pick);
+        self.queued_bytes = self.queued_bytes.saturating_sub(pkt.payload.len());
         self.delivered_count += 1;
-        Some(q.remove(pick))
+        Some(pkt)
     }
 
     pub fn pending(&self, node: u32) -> u32 {

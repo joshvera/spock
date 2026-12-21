@@ -30,10 +30,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use super::{SandboxState, vfs::VirtualFs};
+use super::{
+    SandboxState,
+    vfs::{DEFAULT_MAX_BYTES, VirtualFs},
+};
 
 pub const CTL_DEV_FD: i32 = 1_000_002;
 pub const CTL_DEV_PATH: &str = "/dev/spock_ctl";
+
+pub const MAX_CTL_IN_BUF: usize = 1024 * 1024;
+pub const MAX_CTL_OUT_BUF: usize = 4 * 1024 * 1024;
+pub const MAX_CTL_TRACE_EVENTS: usize = 10_000;
+pub const MAX_CTL_SNAPSHOTS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct HostSnapshot {
@@ -59,12 +67,25 @@ impl CtlState {
     }
 
     pub fn record(&mut self, channel: &str, at_ms: u64, event: Value) {
-        if self.trace_channels.contains(channel) || self.trace_channels.contains("*") {
+        if (self.trace_channels.contains(channel) || self.trace_channels.contains("*"))
+            && self.trace_events.len() < MAX_CTL_TRACE_EVENTS
+        {
             self.trace_events.push(json!({
                 "channel": channel,
                 "at_ms": at_ms,
                 "event": event,
             }));
+        }
+    }
+
+    pub fn push_out(&mut self, bytes: &[u8]) {
+        if self.out_pos >= self.out_buf.len() {
+            self.out_buf.clear();
+            self.out_pos = 0;
+        }
+        let unread = self.out_buf.len().saturating_sub(self.out_pos);
+        if unread.saturating_add(bytes.len()) <= MAX_CTL_OUT_BUF {
+            self.out_buf.extend_from_slice(bytes);
         }
     }
 
@@ -85,6 +106,11 @@ impl CtlState {
 }
 
 pub(crate) fn ctl_write(state: &mut SandboxState, bytes: &[u8]) -> usize {
+    if state.ctl.in_buf.len().saturating_add(bytes.len()) > MAX_CTL_IN_BUF {
+        state.ctl.in_buf.clear();
+        state.ctl.push_out(b"{\"ok\":false,\"error\":\"ctl request exceeds buffer limit\"}\n");
+        return bytes.len();
+    }
     state.ctl.in_buf.extend_from_slice(bytes);
     while let Some(nl) = state.ctl.in_buf.iter().position(|&b| b == b'\n') {
         let line: Vec<u8> = state.ctl.in_buf.drain(..=nl).collect();
@@ -95,7 +121,7 @@ pub(crate) fn ctl_write(state: &mut SandboxState, bytes: &[u8]) -> usize {
         let resp = handle_ctl_request(state, trimmed);
         let mut s = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned());
         s.push('\n');
-        state.ctl.out_buf.extend_from_slice(s.as_bytes());
+        state.ctl.push_out(s.as_bytes());
     }
     bytes.len()
 }
@@ -147,7 +173,10 @@ fn handle_ctl_request(state: &mut SandboxState, line: &str) -> Value {
         }
 
         "vfs.set_max_bytes" => {
-            let bytes = req.get("bytes").and_then(Value::as_u64);
+            let bytes = match req.get("bytes").and_then(Value::as_u64) {
+                Some(b) => Some(b.min(DEFAULT_MAX_BYTES)),
+                None => Some(DEFAULT_MAX_BYTES),
+            };
             state.vfs.max_bytes = bytes;
             state.ctl.record(
                 "faults",
@@ -358,6 +387,14 @@ fn handle_ctl_request(state: &mut SandboxState, line: &str) -> Value {
 
         "snapshot.save" => {
             let name = req.get("name").and_then(Value::as_str).unwrap_or("default").to_owned();
+            if !state.ctl.snapshots.contains_key(&name)
+                && state.ctl.snapshots.len() >= MAX_CTL_SNAPSHOTS
+            {
+                return json!({
+                    "ok": false,
+                    "error": format!("snapshot limit exceeded (max {MAX_CTL_SNAPSHOTS})"),
+                });
+            }
             let snap = HostSnapshot {
                 vfs: state.vfs.clone(),
                 virtual_ns: state.virtual_ns,

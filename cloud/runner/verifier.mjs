@@ -61,15 +61,180 @@ const SANDBOX_UID = CAN_DROP_PRIVILEGES ? PARSED_SANDBOX_UID : null;
 const SANDBOX_GID = CAN_DROP_PRIVILEGES ? (PARSED_SANDBOX_GID ?? PARSED_SANDBOX_UID) : null;
 
 mkdirSync(ARTIFACT_DIR, { recursive: true, mode: 0o700 });
-mkdirSync(WORK_DIR, { recursive: true, mode: 0o755 });
+mkdirSync(WORK_DIR, { recursive: true, mode: 0o711 });
 mkdirSync(CTRL_DIR, { recursive: true, mode: 0o700 });
 mkdirSync(EXPLORE_CACHE_DIR, { recursive: true, mode: 0o700 });
 try {
   chmodSync(ARTIFACT_DIR, 0o700);
+  chmodSync(WORK_DIR, 0o711);
   chmodSync(CTRL_DIR, 0o700);
   chmodSync(EXPLORE_CACHE_DIR, 0o700);
 } catch {
   // ignore in restricted environments
+}
+
+const SANDBOX_SHARED_TMP_DIRS = ["/tmp", "/var/tmp", "/dev/shm"];
+const PROTECTED_SANDBOX_PATHS = [WORK_DIR, ARTIFACT_DIR, CTRL_DIR, EXPLORE_CACHE_DIR];
+
+/**
+ * FIFO async mutex serializing untrusted sandboxed runs (`/internal/verify` and
+ * `/internal/explore` `run_cmd`) so concurrent requests sharing `SANDBOX_UID`
+ * cannot inspect or mutate each other's workspaces or survive across gates.
+ */
+export function createAsyncMutex() {
+  let tail = Promise.resolve();
+  return async function withLock(signal, fn) {
+    if (signal?.aborted) {
+      throw new HttpError(499, "request aborted while waiting for sandbox lock");
+    }
+    const prev = tail;
+    let release;
+    tail = new Promise((r) => {
+      release = r;
+    });
+    let acquired = false;
+    try {
+      if (signal) {
+        await new Promise((resolveWait, rejectWait) => {
+          const onAbort = () => {
+            rejectWait(new HttpError(499, "request aborted while waiting for sandbox lock"));
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          prev.then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolveWait();
+          });
+        });
+      } else {
+        await prev;
+      }
+      acquired = true;
+      if (signal?.aborted) {
+        throw new HttpError(499, "request aborted while waiting for sandbox lock");
+      }
+      return await fn();
+    } finally {
+      if (acquired) {
+        release();
+      } else {
+        prev.then(() => release());
+      }
+    }
+  };
+}
+
+const withSandboxLock = createAsyncMutex();
+
+/**
+ * Scan Linux `/proc/<pid>/status` and SIGKILL every process whose real, effective, saved,
+ * or filesystem UID matches `uid` (defeating `setsid()` / `setpgid()` survivors that escape
+ * `-child.pid` process-group signaling).
+ */
+export function killAllSandboxProcesses(
+  uid = SANDBOX_UID,
+  { procRoot = "/proc", killFn = (pid, sig) => process.kill(pid, sig), maxPasses = 3, selfPid = process.pid } = {},
+) {
+  if (typeof uid !== "number" || !Number.isInteger(uid) || uid <= 0) return [];
+  const killed = new Set();
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let entries;
+    try {
+      entries = readdirSync(procRoot);
+    } catch {
+      break;
+    }
+    let foundThisPass = 0;
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (!Number.isSafeInteger(pid) || pid <= 1 || pid === selfPid) continue;
+      let statusText;
+      try {
+        statusText = readFileSync(join(procRoot, name, "status"), "utf8");
+      } catch {
+        continue;
+      }
+      const m = /^Uid:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(statusText);
+      if (!m) continue;
+      const matchesUid =
+        Number(m[1]) === uid ||
+        Number(m[2]) === uid ||
+        Number(m[3]) === uid ||
+        Number(m[4]) === uid;
+      if (!matchesUid) continue;
+      foundThisPass += 1;
+      try {
+        killFn(pid, "SIGKILL");
+        killed.add(pid);
+      } catch {
+        // already exited or inaccessible
+      }
+    }
+    if (foundThisPass === 0) break;
+  }
+  return Array.from(killed);
+}
+
+function isProtectedPath(entryPath, protectedPaths) {
+  const resolvedEntry = resolve(entryPath);
+  for (const p of protectedPaths) {
+    if (!p) continue;
+    const rp = resolve(p);
+    if (
+      resolvedEntry === rp ||
+      rp.startsWith(resolvedEntry + sep) ||
+      resolvedEntry.startsWith(rp + sep)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Remove any files, symlinks, or directories owned by `uid` in shared world-writable
+ * directories (`/tmp`, `/var/tmp`, `/dev/shm`) while strictly skipping `WORK_DIR`,
+ * `ARTIFACT_DIR`, `CTRL_DIR`, and `EXPLORE_CACHE_DIR`.
+ */
+export function purgeSandboxWritableDirs(
+  uid = SANDBOX_UID,
+  { dirs = SANDBOX_SHARED_TMP_DIRS, protectedPaths = PROTECTED_SANDBOX_PATHS } = {},
+) {
+  if (typeof uid !== "number" || !Number.isInteger(uid) || uid <= 0) return [];
+  const removed = [];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    let names;
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const full = join(dir, name);
+      if (isProtectedPath(full, protectedPaths)) continue;
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.uid !== uid) continue;
+      rmDirForce(full);
+      removed.push(full);
+    }
+  }
+  return removed;
+}
+
+function scrubSandboxEnvironment() {
+  if (!CAN_DROP_PRIVILEGES || SANDBOX_UID === null) return;
+  killAllSandboxProcesses(SANDBOX_UID);
+  purgeSandboxWritableDirs(SANDBOX_UID);
 }
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
@@ -771,9 +936,11 @@ async function handleVerify(req, signal) {
 
   const { reproFiles, fixFiles } = checkPatchesDefenseInDepth(repro_patch, fix_patch);
 
-  const boundedTimeout = Math.min(15 * 60 * 1000, Math.max(5_000, Math.floor(Number(timeout_ms) || DEFAULT_VERIFY_TIMEOUT_MS)));
-  const timed = withTimeoutSignal(signal, boundedTimeout);
-  const jobId = `${Date.now()}-${randomBytes(6).toString("hex")}`;
+  return withSandboxLock(signal, async () => {
+    scrubSandboxEnvironment();
+    const boundedTimeout = Math.min(15 * 60 * 1000, Math.max(5_000, Math.floor(Number(timeout_ms) || DEFAULT_VERIFY_TIMEOUT_MS)));
+    const timed = withTimeoutSignal(signal, boundedTimeout);
+    const jobId = `${Date.now()}-${randomBytes(6).toString("hex")}`;
   // R2-BE-05: Keep 01-repro.patch, 02-fix.patch, controller git env, and bundle staging in a
   // controller-only sibling dir (CTRL_DIR, 0700) — NEVER inside gate1-repo/..
   const ctrlJobDir = join(CTRL_DIR, `verify-${jobId}`);
@@ -956,13 +1123,17 @@ async function handleVerify(req, signal) {
       runRepro = await shIn(gate1Prep.dir, repro_cmd, gate1Env);
       log(`=== GATE 1: repro_cmd on base_sha + Commit 1 (exit ${runRepro.exit_code}, ${runRepro.elapsed_ms}ms) ===\n${runRepro.stdout}${runRepro.stderr}`.trim());
     } finally {
-      // Completely destroy Gate 1's repo directory, .git, HOME, TMPDIR, and any sibling files before Gate 2 starts.
+      // Completely destroy Gate 1's repo directory, .git, HOME, TMPDIR, any sibling files,
+      // any setsid()/setpgid() survivors owned by SANDBOX_UID, and any shared /tmp|/var/tmp|/dev/shm
+      // artifacts owned by SANDBOX_UID before Gate 2 starts.
+      scrubSandboxEnvironment();
       rmDirForce(gate1Env.HOME);
       rmDirForce(gate1Env.TMPDIR);
       rmDirForce(gate1JobDir);
       if (!CAN_DROP_PRIVILEGES && gate1VendorDir) {
         rmDirForce(gate1VendorDir);
       }
+      scrubSandboxEnvironment();
     }
 
     if (timed.signal.aborted) {
@@ -1168,6 +1339,7 @@ async function handleVerify(req, signal) {
     };
   } finally {
     timed.cleanup();
+    scrubSandboxEnvironment();
     rmDirForce(ctrlJobDir);
     rmDirForce(gate1JobDir);
     rmDirForce(gate2JobDir);
@@ -1176,7 +1348,9 @@ async function handleVerify(req, signal) {
       if (gate1VendorDir) rmDirForce(gate1VendorDir);
       if (gate2VendorDir) rmDirForce(gate2VendorDir);
     }
+    scrubSandboxEnvironment();
   }
+  });
 }
 
 const exploreCacheLastAccess = new Map();
@@ -1384,37 +1558,42 @@ async function handleExplore(req, signal) {
     const cmd = typeof body.cmd === "string" ? body.cmd.trim() : "";
     if (!cmd || cmd.length > 4000) throw new HttpError(400, "cmd must be 1..4000 chars");
     const timeoutMs = Math.min(60_000, Math.max(5_000, (Number(body.timeout_sec ?? 45) || 45) * 1000));
-    const exploreId = `${Date.now()}-${randomBytes(4).toString("hex")}`;
-    const jobDir = join(WORK_DIR, `explore-${exploreId}`);
-    const repoDir = join(jobDir, "repo");
-    const vendorDir = vendorHash ? join(WORK_DIR, `explore-vendor-${exploreId}`) : null;
-    mkdirSync(jobDir, { recursive: true, mode: 0o700 });
-    mkdirSync(repoDir, { recursive: true });
-    const timed = withTimeoutSignal(signal, timeoutMs);
-    try {
-      extractVerifiedArtifact(repoHash, repoDir, { stripSingleTopDir: true });
-      if (vendorHash && vendorDir) {
-        mkdirSync(vendorDir, { recursive: true, mode: 0o755 });
-        extractVerifiedArtifact(vendorHash, vendorDir);
+    return withSandboxLock(signal, async () => {
+      scrubSandboxEnvironment();
+      const exploreId = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+      const jobDir = join(WORK_DIR, `explore-${exploreId}`);
+      const repoDir = join(jobDir, "repo");
+      const vendorDir = vendorHash ? join(WORK_DIR, `explore-vendor-${exploreId}`) : null;
+      mkdirSync(jobDir, { recursive: true, mode: 0o700 });
+      mkdirSync(repoDir, { recursive: true });
+      const timed = withTimeoutSignal(signal, timeoutMs);
+      try {
+        extractVerifiedArtifact(repoHash, repoDir, { stripSingleTopDir: true });
+        if (vendorHash && vendorDir) {
+          mkdirSync(vendorDir, { recursive: true, mode: 0o755 });
+          extractVerifiedArtifact(vendorHash, vendorDir);
+        }
+        const env = makeSanitizedEnv(jobDir, vendorDir, "explore");
+        chownTree(jobDir, SANDBOX_UID, SANDBOX_GID);
+        const out = await runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env, {
+          sandboxed: true,
+        });
+        return {
+          ok: out.exit_code === 0,
+          action,
+          exit_code: out.exit_code,
+          stdout: out.stdout.slice(0, 24 * 1024),
+          stderr: out.stderr.slice(0, 12 * 1024),
+          duration_ms: Date.now() - started,
+        };
+      } finally {
+        timed.cleanup();
+        scrubSandboxEnvironment();
+        rmDirForce(jobDir);
+        if (vendorDir) rmDirForce(vendorDir);
+        scrubSandboxEnvironment();
       }
-      const env = makeSanitizedEnv(jobDir, vendorDir, "explore");
-      chownTree(jobDir, SANDBOX_UID, SANDBOX_GID);
-      const out = await runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env, {
-        sandboxed: true,
-      });
-      return {
-        ok: out.exit_code === 0,
-        action,
-        exit_code: out.exit_code,
-        stdout: out.stdout.slice(0, 24 * 1024),
-        stderr: out.stderr.slice(0, 12 * 1024),
-        duration_ms: Date.now() - started,
-      };
-    } finally {
-      timed.cleanup();
-      rmDirForce(jobDir);
-      if (vendorDir) rmDirForce(vendorDir);
-    }
+    });
   }
 
   throw new HttpError(400, `unknown explore action '${String(action)}'`);

@@ -20,7 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -191,7 +191,22 @@ fn is_blocked_peer_ip(ip: IpAddr) -> bool {
             if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
                 return true;
             }
-            false
+            // Local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+                return true;
+            }
+            // IPv4-translated SIIT ::ffff:0:a.b.c.d (RFC 2765)
+            if segs[..6] == [0, 0, 0, 0, 0xffff, 0] {
+                let v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_blocked_peer_ip(IpAddr::V4(v4));
+            }
+            // AWS EC2 IPv6 IMDS fd00:ec2::254
+            segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
         }
     }
 }
@@ -318,6 +333,37 @@ fn resolve_and_validate_peer_url(raw: &str) -> Result<String, String> {
         }
     }
     Ok(normalized)
+}
+
+/// Custom `ureq` resolver that validates every resolved `SocketAddr` against
+/// `is_blocked_peer_ip` at dial time, eliminating DNS-rebinding TOCTOU between
+/// pre-flight `ToSocketAddrs` validation and `ureq`'s TCP connect.
+#[derive(Debug, Default)]
+struct SafePeerResolver<R = ureq::unversioned::resolver::DefaultResolver>(R);
+
+impl<R: ureq::unversioned::resolver::Resolver> ureq::unversioned::resolver::Resolver
+    for SafePeerResolver<R>
+{
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let resolved = self.0.resolve(uri, config, timeout)?;
+        if resolved.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        for addr in &resolved {
+            if is_blocked_peer_ip(addr.ip()) {
+                return Err(ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("blocked peer IP '{}'", addr.ip()),
+                )));
+            }
+        }
+        Ok(resolved)
+    }
 }
 
 fn sanitize_upstream_error(body: &str, max_chars: usize) -> String {
@@ -1152,7 +1198,7 @@ impl MeshState {
     }
 
     fn http_agent(&self, timeout: Duration) -> ureq::Agent {
-        ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .max_redirects(0)
             .http_status_as_error(false)
@@ -1161,8 +1207,12 @@ impl MeshState {
                     .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                     .build(),
             )
-            .build()
-            .into()
+            .build();
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            SafePeerResolver::<ureq::unversioned::resolver::DefaultResolver>::default(),
+        )
     }
 
     fn gossip_with_url(&self, peer_url: &str) -> Result<GossipExchange, String> {
@@ -4042,6 +4092,10 @@ mod tests {
             "http://[::ffff:0.1.2.3]:80",
             "http://[::169.254.169.254]:80",
             "http://[64:ff9b::169.254.169.254]:80",
+            "http://[64:ff9b:1::169.254.169.254]:80",
+            "http://[::ffff:0:169.254.169.254]:80",
+            "http://[::ffff:0:0.1.2.3]:80",
+            "http://[fd00:ec2::254]:80",
             "http://0.0.0.0:7420",
             "http://0.1.2.3:7420",
             "http://2852039166:80",
@@ -4057,6 +4111,90 @@ mod tests {
         ] {
             assert!(validate_peer_url(bad).is_err(), "expected rejection for `{bad}`");
         }
+    }
+
+    #[test]
+    fn safe_peer_resolver_blocks_dns_rebinding_at_dial_time() {
+        use std::sync::atomic::AtomicUsize;
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+
+        #[derive(Debug)]
+        struct RebindingResolver {
+            calls: AtomicUsize,
+            safe_addr: SocketAddr,
+            evil_addr: SocketAddr,
+        }
+
+        impl Resolver for RebindingResolver {
+            fn resolve(
+                &self,
+                _uri: &ureq::http::Uri,
+                _config: &ureq::config::Config,
+                _timeout: ureq::unversioned::transport::NextTimeout,
+            ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut addrs = self.empty();
+                addrs.push(if n == 0 { self.safe_addr } else { self.evil_addr });
+                Ok(addrs)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let safe_addr = listener.local_addr().unwrap();
+        let server_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+
+        let resolver = SafePeerResolver(RebindingResolver {
+            calls: AtomicUsize::new(0),
+            safe_addr,
+            evil_addr: "169.254.169.254:80".parse().unwrap(),
+        });
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            resolver,
+        );
+
+        // First call resolves to safe loopback address -> succeeds.
+        let mut ok_resp = agent.get("http://rebind.example:80/first").call().unwrap();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        assert_eq!(ok_resp.body_mut().read_to_string().unwrap(), "ok");
+        let _ = server_thread.join();
+
+        // Second call simulates DNS rebinding to 169.254.169.254 -> blocked by SafePeerResolver!
+        let err = agent
+            .get("http://rebind.example:80/second")
+            .call()
+            .expect_err("rebound blocked IP must fail at dial time");
+        let msg = err.to_string();
+        assert!(msg.contains("blocked peer IP"), "expected blocked peer IP error, got: {msg}");
+
+        // Also verify AWS IPv6 IMDS fd00:ec2::254 is blocked even if returned by DNS.
+        let imds_resolver = SafePeerResolver(RebindingResolver {
+            calls: AtomicUsize::new(1),
+            safe_addr,
+            evil_addr: "[fd00:ec2::254]:80".parse().unwrap(),
+        });
+        let imds_agent = ureq::Agent::with_parts(
+            ureq::Agent::config_builder().max_redirects(0).build(),
+            ureq::unversioned::transport::DefaultConnector::default(),
+            imds_resolver,
+        );
+        let imds_err = imds_agent
+            .get("http://imds.example:80/")
+            .call()
+            .expect_err("AWS IPv6 IMDS must be blocked");
+        assert!(imds_err.to_string().contains("blocked peer IP"));
     }
 
     #[test]

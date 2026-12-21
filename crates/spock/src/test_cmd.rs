@@ -58,8 +58,8 @@ pub struct TestArgs {
     /// Number of parallel cloud container shards when running on `spock cloud`.
     #[arg(long, hide = true, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     shards: Option<u64>,
-    /// Local `.snap` file path to branch WASI DST search from.
-    #[arg(long, value_name = "PATH")]
+    /// Local `.snap` file path or cloud snapshot ID to branch WASI DST search from.
+    #[arg(long, value_name = "PATH_OR_ID")]
     snapshot: Option<String>,
     /// Override Cloudflare Container instance type on `spock cloud` (`lite`, `basic`, `standard-1`..`standard-4`).
     #[arg(long, hide = true, value_name = "TYPE")]
@@ -216,14 +216,22 @@ pub fn run(args: TestArgs) -> ExitCode {
     let entry_bins = match parse_kv_flags(&args.entry_bins, "--entry-bin") {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("{e}");
+            if args.json {
+                eprintln!("{}", crate::json_stderr_error(&e));
+            } else {
+                eprintln!("{e}");
+            }
             return ExitCode::from(2);
         }
     };
     let runtime_cmds = match parse_kv_flags(&args.runtime_cmds, "--runtime-cmd") {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("{e}");
+            if args.json {
+                eprintln!("{}", crate::json_stderr_error(&e));
+            } else {
+                eprintln!("{e}");
+            }
             return ExitCode::from(2);
         }
     };
@@ -241,7 +249,9 @@ pub fn run(args: TestArgs) -> ExitCode {
     };
 
     let mut cloud_client = match &target {
-        crate::cloud_cmd::Target::Cloud(cfg) => Some(crate::cloud_cmd::CloudClient::new(cfg)),
+        crate::cloud_cmd::Target::Cloud(cfg) => {
+            Some(crate::cloud_cmd::CloudClient::new(cfg).with_quiet_json(args.json))
+        }
         crate::cloud_cmd::Target::Local => None,
     };
 
@@ -600,6 +610,61 @@ fn run_one_cloud(
 ) -> TestResultJson {
     let spec_str = item.spec.to_string_lossy().into_owned();
     let started = Instant::now();
+
+    let seed_range = match resolve_seed_range(args, item.test.seeds) {
+        Ok(r) => r,
+        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+    };
+    let seed_start = *seed_range.start();
+    let seed_last = *seed_range.end();
+    if seed_last > crate::cloud_cmd::MAX_CLOUD_SEED {
+        return make_err(
+            &spec_str,
+            &item.test,
+            "error",
+            format!(
+                "cloud seed {seed_last} exceeds maximum safe JS integer seed {} ((2^53) - 2); pass `--local` for 64-bit seeds",
+                crate::cloud_cmd::MAX_CLOUD_SEED
+            ),
+            None,
+            0,
+            started,
+        );
+    }
+    let seed_end = seed_last + 1;
+
+    enum PreparedSnapshot {
+        None,
+        RemoteId(String),
+        LocalFile { bytes: Vec<u8>, label: Option<String> },
+    }
+
+    let prepared_snapshot = match args.snapshot.as_deref() {
+        None => PreparedSnapshot::None,
+        Some(raw) if crate::cloud_cmd::is_local_snapshot_path(raw) => {
+            match crate::cloud_cmd::prepare_local_snapshot(Path::new(raw)) {
+                Ok((bytes, label)) => PreparedSnapshot::LocalFile { bytes, label },
+                Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+            }
+        }
+        Some(raw) => {
+            if !crate::cloud_cmd::is_valid_snapshot_id(raw) {
+                return make_err(
+                    &spec_str,
+                    &item.test,
+                    "error",
+                    format!(
+                        "invalid --snapshot value `{raw}`: expected an existing `.snap` file path or a cloud snapshot ID matching `[A-Za-z0-9_-]{{8,128}}`"
+                    ),
+                    None,
+                    0,
+                    started,
+                );
+            }
+            PreparedSnapshot::RemoteId(raw.to_owned())
+        }
+    };
+
     let project_dir = project_root_for(&item.spec);
 
     let crate::cloud_cmd::CollectedTestArtifacts {
@@ -626,22 +691,17 @@ fn run_one_cloud(
         Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
     };
 
-    let seed_range = match resolve_seed_range(args, item.test.seeds) {
-        Ok(r) => r,
-        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+    let snapshot_id = match prepared_snapshot {
+        PreparedSnapshot::None => None,
+        PreparedSnapshot::RemoteId(id) => Some(id),
+        PreparedSnapshot::LocalFile { bytes, label } => {
+            match client.upload_snapshot(&bytes, label.as_deref()) {
+                Ok(id) => Some(id),
+                Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+            }
+        }
     };
-    let seed_start = *seed_range.start();
-    let Some(seed_end) = seed_range.end().checked_add(1) else {
-        return make_err(
-            &spec_str,
-            &item.test,
-            "error",
-            "cloud seed range cannot include u64::MAX (exclusive end overflow)".to_owned(),
-            None,
-            0,
-            started,
-        );
-    };
+
     let single_seed = args.seed.is_some();
     let steps = args.steps.unwrap_or(item.test.steps);
 
@@ -660,7 +720,7 @@ fn run_one_cloud(
         expect: item.test.expect.as_str(),
         coverage: item.test.coverage.as_str().to_owned(),
         single_seed,
-        snapshot_id: args.snapshot.clone(),
+        snapshot_id,
         instance_type: args.instance_type.clone(),
         pool: args.pool.clone(),
         entry_bins: remote_entry_bins,
@@ -692,13 +752,7 @@ fn run_one_cloud(
     };
 
     // Preserve local spec path so copy-pasted replay commands work from the user's cwd.
-    result.spec = spec_str.clone();
-    if !result.passed
-        && let Some(seed) = result.failed_seed
-    {
-        result.replay =
-            Some(format!("spock test {spec_str} --filter {} --seed {seed}", result.name));
-    }
+    result.spec = spec_str;
     result
 }
 
@@ -1697,11 +1751,21 @@ fn format_replay(
     ];
     if local || args.cloud.local {
         parts.push("--local".to_owned());
+    } else if args.cloud.cloud {
+        parts.push("--cloud".to_owned());
     }
     parts.push("--seed".to_owned());
     parts.push(seed.to_string());
     parts.push("--steps".to_owned());
     parts.push(steps.to_string());
+    if let Some(snapshot) = &args.snapshot {
+        parts.push("--snapshot".to_owned());
+        parts.push(shell_quote(snapshot));
+    }
+    for bundle in &args.bundles {
+        parts.push("--bundle".to_owned());
+        parts.push(shell_quote(&bundle.to_string_lossy()));
+    }
     for kv in &args.entry_bins {
         parts.push("--entry-bin".to_owned());
         parts.push(shell_quote(kv));
@@ -2241,22 +2305,19 @@ fn resolve_launch(
             }
             let is_ts = entry_abs.ends_with(".ts") || entry_abs.ends_with(".mts");
             if test.runtime != "node" && (test.runtime == "bun" || is_ts) && command_exists("bun") {
-                return Ok(LaunchSpec {
-                    program: "bun".into(),
-                    args: vec!["-e".into(), EMBEDDED_JS_DRIVER.into(), "--".into(), entry_abs],
-                    cwd: Some(project_dir),
-                });
+                let mut args = vec!["-e".into(), EMBEDDED_JS_DRIVER.into(), "--".into(), entry_abs];
+                args.extend(test.args.iter().cloned());
+                return Ok(LaunchSpec { program: "bun".into(), args, cwd: Some(project_dir) });
             }
-            Ok(LaunchSpec {
-                program: "node".into(),
-                args: vec![
-                    "--input-type=module".into(),
-                    "-e".into(),
-                    EMBEDDED_JS_DRIVER.into(),
-                    entry_abs,
-                ],
-                cwd: Some(project_dir),
-            })
+            let mut args = vec![
+                "--input-type=module".into(),
+                "-e".into(),
+                EMBEDDED_JS_DRIVER.into(),
+                "--".into(),
+                entry_abs,
+            ];
+            args.extend(test.args.iter().cloned());
+            Ok(LaunchSpec { program: "node".into(), args, cwd: Some(project_dir) })
         }
         "python" => {
             let entry_abs = resolve_entry_path(&project_dir, &test.entry);
@@ -2271,11 +2332,9 @@ fn resolve_launch(
                 args.extend(test.args.iter().cloned());
                 return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
-            Ok(LaunchSpec {
-                program: py,
-                args: vec!["-u".into(), "-c".into(), EMBEDDED_PYTHON_DRIVER.into(), entry_abs],
-                cwd: Some(project_dir),
-            })
+            let mut args = vec!["-u".into(), "-c".into(), EMBEDDED_PYTHON_DRIVER.into(), entry_abs];
+            args.extend(test.args.iter().cloned());
+            Ok(LaunchSpec { program: py, args, cwd: Some(project_dir) })
         }
         "ruby" => {
             let entry_abs = resolve_entry_path(&project_dir, &test.entry);
@@ -2306,18 +2365,16 @@ fn resolve_launch(
                 args.extend(test.args.iter().cloned());
                 return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
-            Ok(LaunchSpec {
-                program: "mix".into(),
-                args: vec![
-                    "run".into(),
-                    "--no-start".into(),
-                    "-e".into(),
-                    EMBEDDED_ELIXIR_DRIVER.into(),
-                    "--".into(),
-                    test.entry.clone(),
-                ],
-                cwd: Some(project_dir),
-            })
+            let mut args = vec![
+                "run".into(),
+                "--no-start".into(),
+                "-e".into(),
+                EMBEDDED_ELIXIR_DRIVER.into(),
+                "--".into(),
+                test.entry.clone(),
+            ];
+            args.extend(test.args.iter().cloned());
+            Ok(LaunchSpec { program: "mix".into(), args, cwd: Some(project_dir) })
         }
         "wasm" => {
             let entry_arg = resolve_entry_path(&project_dir, &test.entry);
@@ -2487,7 +2544,8 @@ const EMBEDDED_JS_DRIVER: &str = r#"
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
-const entryPath = process.argv[process.argv.length - 1];
+const entryPath = process.argv[1];
+const extraArgs = process.argv.slice(2);
 const mod = await import(pathToFileURL(entryPath).href);
 const runFn = mod.run ?? mod.default;
 if (typeof runFn !== 'function') {
@@ -2519,6 +2577,7 @@ for await (const line of rl) {
     seed: req.seed,
     steps: req.steps,
     faults: req.faults ?? {},
+    args: extraArgs,
     rng,
     int(max) { return Math.floor(rng() * max); },
     chance(pct) { return rng() * 100 < pct; },
@@ -2559,6 +2618,7 @@ class Ctx:
         self.seed = seed
         self.steps = steps
         self.faults = faults
+        self.args = sys.argv[2:]
         self.rng = random.Random(seed)
         self._now = 0
     def int(self, bound):
@@ -2596,7 +2656,7 @@ for raw in sys.stdin:
 
 /// Built-in deterministic Elixir/BEAM worker loop (used when `spock-dst-beam` is not on PATH).
 const EMBEDDED_ELIXIR_DRIVER: &str = r#"
-[entry] = System.argv()
+[entry | extra_args] = System.argv()
 {mod_str, fun_str} =
   case String.split(entry, ":") do
     [m, f] -> {m, f}
@@ -2609,7 +2669,7 @@ mod = Module.concat([mod_str])
 fun = String.to_atom(fun_str)
 
 defmodule SpockBeamWorker do
-  def loop(mod, fun) do
+  def loop(mod, fun, extra_args) do
     case IO.read(:stdio, :line) do
       :eof -> :ok
       {:error, _} -> :ok
@@ -2625,6 +2685,7 @@ defmodule SpockBeamWorker do
             seed: seed,
             steps: steps,
             faults: faults,
+            args: extra_args,
             init: fn state ->
               IO.puts(IO.iodata_to_binary(:json.encode(%{action: "init", state: state})))
             end,
@@ -2643,10 +2704,123 @@ defmodule SpockBeamWorker do
               IO.puts(IO.iodata_to_binary(:json.encode(%{__spock_error: Exception.message(e)})))
           end
         end
-        loop(mod, fun)
+        loop(mod, fun, extra_args)
     end
   end
 end
 
-SpockBeamWorker.loop(mod, fun)
+SpockBeamWorker.loop(mod, fun, extra_args)
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_args(cloud: bool, local: bool) -> TestArgs {
+        TestArgs {
+            paths: Vec::new(),
+            test: None,
+            filter: None,
+            runtime: None,
+            mode: None,
+            seed: None,
+            seed_start: 0,
+            seeds: None,
+            steps: None,
+            shards: None,
+            snapshot: Some("snap_12345678".to_owned()),
+            instance_type: None,
+            pool: None,
+            node: None,
+            tags: Vec::new(),
+            min_spock_version: None,
+            bundles: vec![PathBuf::from("fixtures"), PathBuf::from("extra dir")],
+            cloud: crate::cloud_cmd::CloudTargetArgs { cloud, local },
+            list: false,
+            json: false,
+            entry_bins: Vec::new(),
+            runtime_cmds: Vec::new(),
+            root: None,
+        }
+    }
+
+    #[test]
+    fn r3_brg_12_format_replay_emits_cloud_snapshot_and_bundle_flags() {
+        let args = sample_args(true, false);
+        let replay = format_replay("spec/counter.spock", "sim", 42, 100, false, &args);
+        assert!(replay.contains(" --cloud "), "expected --cloud in replay: {replay}");
+        assert!(!replay.contains(" --local "), "unexpected --local in replay: {replay}");
+        assert!(
+            replay.contains("--snapshot snap_12345678"),
+            "expected --snapshot in replay: {replay}"
+        );
+        assert!(replay.contains("--bundle fixtures"), "expected first --bundle: {replay}");
+        assert!(replay.contains("--bundle 'extra dir'"), "expected quoted --bundle: {replay}");
+
+        // Auto-cloud (neither --cloud nor --local) should omit both --cloud and --local.
+        let auto_args = sample_args(false, false);
+        let auto_replay = format_replay("spec/counter.spock", "sim", 7, 10, false, &auto_args);
+        assert!(
+            !auto_replay.contains("--cloud"),
+            "auto-cloud should not force --cloud: {auto_replay}"
+        );
+        assert!(
+            !auto_replay.contains("--local"),
+            "auto-cloud should not force --local: {auto_replay}"
+        );
+        assert!(auto_replay.contains("--snapshot snap_12345678"));
+    }
+
+    #[test]
+    fn r3_brg_12_embedded_dst_drivers_forward_test_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec_path = tmp.path().join("a.spock");
+        std::fs::write(tmp.path().join("sim.mjs"), "export function run() {}\n").unwrap();
+        std::fs::write(tmp.path().join("sim.py"), "def run(ctx): pass\n").unwrap();
+
+        let src = r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test t_node {
+    model = m;
+    mode = dst;
+    runtime = node;
+    entry = "sim.mjs";
+    args = ["--mode", "fast", "--flag=1"];
+}
+test t_py {
+    model = m;
+    mode = dst;
+    runtime = python;
+    entry = "sim.py";
+    args = ["--py-arg", "42"];
+}
+test t_beam {
+    model = m;
+    mode = dst;
+    runtime = beam;
+    entry = "MyApp.Sim:run";
+    args = ["--beam-arg", "ok"];
+}
+"#;
+        let parsed = spock_syntax::parse(src).expect("parse");
+        let resolved = spock_types::resolve_tests(&parsed).expect("resolve");
+        let empty = HashMap::new();
+
+        for test in &resolved {
+            let launch = resolve_launch(&spec_path, test, &empty, &empty).expect("resolve_launch");
+            let tail = &launch.args[launch.args.len().saturating_sub(test.args.len())..];
+            assert_eq!(
+                tail,
+                test.args.as_slice(),
+                "runtime `{}` did not forward test.args: launch.args={:?}",
+                test.runtime,
+                launch.args
+            );
+        }
+    }
+}

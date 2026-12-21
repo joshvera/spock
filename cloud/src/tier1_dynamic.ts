@@ -226,6 +226,95 @@ export function parseSpockTestBlock(
   return resolve(testName);
 }
 
+function extractTopLevelOutsideBraces(clean: string): string {
+  let out = "";
+  let depth = 0;
+  let inStr = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inStr) {
+      if (ch === "\\" && i + 1 < clean.length) {
+        if (depth === 0) out += ch + clean[i + 1];
+        i += 1;
+      } else {
+        if (ch === '"') inStr = false;
+        if (depth === 0) out += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      if (depth === 0) out += ch;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth > 0) depth -= 1;
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function hasUnboundAbstractDeclarations(
+  specSource: string,
+  modelBlocks: Map<string, string>,
+  selectedModel?: string | null,
+): boolean {
+  const clean = stripSpockLineComments(specSource);
+  const topLevel = extractTopLevelOutsideBraces(clean);
+
+  const abstractTypes: string[] = [];
+  const typeRe = /\b(?:pub\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g;
+  let m: RegExpExecArray | null;
+  while ((m = typeRe.exec(topLevel)) !== null) {
+    abstractTypes.push(m[1]);
+  }
+
+  const abstractConsts: string[] = [];
+  const constRe = /\b(?:pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^=;]+;/g;
+  while ((m = constRe.exec(topLevel)) !== null) {
+    abstractConsts.push(m[1]);
+  }
+
+  if (abstractTypes.length === 0 && abstractConsts.length === 0) {
+    return false;
+  }
+
+  const resolveModelBody = (name: string, seen = new Set<string>()): string => {
+    if (seen.has(name)) return "";
+    seen.add(name);
+    const body = modelBlocks.get(name) ?? "";
+    const inheritMatch = /\.\.([A-Za-z_][A-Za-z0-9_]*)\s*;/.exec(body);
+    if (inheritMatch && modelBlocks.has(inheritMatch[1])) {
+      return `${resolveModelBody(inheritMatch[1], seen)}\n${body}`;
+    }
+    return body;
+  };
+
+  const targetNames =
+    selectedModel && modelBlocks.has(selectedModel)
+      ? [selectedModel]
+      : Array.from(modelBlocks.keys());
+  if (targetNames.length === 0) {
+    return true;
+  }
+  for (const name of targetNames) {
+    const body = resolveModelBody(name);
+    for (const ty of abstractTypes) {
+      if (!new RegExp(`\\btype\\s+${ty}\\s*=`).test(body)) {
+        return true;
+      }
+    }
+    for (const cn of abstractConsts) {
+      if (!new RegExp(`\\bconst\\s+${cn}\\s*=`).test(body)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Decide whether a `spock check` request is eligible for Tier-1 Dynamic Worker execution. */
 export function classifyCheckTier1(
   specSource: string,
@@ -249,6 +338,12 @@ export function classifyCheckTier1(
   if (body.max_distinct != null) {
     return { eligible: false, reason: "--max-distinct requires Tier-2 container" };
   }
+  if (body.max_memory) {
+    return { eligible: false, reason: "--max-memory requires Tier-2 container" };
+  }
+  if (body.auto_symmetry) {
+    return { eligible: false, reason: "--auto-symmetry requires Tier-2 container" };
+  }
   if (body.exact) {
     return { eligible: false, reason: "--exact requires Tier-2 container" };
   }
@@ -260,6 +355,9 @@ export function classifyCheckTier1(
   }
   if (body.quiet) {
     return { eligible: false, reason: "--quiet requires Tier-2 container" };
+  }
+  if (body.json === true) {
+    return { eligible: false, reason: "--json suite assessment parity requires Tier-2 container" };
   }
 
   const modelBlocks = extractBracedBlocks(specSource, "model");
@@ -276,6 +374,12 @@ export function classifyCheckTier1(
   if (targetModelBodies.some((mBody) => /\bexpect\s*=/.test(mBody))) {
     return { eligible: false, reason: "model `expect =` clause requires Tier-2 container" };
   }
+  if (hasUnboundAbstractDeclarations(specSource, modelBlocks, body.model)) {
+    return {
+      eligible: false,
+      reason: "unbound abstract type/const declaration requires Tier-2 container",
+    };
+  }
 
   return { eligible: true, reason: "single-file pure .spock check" };
 }
@@ -286,7 +390,15 @@ export function classifyTestTier1(
   testName: string,
   files: readonly ArtifactRef[],
   wasmBytes: Uint8Array | null,
-  opts?: string | null | { readonly snapshotId?: string | null; readonly snapshot_id?: string | null },
+  opts?:
+    | string
+    | null
+    | {
+        readonly snapshotId?: string | null;
+        readonly snapshot_id?: string | null;
+        readonly entryBins?: readonly string[] | null;
+        readonly entry_bins?: readonly string[] | null;
+      },
 ): Tier1Eligibility {
   const snapshotId =
     typeof opts === "string"
@@ -296,6 +408,13 @@ export function classifyTestTier1(
         : null;
   if (snapshotId) {
     return { eligible: false, reason: "snapshot_id requires Tier-2 container" };
+  }
+  const entryBins =
+    opts && typeof opts === "object"
+      ? opts.entryBins ?? opts.entry_bins ?? null
+      : null;
+  if (Array.isArray(entryBins) && entryBins.length > 0) {
+    return { eligible: false, reason: "entry_bins requires Tier-2 container" };
   }
   if (hasSpockUseImports(specSource)) {
     return { eligible: false, reason: "spec has `use` module imports (Tier-2 container)" };
@@ -434,15 +553,20 @@ export default {
       };
       const report = check(body.source, opts);
       const outcomeKind = report && report.outcome && report.outcome.kind ? report.outcome.kind : "ok";
-      const ok = outcomeKind === "ok";
+      const exitCode =
+        outcomeKind === "ok"
+          ? 0
+          : outcomeKind === "error" || outcomeKind === "limit" || outcomeKind === "out_of_memory"
+            ? 150
+            : 1;
       const stdout = body.json === false && typeof report.text === "string"
         ? report.text
-        : JSON.stringify(report);
+        : JSON.stringify(report) + "\\n";
       return Response.json({
         ok: true,
         promotable: false,
         response: {
-          exit_code: ok ? 0 : 1,
+          exit_code: exitCode,
           stdout,
           stderr: "",
           elapsed_ms: Math.max(1, Math.round(performance.now() - t0)),
@@ -461,12 +585,12 @@ export default {
           { status: 500 },
         );
       }
-      // SpockError (syntax / type / model error) is a real user error, not promotable.
+      // SpockError (syntax / type / model error) is a real user error (SPEC_ERROR = 150), not promotable.
       return Response.json({
         ok: true,
         promotable: false,
         response: {
-          exit_code: 2,
+          exit_code: 150,
           stdout: "",
           stderr: msg,
           elapsed_ms: Math.max(1, Math.round(performance.now() - t0)),

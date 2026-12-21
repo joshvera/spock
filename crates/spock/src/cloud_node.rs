@@ -43,6 +43,8 @@ const MAX_RPC_STDERR_CHARS: usize = 64_000;
 const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const MAX_READ_FILE_LINES: usize = 500;
 const MAX_GREP_STDOUT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+const MAX_DOCKER_STDOUT_BYTES: usize = 256 * 1024; // 256 KiB
+const MAX_DOCKER_STDERR_BYTES: usize = 64 * 1024; // 64 KiB
 
 #[derive(Debug, Clone)]
 pub(crate) struct JoinNodeOptions {
@@ -836,6 +838,105 @@ async fn checkout_base_sha(repo_dir: &Path, raw_sha: &str) -> Result<(), String>
     Ok(())
 }
 
+/// Cleans up a temporary staging clone directory on error or task cancellation.
+struct StagingDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+async fn is_valid_git_checkout(dir: &Path) -> bool {
+    if !dir.join(".git").exists() {
+        return false;
+    }
+    host_git_command()
+        .current_dir(dir)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+async fn ensure_repo_checkout_from_url(
+    ws_root: &Path,
+    slug: &str,
+    clone_url: &str,
+    repo_label: &str,
+    base_sha: Option<&str>,
+) -> Result<PathBuf, String> {
+    let cache_root = ws_root.join(slug);
+    if let Ok(meta) = fs::symlink_metadata(&cache_root) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink repo workspace: {}", cache_root.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("repo workspace is not a directory: {}", cache_root.display()));
+        }
+        if !is_valid_git_checkout(&cache_root).await {
+            // Recover from any previously aborted/failed clone that left a partial workspace.
+            fs::remove_dir_all(&cache_root).map_err(|e| {
+                format!("clean partial repo workspace {}: {e}", cache_root.display())
+            })?;
+        }
+    }
+
+    if !cache_root.exists() {
+        let stage_dir = ws_root.join(format!(".{slug}.tmp-{}", generate_uuid_v4()));
+        ensure_private_dir_0700(&stage_dir)?;
+        let mut stage_guard = StagingDirGuard::new(stage_dir.clone());
+
+        let out = host_git_command()
+            .args(["clone", "--depth", "1", "--", clone_url])
+            .arg(&stage_dir)
+            .output()
+            .await
+            .map_err(|e| format!("git clone failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git clone {repo_label} failed (exit {:?}): {}",
+                out.status.code(),
+                truncate_lossy(&out.stderr, 2_048).trim()
+            ));
+        }
+        if !is_valid_git_checkout(&stage_dir).await {
+            return Err(format!(
+                "git clone {repo_label} produced incomplete checkout (missing valid HEAD)"
+            ));
+        }
+        ensure_private_dir_0700(&stage_dir)?;
+        fs::rename(&stage_dir, &cache_root).map_err(|e| {
+            format!("publish cloned repo {} -> {}: {e}", stage_dir.display(), cache_root.display())
+        })?;
+        stage_guard.disarm();
+    }
+
+    ensure_private_dir_0700(&cache_root)?;
+    if let Some(sha) = base_sha {
+        checkout_base_sha(&cache_root, sha).await?;
+    }
+    Ok(cache_root)
+}
+
 async fn ensure_repo_checkout(
     repo: &str,
     base_sha: Option<&str>,
@@ -845,34 +946,9 @@ async fn ensure_repo_checkout(
     let repo_guard = repo_checkout_mutex(&slug).lock_owned().await;
 
     let ws_root = verified_workspaces_root()?;
-    let cache_root = ws_root.join(&slug);
-    if let Ok(meta) = fs::symlink_metadata(&cache_root)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("refusing symlink repo workspace: {}", cache_root.display()));
-    }
-    ensure_private_dir_0700(&cache_root)?;
-
-    let git_dir = cache_root.join(".git");
-    if !git_dir.exists() {
-        let clone_url = format!("https://github.com/{owner}/{name}.git");
-        let out = host_git_command()
-            .args(["clone", "--depth", "1", "--", &clone_url])
-            .arg(&cache_root)
-            .output()
-            .await
-            .map_err(|e| format!("git clone failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git clone {repo} failed (exit {:?}): {}",
-                out.status.code(),
-                truncate_lossy(&out.stderr, 2_048).trim()
-            ));
-        }
-    }
-    if let Some(sha) = base_sha {
-        checkout_base_sha(&cache_root, sha).await?;
-    }
+    let clone_url = format!("https://github.com/{owner}/{name}.git");
+    let cache_root =
+        ensure_repo_checkout_from_url(&ws_root, &slug, &clone_url, repo, base_sha).await?;
     Ok((cache_root, repo_guard))
 }
 
@@ -1068,6 +1144,70 @@ async fn read_capped_async<R: AsyncRead + Unpin>(
         }
     }
     Ok((out, truncated))
+}
+
+struct CappedCommandOutput {
+    success: bool,
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
+
+async fn run_capped_command(
+    mut cmd: TokioCommand,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> io::Result<CappedCommandOutput> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let trunc_notify = Arc::new(tokio::sync::Notify::new());
+
+    let out_notify = Arc::clone(&trunc_notify);
+    let out_task = tokio::spawn(async move {
+        let Some(mut r) = stdout_pipe else {
+            return Ok((Vec::new(), false));
+        };
+        let res = read_capped_async(&mut r, max_stdout).await;
+        drop(r);
+        if matches!(res, Ok((_, true))) {
+            out_notify.notify_one();
+        }
+        res
+    });
+    let err_notify = Arc::clone(&trunc_notify);
+    let err_task = tokio::spawn(async move {
+        let Some(mut r) = stderr_pipe else {
+            return Ok((Vec::new(), false));
+        };
+        let res = read_capped_async(&mut r, max_stderr).await;
+        drop(r);
+        if matches!(res, Ok((_, true))) {
+            err_notify.notify_one();
+        }
+        res
+    });
+
+    let status = tokio::select! {
+        st = child.wait() => st?,
+        () = trunc_notify.notified() => {
+            let _ = child.kill().await;
+            child.wait().await?
+        }
+    };
+
+    let (stdout, out_trunc) = out_task.await.map_err(|e| io::Error::other(e.to_string()))??;
+    let (stderr, err_trunc) = err_task.await.map_err(|e| io::Error::other(e.to_string()))??;
+    let truncated = out_trunc || err_trunc;
+    Ok(CappedCommandOutput {
+        success: !truncated && status.success(),
+        exit_code: status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+        truncated,
+    })
 }
 
 async fn exec_explore(opts: &JoinNodeOptions, params: &Value) -> Result<Value, String> {
@@ -1270,18 +1410,24 @@ async fn exec_explore_in_root_with_guard(
             let container_name = format!("spock-node-{}", generate_uuid_v4());
             let docker_args = build_hardened_docker_args(&container_name, &snapshot_work, cmd_str);
             let mut container_guard = DockerContainerGuard::new(container_name);
-            let out = TokioCommand::new("docker")
-                .kill_on_drop(true)
-                .args(&docker_args)
-                .output()
-                .await
-                .map_err(|e| format!("docker run: {e}"))?;
-            container_guard.disarm();
+            let mut docker_cmd = TokioCommand::new("docker");
+            docker_cmd.kill_on_drop(true).args(&docker_args);
+            let out =
+                run_capped_command(docker_cmd, MAX_DOCKER_STDOUT_BYTES, MAX_DOCKER_STDERR_BYTES)
+                    .await
+                    .map_err(|e| format!("docker run: {e}"))?;
+            // Only disarm if the container finished cleanly without output-cap termination;
+            // on truncation, drop(container_guard) runs `docker rm -f <name>` before `_ephemeral_guard`.
+            if !out.truncated {
+                container_guard.disarm();
+            }
+            drop(container_guard);
             Ok(json!({
-                "ok": out.status.success(),
-                "exit_code": out.status.code().unwrap_or(-1),
+                "ok": out.success,
+                "exit_code": out.exit_code,
                 "stdout": truncate_lossy(&out.stdout, 16_000),
                 "stderr": truncate_lossy(&out.stderr, 8_000),
+                "truncated": out.truncated,
             }))
         }
         other => Err(format!("unknown explore action: {other}")),
@@ -1607,5 +1753,115 @@ mod tests {
             jh.await.unwrap();
         }
         assert!(tasks.lock().unwrap().is_empty(), "fast RPCs must never leak AbortHandles");
+    }
+
+    #[tokio::test]
+    async fn ensure_repo_checkout_recovers_from_partial_or_corrupt_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        ensure_private_dir_0700(&ws_root).unwrap();
+
+        // Create a real local git repository to clone from (using a raw git command without protocol.file.allow=never
+        // to set up the origin, and testing corrupt/partial cache recovery + atomic staging cleanup).
+        let slug = "owner__demo";
+        let cache_root = ws_root.join(slug);
+
+        // Case 1: partial non-empty directory without .git (previously wedged git clone permanently).
+        fs::create_dir_all(&cache_root).unwrap();
+        fs::write(cache_root.join("stray.txt"), "leftover").unwrap();
+        assert!(!is_valid_git_checkout(&cache_root).await);
+
+        // Failed clone into a bad URL cleans up both the partial cache_root and the staging dir!
+        let err = ensure_repo_checkout_from_url(
+            &ws_root,
+            slug,
+            "https://127.0.0.1:1/nonexistent.git",
+            "owner/demo",
+            None,
+        )
+        .await
+        .expect_err("unreachable clone must fail");
+        assert!(err.contains("git clone"), "unexpected err: {err}");
+        assert!(
+            !cache_root.exists(),
+            "corrupt partial cache_root must be removed instead of remaining wedged"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&ws_root).unwrap().flatten().collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed staging clone dir must be cleaned up automatically: {leftovers:?}"
+        );
+
+        // Case 2: partial .git directory without valid HEAD.
+        fs::create_dir_all(cache_root.join(".git")).unwrap();
+        assert!(!is_valid_git_checkout(&cache_root).await);
+        let _ = ensure_repo_checkout_from_url(
+            &ws_root,
+            slug,
+            "https://127.0.0.1:1/nonexistent.git",
+            "owner/demo",
+            None,
+        )
+        .await;
+        assert!(!cache_root.exists(), "partial .git without HEAD must be purged");
+
+        // Case 3: valid git repo in cache_root is preserved and reused without recloning.
+        fs::create_dir_all(&cache_root).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Spock"],
+            vec!["config", "user.email", "spock@spocklang.dev"],
+        ] {
+            let st =
+                host_git_command().current_dir(&cache_root).args(&args).status().await.unwrap();
+            assert!(st.success());
+        }
+        fs::write(cache_root.join("hello.txt"), "ok\n").unwrap();
+        assert!(
+            host_git_command()
+                .current_dir(&cache_root)
+                .args(["add", "-A"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            host_git_command()
+                .current_dir(&cache_root)
+                .args(["commit", "-m", "init"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(is_valid_git_checkout(&cache_root).await);
+        let reused = ensure_repo_checkout_from_url(
+            &ws_root,
+            slug,
+            "https://127.0.0.1:1/should-not-be-called.git",
+            "owner/demo",
+            None,
+        )
+        .await
+        .expect("valid cached repo must be reused");
+        assert_eq!(reused, cache_root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_capped_command_bounds_unbounded_output_and_terminates_child() {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.kill_on_drop(true)
+            .args(["-c", "while true; do printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n'; done"]);
+        let started = Instant::now();
+        let out = run_capped_command(cmd, 4096, 1024).await.unwrap();
+        assert!(out.truncated, "infinite stdout must trigger truncation");
+        assert!(!out.success, "truncated command must not report success");
+        assert_eq!(out.stdout.len(), 4096, "stdout must be strictly capped at max_stdout");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "capped command must kill runaway producer promptly"
+        );
     }
 }

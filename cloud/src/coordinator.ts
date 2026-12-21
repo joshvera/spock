@@ -165,9 +165,14 @@ export class JobCoordinatorCore {
                 controller.abort(new Error(curJob.summary ?? "cancelled"));
                 return;
               }
+              if (t1Controller.signal.aborted || controller.signal.aborted) return;
               const shardAc = new AbortController();
               const onT1Abort = () => shardAc.abort(t1Controller.signal.reason);
-              t1Controller.signal.addEventListener("abort", onT1Abort, { once: true });
+              if (t1Controller.signal.aborted) {
+                shardAc.abort(t1Controller.signal.reason);
+              } else {
+                t1Controller.signal.addEventListener("abort", onT1Abort, { once: true });
+              }
               const t1TimeoutMs = Math.min(shardTimeoutMs, 240_000);
               let shardTimedOut = false;
               const t1Timer = setTimeout(() => {

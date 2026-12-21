@@ -90,6 +90,7 @@ import {
   findPrimaryWasmArtifact,
   isSameOriginWebSocket,
   isValidGithubPrUrl,
+  isValidMaxMemory,
   parseInstanceTypeOrThrow,
   partitionSeeds,
   readCookie,
@@ -1506,6 +1507,20 @@ async function runCommandInContainer(
 ): Promise<{ status: number; jobId?: string; body: Record<string, unknown> }> {
   if (!Array.isArray(body.files) || body.files.length === 0) {
     return { status: 400, body: { error: "files must be a non-empty array" } };
+  }
+  if (kind === "check") {
+    const checkBody = body as CloudCheckRequest;
+    if (
+      checkBody.max_memory !== undefined &&
+      checkBody.max_memory !== null &&
+      checkBody.max_memory !== "" &&
+      !isValidMaxMemory(checkBody.max_memory)
+    ) {
+      return { status: 400, body: { error: `invalid max_memory: ${String(checkBody.max_memory)}` } };
+    }
+    if (checkBody.auto_symmetry !== undefined && typeof checkBody.auto_symmetry !== "boolean") {
+      return { status: 400, body: { error: "auto_symmetry must be a boolean" } };
+    }
   }
   const { missing } = await storage.checkArtifacts(body.files.map((f) => f.hash));
   if (missing.length > 0) {
@@ -6952,7 +6967,12 @@ app.post("/v1/test", async (c) => {
   }
   const seedStart = Number(body.seed_start ?? 0);
   const seedEnd = Number(body.seed_end ?? seedStart + 1);
-  if (!Number.isInteger(seedStart) || !Number.isInteger(seedEnd) || seedEnd <= seedStart) {
+  if (
+    !Number.isSafeInteger(seedStart) ||
+    !Number.isSafeInteger(seedEnd) ||
+    seedStart < 0 ||
+    seedEnd <= seedStart
+  ) {
     return c.json({ error: `invalid seed range [${seedStart}, ${seedEnd})` }, 400);
   }
   if (seedEnd - seedStart > MAX_SEEDS_PER_REQUEST) {
@@ -7039,6 +7059,7 @@ app.post("/v1/test", async (c) => {
           const specSource = new TextDecoder().decode(specBytes);
           const elig = classifyTestTier1(specSource, body.test_name, body.files, wasmBytes, {
             snapshotId: body.snapshot_id,
+            entryBins: body.entry_bins,
           });
           if (elig.eligible && elig.testConfig) {
             tier1Meta = {

@@ -124,6 +124,8 @@ export interface CloudCheckRequest {
   no_cache?: boolean;
   workers?: number | null;
   max_distinct?: number | null;
+  max_memory?: string | null;
+  auto_symmetry?: boolean;
   symbolic?: boolean;
   depth?: number | null;
   solver?: string | null;
@@ -163,6 +165,11 @@ export interface CommandRunResponse {
 }
 
 export const HEX_SHA256 = /^[0-9a-f]{64}$/;
+export const SAFE_MAX_MEMORY = /^[0-9]{1,9}(?:[KMGTP]i?B?|B)?$/i;
+
+export function isValidMaxMemory(val: unknown): val is string {
+  return typeof val === "string" && SAFE_MAX_MEMORY.test(val);
+}
 
 /** Constant-time string comparison to avoid timing side-channels on bearer tokens. */
 export function constantTimeEqual(a: string, b: string): boolean {
@@ -251,9 +258,10 @@ export function partitionSeeds(
 /** True when a shard terminated on a semantic failure or runtime error (not just strict coverage). */
 export function isSemanticFailure(result: TestResultJson): boolean {
   return (
-    result.failed_seed !== null &&
-    result.actual !== "ok" &&
-    result.actual !== "coverage"
+    result.actual === "error" ||
+    (result.failed_seed !== null &&
+      result.actual !== "ok" &&
+      result.actual !== "coverage")
   );
 }
 
@@ -329,23 +337,26 @@ export function aggregateTestShards(
     const missingFields = validCov.length > 0
       ? intersectStrings(validCov.map((s) => s.result.missing_fields))
       : winner.missing_fields;
-    const actionsTotal = winner.actions_total;
-    const fieldsTotal = winner.fields_total;
+    const actionsTotal = validCov.length > 0 ? validCov[0].result.actions_total : winner.actions_total;
+    const fieldsTotal = validCov.length > 0 ? validCov[0].result.fields_total : winner.fields_total;
     const actionsCovered = Math.max(0, actionsTotal - missingActions.length);
     const fieldsCovered = Math.max(0, fieldsTotal - missingFields.length);
 
     const expected = req.expect ?? winner.expected;
-    const passed = matchesExpect(expected, winner.actual);
+    const passed = winner.actual === "error" ? false : matchesExpect(expected, winner.actual);
     const replay = !passed && winner.failed_seed !== null
       ? `spock test ${req.spec} --filter ${winner.name} --seed ${winner.failed_seed}`
       : undefined;
 
+    const { replay: _prevReplay, detail: _prevDetail, ...winnerBase } = winner;
     const merged: TestResultJson = {
-      ...winner,
+      ...winnerBase,
       spec: req.spec,
       passed,
       expected,
+      actual: winner.actual,
       seeds_run: totalSeedsRun,
+      failed_seed: winner.failed_seed,
       seconds: secs,
       seeds_per_sec: totalSeedsRun / secs,
       actions_covered: actionsCovered,

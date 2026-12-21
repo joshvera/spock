@@ -35,7 +35,7 @@ use rand_core::{CryptoRng, Error as RandError, RngCore};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use wasmtime::{
-    Config, Engine, Store,
+    Config, Engine, Store, StoreLimits,
     component::{Component, InstancePre, Linker, Resource},
 };
 use wasmtime_wasi::{
@@ -58,7 +58,64 @@ use wasmtime_wasi_http::{
     types::{HostFutureIncomingResponse, IncomingResponse, OutgoingRequestConfig},
 };
 
-use super::{DEFAULT_FUEL_LIMIT, RunOutput, SplitMix64, VIRTUAL_EPOCH_NS};
+use super::{
+    DEFAULT_FUEL_LIMIT, RunOutput, SplitMix64, VIRTUAL_EPOCH_NS, build_store_limits,
+    cwasm_cache_key, is_secure_cwasm_file, resolve_cwasm_env_file, secure_cwasm_cache_dir,
+    write_cwasm_cache_atomic,
+};
+
+const P2_CWASM_CONFIG_TAG: &str = "p2:component_model=true,async_support=true,consume_fuel=true,nan_canon=true,relaxed_simd_det=true";
+const MAX_HTTP_DELAY_MS: u64 = 3_600_000;
+const MAX_P2_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_P2_MOCKS: usize = 256;
+const MAX_P2_TRACE_EVENTS: usize = 10_000;
+
+fn build_p2_config() -> Config {
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.async_support(true);
+    config.consume_fuel(true);
+    config.cranelift_nan_canonicalization(true);
+    config.relaxed_simd_deterministic(true);
+    config
+}
+
+/// Tracks Tokio background tasks spawned during a single P2 seed (warp ticks & outbound HTTP)
+/// so all of them are deterministically aborted when the seed completes.
+#[derive(Clone, Default)]
+struct SeedTaskTracker {
+    handles: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl SeedTaskTracker {
+    fn track(&self, handle: tokio::task::AbortHandle) {
+        let mut guard = self.handles.lock().expect("task tracker lock");
+        if guard.len() >= 128 {
+            guard.retain(|h| !h.is_finished());
+        }
+        guard.push(handle);
+    }
+
+    fn abort_all(&self) {
+        let handles: Vec<tokio::task::AbortHandle> = {
+            let mut guard = self.handles.lock().expect("task tracker lock");
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
+            h.abort();
+        }
+    }
+}
+
+struct AbortTasksOnDrop {
+    tracker: SeedTaskTracker,
+}
+
+impl Drop for AbortTasksOnDrop {
+    fn drop(&mut self) {
+        self.tracker.abort_all();
+    }
+}
 
 /// Detect whether a `.wasm` file is a WASI Preview 2 Component (`\0asm\x0d\x00\x01\x00`)
 /// by reading only the 8-byte header (zero full-file allocation on 20–35 MiB interpreters).
@@ -120,15 +177,22 @@ struct VirtualClock {
     wall_offset_ns: Arc<AtomicI64>,
     warped_ns: Arc<AtomicU64>,
     timers: Arc<Mutex<VirtualTimerHub>>,
+    tasks: SeedTaskTracker,
 }
 
 impl VirtualClock {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_tasks(SeedTaskTracker::default())
+    }
+
+    fn with_tasks(tasks: SeedTaskTracker) -> Self {
         Self {
             mono_ns: Arc::new(AtomicU64::new(1_000_000_000)),
             wall_offset_ns: Arc::new(AtomicI64::new(0)),
             warped_ns: Arc::new(AtomicU64::new(0)),
             timers: Arc::new(Mutex::new(VirtualTimerHub::default())),
+            tasks,
         }
     }
 
@@ -150,12 +214,19 @@ impl VirtualClock {
         self.warped_ns.load(Ordering::Relaxed)
     }
 
+    #[allow(deprecated)]
     fn advance_ns(&self, ns: u64) {
         if ns == 0 {
             return;
         }
-        let new_now = self.mono_ns.fetch_add(ns, Ordering::Relaxed).saturating_add(ns);
-        self.warped_ns.fetch_add(ns, Ordering::Relaxed);
+        let prev = self
+            .mono_ns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_add(ns)))
+            .unwrap_or(u64::MAX);
+        let new_now = prev.saturating_add(ns);
+        let _ = self
+            .warped_ns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_add(ns)));
         self.wake_due_timers(new_now);
     }
 
@@ -163,9 +234,12 @@ impl VirtualClock {
         self.advance_ns(ms.saturating_mul(1_000_000));
     }
 
+    #[allow(deprecated)]
     fn jump_wall_ms(&self, delta_ms: i64) {
         let delta_ns = delta_ms.saturating_mul(1_000_000);
-        self.wall_offset_ns.fetch_add(delta_ns, Ordering::Relaxed);
+        let _ = self.wall_offset_ns.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_add(delta_ns))
+        });
     }
 
     fn wake_due_timers(&self, now_ns: u64) {
@@ -180,6 +254,7 @@ impl VirtualClock {
         }
     }
 
+    #[allow(deprecated)]
     fn warp_to_next_timer(&self) {
         let (wakers, schedule_next) = {
             let mut hub = self.timers.lock().expect("timer hub lock");
@@ -193,7 +268,10 @@ impl VirtualClock {
                 // Advance atomically under the hub lock so the earliest timer fires cleanly.
                 let delta = effective - cur;
                 self.mono_ns.store(effective, Ordering::Relaxed);
-                self.warped_ns.fetch_add(delta, Ordering::Relaxed);
+                let _ =
+                    self.warped_ns.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur_w| {
+                        Some(cur_w.saturating_add(delta))
+                    });
             }
             let ready_keys: Vec<(u64, u64)> =
                 hub.waiters.keys().take_while(|(t, _)| *t <= effective).copied().collect();
@@ -217,14 +295,15 @@ impl VirtualClock {
 
     fn spawn_warp_tick(&self) {
         let clock = self.clone();
-        drop(tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             // Yield twice so all sibling pollables in the current `wasi:io/poll` call
             // register their deadlines and any immediate in-memory HTTP responses complete
             // before the virtual clock warps to the earliest pending timer.
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
             clock.warp_to_next_timer();
-        }));
+        });
+        self.tasks.track(handle.abort_handle());
     }
 
     fn sleep_until(&self, target_ns: u64) -> VirtualSleepFuture {
@@ -443,7 +522,9 @@ impl P2ControlPlane {
     }
 
     fn record(&mut self, channel: &str, at_ms: u64, event: Value) {
-        if self.trace_channels.contains(channel) || self.trace_channels.contains("*") {
+        if (self.trace_channels.contains(channel) || self.trace_channels.contains("*"))
+            && self.trace_events.len() < MAX_P2_TRACE_EVENTS
+        {
             self.trace_events.push(json!({
                 "channel": channel,
                 "at_ms": at_ms,
@@ -585,17 +666,19 @@ impl P2ControlPlane {
                     self.http_faults.delay_pct = v.min(100) as u8;
                 }
                 if let Some(ms) = req.get("delay_ms").and_then(Value::as_u64) {
-                    self.http_faults.delay_min_ms = ms;
-                    self.http_faults.delay_max_ms = ms;
-                    if explicit_delay_pct.is_none() && ms > 0 && self.http_faults.delay_pct == 0 {
+                    let capped = ms.min(MAX_HTTP_DELAY_MS);
+                    self.http_faults.delay_min_ms = capped;
+                    self.http_faults.delay_max_ms = capped;
+                    if explicit_delay_pct.is_none() && capped > 0 && self.http_faults.delay_pct == 0
+                    {
                         self.http_faults.delay_pct = 100;
                     }
                 }
                 if let Some(ms) = req.get("delay_min_ms").and_then(Value::as_u64) {
-                    self.http_faults.delay_min_ms = ms;
+                    self.http_faults.delay_min_ms = ms.min(MAX_HTTP_DELAY_MS);
                 }
                 if let Some(ms) = req.get("delay_max_ms").and_then(Value::as_u64) {
-                    self.http_faults.delay_max_ms = ms;
+                    self.http_faults.delay_max_ms = ms.min(MAX_HTTP_DELAY_MS);
                 }
                 if self.http_faults.delay_max_ms < self.http_faults.delay_min_ms {
                     self.http_faults.delay_max_ms = self.http_faults.delay_min_ms;
@@ -661,9 +744,23 @@ impl P2ControlPlane {
                 } else {
                     Vec::new()
                 };
-                let delay_ms = req.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+                let delay_ms =
+                    req.get("delay_ms").and_then(Value::as_u64).unwrap_or(0).min(MAX_HTTP_DELAY_MS);
                 let remaining_times =
                     req.get("times").and_then(Value::as_u64).map(|n| n.min(u32::MAX as u64) as u32);
+
+                if body.len() > MAX_P2_HTTP_BODY_BYTES {
+                    return json!({
+                        "ok": false,
+                        "error": format!("http.mock body exceeds {MAX_P2_HTTP_BODY_BYTES}-byte limit"),
+                    });
+                }
+                if self.mocks.len() >= MAX_P2_MOCKS {
+                    return json!({
+                        "ok": false,
+                        "error": format!("http.mock limit exceeded (max {MAX_P2_MOCKS})"),
+                    });
+                }
 
                 self.next_mock_id += 1;
                 let id = self.next_mock_id;
@@ -802,8 +899,10 @@ impl P2ControlPlane {
                     self.http_faults.delay_max_ms.saturating_sub(self.http_faults.delay_min_ms);
                 delay_ms = if span == 0 {
                     self.http_faults.delay_min_ms
+                } else if let Some(modulus) = span.checked_add(1) {
+                    self.http_faults.delay_min_ms.saturating_add(self.rng.next_u64() % modulus)
                 } else {
-                    self.http_faults.delay_min_ms + (self.rng.next_u64() % (span + 1))
+                    self.http_faults.delay_min_ms.saturating_add(self.rng.next_u64())
                 };
                 self.http_stats.fault_delayed += 1;
                 self.record(
@@ -956,6 +1055,8 @@ struct P2State {
     table: ResourceTable,
     clock: VirtualClock,
     ctl: Arc<Mutex<P2ControlPlane>>,
+    limits: StoreLimits,
+    tasks: SeedTaskTracker,
 }
 
 impl WasiView for P2State {
@@ -989,6 +1090,26 @@ impl monotonic_clock::Host for P2State {
     }
 }
 
+async fn collect_bounded_outgoing_body(
+    mut body: HyperOutgoingBody,
+    limit: usize,
+) -> Result<Vec<u8>, ErrorCode> {
+    let mut out = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(_) => return Err(ErrorCode::HttpRequestBodySize(None)),
+        };
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > limit {
+                return Err(ErrorCode::HttpRequestBodySize(Some(limit as u64)));
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(out)
+}
+
 impl WasiHttpView for P2State {
     fn table(&mut self) -> &mut ResourceTable {
         &mut self.table
@@ -1014,7 +1135,12 @@ impl WasiHttpView for P2State {
             let url = uri.to_string();
 
             let body_bytes =
-                request.into_body().collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+                match collect_bounded_outgoing_body(request.into_body(), MAX_P2_HTTP_BODY_BYTES)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(code) => return Ok(Err(code)),
+                };
 
             // Control plane RPC: `http://spock.ctl/rpc`
             if host == "spock.ctl" {
@@ -1078,6 +1204,7 @@ impl WasiHttpView for P2State {
             }
         });
 
+        self.tasks.track(handle.abort_handle());
         Ok(HostFutureIncomingResponse::pending(handle))
     }
 }
@@ -1097,6 +1224,36 @@ enum ComponentEntry {
     CliCommand(CommandPre<P2State>),
 }
 
+enum ProxyOutcome {
+    Exit(i32),
+    /// HTTP 500 with an empty response body (StarlingMonkey plain CLI script without a `fetch` handler).
+    EmptyHttp500,
+}
+
+/// Apply StarlingMonkey's no-fetch-handler exit-code-0 rewrite ONLY for `ComponentEntry::Dual`
+/// when `invoke_http_proxy` returned HTTP 500 with an empty response body, `!extra_args.is_empty()`,
+/// and no JS error appeared in `stderr`. Never rewrites `CliCommand` `proc_exit(2)` or inspects `stdout`.
+fn resolve_p2_exit_code(
+    exit_code: i32,
+    dual_empty_500_with_args: bool,
+    raw_stderr: String,
+) -> (i32, String) {
+    if !dual_empty_500_with_args {
+        return (exit_code, raw_stderr);
+    }
+    let has_js_error = raw_stderr.contains("Exception while evaluating top-level script")
+        || raw_stderr.contains("Error while running request handler");
+    if has_js_error {
+        return (1, raw_stderr);
+    }
+    let filtered_stderr = raw_stderr
+        .lines()
+        .filter(|l| !l.contains("no fetch-event handler triggered"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (0, filtered_stderr)
+}
+
 pub struct ComponentRunner {
     engine: Engine,
     entry: ComponentEntry,
@@ -1105,11 +1262,12 @@ pub struct ComponentRunner {
 }
 
 impl ComponentRunner {
-    pub fn open(wasm_path: &Path, preopen_dirs: Vec<(PathBuf, String)>) -> Result<(Self, bool)> {
-        let mut config = Config::new();
-        config.wasm_component_model(true);
-        config.async_support(true);
-        config.consume_fuel(true);
+    pub fn open(
+        wasm_path: &Path,
+        preopen_dirs: Vec<(PathBuf, String)>,
+        allow_cwasm_env: bool,
+    ) -> Result<(Self, bool)> {
+        let config = build_p2_config();
         let engine = Engine::new(&config)?;
 
         let mut linker: Linker<P2State> = Linker::new(&engine);
@@ -1122,7 +1280,8 @@ impl ComponentRunner {
         }
         monotonic_clock::add_to_linker_get_host(&mut linker, as_monotonic_host)?;
 
-        let (component, cache_hit) = load_or_compile_component(&engine, wasm_path)?;
+        let (component, cache_hit) =
+            load_or_compile_component(&engine, wasm_path, allow_cwasm_env)?;
         let instance_pre = linker.instantiate_pre(&component)?;
         let has_proxy = ProxyIndices::new(&component).ok();
         let has_cmd = CommandIndices::new(&component).ok();
@@ -1149,7 +1308,9 @@ impl ComponentRunner {
         let stdout_pipe = MemoryOutputPipe::new(4 * 1024 * 1024);
         let stderr_pipe = MemoryOutputPipe::new(1024 * 1024);
         let rng_bytes = Arc::new(AtomicU64::new(0));
-        let vclock = VirtualClock::new();
+        let tasks = SeedTaskTracker::default();
+        let _abort_guard = AbortTasksOnDrop { tracker: tasks.clone() };
+        let vclock = VirtualClock::with_tasks(tasks.clone());
 
         let mut args = Vec::with_capacity(1 + extra_args.len());
         args.push("spock-dst-wasm".to_owned());
@@ -1193,26 +1354,30 @@ impl ComponentRunner {
             table: ResourceTable::new(),
             clock: vclock.clone(),
             ctl,
+            limits: build_store_limits(),
+            tasks: tasks.clone(),
         };
 
         let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
         store.set_fuel(DEFAULT_FUEL_LIMIT)?;
 
-        let mut exit_code = match &self.entry {
+        let run_res: Result<(i32, bool)> = match &self.entry {
             ComponentEntry::CliCommand(cmd_pre) => self.rt.block_on(async {
                 let command = cmd_pre.instantiate_async(&mut store).await?;
-                match command.wasi_cli_run().call_run(&mut store).await {
-                    Ok(Ok(())) => Ok(0),
-                    Ok(Err(())) => Ok(1),
+                let code = match command.wasi_cli_run().call_run(&mut store).await {
+                    Ok(Ok(())) => 0,
+                    Ok(Err(())) => 1,
                     Err(err) => {
                         if let Some(exit) = err.downcast_ref::<I32Exit>() {
-                            Ok(exit.0)
+                            exit.0
                         } else {
-                            Err(err)
+                            return Err(err);
                         }
                     }
-                }
-            })?,
+                };
+                Ok((code, false))
+            }),
 
             ComponentEntry::Dual { instance_pre, command, proxy } => self.rt.block_on(async {
                 let instance = instance_pre.instantiate_async(&mut store).await?;
@@ -1220,11 +1385,11 @@ impl ComponentRunner {
                     let cmd = command.load(&mut store, &instance)?;
                     match cmd.wasi_cli_run().call_run(&mut store).await {
                         Ok(Ok(())) => {}
-                        Ok(Err(())) => return Ok(1),
+                        Ok(Err(())) => return Ok((1, false)),
                         Err(err) => {
                             if let Some(exit) = err.downcast_ref::<I32Exit>() {
                                 if exit.0 != 0 {
-                                    return Ok(exit.0);
+                                    return Ok((exit.0, false));
                                 }
                             } else {
                                 return Err(err);
@@ -1233,16 +1398,32 @@ impl ComponentRunner {
                     }
                 }
                 let proxy = proxy.load(&mut store, &instance)?;
-                invoke_http_proxy(&mut store, &proxy, seed, steps, faults, &faults_json).await
-            })?,
+                match invoke_http_proxy(&mut store, &proxy, seed, steps, faults, &faults_json)
+                    .await?
+                {
+                    ProxyOutcome::Exit(code) => Ok((code, false)),
+                    ProxyOutcome::EmptyHttp500 => Ok((1, !extra_args.is_empty())),
+                }
+            }),
 
             ComponentEntry::HttpProxy(proxy_pre) => self.rt.block_on(async {
                 let proxy = proxy_pre.instantiate_async(&mut store).await?;
-                let code = invoke_http_proxy(&mut store, &proxy, seed, steps, faults, &faults_json)
-                    .await?;
-                Ok::<i32, anyhow::Error>(if code == 0 { 0 } else { 1 })
-            })?,
+                let code =
+                    match invoke_http_proxy(&mut store, &proxy, seed, steps, faults, &faults_json)
+                        .await?
+                    {
+                        ProxyOutcome::Exit(0) => 0,
+                        ProxyOutcome::Exit(_) | ProxyOutcome::EmptyHttp500 => 1,
+                    };
+                Ok((code, false))
+            }),
         };
+
+        // Abort all spawned warp-tick and outbound HTTP tasks before returning and flush cancellation.
+        tasks.abort_all();
+        self.rt.block_on(tokio::task::yield_now());
+
+        let (raw_exit_code, dual_empty_500_with_args) = run_res?;
 
         let fuel_used = DEFAULT_FUEL_LIMIT.saturating_sub(store.get_fuel().unwrap_or(0));
         let raw_bytes = stdout_pipe.contents();
@@ -1260,34 +1441,8 @@ impl ComponentRunner {
             stdout.push('\n');
         }
         let raw_stderr = String::from_utf8_lossy(&stderr_pipe.contents()).into_owned();
-
-        // Plain scripts run on `starling.wasm` without `addEventListener("fetch", ...)` finish
-        // top-level evaluation cleanly during `wasi:cli/run`, then StarlingMonkey returns an
-        // empty 500 (code 2) with no JS exception in stderr. Treat that as clean exit 0, while
-        // preserving real handler/top-level errors as exit 1.
-        let mut stderr = raw_stderr;
-        let has_js_error = stderr.contains("Exception while evaluating top-level script")
-            || stderr.contains("Error while running request handler")
-            || stdout.contains("Exception while evaluating top-level script")
-            || stdout.contains("Error while running request handler");
-        let no_fetch_handler = exit_code == 2
-            || stderr.contains("no fetch-event handler triggered")
-            || stdout.contains("no fetch-event handler triggered");
-        if exit_code != 0 && no_fetch_handler && !has_js_error {
-            stderr = stderr
-                .lines()
-                .filter(|l| !l.contains("no fetch-event handler triggered"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            stdout = stdout
-                .lines()
-                .filter(|l| !l.contains("no fetch-event handler triggered"))
-                .map(|l| format!("{l}\n"))
-                .collect();
-            exit_code = 0;
-        } else if exit_code == 2 {
-            exit_code = 1;
-        }
+        let (exit_code, stderr) =
+            resolve_p2_exit_code(raw_exit_code, dual_empty_500_with_args, raw_stderr);
 
         Ok(RunOutput {
             stdout,
@@ -1308,7 +1463,7 @@ async fn invoke_http_proxy(
     steps: u64,
     faults: &BTreeMap<String, Value>,
     faults_json: &str,
-) -> Result<i32> {
+) -> Result<ProxyOutcome> {
     let payload = serde_json::to_vec(&json!({
         "seed": seed,
         "steps": steps,
@@ -1339,21 +1494,29 @@ async fn invoke_http_proxy(
             Ok(Ok(resp)) => {
                 let status = resp.status().as_u16();
                 if status < 400 {
-                    Ok(0)
+                    Ok(ProxyOutcome::Exit(0))
                 } else if status == 500 {
-                    // Could be either a plain CLI script with no `fetch` listener (empty stderr)
-                    // or an unhandled rejection inside a `fetch` handler (stderr has error text).
-                    Ok(2)
+                    // Check whether the 500 response body is empty (without unbounded buffering).
+                    let body_is_empty =
+                        match collect_bounded_outgoing_body(resp.into_body(), 1).await {
+                            Ok(b) => b.is_empty(),
+                            Err(_) => false,
+                        };
+                    if body_is_empty {
+                        Ok(ProxyOutcome::EmptyHttp500)
+                    } else {
+                        Ok(ProxyOutcome::Exit(1))
+                    }
                 } else {
-                    Ok(1)
+                    Ok(ProxyOutcome::Exit(1))
                 }
             }
-            Ok(Err(_)) => Ok(1),
-            Err(_) => Ok(0),
+            Ok(Err(_)) => Ok(ProxyOutcome::Exit(1)),
+            Err(_) => Ok(ProxyOutcome::Exit(0)),
         },
         Err(err) => {
             if let Some(exit) = err.downcast_ref::<I32Exit>() {
-                Ok(exit.0)
+                Ok(ProxyOutcome::Exit(exit.0))
             } else {
                 Err(err)
             }
@@ -1363,10 +1526,7 @@ async fn invoke_http_proxy(
 
 /// Pre-compile a WASI Preview 2 component into a serialized `.cwasm` artifact for R2 distribution.
 pub fn precompile_component(wasm_path: &Path, out_path: &Path) -> Result<usize> {
-    let mut config = Config::new();
-    config.wasm_component_model(true);
-    config.async_support(true);
-    config.consume_fuel(true);
+    let config = build_p2_config();
     let engine = Engine::new(&config)?;
     let comp = Component::from_file(&engine, wasm_path)
         .with_context(|| format!("failed to compile component {}", wasm_path.display()))?;
@@ -1379,46 +1539,42 @@ pub fn precompile_component(wasm_path: &Path, out_path: &Path) -> Result<usize> 
     Ok(bytes.len())
 }
 
-fn load_or_compile_component(engine: &Engine, wasm_path: &Path) -> Result<(Component, bool)> {
-    if let Ok(cwasm_env) = std::env::var("SPOCK_CWASM_FILE")
-        && !cwasm_env.trim().is_empty()
-    {
-        let cwasm_path = PathBuf::from(cwasm_env.trim());
-        if cwasm_path.is_file() {
-            // SAFETY: `.cwasm` was produced by this exact `spock-dst-wasm` / wasmtime version.
-            if let Ok(comp) = unsafe { Component::deserialize_file(engine, &cwasm_path) } {
+fn load_or_compile_component(
+    engine: &Engine,
+    wasm_path: &Path,
+    allow_cwasm_env: bool,
+) -> Result<(Component, bool)> {
+    let wasm_bytes =
+        fs::read(wasm_path).with_context(|| format!("failed to read {}", wasm_path.display()))?;
+
+    if let Some(cwasm_path) = resolve_cwasm_env_file(&wasm_bytes, allow_cwasm_env) {
+        // SAFETY: `.cwasm` was explicitly provided via `SPOCK_CWASM_FILE` and verified against
+        // target module identity (`default_wasm` or `SPOCK_CWASM_SHA256`).
+        if let Ok(comp) = unsafe { Component::deserialize_file(engine, &cwasm_path) } {
+            return Ok((comp, true));
+        }
+    }
+
+    let key = cwasm_cache_key(engine, &wasm_bytes, P2_CWASM_CONFIG_TAG);
+    let cache_dir = secure_cwasm_cache_dir();
+
+    if let Some(ref dir) = cache_dir {
+        let cache_file = dir.join(format!("{key}.cwasm"));
+        if is_secure_cwasm_file(&cache_file) {
+            // SAFETY: cache dir is verified per-user 0o700 non-symlink owned by euid, and file is
+            // keyed by SHA-256 of component bytes, engine config, target, and wasmtime compat hash.
+            if let Ok(comp) = unsafe { Component::deserialize_file(engine, &cache_file) } {
                 return Ok((comp, true));
             }
         }
     }
 
-    let wasm_bytes =
-        fs::read(wasm_path).with_context(|| format!("failed to read {}", wasm_path.display()))?;
-    let key = super::cwasm_cache_key(
-        engine,
-        &wasm_bytes,
-        "p2:component_model=true,async_support=true,consume_fuel=true",
-    );
-
-    let cache_dir = std::env::temp_dir().join("spock-dst-wasm-cache");
-    let cache_file = cache_dir.join(format!("{key}.cwasm"));
-
-    if cache_file.exists() {
-        // SAFETY: cache file is keyed by SHA-256 of component bytes, engine config, target, and wasmtime compat hash.
-        if let Ok(comp) = unsafe { Component::deserialize_file(engine, &cache_file) } {
-            return Ok((comp, true));
-        }
-    }
-
     let comp = Component::new(engine, &wasm_bytes)
         .with_context(|| format!("failed to compile component {}", wasm_path.display()))?;
-    if fs::create_dir_all(&cache_dir).is_ok()
+    if let Some(ref dir) = cache_dir
         && let Ok(bytes) = comp.serialize()
     {
-        let tmp = cache_dir.join(format!("{key}.{}.tmp", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, &cache_file);
-        }
+        let _ = write_cwasm_cache_atomic(dir, &key, &bytes);
     }
     Ok((comp, false))
 }
@@ -1574,14 +1730,97 @@ mod tests {
         assert!(cwasm_path.is_file());
 
         // Deserialize the precompiled P2 component `.cwasm` exactly as `SPOCK_CWASM_FILE` does.
-        let mut cfg = Config::new();
-        cfg.async_support(true);
-        cfg.wasm_component_model(true);
-        cfg.consume_fuel(true);
+        let cfg = build_p2_config();
         let engine = Engine::new(&cfg).unwrap();
         let _loaded = unsafe { Component::deserialize_file(&engine, &cwasm_path) }
             .expect("deserialize precompiled P2 component .cwasm");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_dst_09_delay_span_overflow_and_cap_do_not_panic() {
+        let clock = VirtualClock::new();
+        let mut ctl = P2ControlPlane::new(99, 10, BTreeMap::new());
+
+        // Setting extreme delay_max_ms via RPC is capped to MAX_HTTP_DELAY_MS.
+        let r = ctl.handle_rpc(
+            &clock,
+            &json!({
+                "op": "http.set_faults",
+                "delay_pct": 100,
+                "delay_min_ms": 0,
+                "delay_max_ms": u64::MAX,
+            }),
+        );
+        assert_eq!(r["ok"], true);
+        assert_eq!(ctl.http_faults.delay_max_ms, MAX_HTTP_DELAY_MS);
+
+        // Even if struct fields are directly set to 0..=u64::MAX, span + 1 never overflows/panics.
+        ctl.http_faults.delay_min_ms = 0;
+        ctl.http_faults.delay_max_ms = u64::MAX;
+        match ctl.plan_outbound(&clock, "GET", "https://example.test/a", 0) {
+            OutboundDecision::Response { status, .. } => assert_eq!(status, 502),
+            OutboundDecision::Error { .. } => panic!("unexpected error"),
+        }
+    }
+
+    #[test]
+    fn r3_dst_11_starling_rewrite_restricted_to_dual_empty_500_with_args() {
+        // CliCommand proc_exit(2) must NEVER be rewritten to 0.
+        let (code, err) = resolve_p2_exit_code(2, false, "some error".to_owned());
+        assert_eq!(code, 2);
+        assert_eq!(err, "some error");
+
+        // Dual empty HTTP 500 with extra_args and no JS error -> clean exit 0, filtering notice from stderr.
+        let (code, err) =
+            resolve_p2_exit_code(1, true, "no fetch-event handler triggered\n".to_owned());
+        assert_eq!(code, 0);
+        assert_eq!(err, "");
+
+        // Dual empty HTTP 500 with JS exception in stderr -> stays exit 1.
+        let (code, err) = resolve_p2_exit_code(
+            1,
+            true,
+            "Exception while evaluating top-level script\nno fetch-event handler triggered"
+                .to_owned(),
+        );
+        assert_eq!(code, 1);
+        assert!(err.contains("Exception while evaluating top-level script"));
+    }
+
+    #[test]
+    fn r3_dst_12_virtual_clock_saturates_without_wraparound() {
+        let clock = VirtualClock::new();
+        clock.advance_ns(u64::MAX);
+        assert_eq!(clock.mono_now_ns(), u64::MAX);
+        assert_eq!(clock.warped(), u64::MAX);
+        clock.advance_ns(12345);
+        assert_eq!(clock.mono_now_ns(), u64::MAX);
+
+        clock.jump_wall_ms(i64::MAX);
+        assert_eq!(clock.wall_offset_ns.load(Ordering::Relaxed), i64::MAX);
+        clock.jump_wall_ms(i64::MAX);
+        assert_eq!(clock.wall_offset_ns.load(Ordering::Relaxed), i64::MAX);
+    }
+
+    #[test]
+    fn r3_dst_10_seed_task_tracker_aborts_pending_tasks() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let tracker = SeedTaskTracker::default();
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_clone = completed.clone();
+
+        rt.block_on(async {
+            let h = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                completed_clone.store(true, Ordering::SeqCst);
+            });
+            tracker.track(h.abort_handle());
+            tracker.abort_all();
+            let res = h.await;
+            assert!(res.is_err() && res.unwrap_err().is_cancelled());
+        });
+        assert!(!completed.load(Ordering::SeqCst));
     }
 }

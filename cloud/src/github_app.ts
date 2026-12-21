@@ -194,8 +194,25 @@ export function assertValidGithubRepo(repo: string): string {
   return repo;
 }
 
-function encodeGithubPath(p: string): string {
-  return p.split("/").map(encodeURIComponent).join("/");
+function assertSafeGithubRelPath(p: string): string {
+  if (typeof p !== "string" || p.length === 0 || p.includes("\0") || p.includes("\\")) {
+    throw new Error(`Invalid GitHub path: ${String(p)}`);
+  }
+  if (p.startsWith("/") || p.endsWith("/")) {
+    throw new Error(`Invalid GitHub path (leading/trailing slash): ${p}`);
+  }
+  const segments = p.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      throw new Error(`Invalid GitHub path segment in: ${p}`);
+    }
+  }
+  return p;
+}
+
+export function encodeGithubPath(p: string): string {
+  const safe = assertSafeGithubRelPath(p);
+  return safe.split("/").map(encodeURIComponent).join("/");
 }
 
 function ensureFixPrefix(title: string): string {
@@ -428,7 +445,7 @@ export function applySingleFileUnifiedDiff(originalText: string, filePatch: stri
     const oldStart = Number(m[1]);
     let oldRemaining = m[2] !== undefined ? Number(m[2]) : 1;
     let newRemaining = m[4] !== undefined ? Number(m[4]) : 1;
-    const targetOrigIdx = oldStart === 0 ? 0 : oldStart - 1;
+    const targetOrigIdx = oldStart === 0 ? 0 : oldRemaining === 0 ? oldStart : oldStart - 1;
     while (origIdx < targetOrigIdx && origIdx < origLines.length) {
       result.push(origLines[origIdx++]);
     }
@@ -559,8 +576,9 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
     const raw = isDelete ? oldPath : newPath;
     const cleanPath = raw.replace(/^[ab]\//, "");
     if (cleanPath && cleanPath !== "/dev/null") {
+      const safePath = assertSafeGithubRelPath(cleanPath);
       sections.push({
-        path: cleanPath,
+        path: safePath,
         isDelete,
         isNew,
         ...(mode ? { mode } : {}),
