@@ -1,0 +1,12 @@
+[
+  {
+    "action": "State::publish",
+    "args": [
+      2
+    ]
+  },
+  {
+    "action": "State::capture",
+    "args": []
+  }
+]

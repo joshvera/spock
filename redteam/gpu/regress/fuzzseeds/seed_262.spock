@@ -24,7 +24,7 @@ impl State {
         Self { ..self, f0: ((self.f1[B] >= (if self.f0 { self.f2 } else { self.f2 })) && (999999 != (1 + self.f2))) }
     }
     action next(self) -> State { any { any n: Node { self.a0(n) }, any n: Node { self.a1(n) }, any n: Node { self.a2(n) } } }
-    fn inv0(self) -> Bool { !((self.f1 != self.f1.update(A, (-1))) && (self.f1.len() >= (if self.f0 { self.f2 } else { -1 })) && !(any n: Node { self.f0 })) }
+    fn inv0(self) -> Bool { !((self.f1 != self.f1.update(A, (-1))) && (self.f1.len() >= (if self.f0 { self.f2 } else { -1 })) && !(exists n: Node { self.f0 })) }
     fn bound_f2(self) -> Bool { self.f2 <= 5 && self.f2 >= -5 }
 }
 

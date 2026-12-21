@@ -10,13 +10,13 @@ impl State {
     action step_e_all_order_err(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
     fn inv_e_all_order_err(self) -> Bool { self.k == 0 || (all x in {self.b, self.a} { 10 / x > 0 }) }
     action step_e_any_order_err(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
-    fn inv_e_any_order_err(self) -> Bool { self.k == 0 || (any x in {self.b, self.a} { 10 / x == 1 }) }
+    fn inv_e_any_order_err(self) -> Bool { self.k == 0 || (exists x in {self.b, self.a} { 10 / x == 1 }) }
     action step_e_choose_min(self) -> State { require self.k == 0; Self { ..self, k: 1, r: choose x in {self.b, self.a} { true } } }
     fn inv_e_choose_min(self) -> Bool { self.k == 0 || self.r == (if self.a < self.b { self.a } else { self.b }) }
     action step_e_choose_pred(self) -> State { require self.k == 0; Self { ..self, k: 1, r: choose x in {self.b, self.a, 5} { x >= 3 } } }
     fn inv_e_choose_pred(self) -> Bool { true }
     action step_e_elem_err(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
-    fn inv_e_elem_err(self) -> Bool { self.k == 0 || (any x in {self.b, 10 / self.a} { x >= 0 }) }
+    fn inv_e_elem_err(self) -> Bool { self.k == 0 || (exists x in {self.b, 10 / self.a} { x >= 0 }) }
     action step_e_eq_order(self) -> State { require self.k == 0; Self { ..self, k: 1 } }
     fn inv_e_eq_order(self) -> Bool { {self.a, self.b} == {self.b, self.a} && {self.a, self.a} == {self.a} }
     action step_e_len_dedup(self) -> State { require self.k == 0; Self { ..self, k: 1, r: {self.a, self.b, self.a}.len() } }

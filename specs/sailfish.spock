@@ -96,7 +96,7 @@ fn round_of(v: Vertex) -> Int {
 // The nodes of the vertices in vs, which never hold the genesis.
 fn nodes(vs: Set<Vertex>) -> Set<Node> {
     {
-        n for n: Node if any v in vs {
+        n for n: Node if exists v in vs {
             match v {
                 Genesis => false,
                 V(m, _) => m == n,
@@ -122,7 +122,7 @@ fn descendants(dag: Dag, vs: Set<Vertex>) -> Set<Vertex> {
     if vs.is_empty() {
         {}
     } else {
-        let children = { c for c in dag.vs if any v in vs { (v, c) in dag.es } };
+        let children = { c for c in dag.vs if exists v in vs { (v, c) in dag.es } };
         children | descendants(dag, children)
     }
 }

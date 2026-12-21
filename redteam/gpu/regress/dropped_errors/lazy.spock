@@ -15,7 +15,7 @@ impl State {
     action p_l_or_tuple(self) -> State { require self.x == 0 && (self.x == 0 || (1, (1 / self.k)).0 == 1); Self { ..self, x: 2 } }
     action p_l_impl_map(self) -> State { require self.x == 0 && (self.x == 1 ==> {0 -> 1, 1 -> (1 / self.k)}[0] == 1); Self { ..self, x: 2 } }
     action p_l_empty_all(self) -> State { require self.x == 0 && (all z in self.s { (1 / self.k) == 0 }); Self { ..self, x: 2 } }
-    action p_l_empty_any(self) -> State { require self.x == 0 && (!(any z in self.s { (1 / self.k) == 0 })); Self { ..self, x: 2 } }
+    action p_l_empty_any(self) -> State { require self.x == 0 && (!(exists z in self.s { (1 / self.k) == 0 })); Self { ..self, x: 2 } }
     action p_l_empty_comp(self) -> State { require self.x == 0 && ({ (1 / (self.k + z - z)) for z in self.s }.len() == 0); Self { ..self, x: 2 } }
     action p_l_empty_bind(self) -> State { require self.x == 0 && (all z in self.s { self.ign(1 / self.k) }); Self { ..self, x: 2 } }
     action p_l_if_rin(self) -> State { require self.x == 0 && (if self.x == 1 { (0 - 1) in 4..=(1 / self.k) } else { true }); Self { ..self, x: 2 } }

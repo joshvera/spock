@@ -187,6 +187,7 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> RunOutput {
 pub fn run_prove(spock: &Path, workers: usize, smt: &SmtConfig, pair: &Pair) -> ProveOutcome {
     let mut cmd = Command::new(spock);
     cmd.arg("prove")
+        .args(crate::raw::args(spock))
         .arg(&pair.spock)
         .args(["--model", &pair.model, "--json", "--solver", &smt.solver, "--timeout"])
         .arg(smt.timeout.to_string())
@@ -204,6 +205,7 @@ pub fn run_prove(spock: &Path, workers: usize, smt: &SmtConfig, pair: &Pair) -> 
 pub fn run_symbolic(spock: &Path, smt: &SmtConfig, depth: usize, pair: &Pair) -> SymOutcome {
     let mut cmd = Command::new(spock);
     cmd.arg("check")
+        .args(crate::raw::args(spock))
         .arg(&pair.spock)
         .args(["--model", &pair.model, "--symbolic", "--json", "--solver", &smt.solver, "--depth"])
         .arg(depth.to_string())

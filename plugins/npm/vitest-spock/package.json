@@ -1,0 +1,83 @@
+{
+  "name": "vitest-spock",
+  "version": "0.18.0",
+  "description": "Vitest matchers, trace recorder, and Cloudflare Workers / Durable Objects bridge for spock trace conformance",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/spock.git",
+    "directory": "plugins/npm/vitest-spock"
+  },
+  "homepage": "https://github.com/leostera/spock#readme",
+  "bugs": {
+    "url": "https://github.com/leostera/spock/issues"
+  },
+  "keywords": [
+    "spock",
+    "vitest",
+    "cloudflare",
+    "workers",
+    "durable-objects",
+    "trace-validation",
+    "tla",
+    "formal-methods"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./dst": {
+      "types": "./dist/dst.d.ts",
+      "import": "./dist/dst.js"
+    },
+    "./node": {
+      "types": "./dist/node/index.d.ts",
+      "import": "./dist/node/index.js"
+    },
+    "./node/setup": {
+      "types": "./dist/node/setup.d.ts",
+      "import": "./dist/node/setup.js"
+    },
+    "./cloudflare": {
+      "types": "./dist/cloudflare/binding.d.ts",
+      "import": "./dist/cloudflare/binding.js"
+    },
+    "./cloudflare/setup": {
+      "types": "./dist/cloudflare/setup.d.ts",
+      "import": "./dist/cloudflare/setup.js"
+    },
+    "./cloudflare/emitter": {
+      "types": "./dist/cloudflare/emitter.d.ts",
+      "import": "./dist/cloudflare/emitter.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0",
+    "vitest": "^4.1.0"
+  },
+  "peerDependencies": {
+    "vitest": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "vitest": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -195,7 +195,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live.properties.push(Liveness { name, locals, parts: liveness });
         }
     }
-    if !live.properties.is_empty() {
+    if !live.properties.is_empty() || branch.uses_fair_paths() {
         for fairness in &program.model.fairness {
             let fair = fair(&mut lowered, fairness, &mut live.fns);
             live.fairness.push(fair);
@@ -357,7 +357,6 @@ fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, 
         ActionId(u32::try_from(program.actions.len() - 1).expect("fewer than 2^32 actions"))
     };
     let changing = action(program, 1, "a fair step");
-    let taking = action(program, 2, "a fair step to next");
     // `enabled` of each, as a predicate with the binders after the states.
     let mut predicate = |program: &mut Program, states: usize, action: ActionId| -> FnId {
         let mut locals: Vec<Local> = ["self", "next"][..states]
@@ -383,7 +382,54 @@ fn fair(program: &mut Program, fairness: &Fairness, fns: &mut Vec<(FnId, usize, 
         f
     };
     let enabled = predicate(program, 1, changing);
-    let taken = predicate(program, 2, taking);
+    // Soundness: every non-stuttering graph edge `(self, next)` was produced by
+    // `program.model.next(self)`, and on any stuttering pair `(self, self)` both
+    // `exists step in next(self): step == next && view(step) != view(self)` and
+    // `view(next) != view(self)` are identically `false`. Thus when the fair action IS
+    // `program.model.next` with no extra arguments, `taken(self, next)` reduces exactly to
+    // `view(next) != view(self)` — avoiding O(|next|) re-execution of the entire transition
+    // relation on every single graph edge in both the CPU and Metal GPU liveness engines.
+    let taken = if fairness.action == program.model.next
+        && fairness.binders.is_empty()
+        && fairness.args.is_empty()
+    {
+        let locals = vec![
+            Local { name: "self".to_owned(), ty: state, span },
+            Local { name: "next".to_owned(), ty: state, span },
+        ];
+        let view = |program: &Program, i: usize| match fairness.changes {
+            Some(v) => Expr {
+                kind: ExprKind::Call(v, vec![local(i, state)]),
+                ty: program.fns[v.index()].ret,
+                span,
+            },
+            None => local(i, state),
+        };
+        let body = Expr {
+            kind: ExprKind::Binary(
+                BinOp::Ne,
+                Box::new(view(program, 1)),
+                Box::new(view(program, 0)),
+            ),
+            ty: bool,
+            span,
+        };
+        program.fns.push(Function {
+            name: format!("{name} (fair)"),
+            params: 2,
+            locals,
+            ret: bool,
+            body,
+            recursive: false,
+            span,
+        });
+        let f = FnId(u32::try_from(program.fns.len() - 1).expect("fewer than 2^32 functions"));
+        fns.push((f, 2, 0));
+        f
+    } else {
+        let taking = action(program, 2, "a fair step to next");
+        predicate(program, 2, taking)
+    };
     Fair { strong: fairness.strong, locals: m, binders, enabled, taken }
 }
 
@@ -542,6 +588,10 @@ fn shift(expr: &mut Expr, by: u32) {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_) => {}
         ExprKind::Local(l) => local(l),
@@ -624,13 +674,20 @@ fn shift_domain(domain: &mut Domain, by: u32) {
 fn shift_pattern(pattern: &mut Pattern, by: u32) {
     match pattern {
         Pattern::Bind(local) => local.0 += by,
-        Pattern::Ctor(_, _, patterns) | Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
+        Pattern::Ctor(_, _, patterns)
+        | Pattern::Struct(_, patterns)
+        | Pattern::Tuple(patterns)
+        | Pattern::Or(patterns) => {
             patterns.iter_mut().for_each(|pattern| shift_pattern(pattern, by));
         }
         Pattern::Wild
         | Pattern::Bool(_)
         | Pattern::Int(_)
         | Pattern::BitVec(_)
+        | Pattern::Float(_)
+        | Pattern::Rational(_)
+        | Pattern::Char(_)
+        | Pattern::Str(_)
         | Pattern::Atom(..) => {}
     }
 }

@@ -15,18 +15,18 @@ impl State {
     action init() -> State { State { s: {0, 1}, r: {(0, 5), (1, 1)}, r2: {(0, 9), (1, 1)}, bs: {true, false}, ss: {{1}, {0, 1}}, os: {None, Some(0)}, zero: 0, ns: { n for n: Node } } }
     action stay(self) -> State { self }
     // (0, 5) comes first, and decides it.
-    fn sc_tup(self) -> Bool { any p in self.r { p.1 == 5 || 10 / (p.1 - 1) > 0 } }
+    fn sc_tup(self) -> Bool { exists p in self.r { p.1 == 5 || 10 / (p.1 - 1) > 0 } }
     // (0, 9) comes first: tuples compare their first fields first.
-    fn sc_tup2(self) -> Bool { any p in self.r2 { p.0 == 0 || 10 / (p.1 - 1) > 0 } }
+    fn sc_tup2(self) -> Bool { exists p in self.r2 { p.0 == 0 || 10 / (p.1 - 1) > 0 } }
     // {1} comes first: shorter sets first.
-    fn sc_sets(self) -> Bool { any t in self.ss { t.len() == 1 || 10 / self.zero > 0 } }
+    fn sc_sets(self) -> Bool { exists t in self.ss { t.len() == 1 || 10 / self.zero > 0 } }
     // None comes first: constructors in declaration order.
-    fn sc_opt(self) -> Bool { any o in self.os { o == None || 10 / self.zero > 0 } }
+    fn sc_opt(self) -> Bool { exists o in self.os { o == None || 10 / self.zero > 0 } }
     // choose stops at 0, the least element that satisfies it.
     fn sc_choose(self) -> Bool { (choose x in self.s { x == 0 || 10 / (x - 1) > 0 }) == 0 }
-    fn sc_int(self) -> Bool { any x in self.s { x == 0 || 10 / (x - 1) > 0 } }
-    fn sc_bool(self) -> Bool { any b in self.bs { !b || 10 / self.zero > 0 } }
-    fn sc_atom(self) -> Bool { any n in self.ns { n == A || 10 / self.zero > 0 } }
+    fn sc_int(self) -> Bool { exists x in self.s { x == 0 || 10 / (x - 1) > 0 } }
+    fn sc_bool(self) -> Bool { exists b in self.bs { !b || 10 / self.zero > 0 } }
+    fn sc_atom(self) -> Bool { exists n in self.ns { n == A || 10 / self.zero > 0 } }
 }
 model tup { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_tup]; }
 model tup2 { type Node = {n1, n2}; const A = n1; init = State::init; next = State::stay; deadlock = false; invariants = [State::sc_tup2]; }

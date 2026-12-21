@@ -210,7 +210,7 @@ fn a_constant_that_a_renaming_changes_is_an_error() {
 fn liveness_under_symmetry_is_an_error() {
     let body = format!(
         "{}
-        fn someone_enters() -> Temporal {{ eventually(|s: State| !s.nobody_critical()) }}
+        fn someone_enters() -> Temporal {{ eventually(fn(s: State) {{ !s.nobody_critical() }}) }}
     }}",
         MUTEX.trim_end().strip_suffix('}').expect("the impl's brace")
     );
@@ -230,9 +230,9 @@ fn a_false_assumption_comes_before_what_the_symmetry_refuses() {
     let body = format!(
         "const LEADER: Proc = choose p: Proc {{ true }};
         fn everyone_leads() -> Bool {{ all p: Proc {{ p == LEADER }} }}
-        fn someone_leads() -> Bool {{ any p: Proc {{ p == LEADER }} }}
+        fn someone_leads() -> Bool {{ exists p: Proc {{ p == LEADER }} }}
         {}
-        fn someone_enters() -> Temporal {{ eventually(|s: State| !s.nobody_critical()) }}
+        fn someone_enters() -> Temporal {{ eventually(fn(s: State) {{ !s.nobody_critical() }}) }}
     }}",
         MUTEX.trim_end().strip_suffix('}').expect("the impl's brace")
     );
@@ -310,14 +310,19 @@ const CHOICE: &str = "type Proc;
             }
         }
         // A property about the first state only, which the meeting fails.
-        fn starts_before_the_meeting() -> Temporal { |s: State| s.phase < 2 }
+        fn starts_before_the_meeting() -> Temporal { fn(s: State) { s.phase < 2 } }
     }";
 
 /// Checks `program` with 1 to 12 workers, a few times each, so that workers race to find
 /// the same class: every report must be the one-worker report.
 fn check_racing(program: &Program) -> Report {
     use spock_engine::{Options, check};
-    let options = |workers| Options { workers, progress: false, max_distinct: Some(100_000) };
+    let options = |workers| Options {
+        workers,
+        progress: false,
+        max_distinct: Some(100_000),
+        ..Options::default()
+    };
     let one = check(program, &options(1));
     let summary = |r: &Report| (r.distinct, r.generated, r.depth, r.outcome.clone());
     for workers in [2, 4, 8, 12] {
@@ -412,4 +417,154 @@ fn a_renaming_of_a_seen_state_that_the_constraints_exclude_is_checked() {
         panic!("not a violation: {:?}", report.outcome)
     };
     assert_eq!((name.as_str(), trace.len()), ("State::held_by_first", 2));
+}
+
+#[test]
+fn singleton_symmetry_types_give_exact_same_counts_as_omitting_them() {
+    let body = "type Replica;
+        type Write;
+        type Read;
+        type Command = | Put(Write) | Get(Read);
+        struct State {
+            holder: Option<Replica>,
+            pending: Seq<Command>,
+        }
+        impl State {
+            action init() -> State {
+                State {
+                    holder: None,
+                    pending: [Put(choose w: Write { true }), Get(choose r: Read { true })],
+                }
+            }
+            action claim(self, r: Replica) -> State {
+                require self.holder == None && self.pending.len() > 0;
+                State { holder: Some(r), pending: self.pending.tail() }
+            }
+            action release(self) -> State {
+                require self.holder != None;
+                Self { ..self, holder: None }
+            }
+            action next(self) -> State {
+                any { any r: Replica { self.claim(r) }, self.release() }
+            }
+        }";
+    let base = "type Replica = {s1, s2, s3}; type Write = {w1}; type Read = {r1};
+        init = State::init; next = State::next; deadlock = false;";
+    let with_singletons = format!("{base} symmetry = [Replica, Write, Read];");
+    let replica_only = format!("{base} symmetry = [Replica];");
+    let only_singletons = format!("{base} symmetry = [Write, Read];");
+
+    let r_all = check_both(&spec(body, &with_singletons));
+    let r_rep = check_both(&spec(body, &replica_only));
+    assert_eq!(counts(&r_all), counts(&r_rep));
+    assert_eq!(r_all.generated, r_rep.generated);
+
+    let r_plain = check_both(&spec(body, base));
+    let r_single = check_both(&spec(body, &only_singletons));
+    assert_eq!(counts(&r_single), counts(&r_plain));
+    assert_eq!(r_single.generated, r_plain.generated);
+}
+
+#[test]
+fn static_auto_symmetry_infers_equivariant_atoms_and_rejects_symmetry_breakers() {
+    // 1. Fully equivariant model with 4 nodes: 2^4 = 16 concrete states, 5 orbit classes (|S| in 0..=4).
+    let sym_src = r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action toggle(self, n: Node) -> State {
+                State { active: if n in self.active { self.active - {n} } else { self.active | {n} } }
+            }
+            action next(self) -> State { any n: Node { self.toggle(n) } }
+            fn ok(self) -> Bool { self.active.len() <= 4 }
+        }
+        model m {
+            type Node = {n1, n2, n3, n4};
+            init = State::init;
+            next = State::next;
+            invariants = [State::ok];
+        }
+    "#;
+    let sym_prog = spock_types::load("auto_sym.spock", sym_src, None).unwrap();
+    let inferred = spock_engine::infer_symmetric_atom_types(&sym_prog);
+    assert_eq!(inferred.len(), 1, "Node must be inferred symmetric");
+
+    let exact = spock_engine::check(&sym_prog, &spock_engine::Options::exact());
+    let auto = spock_engine::check(
+        &sym_prog,
+        &spock_engine::Options { auto_symmetry: true, ..spock_engine::Options::exact() },
+    );
+    assert_eq!(exact.outcome, Outcome::Ok);
+    assert_eq!(auto.outcome, Outcome::Ok);
+    assert_eq!(exact.distinct, 16);
+    assert_eq!(auto.distinct, 5, "auto-symmetry must reduce 16 concrete states to 5 orbits");
+
+    // 2. Violation under auto-symmetry still finds a genuine concrete shortest counterexample!
+    let bug_src = r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action add(self, n: Node) -> State { State { active: self.active | {n} } }
+            action next(self) -> State { any n: Node { self.add(n) } }
+            fn at_most_two(self) -> Bool { self.active.len() <= 2 }
+        }
+        model m {
+            type Node = {n1, n2, n3, n4};
+            init = State::init;
+            next = State::next;
+            invariants = [State::at_most_two];
+        }
+    "#;
+    let bug_prog = spock_types::load("auto_sym_bug.spock", bug_src, None).unwrap();
+    assert_eq!(spock_engine::infer_symmetric_atom_types(&bug_prog).len(), 1);
+    let r_bug = spock_engine::check(
+        &bug_prog,
+        &spock_engine::Options { auto_symmetry: true, ..spock_engine::Options::exact() },
+    );
+    match r_bug.outcome {
+        Outcome::InvariantViolated { name, trace } => {
+            assert_eq!(name, "State::at_most_two");
+            assert_eq!(trace.len(), 4, "shortest trace: 0 -> 1 -> 2 -> 3 elements");
+        }
+        other => panic!("expected InvariantViolated, got {other:?}"),
+    }
+
+    // 3. Symmetry breakers (choose, const LEADER: Node, ordering <) MUST disqualify Node!
+    let choose_src = r#"
+        type Node;
+        struct State { picked: Node }
+        impl State {
+            action init() -> State { State { picked: choose n: Node { true } } }
+            action next(self) -> State { self }
+        }
+        model m { type Node = {n1, n2, n3}; init = State::init; next = State::next; }
+    "#;
+    let choose_prog = spock_types::load("choose_break.spock", choose_src, None).unwrap();
+    assert!(
+        spock_engine::infer_symmetric_atom_types(&choose_prog).is_empty(),
+        "choose over Node must disqualify auto-symmetry"
+    );
+
+    let const_src = r#"
+        type Node;
+        const LEADER: Node;
+        struct State { cur: Node }
+        impl State {
+            action init() -> State { State { cur: LEADER } }
+            action next(self) -> State { self }
+        }
+        model m {
+            type Node = {n1, n2, n3};
+            const LEADER = n1;
+            init = State::init;
+            next = State::next;
+        }
+    "#;
+    let const_prog = spock_types::load("const_break.spock", const_src, None).unwrap();
+    assert!(
+        spock_engine::infer_symmetric_atom_types(&const_prog).is_empty(),
+        "const LEADER: Node must disqualify auto-symmetry"
+    );
 }

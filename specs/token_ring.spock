@@ -57,7 +57,7 @@ impl State {
     // The counters before some node i equal c[0], and those from i on are one less, modulo M:
     // the token is at i, or at 0 when i is N.
     fn unique_token(self) -> Bool {
-        any i in 0..=N {
+        exists i in 0..=N {
             all j in 0..i { self.c[j] == self.c[0] }
                 && all j in i..N { self.c[j] == (self.c[0] + M - 1) % M }
         }

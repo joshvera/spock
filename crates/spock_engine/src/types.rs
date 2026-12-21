@@ -179,11 +179,14 @@ impl TypeChecks {
                 DefPlan::Struct(fields) => self.all(store, store.words(w), fields),
                 DefPlan::Variant(ctors) => {
                     let (ctor, fields) = data_of(store, w);
-                    self.all(store, fields, &ctors[ctor.index() as usize])
+                    self.all(store, fields.as_slice(), &ctors[ctor.index() as usize])
                 }
             },
             Plan::Fields(fields) => self.all(store, store.words(w), fields),
-            Plan::Elements(plan) => store.words(w).iter().all(|x| self.holds(store, *x, plan)),
+            Plan::Elements(plan) => {
+                let mut buf = [Word::FALSE; 56];
+                crate::rt::set_words(store, w, &mut buf).iter().all(|x| self.holds(store, *x, plan))
+            }
             Plan::Map(keys, values) => {
                 let pairs = store.words(w).as_chunks::<2>().0;
                 let ok = |w: Word, plan: &Option<Box<Plan>>| {
@@ -213,7 +216,14 @@ fn field_types(def: &TypeDef) -> Box<dyn Iterator<Item = Ty> + '_> {
 /// Whether a value of `ty` can hold a range, given which named types can.
 fn holds_range(program: &Program, ty: Ty, holds: &[bool]) -> bool {
     match program.ty(ty) {
-        Type::Bool | Type::Int | Type::BitVec(_) => false,
+        Type::Bool
+        | Type::Int
+        | Type::Nat
+        | Type::BitVec(_)
+        | Type::Float(_)
+        | Type::Rational
+        | Type::Char
+        | Type::String => false,
         Type::Range { .. } => true,
         Type::Def(id) => holds[id.index()],
         Type::Set(t) | Type::Seq(t) => holds_range(program, *t, holds),
@@ -233,7 +243,16 @@ impl<B: Fn(ConstId) -> i64> Planner<'_, B> {
     /// What to check in a value of `ty`, if anything.
     fn plan(&self, ty: Ty) -> Option<Plan> {
         match self.program.ty(ty) {
-            Type::Bool | Type::Int | Type::BitVec(_) => None,
+            // A `Nat` is never negative by construction (`Builtin::ToNat`), so there's nothing
+            // to check on a state.
+            Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => None,
             Type::Range { lo, hi } => Some(Plan::Range((self.bound)(*lo), (self.bound)(*hi))),
             Type::Def(id) => self.holds[id.index()].then_some(Plan::Def(*id)),
             Type::Set(t) | Type::Seq(t) => self.plan(*t).map(|p| Plan::Elements(Box::new(p))),

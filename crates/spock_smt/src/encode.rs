@@ -1,7 +1,7 @@
 //! Translation of `spock_ir::Program` into typed SMT-LIB2 declarations, predicates, and
 //! branch transitions (RFD0009).
 
-use std::fmt::Write as _;
+use crate::source::Source;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use spock_ir::{
@@ -35,16 +35,15 @@ impl Skolem {
         Skolem { name, args: Vec::new(), ret: sort }
     }
 
-    pub fn declare(&self, out: &mut String) {
+    pub fn declare(&self, out: &mut Source) {
         self.declare_as(&self.name, out);
     }
 
-    pub fn declare_as(&self, renamed: &str, out: &mut String) {
+    pub fn declare_as(&self, renamed: &str, out: &mut Source) {
         if self.args.is_empty() {
-            writeln!(out, "(declare-const {renamed} {})", self.ret).unwrap();
+            writeln!(out, "(declare-const {renamed} {})", self.ret);
         } else {
-            writeln!(out, "(declare-fun {renamed} ({}) {})", self.args.join(" "), self.ret)
-                .unwrap();
+            writeln!(out, "(declare-fun {renamed} ({}) {})", self.args.join(" "), self.ret);
         }
     }
 }
@@ -137,6 +136,8 @@ pub struct Encoded<'p> {
     pub program: &'p Program,
     /// Preamble declaring sorts, datatypes, helper functions, constants, and `TypeOK`.
     pub preamble: String,
+    /// The `State` struct's type, which every action reads and writes.
+    pub state_ty: Ty,
     /// SMT sort of the `State` struct.
     pub state_sort: String,
     /// Constant integer values known statically (used for small finite `.len()`).
@@ -182,9 +183,15 @@ pub struct Encoded<'p> {
 impl Encoded<'_> {
     pub(crate) fn sort(&self, ty: spock_ir::Ty) -> String {
         match &self.program.tys[ty.index()] {
-            spock_ir::Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            spock_ir::Type::BitVec(bv) => format!("(_ BitVec {})", bv.width.bits()),
             spock_ir::Type::Bool => "Bool".to_owned(),
-            spock_ir::Type::Int | spock_ir::Type::Range { .. } => "Int".to_owned(),
+            spock_ir::Type::Int
+            | spock_ir::Type::Nat
+            | spock_ir::Type::Range { .. }
+            | spock_ir::Type::Char => "Int".to_owned(),
+            spock_ir::Type::String => "String".to_owned(),
+            spock_ir::Type::Float(ft) => smt_float_sort(*ft).to_owned(),
+            spock_ir::Type::Rational => "Real".to_owned(),
             spock_ir::Type::Def(id) => format!("T_{}", id.0),
             spock_ir::Type::Tuple(_) => format!("Tup_{}", self.canonical_tys[ty.index()].0),
             spock_ir::Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
@@ -255,9 +262,9 @@ impl Encoded<'_> {
         let mut out = smt.to_owned();
         for &id in &self.abstract_sorts {
             let needle = format!("(declare-sort T_{id} 0)");
-            let mut ctors = String::new();
+            let mut ctors = Source::default();
             for a in 0..card {
-                write!(ctors, "(T_{id}_a{a})").unwrap();
+                write!(ctors, "(T_{id}_a{a})");
             }
             let repl = format!("(declare-datatypes ((T_{id} 0)) (({ctors})))");
             out = out.replace(&needle, &repl);
@@ -271,23 +278,9 @@ impl Encoded<'_> {
 /// When targeting `cvc5`, avoids Z3-only extensions (`(_ map ...)` and `(lambda ...)`) by
 /// emitting standard SMT-LIB2 Skolem arrays with pointwise `forall` axioms.
 pub fn encode_for(program: &Program, solver: crate::Solver) -> Result<Encoded<'_>, EncodeError> {
-    bitvec_eligibility(program)?;
     probability_eligibility(program)?;
     let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5));
     enc.run()
-}
-
-const BITVEC_UNSUPPORTED: &str = "SMT does not support fixed-width integers";
-
-fn bitvec_error(span: Option<Span>) -> EncodeError {
-    EncodeError::new(BITVEC_UNSUPPORTED, span)
-}
-
-pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), EncodeError> {
-    if program.uses_bitvec() {
-        return Err(bitvec_error(Some(program.model.span)));
-    }
-    Ok(())
 }
 
 const RANDOM_UNSUPPORTED: &str =
@@ -311,7 +304,7 @@ pub(crate) fn probability_eligibility(program: &Program) -> Result<(), EncodeErr
 struct Encoder<'p> {
     p: &'p Program,
     standard_smt: bool,
-    preamble: String,
+    preamble: Source,
     const_ints: FxHashMap<ConstId, i64>,
     canonical_tys: Vec<Ty>,
     opt_tys: FxHashSet<Ty>,
@@ -340,6 +333,10 @@ enum DtNode {
 enum ErasedTy {
     Bool,
     Int,
+    String,
+    BitVec(spock_ir::bitvec::IntWidth),
+    Float(spock_ir::float::FloatType),
+    Rational,
     Def(TypeId),
     Set(Box<ErasedTy>),
     Map(Box<ErasedTy>, Box<ErasedTy>),
@@ -349,9 +346,12 @@ enum ErasedTy {
 
 fn erase_ty(p: &Program, ty: Ty) -> ErasedTy {
     match &p.tys[ty.index()] {
-        Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+        Type::BitVec(bv) => ErasedTy::BitVec(bv.width),
         Type::Bool => ErasedTy::Bool,
-        Type::Int | Type::Range { .. } => ErasedTy::Int,
+        Type::Int | Type::Nat | Type::Range { .. } | Type::Char => ErasedTy::Int,
+        Type::String => ErasedTy::String,
+        Type::Float(ft) => ErasedTy::Float(*ft),
+        Type::Rational => ErasedTy::Rational,
         Type::Def(id) => ErasedTy::Def(*id),
         Type::Set(e) => ErasedTy::Set(Box::new(erase_ty(p, *e))),
         Type::Map(k, v) => ErasedTy::Map(Box::new(erase_ty(p, *k)), Box::new(erase_ty(p, *v))),
@@ -378,7 +378,7 @@ impl<'p> Encoder<'p> {
         Encoder {
             p,
             standard_smt,
-            preamble: String::new(),
+            preamble: Source::default(),
             const_ints: FxHashMap::default(),
             canonical_tys,
             opt_tys: FxHashSet::default(),
@@ -443,7 +443,7 @@ impl<'p> Encoder<'p> {
         // Emit non-recursive pure functions that don't require extra Skolem axioms.
         self.emit_functions()?;
 
-        let state_ty = self.state_ty();
+        let state_ty = self.state_ty()?;
         let state_sort = self.sort(state_ty);
         let state_typeok = self.ty_needs_typeok(state_ty);
 
@@ -464,7 +464,7 @@ impl<'p> Encoder<'p> {
                 sk.declare(&mut self.preamble);
             }
             for ax in axioms {
-                writeln!(self.preamble, "(assert {ax})").unwrap();
+                writeln!(self.preamble, "(assert {ax})");
             }
             let preamble_end = self.preamble.len();
             for ev in eval_checks {
@@ -561,7 +561,8 @@ impl<'p> Encoder<'p> {
 
         Ok(Encoded {
             program: self.p,
-            preamble: self.preamble,
+            preamble: self.preamble.into_string(),
+            state_ty,
             state_sort,
             const_ints: self.const_ints,
             const_checks: self.const_checks,
@@ -583,20 +584,25 @@ impl<'p> Encoder<'p> {
         })
     }
 
-    fn state_ty(&self) -> Ty {
+    fn state_ty(&self) -> Result<Ty, EncodeError> {
         self.p
             .tys
             .iter()
             .position(|t| *t == Type::Def(self.p.state))
             .map(|i| Ty(i as u32))
-            .expect("state type in Program::tys")
+            .ok_or_else(|| {
+                EncodeError::new("the model's state type is never used", Some(self.p.model.span))
+            })
     }
 
     pub(crate) fn sort(&self, ty: Ty) -> String {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            Type::BitVec(bv) => format!("(_ BitVec {})", bv.width.bits()),
             Type::Bool => "Bool".to_owned(),
-            Type::Int | Type::Range { .. } => "Int".to_owned(),
+            Type::Int | Type::Nat | Type::Range { .. } | Type::Char => "Int".to_owned(),
+            Type::String => "String".to_owned(),
+            Type::Float(ft) => smt_float_sort(*ft).to_owned(),
+            Type::Rational => "Real".to_owned(),
             Type::Def(id) => format!("T_{}", id.0),
             Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
             Type::Map(k, v) => format!("(Array {} Opt_{})", self.sort(*k), self.canon(*v).0),
@@ -615,14 +621,14 @@ impl<'p> Encoder<'p> {
                             Some(def.span),
                         ));
                     }
-                    write!(self.preamble, "(declare-datatypes ((T_{i} 0)) ((").unwrap();
+                    write!(self.preamble, "(declare-datatypes ((T_{i} 0)) ((");
                     for a in 0..names.len() {
-                        write!(self.preamble, "(T_{i}_a{a})").unwrap();
+                        write!(self.preamble, "(T_{i}_a{a})");
                     }
-                    writeln!(self.preamble, ")))\n").unwrap();
+                    writeln!(self.preamble, ")))\n");
                 }
                 TypeDefKind::Abstract => {
-                    writeln!(self.preamble, "(declare-sort T_{i} 0)\n").unwrap();
+                    writeln!(self.preamble, "(declare-sort T_{i} 0)\n");
                 }
                 TypeDefKind::Struct(_) | TypeDefKind::Variant(_) => {}
             }
@@ -701,28 +707,22 @@ impl<'p> Encoder<'p> {
             stack: &mut Vec<DtNode>,
             sccs: &mut Vec<Vec<DtNode>>,
         ) {
-            indices.insert(v, *index);
-            lowlink.insert(v, *index);
+            let v_index = *index;
+            let mut lowest = v_index;
+            indices.insert(v, v_index);
             *index += 1;
             stack.push(v);
             on_stack.insert(v);
             for w in deps(v) {
                 if !indices.contains_key(&w) {
                     strongconnect(w, deps, index, indices, lowlink, on_stack, stack, sccs);
-                    let lw = lowlink[&w];
-                    let lv = lowlink.get_mut(&v).unwrap();
-                    if lw < *lv {
-                        *lv = lw;
-                    }
+                    lowest = lowest.min(lowlink[&w]);
                 } else if on_stack.contains(&w) {
-                    let iw = indices[&w];
-                    let lv = lowlink.get_mut(&v).unwrap();
-                    if iw < *lv {
-                        *lv = iw;
-                    }
+                    lowest = lowest.min(indices[&w]);
                 }
             }
-            if lowlink[&v] == indices[&v] {
+            lowlink.insert(v, lowest);
+            if lowest == v_index {
                 let mut scc = Vec::new();
                 while let Some(w) = stack.pop() {
                     on_stack.remove(&w);
@@ -751,69 +751,66 @@ impl<'p> Encoder<'p> {
         }
 
         for scc in sccs {
-            write!(self.preamble, "(declare-datatypes (").unwrap();
+            write!(self.preamble, "(declare-datatypes (");
             for &n in &scc {
                 match n {
-                    DtNode::Def(id) => write!(self.preamble, "(T_{} 0)", id.0).unwrap(),
-                    DtNode::Tuple(ty) => write!(self.preamble, "(Tup_{} 0)", ty.0).unwrap(),
-                    DtNode::Opt(v) => write!(self.preamble, "(Opt_{} 0)", v.0).unwrap(),
+                    DtNode::Def(id) => write!(self.preamble, "(T_{} 0)", id.0),
+                    DtNode::Tuple(ty) => write!(self.preamble, "(Tup_{} 0)", ty.0),
+                    DtNode::Opt(v) => write!(self.preamble, "(Opt_{} 0)", v.0),
                 }
             }
-            write!(self.preamble, ") (").unwrap();
+            write!(self.preamble, ") (");
             for &n in &scc {
                 match n {
                     DtNode::Def(id) => match &self.p.types[id.index()].kind {
                         TypeDefKind::Struct(fields) => {
                             if fields.is_empty() {
-                                write!(self.preamble, "((mk_T_{}))", id.0).unwrap();
+                                write!(self.preamble, "((mk_T_{}))", id.0);
                             } else {
-                                write!(self.preamble, "((mk_T_{}", id.0).unwrap();
+                                write!(self.preamble, "((mk_T_{}", id.0);
                                 for (fi, f) in fields.iter().enumerate() {
                                     write!(
                                         self.preamble,
                                         " (T_{}_f{fi} {})",
                                         id.0,
                                         self.sort(f.ty)
-                                    )
-                                    .unwrap();
+                                    );
                                 }
-                                write!(self.preamble, "))").unwrap();
+                                write!(self.preamble, "))");
                             }
                         }
                         TypeDefKind::Variant(ctors) => {
-                            write!(self.preamble, "(").unwrap();
+                            write!(self.preamble, "(");
                             for (ci, c) in ctors.iter().enumerate() {
                                 if c.fields.is_empty() {
-                                    write!(self.preamble, "(T_{}_c{ci})", id.0).unwrap();
+                                    write!(self.preamble, "(T_{}_c{ci})", id.0);
                                 } else {
-                                    write!(self.preamble, "(T_{}_c{ci}", id.0).unwrap();
+                                    write!(self.preamble, "(T_{}_c{ci}", id.0);
                                     for (fi, f) in c.fields.iter().enumerate() {
                                         write!(
                                             self.preamble,
                                             " (T_{}_c{ci}_f{fi} {})",
                                             id.0,
                                             self.sort(f.ty)
-                                        )
-                                        .unwrap();
+                                        );
                                     }
-                                    write!(self.preamble, ")").unwrap();
+                                    write!(self.preamble, ")");
                                 }
                             }
-                            write!(self.preamble, ")").unwrap();
+                            write!(self.preamble, ")");
                         }
                         TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
                     },
                     DtNode::Tuple(ty) => {
                         let Type::Tuple(elems) = &self.p.tys[ty.index()] else { unreachable!() };
                         if elems.is_empty() {
-                            write!(self.preamble, "((mk_Tup_{}))", ty.0).unwrap();
+                            write!(self.preamble, "((mk_Tup_{}))", ty.0);
                         } else {
-                            write!(self.preamble, "((mk_Tup_{}", ty.0).unwrap();
+                            write!(self.preamble, "((mk_Tup_{}", ty.0);
                             for (i, &e) in elems.iter().enumerate() {
-                                write!(self.preamble, " (tup_{}_{i} {})", ty.0, self.sort(e))
-                                    .unwrap();
+                                write!(self.preamble, " (tup_{}_{i} {})", ty.0, self.sort(e));
                             }
-                            write!(self.preamble, "))").unwrap();
+                            write!(self.preamble, "))");
                         }
                     }
                     DtNode::Opt(v) => {
@@ -822,12 +819,11 @@ impl<'p> Encoder<'p> {
                             self.preamble,
                             "((OptNone_{0}) (OptSome_{0} (opt_val_{0} {vs})))",
                             v.0
-                        )
-                        .unwrap();
+                        );
                     }
                 }
             }
-            writeln!(self.preamble, "))").unwrap();
+            writeln!(self.preamble, "))");
         }
         Ok(())
     }
@@ -835,7 +831,14 @@ impl<'p> Encoder<'p> {
     fn collect_dt_deps(&self, ty: Ty, out: &mut Vec<DtNode>) {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => {}
-            Type::Bool | Type::Int | Type::Range { .. } => {}
+            Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::Range { .. }
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => {}
             Type::Def(id) => {
                 if matches!(
                     self.p.types[id.index()].kind,
@@ -886,7 +889,7 @@ impl<'p> Encoder<'p> {
     fn declare_consts(&mut self) {
         for i in 0..self.p.consts.len() {
             let sort = self.sort(self.p.consts[i].ty);
-            writeln!(self.preamble, "(declare-const c_{i} {sort})").unwrap();
+            writeln!(self.preamble, "(declare-const c_{i} {sort})");
         }
     }
 
@@ -909,9 +912,9 @@ impl<'p> Encoder<'p> {
                     sk.declare(&mut self.preamble);
                 }
                 for ax in axioms {
-                    writeln!(self.preamble, "(assert {ax})").unwrap();
+                    writeln!(self.preamble, "(assert {ax})");
                 }
-                writeln!(self.preamble, "(assert (= c_{i} {val}))").unwrap();
+                writeln!(self.preamble, "(assert (= c_{i} {val}))");
                 let preamble_end = self.preamble.len();
                 for ev in eval_checks {
                     self.const_checks.push(ConstCheck {
@@ -947,7 +950,7 @@ impl<'p> Encoder<'p> {
                     });
                 }
             } else if self.ty_needs_typeok(c.ty) {
-                writeln!(self.preamble, "(assert (typeok_{} c_{i}))", c.ty.0).unwrap();
+                writeln!(self.preamble, "(assert (typeok_{} c_{i}))", c.ty.0);
             }
         }
         Ok(())
@@ -964,8 +967,14 @@ impl<'p> Encoder<'p> {
                     continue;
                 }
                 let need = match &self.p.tys[i] {
-                    Type::Bool | Type::Int | Type::BitVec(_) => false,
-                    Type::Range { .. } => true,
+                    Type::Bool | Type::Int | Type::BitVec(_) | Type::Float(_) | Type::Rational => {
+                        false
+                    }
+                    // A `Nat` has no upper bound here: only `0 <= x` (RFD0018).
+                    // A `Char` is a Unicode scalar value (`0..=0x10FFFF` excluding surrogates).
+                    // A `String` must exclude UTF-16 surrogate code points (`0xD800..=0xDFFF`)
+                    // which SMT-LIB 2.6 string theory otherwise admits.
+                    Type::Range { .. } | Type::Nat | Type::Char | Type::String => true,
                     Type::Set(e) | Type::Seq(e) => flags[e.index()],
                     Type::Map(k, v) => flags[k.index()] || flags[v.index()],
                     Type::Tuple(es) => es.iter().any(|e| flags[e.index()]),
@@ -1051,12 +1060,20 @@ impl<'p> Encoder<'p> {
                 }
                 TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
             },
-            Type::BitVec(_) => return Err(bitvec_error(None)),
-            Type::Bool | Type::Int | Type::Range { .. } => {}
+            Type::BitVec(_) => {}
+            Type::Float(spock_ir::float::FloatType::F8) => {
+                return Err(EncodeError::new(
+                    "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
+                    None,
+                ));
+            }
+            Type::Float(_) | Type::Rational => {}
+            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } | Type::Char | Type::String => {
+            }
         }
         let sort = self.sort(ty);
         let body = self.typeok_expr(ty, "x");
-        writeln!(self.preamble, "(define-fun typeok_{} ((x {sort})) Bool {body})", ty.0).unwrap();
+        writeln!(self.preamble, "(define-fun typeok_{} ((x {sort})) Bool {body})", ty.0);
         visiting[ty.index()] = false;
         emitted[ty.index()] = true;
         Ok(())
@@ -1064,8 +1081,15 @@ impl<'p> Encoder<'p> {
 
     fn typeok_expr(&self, ty: Ty, var: &str) -> String {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
-            Type::Bool | Type::Int => "true".to_owned(),
+            Type::BitVec(_) => "true".to_owned(),
+            Type::Bool | Type::Int | Type::Float(_) | Type::Rational => "true".to_owned(),
+            Type::Nat => format!("(<= 0 {var})"),
+            Type::Char => format!(
+                "(and (<= 0 {var}) (<= {var} 1114111) (not (and (<= 55296 {var}) (<= {var} 57343))))"
+            ),
+            Type::String => format!(
+                "(str.in_re {var} (re.* (re.union (re.range \"\\u{{0}}\" \"\\u{{d7ff}}\") (re.range \"\\u{{e000}}\" \"\\u{{2ffff}}\"))))"
+            ),
             Type::Range { lo, hi } => format!("(and (<= c_{} {var}) (<= {var} c_{}))", lo.0, hi.0),
             Type::Set(e) => {
                 if !self.ty_needs_typeok(*e) {
@@ -1225,8 +1249,7 @@ impl<'p> Encoder<'p> {
                         "(forall ((__k {ks})) (= ((_ is OptSome_{cv}) (select {accessor} __k)) {in_k}))"
                     )
                 };
-                writeln!(self.preamble, "(define-fun {fn_name} ((s {state_sort})) Bool {body})")
-                    .unwrap();
+                writeln!(self.preamble, "(define-fun {fn_name} ((s {state_sort})) Bool {body})");
                 out.push((fi, field.name.clone(), fn_name));
 
                 if let Type::Map(k2, v2) = &self.p.tys[v.index()] {
@@ -1280,8 +1303,7 @@ impl<'p> Encoder<'p> {
                     writeln!(
                         self.preamble,
                         "(define-fun {fn2_name} ((s {state_sort})) Bool {inner_body})"
-                    )
-                    .unwrap();
+                    );
                     out.push((fi, field.name.clone(), fn2_name));
                 }
             }
@@ -1306,6 +1328,22 @@ impl<'p> Encoder<'p> {
         }
         visited[fid.index()] = true;
         let f = &self.p.fns[fid.index()];
+        // An uninhabited defunctionalized `__apply_N` (whose only ctor is `__Empty`) has a
+        // placeholder self-call for exhaustiveness. Emit it as an uninterpreted function so
+        // unreachable arms (e.g. `Option<fn(...)>` always `None`) do not abort SMT proving.
+        if f.recursive && is_uninhabited_apply_fn(self.p, f) {
+            let param_sorts: Vec<String> =
+                (0..f.params).map(|i| self.sort(f.locals[i as usize].ty)).collect();
+            let ret_sort = self.sort(f.ret);
+            writeln!(
+                self.preamble,
+                "(declare-fun fn_{} ({}) {ret_sort})",
+                fid.0,
+                param_sorts.join(" ")
+            );
+            self.fn_defined.insert(fid);
+            return Ok(());
+        }
         if f.recursive || expr_needs_skolem(&f.body) {
             return Ok(());
         }
@@ -1316,11 +1354,11 @@ impl<'p> Encoder<'p> {
             self.try_emit_fn(callee, visited)?;
         }
         let mut env = FxHashMap::default();
-        let mut params = String::new();
+        let mut params = Source::default();
         for i in 0..f.params {
             let pname = format!("p_{i}");
             let psort = self.sort(f.locals[i as usize].ty);
-            write!(params, "({pname} {psort}) ").unwrap();
+            write!(params, "({pname} {psort}) ");
             env.insert(LocalId(i), pname);
         }
         let ret_sort = self.sort(f.ret);
@@ -1336,7 +1374,7 @@ impl<'p> Encoder<'p> {
             }
             _ => return Ok(()),
         };
-        writeln!(self.preamble, "(define-fun fn_{} ({params}) {ret_sort} {body})", fid.0).unwrap();
+        writeln!(self.preamble, "(define-fun fn_{} ({params}) {ret_sort} {body})", fid.0);
         self.fn_defined.insert(fid);
         Ok(())
     }
@@ -1650,6 +1688,45 @@ impl<'p> Encoder<'p> {
             guards: Vec::new(),
             typeok_locals,
             local_bounds: FxHashMap::default(),
+            for_enabled: false,
+        };
+        self.expand_step(action, &act.body, &env, &mut state, prefix, &mut out)?;
+        Ok(out)
+    }
+
+    fn expand_action_for_enabled(
+        &mut self,
+        action: ActionId,
+        arg_exprs: &[String],
+        prefix: &str,
+    ) -> Result<Vec<Branch>, EncodeError> {
+        let act = &self.p.actions[action.index()];
+        let mut env = FxHashMap::default();
+        let mut args_meta = Vec::new();
+        let mut typeok_locals = FxHashSet::default();
+        for (i, expr) in arg_exprs.iter().enumerate() {
+            env.insert(LocalId(i as u32), expr.clone());
+            if expr == "s_cur" || expr == "s_next" {
+                typeok_locals.insert(LocalId(i as u32));
+            }
+            if i > 0 {
+                let loc = &act.locals[i];
+                args_meta.push((loc.name.clone(), loc.ty, expr.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        let mut state = StepState {
+            action,
+            args: args_meta,
+            skolems: Vec::new(),
+            axioms: Vec::new(),
+            has_unbounded_choose: false,
+            choose_defined: Vec::new(),
+            eval_checks: Vec::new(),
+            guards: Vec::new(),
+            typeok_locals,
+            local_bounds: FxHashMap::default(),
+            for_enabled: true,
         };
         self.expand_step(action, &act.body, &env, &mut state, prefix, &mut out)?;
         Ok(out)
@@ -1665,6 +1742,38 @@ impl<'p> Encoder<'p> {
         out: &mut Vec<Branch>,
     ) -> Result<(), EncodeError> {
         let locals = &self.p.actions[cur_action.index()].locals;
+        // Pre-commit `enabled()` slicing: under `enabled()`, once a step is proved total and
+        // pure (cannot fail or invoke choose), it is guaranteed to yield a successor without
+        // encoding the post-commit trait effects or successor state expression.
+        if st.for_enabled
+            && self.p.step_is_total(step)
+            && !step_may_eval_error_or_choose(self.p, step)
+        {
+            out.push(Branch {
+                action: st.action,
+                args: st.args.clone(),
+                skolems: st.skolems.clone(),
+                axioms: st.axioms.clone(),
+                has_unbounded_choose: st.has_unbounded_choose,
+                choose_defined: st.choose_defined.clone(),
+                eval_checks: st.eval_checks.clone(),
+                guard: smt_and(&st.guards),
+                next: "true".to_owned(),
+                next_fields: None,
+            });
+            return Ok(());
+        }
+        // Commit-rule totality folding: on concrete models, a deterministic-total `If`/`Match`
+        // step tree (no `Stop`, `OneOf`, `Any`, `Bind`) folds into a single `Expr` (`ite`/`match`)
+        // on one `Branch` instead of multiplying symbolic branches across every arm.
+        if !st.for_enabled
+            && !self.p.types.iter().any(|t| matches!(t.kind, TypeDefKind::Abstract))
+            && matches!(step, Step::If { .. } | Step::Match { .. })
+            && self.p.step_is_det_total(step)
+            && let Some(folded_expr) = det_step_to_expr(step)
+        {
+            return self.expand_step(cur_action, &Step::Yield(folded_expr), env, st, prefix, out);
+        }
         match step {
             Step::Random { outcome, .. } => {
                 Err(EncodeError::new(RANDOM_UNSUPPORTED, Some(outcome.span)))
@@ -1684,7 +1793,7 @@ impl<'p> Encoder<'p> {
                 let mut axioms = st.axioms.clone();
                 axioms.extend(ctx.axioms);
                 let mut choose_defined = st.choose_defined.clone();
-                choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut choose_defined);
                 let mut eval_checks = st.eval_checks.clone();
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut eval_checks);
                 out.push(Branch {
@@ -1723,7 +1832,7 @@ impl<'p> Encoder<'p> {
                 next_st.skolems.extend(skolems);
                 next_st.axioms.extend(axioms);
                 next_st.has_unbounded_choose |= has_uc;
-                next_st.choose_defined.extend(ch_def);
+                guard_choose_defined(&st.guards, ch_def, &mut next_st.choose_defined);
                 guard_eval_checks(&st.guards, ev_chk, &mut next_st.eval_checks);
                 next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 next_st.guards.push(format!("(= {vname} {val})"));
@@ -1759,7 +1868,7 @@ impl<'p> Encoder<'p> {
                 next_st.skolems.extend(ctx.skolems);
                 next_st.axioms.extend(ctx.axioms);
                 next_st.has_unbounded_choose |= ctx.has_unbounded_choose;
-                next_st.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut next_st.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut next_st.eval_checks);
                 next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 if cond != "true" {
@@ -1797,7 +1906,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(ctx.skolems);
                 base.axioms.extend(ctx.axioms);
                 base.has_unbounded_choose |= ctx.has_unbounded_choose;
-                base.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut base.eval_checks);
                 if !matches!(then.as_ref(), Step::Stop) {
                     let mut t_st = base.clone();
@@ -1831,7 +1940,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(skolems);
                 base.axioms.extend(axioms);
                 base.has_unbounded_choose |= has_uc;
-                base.choose_defined.extend(ch_def);
+                guard_choose_defined(&st.guards, ch_def, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ev_chk, &mut base.eval_checks);
                 base.skolems.push(Skolem::constant(sname.clone(), ssort));
                 base.guards.push(format!("(= {sname} {scr})"));
@@ -1839,7 +1948,7 @@ impl<'p> Encoder<'p> {
                 let mut prior_missed = Vec::new();
                 for (pat, body) in arms {
                     let mut arm_env = env.clone();
-                    let cond = self.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env);
+                    let cond = self.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env)?;
                     if !matches!(body, Step::Stop) {
                         let mut arm_st = base.clone();
                         for prev in &prior_missed {
@@ -1882,7 +1991,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(ctx.skolems);
                 base.axioms.extend(ctx.axioms);
                 base.has_unbounded_choose |= ctx.has_unbounded_choose;
-                base.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut base.eval_checks);
 
                 let callee = &self.p.actions[action.index()];
@@ -1926,6 +2035,7 @@ impl<'p> Encoder<'p> {
                     guards: Vec::new(),
                     typeok_locals: callee_typeok,
                     local_bounds: callee_bounds,
+                    for_enabled: false,
                 };
                 self.expand_step(
                     *action,
@@ -1940,7 +2050,11 @@ impl<'p> Encoder<'p> {
                     cont_st.skolems.extend(mb.skolems);
                     cont_st.axioms.extend(mb.axioms);
                     cont_st.has_unbounded_choose |= mb.has_unbounded_choose;
-                    cont_st.choose_defined.extend(mb.choose_defined);
+                    guard_choose_defined(
+                        &base.guards,
+                        mb.choose_defined,
+                        &mut cont_st.choose_defined,
+                    );
                     guard_eval_checks(&base.guards, mb.eval_checks, &mut cont_st.eval_checks);
                     if mb.guard != "true" {
                         cont_st.guards.push(mb.guard);
@@ -1960,16 +2074,20 @@ impl<'p> Encoder<'p> {
         scr: &str,
         ty: Ty,
         bindings: &mut FxHashMap<LocalId, String>,
-    ) -> String {
-        match pat {
+    ) -> Result<String, EncodeError> {
+        Ok(match pat {
             Pattern::Wild => "true".to_owned(),
             Pattern::Bind(id) => {
                 bindings.insert(*id, scr.to_owned());
                 "true".to_owned()
             }
             Pattern::Bool(b) => format!("(= {scr} {b})"),
-            Pattern::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            Pattern::BitVec(bv) => format!("(= {scr} {})", smt_bitvec(*bv)),
             Pattern::Int(n) => format!("(= {scr} {})", smt_int(*n)),
+            Pattern::Char(c) => format!("(= {scr} {})", *c as u32),
+            Pattern::Str(s) => format!("(= {scr} {})", smt_string_checked(s, None)?),
+            Pattern::Float(v) => format!("(= {scr} {})", smt_float(*v)),
+            Pattern::Rational(r) => format!("(= {scr} {})", smt_rational(*r)),
             Pattern::Atom(tid, a) => format!("(= {scr} T_{}_a{a})", tid.0),
             Pattern::Ctor(tid, ci, pats) => {
                 let mut conds = vec![format!("((_ is T_{}_c{ci}) {scr})", tid.0)];
@@ -1979,7 +2097,21 @@ impl<'p> Encoder<'p> {
                 let fields = &ctors[*ci as usize].fields;
                 for (fi, (p, f)) in pats.iter().zip(fields.iter()).enumerate() {
                     let access = format!("(T_{}_c{ci}_f{fi} {scr})", tid.0);
-                    let c = self.pattern_match(p, &access, f.ty, bindings);
+                    let c = self.pattern_match(p, &access, f.ty, bindings)?;
+                    if c != "true" {
+                        conds.push(c);
+                    }
+                }
+                smt_and(&conds)
+            }
+            Pattern::Struct(tid, pats) => {
+                let TypeDefKind::Struct(fields) = &self.p.types[tid.index()].kind else {
+                    unreachable!()
+                };
+                let mut conds = Vec::new();
+                for (fi, (p, f)) in pats.iter().zip(fields.iter()).enumerate() {
+                    let access = format!("(T_{}_f{fi} {scr})", tid.0);
+                    let c = self.pattern_match(p, &access, f.ty, bindings)?;
                     if c != "true" {
                         conds.push(c);
                     }
@@ -1992,7 +2124,7 @@ impl<'p> Encoder<'p> {
                 let mut conds = Vec::new();
                 for (i, (p, &et)) in pats.iter().zip(elems.iter()).enumerate() {
                     let access = format!("(tup_{ct}_{i} {scr})");
-                    let c = self.pattern_match(p, &access, et, bindings);
+                    let c = self.pattern_match(p, &access, et, bindings)?;
                     if c != "true" {
                         conds.push(c);
                     }
@@ -2005,22 +2137,22 @@ impl<'p> Encoder<'p> {
                 let mut alt_bindings: Vec<(String, FxHashMap<LocalId, String>)> = Vec::new();
                 for p in pats {
                     let mut b = FxHashMap::default();
-                    let c = self.pattern_match(p, scr, ty, &mut b);
+                    let c = self.pattern_match(p, scr, ty, &mut b)?;
                     alts.push(c.clone());
                     alt_bindings.push((c, b));
                 }
-                if let Some((_, first)) = alt_bindings.first() {
-                    for &lid in first.keys() {
-                        let mut acc = alt_bindings.last().unwrap().1[&lid].clone();
-                        for (c, b) in alt_bindings[..alt_bindings.len() - 1].iter().rev() {
-                            acc = format!("(ite {c} {} {acc})", b[&lid]);
-                        }
+                if let Some(((_, last), earlier)) = alt_bindings.split_last() {
+                    // Every alternative binds the same names.
+                    for (&lid, last) in last {
+                        let acc = earlier.iter().rev().fold(last.clone(), |acc, (c, b)| {
+                            format!("(ite {c} {} {acc})", b[&lid])
+                        });
                         bindings.insert(lid, acc);
                     }
                 }
                 smt_or(&alts)
             }
-        }
+        })
     }
 
     /// Enumerates all values of `ty` ONLY when they cover the entire SMT sort (i.e. NO `Range`
@@ -2040,7 +2172,14 @@ impl<'p> Encoder<'p> {
     fn enumerate_elements(&self, ty: Ty, limit: usize, allow_range: bool) -> Option<Vec<String>> {
         match &self.p.tys[ty.index()] {
             Type::Bool => Some(vec!["false".to_owned(), "true".to_owned()]),
-            Type::Int | Type::BitVec(_) | Type::Seq(_) => None,
+            Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Seq(_)
+            | Type::Char
+            | Type::String => None,
             Type::Range { lo, hi } => {
                 if !allow_range {
                     return None;
@@ -2188,8 +2327,8 @@ impl<'p> Encoder<'p> {
                 let empty = format!("((as const {sort}) OptNone_{cv})");
                 let mut out = Vec::with_capacity(total);
                 for size in 0..=keys.len() {
-                    let mut k_idxs = Vec::with_capacity(size);
-                    emit_map_combinations(&keys, &vals, cv, size, 0, &mut k_idxs, &empty, &mut out);
+                    let mut chosen = Vec::with_capacity(size);
+                    emit_map_entries(&keys, &vals, cv, size, 0, &mut chosen, &empty, &mut out);
                 }
                 Some(out)
             }
@@ -2200,9 +2339,21 @@ impl<'p> Encoder<'p> {
     /// element of a finite set literal `choose x in {e1, ..., ek} { P(x) }`.
     fn smt_value_lt(&self, ty: Ty, a: &str, b: &str) -> Option<String> {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => None,
+            Type::BitVec(bv) => Some(format!(
+                "({} {a} {b})",
+                if bv.signedness == spock_ir::bitvec::Signedness::Signed {
+                    "bvslt"
+                } else {
+                    "bvult"
+                }
+            )),
             Type::Bool => Some(format!("(and (not {a}) {b})")),
-            Type::Int | Type::Range { .. } => Some(format!("(< {a} {b})")),
+            Type::Int | Type::Nat | Type::Range { .. } | Type::Char => Some(format!("(< {a} {b})")),
+            Type::String => Some(format!("(str.< {a} {b})")),
+            Type::Float(_) => Some(format!(
+                "(or (and (not (fp.isNaN {a})) (fp.isNaN {b})) (fp.lt {a} {b}) (and (fp.isZero {a}) (fp.isZero {b}) (fp.isNegative {a}) (fp.isPositive {b})))"
+            )),
+            Type::Rational => Some(format!("(< {a} {b})")),
             Type::Tuple(es) => {
                 let ct = self.canon(ty).0;
                 let fields: Vec<(Ty, String, String)> = es
@@ -2317,50 +2468,33 @@ fn emit_combinations(
     }
 }
 
+/// Emits all `remaining`-entry maps in exact RFD0001 canonical order: lexicographically by
+/// sorted `(key, value)` pairs (so `{0 -> false, 2 -> false}` precedes `{0 -> true, 1 -> false}`).
 #[allow(clippy::too_many_arguments)]
-fn emit_map_combinations(
+fn emit_map_entries(
     keys: &[String],
     vals: &[String],
     cv: u32,
     remaining: usize,
-    start: usize,
-    chosen_keys: &mut Vec<usize>,
+    start_key: usize,
+    chosen: &mut Vec<(usize, usize)>,
     empty: &str,
     out: &mut Vec<String>,
 ) {
     if remaining == 0 {
-        let mut chosen_vals = Vec::with_capacity(chosen_keys.len());
-        emit_map_val_tuples(keys, vals, cv, chosen_keys, &mut chosen_vals, empty, out);
-        return;
-    }
-    for i in start..=keys.len().saturating_sub(remaining) {
-        chosen_keys.push(i);
-        emit_map_combinations(keys, vals, cv, remaining - 1, i + 1, chosen_keys, empty, out);
-        chosen_keys.pop();
-    }
-}
-
-fn emit_map_val_tuples(
-    keys: &[String],
-    vals: &[String],
-    cv: u32,
-    chosen_keys: &[usize],
-    chosen_vals: &mut Vec<usize>,
-    empty: &str,
-    out: &mut Vec<String>,
-) {
-    if chosen_vals.len() == chosen_keys.len() {
         let mut acc = empty.to_owned();
-        for (&ki, &vi) in chosen_keys.iter().zip(chosen_vals.iter()) {
+        for &(ki, vi) in chosen.iter() {
             acc = format!("(store {acc} {} (OptSome_{cv} {}))", keys[ki], vals[vi]);
         }
         out.push(acc);
         return;
     }
-    for vi in 0..vals.len() {
-        chosen_vals.push(vi);
-        emit_map_val_tuples(keys, vals, cv, chosen_keys, chosen_vals, empty, out);
-        chosen_vals.pop();
+    for ki in start_key..=keys.len().saturating_sub(remaining) {
+        for vi in 0..vals.len() {
+            chosen.push((ki, vi));
+            emit_map_entries(keys, vals, cv, remaining - 1, ki + 1, chosen, empty, out);
+            chosen.pop();
+        }
     }
 }
 
@@ -2376,6 +2510,137 @@ struct StepState {
     guards: Vec<String>,
     typeok_locals: FxHashSet<LocalId>,
     local_bounds: FxHashMap<LocalId, (i64, i64)>,
+    for_enabled: bool,
+}
+
+/// Converts a deterministic-total `Step` tree (`Yield`/`Let`/`If`/`Match`/`Any([one])`) into an
+/// equivalent pure `Expr` so `encode.rs` emits one merged `Branch` instead of splitting arms.
+fn det_step_to_expr(step: &Step) -> Option<Expr> {
+    match step {
+        Step::Yield(e) => Some(e.clone()),
+        Step::Let { local, value, then } => {
+            let body = det_step_to_expr(then)?;
+            let ty = body.ty;
+            let span = body.span;
+            Some(Expr {
+                kind: ExprKind::Let {
+                    local: *local,
+                    value: Box::new(value.clone()),
+                    body: Box::new(body),
+                },
+                ty,
+                span,
+            })
+        }
+        Step::If { cond, then, otherwise } => {
+            let t = det_step_to_expr(then)?;
+            let o = det_step_to_expr(otherwise)?;
+            let ty = t.ty;
+            let span = cond.span;
+            Some(Expr {
+                kind: ExprKind::If {
+                    cond: Box::new(cond.clone()),
+                    then: Box::new(t),
+                    otherwise: Box::new(o),
+                },
+                ty,
+                span,
+            })
+        }
+        Step::Match { scrutinee, arms } => {
+            let mut earms = Vec::with_capacity(arms.len());
+            let mut ty = None;
+            for (pat, arm) in arms {
+                let e = det_step_to_expr(arm)?;
+                ty.get_or_insert(e.ty);
+                earms.push((pat.clone(), e));
+            }
+            let ty = ty?;
+            Some(Expr {
+                kind: ExprKind::Match { scrutinee: Box::new(scrutinee.clone()), arms: earms },
+                ty,
+                span: scrutinee.span,
+            })
+        }
+        Step::Any(bs) if bs.len() == 1 => det_step_to_expr(&bs[0]),
+        _ => None,
+    }
+}
+
+/// Conservative check that `step` (or any action it binds) may raise an evaluation error or invoke
+/// `choose`/`enabled`, which must not be elided when slicing total continuations under `enabled()`.
+fn step_may_eval_error_or_choose(p: &Program, step: &Step) -> bool {
+    let expr_risky = |e: &Expr| -> bool {
+        let mut risky = expr_may_eval_error(p, e, EvalCheckMode::ConstConcrete);
+        if !risky {
+            e.visit(&mut |n| {
+                if matches!(n.kind, ExprKind::Choose { .. } | ExprKind::Enabled(..)) {
+                    risky = true;
+                }
+            });
+        }
+        risky
+    };
+    let mut todo = vec![step];
+    let mut seen = FxHashSet::default();
+    while let Some(s) = todo.pop() {
+        match s {
+            Step::Yield(e) => {
+                if expr_risky(e) {
+                    return true;
+                }
+            }
+            Step::Stop => {}
+            Step::Let { value, then, .. } => {
+                if expr_risky(value) {
+                    return true;
+                }
+                todo.push(then);
+            }
+            Step::OneOf { domain, then, .. } => {
+                if let Domain::Set(e) = domain
+                    && expr_risky(e)
+                {
+                    return true;
+                }
+                todo.push(then);
+            }
+            Step::Random { .. } => return true,
+            Step::Any(bs) => todo.extend(bs.iter()),
+            Step::If { cond, then, otherwise } => {
+                if expr_risky(cond) {
+                    return true;
+                }
+                todo.push(then);
+                todo.push(otherwise);
+            }
+            Step::Match { scrutinee, arms } => {
+                if expr_risky(scrutinee) {
+                    return true;
+                }
+                for (_, b) in arms {
+                    todo.push(b);
+                }
+            }
+            Step::Bind { action, args, then, .. } => {
+                if args.iter().any(expr_risky) {
+                    return true;
+                }
+                if seen.insert(*action) {
+                    todo.push(&p.actions[action.index()].body);
+                }
+                todo.push(then);
+            }
+        }
+    }
+    false
+}
+
+fn guard_choose_defined(prior_guards: &[String], checks: Vec<String>, out: &mut Vec<String>) {
+    let g = smt_and(prior_guards);
+    for cd in checks {
+        out.push(if g == "true" { cd } else { format!("(=> {g} {cd})") });
+    }
 }
 
 fn guard_eval_checks(prior_guards: &[String], checks: Vec<EvalCheck>, out: &mut Vec<EvalCheck>) {
@@ -3003,8 +3268,20 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     fn expr_inner(&mut self, e: &Expr) -> Result<String, EncodeError> {
         match &e.kind {
             ExprKind::Bool(b) => Ok(b.to_string()),
-            ExprKind::BitVec(_) => Err(bitvec_error(Some(e.span))),
+            ExprKind::BitVec(bv) => Ok(smt_bitvec(*bv)),
             ExprKind::Int(n) => Ok(smt_int(*n)),
+            ExprKind::Char(c) => Ok((*c as u32).to_string()),
+            ExprKind::Str(s) => smt_string_checked(s, Some(e.span)),
+            ExprKind::Float(v) => {
+                if v.ty == spock_ir::float::FloatType::F8 {
+                    return Err(EncodeError::new(
+                        "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
+                        Some(e.span),
+                    ));
+                }
+                Ok(smt_float(*v))
+            }
+            ExprKind::Rational(r) => Ok(smt_rational(*r)),
             ExprKind::Atom(tid, a) => Ok(format!("T_{}_a{a}", tid.0)),
             ExprKind::Const(id) => Ok(format!("c_{}", id.0)),
             ExprKind::Local(id) => Ok(self.env.get(id).cloned().expect("local bound before use")),
@@ -3203,18 +3480,16 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     }
                     BinOp::Div => {
                         self.emit_eval_check("division by zero", format!("(not (= {sb} 0))"));
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!("(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"
+                        ));
                         format!("(spock_div {sa} {sb})")
                     }
                     BinOp::Rem => {
                         self.emit_eval_check("division by zero", format!("(not (= {sb} 0))"));
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!("(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"
+                        ));
                         format!("(spock_rem {sa} {sb})")
                     }
                     BinOp::Union => {
@@ -3291,7 +3566,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let mut prior_missed = Vec::new();
                 for (pat, _) in arms {
                     let mut arm_env = self.env.clone();
-                    let cond = self.enc.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env);
+                    let cond = self.enc.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env)?;
                     let mut reach = prior_missed.clone();
                     if cond != "true" {
                         reach.push(cond.clone());
@@ -3321,7 +3596,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     });
                 }
                 self.scope.pop();
-                Ok(format!("(let (({sname} {scr})) {})", acc.unwrap()))
+                let acc =
+                    acc.ok_or_else(|| EncodeError::new("a match with no arms", Some(e.span)))?;
+                Ok(format!("(let (({sname} {scr})) {acc})"))
             }
             ExprKind::Let { local, value, body } => {
                 let val_typeok = self.expr_within_ty(value, self.locals[local.index()].ty);
@@ -3428,8 +3705,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let v = self.expr(el)?;
                     units.push(format!("(seq.unit {v})"));
                 }
-                if units.len() == 1 {
-                    Ok(units.pop().unwrap())
+                if units.len() == 1
+                    && let Some(unit) = units.pop()
+                {
+                    Ok(unit)
                 } else {
                     Ok(format!("(seq.++ {})", units.join(" ")))
                 }
@@ -3679,11 +3958,17 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                             bindings.join(" "),
                             smt_or(&preds)
                         ));
-                        let mut acc = vals.last().unwrap().0.clone();
-                        for i in (0..vals.len() - 1).rev() {
-                            acc = format!("(ite {} {} {acc})", wins[i], vals[i].0);
+                        // `lit_elems` isn't empty, so neither is `vals`.
+                        if let Some(((last, _), earlier)) = vals.split_last() {
+                            let acc = earlier
+                                .iter()
+                                .zip(&wins)
+                                .rev()
+                                .fold(last.clone(), |acc, ((v, _), win)| {
+                                    format!("(ite {win} {v} {acc})")
+                                });
+                            return Ok(format!("(let ({}) {acc})", bindings.join(" ")));
                         }
-                        return Ok(format!("(let ({}) {acc})", bindings.join(" ")));
                     }
                 }
 
@@ -3746,18 +4031,27 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         conds.push(cond);
                     }
                     self.emit_choose_defined(smt_or(&conds));
-                    let mut acc = elems.last().unwrap().clone();
-                    for i in (0..elems.len() - 1).rev() {
-                        acc = format!("(ite {} {} {acc})", conds[i], elems[i]);
+                    // `elems` isn't empty: an empty domain returned above.
+                    if let Some((last, earlier)) = elems.split_last() {
+                        let acc = earlier
+                            .iter()
+                            .zip(&conds)
+                            .rev()
+                            .fold(last.clone(), |acc, (el, cond)| {
+                                format!("(ite {cond} {el} {acc})")
+                            });
+                        return Ok(acc);
                     }
-                    return Ok(acc);
                 }
 
                 // Case C: unbounded/out-of-range integer `choose` — pin the exact least witness
                 // via `(forall o. cond(o) => ch <= o)`. Any other non-enumerable type cannot pin
                 // the least witness deterministically and is refused cleanly instead of picking an
                 // arbitrary witness (which would cause spurious violations in `--symbolic`).
-                if !matches!(self.enc.p.tys[lty.index()], Type::Int | Type::Range { .. }) {
+                if !matches!(
+                    self.enc.p.tys[lty.index()],
+                    Type::Int | Type::Nat | Type::Range { .. }
+                ) {
                     return Err(EncodeError::new(
                         "choose over this type or domain is not supported in SMT yet",
                         Some(e.span),
@@ -4005,7 +4299,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 for a in args {
                     evaled.push(self.expr(a)?);
                 }
-                let branches = self.enc.expand_action(*aid, &evaled, "en")?;
+                let branches = self.enc.expand_action_for_enabled(*aid, &evaled, "en")?;
                 if branches.is_empty() {
                     return Ok("false".to_owned());
                 }
@@ -4022,6 +4316,51 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                             "enabled() on an action with nested skolem functions is not supported in SMT",
                             Some(e.span),
                         ));
+                    }
+                    // Soundness: `enabled()` evaluates branches in order and short-circuits
+                    // once an earlier branch yields, so branch `b` is reached only when no
+                    // earlier branch succeeded. Emit `b.eval_checks` and `b.choose_defined`
+                    // under that reachability guard so partial ops / empty `choose` inside
+                    // `enabled()` are never silently dropped.
+                    let reached_guard =
+                        (!disj.is_empty()).then(|| format!("(not {})", smt_or(&disj)));
+                    let close_over_branch = |formula: String, include_guard: bool| -> String {
+                        let mut prem = Vec::new();
+                        if include_guard && b.guard != "true" {
+                            prem.push(b.guard.clone());
+                        }
+                        prem.extend(b.axioms.iter().cloned());
+                        let inner = if prem.is_empty() {
+                            formula
+                        } else {
+                            format!("(=> {} {formula})", smt_and(&prem))
+                        };
+                        let used_decls: Vec<String> = b
+                            .skolems
+                            .iter()
+                            .filter(|sk| inner.contains(&sk.name))
+                            .map(|sk| format!("({} {})", sk.name, sk.ret))
+                            .collect();
+                        let closed = if used_decls.is_empty() {
+                            inner
+                        } else {
+                            format!("(forall ({}) {inner})", used_decls.join(" "))
+                        };
+                        match &reached_guard {
+                            Some(rg) => format!("(=> {rg} {closed})"),
+                            None => closed,
+                        }
+                    };
+                    for ev in &b.eval_checks {
+                        let check_smt = close_over_branch(ev.smt.clone(), false);
+                        self.emit_eval_check(&ev.reason, check_smt);
+                    }
+                    for cd in &b.choose_defined {
+                        let check_smt = close_over_branch(cd.clone(), false);
+                        self.emit_eval_check(
+                            "choose found no element for which its condition holds",
+                            check_smt,
+                        );
                     }
                     let mut parts = Vec::new();
                     if b.guard != "true" {
@@ -4349,7 +4688,10 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         span: Span,
     ) -> Result<String, EncodeError> {
         match b {
-            Builtin::BitVec(_) => Err(bitvec_error(args.first().map(|arg| arg.span))),
+            Builtin::BitVec(op) => self.encode_bitvec_op(op, args, span),
+            Builtin::Float(op) => self.encode_float_op(op, args, span),
+            Builtin::Rational(op) => self.encode_rational_op(op, args, span),
+            Builtin::Text(op) => self.encode_text_op(op, args, ret_ty, span),
             Builtin::Len => {
                 let target = &args[0];
                 match &self.enc.p.tys[target.ty.index()] {
@@ -4381,6 +4723,11 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let Type::Map(_, vt) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
                 let cv = self.enc.canon(vt).0;
                 Ok(format!("((_ is OptSome_{cv}) (select {m} {k}))"))
+            }
+            Builtin::ToNat => {
+                let n = self.expr(&args[0])?;
+                self.emit_eval_check("negative Nat", format!("(<= 0 {n})"));
+                Ok(n)
             }
             Builtin::Remove => {
                 let m = self.expr(&args[0])?;
@@ -4546,30 +4893,735 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 // contain only in-range elements (e.g. a `State` field like `self.towers[to]`).
                 if self.expr_is_typeok(target)
                     && let Some(elems) = self.enc.domain_type_elements(et, 64)
-                    && !elems.is_empty()
                 {
                     let ordered: Vec<String> =
                         if b == Builtin::Min { elems } else { elems.into_iter().rev().collect() };
-                    let mut chain = ordered.last().unwrap().clone();
-                    for el in ordered[..ordered.len() - 1].iter().rev() {
-                        chain = format!("(ite (select {set} {el}) {el} {chain})");
+                    if let Some((last, earlier)) = ordered.split_last() {
+                        let chain = earlier.iter().rev().fold(last.clone(), |chain, el| {
+                            format!("(ite (select {set} {el}) {el} {chain})")
+                        });
+                        return Ok(chain);
                     }
-                    return Ok(chain);
                 }
-                let m = self
-                    .emit_skolem(if b == Builtin::Min { "min" } else { "max" }, "Int".to_owned());
+                let (el_sort, cmp) = match &self.enc.p.tys[et.index()] {
+                    Type::BitVec(bv) => {
+                        let c = match (b, bv.signedness) {
+                            (Builtin::Min, spock_ir::bitvec::Signedness::Signed) => "bvsle",
+                            (Builtin::Min, spock_ir::bitvec::Signedness::Unsigned) => "bvule",
+                            (_, spock_ir::bitvec::Signedness::Signed) => "bvsge",
+                            (_, spock_ir::bitvec::Signedness::Unsigned) => "bvuge",
+                        };
+                        (self.enc.sort(et), c)
+                    }
+                    _ => ("Int".to_owned(), if b == Builtin::Min { "<=" } else { ">=" }),
+                };
+                let m = self.emit_skolem(
+                    if b == Builtin::Min { "min" } else { "max" },
+                    el_sort.clone(),
+                );
                 let w = self.enc.fresh("w");
                 let x = self.enc.fresh("x");
-                let cmp = if b == Builtin::Min { "<=" } else { ">=" };
                 // Guard by non-emptiness so `.min()` / `.max()` on an unevaluated short-circuit
                 // branch (`s.is_empty() || d < s.min()`) never forces `s` to be non-empty.
                 self.emit_axiom(format!(
-                    "(=> (exists (({w} Int)) (select {set} {w})) \
+                    "(=> (exists (({w} {el_sort})) (select {set} {w})) \
                      (and (select {set} {m}) \
-                          (forall (({x} Int)) (=> (select {set} {x}) ({cmp} {m} {x})))))"
+                          (forall (({x} {el_sort})) (=> (select {set} {x}) ({cmp} {m} {x})))))"
                 ));
                 Ok(m)
             }
+        }
+    }
+
+    fn encode_bitvec_op(
+        &mut self,
+        op: spock_ir::bitvec::BvOp,
+        args: &[Expr],
+        _span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::bitvec::{ArithMode, ArithOp, BitOp, BvOp, DivRemOp, Signedness};
+        match op {
+            BvOp::Cast(to) => {
+                let a = self.expr(&args[0])?;
+                let to_w = to.width.bits();
+                let (tmin, tmax) = to.bounds();
+                match self.enc.p.tys[args[0].ty.index()] {
+                    Type::BitVec(from) => {
+                        let from_w = from.width.bits();
+                        let (fmin, fmax) = from.bounds();
+                        let ext_op = if from.signedness == Signedness::Signed {
+                            "sign_extend"
+                        } else {
+                            "zero_extend"
+                        };
+                        if fmin < tmin || fmax > tmax {
+                            let ext_w = from_w.max(to_w) + 1;
+                            let a_ext = format!("((_ {ext_op} {}) {a})", ext_w - from_w);
+                            self.emit_eval_check(
+                                "fixed-width integer cast out of range",
+                                format!(
+                                    "(and (bvsle {} {a_ext}) (bvsle {a_ext} {}))",
+                                    smt_bv_const(tmin, ext_w),
+                                    smt_bv_const(tmax, ext_w),
+                                ),
+                            );
+                        }
+                        Ok(if to_w == from_w {
+                            a
+                        } else if to_w < from_w {
+                            format!("((_ extract {} 0) {a})", to_w - 1)
+                        } else {
+                            format!("((_ {ext_op} {}) {a})", to_w - from_w)
+                        })
+                    }
+                    _ => {
+                        self.emit_eval_check(
+                            "fixed-width integer cast out of range",
+                            format!(
+                                "(and (<= {} {a}) (<= {a} {}))",
+                                smt_i128(tmin),
+                                smt_i128(tmax),
+                            ),
+                        );
+                        Ok(format!("((_ int2bv {to_w}) {a})"))
+                    }
+                }
+            }
+            BvOp::ToInt => {
+                let a = self.expr(&args[0])?;
+                let Type::BitVec(from) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let w = from.width.bits();
+                match from.signedness {
+                    Signedness::Unsigned => {
+                        if w == 64 {
+                            self.emit_eval_check(
+                                "fixed-width integer does not fit in Int",
+                                format!("(bvule {a} (_ bv{} 64))", i64::MAX),
+                            );
+                        }
+                        Ok(format!("(bv2nat {a})"))
+                    }
+                    Signedness::Signed => {
+                        let two_w: u128 = 1u128 << w;
+                        let v = self.enc.fresh("bvi");
+                        Ok(format!(
+                            "(let (({v} {a})) (ite (= ((_ extract {} {}) {v}) (_ bv1 1)) (- (bv2nat {v}) {two_w}) (bv2nat {v})))",
+                            w - 1,
+                            w - 1,
+                        ))
+                    }
+                }
+            }
+            BvOp::Not => Ok(format!("(bvnot {})", self.expr(&args[0])?)),
+            BvOp::Neg => {
+                let a = self.expr(&args[0])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                match bv_ty.signedness {
+                    Signedness::Unsigned => {
+                        self.emit_eval_check(
+                            "fixed-width integer overflow",
+                            format!("(= {a} (_ bv0 {w}))"),
+                        );
+                    }
+                    Signedness::Signed => {
+                        let min_bits = 1u64 << (w - 1);
+                        self.emit_eval_check(
+                            "fixed-width integer overflow",
+                            format!("(not (= {a} (_ bv{min_bits} {w})))"),
+                        );
+                    }
+                }
+                Ok(format!("(bvneg {a})"))
+            }
+            BvOp::Lt | BvOp::Le | BvOp::Gt | BvOp::Ge => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let signed = bv_ty.signedness == Signedness::Signed;
+                let sym = match (op, signed) {
+                    (BvOp::Lt, false) => "bvult",
+                    (BvOp::Le, false) => "bvule",
+                    (BvOp::Gt, false) => "bvugt",
+                    (BvOp::Ge, false) => "bvuge",
+                    (BvOp::Lt, true) => "bvslt",
+                    (BvOp::Le, true) => "bvsle",
+                    (BvOp::Gt, true) => "bvsgt",
+                    (BvOp::Ge, true) => "bvsge",
+                    _ => unreachable!(),
+                };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            BvOp::Bits(bit_op) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                let shr = if bv_ty.signedness == Signedness::Signed { "bvashr" } else { "bvlshr" };
+                match bit_op {
+                    BitOp::And => Ok(format!("(bvand {a} {b})")),
+                    BitOp::Or => Ok(format!("(bvor {a} {b})")),
+                    BitOp::Xor => Ok(format!("(bvxor {a} {b})")),
+                    BitOp::Shl => {
+                        self.emit_eval_check(
+                            "shift count out of bounds",
+                            format!("(bvult {b} (_ bv{w} {w}))"),
+                        );
+                        Ok(format!("(bvshl {a} {b})"))
+                    }
+                    BitOp::Shr => {
+                        self.emit_eval_check(
+                            "shift count out of bounds",
+                            format!("(bvult {b} (_ bv{w} {w}))"),
+                        );
+                        Ok(format!("({shr} {a} {b})"))
+                    }
+                    BitOp::WrappingShl => {
+                        Ok(format!("(bvshl {a} (bvand {b} (_ bv{} {w})))", w - 1))
+                    }
+                    BitOp::WrappingShr => {
+                        Ok(format!("({shr} {a} (bvand {b} (_ bv{} {w})))", w - 1))
+                    }
+                }
+            }
+            BvOp::DivRem(dr_op) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                self.emit_eval_check("division by zero", format!("(not (= {b} (_ bv0 {w})))"));
+                let signed = bv_ty.signedness == Signedness::Signed;
+                if signed {
+                    let min_bits = 1u64 << (w - 1);
+                    let neg1 = bv_ty.width.mask();
+                    self.emit_eval_check(
+                        "fixed-width integer overflow",
+                        format!("(not (and (= {a} (_ bv{min_bits} {w})) (= {b} (_ bv{neg1} {w}))))"),
+                    );
+                }
+                let sym = match (dr_op, signed) {
+                    (DivRemOp::Div, false) => "bvudiv",
+                    (DivRemOp::Rem, false) => "bvurem",
+                    (DivRemOp::Div, true) => "bvsdiv",
+                    (DivRemOp::Rem, true) => "bvsrem",
+                };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            BvOp::Arith(arith_op, mode) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                let signed = bv_ty.signedness == Signedness::Signed;
+                let op_sym = match arith_op {
+                    ArithOp::Add => "bvadd",
+                    ArithOp::Sub => "bvsub",
+                    ArithOp::Mul => "bvmul",
+                };
+                match mode {
+                    ArithMode::Wrapping => Ok(format!("({op_sym} {a} {b})")),
+                    ArithMode::Checked => {
+                        match (arith_op, signed) {
+                            (ArithOp::Add, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(= ((_ extract {w} {w}) (bvadd ((_ zero_extend 1) {a}) ((_ zero_extend 1) {b}))) (_ bv0 1))"
+                                    ),
+                                );
+                            }
+                            (ArithOp::Sub, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!("(bvuge {a} {b})"),
+                                );
+                            }
+                            (ArithOp::Mul, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(= ((_ extract {} {w}) (bvmul ((_ zero_extend {w}) {a}) ((_ zero_extend {w}) {b}))) (_ bv0 {w}))",
+                                        2 * w - 1,
+                                    ),
+                                );
+                            }
+                            (ArithOp::Add | ArithOp::Sub, true) => {
+                                let v = self.enc.fresh("bvx");
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(let (({v} ({op_sym} ((_ sign_extend 1) {a}) ((_ sign_extend 1) {b})))) (= ((_ extract {w} {w}) {v}) ((_ extract {} {}) {v})))",
+                                        w - 1,
+                                        w - 1,
+                                    ),
+                                );
+                            }
+                            (ArithOp::Mul, true) => {
+                                let v = self.enc.fresh("bvm");
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(let (({v} (bvmul ((_ sign_extend {w}) {a}) ((_ sign_extend {w}) {b})))) (= {v} ((_ sign_extend {w}) ((_ extract {} 0) {v}))))",
+                                        w - 1,
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(format!("({op_sym} {a} {b})"))
+                    }
+                    ArithMode::Saturating => {
+                        let mask = bv_ty.width.mask();
+                        match (arith_op, signed) {
+                            (ArithOp::Add, false) => {
+                                let v = self.enc.fresh("bvs");
+                                Ok(format!(
+                                    "(let (({v} (bvadd ((_ zero_extend 1) {a}) ((_ zero_extend 1) {b})))) (ite (= ((_ extract {w} {w}) {v}) (_ bv1 1)) (_ bv{mask} {w}) ((_ extract {} 0) {v})))",
+                                    w - 1,
+                                ))
+                            }
+                            (ArithOp::Sub, false) => {
+                                let va = self.enc.fresh("bva");
+                                let vb = self.enc.fresh("bvb");
+                                Ok(format!(
+                                    "(let (({va} {a}) ({vb} {b})) (ite (bvuge {va} {vb}) (bvsub {va} {vb}) (_ bv0 {w})))"
+                                ))
+                            }
+                            (ArithOp::Mul, false) => {
+                                let v = self.enc.fresh("bvm");
+                                Ok(format!(
+                                    "(let (({v} (bvmul ((_ zero_extend {w}) {a}) ((_ zero_extend {w}) {b})))) (ite (= ((_ extract {} {w}) {v}) (_ bv0 {w})) ((_ extract {} 0) {v}) (_ bv{mask} {w})))",
+                                    2 * w - 1,
+                                    w - 1,
+                                ))
+                            }
+                            (_, true) => {
+                                let pad = if arith_op == ArithOp::Mul { w } else { 1 };
+                                let ext_w = w + pad;
+                                let (min, max) = bv_ty.bounds();
+                                let v = self.enc.fresh("bvs");
+                                let min_ext = smt_bv_const(min, ext_w);
+                                let max_ext = smt_bv_const(max, ext_w);
+                                let min_bv = smt_bv_const(min, w);
+                                let max_bv = smt_bv_const(max, w);
+                                Ok(format!(
+                                    "(let (({v} ({op_sym} ((_ sign_extend {pad}) {a}) ((_ sign_extend {pad}) {b})))) (ite (bvsgt {v} {max_ext}) {max_bv} (ite (bvslt {v} {min_ext}) {min_bv} ((_ extract {} 0) {v}))))",
+                                    w - 1,
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_text_op(
+        &mut self,
+        op: spock_ir::TextOp,
+        args: &[Expr],
+        ret_ty: Ty,
+        span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::TextOp as T;
+        match op {
+            T::CharCode => self.expr(&args[0]),
+            T::CharFromCode => {
+                let code = self.expr(&args[0])?;
+                let Type::Def(tid) = self.enc.p.tys[ret_ty.index()] else { unreachable!() };
+                let valid = format!(
+                    "(and (<= 0 {code}) (<= {code} 1114111) (not (and (<= 55296 {code}) (<= {code} 57343))))"
+                );
+                Ok(format!("(ite {valid} (T_{}_c1 {code}) T_{}_c0)", tid.0, tid.0))
+            }
+            T::CharLenUtf8 => {
+                let c = self.expr(&args[0])?;
+                Ok(format!("(ite (<= {c} 127) 1 (ite (<= {c} 2047) 2 (ite (<= {c} 65535) 3 4)))"))
+            }
+            T::CharIsAscii => {
+                let c = self.expr(&args[0])?;
+                Ok(format!("(<= {c} 127)"))
+            }
+            T::CharToString => {
+                let c = self.expr(&args[0])?;
+                self.emit_eval_check(
+                    "SMT string alphabet is limited to U+0000..=U+2FFFF",
+                    format!("(<= {c} 196607)"),
+                );
+                Ok(format!("(str.from_code {c})"))
+            }
+            T::StrLen => {
+                let s = self.expr(&args[0])?;
+                Ok(format!("(str.len {s})"))
+            }
+            T::StrConcat => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(str.++ {a} {b})"))
+            }
+            T::StrIndex => {
+                let s = self.expr(&args[0])?;
+                let idx = self.expr(&args[1])?;
+                self.emit_eval_check(
+                    "string index out of bounds",
+                    format!("(and (<= 0 {idx}) (< {idx} (str.len {s})))"),
+                );
+                Ok(format!("(str.to_code (str.at {s} {idx}))"))
+            }
+            T::StrSlice => {
+                let s = self.expr(&args[0])?;
+                let lo = self.expr(&args[1])?;
+                let hi = self.expr(&args[2])?;
+                self.emit_eval_check(
+                    "string slice out of bounds",
+                    format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (str.len {s})))"),
+                );
+                Ok(format!("(str.substr {s} {lo} (- {hi} {lo}))"))
+            }
+            T::StrContains => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(str.contains {a} {b})"))
+            }
+            T::StrStartsWith => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(str.prefixof {b} {a})"))
+            }
+            T::StrEndsWith => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(str.suffixof {b} {a})"))
+            }
+            T::Lt | T::Le | T::Gt | T::Ge => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let is_char = matches!(self.enc.p.tys[args[0].ty.index()], Type::Char);
+                if is_char {
+                    let sym = match op {
+                        T::Lt => "<",
+                        T::Le => "<=",
+                        T::Gt => ">",
+                        T::Ge => ">=",
+                        _ => unreachable!(),
+                    };
+                    Ok(format!("({sym} {a} {b})"))
+                } else {
+                    Ok(match op {
+                        T::Lt => format!("(str.< {a} {b})"),
+                        T::Le => format!("(str.<= {a} {b})"),
+                        T::Gt => format!("(str.< {b} {a})"),
+                        T::Ge => format!("(str.<= {b} {a})"),
+                        _ => unreachable!(),
+                    })
+                }
+            }
+            T::StrByteLen | T::StrChars | T::StrBytes | T::StrFromChars => Err(EncodeError::new(
+                "SMT does not support UTF-8 byte/char-sequence conversions yet",
+                Some(span),
+            )),
+        }
+    }
+
+    fn encode_rational_op(
+        &mut self,
+        op: spock_ir::RationalOp,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::RationalOp as RO;
+        fn eval_const_int(p: &Program, e: &Expr) -> Option<i64> {
+            match &e.kind {
+                ExprKind::Int(n) => Some(*n),
+                ExprKind::Unary(spock_ir::UnOp::Neg, x) => eval_const_int(p, x)?.checked_neg(),
+                ExprKind::Const(cid) => {
+                    p.consts[cid.index()].value.as_ref().and_then(|v| eval_const_int(p, v))
+                }
+                _ => None,
+            }
+        }
+        fn eval_const_rat(p: &Program, e: &Expr) -> Option<spock_ir::Rational> {
+            match &e.kind {
+                ExprKind::Rational(r) => Some(*r),
+                ExprKind::Const(cid) => {
+                    p.consts[cid.index()].value.as_ref().and_then(|v| eval_const_rat(p, v))
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::FromInt), xs) if xs.len() == 1 => {
+                    Some(spock_ir::Rational::from_i64(eval_const_int(p, &xs[0])?))
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::New), xs) if xs.len() == 2 => {
+                    let n = eval_const_int(p, &xs[0])?;
+                    let d = eval_const_int(p, &xs[1])?;
+                    spock_ir::Rational::new(n as i128, d as i128)
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Neg), xs) if xs.len() == 1 => {
+                    eval_const_rat(p, &xs[0])?.checked_neg()
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Abs), xs) if xs.len() == 1 => {
+                    eval_const_rat(p, &xs[0])?.abs()
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Add), xs) if xs.len() == 2 => {
+                    eval_const_rat(p, &xs[0])?.checked_add(eval_const_rat(p, &xs[1])?)
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Sub), xs) if xs.len() == 2 => {
+                    eval_const_rat(p, &xs[0])?.checked_sub(eval_const_rat(p, &xs[1])?)
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Mul), xs) if xs.len() == 2 => {
+                    eval_const_rat(p, &xs[0])?.checked_mul(eval_const_rat(p, &xs[1])?)
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Div), xs) if xs.len() == 2 => {
+                    eval_const_rat(p, &xs[0])?.checked_div(eval_const_rat(p, &xs[1])?)
+                }
+                _ => None,
+            }
+        }
+        let is_const_rat = |e: &Expr| eval_const_rat(self.enc.p, e);
+        let emit_rat_overflow = |this: &mut Self| {
+            if this.eval_mode == EvalCheckMode::ConstConcrete {
+                this.emit_eval_check("rational overflow", "false".to_owned());
+            }
+        };
+        match op {
+            RO::New => {
+                // Keep SMT inside linear LIRA and total (no variable divisor / div-by-zero).
+                let Some(d) = eval_const_int(self.enc.p, &args[1]) else {
+                    return Err(EncodeError::new(
+                        "SMT requires a constant nonzero denominator in Rational::new",
+                        Some(span),
+                    ));
+                };
+                if d == 0 {
+                    return Err(EncodeError::new("division by zero in Rational::new", Some(span)));
+                }
+                if let Some(n) = eval_const_int(self.enc.p, &args[0])
+                    && spock_ir::Rational::new(n as i128, d as i128).is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                Ok(format!("(/ (to_real {a}) {})", smt_real_int(d)))
+            }
+            RO::FromInt => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(to_real {a})"))
+            }
+            RO::Add | RO::Sub => {
+                if let (Some(ra), Some(rb)) = (is_const_rat(&args[0]), is_const_rat(&args[1])) {
+                    let res = if op == RO::Add { ra.checked_add(rb) } else { ra.checked_sub(rb) };
+                    if res.is_none() {
+                        emit_rat_overflow(self);
+                    }
+                }
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let sym = if op == RO::Add { "+" } else { "-" };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            RO::Mul => {
+                // Soundness guard: Q and R are elementarily equivalent for linear arithmetic,
+                // but diverge for nonlinear constraints (e.g. x * x == 2). Require at least one
+                // constant operand so the encoded formula stays strictly inside linear LIRA.
+                let ra = is_const_rat(&args[0]);
+                let rb = is_const_rat(&args[1]);
+                if ra.is_none() && rb.is_none() {
+                    return Err(EncodeError::new(
+                        "nonlinear Rational multiplication is not supported in SMT (to preserve soundness between Q and R)",
+                        Some(span),
+                    ));
+                }
+                if let (Some(ra), Some(rb)) = (ra, rb)
+                    && ra.checked_mul(rb).is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(* {a} {b})"))
+            }
+            RO::Div => {
+                let Some(rhs) = is_const_rat(&args[1]) else {
+                    return Err(EncodeError::new(
+                        "SMT requires a constant nonzero divisor for Rational division",
+                        Some(span),
+                    ));
+                };
+                if rhs.num() == 0 {
+                    return Err(EncodeError::new(
+                        "division by zero in Rational division",
+                        Some(span),
+                    ));
+                }
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.checked_div(rhs).is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(/ {a} {b})"))
+            }
+            RO::Neg => {
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.checked_neg().is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                Ok(format!("(- {a})"))
+            }
+            RO::Abs => {
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.abs().is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                Ok(format!("(ite (< {a} 0.0) (- {a}) {a})"))
+            }
+            RO::Lt | RO::Le | RO::Gt | RO::Ge => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let sym = match op {
+                    RO::Lt => "<",
+                    RO::Le => "<=",
+                    RO::Gt => ">",
+                    RO::Ge => ">=",
+                    _ => unreachable!(),
+                };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            RO::Floor => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(to_int {a})"))
+            }
+            RO::Ceil => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(- (to_int (- {a})))"))
+            }
+            RO::Trunc => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(ite (>= {a} 0.0) (to_int {a}) (- (to_int (- {a}))))"))
+            }
+            RO::Round => {
+                let a = self.expr(&args[0])?;
+                Ok(format!(
+                    "(ite (>= {a} 0.0) (to_int (+ {a} (/ 1.0 2.0))) (- (to_int (+ (- {a}) (/ 1.0 2.0)))))"
+                ))
+            }
+            RO::IsInt => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(is_int {a})"))
+            }
+            RO::Num | RO::Den => Err(EncodeError::new(
+                "Rational::num and Rational::den are not supported in SMT",
+                Some(span),
+            )),
+        }
+    }
+
+    fn encode_float_op(
+        &mut self,
+        op: spock_ir::float::FloatOp,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::float::{FloatOp as F, FloatType as FT};
+        let fp_dims = |ft: FT| -> Result<(u32, u32), EncodeError> {
+            match ft {
+                FT::F8 => Err(EncodeError::new(
+                    "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
+                    Some(span),
+                )),
+                FT::F16 => Ok((5, 11)),
+                FT::F32 => Ok((8, 24)),
+                FT::F64 => Ok((11, 53)),
+            }
+        };
+        match op {
+            F::Add | F::Sub | F::Mul | F::Div => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let name = match op {
+                    F::Add => "fp.add",
+                    F::Sub => "fp.sub",
+                    F::Mul => "fp.mul",
+                    F::Div => "fp.div",
+                    _ => unreachable!(),
+                };
+                Ok(format!("({name} RNE {a} {b})"))
+            }
+            F::Rem => Err(EncodeError::new(
+                "SMT does not support truncated floating-point remainder (`%`) yet; use `spock check`",
+                Some(span),
+            )),
+            F::Neg => Ok(format!("(fp.neg {})", self.expr(&args[0])?)),
+            F::Abs => Ok(format!("(fp.abs {})", self.expr(&args[0])?)),
+            F::Min | F::Max => {
+                let Type::Float(ft) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let (eb, sb) = fp_dims(ft)?;
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let va = self.enc.fresh("fa");
+                let vb = self.enc.fresh("fb");
+                let (op_name, zero_comb) =
+                    if op == F::Min { ("fp.min", "or") } else { ("fp.max", "and") };
+                Ok(format!(
+                    "(let (({va} {a}) ({vb} {b})) (ite (and (fp.isZero {va}) (fp.isZero {vb})) (ite ({zero_comb} (fp.isNegative {va}) (fp.isNegative {vb})) (_ -zero {eb} {sb}) (_ +zero {eb} {sb})) ({op_name} {va} {vb})))"
+                ))
+            }
+            F::Floor => Ok(format!("(fp.roundToIntegral RTN {})", self.expr(&args[0])?)),
+            F::Ceil => Ok(format!("(fp.roundToIntegral RTP {})", self.expr(&args[0])?)),
+            F::Round => Ok(format!("(fp.roundToIntegral RNE {})", self.expr(&args[0])?)),
+            F::Trunc => Ok(format!("(fp.roundToIntegral RTZ {})", self.expr(&args[0])?)),
+            F::Sqrt => Ok(format!("(fp.sqrt RNE {})", self.expr(&args[0])?)),
+            F::Eq => Ok(format!("(fp.eq {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Ne => Ok(format!("(not (fp.eq {} {}))", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Lt => Ok(format!("(fp.lt {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Le => Ok(format!("(fp.leq {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Gt => Ok(format!("(fp.gt {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Ge => Ok(format!("(fp.geq {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::TotalEq => Ok(format!("(= {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::IsNan => Ok(format!("(fp.isNaN {})", self.expr(&args[0])?)),
+            F::IsInfinite => Ok(format!("(fp.isInfinite {})", self.expr(&args[0])?)),
+            F::IsFinite => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(not (or (fp.isNaN {a}) (fp.isInfinite {a})))"))
+            }
+            F::Cast(target) => {
+                let (eb, sb) = fp_dims(target)?;
+                let a = self.expr(&args[0])?;
+                Ok(format!("((_ to_fp {eb} {sb}) RNE {a})"))
+            }
+            F::FromInt(target) => {
+                let (eb, sb) = fp_dims(target)?;
+                let n = self.expr(&args[0])?;
+                Ok(format!("((_ to_fp {eb} {sb}) RNE (to_real {n}))"))
+            }
+            F::Nan(ft) => {
+                let (eb, sb) = fp_dims(ft)?;
+                Ok(format!("(_ NaN {eb} {sb})"))
+            }
+            F::Inf(ft) => {
+                let (eb, sb) = fp_dims(ft)?;
+                Ok(format!("(_ +oo {eb} {sb})"))
+            }
+            F::NegInf(ft) => {
+                let (eb, sb) = fp_dims(ft)?;
+                Ok(format!("(_ -oo {eb} {sb})"))
+            }
+            F::ToBits | F::FromBits(_) | F::ToInt => Err(EncodeError::new(
+                "SMT does not support float bit-reinterpretation or float-to-Int truncation yet",
+                Some(span),
+            )),
         }
     }
 
@@ -5407,6 +6459,119 @@ pub fn smt_int(n: i64) -> String {
     if n < 0 { format!("(- {})", (n as i128).unsigned_abs()) } else { n.to_string() }
 }
 
+fn smt_i128(n: i128) -> String {
+    if n < 0 { format!("(- {})", n.unsigned_abs()) } else { n.to_string() }
+}
+
+fn smt_bitvec(bv: spock_ir::bitvec::BitVec) -> String {
+    format!("(_ bv{} {})", bv.bits(), bv.ty().width.bits())
+}
+
+fn smt_bv_const(value: i128, width: u32) -> String {
+    debug_assert!((1..=128).contains(&width));
+    let mask: u128 = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let bits = (value as u128) & mask;
+    format!("(_ bv{bits} {width})")
+}
+
+/// Encodes a Rust UTF-8 string as an SMT-LIB2 2.6 string literal (`""` for quote, `\u{5c}` for
+/// backslash so sequences like `\u{41}` are never interpreted as SMT-LIB escapes, and `\u{HHHH}`
+/// for non-printable-ASCII Unicode scalars).
+pub fn smt_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '\\' => out.push_str("\\u{5c}"),
+            c if (' '..='~').contains(&c) => out.push(c),
+            c => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn smt_string_checked(s: &str, span: Option<Span>) -> Result<String, EncodeError> {
+    if let Some(ch) = s.chars().find(|&c| (c as u32) > 0x2FFFF) {
+        return Err(EncodeError::new(
+            format!(
+                "SMT string theory only supports Unicode scalar values up to U+2FFFF (found U+{:04X}); use `spock check`",
+                ch as u32
+            ),
+            span,
+        ));
+    }
+    Ok(smt_string(s))
+}
+
+fn is_uninhabited_apply_fn(p: &Program, f: &spock_ir::Function) -> bool {
+    if !f.name.starts_with("__apply_") {
+        return false;
+    }
+    let ExprKind::Match { arms, .. } = &f.body.kind else {
+        return false;
+    };
+    if arms.len() != 1 {
+        return false;
+    }
+    let (Pattern::Ctor(tid, 0, pats), _) = &arms[0] else {
+        return false;
+    };
+    if !pats.is_empty() {
+        return false;
+    }
+    matches!(
+        &p.types[tid.index()].kind,
+        TypeDefKind::Variant(ctors) if ctors.len() == 1 && ctors[0].name == "__Empty"
+    )
+}
+
+fn smt_float_sort(ft: spock_ir::float::FloatType) -> &'static str {
+    match ft {
+        spock_ir::float::FloatType::F8 => unreachable!("f8 is rejected before SMT sort emission"),
+        spock_ir::float::FloatType::F16 => "Float16",
+        spock_ir::float::FloatType::F32 => "Float32",
+        spock_ir::float::FloatType::F64 => "Float64",
+    }
+}
+
+fn smt_real_int(n: i64) -> String {
+    if n < 0 { format!("(- {}.0)", n.unsigned_abs()) } else { format!("{n}.0") }
+}
+
+fn smt_rational(r: spock_ir::Rational) -> String {
+    if r.den() == 1 {
+        smt_real_int(r.num())
+    } else {
+        format!("(/ {} {})", smt_real_int(r.num()), smt_real_int(r.den()))
+    }
+}
+
+/// Encodes a canonical IEEE 754 `f16`/`f32`/`f64` as an exact SMT-LIB2 `(fp #bS #bE #bM)` literal.
+fn smt_float(v: spock_ir::float::FloatVal) -> String {
+    use spock_ir::float::FloatType as FT;
+    let (eb, mb) = match v.ty {
+        FT::F8 => unreachable!("f8 is rejected before SMT literal emission"),
+        FT::F16 => (5u32, 10u32),
+        FT::F32 => (8u32, 23u32),
+        FT::F64 => (11u32, 52u32),
+    };
+    let sign = (v.bits >> (eb + mb)) & 1;
+    let exp = (v.bits >> mb) & ((1u64 << eb) - 1);
+    let mant = v.bits & ((1u64 << mb) - 1);
+    format!(
+        "(fp #b{sign} #b{:0ewidth$b} #b{:0mwidth$b})",
+        exp,
+        mant,
+        ewidth = eb as usize,
+        mwidth = mb as usize
+    )
+}
+
 pub fn smt_and(parts: &[String]) -> String {
     let real: Vec<&String> = parts.iter().filter(|p| p.as_str() != "true").collect();
     match real.len() {
@@ -5598,6 +6763,7 @@ fn expr_within_ty_in(
     match &e.kind {
         ExprKind::Int(n) => match &p.tys[dst.index()] {
             Type::Int => true,
+            Type::Nat => *n >= 0,
             Type::Range { lo, hi } => matches!(
                 (const_ints.get(lo), const_ints.get(hi)),
                 (Some(&a), Some(&b)) if a <= *n && *n <= b
@@ -5734,7 +6900,11 @@ fn ty_within(p: &Program, const_ints: &FxHashMap<ConstId, i64>, src: Ty, dst: Ty
     }
     match (&p.tys[src.index()], &p.tys[dst.index()]) {
         (Type::Bool, Type::Bool) | (Type::Int, Type::Int) => true,
-        (Type::Range { .. }, Type::Int) => true,
+        (Type::Range { .. } | Type::Nat, Type::Int) => true,
+        // Every `Nat`-typed term is `>= 0` (RFD0018): `ToNat` checks the only way in.
+        (Type::Nat, Type::Nat) => true,
+        (Type::Range { lo, .. }, Type::Nat) => const_ints.get(lo).is_some_and(|&lo| lo >= 0),
+        (Type::Int, Type::Nat) | (Type::Nat, Type::Range { .. }) => false,
         (Type::Range { lo: a, hi: b }, Type::Range { lo: c, hi: d }) => {
             if a == c && b == d {
                 return true;
@@ -5983,6 +7153,10 @@ fn expr_uses_unbound_const(p: &Program, e: &Expr) -> bool {
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::BitVec(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
             | ExprKind::Atom(..)
             | ExprKind::Local(_) => false,
             ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
@@ -6053,9 +7227,22 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
                     || go(p, idx, check_map_idx, check_int_ov, seen)
             }
             ExprKind::Choose { .. }
+            | ExprKind::Enabled(..)
             | ExprKind::Binary(BinOp::Div | BinOp::Rem, ..)
             | ExprKind::Builtin(
-                Builtin::Head | Builtin::Tail | Builtin::Slice | Builtin::Min | Builtin::Max,
+                Builtin::Head
+                | Builtin::Tail
+                | Builtin::Slice
+                | Builtin::Min
+                | Builtin::Max
+                | Builtin::ToNat
+                | Builtin::Text(
+                    spock_ir::TextOp::StrIndex
+                    | spock_ir::TextOp::StrSlice
+                    | spock_ir::TextOp::CharToString,
+                )
+                | Builtin::Float(spock_ir::float::FloatOp::ToInt)
+                | Builtin::Rational(spock_ir::RationalOp::New | spock_ir::RationalOp::Div),
                 _,
             ) => true,
             ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, ..)
@@ -6068,6 +7255,10 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::BitVec(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
             | ExprKind::Atom(..)
             | ExprKind::Const(_)
             | ExprKind::Local(_) => false,
@@ -6088,10 +7279,7 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             | ExprKind::Ctor(_, _, xs)
             | ExprKind::Tuple(xs)
             | ExprKind::Set(xs)
-            | ExprKind::Seq(xs)
-            | ExprKind::Enabled(_, xs) => {
-                xs.iter().any(|x| go(p, x, check_map_idx, check_int_ov, seen))
-            }
+            | ExprKind::Seq(xs) => xs.iter().any(|x| go(p, x, check_map_idx, check_int_ov, seen)),
             ExprKind::Map(ps) => ps.iter().any(|(k, v)| {
                 go(p, k, check_map_idx, check_int_ov, seen)
                     || go(p, v, check_map_idx, check_int_ov, seen)
@@ -6112,14 +7300,43 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             ExprKind::Update { base, updates } => {
                 go(p, base, check_map_idx, check_int_ov, seen)
                     || updates.iter().any(|(path, v)| {
-                        go(p, v, check_map_idx, check_int_ov, seen)
-                            || path.iter().any(|s| match s {
-                                PathStep::Index(i) => {
-                                    matches!(p.tys[base.ty.index()], Type::Seq(_))
-                                        || go(p, i, check_map_idx, check_int_ov, seen)
+                        if go(p, v, check_map_idx, check_int_ov, seen) {
+                            return true;
+                        }
+                        let mut cur_ty = base.ty;
+                        for (pos, step) in path.iter().enumerate() {
+                            match step {
+                                PathStep::Field(fi) => {
+                                    if let Type::Def(tid) = p.tys[cur_ty.index()]
+                                        && let TypeDefKind::Struct(fields) =
+                                            &p.types[tid.index()].kind
+                                    {
+                                        cur_ty = fields[*fi as usize].ty;
+                                    }
                                 }
-                                _ => false,
-                            })
+                                PathStep::Component(ci) => {
+                                    if let Type::Tuple(ts) = &p.tys[cur_ty.index()] {
+                                        cur_ty = ts[*ci as usize];
+                                    }
+                                }
+                                PathStep::Index(i) => {
+                                    if go(p, i, check_map_idx, check_int_ov, seen) {
+                                        return true;
+                                    }
+                                    match &p.tys[cur_ty.index()] {
+                                        Type::Seq(_) => return true,
+                                        Type::Map(_, vt) => {
+                                            if pos + 1 < path.len() {
+                                                return true;
+                                            }
+                                            cur_ty = *vt;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        false
                     })
             }
             ExprKind::Quant { binders, body, .. } => binders.iter().any(
@@ -6165,7 +7382,11 @@ fn expr_needs_skolem(e: &Expr) -> bool {
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_)
-        | ExprKind::BitVec(_) => false,
+        | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_) => false,
         ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
             expr_needs_skolem(x)
         }
@@ -6226,7 +7447,11 @@ fn collect_callees(e: &Expr, out: &mut Vec<FnId>) {
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_)
-        | ExprKind::BitVec(_) => {}
+        | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_) => {}
         ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
             collect_callees(x, out);
         }
@@ -6354,7 +7579,15 @@ fn ty_abstract_arity(
     visiting: &mut FxHashSet<usize>,
 ) -> SortArity {
     match &p.tys[ty.index()] {
-        Type::Bool | Type::Int | Type::BitVec(_) | Type::Range { .. } => SortArity::Finite(0),
+        Type::Bool
+        | Type::Int
+        | Type::Nat
+        | Type::BitVec(_)
+        | Type::Float(_)
+        | Type::Rational
+        | Type::Range { .. }
+        | Type::Char
+        | Type::String => SortArity::Finite(0),
         Type::Def(tid) => type_def_abstract_arity(p, tid.index(), target_id, visiting),
         Type::Tuple(elems) => {
             let mut acc = SortArity::Finite(0);
@@ -6823,7 +8056,7 @@ struct State { r: Set<(Node, Node)> }
 impl State {
     action init() -> State { State { r: {} } }
     action next(self) -> State { self }
-    fn every_has_peer(self) -> Bool { all a: Node { any b: Node { (a, b) in self.r } } }
+    fn every_has_peer(self) -> Bool { all a: Node { exists b: Node { (a, b) in self.r } } }
 }
 model every { init = State::init; next = State::next; deadlock = false; invariants = [State::every_has_peer]; }
 "#;

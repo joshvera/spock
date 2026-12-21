@@ -73,14 +73,14 @@ impl State {
     }
 
     fn p_correct(self) -> Bool {
-        all i: Proc { self.pc[i] == Done } ==> any i: Proc { self.y[i] == 1 }
+        all i: Proc { self.pc[i] == Done } ==> exists i: Proc { self.y[i] == 1 }
     }
 
     // The inductive invariant of the proof.
     fn inv(self) -> Bool {
         self.type_ok()
             && all i: Proc { self.pc[i] in {B, Done} ==> self.x[i] == {1} }
-            && (any i: Proc { self.pc[i] != Done } || any i: Proc { self.y[i] == 1 })
+            && (exists i: Proc { self.pc[i] != Done } || exists i: Proc { self.y[i] == 1 })
     }
 }
 

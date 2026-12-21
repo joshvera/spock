@@ -1,0 +1,128 @@
+================================================================================
+A name before a block is not a struct literal in a condition
+================================================================================
+
+fn f() -> Int { if ready { 1 } else { 0 } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (if_expression
+        condition: (identifier)
+        consequence: (block
+          value: (integer_literal))
+        alternative: (else_clause
+          (block
+            value: (integer_literal)))))))
+
+================================================================================
+A name before a block in a match scrutinee
+================================================================================
+
+fn f() -> Int { match pc { Idle => 0, _ => 1 } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (match_expression
+        value: (identifier)
+        body: (match_block
+          (match_arm
+            pattern: (identifier)
+            value: (integer_literal))
+          (match_arm
+            pattern: (wildcard_pattern)
+            value: (integer_literal)))))))
+
+================================================================================
+A name before a block in a binder domain
+================================================================================
+
+fn f() -> Bool { all x in procs { x == y } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (quantifier_expression
+        binder: (binder
+          pattern: (identifier)
+          domain: (identifier))
+        body: (block
+          value: (binary_expression
+            left: (identifier)
+            right: (identifier)))))))
+
+================================================================================
+Struct literals are allowed inside parentheses in a condition
+================================================================================
+
+fn f() -> Int { if s == (S { a: 1 }) { 1 } else { 0 } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (if_expression
+        condition: (binary_expression
+          left: (identifier)
+          right: (parenthesized_expression
+            (struct_expression
+              name: (type_identifier)
+              body: (field_initializer_list
+                (field_initializer
+                  field: (field_identifier)
+                  value: (integer_literal))))))
+        consequence: (block
+          value: (integer_literal))
+        alternative: (else_clause
+          (block
+            value: (integer_literal)))))))
+
+================================================================================
+Braces after an arrow start a block
+================================================================================
+
+fn f() -> Set<Int> { match x { A => { y }, B => ({ y }) } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (type_identifier)))
+    body: (block
+      value: (match_expression
+        value: (identifier)
+        body: (match_block
+          (match_arm
+            pattern: (identifier)
+            value: (block
+              value: (identifier)))
+          (match_arm
+            pattern: (identifier)
+            value: (parenthesized_expression
+              (set_expression
+                (identifier)))))))))

@@ -7,7 +7,7 @@ impl State {
     action init() -> State { State { s: { n for n: Node }, o: Some(A) } }
     action next(self) -> State { self }
     // Some member isn't the whole set: false when there is a single node.
-    fn two(self) -> Bool { any v in self.s { self.s != {v} } }
+    fn two(self) -> Bool { exists v in self.s { self.s != {v} } }
 }
 model every { init = State::init; next = State::next; deadlock = false; invariants = [State::two]; }
 model one { type Node = {n1}; const A = n1; init = State::init; next = State::next; deadlock = false; invariants = [State::two]; }

@@ -32,7 +32,7 @@ impl State {
     }
 
     action next(self) -> State {
-        any p: Proc { any { self.want(p), self.enter(p), self.leave(p) } }
+        any p: Proc { self.want(p), self.enter(p), self.leave(p) }
     }
 
     fn mutual_exclusion(self) -> Bool {
@@ -537,7 +537,7 @@ the spec's State::enter(p2) isn't enabled`,
       aCode: {
         look: 'editor',
         text: `[dev-dependencies]
-spock_trace = { version = "0.13", features = ["tracing"] }`,
+spock_trace = { version = "0.18", features = ["tracing"] }`,
       },
     },
     {

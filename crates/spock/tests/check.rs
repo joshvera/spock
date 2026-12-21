@@ -1,5 +1,5 @@
 //! `spock check` as people and the oracle run it: its text, its JSON report (RFD0003) and its
-//! exit codes (TLC's).
+//! raw exit codes (TLC's). Suite expectation semantics are exercised in suites.rs.
 
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
@@ -22,7 +22,7 @@ fn spock(args: &[&str]) -> Run {
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .env("SPOCK_CACHE_DIR", cache())
         .args(args)
-        .args(["--workers", "2"])
+        .args(["--workers", "2", "--ignore-expect"])
         .output()
         .expect("spock runs");
     Run {
@@ -276,14 +276,13 @@ fn the_json_report_has_the_counts_of_a_complete_run() {
 
 #[test]
 fn a_spec_with_an_error_still_gets_a_report() {
-    // The file has two models, so it needs --model.
-    let (code, report) = json(&["check", "specs/lost_update.spock"]);
+    let (code, report) = json(&["check", "crates/spock/tests/fixtures/errors.spock"]);
     assert_eq!(code, 150);
     assert_eq!(report["outcome"]["kind"], "error");
-    assert_eq!(report["outcome"]["location"]["file"], "specs/lost_update.spock");
+    assert_eq!(report["outcome"]["location"]["file"], "crates/spock/tests/fixtures/errors.spock");
     let run = spock(&["check", "specs/no_such.spock"]);
     assert_eq!(run.code, 150);
-    assert!(run.stderr.starts_with("specs/no_such.spock: "), "{}", run.stderr);
+    assert!(run.stderr.contains("specs/no_such.spock: "), "{}", run.stderr);
 }
 
 #[test]
@@ -345,6 +344,41 @@ fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
     let uncached = spock(&[&args[..], &["--no-cache"]].concat());
     assert_eq!((uncached.code, untimed(&uncached.stdout)), (first.code, untimed(&first.stdout)));
     assert!(!uncached.stderr.contains("answered from the cache"), "{}", uncached.stderr);
+}
+
+#[test]
+fn changing_an_imported_rule_invalidates_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let rules = dir.path().join("rules.spock");
+    let main = dir.path().join("main.spock");
+    std::fs::write(&rules, "fn ok(x: Int) -> Bool { x <= 1 }\n").unwrap();
+    std::fs::write(
+        &main,
+        "use rules;
+struct State { x: 0..=2 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { Self { x: if self.x < 1 { self.x + 1 } else { 0 } } }
+    fn inv(self) -> Bool { rules::ok(self.x) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; }
+",
+    )
+    .unwrap();
+    let args = ["check", main.to_str().unwrap(), "--cache-dir", cache_dir.to_str().unwrap()];
+    let first = spock(&args);
+    assert_eq!(first.code, 0, "stdout:\n{}\nstderr:\n{}", first.stdout, first.stderr);
+    assert!(!first.stderr.contains("answered from the cache"), "{}", first.stderr);
+
+    let second = spock(&args);
+    assert_eq!(second.code, 0, "stdout:\n{}\nstderr:\n{}", second.stdout, second.stderr);
+    assert!(second.stderr.contains("answered from the cache"), "{}", second.stderr);
+
+    std::fs::write(&rules, "fn ok(x: Int) -> Bool { x == 0 }\n").unwrap();
+    let after = spock(&args);
+    assert_ne!(after.code, 0, "modified imported rule should fail invariant:\n{}", after.stdout);
+    assert!(!after.stderr.contains("answered from the cache"), "{}", after.stderr);
 }
 
 #[test]

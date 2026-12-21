@@ -18,15 +18,15 @@ struct State { sq: Seq<Int> }
 impl State {
     action init() -> State { State { sq: [7, 8] } }
     action stay(self) -> State { self }
-    fn dep_ok(self) -> Bool { any x in {0, 1}, y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } }
-    fn dep_dom_ok(self) -> Bool { any x in {0, 1}, y in {10 / (1 - x)} { true } }
+    fn dep_ok(self) -> Bool { exists x in {0, 1}, y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } }
+    fn dep_dom_ok(self) -> Bool { exists x in {0, 1}, y in {10 / (1 - x)} { true } }
     fn dep_dom_all(self) -> Bool { all x in {0, 1}, y in {10 / (1 - x)} { false } }
-    fn dep_miss(self) -> Bool { any x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } }
+    fn dep_miss(self) -> Bool { exists x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } }
     fn dep_miss_all(self) -> Bool { all x in {0, 1}, y in {x * 10} { !(x == 0 && y == 10) && (self.sq[2 * x + 1] > 0 || x == 1) } }
-    fn dep_kind(self) -> Bool { any x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 } }
-    fn nest_ok(self) -> Bool { any x in {0, 1} { any y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } } }
-    fn nest_dom_ok(self) -> Bool { any x in {0, 1} { any y in {10 / (1 - x)} { true } } }
-    fn nest_miss(self) -> Bool { any x in {0, 1} { any y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } } }
+    fn dep_kind(self) -> Bool { exists x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 } }
+    fn nest_ok(self) -> Bool { exists x in {0, 1} { exists y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } } }
+    fn nest_dom_ok(self) -> Bool { exists x in {0, 1} { exists y in {10 / (1 - x)} { true } } }
+    fn nest_miss(self) -> Bool { exists x in {0, 1} { exists y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } } }
 }
 model dep_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_ok]; }
 model dep_dom_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_dom_ok]; }

@@ -27,9 +27,17 @@ fn sexp(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Int(n) => n.to_string(),
-        ExprKind::BitVec(raw) => raw.clone(),
+        ExprKind::BitVec(raw) | ExprKind::Float(raw) => raw.clone(),
+        ExprKind::Char(c) => format!("{c:?}"),
+        ExprKind::Str(s) => format!("{s:?}"),
         ExprKind::Path(p) => p.text(),
+        ExprKind::GenericPath { path, member, .. } => match member {
+            Some(m) => format!("{}::{}", path.text(), m.text),
+            None => path.text(),
+        },
         ExprKind::SelfValue => "self".into(),
+        ExprKind::SelfPid => "&self".into(),
+        ExprKind::Receive { arms } => format!("receive({} arms)", arms.len()),
         ExprKind::Hole => "_".into(),
         ExprKind::Tuple(items) => format!("(tuple {})", list(items)),
         ExprKind::Set(items) => format!("(set {})", list(items)),
@@ -51,7 +59,7 @@ fn sexp(e: &Expr) -> String {
             sexp(value),
             binders.iter().map(binder).collect::<Vec<_>>().join(" ")
         ),
-        ExprKind::Struct { path, fields, base } => {
+        ExprKind::Struct { path, fields, base, .. } => {
             let fields: Vec<String> = fields
                 .iter()
                 .map(|(f, v)| match v {
@@ -95,8 +103,22 @@ fn sexp(e: &Expr) -> String {
             binders.iter().map(binder).collect::<Vec<_>>().join(" "),
             block(body)
         ),
-        ExprKind::AnyOf(branches) => format!("(any-of {})", list(branches)),
-        ExprKind::Closure { params, body } => format!("(closure {} {})", params.len(), sexp(body)),
+        ExprKind::Any { binders, body } => {
+            let binders: Vec<String> = binders.iter().map(binder).collect();
+            let body = match body {
+                AnyBody::Arms(arms) => format!("(arms {})", list(arms)),
+                AnyBody::Block(b) => block(b),
+            };
+            if binders.is_empty() {
+                format!("(any {body})")
+            } else {
+                format!("(any {} {body})", binders.join(" "))
+            }
+        }
+        ExprKind::Closure { params, body, .. } => {
+            format!("(closure {} {})", params.len(), sexp(body))
+        }
+        ExprKind::Try(inner) => format!("(try {})", sexp(inner)),
     }
 }
 
@@ -234,15 +256,75 @@ fn struct_literals_and_their_restriction() {
     // After `if`, `{` starts the block, as in Rust.
     assert_eq!(shape("if x == y { a } else { b }"), "(if (== x y) {a} {b})");
     assert_eq!(shape("all p in procs { ok(p) }"), "(All [p in procs] {(call ok p)})");
-    assert_eq!(shape("any p: Proc { self.step(p) }"), "(Any [p: type] {(.step self p)})");
+    assert_eq!(shape("exists p in procs { ok(p) }"), "(Exists [p in procs] {(call ok p)})");
+    assert_eq!(shape("any p: Proc { self.step(p) }"), "(any [p: type] {(.step self p)})");
     assert_eq!(shape("choose x in s { x > 0 }"), "(Choose [x in s] {(> x 0)})");
+}
+
+#[test]
+fn any_chooses_steps_with_or_without_binders() {
+    assert_eq!(shape("any { self.a(), self.b() }"), "(any (arms (.a self ) (.b self )))");
+    assert_eq!(shape("any { self.a() }"), "(any (arms (.a self )))");
+    assert_eq!(
+        shape("any p: Proc { self.read(p), self.write(p) }"),
+        "(any [p: type] (arms (.read self p) (.write self p)))"
+    );
+    assert_eq!(
+        shape("any p: Proc, q in s { self.a(p), { require ok; self.b(q) }, }"),
+        "(any [p: type] [q in s] (arms (.a self p) {1 stmts; (.b self q)}))"
+    );
+    // One step, or statements and a step, is the `any`'s block, as before arms existed.
+    assert_eq!(shape("any p: Proc { self.a(p) }"), "(any [p: type] {(.a self p)})");
+    assert_eq!(
+        shape("any p: Proc { let q = p; self.a(q) }"),
+        "(any [p: type] {1 stmts; (.a self q)})"
+    );
+    // A brace first is a block arm, as after `=>`.
+    assert_eq!(
+        shape("any p: Proc { { require ok; self.a(p) } }"),
+        "(any [p: type] {{1 stmts; (.a self p)}})"
+    );
+    // The nested spelling stays legal, and keeps its shape.
+    assert_eq!(
+        shape("any p: Proc { any { self.read(p), self.write(p) } }"),
+        "(any [p: type] {(any (arms (.read self p) (.write self p)))})"
+    );
+}
+
+#[test]
+fn exists_is_a_boolean_quantifier_and_any_is_not_one() {
+    assert_eq!(shape("exists x: X { p(x) }"), "(Exists [x: type] {(call p x)})");
+    assert_eq!(
+        shape("all x in s { exists y in t { x == y } }"),
+        "(All [x in s] {(Exists [y in t] {(== x y)})})"
+    );
+    // `exists` is a keyword now, so it isn't a name.
+    assert_eq!(
+        error("fn exists() -> Bool { true }"),
+        "expected a name, found the keyword `exists`"
+    );
+    assert_eq!(error("fn f() -> Bool { exists { true } }"), "expected a pattern, found `{`");
+    assert_eq!(error("action a(self) -> S { any { } }"), "`any { }` needs a branch");
+    assert_eq!(error("action a(self) -> S { any p: P { } }"), "a block ends with its value");
+    assert_eq!(
+        error("action a(self) -> S { any p: P { self.a(p); } }"),
+        "only `let` and `require` end with `;`: a block ends with its value"
+    );
+    assert_eq!(
+        error("action a(self) -> S { any p: P { self.a(p) self.b(p) } }"),
+        "expected `,` or `}`, found `self`"
+    );
+    assert_eq!(
+        error("action a(self) -> S { any p: P { let q = p; self.a(q), self.b(q) } }"),
+        "expected `}`, found `,`"
+    );
 }
 
 #[test]
 fn steps_updates_closures_and_calls() {
     assert_eq!(
         shape("any { self.a(), { require ok; self } }"),
-        "(any-of (.a self ) {1 stmts; self})"
+        "(any (arms (.a self ) {1 stmts; self}))"
     );
     assert_eq!(shape("{ require let Some(x) = m; let y = x; y }"), "{2 stmts; y}");
     assert_eq!(shape("|s: State| s.x > 0"), "(closure 1 (> (. s x) 0))");
@@ -287,13 +369,13 @@ fn errors_say_what_to_write() {
     assert_eq!(error("fn f() { 1 }"), "f needs a result type: `-> Bool`");
     assert_eq!(
         error("fn f() -> Int { 1; }"),
-        "only `let` and `require` end with `;`: a block ends with its value"
+        "only `let`, `require`, `send` and `send_all` end with `;`: a block ends with its value"
     );
     assert_eq!(error("fn f() -> Bool { a < b < c }"), "comparisons don't chain: add parentheses");
     assert_eq!(error("struct S { x: Int y: Int }"), "expected `,` or `}`, found `y`");
     assert_eq!(
         error("let x = 1;"),
-        "expected `use`, `const`, `type`, `struct`, `impl`, `fn`, `action`, `spec` or `model`, found `let`"
+        "expected `use`, `const`, `type`, `struct`, `trait`, `impl`, `fn`, `action`, `spec`, `model` or `test`, found `let`"
     );
     assert_eq!(error("fn f(n: Int) -> Int { let in = 1; in }"), "expected a pattern, found `in`");
     let arm = "after `=>`, braces start a block, so a set or a map here needs parentheses: \
@@ -307,7 +389,7 @@ fn errors_say_what_to_write() {
     // A block that doesn't parse otherwise keeps its own error.
     assert_eq!(
         error("fn f(o: Option<Int>) -> Int { match o { Some(v) => { v; }, None => 0 } }"),
-        "only `let` and `require` end with `;`: a block ends with its value"
+        "only `let`, `require`, `send` and `send_all` end with `;`: a block ends with its value"
     );
     assert_eq!(
         error("model bug extends fixed { const X = 1; }"),
@@ -373,4 +455,233 @@ fn deep_types_and_patterns_return_a_diagnostic() {
     // Parenthesized range bounds inside tuples still parse cleanly.
     let paren_range = "struct S { x: ((N - 1)..=N, 0..=(N - 1)) }";
     assert!(parse(paren_range).is_ok());
+}
+
+#[test]
+fn traits_any_types_and_borrow_self_parse_and_format() {
+    let source = "\
+trait Net {
+    action init() -> Self;
+    fn pending(&self) -> Int;
+    spec fn in_flight(&self) -> Set<Int>;
+    action send(self, m: Int) -> (Self, Bool);
+}
+
+struct GoodNet {
+    buf: Set<Int>,
+}
+
+impl Net for GoodNet {
+    action init() -> GoodNet { GoodNet { buf: {} } }
+
+    fn pending(&self) -> Int { self.buf.len() }
+
+    spec fn in_flight(&self) -> Set<Int> { self.buf }
+
+    action send(self, m: Int) -> (GoodNet, Bool) {
+        (Self { buf: self.buf | {m} }, true)
+    }
+}
+
+struct State {
+    net: any Net,
+}
+
+model pinned {
+    type Net = GoodNet;
+    init = State::init;
+    next = State::next;
+}
+";
+    let file = parse(source).expect("parses");
+    assert!(matches!(file.items[0], Item::Trait(_)));
+    let Item::Impl(ref imp) = file.items[2] else { panic!("expected impl") };
+    assert_eq!(imp.trait_path.as_ref().map(|p| p.text()), Some("Net".to_owned()));
+    assert_eq!(imp.ty.text, "GoodNet");
+    assert_eq!(imp.items[1].self_param.map(|s| s.mode), Some(spock_syntax::ast::SelfMode::Borrow));
+    assert!(imp.items[2].is_spec);
+    assert_eq!(imp.items[3].self_param.map(|s| s.mode), Some(spock_syntax::ast::SelfMode::Move));
+
+    let formatted = spock_syntax::format(source).expect("formats");
+    assert!(formatted.contains("fn pending(&self) -> Int"), "{formatted}");
+    assert!(formatted.contains("spec fn in_flight(&self) -> Set<Int>"), "{formatted}");
+    assert!(formatted.contains("net: any Net"), "{formatted}");
+    assert_eq!(spock_syntax::format(&formatted).expect("idempotent"), formatted);
+}
+
+#[test]
+fn generic_types_structs_traits_impls_and_turbofish_parse_and_format() {
+    let source = "\
+type Result<T, E> =
+    | Ok(T)
+    | Err(E)
+
+trait Net<Node, Msg> {
+    action init() -> Self;
+    action send(self, to: Node, m: Msg) -> (Self, Result<Bool, Int>);
+}
+
+struct Bag<Node, Msg> {
+    flight: Set<(Node, Msg)>,
+}
+
+impl<Node, Msg> Net<Node, Msg> for Bag<Node, Msg> {
+    action init() -> Self { Bag::<Node, Msg> { flight: {} } }
+
+    action send(self, to: Node, m: Msg) -> (Self, Result<Bool, Int>) {
+        (Self { flight: self.flight | {(to, m)} }, Result::<Bool, Int>::Ok(true))
+    }
+}
+
+struct State {
+    net: any Net<Int, Bool>,
+}
+
+impl State {
+    action init() -> State {
+        let net = Net::<Int, Bool>::init();
+        State { net }
+    }
+}
+
+model pinned {
+    type Net<Int, Bool> = Bag<Int, Bool>;
+    init = State::init;
+    next = State::next;
+}
+";
+    let file = parse(source).expect("parses");
+    let Item::Type(ref ty) = file.items[0] else { panic!("expected type") };
+    assert_eq!(ty.type_params.len(), 2);
+    let Item::Trait(ref tr) = file.items[1] else { panic!("expected trait") };
+    assert_eq!(tr.type_params.len(), 2);
+    let Item::Struct(ref st) = file.items[2] else { panic!("expected struct") };
+    assert_eq!(st.type_params.len(), 2);
+    let Item::Impl(ref imp) = file.items[3] else { panic!("expected impl") };
+    assert_eq!(imp.type_params.len(), 2);
+    assert_eq!(imp.trait_args.len(), 2);
+    assert_eq!(imp.ty_args.len(), 2);
+
+    let formatted = spock_syntax::format(source).expect("formats");
+    assert!(formatted.contains("trait Net<Node, Msg>"), "{formatted}");
+    assert!(formatted.contains("impl<Node, Msg> Net<Node, Msg> for Bag<Node, Msg>"), "{formatted}");
+    assert!(formatted.contains("net: any Net<Int, Bool>"), "{formatted}");
+    assert!(formatted.contains("Net::<Int, Bool>::init()"), "{formatted}");
+    assert!(formatted.contains("Bag::<Node, Msg> { flight: {} }"), "{formatted}");
+    assert_eq!(spock_syntax::format(&formatted).expect("idempotent"), formatted);
+}
+
+#[test]
+fn rust_style_use_imports_parse_and_format() {
+    let source = "\
+use base::net;
+use base::net::Rpc;
+use base::net::Rpc as MyRpc;
+use base::net::{Rpc, GoodRpc as G};
+use base::net::*;
+use base::voting {
+    type Value = Int;
+    const N = 3;
+}
+";
+    let file = parse(source).expect("parses");
+    assert_eq!(file.items.len(), 6);
+    let formatted = spock_syntax::format(source).expect("formats");
+    assert!(formatted.contains("use base::net;"), "{formatted}");
+    assert!(formatted.contains("use base::net::Rpc;"), "{formatted}");
+    assert!(formatted.contains("use base::net::Rpc as MyRpc;"), "{formatted}");
+    assert!(formatted.contains("use base::net::{Rpc, GoodRpc as G};"), "{formatted}");
+    assert!(formatted.contains("use base::net::*;"), "{formatted}");
+    assert_eq!(spock_syntax::format(&formatted).expect("idempotent"), formatted);
+}
+
+#[test]
+fn actors_parse_and_format() {
+    let src = r#"type RM;
+
+type TMPhase =
+    | Collecting
+    | Committed
+    | Aborted
+
+type RMPhase =
+    | Working
+    | Prepared
+    | RMCommitted
+    | RMAborted
+
+struct TMState {
+    phase: TMPhase,
+    prepared: Set<RM>,
+}
+
+struct RMState {
+    phase: RMPhase,
+}
+
+actor TM(TMState) {
+    init() {
+        TMState { phase: Collecting, prepared: {} }
+    }
+
+    done(self) {
+        self.phase == Committed || self.phase == Aborted
+    }
+
+    action commit(self) {
+        require all rm: RM { rm in self.prepared };
+        send_all(RM, Commit);
+        TMState { ..self, phase: Committed }
+    }
+
+    loop(self) {
+        any {
+            receive {
+                Prepared(rm: RM) => TMState { ..self, prepared: self.prepared | {rm} },
+            },
+            self.commit(),
+        }
+    }
+}
+
+actor ResourceManager(RMState) {
+    init() {
+        RMState { phase: Working }
+    }
+
+    done(self) {
+        self.phase == RMCommitted || self.phase == RMAborted
+    }
+
+    loop(self) {
+        if self.phase == Working {
+            any {
+                {
+                    send(tm, Prepared(&self));
+                    RMState { phase: Prepared }
+                },
+                RMState { phase: RMAborted },
+            }
+        } else {
+            receive {
+                Commit => RMState { phase: RMCommitted },
+                Abort => RMState { phase: RMAborted },
+            }
+        }
+    }
+}
+"#;
+    let file = parse(src).expect("actor spec parses");
+    assert!(
+        file.items
+            .iter()
+            .any(|i| matches!(i, spock_syntax::ast::Item::Actor(a) if a.name.text == "TM"))
+    );
+    assert!(file.items.iter().any(
+        |i| matches!(i, spock_syntax::ast::Item::Actor(a) if a.name.text == "ResourceManager")
+    ));
+    let formatted = spock_syntax::format(src).expect("actor spec formats");
+    let reformatted = spock_syntax::format(&formatted).expect("format is idempotent");
+    assert_eq!(formatted, reformatted);
+    parse(&formatted).expect("formatted actor spec re-parses");
 }

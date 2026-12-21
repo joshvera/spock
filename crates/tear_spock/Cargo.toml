@@ -1,0 +1,18 @@
+[package]
+name = "tear_spock"
+description = "Tear deterministic simulation, model-based, and property-based testing bridge for spock trace conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["spock", "tear", "model-checking", "trace", "testing"]
+categories = ["development-tools::testing"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+spock_trace = { workspace = true }
+
+[dev-dependencies]
+quickcheck = { workspace = true }

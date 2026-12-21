@@ -29,13 +29,17 @@ pub(crate) struct Splitter<'a> {
     next: &'a AtomicU64,
     /// Units past this one aren't run: a problem was found in it.
     cut: &'a AtomicU64,
+    /// Number of workers sharing this splitter.
+    workers: u64,
     /// A loop with a choice inside is split only if it and the loops around it have this many
     /// iterations together, so that the units can be spread over the workers.
     min_units: u64,
     /// Split points reached so far.
     points: u64,
-    /// The unit this worker claimed and hasn't reached yet.
-    ticket: Option<u64>,
+    /// Next claimed unit this worker hasn't reached yet, and the exclusive end of its claimed
+    /// batch (`batch_next == batch_end` means no claimed units remain).
+    batch_next: u64,
+    batch_end: u64,
     stack: Vec<Entered>,
     /// The iterations entered inside the unit running, which are part of it.
     inside: u32,
@@ -49,12 +53,15 @@ pub(crate) struct Splitter<'a> {
 
 impl<'a> Splitter<'a> {
     pub fn new(next: &'a AtomicU64, cut: &'a AtomicU64, workers: usize) -> Self {
+        let workers = (workers as u64).max(1);
         Splitter {
             next,
             cut,
-            min_units: 64 * workers as u64,
+            workers,
+            min_units: 64 * workers,
             points: 0,
-            ticket: None,
+            batch_next: 0,
+            batch_end: 0,
             stack: Vec::new(),
             inside: 0,
             product: 1,
@@ -76,7 +83,10 @@ impl<'a> Splitter<'a> {
             self.stack.push(Entered::Through(n));
             return Enter::Run;
         }
-        let enter = self.claim();
+        // Leaf choices with many iterations claim contiguous batches of unit numbers to
+        // amortize atomic contention across workers while keeping exact per-unit ordering.
+        let batch = if nested { 1 } else { (n / (self.workers * 16)).clamp(1, 256) };
+        let enter = self.claim(batch);
         if matches!(enter, Enter::Run) {
             self.stack.push(Entered::Unit);
         }
@@ -99,7 +109,7 @@ impl<'a> Splitter<'a> {
     pub fn emit(&mut self) -> Result<u64, Enter> {
         if self.running.is_none() {
             // An emit outside any unit is a unit of its own.
-            match self.claim() {
+            match self.claim(1) {
                 Enter::Run => {}
                 other => return Err(other),
             }
@@ -120,17 +130,23 @@ impl<'a> Splitter<'a> {
     }
 
     /// The unit at this split point, if it's this worker's.
-    fn claim(&mut self) -> Enter {
+    fn claim(&mut self, batch: u64) -> Enter {
         let point = self.points;
         self.points += 1;
-        let ticket = *self.ticket.get_or_insert_with(|| self.next.fetch_add(1, Ordering::Relaxed));
+        if self.batch_next >= self.batch_end {
+            let batch = batch.max(1);
+            let start = self.next.fetch_add(batch, Ordering::Relaxed);
+            self.batch_next = start;
+            self.batch_end = start.saturating_add(batch);
+        }
+        let ticket = self.batch_next;
         if ticket > self.cut.load(Ordering::Relaxed) {
             return Enter::Stop;
         }
         if point < ticket {
             return Enter::Skip;
         }
-        self.ticket = None;
+        self.batch_next += 1;
         self.running = Some((point, 0));
         Enter::Run
     }

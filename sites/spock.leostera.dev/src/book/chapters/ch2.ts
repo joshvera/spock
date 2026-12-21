@@ -481,7 +481,7 @@ Self { ..self, light, presses: self.presses + 1 }`,
       q: ['Does `any { self.sip(), self.refill() }` flip a coin and pick one at random?'],
       a: [
         'No,',
-        '`any` means **nondeterminism**: the road genuinely forks into every enabled branch.',
+        '`any` means **nondeterminism**: every enabled branch produces a valid next state.',
       ],
     },
     {
@@ -511,6 +511,26 @@ Self { ..self, light, presses: self.presses + 1 }`,
         '`1`: `TeaTray { biscuit: Digestive, tea: 2 }`.',
         '`refill` is disabled because `3 < 3` is `false`, so only `sip` is open.',
       ],
+    },
+    {
+      kind: 'qa',
+      id: 'f40b',
+      q: [
+        'Remember `Desk` from Chapter 1 (`lamp: Lamp` where `Lamp = | Off | On(Level)` with `Level = 1..=3`, and `flips: 0..=4`). How do we write actions to switch `Desk` on at a given `level: Level`, and to switch it off again?',
+      ],
+      a: ['With `switch_on` (taking `level: Level` and guarding both `self.lamp == Off` and `self.flips < 4`) and `switch_off` (requiring `self.lamp != Off`):'],
+      aCode: {
+        look: 'editor',
+        text: `action switch_on(self, level: Level) -> Desk {
+    require self.lamp == Off && self.flips < 4;
+    Self { ..self, lamp: On(level), flips: self.flips + 1 }
+}
+
+action switch_off(self) -> Desk {
+    require self.lamp != Off;
+    Self { ..self, lamp: Off }
+}`,
+      },
     },
     {
       kind: 'qa',
@@ -688,10 +708,19 @@ action ada_enter(self) -> Pantry {
       kind: 'qa',
       id: 'f58',
       q: ['How do we fix the pantry so nobody can slip in between checking the lock and locking the door?'],
-      a: ['Fuse checking `!self.locked` and setting `locked: true` into **one** action:'],
+      a: [
+        'Replace `Saw` with `Waiting` (so `ada_wait` only marks Ada as ready, without peeking at the lock), and fuse checking `!self.locked` with setting `locked: true` into **one** `ada_enter` action:',
+      ],
       aCode: {
         look: 'editor',
-        text: `action ada_enter(self) -> Pantry {
+        text: `type PersonState = | Idle | Waiting | Inside
+
+action ada_wait(self) -> Pantry {
+    require self.ada == Idle;
+    Self { ..self, ada: Waiting }
+}
+
+action ada_enter(self) -> Pantry {
     require self.ada == Waiting && !self.locked;
     Self { ..self, ada: Inside, locked: true }
 }`,

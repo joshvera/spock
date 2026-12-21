@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsPackable>true</IsPackable>
+    <PackageId>Spock.Trace</PackageId>
+    <Version>0.15.0</Version>
+    <Authors>Leandro Ostera</Authors>
+    <Description>Shared .NET 8 core for spock trace conformance: NDJSON trace recorder, System.Diagnostics.ActivityListener and Microsoft.Extensions.Logging.ILogger bridges, rich failure diagnostics, and coverage tracking.</Description>
+    <PackageTags>spock;tla;formal-methods;trace-validation;testing;diagnostics;logging</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/leostera/spock</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/leostera/spock.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,795 @@
+{
+  "source": "https://tlaplus-leaderboard.julin.ai/real-specs/index.html",
+  "models": [
+    {
+      "model": "Bakery-Boulangerie/MCBakery",
+      "recorded": "pass",
+      "states": 655200
+    },
+    {
+      "model": "Bakery-Boulangerie/MCBoulanger",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "Chameneos/Chameneos",
+      "recorded": "pass",
+      "states": 34534
+    },
+    {
+      "model": "CheckpointCoordination/MCCheckpointCoordination",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "CheckpointCoordination/MCCheckpointCoordinationFailure",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "CigaretteSmokers/CigaretteSmokers",
+      "recorded": "pass",
+      "states": 6
+    },
+    {
+      "model": "CoffeeCan/CoffeeCan1000Beans",
+      "recorded": "pass",
+      "states": 501500
+    },
+    {
+      "model": "CoffeeCan/CoffeeCan100Beans",
+      "recorded": "pass",
+      "states": 5150
+    },
+    {
+      "model": "DieHard/DieHard",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "DieHard/MCDieHarder",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "DieHard/MCDieHardest",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "DiningPhilosophers/DiningPhilosophers",
+      "recorded": "pass",
+      "states": 58
+    },
+    {
+      "model": "DiningPhilosophers/DiningPhilosophersPCal",
+      "recorded": "pass",
+      "states": 67
+    },
+    {
+      "model": "DiningPhilosophers/DiningPhilosophers_anim",
+      "recorded": "pass",
+      "states": 58
+    },
+    {
+      "model": "Disruptor/MCDisruptor_MPMC",
+      "recorded": "pass",
+      "states": 112929
+    },
+    {
+      "model": "Disruptor/MCDisruptor_MPMC_liveliness",
+      "recorded": "pass",
+      "states": 14365
+    },
+    {
+      "model": "Disruptor/MCDisruptor_SPMC",
+      "recorded": "pass",
+      "states": 8496
+    },
+    {
+      "model": "FiniteMonotonic/MCDistributedReplicatedLog",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "FlashProtocol/MCFlashWithMutex",
+      "recorded": "pass",
+      "states": 2024
+    },
+    {
+      "model": "FlashProtocol/MCFlashWithMutexLive",
+      "recorded": "pass",
+      "states": 8096
+    },
+    {
+      "model": "GameOfLife/GameOfLife",
+      "recorded": "pass",
+      "states": 65536
+    },
+    {
+      "model": "GermanProtocol/MCGermanCMPWithMutex",
+      "recorded": "pass",
+      "states": 1107
+    },
+    {
+      "model": "GermanProtocol/MCGermanControl",
+      "recorded": "pass",
+      "states": 735
+    },
+    {
+      "model": "GermanProtocol/MCGermanData",
+      "recorded": "pass",
+      "states": 852
+    },
+    {
+      "model": "Huang/Huang",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "KeyValueStore/MCKVSSafetySmall",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "KeyValueStore/MCKVsnap",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "LearnProofs/MCFindHighest",
+      "recorded": "pass",
+      "states": 742
+    },
+    {
+      "model": "LeastCircularSubstring/MCLeastCircularSubstringMedium",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "LeastCircularSubstring/MCLeastCircularSubstringSmall",
+      "recorded": "pass",
+      "states": 8554
+    },
+    {
+      "model": "LoopInvariance/MCBinarySearch",
+      "recorded": "pass",
+      "states": 27953
+    },
+    {
+      "model": "LoopInvariance/MCQuicksort",
+      "recorded": "pass",
+      "states": 4548
+    },
+    {
+      "model": "Majority/MCMajority",
+      "recorded": "pass",
+      "states": 2733
+    },
+    {
+      "model": "MisraReachability/MCParReach",
+      "recorded": "pass",
+      "states": 393
+    },
+    {
+      "model": "MisraReachability/MCReachabilityTestAllGraphs",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "MisraReachability/MCReachabilityTestRandomGraphs",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "MissionariesAndCannibals/MissionariesAndCannibals",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "Moving_Cat_Puzzle/CatEvenBoxes",
+      "recorded": "pass",
+      "states": 48
+    },
+    {
+      "model": "Moving_Cat_Puzzle/CatOddBoxes",
+      "recorded": "pass",
+      "states": 30
+    },
+    {
+      "model": "MultiCarElevator/ElevatorLivenessMedium",
+      "recorded": "pass",
+      "states": 4122
+    },
+    {
+      "model": "MultiCarElevator/ElevatorSafetySmall",
+      "recorded": "pass",
+      "states": 4122
+    },
+    {
+      "model": "MultiPaxos-SMR/MultiPaxos_MC_small",
+      "recorded": "pass",
+      "states": 343796
+    },
+    {
+      "model": "N-Queens/Queens.toolbox/FourQueens/MC",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "N-Queens/QueensPluscal.toolbox/FourQueens/MC",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "NanoBlockchain/MCNanoMedium",
+      "recorded": "pass",
+      "states": 530587
+    },
+    {
+      "model": "NanoBlockchain/MCNanoSmall",
+      "recorded": "pass",
+      "states": 3003
+    },
+    {
+      "model": "Paxos/MCConsensus",
+      "recorded": "pass",
+      "states": 4
+    },
+    {
+      "model": "Paxos/MCPaxos",
+      "recorded": "pass",
+      "states": 25
+    },
+    {
+      "model": "Paxos/MCVoting",
+      "recorded": "pass",
+      "states": 77
+    },
+    {
+      "model": "PaxosHowToWinATuringAward/MCConsensus",
+      "recorded": "pass",
+      "states": 4
+    },
+    {
+      "model": "PaxosHowToWinATuringAward/MCPaxosSmall",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "PaxosHowToWinATuringAward/MCPaxosTiny",
+      "recorded": "pass",
+      "states": 3921
+    },
+    {
+      "model": "PaxosHowToWinATuringAward/MCVoting",
+      "recorded": "pass",
+      "states": 6752
+    },
+    {
+      "model": "Prisoners/Prisoners",
+      "recorded": "pass",
+      "states": 214
+    },
+    {
+      "model": "Prisoners_Single_Switch/Prisoner",
+      "recorded": "pass",
+      "states": 16
+    },
+    {
+      "model": "Prisoners_Single_Switch/PrisonerLightUnknown",
+      "recorded": "pass",
+      "states": 62
+    },
+    {
+      "model": "Prisoners_Single_Switch/PrisonerSolo",
+      "recorded": "pass",
+      "states": 2
+    },
+    {
+      "model": "Prisoners_Single_Switch/PrisonerSoloLightUnknown",
+      "recorded": "pass",
+      "states": 4
+    },
+    {
+      "model": "ReadersWriters/MC",
+      "recorded": "pass",
+      "states": 21527
+    },
+    {
+      "model": "SDP_Verification/SDP_Attack_New_Solution_Spec/MC",
+      "recorded": "pass",
+      "states": 2881
+    },
+    {
+      "model": "SDP_Verification/SDP_Attack_Spec/MC",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "SimplifiedFastPaxos/FastPaxos",
+      "recorded": "pass",
+      "states": 25617
+    },
+    {
+      "model": "SimplifiedFastPaxos/Paxos",
+      "recorded": "pass",
+      "states": 1207
+    },
+    {
+      "model": "SingleLaneBridge/MC",
+      "recorded": "pass",
+      "states": 3605
+    },
+    {
+      "model": "SlidingPuzzles/SlidingPuzzles",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "SlidingPuzzles/SlidingPuzzles_anim",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "SlushProtocol/SlushMedium",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "SlushProtocol/SlushSmall",
+      "recorded": "pass",
+      "states": 274678
+    },
+    {
+      "model": "SpanningTree/SpanTree",
+      "recorded": "pass",
+      "states": 1236
+    },
+    {
+      "model": "SpanningTree/SpanTreeRandom",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "SpanningTree/SpanTreeTest4Nodes",
+      "recorded": "pass",
+      "states": 3984
+    },
+    {
+      "model": "SpecificationRefinement/abstract",
+      "recorded": "pass",
+      "states": 4
+    },
+    {
+      "model": "SpecificationRefinement/bad",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "SpecificationRefinement/good",
+      "recorded": "pass",
+      "states": 9
+    },
+    {
+      "model": "SpecifyingSystems/AdvancedExamples/MCInnerSequential",
+      "recorded": "pass",
+      "states": 3528
+    },
+    {
+      "model": "SpecifyingSystems/AsynchronousInterface/AsynchInterface",
+      "recorded": "pass",
+      "states": 12
+    },
+    {
+      "model": "SpecifyingSystems/AsynchronousInterface/Channel",
+      "recorded": "pass",
+      "states": 12
+    },
+    {
+      "model": "SpecifyingSystems/AsynchronousInterface/PrintValues",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "SpecifyingSystems/CachingMemory/MCInternalMemory",
+      "recorded": "pass",
+      "states": 4408
+    },
+    {
+      "model": "SpecifyingSystems/CachingMemory/MCWriteThroughCache",
+      "recorded": "pass",
+      "states": 5196
+    },
+    {
+      "model": "SpecifyingSystems/FIFO/MCInnerFIFO",
+      "recorded": "pass",
+      "states": 3864
+    },
+    {
+      "model": "SpecifyingSystems/HourClock/HourClock",
+      "recorded": "pass",
+      "states": 12
+    },
+    {
+      "model": "SpecifyingSystems/HourClock/HourClock2",
+      "recorded": "pass",
+      "states": 12
+    },
+    {
+      "model": "SpecifyingSystems/Liveness/LiveHourClock",
+      "recorded": "pass",
+      "states": 12
+    },
+    {
+      "model": "SpecifyingSystems/Liveness/MCLiveInternalMemory",
+      "recorded": "pass",
+      "states": 4408
+    },
+    {
+      "model": "SpecifyingSystems/Liveness/MCLiveWriteThroughCache",
+      "recorded": "pass",
+      "states": 5196
+    },
+    {
+      "model": "SpecifyingSystems/RealTime/MCRealTimeHourClock",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "SpecifyingSystems/SimpleMath/SimpleMath",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "SpecifyingSystems/TLC/ABCorrectness",
+      "recorded": "pass",
+      "states": 20
+    },
+    {
+      "model": "SpecifyingSystems/TLC/MCAlternatingBit",
+      "recorded": "pass",
+      "states": 240
+    },
+    {
+      "model": "StaleViewShrink/StaleShrink",
+      "recorded": "pass",
+      "states": 16848
+    },
+    {
+      "model": "StaleViewShrink/StaleShrinkV3Cascade",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "StaleViewShrink/StaleShrinkV6TooShort",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "StaleViewShrink/StaleShrinkV6Wait2x",
+      "recorded": "pass",
+      "states": 43348
+    },
+    {
+      "model": "Stones/Stones",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "TLC/TestGraphs",
+      "recorded": "pass",
+      "states": 2590
+    },
+    {
+      "model": "TeachingConcurrency/Simple",
+      "recorded": "pass",
+      "states": 723
+    },
+    {
+      "model": "TeachingConcurrency/SimpleRegular",
+      "recorded": "pass",
+      "states": 277726
+    },
+    {
+      "model": "TransitiveClosure/TransitiveClosure",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "TwoPhase/MCTwoPhase",
+      "recorded": "pass",
+      "states": 4
+    },
+    {
+      "model": "YoYo/MCYoYoNoPruning",
+      "recorded": "pass",
+      "states": 60
+    },
+    {
+      "model": "YoYo/MCYoYoPruning",
+      "recorded": "pass",
+      "states": 102
+    },
+    {
+      "model": "YoYo/YoYoAllGraphs",
+      "recorded": "pass",
+      "states": 26731
+    },
+    {
+      "model": "acp/ACP_NB_TLC",
+      "recorded": "pass",
+      "states": 4284
+    },
+    {
+      "model": "acp/ACP_NB_WRONG_TLC",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "acp/ACP_SB_TLC",
+      "recorded": "pass",
+      "states": 54944
+    },
+    {
+      "model": "allocator/AllocatorImplementation",
+      "recorded": "pass",
+      "states": 17701
+    },
+    {
+      "model": "allocator/AllocatorRefinement",
+      "recorded": "pass",
+      "states": 1690
+    },
+    {
+      "model": "allocator/SchedulingAllocator",
+      "recorded": "pass",
+      "states": 1690
+    },
+    {
+      "model": "allocator/SimpleAllocator",
+      "recorded": "pass",
+      "states": 400
+    },
+    {
+      "model": "barriers/Barrier",
+      "recorded": "pass",
+      "states": 64
+    },
+    {
+      "model": "barriers/Barriers",
+      "recorded": "pass",
+      "states": 29279
+    },
+    {
+      "model": "bcastByz/bcastByz",
+      "recorded": "pass",
+      "states": 14424
+    },
+    {
+      "model": "bcastByz/bcastByzNoBcast",
+      "recorded": "pass",
+      "states": 45
+    },
+    {
+      "model": "braf/BufferedRandomAccessFile",
+      "recorded": "pass",
+      "states": 3316
+    },
+    {
+      "model": "btree/MCbtree",
+      "recorded": "pass",
+      "states": 374727
+    },
+    {
+      "model": "btree/kvstore",
+      "recorded": "pass",
+      "states": 2641
+    },
+    {
+      "model": "byihive/VoucherCancel",
+      "recorded": "pass",
+      "states": 4199
+    },
+    {
+      "model": "byihive/VoucherIssue",
+      "recorded": "pass",
+      "states": 4199
+    },
+    {
+      "model": "byihive/VoucherLifeCycle",
+      "recorded": "pass",
+      "states": 64
+    },
+    {
+      "model": "byihive/VoucherRedeem",
+      "recorded": "pass",
+      "states": 4199
+    },
+    {
+      "model": "byihive/VoucherTransfer",
+      "recorded": "pass",
+      "states": 4197
+    },
+    {
+      "model": "byzpaxos/Consensus",
+      "recorded": "pass",
+      "states": 4
+    },
+    {
+      "model": "byzpaxos/VoteProof",
+      "recorded": "pass",
+      "states": 6962
+    },
+    {
+      "model": "cf1s-folklore/cf1s_folklore",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "chang_roberts/MCChangRoberts",
+      "recorded": "pass",
+      "states": 137
+    },
+    {
+      "model": "dag-consensus/BlockDagTest",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "dag-consensus/TLCSailfish1",
+      "recorded": "pass",
+      "states": 109604
+    },
+    {
+      "model": "dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "echo/MCEcho",
+      "recorded": "pass",
+      "states": 75
+    },
+    {
+      "model": "ewd426/TokenRing",
+      "recorded": "pass",
+      "states": 46656
+    },
+    {
+      "model": "ewd687a/MCEWD687a",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "ewd840/EWD840",
+      "recorded": "pass",
+      "states": 302
+    },
+    {
+      "model": "ewd840/EWD840_json",
+      "recorded": "pass",
+      "states": 1566
+    },
+    {
+      "model": "ewd840/SyncTerminationDetection",
+      "recorded": "pass",
+      "states": 129
+    },
+    {
+      "model": "ewd998/AsyncTerminationDetection",
+      "recorded": "pass",
+      "states": 4097
+    },
+    {
+      "model": "ewd998/EWD998ChanID",
+      "recorded": "pass",
+      "states": 14
+    },
+    {
+      "model": "ewd998/EWD998PCal",
+      "recorded": "pass",
+      "states": 321370
+    },
+    {
+      "model": "glowingRaccoon/clean",
+      "recorded": "pass",
+      "states": 63
+    },
+    {
+      "model": "glowingRaccoon/product",
+      "recorded": "pass",
+      "states": 305
+    },
+    {
+      "model": "glowingRaccoon/stages",
+      "recorded": "pass",
+      "states": 83
+    },
+    {
+      "model": "lamport_mutex/MCLamportMutex",
+      "recorded": "pass",
+      "states": 724274
+    },
+    {
+      "model": "locks_auxiliary_vars/Lock",
+      "recorded": "pass",
+      "states": 12
+    },
+    {
+      "model": "locks_auxiliary_vars/LockHS",
+      "recorded": "pass",
+      "states": 28
+    },
+    {
+      "model": "locks_auxiliary_vars/Peterson",
+      "recorded": "pass",
+      "states": 42
+    },
+    {
+      "model": "nbacc_ray97/nbacc_ray97",
+      "recorded": "pass",
+      "states": 3016
+    },
+    {
+      "model": "nbacg_guer01/nbacg_guer01",
+      "recorded": "pass",
+      "states": 24922
+    },
+    {
+      "model": "spanning/MC_spanning",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "sums_even/MC_sums_even",
+      "recorded": "pass",
+      "states": null
+    },
+    {
+      "model": "tcp/MCtcp",
+      "recorded": "pass",
+      "states": 1182
+    },
+    {
+      "model": "tower_of_hanoi/Hanoi.toolbox/Model_1/MC",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "tower_of_hanoi/Hanoi_anim",
+      "recorded": "violation",
+      "states": null
+    },
+    {
+      "model": "transaction_commit/2PCwithBTM",
+      "recorded": "pass",
+      "states": 1245
+    },
+    {
+      "model": "transaction_commit/PaxosCommit",
+      "recorded": "pass",
+      "states": 1321761
+    },
+    {
+      "model": "transaction_commit/TCommit",
+      "recorded": "pass",
+      "states": 34
+    },
+    {
+      "model": "transaction_commit/TwoPhase",
+      "recorded": "pass",
+      "states": 288
+    }
+  ]
+}

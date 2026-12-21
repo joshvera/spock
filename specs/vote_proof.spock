@@ -53,9 +53,9 @@ impl State {
     // No value other than v has been or can be chosen in a ballot below b: TLA+'s SA[b].
     fn safe_at(self, b: Int, v: Value) -> Bool {
         b == 0
-            || any q in QUORUMS {
+            || exists q in QUORUMS {
                 all a in q { self.max_bal[a] >= b }
-                    && any c in -1..b {
+                    && exists c in -1..b {
                         (c != -1
                             ==> self.safe_at(c, v)
                                 && all a in q, w: Value { self.voted_for(a, c, w) ==> w == v })
@@ -91,11 +91,11 @@ impl State {
 
     // A quorum voted for v in ballot b.
     fn chosen_in(self, b: Int, v: Value) -> Bool {
-        any q in QUORUMS { all a in q { self.voted_for(a, b, v) } }
+        exists q in QUORUMS { all a in q { self.voted_for(a, b, v) } }
     }
 
     fn chosen(self) -> Set<Value> {
-        { v for v: Value if any b: Ballot { self.chosen_in(b, v) } }
+        { v for v: Value if exists b: Ballot { self.chosen_in(b, v) } }
     }
 
     // C: Consensus's chosen values are those chosen in a ballot.

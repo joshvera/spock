@@ -337,6 +337,9 @@ pub struct Options {
     /// Stop with an error once the states the run could be in, at one event, pass this.
     /// One million by default.
     pub max_states: usize,
+    /// At most this many steps of the model's `hidden` actions between two consecutive
+    /// events (`None` is unbounded).
+    pub max_hidden: Option<usize>,
 }
 ```
 
@@ -481,7 +484,9 @@ pub enum Select {
 `State` is the report's: an action, its arguments, and the fields. `spock trace` prints a
 divergence as an error at the line, then each miss's reason, then the matched behavior as
 `spock check` prints one, with `// line N` or `// hidden` on each state, so it reads back as
-a trace. It exits with 0 when a behavior matches, 14 when none does, and 150 on an error.
+a trace. It exits with 0 when a behavior matches, 12 or 13 when one does and an invariant
+or a property fails on it, 14 when none does, 16 when it matches but misses a coverage gate,
+and 150 on an error. A model's `expect` never grades a trace.
 Its `--json` report is RFD0003's "The trace report".
 
 ### The library
@@ -554,8 +559,10 @@ pub struct Rejected { pub line: Option<u32>, /* the reason */ }
   values of the types it reads them at, but `Event` is a public type, and `validate` and a
   session take any (the audit's P1-AG: such a value was looked up in the store as an entry
   it wasn't). An integer outside its range is still a state outside its types, the model's
-  to refuse. Behind that, the store panics on a word that names no entry, which a check
-  reports, instead of reading the memory its bits name.
+  to refuse. A negative integer at a `Nat` place, in a line, a nested value or an action's
+  argument, is refused when it is read, in a trace file and in a session's public events
+  alike ([RFD0018](RFD0018-natural-numbers.md)). Behind that, the store panics on a word
+  that names no entry, which a check reports, instead of reading the memory its bits name.
 
 ### Testing and validation
 

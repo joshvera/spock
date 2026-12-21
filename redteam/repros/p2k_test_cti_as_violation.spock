@@ -4,7 +4,8 @@
 // not a reachable violation. y_nonneg holds on every reachable state (0 <= x <= 3); prove's
 // counterexample to induction starts from x = -5. So spock test passes every, while check
 // says the concrete sibling two is ok (two expects that, and passes).
-// differential.py: P2 TEST-CTI-AS-VIOLATION.
+// differential.py: P2 TEST-CTI-AS-VIOLATION. `spock test` is removed; rerun with
+// `spock check FILE`, which grades `expect`: every fails as a CTI, exit 15.
 type Node;
 struct State { x: Int, y: Int, s: Set<Node> }
 impl State {

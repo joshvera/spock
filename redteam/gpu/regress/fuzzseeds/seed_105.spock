@@ -15,7 +15,7 @@ impl State {
     action a0(self) -> State {
         require (all x in self.f1 { (false ==> self.f2) });
         require ((all x in self.f1 { true }) || (self.f3 != 1));
-        Self { ..self, f1: (if (40000 == (self.f3 + 2)) { (if (any x in self.f1 { false }) { (if self.f2 { (if self.f2 { self.f1 } else { self.f1 }) } else { ({Yes(1), Yes(2)} & self.f1) }) } else { self.f1 }) } else { (if (false ==> self.f2) { (if self.f2 { (if self.f2 { self.f1 } else { self.f1 }) } else { self.f1 }) } else { (if self.f2 { {Yes(2)} } else { self.f1 }) }) }), f3: self.f3 }
+        Self { ..self, f1: (if (40000 == (self.f3 + 2)) { (if (exists x in self.f1 { false }) { (if self.f2 { (if self.f2 { self.f1 } else { self.f1 }) } else { ({Yes(1), Yes(2)} & self.f1) }) } else { self.f1 }) } else { (if (false ==> self.f2) { (if self.f2 { (if self.f2 { self.f1 } else { self.f1 }) } else { self.f1 }) } else { (if self.f2 { {Yes(2)} } else { self.f1 }) }) }), f3: self.f3 }
     }
     action a1(self) -> State {
         Self { ..self, f0: self.f0, f1: (if ((if self.f2 { 1 } else { self.f3 }) != 1000000) { (self.f1 | {self.f0}) } else { ({} | self.f1) }) }

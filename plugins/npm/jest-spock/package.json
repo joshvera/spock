@@ -1,0 +1,89 @@
+{
+  "name": "jest-spock",
+  "version": "0.15.0",
+  "description": "Jest matchers and lifecycle hooks for spock trace conformance (powered by spock-trace)",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/spock.git",
+    "directory": "plugins/npm/jest-spock"
+  },
+  "homepage": "https://github.com/leostera/spock#readme",
+  "bugs": {
+    "url": "https://github.com/leostera/spock/issues"
+  },
+  "keywords": [
+    "spock",
+    "jest",
+    "trace-validation",
+    "tla",
+    "formal-methods",
+    "testing"
+  ],
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./setup": {
+      "import": {
+        "types": "./dist/esm/setup.d.ts",
+        "default": "./dist/esm/setup.js"
+      },
+      "require": {
+        "types": "./dist/cjs/setup.d.ts",
+        "default": "./dist/cjs/setup.js"
+      }
+    },
+    "./dst": {
+      "import": {
+        "types": "./dist/esm/dst.d.ts",
+        "default": "./dist/esm/dst.js"
+      },
+      "require": {
+        "types": "./dist/cjs/dst.d.ts",
+        "default": "./dist/cjs/dst.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/write-pkg-types.mjs",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p tsconfig.esm.json --noEmit && tsc -p tsconfig.cjs.json --noEmit",
+    "test": "npm run build && jest --runInBand"
+  },
+  "dependencies": {
+    "spock-trace": "file:../spock-trace"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "jest": "^30.0.0",
+    "typescript": "^5.8.0"
+  },
+  "peerDependencies": {
+    "jest": ">=29.0.0"
+  },
+  "peerDependenciesMeta": {
+    "jest": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

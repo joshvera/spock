@@ -38,10 +38,13 @@ pub enum Item {
     Const(ConstItem),
     Type(TypeItem),
     Struct(StructItem),
+    Trait(TraitItem),
     Impl(ImplItem),
+    Actor(Box<ActorItem>),
     Fn(FnItem),
     Spec(SpecItem),
     Model(ModelItem),
+    Test(TestItem),
 }
 
 impl Item {
@@ -51,31 +54,102 @@ impl Item {
             Item::Const(i) => i.span,
             Item::Type(i) => i.span,
             Item::Struct(i) => i.span,
+            Item::Trait(i) => i.span,
             Item::Impl(i) => i.span,
+            Item::Actor(i) => i.span,
             Item::Fn(i) => i.span,
             Item::Spec(i) => i.span,
             Item::Model(i) => i.span,
+            Item::Test(i) => i.span,
         }
     }
 }
 
-/// `use consensus { type Value = Value; }` or `use paxos as small { const N = 1; }`: the items
-/// of another file of the same directory, named `consensus::X`, with the types and constants
-/// it leaves to a model given in terms of this file's.
+/// `use consensus { type Value = Value; }` or `use lib/paxos as small { const N = 1; }`: the
+/// What items a `use` brings into scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UseImports {
+    /// `use base::net;` or `use base::net::Rpc;` (resolved at load time to either a module
+    /// `base/net.spock` or an item `Rpc` from `base/net.spock`).
+    Path,
+    /// `use base::net::*;` — imports every top-level item from `base/net.spock`.
+    Glob,
+    /// `use base::net::{Rpc, GoodRpc as G};` — imports only the named items.
+    List(Vec<UseSelect>),
+}
+
+/// One item in a selective import list: `Rpc` or `GoodRpc as G`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UseSelect {
+    pub name: Ident,
+    pub alias: Option<Ident>,
+    pub span: Span,
+}
+
+impl UseSelect {
+    pub fn local_name(&self) -> &Ident {
+        self.alias.as_ref().unwrap_or(&self.name)
+    }
+}
+
+/// `use base::net;`, `use base::net::Rpc;`, `use base::net::{Rpc, GoodRpc};`, `use base::net::*;`,
+/// or `use voting { type Value = Value; }`: brings another file or selected items under the source
+/// root into scope (RFD0020).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UseItem {
-    /// The file, without `.spock`.
-    pub file: Ident,
-    /// `as small`, if written.
+    /// The `::`-separated path from the root, without `.spock`.
+    pub module: ModulePath,
+    /// `as small`, if written on a single-path `use`.
     pub alias: Option<Ident>,
+    /// What items this `use` brings into scope.
+    pub imports: UseImports,
     pub givens: Vec<Given>,
     pub span: Span,
 }
 
 impl UseItem {
-    /// The name the file's items are qualified with: the alias, or the file's name.
+    /// The local name bound by a single-path `use`: the alias, or the last segment
+    /// (`a` for `use lib::a;`, `Rpc` for `use base::net::Rpc;`).
     pub fn name(&self) -> &Ident {
-        self.alias.as_ref().unwrap_or(&self.file)
+        self.alias.as_ref().unwrap_or(&self.module.file)
+    }
+}
+
+/// `consensus` or `lib::paxos`: identifiers separated by `::`, naming `lib/paxos.spock` under
+/// the source root (or an item inside its parent module). The grammar has no way to write `..`
+/// or a leading `/` or `::`, so a module path never leaves the root lexically (RFD0020).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModulePath {
+    /// The leading segments, outermost first: `lib` of `lib::paxos`.
+    pub dirs: Vec<Ident>,
+    /// The last segment: `paxos` of `lib::paxos`.
+    pub file: Ident,
+    pub span: Span,
+}
+
+impl ModulePath {
+    /// The segments, outermost first, the last segment last.
+    pub fn segments(&self) -> impl Iterator<Item = &Ident> {
+        self.dirs.iter().chain(std::iter::once(&self.file))
+    }
+
+    /// The path without its last segment (`base::net` for `base::net::Rpc`), if it has at least
+    /// two segments.
+    pub fn parent(&self) -> Option<ModulePath> {
+        let mut dirs = self.dirs.clone();
+        let file = dirs.pop()?;
+        let span = dirs.first().map_or(file.span, |first| first.span.to(file.span));
+        Some(ModulePath { dirs, file, span })
+    }
+
+    /// The path as written: `lib::paxos`.
+    pub fn text(&self) -> String {
+        self.segments().map(|s| s.text.as_str()).collect::<Vec<_>>().join("::")
+    }
+
+    /// The relative filesystem stem: `lib/paxos`.
+    pub fn file_stem(&self) -> String {
+        self.segments().map(|s| s.text.as_str()).collect::<Vec<_>>().join("/")
     }
 }
 
@@ -110,6 +184,7 @@ pub struct ConstItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeItem {
     pub name: Ident,
+    pub type_params: Vec<Ident>,
     pub def: TypeDef,
     pub span: Span,
 }
@@ -143,6 +218,7 @@ pub enum Payload {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructItem {
     pub name: Ident,
+    pub type_params: Vec<Ident>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -154,9 +230,48 @@ pub struct FieldDecl {
     pub span: Span,
 }
 
+/// `trait Net<Node, Msg> { action init() -> Self; action send(self, m: Msg) -> (Self, Sent); }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitItem {
+    pub name: Ident,
+    pub type_params: Vec<Ident>,
+    pub items: Vec<TraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitMethod {
+    pub is_spec: bool,
+    pub kind: FnKind,
+    pub name: Ident,
+    pub self_param: Option<SelfParam>,
+    pub params: Vec<Param>,
+    pub ret: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfMode {
+    /// `self`: consumes/moves the receiver (linear on `any Trait` values).
+    Move,
+    /// `&self`: read-only borrow (does not consume `any Trait` values).
+    Borrow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfParam {
+    pub mode: SelfMode,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImplItem {
+    pub type_params: Vec<Ident>,
+    /// `impl<T> Trait<T> for Type<T> { .. }`, if implementing a trait.
+    pub trait_path: Option<Path>,
+    pub trait_args: Vec<TypeExpr>,
     pub ty: Ident,
+    pub ty_args: Vec<TypeExpr>,
     pub items: Vec<FnItem>,
     pub span: Span,
 }
@@ -167,13 +282,40 @@ pub enum FnKind {
     Action,
 }
 
+/// Whether a closure was written with canonical `fn(...) { ... }` syntax or legacy `|...|`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosureStyle {
+    Fn,
+    Pipe,
+}
+
+/// A closure parameter: `x`, `x: T`, `(a, b)`, or `State { x, .. }: State`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosureParam {
+    pub pattern: Pattern,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+impl ClosureParam {
+    /// If this parameter is a simple identifier `x`, returns that identifier.
+    pub fn as_ident(&self) -> Option<&Ident> {
+        match &self.pattern.kind {
+            PatternKind::Path(p) if p.segments.len() == 1 => Some(&p.segments[0]),
+            _ => None,
+        }
+    }
+}
+
 /// `fn f(self, x: T) -> R { .. }` or `action a(self, x: T) -> State { .. }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnItem {
+    pub is_spec: bool,
     pub kind: FnKind,
     pub name: Ident,
-    /// Where `self` is written, if it is.
-    pub self_param: Option<Span>,
+    pub type_params: Vec<Ident>,
+    /// Where `self` or `&self` is written, if it is.
+    pub self_param: Option<SelfParam>,
     pub params: Vec<Param>,
     pub ret: TypeExpr,
     pub body: Block,
@@ -200,6 +342,8 @@ pub struct ModelItem {
 pub enum ModelEntry {
     /// `type Proc = {a, b};`.
     Atoms { ty: Ident, atoms: Vec<Ident>, span: Span },
+    /// `type Net = GoodNet;` or `type Net<Node, Msg> = Bag<Node, Msg>;`: pin a trait implementation.
+    Type { ty: Path, ty_args: Vec<TypeExpr>, target: TypeExpr, span: Span },
     /// `const N = 3;`.
     Const { name: Ident, value: Expr, span: Span },
     /// `init = State::init;`, `invariants = [..];`, `deadlock = false;`.
@@ -219,6 +363,46 @@ pub struct Refinement {
     pub span: Span,
 }
 
+/// `test name { .. }` or `test name { ..base; .. }`: a simulation or model-driven test binding a
+/// model to an implementation entry point and runtime driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestItem {
+    pub name: Ident,
+    pub base: Option<Ident>,
+    pub entries: Vec<TestEntry>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestEntry {
+    pub key: Ident,
+    pub value: TestValue,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestValue {
+    Str(String, Span),
+    Int(i64, Span),
+    Bool(bool, Span),
+    Path(Path),
+    Call { callee: Ident, arg: Path, span: Span },
+    Map { entries: Vec<(Ident, TestValue)>, span: Span },
+    List { items: Vec<TestValue>, span: Span },
+}
+
+impl TestValue {
+    pub fn span(&self) -> Span {
+        match self {
+            TestValue::Str(_, s) | TestValue::Int(_, s) | TestValue::Bool(_, s) => *s,
+            TestValue::Path(p) => p.span,
+            TestValue::Call { span, .. }
+            | TestValue::Map { span, .. }
+            | TestValue::List { span, .. } => *span,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeExpr {
     pub kind: TypeExprKind,
@@ -229,10 +413,14 @@ pub struct TypeExpr {
 pub enum TypeExprKind {
     /// `Int`, `Proc`, `Set<T>`, `Map<K, V>`.
     Path(Path, Vec<TypeExpr>),
+    /// `any Net` or `any Net<Node, Msg>`: an opaque value implementing a trait.
+    AnyTrait(Path, Vec<TypeExpr>),
     /// `(A, B)`.
     Tuple(Vec<TypeExpr>),
     /// `lo..hi` or `lo..=hi`.
     Range { lo: Box<Expr>, hi: Box<Expr>, inclusive: bool },
+    /// `fn(A, B) -> C`: a first-class defunctionalized function type.
+    Fn { params: Vec<TypeExpr>, ret: Box<TypeExpr> },
 }
 
 /// `{ statements; tail }`.
@@ -240,6 +428,46 @@ pub enum TypeExprKind {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub tail: Box<Expr>,
+    pub span: Span,
+}
+
+/// `actor Room(RoomState) { init() { .. } done(self) { .. } loop(self) { .. } }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorItem {
+    pub name: Ident,
+    pub state: TypeExpr,
+    pub init: Option<ActorHook>,
+    pub done: Option<ActorHook>,
+    pub loop_body: Option<ActorHook>,
+    pub methods: Vec<FnItem>,
+    pub span: Span,
+}
+
+/// A lifecycle hook inside an `actor`: `init() { .. }`, `done(self) { .. }`, or `loop(self) { .. }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorHook {
+    pub name: Ident,
+    pub has_self: bool,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// One parameter in a `receive` arm: `rm: RM` or `rm`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveParam {
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+/// One arm of `receive { Variant(x: T, ..) [if guard] => body }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveArm {
+    pub name: Ident,
+    pub params: Vec<ReceiveParam>,
+    pub guard: Option<Expr>,
+    pub body: Expr,
     pub span: Span,
 }
 
@@ -252,6 +480,10 @@ pub enum Stmt {
     /// `require let pattern = value;`: a guard that `value` matches `pattern`, binding its
     /// names for the rest of the block.
     RequireLet { pattern: Pattern, value: Expr, span: Span },
+    /// `send(target, msg);`: enqueue `msg` into `target`'s mailbox (inside an `actor`).
+    Send { target: Expr, msg: Expr, span: Span },
+    /// `send_all(targets, msg);`: broadcast `msg` to all targets in a type or set (inside an `actor`).
+    SendAll { targets: Expr, msg: Expr, span: Span },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,9 +497,24 @@ pub enum ExprKind {
     Bool(bool),
     Int(i64),
     BitVec(String),
+    Float(String),
+    Char(char),
+    Str(String),
     /// A name: a local, a constant, a function, a constructor, `State::init`.
     Path(Path),
+    /// A turbofish path: `Net::<Node, Msg>::init` or `Result::<Int, Err>::Ok`.
+    GenericPath {
+        path: Path,
+        type_args: Vec<TypeExpr>,
+        member: Option<Ident>,
+    },
     SelfValue,
+    /// `&self`: the current actor's own PID/address inside an `actor` block.
+    SelfPid,
+    /// `receive { Variant(x: T, ..) [if guard] => body, .. }` inside an `actor` block.
+    Receive {
+        arms: Vec<ReceiveArm>,
+    },
     /// `_`: a value a trace doesn't know (RFD0008). A spec has no use for it.
     Hole,
     /// `(a, b)`.
@@ -290,10 +537,11 @@ pub enum ExprKind {
     },
     /// `[a, b]`.
     Seq(Vec<Expr>),
-    /// `S { f: e, g, ..base }`, a struct or a constructor with named fields. A field without a
-    /// value is the local of the same name.
+    /// `S { f: e, g, ..base }` or `S::<T> { .. }`, a struct or a constructor with named fields.
+    /// A field without a value is the local of the same name.
     Struct {
         path: Path,
+        type_args: Vec<TypeExpr>,
         fields: Vec<(Ident, Option<Expr>)>,
         base: Option<Box<Expr>>,
     },
@@ -352,25 +600,34 @@ pub enum ExprKind {
         changes: u32,
         body: Block,
     },
-    /// `all binders { body }`, `any binders { body }`, `choose binder { body }`.
+    /// `all binders { body }`, `exists binders { body }`, `choose binder { body }`.
     Quant {
         quant: Quant,
         binders: Vec<Binder>,
         body: Block,
     },
-    /// `any { a, b }`: every branch's successors.
-    AnyOf(Vec<Expr>),
+    /// `any { a, b }`, `any x: X { a(x), b(x) }` or `any x: X { let y = f(x); step }`: a
+    /// nondeterministic choice of steps, for every binding of the binders (none in the first
+    /// form) and every arm, all from the same state.
+    Any {
+        binders: Vec<Binder>,
+        body: AnyBody,
+    },
     /// `random x in set { state }`: one draw with a pure outcome per element.
     Random {
         name: Ident,
         set: Box<Expr>,
         outcome: Block,
     },
-    /// `|s: State, t: State| body`.
+    /// `fn(x: Int) -> Int { body }` (or legacy `|s: State| body`, migrated by `spock fmt`).
     Closure {
-        params: Vec<Param>,
+        style: ClosureStyle,
+        params: Vec<ClosureParam>,
+        ret: Option<TypeExpr>,
         body: Box<Expr>,
     },
+    /// `expr?`: propagates `Err(e)` / `None` from `Result` or `Option`.
+    Try(Box<Expr>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,10 +636,22 @@ pub struct Arg {
     pub value: Expr,
 }
 
+/// What an `any` chooses between, inside its braces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnyBody {
+    /// `a, b`: each arm is a step, or a block `{ ..; step }` of its own. An `any` without
+    /// binders always has arms, at least one.
+    Arms(Vec<Expr>),
+    /// `let y = f(x); step`, or a single step: the braces are the block's. Only an `any` with
+    /// binders has one.
+    Block(Block),
+}
+
+/// A Boolean quantifier, or `choose`. Nondeterministic choice is [`ExprKind::Any`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quant {
     All,
-    Any,
+    Exists,
     Choose,
 }
 
@@ -420,6 +689,7 @@ pub enum PathStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arm {
     pub pattern: Pattern,
+    pub guard: Option<Expr>,
     pub body: Expr,
     pub span: Span,
 }
@@ -437,6 +707,9 @@ pub enum PatternKind {
     Path(Path),
     Int(i64),
     BitVec(String),
+    Float(String),
+    Char(char),
+    Str(String),
     Bool(bool),
     /// `Some(p)`.
     Positional(Path, Vec<Pattern>),
@@ -538,6 +811,14 @@ fn push_block(work: &mut Vec<DropNode>, mut block: Block) {
                 push_pattern(work, pattern);
                 push_expr(work, value);
             }
+            Stmt::Send { target, msg, .. } => {
+                push_expr(work, target);
+                push_expr(work, msg);
+            }
+            Stmt::SendAll { targets, msg, .. } => {
+                push_expr(work, targets);
+                push_expr(work, msg);
+            }
         }
     }
     push_expr(work, *block.tail);
@@ -580,11 +861,35 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
         | ExprKind::Path(_)
         | ExprKind::SelfValue
+        | ExprKind::SelfPid
         | ExprKind::Hole => {}
-        ExprKind::Tuple(v) | ExprKind::Set(v) | ExprKind::Seq(v) | ExprKind::AnyOf(v) => {
+        ExprKind::Receive { arms } => {
+            for arm in arms {
+                for p in arm.params {
+                    if let Some(ty) = p.ty {
+                        push_type(work, ty);
+                    }
+                }
+                if let Some(g) = arm.guard {
+                    push_expr(work, g);
+                }
+                push_expr(work, arm.body);
+            }
+        }
+        ExprKind::Tuple(v) | ExprKind::Set(v) | ExprKind::Seq(v) => {
             push_exprs(work, v);
+        }
+        ExprKind::Any { binders, body } => {
+            push_binders(work, binders);
+            match body {
+                AnyBody::Arms(arms) => push_exprs(work, arms),
+                AnyBody::Block(block) => push_block(work, block),
+            }
         }
         ExprKind::SetOf { value, binders, filter } => {
             push_expr(work, *value);
@@ -602,7 +907,15 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
             push_expr(work, *value);
             push_binders(work, binders);
         }
-        ExprKind::Struct { fields, base, .. } => {
+        ExprKind::GenericPath { type_args, .. } => {
+            for t in type_args {
+                push_type(work, t);
+            }
+        }
+        ExprKind::Struct { type_args, fields, base, .. } => {
+            for t in type_args {
+                push_type(work, t);
+            }
             for (_, v) in fields {
                 if let Some(e) = v {
                     push_expr(work, e);
@@ -616,7 +929,8 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
         }
         ExprKind::Field { base, .. }
         | ExprKind::Component { base, .. }
-        | ExprKind::Unary { operand: base, .. } => push_expr(work, *base),
+        | ExprKind::Unary { operand: base, .. }
+        | ExprKind::Try(base) => push_expr(work, *base),
         ExprKind::Index { base: a, index: b }
         | ExprKind::Binary { lhs: a, rhs: b, .. }
         | ExprKind::Range { lo: a, hi: b, .. } => {
@@ -632,6 +946,7 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
             push_expr(work, *scrutinee);
             for arm in arms {
                 push_pattern(work, arm.pattern);
+                push_opt_expr(work, arm.guard.map(Box::new));
                 push_expr(work, arm.body);
             }
         }
@@ -644,9 +959,15 @@ fn drain_expr(work: &mut Vec<DropNode>, kind: ExprKind) {
             push_binders(work, binders);
             push_block(work, body);
         }
-        ExprKind::Closure { params, body } => {
+        ExprKind::Closure { params, ret, body, .. } => {
             for p in params {
-                push_type(work, p.ty);
+                push_pattern(work, p.pattern);
+                if let Some(ty) = p.ty {
+                    push_type(work, ty);
+                }
+            }
+            if let Some(r) = ret {
+                push_type(work, r);
             }
             push_expr(work, *body);
         }
@@ -659,7 +980,9 @@ fn drop_iter(first: DropNode) {
         match node {
             DropNode::Expr(kind) => drain_expr(&mut work, kind),
             DropNode::Type(kind) => match kind {
-                TypeExprKind::Path(_, args) | TypeExprKind::Tuple(args) => {
+                TypeExprKind::Path(_, args)
+                | TypeExprKind::AnyTrait(_, args)
+                | TypeExprKind::Tuple(args) => {
                     for t in args {
                         push_type(&mut work, t);
                     }
@@ -668,12 +991,21 @@ fn drop_iter(first: DropNode) {
                     push_expr(&mut work, *lo);
                     push_expr(&mut work, *hi);
                 }
+                TypeExprKind::Fn { params, ret } => {
+                    for t in params {
+                        push_type(&mut work, t);
+                    }
+                    push_type(&mut work, *ret);
+                }
             },
             DropNode::Pattern(kind) => match kind {
                 PatternKind::Wild
                 | PatternKind::Path(_)
                 | PatternKind::Int(_)
                 | PatternKind::BitVec(_)
+                | PatternKind::Float(_)
+                | PatternKind::Char(_)
+                | PatternKind::Str(_)
                 | PatternKind::Bool(_) => {}
                 PatternKind::Positional(_, pats)
                 | PatternKind::Tuple(pats)
@@ -701,8 +1033,12 @@ impl Drop for Expr {
             ExprKind::Bool(_)
                 | ExprKind::Int(_)
                 | ExprKind::BitVec(_)
+                | ExprKind::Float(_)
+                | ExprKind::Char(_)
+                | ExprKind::Str(_)
                 | ExprKind::Path(_)
                 | ExprKind::SelfValue
+                | ExprKind::SelfPid
                 | ExprKind::Hole
         ) {
             drop_iter(DropNode::Expr(std::mem::replace(&mut self.kind, ExprKind::SelfValue)));
@@ -714,6 +1050,7 @@ impl Drop for TypeExpr {
     fn drop(&mut self) {
         match &self.kind {
             TypeExprKind::Path(_, args) if args.is_empty() => {}
+            TypeExprKind::AnyTrait(_, args) if args.is_empty() => {}
             TypeExprKind::Tuple(items) if items.is_empty() => {}
             _ => {
                 drop_iter(DropNode::Type(std::mem::replace(
@@ -733,6 +1070,9 @@ impl Drop for Pattern {
                 | PatternKind::Path(_)
                 | PatternKind::Int(_)
                 | PatternKind::BitVec(_)
+                | PatternKind::Float(_)
+                | PatternKind::Char(_)
+                | PatternKind::Str(_)
                 | PatternKind::Bool(_)
         ) {
             drop_iter(DropNode::Pattern(std::mem::replace(&mut self.kind, PatternKind::Wild)));

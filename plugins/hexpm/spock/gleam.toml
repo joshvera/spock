@@ -1,0 +1,5 @@
+name = "spock"
+version = "0.17.0"
+description = "BEAM core for spock trace conformance"
+licences = ["MIT"]
+target = "erlang"

@@ -5,19 +5,19 @@ struct State { x: 0..=3, k: 0..=3 }
 impl State {
     action init() -> State { State { x: 0, k: 0 } }
     action step_q_add_wrap(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_add_wrap(self) -> Bool { !(any i in 0..=65535 { i + 2147483600 == -2147418113 }) }
+    fn inv_q_add_wrap(self) -> Bool { !(exists i in 0..=65535 { i + 2147483600 == -2147418113 }) }
     action step_q_all_err_first(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
     fn inv_q_all_err_first(self) -> Bool { self.x < 2 || (all i in 0..=99 { i != 70 && 10 / (i - 30) >= -10 }) }
     action step_q_all_state_false(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
     fn inv_q_all_state_false(self) -> Bool { self.x < 2 || (all i in 0..=99 { i != 77 }) }
     action step_q_any_err_first(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_any_err_first(self) -> Bool { self.x < 2 || (any i in 0..=99 { 10 / (i - 30) == 5 }) }
+    fn inv_q_any_err_first(self) -> Bool { self.x < 2 || (exists i in 0..=99 { 10 / (i - 30) == 5 }) }
     action step_q_any_err_state(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_any_err_state(self) -> Bool { self.x < 2 || (any i in 0..=99 { 10 / (i - 30 - self.x) == 5 || i == 95 }) }
+    fn inv_q_any_err_state(self) -> Bool { self.x < 2 || (exists i in 0..=99 { 10 / (i - 30 - self.x) == 5 || i == 95 }) }
     action step_q_any_state(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_any_state(self) -> Bool { any i in 0..=99 { i == self.x + 60 || 10 / (i - 90) > 100 } }
+    fn inv_q_any_state(self) -> Bool { exists i in 0..=99 { i == self.x + 60 || 10 / (i - 90) > 100 } }
     action step_q_any_stop_before_err(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_any_stop_before_err(self) -> Bool { any i in 0..=99 { i == 70 || 10 / (i - 80) > 100 } }
+    fn inv_q_any_stop_before_err(self) -> Bool { exists i in 0..=99 { i == 70 || 10 / (i - 80) > 100 } }
     action step_q_b64(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
     fn inv_q_b64(self) -> Bool { self.x < 2 || (all i in 0..=63 { i != 63 }) }
     action step_q_b65(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
@@ -29,25 +29,25 @@ impl State {
     action step_q_empty(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
     fn inv_q_empty(self) -> Bool { all i in 100..=0 { false } }
     action step_q_empty_any(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_empty_any(self) -> Bool { self.x < 2 || (any i in 200..100 { true }) }
+    fn inv_q_empty_any(self) -> Bool { self.x < 2 || (exists i in 200..100 { true }) }
     action step_q_excl(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_excl(self) -> Bool { self.x < 2 || !(any i in 0..100 { i == 100 }) && (any i in 0..100 { i == 99 }) && false }
+    fn inv_q_excl(self) -> Bool { self.x < 2 || !(exists i in 0..100 { i == 100 }) && (exists i in 0..100 { i == 99 }) && false }
     action step_q_i32max(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
     fn inv_q_i32max(self) -> Bool { all i in 2147483547..=2147483647 { i > 0 } }
     action step_q_i32max_any(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_i32max_any(self) -> Bool { self.x < 2 || !(any i in 2147483547..=2147483647 { i == 2147483647 }) }
+    fn inv_q_i32max_any(self) -> Bool { self.x < 2 || !(exists i in 2147483547..=2147483647 { i == 2147483647 }) }
     action step_q_mul_i64(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_mul_i64(self) -> Bool { self.x < 2 || !(any i in 0..=65535 { i * i == 4294836225 }) }
+    fn inv_q_mul_i64(self) -> Bool { self.x < 2 || !(exists i in 0..=65535 { i * i == 4294836225 }) }
     action step_q_mul_neg_wrap(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_mul_neg_wrap(self) -> Bool { !(any i in -65535..=-100 { i * i == -131071 }) }
+    fn inv_q_mul_neg_wrap(self) -> Bool { !(exists i in -65535..=-100 { i * i == -131071 }) }
     action step_q_mul_wrap(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_mul_wrap(self) -> Bool { !(any i in 0..=65535 { i * i == -131071 }) }
+    fn inv_q_mul_wrap(self) -> Bool { !(exists i in 0..=65535 { i * i == -131071 }) }
     action step_q_neg(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
     fn inv_q_neg(self) -> Bool { self.x < 2 || (all i in -100..=-1 { i != -1 }) }
     action step_q_nested(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
     fn inv_q_nested(self) -> Bool { self.x < 2 || !(all i in 0..=299 { all j in 0..=299 { i + j <= 597 } }) }
     action step_q_with_x(self) -> State { require self.x < 2; Self { ..self, x: self.x + 1 } }
-    fn inv_q_with_x(self) -> Bool { any i in 0..=99 { i * self.x == 98 } || self.x != 2 }
+    fn inv_q_with_x(self) -> Bool { exists i in 0..=99 { i * self.x == 98 } || self.x != 2 }
 }
 
 model q_add_wrap { init = State::init; next = State::step_q_add_wrap; invariants = [State::inv_q_add_wrap]; deadlock = false; }

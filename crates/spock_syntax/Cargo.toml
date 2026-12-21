@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 annotate-snippets = { workspace = true }
 logos = { workspace = true }
+pretty = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 stacker = { workspace = true }

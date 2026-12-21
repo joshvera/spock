@@ -12,22 +12,22 @@ impl State {
     action init() -> State { State { f0: false, f1: true } }
     action a0(self, n: Node) -> State {
         require ((-1 + -1) >= 1000001);
-        require (any n: Node { (all n: Node { self.f1 }) });
-        let v = (all n: Node { (any n: Node { true }) });
+        require (exists n: Node { (all n: Node { self.f1 }) });
+        let v = (all n: Node { (exists n: Node { true }) });
         Self { ..self, f1: (all n: Node { (all n: Node { !self.f0 }) }) }
     }
     action a1(self, n: Node) -> State {
-        require ((any n: Node { false }) && (any n: Node { true }));
+        require ((exists n: Node { false }) && (exists n: Node { true }));
         require (all n: Node { (false ==> true) });
         Self { ..self, f0: self.f1 }
     }
     action a2(self) -> State {
         require (all n: Node { (all n: Node { true }) });
         let v = self.f1;
-        Self { ..self, f1: (any n: Node { (any n: Node { (any n: Node { false }) }) }) }
+        Self { ..self, f1: (exists n: Node { (exists n: Node { (exists n: Node { false }) }) }) }
     }
     action next(self) -> State { any { any n: Node { self.a0(n) }, any n: Node { self.a1(n) }, self.a2() } }
-    fn inv0(self) -> Bool { ((any n: Node { (1 < 0) }) ==> ((2 % 0) != (2 * 2))) }
+    fn inv0(self) -> Bool { ((exists n: Node { (1 < 0) }) ==> ((2 % 0) != (2 * 2))) }
     fn sp0(self, next: State) -> Bool { (next == self) || (self.f1) }
     fn c0(self) -> Bool { ((0 - -1) <= 1) }
 }

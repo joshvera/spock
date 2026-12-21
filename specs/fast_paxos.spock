@@ -82,7 +82,7 @@ fn votes(p2b: Set<P2b>, b: Int, q: Set<Replica>) -> Set<P2b> {
 }
 
 fn all_voted(ms: Set<P2b>, q: Set<Replica>) -> Bool {
-    all a in q { any m in ms { m.acceptor == a } }
+    all a in q { exists m in ms { m.acceptor == a } }
 }
 
 fn is_majority_value(ms: Set<P2b>, v: Value) -> Bool {
@@ -143,7 +143,7 @@ impl State {
             let vs = { m.value for m in ms };
             require all_voted(ms, q);
             require 1 < vs.len();
-            require if any w in vs { is_majority_value(ms, w) } {
+            require if exists w in vs { is_majority_value(ms, w) } {
                 is_majority_value(ms, v)
             } else {
                 v in vs
@@ -197,7 +197,7 @@ impl State {
 
     fn nontriviality(self) -> Bool {
         self.decision == None
-            || any m in self.p2b { Some(m.value) == self.decision && m.ballot in FAST_BALLOTS }
+            || exists m in self.p2b { Some(m.value) == self.decision && m.ballot in FAST_BALLOTS }
     }
 
     // Once made, the decision doesn't change.

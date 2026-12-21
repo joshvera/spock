@@ -1,0 +1,125 @@
+// Self-hosted Deterministic Simulation Test specification for `spock_cache` (`CacheDir` + `Store`).
+// Verifies BLAKE3 integrity, crash-resilience, bit-rot rejection, `ENOSPC`/torn-write recovery,
+// NTP wall-clock jumps, and mid-run host snapshots inside `spock-dst-wasm`.
+
+struct CacheDst {
+    sound: Bool,
+    faults_active: Bool,
+    healed: Bool,
+    corrupt_reads_rejected: Int,
+    writes_attempted: Int,
+    snapshots_verified: Int,
+}
+
+impl CacheDst {
+    action init() -> CacheDst {
+        CacheDst {
+            sound: true,
+            faults_active: false,
+            healed: true,
+            corrupt_reads_rejected: 0,
+            writes_attempted: 0,
+            snapshots_verified: 0,
+        }
+    }
+
+    action write_entry(self, key: Int) -> CacheDst {
+        require key >= 0 && key <= 3;
+        CacheDst {
+            ..self,
+            sound: true,
+            writes_attempted: self.writes_attempted + 1,
+        }
+    }
+
+    action read_entry(self, key: Int) -> CacheDst {
+        require key >= 0 && key <= 3;
+        CacheDst {
+            ..self,
+            sound: true,
+        }
+    }
+
+    action inject_fault(self, kind: Int) -> CacheDst {
+        require kind >= 0 && kind <= 6;
+        any r in self.corrupt_reads_rejected..=(self.corrupt_reads_rejected + 1) {
+            CacheDst {
+                ..self,
+                sound: true,
+                faults_active: true,
+                corrupt_reads_rejected: r,
+            }
+        }
+    }
+
+    action heal_and_verify(self) -> CacheDst {
+        CacheDst {
+            ..self,
+            sound: true,
+            faults_active: false,
+            healed: true,
+            writes_attempted: self.writes_attempted + 1,
+        }
+    }
+
+    action snapshot_branch(self) -> CacheDst {
+        any r in self.corrupt_reads_rejected..=(self.corrupt_reads_rejected + 1) {
+            any sv in self.snapshots_verified..=(self.snapshots_verified + 1) {
+                CacheDst {
+                    ..self,
+                    sound: true,
+                    corrupt_reads_rejected: r,
+                    snapshots_verified: sv,
+                }
+            }
+        }
+    }
+
+    action next(self) -> CacheDst {
+        any {
+            any k in 0..=3 { self.write_entry(k) },
+            any k in 0..=3 { self.read_entry(k) },
+            any kind in 0..=6 { self.inject_fault(kind) },
+            self.heal_and_verify(),
+            self.snapshot_branch(),
+        }
+    }
+
+    fn always_sound(self) -> Bool {
+        self.sound
+    }
+
+    fn healed_when_clean(self) -> Bool {
+        self.faults_active || self.healed
+    }
+
+    fn counters_monotonic(self, next: CacheDst) -> Bool {
+        next.writes_attempted >= self.writes_attempted &&
+        next.corrupt_reads_rejected >= self.corrupt_reads_rejected &&
+        next.snapshots_verified >= self.snapshots_verified
+    }
+}
+
+model spock_cache_dst {
+    init = CacheDst::init;
+    next = CacheDst::next;
+    invariants = [CacheDst::always_sound, CacheDst::healed_when_clean];
+    step_properties = [CacheDst::counters_monotonic];
+    deadlock = false;
+}
+
+test spock_cache_vfs_chaos {
+    model = spock_cache_dst;
+    mode = dst;
+    runtime = wasm;
+    entry = "target/wasm32-wasip1/release/examples/spock_cache_dst.wasm";
+    seeds = 100;
+    steps = 30;
+    coverage = strict;
+}
+
+test spock_cache_bug_skip_checksum {
+    ..spock_cache_vfs_chaos;
+    args = ["--bug-skip-checksum"];
+    expect = diverges;
+}

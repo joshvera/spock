@@ -32,11 +32,11 @@ fn is_path_from_to(succ: Graph, p: Seq<Node>, m: Node, n: Node) -> Bool {
 }
 
 fn exists_path(succ: Graph, m: Node, n: Node) -> Bool {
-    any p in paths(nodes().len()) { is_path_from_to(succ, p, m, n) }
+    exists p in paths(nodes().len()) { is_path_from_to(succ, p, m, n) }
 }
 
 fn reachable_from(succ: Graph, s: Set<Node>) -> Set<Node> {
-    { n for n in nodes() if any m in s { exists_path(succ, m, n) } }
+    { n for n in nodes() if exists m in s { exists_path(succ, m, n) } }
 }
 
 fn reachable_0(succ: Graph) -> Bool {

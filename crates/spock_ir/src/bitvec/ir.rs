@@ -51,7 +51,7 @@ impl BvOp {
         let left = ty(args[0].ty)?;
         let out = ty(result)?;
         if let Self::Cast(to) = self {
-            return if matches!(left, Type::Int | Type::Range { .. } | Type::BitVec(_))
+            return if matches!(left, Type::Int | Type::Nat | Type::Range { .. } | Type::BitVec(_))
                 && out == &Type::BitVec(to)
             {
                 Ok(())
@@ -137,7 +137,10 @@ fn pattern_uses_bv(root: &Pattern) -> bool {
     while let Some(node) = todo.pop() {
         match node {
             Pattern::BitVec(_) => return true,
-            Pattern::Ctor(_, _, ps) | Pattern::Tuple(ps) | Pattern::Or(ps) => todo.extend(ps),
+            Pattern::Ctor(_, _, ps)
+            | Pattern::Struct(_, ps)
+            | Pattern::Tuple(ps)
+            | Pattern::Or(ps) => todo.extend(ps),
             _ => {}
         }
     }

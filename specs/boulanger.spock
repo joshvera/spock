@@ -4,7 +4,7 @@
 // translation in tlaplus/Examples specifications/Bakery-Boulangerie/Boulanger.tla, with
 // MCBoulanger's model.
 //
-// TypeOK is the declared types, with numbers in 0..=MAX_NAT as MCBoulanger's Nat. Each label of
+// TypeOK is the declared types, with tickets in 0..=MAX_NAT as MCBoulanger's Nat. Each label of
 // the PlusCal process is a constructor of Pc, and `step` takes the step at a process's label.
 
 const N: Int;
@@ -13,20 +13,20 @@ const MAX_NAT: Int;
 
 type Proc = 1..=N;
 
-type Nat = 0..=MAX_NAT;
+type Ticket = 0..=MAX_NAT;
 
 type Pc = | Ncs | E1 | E2 | E3 | E4 | W1 | W2 | Cs | Exit
 
 struct State {
     // Each process's ticket, 0 when it has none.
-    num: Map<Proc, Nat>,
+    num: Map<Proc, Ticket>,
     // Whether a process is choosing its ticket.
     flag: Map<Proc, Bool>,
     pc: Map<Proc, Pc>,
     // The processes a process still has to look at.
     unchecked: Map<Proc, Set<Proc>>,
     // The highest ticket a process has seen while choosing.
-    max: Map<Proc, Nat>,
+    max: Map<Proc, Ticket>,
     // The process a process is waiting for, and the ticket it last saw it hold, or -1.
     nxt: Map<Proc, Proc>,
     previous: Map<Proc, -1..=MAX_NAT>,
@@ -80,7 +80,7 @@ impl State {
                 }
             },
             E3 => any {
-                any k: Nat { Self { ..self, num: self.num.update(p, k) } },
+                any k: Ticket { Self { ..self, num: self.num.update(p, k) } },
                 Self {
                     ..self,
                     num: self.num.update(p, self.max[p] + 1),
@@ -131,7 +131,7 @@ impl State {
             },
             Cs => Self { ..self, pc: self.pc.update(p, Exit) },
             Exit => any {
-                any k: Nat { Self { ..self, num: self.num.update(p, k) } },
+                any k: Ticket { Self { ..self, num: self.num.update(p, k) } },
                 Self { ..self, num: self.num.update(p, 0), pc: self.pc.update(p, Ncs) },
             },
         }

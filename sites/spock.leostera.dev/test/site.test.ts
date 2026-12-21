@@ -4,8 +4,18 @@ import { resolve } from 'node:path';
 import { OUT, render } from '../scripts/examples.ts';
 import { EXAMPLES } from '../src/try/examples.ts';
 import { handle } from '../src/worker.ts';
+import { paint } from '../src/sessions.ts';
 
 describe('spock.leostera.dev worker', () => {
+  test('book and playground color exists without matching identifier prefixes', () => {
+    expect(paint('exists n: 0..=2 { n == 1 }', 'editor')).toContain('<span class="k">exists</span>');
+    const source = readFileSync(resolve(import.meta.dir, '../public/try/play.js'), 'utf8');
+    const pattern = source.match(/const KEYWORDS =\n\s*\/(.+)\/g;/)?.[1];
+    expect(pattern).toBeDefined();
+    const keywords = new RegExp(pattern!, 'g');
+    expect('exists'.match(keywords)).toEqual(['exists']);
+    expect('exists_in_name'.match(keywords)).toBeNull();
+  });
   test('serves landing page HTML with strict CSP', async () => {
     const res = handle(new Request('https://spock.leostera.dev/'));
     expect(res).not.toBeNull();
@@ -13,10 +23,22 @@ describe('spock.leostera.dev worker', () => {
     expect(res!.headers.get('content-type')).toContain('text/html');
     expect(res!.headers.get('content-security-policy')).toContain("default-src 'none'");
     const html = await res!.text();
-    expect(html).toContain('<h1 id="title">spock</h1>');
+    expect(html).toContain('<h1 id="title">Spock is a <em class="hero-accent">fast</em> formal verification toolkit for agents.</h1>');
+    expect(html).toContain('The fastest loop from idea to correct programs');
+    expect(html).toContain('How Spock compares');
+    expect(html).toContain('LemmaScript');
+    expect(html).not.toContain('id="integrations"');
+    expect(html).not.toContain('id="speed"');
+    expect(html).not.toContain('id="proofs"');
+    expect(html).toContain('href="/favicon.svg"');
     expect(html).toContain('src="/spock.svg"');
-    expect(html).toContain('176/176');
-    expect(html).toContain('179/179');
+    expect(html).toContain('src="/logos/vitest.svg"');
+    expect(html).toContain('src="/logos/rust.svg"');
+    expect(html).toContain('manyan');
+    expect(html).toContain('Quint');
+    expect(html).toContain('everystate');
+    expect(html).toContain('warpspec');
+    expect(html).toContain('data-bench-replay');
     expect(html).toContain('href="/book"');
     expect(html).toContain('href="/install.md">install.md</a>');
     expect(html).toContain('data-copy="Fetch and follow the instructions at https://spock.leostera.dev/install.md to set up spock in this project."');
@@ -44,6 +66,86 @@ describe('spock.leostera.dev worker', () => {
     expect(txt).toContain('install.sh | sh');
     expect(txt).toContain('spock-cli@latest');
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
+  });
+
+  test('project onboarding uses spec/ with bare and explicit commands', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
+    const workflow = guide.slice(guide.indexOf('## Workflow in a project'));
+    expect(workflow).toContain('spec/<protocol>.spock');
+    for (const command of [
+      'spock spec/',
+      'spock check spec/protocol.spock --model small',
+      'spock check --gpu spec/protocol.spock --model large',
+      'spock prove spec/protocol.spock --model any_n --triage-depth 6',
+      'spock check spec/protocol.spock --model any_n --symbolic --depth 8',
+    ]) expect(workflow).toContain(command);
+    expect(workflow).not.toContain('specs/');
+    expect(workflow).toContain('Bare `spock` is `spock check` with the same arguments and defaults to `./spec`');
+    expect(workflow).toContain('each model\'s `expect`');
+  });
+
+  test('the install guide covers 0.14.0 and preserves the 0.13.0 migration boundary', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
+    const release = guide.indexOf('## New in Spock 0.14.0');
+    expect(release).toBeGreaterThan(guide.indexOf('## Keep verifying'));
+    expect(guide).not.toContain('unreleased');
+    expect(guide).toContain('In 0.14.0 these grade each model\'s `expect`');
+    const section = guide.slice(release).replace(/\s+/g, ' ');
+    for (const fact of [
+      'These features shipped in 0.14.0.',
+      'https://github.com/leostera/spock/blob/main/docs/migration.md',
+      '`exists x: T { .. }` is the Boolean "there is" quantifier.',
+      '0.14.0 rejects it in a `Bool` expression',
+      '`any p: Proc { self.a(p), self.b(p) }` takes either step for each `p`',
+      '0.13.0 has no `exists`',
+      'including zero',
+      'a negative value is an error, never clamped or wrapped',
+      'checked signed 64-bit integer, so overflow is an error',
+      '`spock prove` and `--symbolic` treat it as unbounded',
+      '`--root DIR` if given, else the entry file\'s nearest ancestor directory named `spec`, else the entry file\'s own directory',
+      'import cycles are errors',
+      'one total `--workers N` budget',
+      'Each model is graded against its `expect`, `ok` by default.',
+      '`--quiet` prints `.` or `E` per model',
+      '`--ignore-expect` gives raw actual-outcome exits',
+      'one report per model as JSON lines, with `expected`, `expectation_matched` and `passed`',
+      '`spock test` is removed: run `spock check` with the same arguments.',
+      'Bare `spock` is `spock check` with the same arguments.',
+      'It counts obligations, never states',
+      'A consecution CTI never matches `expect = invariant(..)`',
+      'A matching initiation failure is a reachable violation',
+      'variants are vertical',
+      '`spock init [DIR]`',
+      '`[check].max_distinct`',
+      '`[check].gpu = true`',
+      '`spock lsp`',
+      'not on the Marketplace',
+      'Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift',
+      'unpublished examples, not new integration packages',
+    ]) expect(section).toContain(fact);
+    expect(guide).toContain('spock trace gen FILE --model NAME');
+    expect(guide).toContain('spock test');
+  });
+
+  test('setup asks before starting a spec-driven bug hunt and preserves proof boundaries', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
+    const consent = guide.indexOf('## Choose how far to go');
+    const workflow = guide.indexOf('## Workflow in a project');
+    expect(consent).toBeGreaterThan(guide.indexOf('## Learn the language'));
+    expect(workflow).toBeGreaterThan(consent);
+    expect(guide).toContain('Do you want just the setup, or a spec-driven bug hunt?');
+    expect(guide).toContain('wait for the answer');
+    expect(guide).toContain('If the user wants **setup only**, stop');
+    expect(guide).toContain('The opt-in does not authorize production access');
+    for (const step of [
+      'Map the promised behavior', 'Challenge the design', 'Drive the real implementation',
+      'Turn a discrepancy into a test', 'Repair and replay', 'Prove what can be proved',
+      'Repeat within the agreed scope',
+    ]) expect(guide).toContain(step);
+    expect(guide).toContain('A regression test must fail before the fix and pass after it.');
+    expect(guide).toContain("a matching finite prefix alone doesn't establish completion");
+    expect(guide).toContain("a proof of the model isn't a proof");
+    expect(guide).toContain('obligations as not checked, not passes.');
   });
 
   test('old setup prompts redirect to the read-only install guide', async () => {
@@ -86,20 +188,200 @@ describe('spock.leostera.dev worker', () => {
     expect(handle(new Request('https://spock.leostera.dev/try', { method: 'POST' }))!.status).toBe(405);
   });
 
-  test('the landing page links to the playground', async () => {
+  test('the landing page links to learn, features, research, benchmarks, changelog, book, and playground', async () => {
     const html = await handle(new Request('https://spock.leostera.dev/'))!.text();
+    expect(html).toContain('href="/learn"');
+    expect(html).toContain('href="/features"');
+    expect(html).toContain('href="/research"');
+    expect(html).toContain('href="/benchmarks"');
+    expect(html).toContain('href="/changelog"');
+    expect(html).toContain('href="/book"');
     expect(html).toContain('href="/try"');
+  });
+
+  test('serves /changelog index and /changelog/:slug release blog posts with strict CSP', async () => {
+    const idx = handle(new Request('https://spock.leostera.dev/changelog'));
+    expect(idx?.status).toBe(200);
+    expect(idx?.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const idxHtml = await idx!.text();
+    expect(idxHtml).toContain('<h1 id="changelog-title">Changelog</h1>');
+    for (const slug of ['v0.18', 'v0.17', 'v0.16', 'v0.15', 'v0.14', 'v0.13']) {
+      expect(idxHtml).toContain(`id="${slug}"`);
+      expect(idxHtml).toContain(`href="/changelog/${slug}"`);
+      const postRes = handle(new Request(`https://spock.leostera.dev/changelog/${slug}`));
+      expect(postRes?.status).toBe(200);
+      expect(postRes?.headers.get('content-security-policy')).toContain("default-src 'none'");
+      const postHtml = await postRes!.text();
+      expect(postHtml).toContain('<h1 id="post-title">');
+      expect(postHtml).not.toContain('← All releases');
+      expect(handle(new Request(`https://spock.leostera.dev/changelog/${slug}/`))?.status).toBe(301);
+      expect(handle(new Request(`https://spock.leostera.dev/changelog/${slug}.0`))?.status).toBe(301);
+    }
+
+    const v16Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.16'))!.text();
+    expect(v16Html).toContain(
+      '<h1 id="post-title">Faster Metal search, automatic state reduction, and better spec composition</h1>',
+    );
+    for (const needle of [
+      'MTLBinaryArchive',
+      'https://x.com/praveenperera',
+      'https://github.com/praveenperera/warpspec',
+      'TwoPhase (9 RMs)',
+      '136 ms',
+      'TCommit (14 RMs)',
+      '88 ms',
+      'EWD426 TokenRing',
+      '115 ms',
+      'Cone-of-Influence',
+      'Partial-Order Reduction',
+      'TypedTLA/COI.lean',
+      'TypedTLA/POR.lean',
+      'data-viz="coi"',
+      '/changelog-viz.js',
+      'turmoil',
+      'tear_spock',
+      'tear-spock',
+      '--json-out',
+      '--exact',
+    ]) expect(v16Html).toContain(needle);
+
+    expect(handle(new Request('https://spock.leostera.dev/changelog/'))?.status).toBe(301);
+    expect(handle(new Request('https://spock.leostera.dev/changelog', { method: 'POST' }))?.status).toBe(405);
+    expect(handle(new Request('https://spock.leostera.dev/changelog/v0.16', { method: 'POST' }))?.status).toBe(405);
+    expect(handle(new Request('https://spock.leostera.dev/changelog/v9.99'))?.status).toBe(404);
+  });
+
+  test('serves /learn hub with strict CSP, playground, guide, and /compare links', async () => {
+    const res = handle(new Request('https://spock.leostera.dev/learn'));
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const html = await res!.text();
+    expect(html).toContain('<h1 id="learn-title">Learn Spock</h1>');
+    expect(html.split('<footer')[0]).not.toContain('href="/book"');
+    expect(html.split('<footer')[0]).not.toContain('The Little Checker');
+    expect(html).toContain('href="/try"');
+    expect(html).toContain('href="/install.md"');
+    expect(html).toContain('href="/compare/tla"');
+    expect(html).toContain('href="/compare/quint"');
+    expect(html).toContain('href="/compare/lemmascript"');
+    expect(handle(new Request('https://spock.leostera.dev/learn/'))?.status).toBe(301);
+    expect(handle(new Request('https://spock.leostera.dev/learn', { method: 'POST' }))?.status).toBe(405);
+  });
+
+  test('serves /benchmarks with strict CSP and unified rubric x engine matrix', async () => {
+    const res = handle(new Request('https://spock.leostera.dev/benchmarks'));
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const html = await res!.text();
+    expect(html).toContain('<h1 id="bench-title">Benchmarks</h1>');
+    expect(html).toContain('umatrix-facts');
+    expect(html).toContain('umatrix-plot-line');
+    expect(html).toContain('umatrix-cell-na');
+    expect(html).toContain('Live RSS across exploration');
+    expect(html).not.toContain('2080 Ti');
+    expect(html).not.toContain('v0.17');
+    expect(html).not.toContain('Back to spock');
+    expect(html).toContain('umatrix-row');
+    expect(html).toContain('158 Real-Specs Arena');
+    const deep = handle(new Request('https://spock.leostera.dev/benchmarks/arena-158-auto'));
+    expect(deep?.status).toBe(200);
+    expect(await deep!.text()).toContain('aria-expanded="true"');
+    expect(handle(new Request('https://spock.leostera.dev/benchmarks/'))?.status).toBe(301);
+    expect(handle(new Request('https://spock.leostera.dev/benchmarks', { method: 'POST' }))?.status).toBe(405);
+  });
+
+  test('skips /bughunt route and enforces identical shared topbar across every page including /try and /book', async () => {
+    expect(handle(new Request('https://spock.leostera.dev/bughunt'))).toBeNull();
+    const routes = ['/', '/try', '/learn', '/features', '/benchmarks', '/research', '/changelog', '/compare', '/book'];
+    for (const route of routes) {
+      const res = handle(new Request(`https://spock.leostera.dev${route}`));
+      expect(res?.status).toBe(200);
+      const html = await res!.text();
+      expect(html).toContain('<header class="topbar">');
+      expect(html).toContain('<a href="/try"');
+      expect(html).toContain('<a href="/learn"');
+      expect(html).toContain('<a href="/features"');
+      expect(html).toContain('<a href="/research"');
+      expect(html).toContain('<a href="/benchmarks"');
+      expect(html).toContain('<a href="/changelog"');
+      expect(html).not.toContain('href="/bughunt"');
+    }
+  });
+
+  test('serves /compare index and deep comparison pages (/compare/tla, /compare/quint, /compare/lemmascript)', async () => {
+    for (const [route, needle] of [
+      ['/compare', 'Compare Spock'],
+      ['/compare/tla', 'Spock vs TLA+'],
+      ['/compare/quint', 'Spock vs Quint'],
+      ['/compare/lemmascript', 'Spock vs LemmaScript'],
+    ] as const) {
+      const res = handle(new Request(`https://spock.leostera.dev${route}`));
+      expect(res?.status).toBe(200);
+      expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+      const html = await res!.text();
+      expect(html).toContain(needle);
+      expect(handle(new Request(`https://spock.leostera.dev${route}/`))?.status).toBe(301);
+      expect(handle(new Request(`https://spock.leostera.dev${route}`, { method: 'POST' }))?.status).toBe(405);
+    }
+    expect(handle(new Request('https://spock.leostera.dev/compare/tlaplus'))?.status).toBe(301);
+    expect(handle(new Request('https://spock.leostera.dev/compare/tlc'))?.status).toBe(301);
+  });
+
+  test('serves /research with strict CSP, companion papers, BibTeX, and Lean 4 index', async () => {
+    const res = handle(new Request('https://spock.leostera.dev/research'));
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const html = await res!.text();
+    expect(html).toContain('<h1 id="research-title">Research</h1>');
+    expect(html).toContain('/typed-tla.pdf');
+    expect(html).toContain('/paper.pdf');
+    expect(html).toContain('@techreport{ostera2026typedtla');
+    expect(html).toContain('@techreport{ostera2026spock');
+    expect(html).toContain('COI.lean');
+    expect(html).toContain('POR.lean');
+    expect(html).toContain('Probability.lean');
+    expect(handle(new Request('https://spock.leostera.dev/research/'))?.status).toBe(301);
+    expect(handle(new Request('https://spock.leostera.dev/research', { method: 'POST' }))?.status).toBe(405);
+  });
+
+  test('serves /features with strict CSP and all Spock logics and engines', async () => {
+    const res = handle(new Request('https://spock.leostera.dev/features'));
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const html = await res!.text();
+    expect(html).toContain('<h1 id="features-title">Features &amp; Logics</h1>');
+    for (const token of [
+      'wrapping_add',
+      'weakly_fair',
+      'once',
+      'within',
+      'possibly',
+      'almost_surely',
+      'inductive',
+      'Cone-of-Influence',
+      'Partial-Order Reduction',
+      'vitest-spock',
+      'tear-spock',
+      'tear_spock',
+      'turmoil',
+    ]) expect(html).toContain(token);
+    expect(html).toContain('class="feat-section" id="types"');
+    expect(html).toContain('class="feat-section is-reversed" id="actions"');
+    expect(html).toContain('<span class="feat-num">01</span>');
+    expect(html).toContain('<span class="feat-num">10</span>');
+    expect(handle(new Request('https://spock.leostera.dev/features/'))?.status).toBe(301);
+    expect(handle(new Request('https://spock.leostera.dev/features', { method: 'POST' }))?.status).toBe(405);
   });
 
   test('release example links lead to source files and book chapters, not playground inputs', async () => {
     const origin = 'https://spock.leostera.dev';
     const repo = 'https://github.com/leostera/spock';
-    const html = await handle(new Request(origin))!.text();
+    const html = await handle(new Request(`${origin}/features`))!.text();
     const guide = await handle(new Request(`${origin}/install.md`))!.text();
-    expect(html).toContain('Spock 0.13.0 CLI');
-    expect(guide).toContain('## Examples from Spock 0.13.0');
-    expect(html).toContain(`href="${repo}/tree/v0.13.0/examples"`);
-    expect(guide).toContain(`${repo}/tree/v0.13.0/examples`);
+    expect(html).toContain('Spock 0.18.0 CLI');
+    expect(guide).toContain('## Examples from Spock 0.18.0');
+    expect(html).toContain(`href="${repo}/tree/v0.18.0/examples"`);
+    expect(guide).toContain(`${repo}/tree/v0.18.0/examples`);
 
     for (const [file, chapter] of [
       ['recovery_routes.spock', 'paths-and-deadlines'],
@@ -108,7 +390,7 @@ describe('spock.leostera.dev worker', () => {
       ['retry_delivery.spock', 'chance-and-schedulers'],
       ['sequence_window.spock', 'machine-arithmetic'],
     ] as const) {
-      const source = `${repo}/blob/v0.13.0/examples/${file}`;
+      const source = `${repo}/blob/v0.18.0/examples/${file}`;
       expect(html).toContain(`href="${source}"`);
       expect(guide).toContain(source);
       expect(readFileSync(resolve(import.meta.dir, '../../../examples', file), 'utf8').trim()).not.toBe('');
@@ -126,6 +408,29 @@ describe('spock.leostera.dev worker', () => {
     expect(EXAMPLES[0]!.source).not.toContain('&& self.not_committed();');
   });
 
+  test('all pages share consistent shell, prose column width, strict CSP, and defined CSS tokens', async () => {
+    const pages = ['/', '/learn', '/features', '/research', '/benchmarks', '/benchmarks/arena-158-auto', '/compare', '/changelog', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16'];
+    for (const path of pages) {
+      const res = handle(new Request(`https://spock.leostera.dev${path}`));
+      expect(res?.status).toBe(200);
+      expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+      const html = await res!.text();
+      expect(html).toContain('media="(prefers-color-scheme: dark)"');
+      expect(html).toContain('href="/fonts/bricolage.woff2"');
+      expect(html).toContain('href="/changelog/v0.18"');
+      expect(html).toContain('href="/changelog"');
+      expect(html).not.toMatch(/ style=/);
+    }
+    for (const prosePath of ['/research', '/changelog', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16']) {
+      const html = await handle(new Request(`https://spock.leostera.dev${prosePath}`))!.text();
+      expect(html).toContain('class="container col-prose"');
+    }
+    const css = readFileSync(resolve(import.meta.dir, '../public/site.css'), 'utf8');
+    const defs = new Set([...css.matchAll(/(--[a-z0-9-]+)\s*:/g)].map((m) => m[1]!));
+    const uses = [...new Set([...css.matchAll(/var\((--[a-z0-9-]+)\)/g)].map((m) => m[1]!))];
+    expect(uses.filter((v) => !defs.has(v))).toEqual([]);
+  });
+
   test('rejects POST with 405 and delegates static assets to ASSETS', () => {
     const post = handle(new Request('https://spock.leostera.dev/', { method: 'POST' }));
     expect(post?.status).toBe(405);
@@ -139,5 +444,48 @@ describe('spock.leostera.dev worker', () => {
     expect(script).toContain('SHA256SUMS.txt');
     expect(script).toContain('x86_64-unknown-linux-musl');
     expect(script).toContain('aarch64-apple-darwin');
+  });
+
+  test('all code samples across features, compare, changelog, and book are syntax-highlighted', async () => {
+    const cases: readonly [string, readonly string[]][] = [
+      ['/features', ['<span class="k">action</span>', '<span class="b">weakly_fair</span>', '<span class="t">u8</span>', '<span class="g">--gpu</span>']],
+      ['/compare/tla', ['<span class="k">VARIABLES</span>', '<span class="b">\\in</span>', '<span class="k">action</span>', '<span class="t">RMState</span>']],
+      ['/compare/quint', ['<span class="k">action</span>', '<span class="t">Set</span>', '<span class="f">tmCommit</span>']],
+      ['/compare/lemmascript', ['<span class="b">//@</span>', '<span class="k">requires</span>', '<span class="k">function</span>', '<span class="k">invariant</span>']],
+      ['/changelog/v0.17', ['<span class="k">struct</span>', '<span class="g">#', '<span class="t">Rational</span>']],
+      ['/book/2-forks-in-the-road', ['<span class="k">action</span>', '<span class="k">require</span>', '<span class="t">DeskLamp</span>', '<span class="n">0</span>']],
+    ];
+    for (const [path, needles] of cases) {
+      const res = handle(new Request(`https://spock.leostera.dev${path}`));
+      expect(res?.status).toBe(200);
+      const html = await res!.text();
+      for (const needle of needles) {
+        expect(html).toContain(needle);
+      }
+    }
+  });
+
+  test('landing hero benchmark replay runs 1:1 for 4s then time-warps remaining work into 2s', async () => {
+    const html = await handle(new Request('https://spock.leostera.dev/'))!.text();
+    expect(html).toContain('data-bench-warp');
+    const js = readFileSync(resolve(import.meta.dir, '../public/site.js'), 'utf8');
+    const fnMatch = js.match(/const HERO_REALTIME_SECS[\s\S]*?function benchSimState[\s\S]*?\n\}/);
+    expect(fnMatch).not.toBeNull();
+    const benchSimState = new Function(`${fnMatch![0]}; return benchSimState;`)() as (
+      wallSecs: number,
+      totalSecs: number,
+    ) => { simSecs: number; speed: number };
+
+    // Short run stays 1:1 real time
+    expect(benchSimState(3.5, 5)).toEqual({ simSecs: 3.5, speed: 1 });
+    // Long 50 s run stays 1:1 through 4 s, smoothly accelerates after 4 s, and finishes at 6 s
+    expect(benchSimState(0.5, 50)).toEqual({ simSecs: 0.5, speed: 1 });
+    expect(benchSimState(4.0, 50)).toEqual({ simSecs: 4.0, speed: 1 });
+    const mid = benchSimState(5.0, 50);
+    expect(mid.simSecs).toBeGreaterThan(5);
+    expect(mid.simSecs).toBeLessThan(50);
+    expect(mid.speed).toBeGreaterThan(10);
+    const end = benchSimState(6.0, 50);
+    expect(end.simSecs).toBe(50);
   });
 });

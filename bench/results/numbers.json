@@ -1,0 +1,97 @@
+{
+  "repeats": 3,
+  "workers": 12,
+  "track1": [
+    {
+      "id": "token_bucket_bfs",
+      "name": "Dual Token Bucket (Rational 5/3 & 7/4)",
+      "distinctStates": 13094,
+      "spock1wMs": 16.374167,
+      "spockMultiMs": 15.067750000000018,
+      "tlc1wMs": 906.353875,
+      "tlcMultiMs": 728.6456669999998,
+      "speedup1w": 55.352670764870055
+    },
+    {
+      "id": "fee_split_bfs",
+      "name": "Fee-Split Ledger (Rational 3/1000)",
+      "distinctStates": 9433,
+      "spock1wMs": 26.63537499999984,
+      "spockMultiMs": 14.58941699999923,
+      "tlc1wMs": 1397.919833,
+      "tlcMultiMs": 787.4014580000003,
+      "speedup1w": 52.4835799383342
+    },
+    {
+      "id": "quorum_bft_bfs",
+      "name": "BFT Quorum Intersection (N=8, > 2/3)",
+      "distinctStates": 50690,
+      "spock1wMs": 57.6182919999992,
+      "spockMultiMs": 57.739958000000115,
+      "tlc1wMs": 1078.426790999998,
+      "tlcMultiMs": 974.4873750000006,
+      "speedup1w": 18.716743477922133
+    }
+  ],
+  "track2": [
+    {
+      "id": "fee_split_prove",
+      "name": "Fee-Split Conservation (3/1000, unbounded)",
+      "spockZ3Ms": 28.25075000000288,
+      "spockCvc5Ms": 28.56750000000102,
+      "dafnyMs": 873.7352919999976,
+      "rawZ3Ms": 7.829334000001836,
+      "rawCvc5Ms": 7.751916999997775,
+      "speedupVsDafny": 30.927861808975283
+    },
+    {
+      "id": "token_bucket_prove",
+      "name": "Token Bucket Capacity (5/3 refill, unbounded)",
+      "spockZ3Ms": 28.641082999998616,
+      "spockCvc5Ms": 28.627333000000363,
+      "dafnyMs": 856.0432500000024,
+      "rawZ3Ms": 7.469042000004265,
+      "rawCvc5Ms": 8.094292000001587,
+      "speedupVsDafny": 29.888648065439558
+    },
+    {
+      "id": "revenue_split_prove",
+      "name": "3-Way Revenue Split (1/6 + 1/3 + 1/2 = 1)",
+      "spockZ3Ms": 27.902084000001196,
+      "spockCvc5Ms": 28.288957999997365,
+      "dafnyMs": 858.2724999999991,
+      "rawZ3Ms": 7.034083999998984,
+      "rawCvc5Ms": 7.393457999998645,
+      "speedupVsDafny": 30.760157556688682
+    }
+  ],
+  "track3": [
+    {
+      "id": "fp_thermostat_safe",
+      "name": "Guarded f32 Thermostat (safe, 12 steps / inductive)",
+      "expectSafe": true,
+      "spockCheckMs": 7.307625000001281,
+      "spockProveZ3Ms": 28.123583000000508,
+      "cbmcMs": 221.00662499999453,
+      "speedupCheckVsCbmc": 30.243290398721307
+    },
+    {
+      "id": "fp_drift_bug",
+      "name": "IEEE f32 0.1×10 Drift (bug-finding)",
+      "expectSafe": false,
+      "spockCheckMs": 6.50654200000281,
+      "spockProveZ3Ms": null,
+      "cbmcMs": 39.72262499999488,
+      "speedupCheckVsCbmc": 6.105028600442097
+    },
+    {
+      "id": "fp_overflow_nan_bug",
+      "name": "IEEE f32 Overflow → NaN (bug-finding)",
+      "expectSafe": false,
+      "spockCheckMs": 7.153999999994994,
+      "spockProveZ3Ms": null,
+      "cbmcMs": 201.38833299999533,
+      "speedupCheckVsCbmc": 28.150451915031624
+    }
+  ]
+}

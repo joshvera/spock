@@ -27,10 +27,10 @@ impl State {
     }
     action a1(self) -> State {
         require !enabled(self.a0());
-        if ((if true { self.f2 } else { self.f0 }) in 2..(self.f2 - self.f2)) { Self { ..self, f0: ((0 * (-1)) + (self.f0 % 2)) } } else { Self { ..self, f0: (self.f0 + ((self.f0 + self.f0) * 3)), f1: (if (all n: Node { (any n: Node { true }) }) { (if (self.f0 < 2) { 999999 } else { 1000000 }) } else { (-1000000000) }), f3: A } }
+        if ((if true { self.f2 } else { self.f0 }) in 2..(self.f2 - self.f2)) { Self { ..self, f0: ((0 * (-1)) + (self.f0 % 2)) } } else { Self { ..self, f0: (self.f0 + ((self.f0 + self.f0) * 3)), f1: (if (all n: Node { (exists n: Node { true }) }) { (if (self.f0 < 2) { 999999 } else { 1000000 }) } else { (-1000000000) }), f3: A } }
     }
     action next(self) -> State { any { self.a0(), self.a1() } }
-    fn inv0(self) -> Bool { !((all n: Node { (0 in self.f0..self.f1) }) && (1000001 == 40000) && (any n: Node { (self.f2 < 1) })) }
+    fn inv0(self) -> Bool { !((all n: Node { (0 in self.f0..self.f1) }) && (1000001 == 40000) && (exists n: Node { (self.f2 < 1) })) }
     fn sp1(self, next: State) -> Bool { (next == self) || steps_to(self.a1(), next) }
     fn c0(self) -> Bool { !(false && true) }
     fn sc0(self, next: State) -> Bool { (-1 <= 1000001) }

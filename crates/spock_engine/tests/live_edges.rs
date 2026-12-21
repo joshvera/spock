@@ -65,13 +65,13 @@ impl State {
     }
     action spin(self) -> State { require self.way == 2; Self { ..self, n: 1 - self.n } }
     action next(self) -> State { any { self.one(), self.two(), self.chain(), self.spin() } }
-    fn finishes() -> Temporal { eventually(|s: State| s.done) }
+    fn finishes() -> Temporal { eventually(fn(s: State) { s.done }) }
 }
 model m {
     init = State::init;
     next = State::next;
     properties = [State::finishes];
-    fairness = [weakly_fair(|s: State| s.next())];
+    fairness = [weakly_fair(fn(s: State) { s.next() })];
     deadlock = false;
 }";
 
@@ -91,7 +91,8 @@ fn reports(kept: Option<&str>) -> Vec<Report> {
         }
     }
     let dir = format!("{}/../../specs", env!("CARGO_MANIFEST_DIR"));
-    let options = Options { workers: 1, progress: false, max_distinct: Some(100_000) };
+    let options =
+        Options { workers: 1, progress: false, max_distinct: Some(100_000), ..Options::default() };
     let next = Mutex::new(0);
     let out: Mutex<Vec<Option<Report>>> = Mutex::new(MODELS.iter().map(|_| None).collect());
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);

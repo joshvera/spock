@@ -78,7 +78,7 @@ fn closure(r: Set<(Node, Node)>, k: Int) -> Set<(Node, Node)> {
         r
     } else {
         let c = closure(r, k - 1);
-        c | { (x, y) for x: Node, y: Node if any z: Node { (x, z) in c && (z, y) in c } }
+        c | { (x, y) for x: Node, y: Node if exists z: Node { (x, z) in c && (z, y) in c } }
     }
 }
 

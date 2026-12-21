@@ -26,7 +26,7 @@ fn tc1(r: Relation) -> Relation {
     let s = support(r);
     let paths = bounded_seqs(s, s.len() + 1);
     {
-        (a, b) for a in s, b in s if any p in paths {
+        (a, b) for a in s, b in s if exists p in paths {
             p.len() > 1
                 && p[0] == a
                 && p[p.len() - 1] == b
@@ -38,7 +38,7 @@ fn tc1(r: Relation) -> Relation {
 // R ** T: the composition of r and t.
 fn compose(r: Relation, t: Relation) -> Relation {
     let (sr, st) = (support(r), support(t));
-    { (a, c) for a in sr, c in st if any b in sr & st { (a, b) in r && (b, c) in t } }
+    { (a, c) for a in sr, c in st if exists b in sr & st { (a, b) in r && (b, c) in t } }
 }
 
 // C[n]: the pairs joined by paths of at most n + 1 steps.
@@ -80,7 +80,8 @@ fn reaches(r: Relation, s: Set<Int>, from: Int, n: Int, v: Int) -> Bool {
     if n == 0 {
         (from, v) in r
     } else {
-        reaches(r, s, from, n - 1, v) || any u in s { reaches(r, s, from, n - 1, u) && (u, v) in r }
+        reaches(r, s, from, n - 1, v)
+            || exists u in s { reaches(r, s, from, n - 1, u) && (u, v) in r }
     }
 }
 

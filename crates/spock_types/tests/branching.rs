@@ -43,6 +43,17 @@ fn bounds_shadow_and_named_formulas_expand_in_scope() {
 }
 
 #[test]
+fn fair_reachability_keeps_its_quantifier_and_prefix_bound() {
+    for (source, bound) in [
+        ("possibly_fair(State::ready)", None),
+        ("within(0) { possibly_fair(State::ready) }", Some(0)),
+    ] {
+        let Temporal::Branch(p) = lowered(source) else { panic!() };
+        assert!(matches!(*p, B::Paths(Op::PossiblyFair(k), _) if k == bound));
+    }
+}
+
+#[test]
 fn bounded_response_checks_triggers_at_arbitrary_depth() {
     let Temporal::Branch(p) = lowered("within(1) { leads_to(State::ready, State::ready) }") else {
         panic!()
@@ -75,7 +86,7 @@ fn reject_unsupported_clock_and_logic_combinations() {
 
 #[test]
 fn within_is_still_a_function_name_in_value_expressions() {
-    let src = spec("possibly(|s: State| if within(s.done) { true } else { false })");
+    let src = spec("possibly(fn(s: State) { if within(s.done) { true } else { false } })");
     let src = format!("fn within(b: Bool) -> Bool {{ b }}\n{src}");
     assert!(load("m.spock", &src, None).is_ok());
 }

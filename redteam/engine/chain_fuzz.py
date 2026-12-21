@@ -24,6 +24,9 @@ usage: chain_fuzz.py FROM TO [--spock NEW] [--old OLD] [--vm] [--jobs 4] [--chai
                      [--out DIR] [--keep]"""
 import argparse, concurrent.futures as cf, json, os, random, subprocess, sys, tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common import raw_command
+
 FIELDS = ("a", "b", "c")
 
 
@@ -97,7 +100,7 @@ class Gen:
             sa, fa = self.bool_(d - 1, env)
             return f"!({sa})", (lambda e, fa=fa: not fa(e))
         if k < 0.75:
-            q = r.choice(["all", "any"])
+            q = r.choice(["all", "exists"])
             v = self.fresh("q")
             (sl, fl), (sh, fh) = self.int_(1, env), self.int_(1, env)
             sb, fb = self.bool_(d - 1, env + [v])
@@ -108,7 +111,7 @@ class Gen:
                     b = fb({**e, v: x})
                     if q == "all" and not b:
                         return False
-                    if q == "any" and b:
+                    if q == "exists" and b:
                         return True
                 return q == "all"
             return f"{q} {v} in {sl}..={sh} {{ {sb} }}", quant
@@ -309,7 +312,7 @@ def run(binary, path, vm=False):
     if vm:
         env["SPOCK_VM"] = "1"
     try:
-        p = subprocess.run([binary, "check", path, "--json", "--no-cache", "--workers", "1"],
+        p = subprocess.run(raw_command([binary, "check", path, "--json", "--no-cache", "--workers", "1"]),
                            capture_output=True, text=True, timeout=60, env=env)
     except subprocess.TimeoutExpired:
         return None, "timeout"

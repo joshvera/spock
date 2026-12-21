@@ -1,0 +1,26 @@
+{
+  "name": "tree-sitter-spock",
+  "version": "0.1.0",
+  "description": "Spock grammar for tree-sitter",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/leostera/spock.git",
+    "directory": "editors/tree-sitter-spock"
+  },
+  "files": [
+    "grammar.js",
+    "tree-sitter.json",
+    "queries/*",
+    "src/**"
+  ],
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test",
+    "acceptance": "node scripts/acceptance.mjs"
+  },
+  "devDependencies": {
+    "tree-sitter-cli": "0.27.1"
+  }
+}

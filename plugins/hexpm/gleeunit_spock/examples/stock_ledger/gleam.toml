@@ -1,0 +1,10 @@
+name = "stock_ledger_example"
+version = "0.1.0"
+gleam = ">= 1.19.2"
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+gleeunit_spock = { path = "../.." }
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

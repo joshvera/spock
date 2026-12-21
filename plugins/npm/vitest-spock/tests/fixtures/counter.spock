@@ -1,0 +1,40 @@
+// Minimal self-contained counter fixture for vitest-spock tests.
+type Worker;
+const LIMIT: Int;
+
+struct State {
+    x: Int,
+    done: Set<Worker>,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0, done: {} }
+    }
+
+    action incr(self, w: Worker) -> State {
+        require self.x < LIMIT;
+        State { x: self.x + 1, done: self.done | {w} }
+    }
+
+    action next(self) -> State {
+        any w: Worker { self.incr(w) }
+    }
+
+    fn bounded(self) -> Bool {
+        self.x >= 0 && self.x <= LIMIT
+    }
+}
+
+fn valid_limit() -> Bool { LIMIT >= 0 }
+
+model two {
+    type Worker = {a, b};
+    const LIMIT = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_limit];
+    invariants = [State::bounded];
+    inductive = [State::bounded];
+    deadlock = false;
+}

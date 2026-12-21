@@ -21,8 +21,8 @@ impl State {
     action b(self) -> State { require self.k < 3; Self { ..self, k: self.k + 1, f: (self.f - {49}) | {self.k + 10} } }
     action next(self) -> State { any { self.a(), self.b() } }
     fn d4(self) -> Bool { all a in self.f { all b in self.f { all c in self.f { all d in self.f { a + b + c + d >= 0 } } } } }
-    fn step2(self, next: State) -> Bool { any x in next.f { all y in next.f { enabled(self.a()) } } }
-    fn step3(self, next: State) -> Bool { any x in next.f { all y in next.f { any z in next.f { enabled(self.a()) } } } }
+    fn step2(self, next: State) -> Bool { exists x in next.f { all y in next.f { enabled(self.a()) } } }
+    fn step3(self, next: State) -> Bool { exists x in next.f { all y in next.f { exists z in next.f { enabled(self.a()) } } } }
     fn dep3(self) -> Bool { all a in self.f { all b in self.f { all c in self.f { a + b + c + self.k >= 0 } } } }
     fn dep4(self) -> Bool { all a in self.f { all b in self.f { all c in self.f { all d in self.f { a + b + c + d + self.k >= 0 } } } } }
 }

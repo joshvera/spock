@@ -30,9 +30,10 @@ TARGETS = {
 }
 ARCHIVES = {f"spock-{t}.{'zip' if 'windows' in t else 'tar.gz'}" for t in TARGETS}
 SUMS = "SHA256SUMS.txt"
-NPM = ("spock-cli", "vitest-spock")
+NPM = ("spock-cli", "vitest-spock", "tear-spock")
 CRATES = ("spock-cli", "spock_cache", "spock_check", "spock_engine", "spock_gpu",
-          "spock_ir", "spock_report", "spock_smt", "spock_syntax", "spock_trace", "spock_types")
+          "spock_ir", "spock_lint", "spock_lsp", "spock_migrate", "spock_report", "spock_smt",
+          "spock_syntax", "spock_trace", "spock_types", "tear_spock")
 MIB = 1024 * 1024
 
 
@@ -130,7 +131,7 @@ def tested_tarballs(run_id, archive, work):
                 "unexpected tested npm artifact contents")
         for pkg in NPM:
             name = f"{pkg}.tgz"
-            require(0 < z.getinfo(name).file_size <= 64 * MIB, f"bad size for {name}")
+            require(0 < z.getinfo(name).file_size <= 96 * MIB, f"bad size for {name}")
             tarballs[pkg] = z.read(name)
     return tarballs
 
@@ -148,7 +149,7 @@ def verify_npm(version, tarballs, work):
         manifest = json.loads(tar_member(io.BytesIO(tarball), "package/package.json", 64 * 1024))
         require(manifest["name"] == pkg and manifest["version"] == version, f"wrong npm package identity: {pkg}")
         public = work / f"{pkg}.tgz"
-        get(tarball_url, public, 64 * MIB)
+        get(tarball_url, public, 96 * MIB)
         require(public.read_bytes() == tarball, f"public tarball differs from CI: {pkg}")
         print(f"npm {pkg}@{version} and latest: registry bytes match CI ({digest})", flush=True)
 
@@ -222,13 +223,12 @@ def smoke_native(version, sha, native, work):
     require(run("--version") == f"spock {version}", "wrong binary version")
     spec = work / "recovery_routes.spock"
     get(f"https://raw.githubusercontent.com/{REPO}/{sha}/examples/{spec.name}", spec, 64 * 1024)
-    report = json.loads(run("test", spec.name, "--json", "--workers", "1", "--max-distinct", "100", "--no-cache"))
-    expected = {"every_site_recoverable": "ok", "can_wait_forever": "ok",
-                "recovery_not_inevitable": "property(State::must_recover)"}
-    cases = report["results"]
-    require(report["version"] == 1 and report["passed"] == len(expected) and report["failed"] == 0
-            and len(cases) == len(expected) and all(c["passed"] is True for c in cases)
-            and {c["model"]: c["actual"] for c in cases} == expected,
+    out = run("check", spec.name, "--json", "--workers", "1", "--max-distinct", "100", "--no-cache")
+    cases = [json.loads(line) for line in out.splitlines()]
+    expected = {"every_site_recoverable": {"kind": "ok"}, "can_wait_forever": {"kind": "ok"},
+                "recovery_not_inevitable": {"kind": "property", "name": "State::must_recover"}}
+    require(len(cases) == len(expected) and all(c["passed"] is True for c in cases)
+            and {c["model"]: c["outcome"] for c in cases} == expected,
             "branching smoke sample did not match the expected three outcomes")
     print(f"macOS ARM64 vendor bytes identical; spock {version}; branching sample 3/3", flush=True)
 

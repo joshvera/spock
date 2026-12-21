@@ -1,0 +1,159 @@
+// Token ring parameterized over an opaque `any Net` trait.
+// Measures SROA, commit-rule branch folding, GPU bit-packing, and COI dead-subfield projection
+// on fault-injection / diagnostic trait fields (`dropped`, `drop_count`, `seq`, `retries`).
+
+const N: Int;
+type Node = 0..N;
+type Sent = | Delivered | Lost;
+
+trait Net {
+    action init() -> Self;
+    fn pending(&self) -> Int;
+    spec fn in_flight(&self) -> Set<Node>;
+    action send(self, to: Node) -> (Self, Sent);
+    action recv(self) -> (Self, Node);
+}
+
+struct GoodNet {
+    buf: Set<Node>,
+}
+
+impl Net for GoodNet {
+    action init() -> Self {
+        GoodNet { buf: {} }
+    }
+    fn pending(&self) -> Int {
+        self.buf.len()
+    }
+    spec fn in_flight(&self) -> Set<Node> {
+        self.buf
+    }
+    action send(self, to: Node) -> (Self, Sent) {
+        (Self { buf: self.buf | {to} }, Sent::Delivered)
+    }
+    action recv(self) -> (Self, Node) {
+        let to = one_of(self.buf);
+        (Self { buf: self.buf - {to} }, to)
+    }
+}
+
+struct ShittyNet {
+    buf: Set<Node>,
+    dropped: 0..=1,
+}
+
+impl Net for ShittyNet {
+    action init() -> Self {
+        ShittyNet { buf: {}, dropped: 0 }
+    }
+    fn pending(&self) -> Int {
+        self.buf.len()
+    }
+    spec fn in_flight(&self) -> Set<Node> {
+        self.buf
+    }
+    action send(self, to: Node) -> (Self, Sent) {
+        any {
+            (Self { ..self, buf: self.buf | {to} }, Sent::Delivered),
+            (Self { ..self, dropped: 1 }, Sent::Lost),
+        }
+    }
+    action recv(self) -> (Self, Node) {
+        let to = one_of(self.buf);
+        (Self { ..self, buf: self.buf - {to} }, to)
+    }
+}
+
+struct AuditedNet {
+    buf: Set<Node>,
+    drop_count: 0..=7,
+    sent_count: 0..=7,
+}
+
+impl Net for AuditedNet {
+    action init() -> Self {
+        AuditedNet { buf: {}, drop_count: 0, sent_count: 0 }
+    }
+    fn pending(&self) -> Int {
+        self.buf.len()
+    }
+    spec fn in_flight(&self) -> Set<Node> {
+        self.buf
+    }
+    action send(self, to: Node) -> (Self, Sent) {
+        let next_sent = if self.sent_count < 7 { self.sent_count + 1 } else { 7 };
+        let next_drop = if self.drop_count < 7 { self.drop_count + 1 } else { 7 };
+        any {
+            (Self { ..self, buf: self.buf | {to}, sent_count: next_sent }, Sent::Delivered),
+            (Self { ..self, drop_count: next_drop, sent_count: next_sent }, Sent::Lost),
+        }
+    }
+    action recv(self) -> (Self, Node) {
+        let to = one_of(self.buf);
+        (Self { ..self, buf: self.buf - {to} }, to)
+    }
+}
+
+struct State {
+    has: Map<Node, Bool>,
+    net: any Net,
+    retries: 0..=7,
+}
+
+impl State {
+    action init() -> State {
+        let net = Net::init();
+        State {
+            has: { n -> n == 0 for n: Node },
+            net,
+            retries: 0,
+        }
+    }
+
+    action pass(self, n: Node) -> State {
+        require self.has[n];
+        require self.net.pending() == 0;
+        let (net2, res) = self.net.send((n + 1) % N);
+        match res {
+            Delivered => Self { ..self, has: self.has.update(n, false), net: net2 },
+            Lost => Self {
+                ..self,
+                net: net2,
+                retries: if self.retries < 7 { self.retries + 1 } else { 7 },
+            },
+        }
+    }
+
+    action deliver(self) -> State {
+        let (net2, to) = self.net.recv();
+        Self { ..self, has: self.has.update(to, true), net: net2 }
+    }
+
+    action next(self) -> State {
+        any {
+            any n: Node { self.pass(n) },
+            self.deliver(),
+        }
+    }
+
+    fn one_token(self) -> Bool {
+        let held = { n for n: Node if self.has[n] }.len();
+        held + self.net.in_flight().len() == 1
+    }
+}
+
+model ring_audited {
+    const N = 8;
+    type Net = AuditedNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::one_token];
+}
+
+model ring_shitty {
+    const N = 8;
+    type Net = ShittyNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::one_token];
+}

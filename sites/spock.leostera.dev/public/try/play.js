@@ -5,6 +5,7 @@
 // localStorage.
 import { explain } from './fault.js';
 import { pack, unpack } from './link.js';
+import { applyFormat, createFormatter, forgetFormatUndo, undoFormat } from './format.js';
 
 const $ = (id) => document.getElementById(id);
 const source = $('source');
@@ -18,6 +19,8 @@ const clock = $('clock');
 const runButton = $('run');
 const cancelButton = $('cancel');
 const shareButton = $('share');
+const formatButton = $('format');
+const formatStatus = $('format-status');
 const exampleSelect = $('example');
 const modelSelect = $('model');
 const limitSelect = $('limit');
@@ -38,6 +41,7 @@ let current = { file: EXAMPLES[0].file, example: EXAMPLES[0] };
 
 /** The text of the spec a link put in the editor, or that Share made a link of. */
 let linked = null;
+let reported = null;
 
 // ── The checker ─────────────────────────────────────────────────────────────────────────────
 
@@ -180,6 +184,7 @@ function crashed({ name, message, ms }) {
  * spock itself, with the middle of a very long behavior left out.
  */
 function show(report, ms, checked) {
+  reported = checked;
   const text = report.text;
   output.innerHTML = paintReport(text);
   output.scrollTop = 0;
@@ -230,26 +235,187 @@ output.addEventListener('click', (event) => {
   const link = event.target.closest('a.loc');
   if (!link) return;
   event.preventDefault();
+  if (reported !== source.value) {
+    if (!running) say('Source changed; check again before jumping to this location.');
+    return;
+  }
   jump(Number(link.dataset.line), Number(link.dataset.column));
 });
 
 // ── The editor ──────────────────────────────────────────────────────────────────────────────
 
 const KEYWORDS =
-  /\b(use|const|type|enum|struct|impl|fn|action|spec|model|let|require|any|all|in|if|else|match|for|self|Self|true|false|via)\b/g;
+  /\b(use|const|type|enum|struct|actor|trait|impl|fn|action|spec|test|model|let|require|invariant|any|all|exists|choose|random|as|in|if|else|match|receive|send|send_all|for|self|Self|true|false|via|where|extends|expect)\b/g;
+
+const BUILTINS = new Set([
+  'always', 'eventually', 'leads_to', 'weakly_fair', 'strongly_fair',
+  'possibly', 'possibly_next', 'possibly_fair', 'inevitably', 'potentially_always',
+  'once', 'historically', 'since', 'previously', 'weak_previously', 'prev_distinct',
+  'within', 'almost_surely', 'positively', 'enabled', 'one_of', 'subsets', 'maps',
+  'Some', 'None', 'Ok', 'Err',
+]);
+
+const TYPES = new Set([
+  'Int', 'Nat', 'Bool', 'String', 'Char', 'Rational', 'Set', 'Map', 'Seq',
+  'Option', 'Result', 'Temporal', 'Fairness',
+  'u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64',
+  'f8', 'f16', 'f32', 'f64',
+]);
+
+const KW_SET = new Set([
+  'use', 'const', 'type', 'enum', 'struct', 'actor', 'trait', 'impl', 'fn', 'action',
+  'spec', 'test', 'model', 'let', 'require', 'invariant', 'any', 'all', 'exists',
+  'choose', 'random', 'as', 'in', 'if', 'else', 'match', 'receive', 'send', 'send_all',
+  'for', 'self', 'Self', 'true', 'false', 'via', 'where', 'extends', 'expect',
+]);
+
+const SPOCK_OPS = ['==>', '..=', '::', '->', '..', '==', '!=', '<=', '>=', '&&', '||', '?'];
+
+function paintSpockLine(line) {
+  let out = '';
+  let i = 0;
+  let prev = '';
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '/' && line[i + 1] === '/') {
+      out += `<span class="c">${esc(line.slice(i))}</span>`;
+      break;
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < line.length) {
+        if (line[j] === '\\') { j += 2; continue; }
+        if (line[j] === ch) { j++; break; }
+        j++;
+      }
+      out += `<span class="s">${esc(line.slice(i, j))}</span>`;
+      prev = '';
+      i = j;
+      continue;
+    }
+    if (ch === '#' && /[A-Za-z_]/.test(line[i + 1] ?? '')) {
+      let j = i + 2;
+      while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j++;
+      out += `<span class="g">${esc(line.slice(i, j))}</span>`;
+      prev = '';
+      i = j;
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      let j = i;
+      if (ch === '0' && (line[j + 1] === 'x' || line[j + 1] === 'X' || line[j + 1] === 'b' || line[j + 1] === 'B')) {
+        j += 2;
+        while (j < line.length && /[0-9a-fA-F_]/.test(line[j])) j++;
+      } else {
+        while (j < line.length && ((line[j] >= '0' && line[j] <= '9') || line[j] === '_')) j++;
+        if (line[j] === '.' && line[j + 1] !== '.' && line[j + 1] >= '0' && line[j + 1] <= '9') {
+          j++;
+          while (j < line.length && ((line[j] >= '0' && line[j] <= '9') || line[j] === '_')) j++;
+        }
+      }
+      if (j < line.length && /[A-Za-z_]/.test(line[j])) {
+        let k = j;
+        while (k < line.length && /[A-Za-z0-9_]/.test(line[k])) k++;
+        if (/^(?:[ui](?:8|16|32|64)|f(?:8|16|32|64)|r)$/.test(line.slice(j, k))) j = k;
+      }
+      out += `<span class="n">${esc(line.slice(i, j))}</span>`;
+      prev = '';
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j++;
+      const word = line.slice(i, j);
+      let k = j;
+      while (k < line.length && (line[k] === ' ' || line[k] === '\t')) k++;
+      if (KW_SET.has(word)) out += `<span class="k">${esc(word)}</span>`;
+      else if (BUILTINS.has(word)) out += `<span class="b">${esc(word)}</span>`;
+      else if (TYPES.has(word) || (word[0] >= 'A' && word[0] <= 'Z' && word.length > 1)) out += `<span class="t">${esc(word)}</span>`;
+      else if (prev === 'fn' || prev === 'action' || prev === 'invariant' || line[k] === '(') out += `<span class="f">${esc(word)}</span>`;
+      else out += esc(word);
+      prev = word;
+      i = j;
+      continue;
+    }
+    const op = SPOCK_OPS.find((o) => line.startsWith(o, i));
+    if (op) {
+      out += `<span class="o">${esc(op)}</span>`;
+      prev = '';
+      i += op.length;
+      continue;
+    }
+    out += esc(ch);
+    if (ch !== ' ' && ch !== '\t') prev = '';
+    i++;
+  }
+  return out;
+}
 
 /** The line spock pointed at, marked until the spec changes. */
 let marked = null;
+let revision = 0;
+let needsFormat = false;
+let composing = false;
+let applyingFormat = false;
+let formatRequest = 0;
+let manualFormats = 0;
+const formatSource = createFormatter(compiled);
+
+async function formatEditor({ manual = false } = {}) {
+  if (composing || (!manual && !needsFormat)) return;
+  const text = source.value;
+  const version = revision;
+  const request = ++formatRequest;
+  if (manual) {
+    manualFormats++;
+    formatButton.setAttribute('aria-busy', 'true');
+  }
+  try {
+    const formatted = await formatSource(text);
+    // A reply belongs to one buffer revision. Returning to the editor while an automatic
+    // request runs also cancels its edit, so typing and selection never race its reply.
+    if (composing || request !== formatRequest || revision !== version || source.value !== text) return;
+    if (!manual && document.activeElement === source) return;
+    applyingFormat = true;
+    // Safari does not focus buttons on click; an explicit Format still returns to the editor.
+    const focusEditor = manual && [source, formatButton, document.body].includes(document.activeElement);
+    try { applyFormat(source, formatted, focusEditor); }
+    finally { applyingFormat = false; }
+    needsFormat = false;
+    scrolled();
+    if (manual) {
+      if (focusEditor) source.focus({ preventScroll: true });
+      formatStatus.textContent = formatted === text ? 'Already formatted' : 'Formatted';
+    }
+  } catch (error) {
+    // Incomplete syntax is normal while editing. Only an explicit Format asks for feedback.
+    if (manual && revision === version && request === formatRequest) {
+      formatStatus.textContent = `Cannot format: ${firstLine(error.message)}`;
+    }
+  } finally {
+    if (manual && --manualFormats === 0) formatButton.removeAttribute('aria-busy');
+  }
+}
+
+source.addEventListener('compositionstart', () => { composing = true; });
+source.addEventListener('compositionend', () => { composing = false; });
+source.addEventListener('blur', () => {
+  if (!applyingFormat) void formatEditor();
+});
+formatButton.addEventListener('click', () => { void formatEditor({ manual: true }); });
+
+const HIGHLIGHT_MAX_CHARS = 65536;
+const HIGHLIGHT_MAX_LINES = 2000;
 
 function repaint() {
-  const lines = source.value.split('\n');
+  const text = source.value;
+  const lines = text.split('\n');
+  const highlight = text.length <= HIGHLIGHT_MAX_CHARS && lines.length <= HIGHLIGHT_MAX_LINES;
   paint.innerHTML =
     lines
       .map((line, i) => {
-        const c = line.indexOf('//');
-        const code = c < 0 ? line : line.slice(0, c);
-        let html = esc(code).replace(KEYWORDS, '<span class="k">$1</span>');
-        if (c >= 0) html += `<span class="c">${esc(line.slice(c))}</span>`;
+        const html = highlight ? paintSpockLine(line) : esc(line);
         return i + 1 === marked ? `<span class="hit">${html || ' '}</span>` : html;
       })
       .join('\n') + '\n';
@@ -293,7 +459,28 @@ function type(text) {
 /** After Escape, Tab leaves the editor instead of indenting, as in other code editors. */
 let escaped = false;
 
+function formatHistory(event, redo) {
+  applyingFormat = true;
+  try {
+    if (!undoFormat(source, redo)) return false;
+    event.preventDefault();
+    scrolled();
+    return true;
+  } finally { applyingFormat = false; }
+}
+
+source.addEventListener('beforeinput', (event) => {
+  if (composing || event.isComposing) return;
+  if (event.inputType === 'historyUndo' || event.inputType === 'historyRedo') {
+    formatHistory(event, event.inputType === 'historyRedo');
+  }
+});
+
 source.addEventListener('keydown', (event) => {
+  if (composing || event.isComposing) return;
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'z') {
+    if (formatHistory(event, event.shiftKey)) return;
+  }
   if (event.key === 'Escape') {
     escaped = true;
     return;
@@ -331,6 +518,10 @@ source.addEventListener('scroll', scrolled);
 
 let edited = 0;
 source.addEventListener('input', () => {
+  revision++;
+  if (!applyingFormat) forgetFormatUndo(source);
+  needsFormat = true;
+  formatStatus.textContent = '';
   // The link in the address is of the spec before this edit: a reload would bring that back
   // over the draft. Without it, a reload brings the draft.
   if (location.hash.length > 1) history.replaceState(null, '', location.pathname);
@@ -347,7 +538,7 @@ source.addEventListener('input', () => {
 
 /** Fills the model picker from the spec's `model` items, keeping the choice where it can. */
 function models(prefer) {
-  const names = [...source.value.matchAll(/^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)/gm)].map((m) => m[1]);
+  const names = [...source.value.matchAll(/^[ \t]*model[ \t]+([A-Za-z_][A-Za-z0-9_]*)/gm)].map((m) => m[1]);
   const keep = prefer ?? modelSelect.value;
   modelSelect.replaceChildren(
     ...(names.length ? names : ['']).map((name) => {
@@ -365,6 +556,10 @@ function load({ text, file, model, example }) {
   // A check under way is of the spec this replaces: its report would land under the new one.
   if (running) stop(false);
   current = { file, example };
+  forgetFormatUndo(source);
+  revision++;
+  needsFormat = false;
+  formatStatus.textContent = '';
   source.value = text;
   source.scrollTop = 0;
   source.scrollLeft = 0;
@@ -510,7 +705,10 @@ async function fromLink() {
 }
 
 shareButton.addEventListener('click', async () => {
+  await formatEditor();
+  const version = revision;
   const url = await link();
+  if (version !== revision) return;
   if (url === null) {
     shareButton.textContent = 'Too big to share';
     setTimeout(() => (shareButton.textContent = 'Share'), 2000);
@@ -547,7 +745,11 @@ window.addEventListener('hashchange', async () => {
 runButton.addEventListener('click', check);
 cancelButton.addEventListener('click', () => stop());
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+  if (composing || event.isComposing) return;
+  if (event.code === 'KeyF' && event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey) {
+    event.preventDefault();
+    void formatEditor({ manual: true });
+  } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
     if (!runButton.disabled) check();
   } else if (event.key === 'Escape' && running) {

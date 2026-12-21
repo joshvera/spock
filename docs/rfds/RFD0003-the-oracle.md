@@ -159,9 +159,15 @@ about spock.
 
 ### The report
 
-`spock check --json` prints one JSON object, on one line, or indented when stdout is a
-terminal. It keeps TLC's exit codes: 0 when nothing is violated, 10 a false assumption, 11
-a deadlock, 12 an invariant, 13 a property, 150 an error.
+On main, `spock check --json` prints one actual report per selected case as JSON lines,
+including multi-model files and directories. The CLI adds `expected`,
+`expectation_matched` and `passed`; default exits grade expectations by RFD0021, so an
+expected violation can exit 0 without changing `outcome`. A raw-outcome consumer must use
+`--ignore-expect` for 0/actual success, 10/false assumption, 11/deadlock, 12/invariant,
+13/property and 150/error. `spock_oracle` selects that flag when supported and preserves
+older baselines' raw interface. It compares actual reports, not regression grades.
+The following is the underlying version-1 engine payload; CLI assessment fields are
+additive.
 
 ```json
 {
@@ -197,7 +203,13 @@ a deadlock, 12 an invariant, 13 a property, 150 an error.
 - `back_step` is that step's `action` and `args`, as a trace entry has them, when the
   behavior loops back to an earlier state. It is left out when the behavior ends stuttering
   or has no `back_to`.
-- `trace` is the counterexample, a shortest one for a safety problem, from an initial state.
+- Successful top-level EF queries may have a separate `witnesses` array. Each item has
+  a property `name`, a `kind` (`reachability` or `fair_reachability`), and a `trace` of
+  steps in the same wire format. It shows one shortest path to the target, not a
+  counterexample; for a fair query the endpoint admits a fair continuation. If there
+  are no witnesses, the key is omitted.
+- On failure, `trace` is a counterexample, or a diagnostic if labelled `trace_kind`
+  (for instance `branching_prefix`). A safety counterexample is a shortest one from Init.
   Each entry has the state, its fields in declared order, the action that reached it
   (`null` for an initial state or when the engine doesn't say), and the action's arguments
   after `self`. The action is the innermost one the step reaches through tail calls on

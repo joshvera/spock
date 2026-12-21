@@ -255,7 +255,7 @@ impl State {
     }
 
     action trigger_timeout(self) -> State {
-        require any n: Node { self.read_log(n, self.timeout_counter) != None };
+        require exists n: Node { self.read_log(n, self.timeout_counter) != None };
         Self {
             ..self,
             timeout_counter: self.timeout_counter + 1,

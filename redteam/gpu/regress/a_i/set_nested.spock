@@ -12,9 +12,9 @@ impl State {
         }
     }
     // Once a value is in the set, a constant equal to it must be a member, and vice versa.
-    fn one_found(self) -> Bool { (R { p: P { a: 1, b: false }, d: 1 } in self.s) == (any x in self.s { x == R { p: P { a: 1, b: false }, d: 1 } }) }
-    fn two_found(self) -> Bool { (R { p: P { a: 2, b: true }, d: 2 } in self.s) == (any x in self.s { x == R { p: P { a: 2, b: true }, d: 2 } }) }
-    fn runtime_member(self) -> Bool { !(R { p: P { a: self.i, b: self.j }, d: self.i } in self.s) || (any x in self.s { x == R { p: P { a: self.i, b: self.j }, d: self.i } }) }
+    fn one_found(self) -> Bool { (R { p: P { a: 1, b: false }, d: 1 } in self.s) == (exists x in self.s { x == R { p: P { a: 1, b: false }, d: 1 } }) }
+    fn two_found(self) -> Bool { (R { p: P { a: 2, b: true }, d: 2 } in self.s) == (exists x in self.s { x == R { p: P { a: 2, b: true }, d: 2 } }) }
+    fn runtime_member(self) -> Bool { !(R { p: P { a: self.i, b: self.j }, d: self.i } in self.s) || (exists x in self.s { x == R { p: P { a: self.i, b: self.j }, d: self.i } }) }
     fn not_two(self) -> Bool { !(R { p: P { a: 2, b: true }, d: 2 } in self.s) }
 }
 

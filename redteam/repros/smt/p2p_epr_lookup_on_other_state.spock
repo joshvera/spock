@@ -9,7 +9,8 @@
 // - let_two: check 150, prove 0 ("proved 3/3" in 0.00 s), prove --dump-smt (no EPR) 12,
 //   --symbolic 150.
 // - let_abs, the same model over an abstract Node: prove 0, prove --dump-smt 15,
-//   --symbolic 15; `spock test` passes it with `expect = ok` ("proved 3/3 obligations").
+//   --symbolic 15; `spock test` (removed since; the graded `spock check` now) passed it with
+//   `expect = ok` ("proved 3/3 obligations").
 // - ok_two, ok_abs: the controls, a lookup on self: 0/0/0 (ok_abs: prove 0, --symbolic 0).
 type Node;
 struct State { m: Map<Node, Bool>, b: Bool }

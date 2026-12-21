@@ -5,7 +5,7 @@ import random, sys, subprocess, json, os
 import argparse, concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import add_common_args, isolate_cache, out_dir
+from common import add_common_args, isolate_cache, out_dir, raw_command
 
 S = None
 OUT = None
@@ -30,15 +30,15 @@ INVS = [
     "self.log.len() < 3",
     "self.pairs.len() < 3",
     "all p: Proc { self.votes[p].len() < 3 }",
-    "!(any p: Proc { self.votes[p].len() == 2 && self.owner == Some(p) })",
+    "!(exists p: Proc { self.votes[p].len() == 2 && self.owner == Some(p) })",
     "self.msgs.len() < 2",
     "all p: Proc { self.cnt[p] < 2 }",
-    "!(any p: Proc, q: Proc { p != q && (p, q) in self.pairs && (q, p) in self.pairs })",
+    "!(exists p: Proc, q: Proc { p != q && (p, q) in self.pairs && (q, p) in self.pairs })",
     "!(self.log.len() == 2 && self.log[0] != self.log[1])",
     "self.kv.len() < 3",
-    "!(any p: Proc { self.kv.keys() <= {(p, p)} && self.kv.len() == 1 })",
+    "!(exists p: Proc { self.kv.keys() <= {(p, p)} && self.kv.len() == 1 })",
     "(self.owner == None) || self.pairs.len() < 2",
-    "!(any p: Proc { Req { from: p, to: Some(p) } in self.msgs })",
+    "!(exists p: Proc { Req { from: p, to: Some(p) } in self.msgs })",
 ]
 
 HEAD = """type Proc;
@@ -88,7 +88,7 @@ def gen(seed):
 
 
 def run(path, model, w):
-    p = subprocess.run([S, "check", path, "--model", model, "--no-cache", "--json", "--workers", str(w), "--max-distinct", "300000"], capture_output=True, text=True, timeout=120)
+    p = subprocess.run(raw_command([S, "check", path, "--model", model, "--no-cache", "--json", "--workers", str(w), "--max-distinct", "300000"]), capture_output=True, text=True, timeout=120)
     try:
         d = json.loads(p.stdout)
     except Exception:

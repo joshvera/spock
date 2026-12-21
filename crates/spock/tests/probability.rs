@@ -6,7 +6,7 @@ const SPEC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/retrying_de
 
 fn run(cmd: &str, model: &str, args: &[&str]) -> (bool, Value, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_spock"))
-        .args([cmd, SPEC, "--model", model, "--json"])
+        .args([cmd, SPEC, "--model", model, "--json", "--ignore-expect"])
         .args(args)
         .output()
         .unwrap();

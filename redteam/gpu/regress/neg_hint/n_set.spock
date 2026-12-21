@@ -12,7 +12,7 @@ impl State {
     }
     fn min_neg(self) -> Bool { self.s.len() == 0 || self.s.min() != -4 || self.s.max() != 2 }
     fn quant(self) -> Bool { !(all x in self.s { x < 0 } && self.s.len() == 3) }
-    fn sum_neg(self) -> Bool { self.s.len() < 2 || !(any x in self.s { any y in self.s { x + y == -7 } }) }
+    fn sum_neg(self) -> Bool { self.s.len() < 2 || !(exists x in self.s { exists y in self.s { x + y == -7 } }) }
 }
 
 model min_neg { init = State::init; next = State::next; invariants = [State::min_neg]; deadlock = false; }

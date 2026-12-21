@@ -1,0 +1,313 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: spock-ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+jobs:
+  release-tooling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Test release guards, publishers, site and verifier without external actions
+        run: bun test ./.github/scripts/ ./scripts/release/ ./npm/spock-cli/test/
+
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          components: clippy,rustfmt
+      - name: Install the Z3 release the prove and check tests expect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/z3.zip"
+          curl -q --fail --silent --show-error --location --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" --output "$archive" \
+            https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-x64-glibc-2.39.zip
+          echo "b548bac48ef2452b4e09ea2945cf4b011d5f43fcf39e4799df268ee7e0769d85  $archive" | sha256sum --check --strict
+          unzip -q "$archive" -d "$RUNNER_TEMP/z3"
+          echo "$RUNNER_TEMP/z3/z3-5.4.1-x64-glibc-2.39/bin" >> "$GITHUB_PATH"
+      - run: z3 --version
+      - run: bun .github/scripts/release-ci.ts bootstrap-gc
+      - run: cargo gc fmt --all -- --check
+      # GPU parity needs Metal or CUDA, which hosted Linux runners lack; it runs on a GPU host before tagging.
+      - run: cargo gc test --workspace --exclude spock_gpu --locked --no-fail-fast --config 'profile.dev.package."*".opt-level=0'
+      - run: cargo gc test -p spock_trace --all-features --locked --no-fail-fast --config 'profile.dev.package."*".opt-level=0'
+      - run: cargo gc test -p spock_gpu --lib --test bitvec_eligibility --test nat_eligibility --test probability_eligibility --test membench --locked --no-fail-fast --config 'profile.dev.package."*".opt-level=0'
+      - run: cargo gc clippy --workspace --all-targets --locked --config 'profile.dev.package."*".opt-level=0' -- -D warnings
+      - run: cargo gc test -p spock_engine --locked --config 'profile.dev.package."*".opt-level=0'
+        env:
+          SPOCK_VM: "1"
+      - name: Build release spock binary for differential and integration checks
+        run: cargo gc build --release -p spock-cli --locked
+      - name: Differential COI / POR / exact soundness sweep
+        run: python3 -u redteam/engine/reduce_diff.py --spock target/release/spock --timeout 5 --jobs 4
+      - name: Differential greybox fuzz sweep (100% IR semantic coverage + all oracles)
+        run: |
+          target/release/spock x fuzz \
+            --count 150 --seed 0xC1F022 --max-distinct 1000 \
+            --metamorphic --parser-havoc --lint --lsp --migrate --coverage
+      - name: Differential fuzz sweep across specs/ corpus
+        run: |
+          target/release/spock x fuzz specs \
+            --count 134 --seed 0x59EC5 --max-distinct 1000 \
+            --lint --lsp --migrate --coverage
+      - name: Differential SMT & Prove fuzz check (Z3)
+        run: |
+          target/release/spock x fuzz \
+            --count 25 --seed 0x5177 --max-distinct 500 \
+            --smt --prove --coverage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: target/release/spock
+          retention-days: 1
+
+  formal-lean4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install elan and verify TypedTLA Lean 4 proofs
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          cd formal/TypedTLA
+          out="$(lake build 2>&1)"
+          printf '%s\n' "$out"
+          if printf '%s\n' "$out" | grep -q 'sorryAx'; then
+            echo "ERROR: Lean 4 proof depends on sorryAx" >&2
+            exit 1
+          fi
+
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+      - run: bun .github/scripts/release-ci.ts bootstrap-gc
+      - name: Install wasm-bindgen-cli matching Cargo.lock
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ver=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${ver}/wasm-bindgen-${ver}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$RUNNER_TEMP/wb"
+          if curl -fsSL --retry 5 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" "$url" | tar -xz -C "$RUNNER_TEMP/wb" --strip-components=1; then
+            echo "$RUNNER_TEMP/wb" >> "$GITHUB_PATH"
+          else
+            cargo install wasm-bindgen-cli --version "$ver" --locked
+          fi
+      - name: Build spock_wasm and run Node binding tests
+        run: |
+          set -euo pipefail
+          ./crates/spock_wasm/build.sh
+          node --test crates/spock_wasm/js/*.test.mjs
+
+  editors:
+    needs: [rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Install headless Neovim
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq neovim
+          nvim --version | head -n 1
+      - name: Test TextMate, Neovim, and Tree-sitter grammar consistency
+        working-directory: editors
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
+          bun test
+      - name: Test VS Code extension and live spock lsp protocol
+        working-directory: editors/vscode-spock
+        env:
+          SPOCK: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK"
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
+          bun run test
+
+  vitest-spock:
+    needs: [rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Test vitest-spock against built spock binary
+        working-directory: plugins/npm/vitest-spock
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          bun install --ignore-scripts
+          npm run typecheck
+          npm test
+
+  tear-spock:
+    needs: [rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Test tear-spock against built spock binary and @anomaly/tear
+        working-directory: plugins/npm/tear-spock
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          npm install --package-lock=false --no-audit --no-fund
+          npm run typecheck
+          npm test
+
+  dst-self-host:
+    needs: [rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          components: clippy,rustfmt
+          targets: wasm32-wasip1
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - run: bun .github/scripts/release-ci.ts bootstrap-gc
+      - name: Check and build spock-dst-wasm host
+        working-directory: dst/spock-dst-wasm
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo gc build --release --locked
+          mkdir -p "$RUNNER_TEMP/dst-bin"
+          cp target/release/spock-dst-wasm "$RUNNER_TEMP/dst-bin/spock-dst-wasm"
+          chmod +x "$RUNNER_TEMP/dst-bin/spock-dst-wasm"
+          echo "$RUNNER_TEMP/dst-bin" >> "$GITHUB_PATH"
+      - name: Build self-hosted Spock DST wasm32-wasip1 targets
+        run: |
+          set -euo pipefail
+          cargo gc build --release --target wasm32-wasip1 --locked \
+            -p spock_cache --example spock_cache_dst
+          cargo gc build --release --target wasm32-wasip1 --locked \
+            -p spock_check --example spock_check_dst
+      - name: Run latest stable spock test on Spock itself
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/spock-stable"
+          url="https://github.com/leostera/spock/releases/latest/download/spock-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" "$url" \
+            | tar -xz -C "$RUNNER_TEMP/spock-stable"
+          stable_spock="$(find "$RUNNER_TEMP/spock-stable" -type f -name spock | head -n 1)"
+          chmod +x "$stable_spock"
+          "$stable_spock" --version
+          if "$stable_spock" test --help >/dev/null 2>&1; then
+            "$stable_spock" test specs/dst/spock_cache_dst.spock specs/dst/spock_check_dst.spock
+          else
+            echo "Latest stable spock release predates 'spock test'; skipping stable bootstrap until next release."
+          fi
+      - name: Run freshly built spock test on Spock itself
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          "$SPOCK_BIN" --version
+          "$SPOCK_BIN" test specs/dst/spock_cache_dst.spock specs/dst/spock_check_dst.spock
+          "$SPOCK_BIN" test specs/dst/spock_check_dst.spock --filter spock_on_spock_check_dst --seed 42
+

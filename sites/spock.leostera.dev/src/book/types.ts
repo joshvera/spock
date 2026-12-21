@@ -62,6 +62,11 @@ export interface VerifiedCheck {
   readonly model?: string;
   readonly traceFile?: string;
   readonly extraArgs?: readonly string[];
+  /**
+   * Grade `check`/`prove` against the model's `expect`, as Spock main does by default. Without
+   * it, the test passes `--ignore-expect` and asserts the raw actual-outcome exit.
+   */
+  readonly graded?: true;
   readonly expectExit: number;
   readonly expectContains: readonly string[];
 }

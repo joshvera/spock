@@ -12,6 +12,12 @@ pub enum Tok {
     Int(u64),
     /// An unchecked fixed-width literal, retaining the digits and exact suffix.
     BitVec(String),
+    /// A floating-point literal (`1.5`, `1.5f32`, `1e-3f64`, `0f8`).
+    Float(String),
+    /// A Unicode scalar character literal (`'a'`, `'🖖'`, `'\u{1F596}'`).
+    Char(char),
+    /// A UTF-8 string literal (`"hello 🖖"`).
+    Str(String),
     Keyword(Keyword),
     Punct(Punct),
     Eof,
@@ -42,6 +48,7 @@ keywords! {
     Choose = "choose",
     Const = "const",
     Else = "else",
+    Exists = "exists",
     False = "false",
     Fn = "fn",
     For = "for",
@@ -55,6 +62,7 @@ keywords! {
     SelfValue = "self",
     Spec = "spec",
     Struct = "struct",
+    Trait = "trait",
     True = "true",
     Type = "type",
     Use = "use",
@@ -87,6 +95,12 @@ macro_rules! puncts {
             Int(u64),
             #[regex("[0-9][0-9_]*[iu](8|16|32|64)", bitvec)]
             BitVec(String),
+            #[regex(r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?(f8|f16|f32|f64)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*(f8|f16|f32|f64)?|[0-9][0-9_]*(f8|f16|f32|f64)", float_lit)]
+            Float(String),
+            #[token("'", char_lit)]
+            Char(char),
+            #[token("\"", string_lit)]
+            Str(String),
             #[token("/*", block_comment)]
             BlockComment,
             $(#[token($text, |_| Punct::$variant)])*
@@ -131,6 +145,8 @@ puncts! {
     Star = "*",
     Slash = "/",
     Percent = "%",
+    Question = "?",
+    Hash = "#",
     Underscore = "_",
 }
 
@@ -143,6 +159,12 @@ enum Problem {
     CommentNeverEnds,
     IntTooBig,
     NumberRunsIntoName,
+    UnterminatedChar,
+    EmptyChar,
+    MultiChar,
+    UnterminatedString,
+    InvalidEscape,
+    InvalidUnicodeEscape,
 }
 
 /// An integer, with `_` between digits for legibility. A letter right after it is an error
@@ -167,6 +189,125 @@ fn bitvec(lexer: &mut Lexer<Lexeme>) -> Result<String, Problem> {
         return Err(Problem::NumberRunsIntoName);
     }
     Ok(lexer.slice().to_owned())
+}
+
+fn float_lit(lexer: &mut Lexer<Lexeme>) -> Result<String, Problem> {
+    if lexer.remainder().starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        lexer.bump(1);
+        return Err(Problem::NumberRunsIntoName);
+    }
+    Ok(lexer.slice().to_owned())
+}
+
+/// Decodes one escape sequence starting right after `\`, returning `(decoded_char, bytes_consumed)`.
+fn decode_escape(rest: &str) -> Result<(char, usize), Problem> {
+    let mut chars = rest.chars();
+    let Some(esc) = chars.next() else {
+        return Err(Problem::InvalidEscape);
+    };
+    match esc {
+        'n' => Ok(('\n', 1)),
+        'r' => Ok(('\r', 1)),
+        't' => Ok(('\t', 1)),
+        '\\' => Ok(('\\', 1)),
+        '"' => Ok(('"', 1)),
+        '\'' => Ok(('\'', 1)),
+        '0' => Ok(('\0', 1)),
+        'x' => {
+            let hex = rest.get(1..3).ok_or(Problem::InvalidEscape)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Problem::InvalidEscape);
+            }
+            let v = u8::from_str_radix(hex, 16).map_err(|_| Problem::InvalidEscape)?;
+            if v > 0x7F {
+                return Err(Problem::InvalidUnicodeEscape);
+            }
+            Ok((v as char, 3))
+        }
+        'u' => {
+            let after_u = rest.get(1..).ok_or(Problem::InvalidUnicodeEscape)?;
+            if !after_u.starts_with('{') {
+                return Err(Problem::InvalidUnicodeEscape);
+            }
+            let close = after_u.find('}').ok_or(Problem::InvalidUnicodeEscape)?;
+            let digits = &after_u[1..close];
+            if digits.is_empty()
+                || digits.len() > 6
+                || !digits.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(Problem::InvalidUnicodeEscape);
+            }
+            let code =
+                u32::from_str_radix(digits, 16).map_err(|_| Problem::InvalidUnicodeEscape)?;
+            let ch = char::from_u32(code).ok_or(Problem::InvalidUnicodeEscape)?;
+            Ok((ch, 1 + close + 1))
+        }
+        _ => Err(Problem::InvalidEscape),
+    }
+}
+
+fn char_lit(lexer: &mut Lexer<Lexeme>) -> Result<char, Problem> {
+    let rest = lexer.remainder();
+    if rest.is_empty() {
+        return Err(Problem::UnterminatedChar);
+    }
+    if rest.starts_with('\'') {
+        lexer.bump(1);
+        return Err(Problem::EmptyChar);
+    }
+    let (ch, consumed) = if let Some(after) = rest.strip_prefix('\\') {
+        let (c, esc_len) = decode_escape(after)?;
+        (c, 1 + esc_len)
+    } else {
+        let Some(c) = rest.chars().next() else {
+            return Err(Problem::UnterminatedChar);
+        };
+        if c == '\n' || c == '\r' {
+            return Err(Problem::UnterminatedChar);
+        }
+        (c, c.len_utf8())
+    };
+    let tail = &rest[consumed..];
+    if tail.starts_with('\'') {
+        lexer.bump(consumed + 1);
+        Ok(ch)
+    } else if let Some(close) = tail.find('\'') {
+        let between = &tail[..close];
+        if between.contains('\n') || between.contains('\r') {
+            Err(Problem::UnterminatedChar)
+        } else {
+            lexer.bump(consumed + close + 1);
+            Err(Problem::MultiChar)
+        }
+    } else {
+        Err(Problem::UnterminatedChar)
+    }
+}
+
+fn string_lit(lexer: &mut Lexer<Lexeme>) -> Result<String, Problem> {
+    let rest = lexer.remainder();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let sub = &rest[i..];
+        if sub.starts_with('"') {
+            lexer.bump(i + 1);
+            return Ok(out);
+        }
+        if let Some(after) = sub.strip_prefix('\\') {
+            let (c, esc_len) = decode_escape(after)?;
+            out.push(c);
+            i += 1 + esc_len;
+        } else {
+            let c = sub.chars().next().ok_or(Problem::UnterminatedString)?;
+            if c == '\n' || c == '\r' {
+                return Err(Problem::UnterminatedString);
+            }
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    Err(Problem::UnterminatedString)
 }
 
 /// Skips a `/* */` comment, which may hold others. One that never ends is an error at its
@@ -212,6 +353,9 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             },
             Ok(Lexeme::Int(value)) => Tok::Int(value),
             Ok(Lexeme::BitVec(raw)) => Tok::BitVec(raw),
+            Ok(Lexeme::Float(raw)) => Tok::Float(raw),
+            Ok(Lexeme::Char(ch)) => Tok::Char(ch),
+            Ok(Lexeme::Str(s)) => Tok::Str(s),
             Ok(Lexeme::Punct(punct)) => Tok::Punct(punct),
             // A block comment is skipped, or is an error.
             Ok(Lexeme::BlockComment) => continue,
@@ -234,6 +378,16 @@ fn diagnostic(source: &str, range: std::ops::Range<usize>, problem: Problem) -> 
         Problem::CommentNeverEnds => Diagnostic::new(span, "this comment never ends"),
         Problem::IntTooBig => Diagnostic::new(span, "this integer doesn't fit in 64 bits"),
         Problem::NumberRunsIntoName => Diagnostic::new(span, "a number can't run into a name"),
+        Problem::UnterminatedChar => Diagnostic::new(span, "unterminated character literal"),
+        Problem::EmptyChar => Diagnostic::new(span, "empty character literal"),
+        Problem::MultiChar => {
+            Diagnostic::new(span, "character literal may only contain one Unicode scalar")
+        }
+        Problem::UnterminatedString => Diagnostic::new(span, "unterminated string literal"),
+        Problem::InvalidEscape => Diagnostic::new(span, "invalid escape sequence"),
+        Problem::InvalidUnicodeEscape => {
+            Diagnostic::new(span, "invalid Unicode scalar escape (expected `\\u{...}`)")
+        }
     }
 }
 
@@ -244,6 +398,9 @@ impl Tok {
             Tok::Ident(name) => format!("`{name}`"),
             Tok::Int(n) => format!("`{n}`"),
             Tok::BitVec(raw) => format!("`{raw}`"),
+            Tok::Float(raw) => format!("`{raw}`"),
+            Tok::Char(c) => format!("`{c:?}`"),
+            Tok::Str(s) => format!("`{s:?}`"),
             Tok::Keyword(k) => format!("`{}`", k.text()),
             Tok::Punct(p) => format!("`{}`", p.text()),
             Tok::Eof => "the end of the file".to_owned(),

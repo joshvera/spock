@@ -94,7 +94,14 @@ fn collect_ty_consts(p: &Program, ty: ir::Ty, seen: &mut [bool], mut f: impl FnM
         }
         seen[t.index()] = true;
         match p.ty(t) {
-            ir::Type::Bool | ir::Type::Int | ir::Type::BitVec(_) => {}
+            ir::Type::Bool
+            | ir::Type::Int
+            | ir::Type::Nat
+            | ir::Type::BitVec(_)
+            | ir::Type::Float(_)
+            | ir::Type::Rational
+            | ir::Type::Char
+            | ir::Type::String => {}
             ir::Type::Range { lo, hi } => {
                 f(*lo);
                 f(*hi);
@@ -196,34 +203,57 @@ enum Mark {
 struct Cycle {
     konst: usize,
     via: Option<FnId>,
-    /// Whether the search has unwound past `konst`, out of the cycle.
-    closed: bool,
 }
 
 /// Puts `i` in `order` after everything it uses; `Err` names a constant that needs itself.
+/// Iterative so long chains of constants do not overflow small stacks (e.g. wasm32, issue #9).
 fn visit(
-    i: usize,
+    start: usize,
     uses: &[Vec<Use>],
     marks: &mut [Mark],
     order: &mut Vec<usize>,
 ) -> Result<(), Cycle> {
-    match marks[i] {
-        Mark::Done => return Ok(()),
-        Mark::Open => return Err(Cycle { konst: i, via: None, closed: false }),
-        Mark::New => {}
+    if marks[start] == Mark::Done {
+        return Ok(());
     }
-    marks[i] = Mark::Open;
-    for used in &uses[i] {
-        if let Err(mut cycle) = visit(used.konst, uses, marks, order) {
-            if !cycle.closed {
-                cycle.via = cycle.via.or(used.via);
-                cycle.closed = i == cycle.konst;
+    struct Frame {
+        node: usize,
+        next_edge: usize,
+        /// The function edge used to enter this frame from its parent, if any.
+        entered_via: Option<FnId>,
+    }
+    marks[start] = Mark::Open;
+    let mut stack = vec![Frame { node: start, next_edge: 0, entered_via: None }];
+    while let Some(top) = stack.last_mut() {
+        let u = top.node;
+        if top.next_edge >= uses[u].len() {
+            marks[u] = Mark::Done;
+            order.push(u);
+            stack.pop();
+            continue;
+        }
+        let edge = &uses[u][top.next_edge];
+        top.next_edge += 1;
+        let v = edge.konst;
+        match marks[v] {
+            Mark::Done => {}
+            Mark::Open => {
+                // Unwind the active cycle back to `v` to collect the first `via` function, if any.
+                let mut via = edge.via;
+                for frame in stack.iter().rev() {
+                    if frame.node == v {
+                        break;
+                    }
+                    via = via.or(frame.entered_via);
+                }
+                return Err(Cycle { konst: v, via });
             }
-            return Err(cycle);
+            Mark::New => {
+                marks[v] = Mark::Open;
+                stack.push(Frame { node: v, next_edge: 0, entered_via: edge.via });
+            }
         }
     }
-    marks[i] = Mark::Done;
-    order.push(i);
     Ok(())
 }
 
@@ -237,6 +267,10 @@ fn expr_inner(e: &mut Expr, new: &[ConstId]) {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
         | ExprKind::Atom(..)
         | ExprKind::Local(_) => {}
         ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => expr(a, new),

@@ -128,8 +128,23 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 Some("false") => Ok(Value::Bool(false)),
                 _ => Err(format!("expected Bool from solver, got {sexp:?}")),
             },
-            Type::BitVec(_) => Err("SMT does not support fixed-width integers".into()),
-            Type::Int | Type::Range { .. } => Ok(Value::Int(parse_int(sexp)?)),
+            Type::BitVec(bv_ty) => Ok(Value::BitVec(parse_bitvec(sexp, *bv_ty)?)),
+            Type::Int | Type::Nat | Type::Range { .. } => Ok(Value::Int(parse_int(sexp)?)),
+            Type::Char => {
+                let code = parse_int(sexp)?;
+                let ch = u32::try_from(code).ok().and_then(char::from_u32).ok_or_else(|| {
+                    format!("invalid Unicode scalar codepoint {code} from solver")
+                })?;
+                Ok(Value::Char(ch))
+            }
+            Type::String => {
+                let raw = sexp
+                    .as_atom()
+                    .ok_or_else(|| format!("expected String from solver, got {sexp:?}"))?;
+                Ok(Value::String(decode_smt_string(raw)))
+            }
+            Type::Float(ft) => Ok(Value::Float(parse_float(sexp, *ft)?)),
+            Type::Rational => Ok(Value::Rational(parse_rational(sexp)?)),
             Type::Def(id) => self.decode_def(sexp, *id, smt_path),
             Type::Tuple(elems) => {
                 let elems = elems.clone();
@@ -296,7 +311,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
         // Direct interval decoding for `(lambda ((v Int)) (and (<= lo v) (<= v hi)))` (etc.):
         // decode completely when `hi - lo <= 1024`, and fail cleanly (never silently truncate)
         // when the interval is larger than 1024 elements.
-        if matches!(self.program().tys[elem.index()], Type::Int | Type::Range { .. })
+        if matches!(self.program().tys[elem.index()], Type::Int | Type::Nat | Type::Range { .. })
             && let Some((lo, hi)) = parse_int_interval_lambda(sexp)
             && lo <= hi
         {
@@ -340,7 +355,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 let checks = self.session.get_values(&[format!("(= {arr} {recon})")])?;
                 let complete = checks.first().and_then(Sexp::as_atom) == Some("true");
                 if !complete {
-                    if matches!(self.program().tys[elem.index()], Type::Int | Type::Range { .. }) {
+                    if matches!(
+                        self.program().tys[elem.index()],
+                        Type::Int | Type::Nat | Type::Range { .. }
+                    ) {
                         let known: Vec<i64> = pairs
                             .iter()
                             .filter_map(|(_, v)| match v {
@@ -514,8 +532,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
                         row.into_iter().map(|(var, val)| format!("({var} {val})")).collect();
                     parts.push(format!("(let ({}) {body_str})", binds.join(" ")));
                 }
-                return if parts.len() == 1 {
-                    (parts.pop().unwrap(), true)
+                return if parts.len() == 1
+                    && let Some(part) = parts.pop()
+                {
+                    (part, true)
                 } else {
                     (format!("({op} {})", parts.join(" ")), true)
                 };
@@ -598,7 +618,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 let checks = self.session.get_values(&[format!("(= {arr} {recon})")])?;
                 let complete = checks.first().and_then(Sexp::as_atom) == Some("true");
                 if !complete {
-                    if matches!(self.program().tys[kty.index()], Type::Int | Type::Range { .. }) {
+                    if matches!(
+                        self.program().tys[kty.index()],
+                        Type::Int | Type::Nat | Type::Range { .. }
+                    ) {
                         let extra = self.enumerate_int_keys(sexp, Some(cv), &matched_ints)?;
                         if !extra.is_empty() {
                             let extra_queries: Vec<String> = extra
@@ -649,7 +672,10 @@ impl<'a, 'p> Decoder<'a, 'p> {
             pairs.dedup_by(|(a, _), (b, _)| a == b);
             return Ok(Value::Map(pairs));
         }
-        if parsed && default_some && matches!(self.program().tys[kty.index()], Type::Int) {
+        if parsed
+            && default_some
+            && matches!(self.program().tys[kty.index()], Type::Int | Type::Nat)
+        {
             return Err("infinite integer-keyed map cannot be decoded completely".to_owned());
         }
         let mut pairs: Vec<(Value, Option<Value>)> = Vec::new();
@@ -694,8 +720,13 @@ impl<'a, 'p> Decoder<'a, 'p> {
     /// SMT `Int`, so an unconstrained model array may contain keys outside `ty`'s finite domain.
     fn ty_has_int(&self, ty: Ty) -> bool {
         match &self.program().tys[ty.index()] {
-            Type::Int | Type::Range { .. } => true,
-            Type::Bool | Type::BitVec(_) => false,
+            Type::Int | Type::Nat | Type::Range { .. } => true,
+            Type::Bool
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => false,
             Type::Tuple(elems) => elems.iter().any(|&t| self.ty_has_int(t)),
             Type::Set(e) | Type::Seq(e) => self.ty_has_int(*e),
             Type::Map(k, v) => self.ty_has_int(*k) || self.ty_has_int(*v),
@@ -893,14 +924,16 @@ impl<'a, 'p> Decoder<'a, 'p> {
         Ok(false)
     }
 
-    /// Like [`finite_domain_values`], plus a probe set for unbounded `Int` combining `-8..=32`
+    /// Like [`finite_domain_values`], plus a probe set for unbounded `Int` or `Nat` combining `-8..=32`
     /// with integer literals appearing in the program and in the solver's model S-expression
     /// (plus neighbors `n - 1, n, n + 1`), so large values like `150..=152` decode cleanly.
     fn probe_domain_values(&mut self, ty: Ty, hint_sexp: &Sexp) -> Option<Vec<(String, Value)>> {
         if let Some(dom) = self.finite_domain_values(ty) {
             return Some(dom);
         }
-        if matches!(self.program().tys[ty.index()], Type::Int) {
+        let ints = &self.program().tys[ty.index()];
+        if matches!(ints, Type::Int | Type::Nat) {
+            let natural = matches!(ints, Type::Nat);
             let mut pts = std::collections::BTreeSet::new();
             for n in -8..=32_i64 {
                 pts.insert(n);
@@ -931,6 +964,8 @@ impl<'a, 'p> Decoder<'a, 'p> {
                     }
                 }
             }
+            // A `Nat` has no negative values to probe (RFD0018).
+            pts.retain(|n| !natural || *n >= 0);
             return Some(
                 pts.into_iter().map(|n| (crate::encode::smt_int(n), Value::Int(n))).collect(),
             );
@@ -973,7 +1008,16 @@ impl<'a, 'p> Decoder<'a, 'p> {
                         .collect(),
                 )
             }
-            Type::Int | Type::BitVec(_) | Type::Set(_) | Type::Map(_, _) | Type::Seq(_) => None,
+            Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String
+            | Type::Set(_)
+            | Type::Map(_, _)
+            | Type::Seq(_) => None,
         }
     }
 
@@ -1088,7 +1132,11 @@ fn collect_expr_ints(e: &spock_ir::Expr, out: &mut Vec<i64>) {
     use spock_ir::{Domain, ExprKind, PathStep};
     match &e.kind {
         ExprKind::Int(n) => out.push(*n),
-        ExprKind::BitVec(_) => {}
+        ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_) => {}
         ExprKind::Bool(_) | ExprKind::Atom(..) | ExprKind::Const(_) | ExprKind::Local(_) => {}
         ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
             collect_expr_ints(x, out);
@@ -1246,6 +1294,10 @@ fn cmp_value(a: &Value, b: &Value) -> std::cmp::Ordering {
             Value::Seq(_) => 7,
             Value::Map(_) => 8,
             Value::BitVec(_) => 9,
+            Value::Char(_) => 10,
+            Value::String(_) => 11,
+            Value::Float(_) => 12,
+            Value::Rational(_) => 13,
         }
     };
     match (a, b) {
@@ -1254,6 +1306,10 @@ fn cmp_value(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::BitVec(x), Value::BitVec(y)) => {
             x.ty().cmp(&y.ty()).then_with(|| x.to_int().cmp(&y.to_int()))
         }
+        (Value::Char(x), Value::Char(y)) => x.cmp(y),
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(*y),
+        (Value::Rational(x), Value::Rational(y)) => x.cmp(y),
         (Value::Atom(t1, i1), Value::Atom(t2, i2)) => (t1, i1).cmp(&(t2, i2)),
         (Value::Struct(t1, f1), Value::Struct(t2, f2)) => {
             t1.cmp(t2).then_with(|| cmp_slice(f1, f2))
@@ -1286,6 +1342,110 @@ fn cmp_slice(a: &[Value], b: &[Value]) -> std::cmp::Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+fn decode_smt_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("\\u{")
+            && let Some(end) = after.find('}')
+            && let Ok(code) = u32::from_str_radix(&after[..end], 16)
+            && let Some(ch) = char::from_u32(code)
+        {
+            out.push(ch);
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("\\u")
+            && after.len() >= 4
+            && after.as_bytes()[..4].iter().all(u8::is_ascii_hexdigit)
+            && let Ok(code) = u32::from_str_radix(&after[..4], 16)
+            && let Some(ch) = char::from_u32(code)
+        {
+            out.push(ch);
+            rest = &after[4..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn parse_bv_atom(s: &str) -> Option<(u64, u32)> {
+    if let Some(bits) = s.strip_prefix("#b") {
+        let v = u64::from_str_radix(bits, 2).ok()?;
+        Some((v, bits.len() as u32))
+    } else if let Some(hex) = s.strip_prefix("#x") {
+        let v = u64::from_str_radix(hex, 16).ok()?;
+        Some((v, (hex.len() * 4) as u32))
+    } else {
+        None
+    }
+}
+
+fn parse_float(
+    sexp: &Sexp,
+    ft: spock_ir::float::FloatType,
+) -> Result<spock_ir::float::FloatVal, String> {
+    use spock_ir::float::FloatVal;
+    let items =
+        sexp.as_list().ok_or_else(|| format!("expected SMT floating-point value, got {sexp:?}"))?;
+    match items.first().and_then(|s| s.as_atom()) {
+        Some("_") if items.len() >= 2 => match items[1].as_atom() {
+            Some("+zero") => Ok(FloatVal::from_bits(ft, 0)),
+            Some("-zero") => Ok(FloatVal::from_bits(ft, 1u64 << (ft.bits() - 1))),
+            Some("+oo") => Ok(FloatVal::inf(ft)),
+            Some("-oo") => Ok(FloatVal::neg_inf(ft)),
+            Some("NaN") => Ok(FloatVal::nan(ft)),
+            _ => Err(format!("unexpected SMT float special constant {sexp:?}")),
+        },
+        Some("fp") if items.len() == 4 => {
+            let (s, _) = items[1]
+                .as_atom()
+                .and_then(parse_bv_atom)
+                .ok_or_else(|| format!("bad fp sign in {sexp:?}"))?;
+            let (e, eb) = items[2]
+                .as_atom()
+                .and_then(parse_bv_atom)
+                .ok_or_else(|| format!("bad fp exponent in {sexp:?}"))?;
+            let (m, mb) = items[3]
+                .as_atom()
+                .and_then(parse_bv_atom)
+                .ok_or_else(|| format!("bad fp significand in {sexp:?}"))?;
+            let raw = (s << (eb + mb)) | (e << mb) | m;
+            Ok(FloatVal::from_bits(ft, raw))
+        }
+        _ => Err(format!("expected SMT float term, got {sexp:?}")),
+    }
+}
+
+fn parse_bitvec(
+    sexp: &Sexp,
+    bv_ty: spock_ir::bitvec::BitVecType,
+) -> Result<spock_ir::bitvec::BitVec, String> {
+    let expected_w = bv_ty.width.bits();
+    let bits = match sexp {
+        Sexp::Atom(s) if let Some(hex) = s.strip_prefix("#x") => u64::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid hex bit-vector `{s}`"))?,
+        Sexp::Atom(s) if let Some(bin) = s.strip_prefix("#b") => u64::from_str_radix(bin, 2)
+            .map_err(|_| format!("invalid binary bit-vector `{s}`"))?,
+        Sexp::List(items)
+            if items.len() == 3
+                && items[0].as_atom() == Some("_")
+                && let Some(dec) = items[1].as_atom().and_then(|s| s.strip_prefix("bv"))
+                && let Some(w) = items[2].as_atom().and_then(|s| s.parse::<u32>().ok()) =>
+        {
+            if w != expected_w {
+                return Err(format!("expected {expected_w}-bit vector, got {w}-bit `{sexp:?}`"));
+            }
+            dec.parse::<u64>().map_err(|_| format!("invalid decimal bit-vector `{sexp:?}`"))?
+        }
+        _ => return Err(format!("expected BitVec({expected_w}) from solver, got {sexp:?}")),
+    };
+    spock_ir::bitvec::BitVec::from_bits(bv_ty, bits).map_err(|e| e.to_string())
 }
 
 fn parse_int(sexp: &Sexp) -> Result<i64, String> {
@@ -1395,6 +1555,29 @@ fn collect_abstract_atoms(
             }
         }
     }
+}
+
+fn parse_rational(sexp: &Sexp) -> Result<spock_ir::Rational, String> {
+    if let Some(atom) = sexp.as_atom() {
+        return spock_ir::Rational::parse_decimal(atom)
+            .ok_or_else(|| format!("expected Rational from solver, got {atom}"));
+    }
+    if let Some(items) = sexp.as_list() {
+        if items.len() == 2 && items[0].as_atom() == Some("-") {
+            let inner = parse_rational(&items[1])?;
+            return inner
+                .checked_neg()
+                .ok_or_else(|| "rational negation overflow from solver".into());
+        }
+        if items.len() == 3 && items[0].as_atom() == Some("/") {
+            let num = parse_rational(&items[1])?;
+            let den = parse_rational(&items[2])?;
+            return num
+                .checked_div(den)
+                .ok_or_else(|| "invalid rational quotient from solver".into());
+        }
+    }
+    Err(format!("expected Rational from solver, got {sexp:?}"))
 }
 
 fn array_const_default(sexp: &Sexp) -> Option<&Sexp> {
