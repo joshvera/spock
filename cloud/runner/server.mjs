@@ -325,9 +325,27 @@ const SYSVIPC_KINDS = [
 export function purgeSandboxSysvIpc(
   uid = SANDBOX_UID,
   {
+    gid = SANDBOX_GID,
     procSysvIpcRoot = "/proc/sysvipc",
-    ipcrmFn = (flag, id) => {
-      spawnSync("ipcrm", [flag, String(id)], { stdio: "ignore", timeout: 5000 });
+    ipcrmFn = (flag, id, ownerUid, ownerGid) => {
+      // In unprivileged Linux containers without CAP_SYS_ADMIN, root gets EPERM on
+      // IPC_RMID for segments owned by another UID; dropping to the owner's uid/gid
+      // satisfies Linux ipc_check_perms (euid == ipc.uid || euid == ipc.cuid).
+      const dropOpts =
+        CAN_DROP_PRIVILEGES && typeof ownerUid === "number" && ownerUid > 0
+          ? { uid: ownerUid, gid: typeof ownerGid === "number" && ownerGid > 0 ? ownerGid : ownerUid }
+          : {};
+      const res = spawnSync("ipcrm", [flag, String(id)], {
+        stdio: "ignore",
+        timeout: 5000,
+        ...dropOpts,
+      });
+      if (res.status === 0) return true;
+      if (dropOpts.uid !== undefined) {
+        const fallback = spawnSync("ipcrm", [flag, String(id)], { stdio: "ignore", timeout: 5000 });
+        return fallback.status === 0;
+      }
+      return false;
     },
   } = {},
 ) {
@@ -360,8 +378,10 @@ export function purgeSandboxSysvIpc(
       const id = Number(rawId);
       if (!Number.isSafeInteger(id) || id < 0) continue;
       try {
-        ipcrmFn(flag, id);
-        removed.push({ kind: file, flag, id });
+        const ok = ipcrmFn(flag, id, uid, gid);
+        if (ok !== false) {
+          removed.push({ kind: file, flag, id });
+        }
       } catch {
         // best-effort
       }

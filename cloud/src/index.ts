@@ -6933,11 +6933,32 @@ app.post("/v1/artifacts", async (c) => {
     }
     const r2Key = `artifacts/${declaredHash}`;
     try {
-      const bounded = createBoundedStream(c.req.raw.body, MAX_ARTIFACT_BYTES);
-      const putObj = await c.env.SNAPSHOTS.put(r2Key, bounded, {
-        sha256: declaredHash,
-        customMetadata: { kind, name, expiresAt: expiresAtIso },
-      });
+      let putObj: R2Object | null;
+      if (typeof FixedLengthStream === "function") {
+        // workerd's R2Bucket.put() requires a stream with a known length (Request/Response body
+        // or the readable half of FixedLengthStream). Piping through FixedLengthStream enforces
+        // exact byte count (contentLength <= MAX_ARTIFACT_BYTES) without buffering in Worker RAM.
+        const fls = new FixedLengthStream(contentLength);
+        let pipeErr: unknown = null;
+        const pipePromise = c.req.raw.body.pipeTo(fls.writable).catch((err) => {
+          pipeErr = err;
+        });
+        try {
+          putObj = await c.env.SNAPSHOTS.put(r2Key, fls.readable, {
+            sha256: declaredHash,
+            customMetadata: { kind, name, expiresAt: expiresAtIso },
+          });
+        } finally {
+          await pipePromise;
+        }
+        if (pipeErr) throw pipeErr;
+      } else {
+        const bounded = createBoundedStream(c.req.raw.body, MAX_ARTIFACT_BYTES);
+        putObj = await c.env.SNAPSHOTS.put(r2Key, bounded, {
+          sha256: declaredHash,
+          customMetadata: { kind, name, expiresAt: expiresAtIso },
+        });
+      }
       if (!putObj) {
         return c.json({ error: "failed writing artifact to R2" }, 500);
       }
@@ -6957,6 +6978,9 @@ app.post("/v1/artifacts", async (c) => {
       const msg = err instanceof Error ? err.message : String(err);
       if (/checksum|sha-?256|mismatch/i.test(msg)) {
         return c.json({ error: `sha256 mismatch for declared ${declaredHash}: ${msg}` }, 400);
+      }
+      if (/FixedLengthStream|more bytes|fewer bytes|expected.*bytes/i.test(msg)) {
+        return c.json({ error: `request body length did not match content-length: ${msg}` }, 400);
       }
       throw err;
     }

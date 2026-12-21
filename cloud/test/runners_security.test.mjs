@@ -3772,21 +3772,58 @@ describe("R5-B-02: SysV IPC scrubber, hardened SIGSTOP->SIGKILL multi-pass proce
       for (const [label, mod] of [["verifier", verifierMod], ["server", serverMod]]) {
         const calls = [];
         const removed = mod.purgeSandboxSysvIpc(10003, {
+          gid: 10003,
           procSysvIpcRoot: fakeSysv,
-          ipcrmFn: (flag, id) => calls.push([flag, id]),
+          ipcrmFn: (flag, id, ownerUid, ownerGid) => {
+            calls.push([flag, id, ownerUid, ownerGid]);
+            return true;
+          },
         });
         assert.deepEqual(
           calls,
           [
-            ["-m", 32768],
-            ["-m", 32769],
-            ["-s", 65536],
-            ["-q", 98304],
+            ["-m", 32768, 10003, 10003],
+            ["-m", 32769, 10003, 10003],
+            ["-s", 65536, 10003, 10003],
+            ["-q", 98304, 10003, 10003],
           ],
-          `${label}: purgeSandboxSysvIpc must remove matching uid/cuid shm, sem, msg only`,
+          `${label}: purgeSandboxSysvIpc must pass (flag, id, uid, gid) for matching shm, sem, msg only`,
         );
         assert.equal(removed.length, 4);
+
+        // When ipcrmFn returns false (e.g., EPERM), it must NOT falsely report removal
+        const noneRemoved = mod.purgeSandboxSysvIpc(10003, {
+          gid: 10003,
+          procSysvIpcRoot: fakeSysv,
+          ipcrmFn: () => false,
+        });
+        assert.equal(noneRemoved.length, 0, `${label}: failed ipcrm must not count as removed`);
       }
+
+      // Live-container regressions:
+      // (a) Both runners must drop uid/gid when invoking ipcrm so unprivileged containers
+      //     without CAP_SYS_ADMIN can remove UID 10003 SysV IPC objects.
+      for (const rel of ["../runner/verifier.mjs", "../runner/server.mjs"]) {
+        const src = readFileSync(resolve(import.meta.dirname, rel), "utf8");
+        assert.match(
+          src,
+          /spawnSync\("ipcrm",\s*\[flag,\s*String\(id\)\],\s*\{[\s\S]*?\.\.\.dropOpts/,
+          `${rel}: purgeSandboxSysvIpc must pass dropOpts (uid/gid) to ipcrm`,
+        );
+      }
+      // (b) Dockerfile.verifier.dockerignore must allow optional .docker-build-ca.crt
+      const verIgnore = readFileSync(
+        resolve(import.meta.dirname, "../Dockerfile.verifier.dockerignore"),
+        "utf8",
+      );
+      assert.match(verIgnore, /^!\.docker-build-ca\.crt$/m);
+      // (c) POST /v1/artifacts >1MiB R2 streaming must use FixedLengthStream in workerd
+      const workerSrc = readFileSync(resolve(import.meta.dirname, "../src/index.ts"), "utf8");
+      assert.match(
+        workerSrc,
+        /typeof FixedLengthStream === "function"[\s\S]*?new FixedLengthStream\(contentLength\)[\s\S]*?c\.env\.SNAPSHOTS\.put\(r2Key,\s*fls\.readable/,
+        "POST /v1/artifacts >1MiB R2 upload must use FixedLengthStream for workerd known-length requirement",
+      );
 
       // 2. Test hardened killAllSandboxProcesses (SIGSTOP before SIGKILL, multi-pass fork-bomb, skip zombies)
       for (const [label, mod] of [["verifier", verifierMod], ["server", serverMod]]) {
