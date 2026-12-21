@@ -711,3 +711,30 @@ Spec == Init /\ [][Next]_x
         report.outcome
     );
 }
+
+#[test]
+fn migrate_checks_an_invariant_that_is_also_init() {
+    // The inductive-invariant idiom: start from every `Inv` state and check `Inv` after each step.
+    let tla = r#"
+---- MODULE Inductive ----
+EXTENDS Naturals
+VARIABLE x
+TypeOK == x \in 0..5
+Inv == TypeOK /\ x # 3
+Next == x' = IF x = 2 THEN 4 ELSE IF x = 5 THEN 0 ELSE x + 1
+ISpec == Inv /\ [][Next]_x
+====
+"#;
+    let cfg = "SPECIFICATION ISpec\nINVARIANTS TypeOK Inv\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 5, "{code}");
+
+    // Without the jump over 3 the step 2 -> 3 breaks `Inv`.
+    let (code, report) = migrate_and_check(&tla.replace("IF x = 2 THEN 4 ELSE ", ""), cfg);
+    assert!(
+        matches!(report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "{:?}\n{code}",
+        report.outcome
+    );
+}

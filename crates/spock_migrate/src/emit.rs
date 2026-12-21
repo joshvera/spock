@@ -635,6 +635,12 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        if let Some((name, def)) = self.init_invariant() {
+            let scope = Scope::new(true);
+            let body = self.emit_expr(&def.body, &scope, Some(&Ty::Bool));
+            out.push_str(&format!("    fn {name}(self) -> Bool {{\n        {body}\n    }}\n\n"));
+        }
+
         out.push_str("}\n\n");
 
         if self.uses_pow {
@@ -910,6 +916,25 @@ impl<'a> Emitter<'a> {
 
     fn defs_owned(&self) -> HashMap<String, &'a OpDef> {
         self.defs.iter().map(|(&k, &v)| (k.to_string(), v)).collect()
+    }
+
+    /// The state function that checks `Init` on every state, for a config that also lists `Init`
+    /// as an invariant (`SPECIFICATION ISpec` with `ISpec == Inv /\ [][Next]_vars` and
+    /// `INVARIANT Inv`). `None` when no invariant is `Init`, or when `State`'s types enforce it.
+    fn init_invariant(&self) -> Option<(String, &'a OpDef)> {
+        let init = self.spec.init_op.as_deref()?;
+        if !self.cfg.invariants.iter().any(|inv| inv == init) {
+            return None;
+        }
+        let def = *self.defs.get(init)?;
+        if self.is_typeok_fully_covered(def) {
+            return None;
+        }
+        let mut name = to_snake(init);
+        while self.op_names.values().any(|used| *used == name) {
+            name.push_str("_inv");
+        }
+        Some((name, def))
     }
 
     fn is_typeok_fully_covered(&self, def: &OpDef) -> bool {
@@ -8545,7 +8570,12 @@ impl<'a> Emitter<'a> {
                 elided_typeoks.push(inv.clone());
                 continue;
             }
+            // The name of an operator that is also `Init` belongs to the init action, so the check on
+            // later states goes through its own state function.
             if is_init_inv {
+                if let Some((name, _)) = self.init_invariant() {
+                    invs.push(format!("State::{name}"));
+                }
                 continue;
             }
             if let Some(sp) = self.op_names.get(inv) {
